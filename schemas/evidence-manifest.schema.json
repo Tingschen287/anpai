@@ -1,0 +1,310 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/graph-engineering/evidence-manifest.schema.json",
+  "title": "Graph Engineering Evidence Manifest V1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "project_id",
+    "graph_revision",
+    "graph_sha256",
+    "node_id",
+    "node_spec_sha256",
+    "attempt",
+    "submission",
+    "submission_id",
+    "objective",
+    "executor",
+    "started_at",
+    "submitted_at",
+    "summary",
+    "artifacts",
+    "evidence",
+    "checks",
+    "acceptance_criteria",
+    "usage",
+    "unresolved_items",
+    "budget_errors",
+    "manifest_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)+$"
+    },
+    "graph_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "graph_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "node_id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "node_spec_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "attempt": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "submission": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "submission_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{32}$"
+    },
+    "objective": {
+      "type": "string",
+      "minLength": 1
+    },
+    "executor": {
+      "$ref": "#/$defs/actor"
+    },
+    "started_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "submitted_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1
+    },
+    "artifacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/snapshot"
+      }
+    },
+    "evidence": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/snapshot"
+      }
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/check"
+      }
+    },
+    "acceptance_criteria": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "usage": {
+      "$ref": "#/$defs/usage"
+    },
+    "unresolved_items": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "budget_errors": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "manifest_sha256": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "project_path": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^(?!/)(?!.*(?:^|/)\\.\\.(?:/|$)).+$"
+    },
+    "actor": {
+      "type": "object",
+      "required": [
+        "actor",
+        "role",
+        "route_class",
+        "model"
+      ],
+      "properties": {
+        "actor": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "route_class": {
+          "enum": [
+            "economy",
+            "balanced",
+            "frontier",
+            "human"
+          ]
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "additionalProperties": true
+    },
+    "snapshot": {
+      "type": "object",
+      "required": [
+        "source_path",
+        "snapshot_path",
+        "type",
+        "sha256",
+        "size_bytes"
+      ],
+      "properties": {
+        "source_path": {
+          "$ref": "#/$defs/project_path"
+        },
+        "snapshot_path": {
+          "$ref": "#/$defs/project_path"
+        },
+        "type": {
+          "enum": [
+            "file",
+            "directory"
+          ]
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": [
+              "path",
+              "sha256",
+              "size_bytes"
+            ],
+            "properties": {
+              "path": {
+                "type": "string",
+                "minLength": 1
+              },
+              "sha256": {
+                "$ref": "#/$defs/sha256"
+              },
+              "size_bytes": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": true
+    },
+    "check": {
+      "type": "object",
+      "required": [
+        "command",
+        "exit_code",
+        "passed",
+        "log_path",
+        "log_sha256"
+      ],
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1
+        },
+        "workdir": {
+          "$ref": "#/$defs/project_path"
+        },
+        "exit_code": {
+          "type": "integer"
+        },
+        "passed": {
+          "type": "boolean"
+        },
+        "timed_out": {
+          "type": "boolean"
+        },
+        "elapsed_seconds": {
+          "type": "number",
+          "minimum": 0
+        },
+        "log_path": {
+          "$ref": "#/$defs/project_path"
+        },
+        "log_sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      },
+      "additionalProperties": true
+    },
+    "usage": {
+      "type": "object",
+      "required": [
+        "worker_rounds",
+        "frontier_calls",
+        "input_tokens",
+        "output_tokens",
+        "cost_cny",
+        "elapsed_seconds"
+      ],
+      "properties": {
+        "worker_rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "frontier_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cost_cny": {
+          "type": "number",
+          "minimum": 0
+        },
+        "elapsed_seconds": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": true
+}

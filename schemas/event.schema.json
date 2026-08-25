@@ -1,0 +1,221 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/graph-engineering/event.schema.json",
+  "title": "Graph Engineering Event V1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "seq",
+    "event_id",
+    "idempotency_key",
+    "occurred_at",
+    "project_id",
+    "graph_revision",
+    "graph_sha256",
+    "event_type",
+    "node_id",
+    "attempt",
+    "from_status",
+    "to_status",
+    "actor",
+    "reason",
+    "evidence_refs",
+    "usage",
+    "metadata",
+    "prev_event_sha256",
+    "event_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^evt_[0-9]{6}_[0-9a-f]{8}$"
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1
+    },
+    "occurred_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)+$"
+    },
+    "graph_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "graph_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "event_type": {
+      "enum": [
+        "project_initialized",
+        "graph_validated",
+        "node_started",
+        "verification_failed",
+        "node_submitted",
+        "node_accepted",
+        "node_rework",
+        "node_blocked",
+        "node_resumed",
+        "node_failed",
+        "node_superseded",
+        "external_sync"
+      ]
+    },
+    "node_id": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "attempt": {
+      "type": [
+        "integer",
+        "null"
+      ],
+      "minimum": 1
+    },
+    "from_status": {
+      "$ref": "#/$defs/nullable_state"
+    },
+    "to_status": {
+      "$ref": "#/$defs/nullable_state"
+    },
+    "actor": {
+      "type": "object",
+      "required": [
+        "id",
+        "role",
+        "route_class",
+        "model"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1
+        },
+        "route_class": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "enum": [
+            "economy",
+            "balanced",
+            "frontier",
+            "human",
+            null
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "reason": {
+      "type": "string"
+    },
+    "evidence_refs": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "usage": {
+      "$ref": "#/$defs/usage"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "prev_event_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "event_sha256": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "nullable_state": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "enum": [
+        "planned",
+        "ready",
+        "running",
+        "submitted",
+        "accepted",
+        "rework",
+        "blocked",
+        "failed",
+        "superseded",
+        null
+      ]
+    },
+    "usage": {
+      "type": "object",
+      "required": [
+        "worker_rounds",
+        "frontier_calls",
+        "input_tokens",
+        "output_tokens",
+        "cost_cny",
+        "elapsed_seconds"
+      ],
+      "properties": {
+        "worker_rounds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "frontier_calls": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "input_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "output_tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cost_cny": {
+          "type": "number",
+          "minimum": 0
+        },
+        "elapsed_seconds": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

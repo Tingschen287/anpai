@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.invalid/graph-engineering/ledger-head.schema.json",
+  "title": "Graph Engineering Ledger Head V1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "project_id",
+    "seq",
+    "event_id",
+    "event_sha256",
+    "head_sha256"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": "1.0"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)+$"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "event_id": {
+      "type": "string",
+      "pattern": "^evt_[0-9]{6}_[0-9a-f]{8}$"
+    },
+    "event_sha256": {
+      "$ref": "#/$defs/sha256"
+    },
+    "head_sha256": {
+      "$ref": "#/$defs/sha256"
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "additionalProperties": false
+}
