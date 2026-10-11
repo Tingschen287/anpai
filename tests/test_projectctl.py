@@ -394,6 +394,74 @@ last_error: ""
         )
         self.assertIn("independent", json.loads(result.stdout)["error"])
 
+    def test_review_tokens_do_not_consume_executor_token_budget(self) -> None:
+        graph = self._load_graph()
+        graph["nodes"][0]["budget"]["soft_token_budget"] = 50
+        self._save_graph(graph)
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        self.result_json(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "under executor token budget",
+            "--input-tokens",
+            "20",
+            "--output-tokens",
+            "10",
+        )
+        self._write("4.eval/reports/build-review.md", "independent accept\n")
+        reviewed = self.result_json(
+            "review",
+            "build",
+            "--decision",
+            "accept",
+            "--reviewer",
+            "reviewer-b",
+            "--route-class",
+            "balanced",
+            "--model",
+            "kimi",
+            "--report",
+            "4.eval/reports/build-review.md",
+            "--reason",
+            "review tokens must not deadlock accept",
+            "--input-tokens",
+            "80",
+            "--output-tokens",
+            "20",
+        )
+        self.assertEqual(reviewed["decision"], "accept")
+        self.assertEqual(reviewed["state"], "accepted")
+
+    def test_soft_token_budget_warns_instead_of_blocking_submit(self) -> None:
+        graph = self._load_graph()
+        graph["nodes"][0]["budget"]["soft_token_budget"] = 10
+        self._save_graph(graph)
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        result = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "soft token overage is advisory",
+            "--input-tokens",
+            "40",
+            "--output-tokens",
+            "40",
+        )
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertIn("node soft token budget reached", result.stderr)
+
     def test_cycle_is_rejected(self) -> None:
         graph_path = self.root / "work-graph.yaml"
         graph = yaml.safe_load(graph_path.read_text(encoding="utf-8"))
@@ -665,6 +733,31 @@ last_error: ""
         result = self.run_cli("validate", expected=1)
         self.assertIn("immutable snapshot drift", json.loads(result.stdout)["error"])
 
+    def test_resume_failed_node_returns_ready(self) -> None:
+        self._init()
+        self._start_build()
+        self._write("4.eval/reports/failure.md", "cannot proceed in declared scope\n")
+        self.result_json(
+            "fail",
+            "build",
+            "--actor",
+            "worker-a",
+            "--reason",
+            "objective cannot be met in scope",
+            "--evidence",
+            "4.eval/reports/failure.md",
+        )
+        resumed = self.result_json(
+            "resume",
+            "build",
+            "--actor",
+            "planner",
+            "--reason",
+            "retry after mistaken fail",
+        )
+        self.assertEqual(resumed["state"], "ready")
+        self.assertEqual([node["id"] for node in self.result_json("next")], ["build"])
+
     def test_declared_executor_and_reviewer_roles_are_enforced(self) -> None:
         self._init()
         wrong_start = self.run_cli(
@@ -702,6 +795,50 @@ last_error: ""
             expected=1,
         )
         self.assertIn("does not match required", json.loads(wrong_review.stdout)["error"])
+
+    def test_empty_unresolved_string_does_not_block_accept(self) -> None:
+        """`--unresolved ''` 是「没有未解决项」，不是「有一个空的未解决项」。
+
+        真实事故：执行者传了空串，manifest 得到 [""]，accept 闸门判列表真假
+        因而拒绝放行，一次实质通过的评审被迫走 rework 通道。
+        """
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop("nothing unresolved")
+        submitted = self.result_json(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "no unresolved items",
+            "--unresolved",
+            "",
+            "--unresolved",
+            "   ",
+        )
+        manifest = json.loads(
+            (self.root / submitted["manifest"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(manifest["unresolved_items"], [])
+        self._write("4.eval/reports/build-review.md", "review\n")
+        self.result_json(
+            "review",
+            "build",
+            "--decision",
+            "accept",
+            "--reviewer",
+            "reviewer-b",
+            "--route-class",
+            "balanced",
+            "--model",
+            "kimi",
+            "--report",
+            "4.eval/reports/build-review.md",
+            "--reason",
+            "empty unresolved strings must not block",
+        )
 
     def test_accept_rejects_blockers_and_unresolved_items(self) -> None:
         self._init()
@@ -972,6 +1109,854 @@ last_error: ""
         stdout, stderr = process.communicate(timeout=5)
         self.assertEqual(process.returncode, 0, f"stdout:\n{stdout}\nstderr:\n{stderr}")
         self.assertEqual(json.loads(stdout)["result"]["state"], "submitted")
+
+    # ---- opt-in policies: node_budget_overrun / contract_amendment ----
+
+    def _set_policies(self, **policies: object) -> None:
+        graph = self._load_graph()
+        graph["policies"].update(policies)
+        self._save_graph(graph)
+
+    def _revise_build_and_init(self, mutate) -> dict:
+        graph = self._load_graph()
+        mutate(graph["nodes"][0])
+        graph["graph_revision"] += 1
+        self._save_graph(graph)
+        self._init()
+        return graph["nodes"][0]
+
+    def _add_build_criterion(self, node: dict) -> None:
+        node["verification"]["acceptance_criteria"].append(
+            "owner-approved criterion added while running"
+        )
+
+    def _amend_build(
+        self, quote: str = "可以，按新验收标准继续这一轮", *, expected: int = 0
+    ) -> subprocess.CompletedProcess[str]:
+        return self.run_cli(
+            "amend",
+            "build",
+            "--actor",
+            "planner",
+            "--owner-quote",
+            quote,
+            "--reason",
+            "owner approved an acceptance criterion change",
+            expected=expected,
+        )
+
+    @staticmethod
+    def _canonical_sha256(value: dict) -> str:
+        return hashlib.sha256(
+            json.dumps(
+                value,
+                ensure_ascii=False,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ).encode("utf-8")
+        ).hexdigest()
+
+    def _rewrite_ledger(self, events: list[dict]) -> None:
+        """Re-seal a modified ledger so only semantic checks can catch the change."""
+        previous = "0" * 64
+        for event in events:
+            event["prev_event_sha256"] = previous
+            event.pop("event_sha256", None)
+            event["event_sha256"] = self._canonical_sha256(event)
+            previous = event["event_sha256"]
+        control = self.root / "4.eval/control"
+        (control / "events.jsonl").write_text(
+            "".join(
+                json.dumps(event, ensure_ascii=False, sort_keys=True) + "\n"
+                for event in events
+            ),
+            encoding="utf-8",
+        )
+        last = events[-1]
+        head = {
+            "schema_version": "1.0",
+            "project_id": last["project_id"],
+            "seq": last["seq"],
+            "event_id": last["event_id"],
+            "event_sha256": last["event_sha256"],
+        }
+        head["head_sha256"] = self._canonical_sha256(head)
+        (control / "ledger-head.json").write_text(json.dumps(head), encoding="utf-8")
+
+    def test_opt_in_policies_are_validated_only_when_present(self) -> None:
+        self.assertTrue(self.result_json("validate", "--static-only")["valid"])
+        cases = (
+            ({"node_budget_overrun": [1]}, "policies.node_budget_overrun must be a mapping"),
+            (
+                {
+                    "node_budget_overrun": {
+                        "max_extra_worker_rounds": -1,
+                        "max_extra_frontier_calls": 0,
+                    }
+                },
+                "policies.node_budget_overrun.max_extra_worker_rounds must be an integer >= 0",
+            ),
+            (
+                {"node_budget_overrun": {"max_extra_worker_rounds": 1}},
+                "policies.node_budget_overrun.max_extra_frontier_calls must be an integer >= 0",
+            ),
+            (
+                {
+                    "node_budget_overrun": {
+                        "max_extra_worker_rounds": 1,
+                        "max_extra_frontier_calls": 0,
+                        "max_extra_cost": 5,
+                    }
+                },
+                "policies.node_budget_overrun has unknown keys: max_extra_cost",
+            ),
+            ({"contract_amendment": "yes"}, "policies.contract_amendment must be one of"),
+        )
+        for policies, expected_error in cases:
+            with self.subTest(policies=policies):
+                self._write_fixture()
+                self._set_policies(**policies)
+                result = self.run_cli("validate", "--static-only", expected=1)
+                self.assertIn(expected_error, json.loads(result.stdout)["error"])
+        self._write_fixture()
+        self._set_policies(
+            node_budget_overrun={"max_extra_worker_rounds": 0, "max_extra_frontier_calls": 2},
+            contract_amendment="in_place",
+        )
+        self.assertTrue(self.result_json("validate", "--static-only")["valid"])
+
+    def test_node_overrun_stays_hard_and_unrecorded_without_policy(self) -> None:
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        result = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "over node rounds without the soft policy",
+            "--additional-worker-rounds",
+            "2",
+            expected=1,
+        )
+        self.assertIn(
+            "node worker rounds budget exceeded: 3 > 2", json.loads(result.stdout)["error"]
+        )
+        self._submit_build()
+        self._review_build()
+        self.assertFalse(
+            any("budget_overrun" in event["metadata"] for event in self._events())
+        )
+        status = (self.root / "PROJECT-STATUS.md").read_text(encoding="utf-8")
+        self.assertNotIn("节点预算软超支", status)
+
+    def test_soft_node_overrun_within_extra_is_allowed_and_recorded(self) -> None:
+        self._set_policies(
+            node_budget_overrun={"max_extra_worker_rounds": 1, "max_extra_frontier_calls": 1}
+        )
+        self._init()
+        self._start_build()
+        self.assertNotIn(
+            "节点预算软超支", (self.root / "PROJECT-STATUS.md").read_text(encoding="utf-8")
+        )
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop("soft overrun requested")
+        beyond_rounds = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "beyond the soft allowance",
+            "--additional-worker-rounds",
+            "3",
+            expected=1,
+        )
+        self.assertIn(
+            "node worker rounds budget exceeded: 4 > 2",
+            json.loads(beyond_rounds.stdout)["error"],
+        )
+        beyond_calls = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "beyond the soft frontier allowance",
+            "--additional-frontier-calls",
+            "2",
+            expected=1,
+        )
+        self.assertIn(
+            "node frontier calls budget exceeded: 2 > 0",
+            json.loads(beyond_calls.stdout)["error"],
+        )
+        within = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "within the soft allowance",
+            "--additional-worker-rounds",
+            "2",
+            "--additional-frontier-calls",
+            "1",
+        )
+        self.assertEqual(json.loads(within.stdout)["result"]["state"], "submitted")
+        expected_overrun = [
+            "node worker rounds 3 > 2 (soft, within +1)",
+            "node frontier calls 1 > 0 (soft, within +1)",
+        ]
+        for warning in expected_overrun:
+            self.assertIn(f"warning: {warning}", within.stderr)
+        submitted = self._latest_event("node_submitted", "build")
+        self.assertEqual(submitted["metadata"]["budget_overrun"], expected_overrun)
+        status = (self.root / "PROJECT-STATUS.md").read_text(encoding="utf-8")
+        self.assertIn("## 节点预算软超支", status)
+        self.assertIn("| build | submitted | 3/2 | 1/0 |", status)
+
+        self._review_build()
+        accepted = self._latest_event("node_accepted", "build")
+        self.assertEqual(accepted["metadata"]["budget_overrun"], expected_overrun)
+        self.assertTrue(self.result_json("validate")["valid"])
+
+    def test_soft_node_overrun_never_softens_project_budget(self) -> None:
+        self._set_policies(
+            node_budget_overrun={"max_extra_worker_rounds": 10, "max_extra_frontier_calls": 0}
+        )
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        result = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "node allowance cannot exceed the project budget",
+            "--additional-worker-rounds",
+            "5",
+            expected=1,
+        )
+        error = json.loads(result.stdout)["error"]
+        self.assertIn("project worker rounds budget exceeded: 6 > 5", error)
+        self.assertNotIn("node worker rounds budget exceeded", error)
+
+    def test_soft_node_overrun_is_recorded_on_start_and_metadata_is_validated(self) -> None:
+        graph = self._load_graph()
+        graph["nodes"][0]["budget"]["max_worker_rounds"] = 1
+        graph["policies"]["node_budget_overrun"] = {
+            "max_extra_worker_rounds": 1,
+            "max_extra_frontier_calls": 0,
+        }
+        self._save_graph(graph)
+        self._init()
+        self._start_build()
+        self._submit_build()
+        self._review_build("rework")
+        restarted = self.run_cli("start", "build", "--actor", "worker-a", "--model", "glm")
+        self.assertIn(
+            "warning: node worker rounds 2 > 1 (soft, within +1)", restarted.stderr
+        )
+        start = self._latest_event("node_started", "build")
+        self.assertEqual(start["attempt"], 2)
+        self.assertEqual(
+            start["metadata"]["budget_overrun"],
+            ["node worker rounds 2 > 1 (soft, within +1)"],
+        )
+        self.assertTrue(self.result_json("validate")["valid"])
+
+        for malformed in ([], None):
+            with self.subTest(budget_overrun=malformed):
+                events = self._events()
+                events[-1]["metadata"]["budget_overrun"] = malformed
+                self._rewrite_ledger(events)
+                result = self.run_cli("validate", expected=1)
+                self.assertIn(
+                    "metadata.budget_overrun must be a non-empty list of strings",
+                    json.loads(result.stdout)["error"],
+                )
+
+    def test_budget_overrun_metadata_is_opaque_without_policy(self) -> None:
+        """A ledger the controller accepted before the policy existed stays valid."""
+        self._init()
+        self._start_build()
+        events = self._events()
+        events[-1]["metadata"]["budget_overrun"] = None
+        events[-2]["metadata"]["budget_overrun"] = []
+        self._rewrite_ledger(events)
+        self.assertTrue(self.result_json("validate")["valid"])
+        chain = self.result_json("verify-chain")
+        self.assertTrue(chain["chain_ok"] and chain["spec_ok"], chain)
+
+    def test_amend_rebinds_running_attempt_through_submit_review_and_verify_chain(
+        self,
+    ) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        self._start_build()
+        start_hash = self._latest_event("node_started", "build")["metadata"][
+            "node_spec_sha256"
+        ]
+        node = self._revise_build_and_init(self._add_build_criterion)
+        amended_hash = self._canonical_sha256(node)
+        self.assertNotEqual(start_hash, amended_hash)
+
+        # Enabling the policy does not let a silent spec change through.
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        unamended = self.run_cli(
+            "submit", "build", "--actor", "worker-a", "--summary", "stale contract", expected=1
+        )
+        self.assertIn(
+            "node contract changed after start; block/resume and start a new attempt",
+            json.loads(unamended.stdout)["error"],
+        )
+
+        amended = json.loads(self._amend_build().stdout)["result"]
+        self.assertEqual(amended["state"], "running")
+        event = self._latest_event("node_contract_amended", "build")
+        self.assertEqual((event["from_status"], event["to_status"]), ("running", "running"))
+        self.assertEqual(event["attempt"], 1)
+        self.assertEqual(event["graph_revision"], 2)
+        self.assertEqual(
+            event["metadata"],
+            {
+                "from_node_spec_sha256": start_hash,
+                "to_node_spec_sha256": amended_hash,
+                "owner_quote": "可以，按新验收标准继续这一轮",
+                "graph_revision": 2,
+            },
+        )
+        self.assertTrue(all(value == 0 for value in event["usage"].values()))
+        again = self._amend_build(expected=1)
+        self.assertIn(
+            "unchanged since start or the last amendment", json.loads(again.stdout)["error"]
+        )
+
+        submitted = self._submit_build()
+        manifest = json.loads((self.root / submitted["manifest"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["node_spec_sha256"], amended_hash)
+        self.assertEqual(manifest["attempt"], 1)
+        self.assertEqual(self._review_build()["state"], "accepted")
+        chain = self.result_json("verify-chain")
+        self.assertTrue(chain["chain_ok"], chain)
+        self.assertTrue(chain["spec_ok"], chain)
+        self.assertTrue(self.result_json("validate")["valid"])
+        self.assertIn(
+            "owner-approved criterion added while running",
+            self.result_json("brief", "build"),
+        )
+
+        # Turning the switch off later keeps past amendments valid history.
+        graph = self._load_graph()
+        del graph["policies"]["contract_amendment"]
+        graph["graph_revision"] += 1
+        self._save_graph(graph)
+        self._init()
+        self.assertTrue(self.result_json("validate")["valid"])
+        self.assertTrue(self.result_json("verify-chain")["spec_ok"])
+
+    def test_amend_is_refused_and_spec_change_rejected_when_policy_is_off(self) -> None:
+        self._init()
+        self._start_build()
+        self._revise_build_and_init(self._add_build_criterion)
+        refused = self._amend_build(expected=1)
+        self.assertIn(
+            "in-place contract amendment is disabled", json.loads(refused.stdout)["error"]
+        )
+        self.assertFalse(
+            any(event["event_type"] == "node_contract_amended" for event in self._events())
+        )
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        result = self.run_cli(
+            "submit", "build", "--actor", "worker-a", "--summary", "stale contract", expected=1
+        )
+        self.assertIn(
+            "node contract changed after start; block/resume and start a new attempt",
+            json.loads(result.stdout)["error"],
+        )
+
+    def test_amend_preconditions_are_enforced(self) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        not_running = self._amend_build(expected=1)
+        self.assertIn("is ready, not running", json.loads(not_running.stdout)["error"])
+
+        self._start_build()
+        unchanged = self._amend_build(expected=1)
+        self.assertIn("nothing to amend", json.loads(unchanged.stdout)["error"])
+
+        graph = self._load_graph()
+        self._add_build_criterion(graph["nodes"][0])
+        graph["graph_revision"] = 2
+        self._save_graph(graph)
+        unvalidated = self._amend_build(expected=1)
+        self.assertIn(
+            "current graph revision/hash is not validated",
+            json.loads(unvalidated.stdout)["error"],
+        )
+        self._init()
+
+        blank_quote = self._amend_build("   ", expected=1)
+        self.assertIn("--owner-quote must record", json.loads(blank_quote.stdout)["error"])
+        self_actor = self.run_cli(
+            "amend",
+            "build",
+            "--actor",
+            "worker-a",
+            "--owner-quote",
+            "approved",
+            "--reason",
+            "executor tries to amend itself",
+            expected=1,
+        )
+        self.assertIn(
+            "running executor cannot amend its own contract",
+            json.loads(self_actor.stdout)["error"],
+        )
+        executor_role = self.run_cli(
+            "amend",
+            "build",
+            "--actor",
+            "someone-else",
+            "--role",
+            "executor",
+            "--owner-quote",
+            "approved",
+            "--reason",
+            "recorded under the executor role",
+            expected=1,
+        )
+        self.assertIn("is the executor role", json.loads(executor_role.stdout)["error"])
+        missing_quote = self.run_cli(
+            "amend", "build", "--actor", "planner", "--reason", "no quote", expected=2
+        )
+        self.assertIn("--owner-quote", missing_quote.stderr)
+
+        def change_owner(node: dict) -> None:
+            node["owner_role"] = "lead_executor"
+
+        self._revise_build_and_init(change_owner)
+        role_change = self._amend_build(expected=1)
+        self.assertIn(
+            "does not match running executor role", json.loads(role_change.stdout)["error"]
+        )
+
+        def raise_route(node: dict) -> None:
+            node["owner_role"] = "executor"
+            node["route_class"] = "frontier"
+            node["review_policy"]["route_class"] = "frontier"
+
+        self._revise_build_and_init(raise_route)
+        route_change = self._amend_build(expected=1)
+        self.assertIn(
+            "does not satisfy amended route_class", json.loads(route_change.stdout)["error"]
+        )
+        self.assertFalse(
+            any(event["event_type"] == "node_contract_amended" for event in self._events())
+        )
+
+    def test_verify_chain_detects_tampered_amendment(self) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        self._start_build()
+        self._revise_build_and_init(self._add_build_criterion)
+        self._amend_build()
+        self._submit_build()
+        self.assertTrue(self.result_json("verify-chain")["spec_ok"])
+
+        control = self.root / "4.eval/control"
+        original_events = (control / "events.jsonl").read_bytes()
+        original_head = (control / "ledger-head.json").read_bytes()
+        index = next(
+            position
+            for position, event in enumerate(self._events())
+            if event["event_type"] == "node_contract_amended"
+        )
+
+        def set_metadata(field: str, value: object):
+            def mutate(event: dict) -> None:
+                event["metadata"][field] = value
+
+            return mutate
+
+        def same_as_from(event: dict) -> None:
+            event["metadata"]["to_node_spec_sha256"] = event["metadata"][
+                "from_node_spec_sha256"
+            ]
+
+        def consume_budget(event: dict) -> None:
+            event["usage"]["worker_rounds"] = 1
+
+        def executor_as_amender(event: dict) -> None:
+            event["actor"]["id"] = "worker-a"
+
+        cases = (
+            (executor_as_amender, "amendment actor equals the attempt's executor"),
+            (
+                set_metadata("to_node_spec_sha256", "f" * 64),
+                "manifest node spec differs from amended contract",
+            ),
+            (
+                set_metadata("to_node_spec_sha256", "not-a-hash"),
+                "must be a lowercase SHA-256",
+            ),
+            (same_as_from, "amendment does not change the node contract"),
+            (
+                set_metadata("from_node_spec_sha256", "0" * 64),
+                "from_node_spec_sha256 does not match",
+            ),
+            (set_metadata("owner_quote", " "), "amendment owner_quote is required"),
+            (set_metadata("graph_revision", 1), "amendment graph_revision mismatch"),
+            (consume_budget, "amendment must not consume budget"),
+        )
+        for mutate, expected_error in cases:
+            with self.subTest(expected_error=expected_error):
+                events = self._events()
+                mutate(events[index])
+                self._rewrite_ledger(events)
+                result = json.loads(self.run_cli("verify-chain", expected=2).stdout)["result"]
+                self.assertTrue(result["chain_ok"], result)
+                self.assertFalse(result["spec_ok"])
+                self.assertTrue(
+                    any(expected_error in error for error in result["spec_errors"]),
+                    result["spec_errors"],
+                )
+                (control / "events.jsonl").write_bytes(original_events)
+                (control / "ledger-head.json").write_bytes(original_head)
+        self.assertTrue(self.result_json("verify-chain")["spec_ok"])
+
+    def test_null_policies_mean_off(self) -> None:
+        self._set_policies(node_budget_overrun=None, contract_amendment=None)
+        self.assertTrue(self.result_json("validate", "--static-only")["valid"])
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        over = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "null policy stays hard",
+            "--additional-worker-rounds",
+            "2",
+            expected=1,
+        )
+        self.assertIn(
+            "node worker rounds budget exceeded: 3 > 2", json.loads(over.stdout)["error"]
+        )
+        self._revise_build_and_init(self._add_build_criterion)
+        refused = self._amend_build(expected=1)
+        self.assertIn(
+            "in-place contract amendment is disabled", json.loads(refused.stdout)["error"]
+        )
+
+    def test_resume_records_soft_budget_overrun(self) -> None:
+        graph = self._load_graph()
+        graph["nodes"][0]["budget"]["max_worker_rounds"] = 1
+        graph["policies"]["node_budget_overrun"] = {
+            "max_extra_worker_rounds": 1,
+            "max_extra_frontier_calls": 0,
+        }
+        self._save_graph(graph)
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop()
+        self.result_json(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "one extra round",
+            "--additional-worker-rounds",
+            "1",
+        )
+        self.result_json(
+            "block",
+            "build",
+            "--actor",
+            "planner",
+            "--reason",
+            "waiting for owner input",
+            "--required-action",
+            "owner answers",
+        )
+        resumed = self.run_cli(
+            "resume", "build", "--actor", "planner", "--reason", "owner answered"
+        )
+        self.assertIn(
+            "warning: node worker rounds 2 > 1 (soft, within +1)", resumed.stderr
+        )
+        event = self._latest_event("node_resumed", "build")
+        self.assertEqual(
+            event["metadata"]["budget_overrun"],
+            ["node worker rounds 2 > 1 (soft, within +1)"],
+        )
+        self.assertTrue(self.result_json("validate")["valid"])
+
+    def test_repeated_amendments_do_not_collide_and_latest_wins(self) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        self._start_build()
+        hash_a = self._latest_event("node_started", "build")["metadata"]["node_spec_sha256"]
+
+        def drop_criterion(node: dict) -> None:
+            node["verification"]["acceptance_criteria"].pop()
+
+        node_b = self._revise_build_and_init(self._add_build_criterion)
+        self._amend_build()
+        self._revise_build_and_init(drop_criterion)
+        self._amend_build()
+        self._revise_build_and_init(self._add_build_criterion)
+        third = json.loads(self._amend_build().stdout)["result"]
+        self.assertTrue(third["created"])
+        hash_b = self._canonical_sha256(node_b)
+        amendments = [
+            event["metadata"]
+            for event in self._events()
+            if event["event_type"] == "node_contract_amended"
+        ]
+        self.assertEqual(
+            [(item["from_node_spec_sha256"], item["to_node_spec_sha256"]) for item in amendments],
+            [(hash_a, hash_b), (hash_b, hash_a), (hash_a, hash_b)],
+        )
+        submitted = self._submit_build()
+        manifest = json.loads((self.root / submitted["manifest"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["node_spec_sha256"], hash_b)
+        self.assertTrue(self.result_json("validate")["valid"])
+
+        # Each amendment must come from a newer revision than the previous one.
+        events = self._events()
+        third_index = max(
+            index
+            for index, event in enumerate(events)
+            if event["event_type"] == "node_contract_amended"
+        )
+        revision_3 = next(
+            event
+            for event in events
+            if event["event_type"] == "graph_validated" and event["graph_revision"] == 3
+        )
+        events[third_index]["graph_revision"] = 3
+        events[third_index]["graph_sha256"] = revision_3["graph_sha256"]
+        events[third_index]["metadata"]["graph_revision"] = 3
+        self._rewrite_ledger(events)
+        result = json.loads(self.run_cli("verify-chain", expected=2).stdout)["result"]
+        self.assertTrue(
+            any(
+                "must be greater than the attempt's start or previous amendment revision"
+                in error
+                for error in result["spec_errors"]
+            ),
+            result["spec_errors"],
+        )
+
+    def test_validate_rejects_amendment_written_while_policy_off(self) -> None:
+        self._init()
+        self._start_build()
+        start_hash = self._latest_event("node_started", "build")["metadata"][
+            "node_spec_sha256"
+        ]
+        node = self._revise_build_and_init(self._add_build_criterion)
+        events = self._events()
+        template = events[-1]
+        self.assertEqual(template["event_type"], "graph_validated")
+        seq = len(events) + 1
+        forged = {
+            **template,
+            "seq": seq,
+            "event_id": f"evt_{seq:06d}_deadbeef",
+            "idempotency_key": "forged-amendment",
+            "event_type": "node_contract_amended",
+            "node_id": "build",
+            "attempt": 1,
+            "from_status": "running",
+            "to_status": "running",
+            "actor": {"id": "planner", "role": "planner", "route_class": None, "model": None},
+            "reason": "written while the policy is off",
+            "evidence_refs": [],
+            "usage": {key: 0 for key in template["usage"]},
+            "metadata": {
+                "from_node_spec_sha256": start_hash,
+                "to_node_spec_sha256": self._canonical_sha256(node),
+                "owner_quote": "ok",
+                "graph_revision": template["graph_revision"],
+            },
+        }
+        self._rewrite_ledger([*events, forged])
+        result = self.run_cli("validate", expected=1)
+        self.assertIn(
+            "amendment recorded at the current graph revision while "
+            "policies.contract_amendment is off",
+            json.loads(result.stdout)["error"],
+        )
+
+    def test_validate_rejects_amendment_for_stale_attempt_or_non_running_node(self) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        self._start_build()
+        self._submit_build()
+        self._review_build("rework")
+        self._start_build()
+        self._revise_build_and_init(self._add_build_criterion)
+        self._amend_build()
+        self.assertTrue(self.result_json("validate")["valid"])
+        control = self.root / "4.eval/control"
+        original_events = (control / "events.jsonl").read_bytes()
+        original_head = (control / "ledger-head.json").read_bytes()
+
+        events = self._events()
+        events[-1]["attempt"] = 1
+        self._rewrite_ledger(events)
+        stale = self.run_cli("validate", expected=1)
+        self.assertIn(
+            "amendment attempt is not the node's latest started attempt",
+            json.loads(stale.stdout)["error"],
+        )
+        (control / "events.jsonl").write_bytes(original_events)
+        (control / "ledger-head.json").write_bytes(original_head)
+
+        # Move the amendment before the second start: the node is in rework.
+        events = self._events()
+        amendment = events.pop()
+        restart = next(
+            index
+            for index, event in enumerate(events)
+            if event["event_type"] == "node_started" and event["attempt"] == 2
+        )
+        events.insert(restart, amendment)
+        for seq, event in enumerate(events, start=1):
+            event["seq"] = seq
+        self._rewrite_ledger(events)
+        not_running = self.run_cli("validate", expected=1)
+        self.assertIn(
+            "node_contract_amended cannot start from rework",
+            json.loads(not_running.stdout)["error"],
+        )
+
+    def test_amendment_validation_mirrors_command_preconditions(self) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        self._start_build()
+        self._revise_build_and_init(self._add_build_criterion)
+        self._amend_build()
+        self.assertTrue(self.result_json("verify-chain")["spec_ok"])
+        control = self.root / "4.eval/control"
+        original_events = (control / "events.jsonl").read_bytes()
+        original_head = (control / "ledger-head.json").read_bytes()
+        start = self._latest_event("node_started", "build")
+
+        def executor_role(event: dict) -> None:
+            event["actor"]["role"] = "executor"
+
+        def start_revision(event: dict) -> None:
+            event["graph_revision"] = start["graph_revision"]
+            event["graph_sha256"] = start["graph_sha256"]
+            event["metadata"]["graph_revision"] = start["graph_revision"]
+
+        def unknown_contract(event: dict) -> None:
+            event["metadata"]["to_node_spec_sha256"] = "f" * 64
+
+        def unvalidated_graph(event: dict) -> None:
+            event["graph_sha256"] = "a" * 64
+
+        cases = (
+            (executor_role, "amendment actor role is the executor role"),
+            (
+                start_revision,
+                "must be greater than the attempt's start or previous amendment revision",
+            ),
+            (
+                unknown_contract,
+                "does not match the node spec at the current graph revision",
+            ),
+            (unvalidated_graph, "amendment graph revision/hash has no prior graph_validated"),
+        )
+        for mutate, expected_error in cases:
+            with self.subTest(expected_error=expected_error):
+                events = self._events()
+                mutate(events[-1])
+                self._rewrite_ledger(events)
+                result = json.loads(self.run_cli("verify-chain", expected=2).stdout)["result"]
+                self.assertTrue(
+                    any(expected_error in error for error in result["spec_errors"]),
+                    result["spec_errors"],
+                )
+                (control / "events.jsonl").write_bytes(original_events)
+                (control / "ledger-head.json").write_bytes(original_head)
+        self.assertTrue(self.result_json("verify-chain")["spec_ok"])
+
+    def test_amend_command_is_invisible_unless_invoked(self) -> None:
+        import contextlib
+        import importlib.util
+        import io
+        import os
+        import re
+
+        environment = {**os.environ, "COLUMNS": "80"}
+
+        def cli(*arguments: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, str(PROJECTCTL), *arguments],
+                text=True,
+                capture_output=True,
+                check=False,
+                env=environment,
+            )
+
+        spec = importlib.util.spec_from_file_location("projectctl_under_test", PROJECTCTL)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        def without_amend(text: str) -> str:
+            # Expectation = the parser with amend registered, minus amend.
+            text = text.replace(",amend}", "}")
+            text = re.sub(r", '?amend'?\)", ")", text)
+            return re.sub(r"\n    amend .*(?:\n {10,}.*)*", "", text)
+
+        previous_columns = os.environ.get("COLUMNS")
+        os.environ["COLUMNS"] = "80"
+        try:
+            with_amend = module.build_parser(["amend"])
+            with_amend.prog = PROJECTCTL.name
+            expected_help = without_amend(with_amend.format_help())
+            captured = io.StringIO()
+            with contextlib.redirect_stderr(captured), self.assertRaises(SystemExit):
+                with_amend.parse_args(["bogus"])
+            expected_invalid = without_amend(captured.getvalue())
+        finally:
+            if previous_columns is None:
+                os.environ.pop("COLUMNS", None)
+            else:
+                os.environ["COLUMNS"] = previous_columns
+
+        help_result = cli("--help")
+        self.assertEqual(help_result.returncode, 0)
+        self.assertNotIn("amend", help_result.stdout)
+        self.assertEqual(help_result.stdout, expected_help)
+        invalid = cli("--project", str(self.root), "--format", "json", "bogus")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertNotIn("amend", invalid.stderr)
+        self.assertEqual(invalid.stderr, expected_invalid)
+        usage = cli()
+        self.assertEqual(usage.returncode, 2)
+        self.assertNotIn("amend", usage.stderr)
+
+        amend_help = cli("--proj", str(self.root), "amend", "--help")
+        self.assertEqual(amend_help.returncode, 0, amend_help.stderr)
+        self.assertIn("--owner-quote OWNER_QUOTE", amend_help.stdout)
 
 
 if __name__ == "__main__":

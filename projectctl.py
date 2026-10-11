@@ -57,8 +57,16 @@ PLACEHOLDER_PATTERNS = (
     re.compile(r"\bYYYY-MM-DD\b"),
     re.compile(r"\bTODO\b", re.IGNORECASE),
     re.compile(r"\bTBD\b", re.IGNORECASE),
-    re.compile(r"待补"),
+    # 「待补项」是名词（指别处的待办清单），不是没填的槽位。
+    re.compile(r"待补(?!项)"),
 )
+
+# 代码块和行内代码里的尖括号是在描述格式，不是没填的空。
+# 例：`references/source-<hash>.md` 说的是文件名长什么样；
+#     `domains/<域>/<包>` 说的是路径模板。
+# 不剥掉这些，占位符检查会天天误报，然后就没人看了。
+CODE_FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
+INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
 CRITICAL_PROJECT_FILES = (
     "README.md",
     "AGENTS.md",
@@ -71,15 +79,20 @@ CRITICAL_PROJECT_FILES = (
 )
 TRANSITIONS = {
     "node_started": ({"ready", "rework"}, "running"),
+    "node_contract_amended": ({"running"}, "running"),
     "verification_failed": ({"running"}, "running"),
     "node_submitted": ({"running"}, "submitted"),
     "node_accepted": ({"submitted"}, "accepted"),
     "node_rework": ({"submitted"}, "rework"),
     "node_blocked": ({"ready", "running", "submitted", "rework"}, "blocked"),
-    "node_resumed": ({"blocked"}, "ready"),
+    "node_resumed": ({"blocked", "failed"}, "ready"),
     "node_failed": ({"running", "submitted"}, "failed"),
     "node_superseded": ({"planned", "ready", "blocked", "failed"}, "superseded"),
 }
+# Opt-in per-project policies. An absent key means the feature is off and the
+# controller behaves exactly as before the policy existed.
+NODE_BUDGET_OVERRUN_FIELDS = ("max_extra_worker_rounds", "max_extra_frontier_calls")
+CONTRACT_AMENDMENT_MODES = ("in_place",)
 
 
 class ProjectCtlError(RuntimeError):
@@ -437,6 +450,30 @@ def latest_start(events: list[dict[str, Any]], node_id: str) -> dict[str, Any] |
     return starts[-1] if starts else None
 
 
+def effective_node_spec_sha256(
+    events: list[dict[str, Any]], start_event: dict[str, Any]
+) -> Any:
+    """Node spec hash the attempt is currently bound to.
+
+    This is the start hash unless an owner-approved node_contract_amended event
+    for the same attempt rebound it; the latest amendment wins.
+    """
+    effective = start_event.get("metadata", {}).get("node_spec_sha256")
+    after_start = False
+    for event in events:
+        if event.get("event_id") == start_event.get("event_id"):
+            after_start = True
+            continue
+        if (
+            after_start
+            and event.get("event_type") == "node_contract_amended"
+            and event.get("node_id") == start_event.get("node_id")
+            and event.get("attempt") == start_event.get("attempt")
+        ):
+            effective = event.get("metadata", {}).get("to_node_spec_sha256")
+    return effective
+
+
 def attempt_count(events: list[dict[str, Any]], node_id: str) -> int:
     return sum(
         1
@@ -445,12 +482,27 @@ def attempt_count(events: list[dict[str, Any]], node_id: str) -> int:
     )
 
 
+REVIEWER_ROLES = frozenset({"reviewer"})
+
+
+def event_actor_role(event: dict[str, Any]) -> str:
+    actor = event.get("actor")
+    if isinstance(actor, dict) and actor.get("role"):
+        return str(actor["role"])
+    return "executor"
+
+
 def accumulated_usage(
-    events: list[dict[str, Any]], node_id: str | None = None
+    events: list[dict[str, Any]],
+    node_id: str | None = None,
+    *,
+    exclude_roles: frozenset[str] | None = None,
 ) -> dict[str, int | float]:
     total: dict[str, int | float] = event_usage()
     for event in events:
         if node_id is not None and event.get("node_id") != node_id:
+            continue
+        if exclude_roles is not None and event_actor_role(event) in exclude_roles:
             continue
         usage = event.get("usage", {})
         if not isinstance(usage, dict):
@@ -472,6 +524,28 @@ def route_meets(actual: str, required: str) -> bool:
 
 def node_spec_sha256(node: dict[str, Any]) -> str:
     return sha256_bytes(canonical_json(node))
+
+
+def node_budget_overrun_policy(graph: dict[str, Any]) -> dict[str, int] | None:
+    """Soft node-budget allowance, or None when the project has not opted in."""
+    policies = graph.get("policies")
+    if not isinstance(policies, dict):
+        return None
+    # An explicit null is the same as an absent key: feature off.
+    configured = policies.get("node_budget_overrun")
+    if not isinstance(configured, dict):
+        return None
+    allowance: dict[str, int] = {}
+    for field in NODE_BUDGET_OVERRUN_FIELDS:
+        value = configured.get(field, 0)
+        valid = isinstance(value, int) and not isinstance(value, bool) and value >= 0
+        allowance[field] = value if valid else 0
+    return allowance
+
+
+def contract_amendment_enabled(graph: dict[str, Any]) -> bool:
+    policies = graph.get("policies")
+    return isinstance(policies, dict) and policies.get("contract_amendment") == "in_place"
 
 
 def check_positive_integer(value: Any, label: str, errors: list[str], *, allow_zero: bool = False) -> None:
@@ -510,8 +584,9 @@ def placeholder_hits(path: Path) -> list[str]:
     # project content outside fenced examples is an admission gate.
     text = re.sub(r"`{3,}.*?`{3,}", "", text, flags=re.DOTALL)
     hits: list[str] = []
+    scannable = INLINE_CODE_RE.sub(" ", CODE_FENCE_RE.sub(" ", text))
     for pattern in PLACEHOLDER_PATTERNS:
-        match = pattern.search(text)
+        match = pattern.search(scannable)
         if match:
             hits.append(match.group(0))
     return hits
@@ -629,6 +704,32 @@ def validate_graph_static(root: Path, graph: dict[str, Any]) -> list[str]:
         "policies.project_budget.max_elapsed_hours",
         errors,
     )
+    # Opt-in policies: an absent key or an explicit null means "off".
+    if policies.get("node_budget_overrun") is not None:
+        overrun = policies["node_budget_overrun"]
+        if not isinstance(overrun, dict):
+            errors.append("policies.node_budget_overrun must be a mapping")
+        else:
+            for field in NODE_BUDGET_OVERRUN_FIELDS:
+                check_positive_integer(
+                    overrun.get(field),
+                    f"policies.node_budget_overrun.{field}",
+                    errors,
+                    allow_zero=True,
+                )
+            unknown = sorted(str(key) for key in overrun if key not in NODE_BUDGET_OVERRUN_FIELDS)
+            if unknown:
+                errors.append(
+                    "policies.node_budget_overrun has unknown keys: " + ", ".join(unknown)
+                )
+    if (
+        policies.get("contract_amendment") is not None
+        and policies["contract_amendment"] not in CONTRACT_AMENDMENT_MODES
+    ):
+        errors.append(
+            f"policies.contract_amendment must be one of {CONTRACT_AMENDMENT_MODES} "
+            "or absent/null"
+        )
 
     nodes = graph.get("nodes")
     if not isinstance(nodes, list) or not nodes:
@@ -942,6 +1043,7 @@ def validate_event_envelope(
     seen_ids: set[str] = set()
     seen_keys: set[str] = set()
     validated_pairs: set[tuple[int, str]] = set()
+    overrun_policy_enabled = node_budget_overrun_policy(graph) is not None
     previous_hash = "0" * 64
     previous_revision = 0
     for index, event in enumerate(events, start=1):
@@ -1001,6 +1103,16 @@ def validate_event_envelope(
             errors.append(f"{label}: evidence_refs must be a list of strings")
         if not isinstance(event.get("metadata"), dict):
             errors.append(f"{label}: metadata must be a mapping")
+        elif overrun_policy_enabled and "budget_overrun" in event["metadata"]:
+            # Only checked for projects that opted in; elsewhere the key is
+            # opaque metadata exactly as before the policy existed.
+            overrun = event["metadata"]["budget_overrun"]
+            if not isinstance(overrun, list) or not overrun or not all(
+                isinstance(item, str) and item for item in overrun
+            ):
+                errors.append(
+                    f"{label}: metadata.budget_overrun must be a non-empty list of strings"
+                )
         if event.get("prev_event_sha256") != previous_hash:
             errors.append(f"{label}: prev_event_sha256 chain mismatch")
         claimed_event_hash = event.get("event_sha256")
@@ -1159,14 +1271,109 @@ def validate_evidence(
     errors: list[str] = []
     node_map = nodes_by_id(graph)
     starts: dict[tuple[str, int], dict[str, Any]] = {}
+    latest_attempts: dict[Any, Any] = {}
+    # Attempts whose contract was rebound in place: key -> latest to-hash.
+    amended_specs: dict[tuple[str, int], Any] = {}
+    amended_revisions: dict[tuple[str, int], Any] = {}
+    validated_graphs: set[tuple[Any, Any]] = set()
     submitted_manifests: dict[tuple[str, int], dict[str, Any]] = {}
+    amendment_enabled = contract_amendment_enabled(graph)
     for event in events:
         event_type = event.get("event_type")
         node_id = event.get("node_id")
         attempt = event.get("attempt")
         key = (node_id, attempt)
+        if event_type == "graph_validated":
+            validated_graphs.add((event.get("graph_revision"), event.get("graph_sha256")))
+        if event_type == "node_contract_amended":
+            # Amendments from earlier graph revisions stay valid after the
+            # policy is switched off (that switch needs a revision bump). One
+            # stamped with the current revision while the policy is off cannot
+            # have been written legitimately. Running-state is enforced by
+            # replay_states via TRANSITIONS.
+            label = f"event {event.get('event_id')}"
+            metadata = event.get("metadata", {})
+            if not amendment_enabled and event.get("graph_revision") == graph.get(
+                "graph_revision"
+            ):
+                errors.append(
+                    f"{label}: amendment recorded at the current graph revision "
+                    "while policies.contract_amendment is off"
+                )
+            start = starts.get(key)
+            if start is None:
+                errors.append(f"{label}: amendment has no matching node_started")
+                continue
+            if latest_attempts.get(node_id) != attempt:
+                errors.append(
+                    f"{label}: amendment attempt is not the node's latest started attempt"
+                )
+            if event.get("actor", {}).get("id") == start.get("actor", {}).get("id"):
+                errors.append(
+                    f"{label}: amendment actor equals the attempt's executor"
+                )
+            # Mirror the amend command's preconditions so a hand-written event
+            # cannot claim what the command would have refused.
+            amender_role = event.get("actor", {}).get("role")
+            current_node = node_map.get(node_id)
+            if amender_role == start.get("actor", {}).get("role") or (
+                current_node is not None and amender_role == current_node.get("owner_role")
+            ):
+                errors.append(f"{label}: amendment actor role is the executor role")
+            revision = event.get("graph_revision")
+            previous_revision = amended_revisions.get(key, start.get("graph_revision"))
+            if (
+                not isinstance(revision, int)
+                or not isinstance(previous_revision, int)
+                or revision <= previous_revision
+            ):
+                errors.append(
+                    f"{label}: amendment graph_revision must be greater than the "
+                    "attempt's start or previous amendment revision"
+                )
+            if (revision, event.get("graph_sha256")) not in validated_graphs:
+                errors.append(
+                    f"{label}: amendment graph revision/hash has no prior graph_validated"
+                )
+            from_hash = metadata.get("from_node_spec_sha256")
+            to_hash = metadata.get("to_node_spec_sha256")
+            expected_from = amended_specs.get(
+                key, start.get("metadata", {}).get("node_spec_sha256")
+            )
+            if from_hash != expected_from:
+                errors.append(
+                    f"{label}: amendment from_node_spec_sha256 does not match the "
+                    "attempt's effective contract"
+                )
+            if not isinstance(to_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", to_hash):
+                errors.append(
+                    f"{label}: amendment to_node_spec_sha256 must be a lowercase SHA-256"
+                )
+            elif to_hash == from_hash:
+                errors.append(f"{label}: amendment does not change the node contract")
+            elif (
+                revision == graph.get("graph_revision")
+                and current_node is not None
+                and to_hash != node_spec_sha256(current_node)
+            ):
+                errors.append(
+                    f"{label}: amendment to_node_spec_sha256 does not match the "
+                    "node spec at the current graph revision"
+                )
+            owner_quote = metadata.get("owner_quote")
+            if not isinstance(owner_quote, str) or not owner_quote.strip():
+                errors.append(f"{label}: amendment owner_quote is required")
+            if metadata.get("graph_revision") != event.get("graph_revision"):
+                errors.append(f"{label}: amendment graph_revision mismatch")
+            usage = event.get("usage")
+            if isinstance(usage, dict) and any(usage.get(field) for field in event_usage()):
+                errors.append(f"{label}: amendment must not consume budget")
+            amended_specs[key] = to_hash
+            amended_revisions[key] = revision
+            continue
         if event_type == "node_started":
             starts[key] = event
+            latest_attempts[node_id] = attempt
             metadata = event.get("metadata", {})
             spec_hash = metadata.get("node_spec_sha256")
             if not isinstance(spec_hash, str):
@@ -1229,7 +1436,13 @@ def validate_evidence(
                 errors.append(
                     f"event {event.get('event_id')}: manifest has no matching node_started"
                 )
-            if manifest.get("node_spec_sha256") != start_spec_hash:
+            if key in amended_specs:
+                if manifest.get("node_spec_sha256") != amended_specs[key]:
+                    errors.append(
+                        f"event {event.get('event_id')}: manifest node spec differs "
+                        "from amended contract"
+                    )
+            elif manifest.get("node_spec_sha256") != start_spec_hash:
                 errors.append(
                     f"event {event.get('event_id')}: manifest node spec differs from start"
                 )
@@ -1714,17 +1927,57 @@ def budget_errors(
     graph: dict[str, Any],
     node: dict[str, Any],
     events: list[dict[str, Any]],
+    **extras: Any,
+) -> list[str]:
+    """Hard budget errors only; see budget_check for soft overrun warnings."""
+    return budget_check(graph, node, events, **extras)[0]
+
+
+def budget_overrun_metadata(warnings: list[str]) -> dict[str, Any]:
+    """Event metadata recording soft node-budget overruns; empty when none."""
+    return {"budget_overrun": list(warnings)} if warnings else {}
+
+
+def report_budget_overrun(warnings: list[str]) -> None:
+    for warning in warnings:
+        print(f"warning: {warning}", file=sys.stderr)
+
+
+def budget_check(
+    graph: dict[str, Any],
+    node: dict[str, Any],
+    events: list[dict[str, Any]],
     *,
     extra_worker_rounds: int = 0,
     extra_frontier_calls: int = 0,
     extra_tokens: int = 0,
     extra_cost_cny: float = 0.0,
     extra_elapsed_seconds: float = 0.0,
-) -> list[str]:
+    extra_token_role: str = "executor",
+) -> tuple[list[str], list[str]]:
+    """Return (hard errors, soft node-budget overrun warnings).
+
+    Warnings are only produced when policies.node_budget_overrun is configured;
+    callers record them as metadata.budget_overrun on the event they append.
+    """
     errors: list[str] = []
+    overrun_warnings: list[str] = []
+    overrun_policy = node_budget_overrun_policy(graph)
+    # Only node-level round/call limits may be softened; project limits stay hard.
+    soft_extra = (
+        {
+            "node worker rounds": overrun_policy["max_extra_worker_rounds"],
+            "node frontier calls": overrun_policy["max_extra_frontier_calls"],
+        }
+        if overrun_policy is not None
+        else {}
+    )
     project_limit, node_limit = budget_limits(graph, node)
     project_used = accumulated_usage(events)
     node_used = accumulated_usage(events, node["id"])
+    node_executor_used = accumulated_usage(
+        events, node["id"], exclude_roles=REVIEWER_ROLES
+    )
     for label, used, limit in (
         (
             "project worker rounds",
@@ -1747,16 +2000,38 @@ def budget_errors(
             node_limit["max_frontier_calls"],
         ),
     ):
-        if used > limit:
+        if used <= limit:
+            continue
+        extra = soft_extra.get(label, 0)
+        if extra and used <= limit + extra:
+            overrun_warnings.append(f"{label} {used} > {limit} (soft, within +{extra})")
+        else:
             errors.append(f"{label} budget exceeded: {used} > {limit}")
-    if project_used["input_tokens"] + project_used["output_tokens"] + extra_tokens > project_limit[
-        "soft_token_budget"
-    ]:
-        errors.append("project soft token budget reached")
-    if node_used["input_tokens"] + node_used["output_tokens"] + extra_tokens > node_limit[
-        "soft_token_budget"
-    ]:
-        errors.append("node soft token budget reached")
+    extra_executor_tokens = extra_tokens if extra_token_role != "reviewer" else 0
+    project_tokens = (
+        int(project_used["input_tokens"])
+        + int(project_used["output_tokens"])
+        + extra_tokens
+    )
+    node_tokens = (
+        int(node_executor_used["input_tokens"])
+        + int(node_executor_used["output_tokens"])
+        + extra_executor_tokens
+    )
+    # soft_token_budget is advisory. Reviewer tokens are a separate pool and
+    # never consume the node's executor token budget (adr_011).
+    if project_tokens > project_limit["soft_token_budget"]:
+        print(
+            "warning: project soft token budget reached: "
+            f"{project_tokens} > {project_limit['soft_token_budget']}",
+            file=sys.stderr,
+        )
+    if node_tokens > node_limit["soft_token_budget"]:
+        print(
+            "warning: node soft token budget reached: "
+            f"{node_tokens} > {node_limit['soft_token_budget']}",
+            file=sys.stderr,
+        )
     for label, used, limit in (
         (
             "project cost",
@@ -1777,7 +2052,7 @@ def budget_errors(
         errors.append("project elapsed-time budget reached")
     if node_used["elapsed_seconds"] + extra_elapsed_seconds > node_elapsed_limit:
         errors.append("node elapsed-time budget reached")
-    return errors
+    return errors, overrun_warnings
 
 
 def project_health(states: dict[str, str]) -> str:
@@ -1789,6 +2064,37 @@ def project_health(states: dict[str, str]) -> str:
     if "rework" in values:
         return "at_risk"
     return "on_track"
+
+
+def node_overrun_status_lines(
+    graph: dict[str, Any], events: list[dict[str, Any]], states: dict[str, str]
+) -> list[str]:
+    """PROJECT-STATUS section for nodes past their node budget (soft overrun)."""
+    if node_budget_overrun_policy(graph) is None:
+        return []
+    rows: list[str] = []
+    for node in graph["nodes"]:
+        used = accumulated_usage(events, node["id"])
+        limit = node["budget"]
+        if (
+            used["worker_rounds"] > limit["max_worker_rounds"]
+            or used["frontier_calls"] > limit["max_frontier_calls"]
+        ):
+            rows.append(
+                f"| {node['id']} | {states[node['id']]} | "
+                f"{used['worker_rounds']}/{limit['max_worker_rounds']} | "
+                f"{used['frontier_calls']}/{limit['max_frontier_calls']} |"
+            )
+    if not rows:
+        return []
+    return [
+        "## 节点预算软超支",
+        "",
+        "| id | status | worker_rounds | frontier_calls |",
+        "|---|---|---:|---:|",
+        *rows,
+        "",
+    ]
 
 
 def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]]) -> str:
@@ -1906,6 +2212,11 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
             f"{token_used}/{project_budget['soft_token_budget']} | "
             f"{usage['cost_cny']}/{cost_display} |",
             "",
+        ]
+    )
+    lines.extend(node_overrun_status_lines(graph, events, states))
+    lines.extend(
+        [
             "## 最近事件",
             "",
             "| occurred_at | event_id | node | event | actor | evidence |",
@@ -2045,6 +2356,139 @@ def command_init(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         "graph_validation_event_id": validation_event["event_id"],
         "graph_validation_created": validation_created,
         "event_log": str(event_path.relative_to(root)),
+    }
+
+
+STALE_DEFAULT_DAYS = 7
+
+# 找「最近改动的工作文件」时跳过的目录：依赖、缓存、构建产物都不算人的改动。
+AUDIT_SKIP_DIRS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "__pycache__",
+    ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox",
+    "dist", "build", "target", ".next", ".cache",
+})
+
+# 这些文件是台账自己的产物，改动不代表项目有进展。
+AUDIT_SKIP_FILES = frozenset({"PROJECT-STATUS.md"})
+
+
+def parse_iso_utc(value: Any) -> datetime | None:
+    """把台账里的 occurred_at 解析成带时区的 datetime；解析不了返回 None。"""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def newest_work_file(root: Path) -> tuple[str | None, datetime | None]:
+    """项目里最近被改动的工作文件。
+
+    排除 4.eval/control/（台账自己）和 PROJECT-STATUS.md（台账生成物），
+    否则「文件比台账新」永远不成立，告警就永远不会响。
+    """
+    control = (root / "4.eval" / "control").resolve()
+    newest_path: Path | None = None
+    newest_mtime = 0.0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [name for name in dirnames if name not in AUDIT_SKIP_DIRS]
+        current = Path(dirpath).resolve()
+        if current == control or control in current.parents:
+            dirnames[:] = []
+            continue
+        for name in filenames:
+            if name in AUDIT_SKIP_FILES or name.startswith("."):
+                continue
+            path = Path(dirpath) / name
+            try:
+                mtime = path.lstat().st_mtime
+            except OSError:
+                continue
+            if mtime > newest_mtime:
+                newest_mtime = mtime
+                newest_path = path
+    if newest_path is None:
+        return None, None
+    try:
+        relative = str(newest_path.relative_to(root))
+    except ValueError:
+        relative = str(newest_path)
+    return relative, datetime.fromtimestamp(newest_mtime, tz=UTC)
+
+
+def command_verify_chain(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    """校验哈希链完整性，并检查台账是否已经跟不上文件改动。
+
+    与 `validate` 的区别：本命令永不抛异常，把问题装进返回值。
+    这样全仓扫描时一个坏项目不会中断整轮。
+    """
+    stale_days = getattr(args, "stale_days", STALE_DEFAULT_DAYS)
+    errors: list[str] = []
+    warnings: list[str] = []
+    events: list[dict[str, Any]] = []
+    project_id = root.name
+
+    # 链完整性和规格正确性是两回事，必须分开报。
+    # 混在一起的话，一个没填的占位符会被喊成「链损坏」，周检很快就没人信了。
+    chain_errors: list[str] = []
+    spec_errors: list[str] = []
+    try:
+        with project_lock(root):
+            graph = load_graph(root)
+            project_id = graph.get("project_id", root.name)
+            event_path, _ = control_paths(root, graph)
+            events = read_events(event_path)
+            current_graph_hash = graph_sha256(root)
+            chain_errors = [
+                *validate_event_envelope(graph, events, current_graph_hash),
+                *validate_ledger_head(event_path, graph, events),
+            ]
+            spec_errors = [
+                *validate_graph_static(root, graph),
+                *validate_evidence(root, graph, events),
+            ]
+    except (ProjectCtlError, OSError, ValueError, json.JSONDecodeError) as exc:
+        chain_errors.append(f"unreadable: {exc}")
+    errors = chain_errors + spec_errors
+
+    last_event_at = parse_iso_utc(events[-1].get("occurred_at")) if events else None
+    file_relative, file_at = newest_work_file(root)
+
+    stale = False
+    lag_days: float | None = None
+    if last_event_at is not None and file_at is not None:
+        lag_days = (file_at - last_event_at).total_seconds() / 86400.0
+        if lag_days > stale_days:
+            stale = True
+            warnings.append(
+                f"台账落后文件 {lag_days:.1f} 天（阈值 {stale_days}）："
+                f"最新改动 {file_relative}，台账末事件 {last_event_at.date()}"
+            )
+    elif not events:
+        warnings.append("台账为空：有 work-graph.yaml 但一条事件都没有")
+
+    return {
+        "project_id": project_id,
+        "chain_ok": not chain_errors,
+        "spec_ok": not spec_errors,
+        "events": len(events),
+        "chain_errors": chain_errors[:20],
+        "spec_errors": spec_errors[:20],
+        "errors": errors[:20],
+        "error_count": len(errors),
+        "last_event_at": last_event_at.isoformat() if last_event_at else None,
+        "newest_file": file_relative,
+        "newest_file_at": file_at.isoformat() if file_at else None,
+        "lag_days": round(lag_days, 1) if lag_days is not None else None,
+        "stale": stale,
+        "warnings": warnings,
+        # main() 读这个字段决定退出码；给 CI 和周检用。
+        "audit_failed": bool(errors) or stale,
     }
 
 
@@ -2213,7 +2657,7 @@ def command_start(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                 f"max_parallel_nodes reached: {running_count}/{max_parallel}"
             )
         frontier_increment = int(actual_route == "frontier")
-        budget_problems = budget_errors(
+        budget_problems, budget_overrun = budget_check(
             graph,
             node,
             events,
@@ -2251,9 +2695,12 @@ def command_start(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                 metadata={
                     "node_spec_sha256": node_spec_sha256(node),
                     "loop_log_before": loop_log_state(root, node["id"]),
+                    **budget_overrun_metadata(budget_overrun),
                 },
             ),
         )
+        if created:
+            report_budget_overrun(budget_overrun)
         write_status(root, graph, events)
     return {
         "node_id": node["id"],
@@ -2353,7 +2800,9 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         start_event = latest_start(events, node["id"])
         if start_event is None:
             raise ProjectCtlError("running node has no start event")
-        if start_event.get("metadata", {}).get("node_spec_sha256") != captured_node_hash:
+        # The attempt is bound to its start contract, or to the latest
+        # owner-approved in-place amendment when the project allows those.
+        if effective_node_spec_sha256(events, start_event) != captured_node_hash:
             raise ProjectCtlError(
                 "node contract changed after start; block/resume and start a new attempt"
             )
@@ -2376,7 +2825,9 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                 f"{loop_after['path']}"
             )
         extra_tokens = args.input_tokens + args.output_tokens
-        budget_problems = budget_errors(
+        # Soft overrun warnings are recorded from the post-check below, which
+        # is the accounting that actually lands in the ledger.
+        budget_problems, _ = budget_check(
             graph,
             node,
             events,
@@ -2472,7 +2923,12 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             cost_cny=args.cost_cny,
             elapsed_seconds=total_elapsed_seconds,
         ),
-        "unresolved_items": args.unresolved,
+        # 空串不是未解决项。`--unresolved ''` 会让 manifest 得到 [""]，
+        # 而 accept 闸门只判列表真假，于是把一次实质通过的评审挡成 rework。
+        # 归一：去空白、丢空项；真有内容的未解决项仍照常阻断 accept。
+        "unresolved_items": [
+            item.strip() for item in args.unresolved if item and item.strip()
+        ],
         "budget_errors": [],
     }
     manifest_relative = (
@@ -2505,6 +2961,10 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         current_start = latest_start(events, node["id"])
         if current_start is None or current_start.get("event_id") != start_event_id:
             raise ProjectCtlError("node attempt changed during verification")
+        if effective_node_spec_sha256(events, current_start) != captured_node_hash:
+            raise ProjectCtlError(
+                "node contract changed during verification; evidence was not submitted"
+            )
         submission_number = (
             sum(
                 1
@@ -2515,7 +2975,7 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             )
             + 1
         )
-        post_check_budget_problems = budget_errors(
+        post_check_budget_problems, post_check_budget_overrun = budget_check(
             current_graph,
             current_node,
             events,
@@ -2570,9 +3030,12 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                     "manifest_path": manifest_relative,
                     "manifest_sha256": manifest["manifest_sha256"],
                     "node_spec_sha256": captured_node_hash,
+                    **budget_overrun_metadata(post_check_budget_overrun),
                 },
             ),
         )
+        if created:
+            report_budget_overrun(post_check_budget_overrun)
         write_status(root, current_graph, events)
     result = {
         "node_id": node["id"],
@@ -2670,7 +3133,7 @@ def command_review(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             )
         review_frontier_calls = int(args.route_class == "frontier")
         review_tokens = args.input_tokens + args.output_tokens
-        budget_problems = budget_errors(
+        budget_problems, budget_overrun = budget_check(
             graph,
             node,
             events,
@@ -2678,6 +3141,7 @@ def command_review(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             extra_tokens=review_tokens,
             extra_cost_cny=args.cost_cny,
             extra_elapsed_seconds=args.elapsed_seconds,
+            extra_token_role="reviewer",
         )
         if budget_problems:
             raise ProjectCtlError("; ".join(budget_problems))
@@ -2773,9 +3237,12 @@ def command_review(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                     "manifest_path": manifest_relative,
                     "manifest_sha256": manifest["manifest_sha256"],
                     "node_spec_sha256": manifest_node_spec_hash,
+                    **budget_overrun_metadata(budget_overrun),
                 },
             ),
         )
+        if created:
+            report_budget_overrun(budget_overrun)
         write_status(root, graph, events)
     return {
         "node_id": node["id"],
@@ -2874,11 +3341,14 @@ def command_resume(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         event_path, _ = control_paths(root, graph)
         events = read_events(event_path)
         states, _ = replay_states(graph, events)
-        if states[node["id"]] != "blocked":
-            raise ProjectCtlError(f"node {node['id']} is not blocked")
+        state = states[node["id"]]
+        if state not in TRANSITIONS["node_resumed"][0]:
+            raise ProjectCtlError(
+                f"node {node['id']} is {state}, not blocked or failed"
+            )
         if not all(states[dependency] == "accepted" for dependency in node["depends_on"]):
             raise ProjectCtlError("dependencies are not accepted")
-        budget_problems = budget_errors(graph, node, events)
+        budget_problems, budget_overrun = budget_check(graph, node, events)
         if budget_problems:
             raise ProjectCtlError("; ".join(budget_problems))
         attempt = attempt_count(events, node["id"]) or None
@@ -2908,11 +3378,14 @@ def command_resume(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                 model=None,
                 node_id=node["id"],
                 attempt=attempt,
-                from_status="blocked",
+                from_status=state,
                 to_status="ready",
                 reason=args.reason,
+                metadata=budget_overrun_metadata(budget_overrun),
             ),
         )
+        if created:
+            report_budget_overrun(budget_overrun)
         write_status(root, graph, events)
     return {
         "node_id": node["id"],
@@ -2997,7 +3470,160 @@ def command_fail(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     }
 
 
-def build_parser() -> argparse.ArgumentParser:
+def command_amend(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    """Rebind a running attempt to an owner-approved amended node contract.
+
+    Opt-in via policies.contract_amendment: in_place. The amended spec must
+    already be in a validated graph revision; this only records, with the
+    owner's words, that the running attempt now answers to it.
+    """
+    with project_lock(root):
+        graph, graph_hash = load_valid_graph_snapshot(root)
+        if not contract_amendment_enabled(graph):
+            raise ProjectCtlError(
+                "in-place contract amendment is disabled for this project; set "
+                "policies.contract_amendment: in_place or block/resume and start "
+                "a new attempt"
+            )
+        node_map = nodes_by_id(graph)
+        if args.node_id not in node_map:
+            raise ProjectCtlError(f"unknown node: {args.node_id}")
+        node = node_map[args.node_id]
+        if not args.owner_quote.strip():
+            raise ProjectCtlError("--owner-quote must record the owner's exact words")
+        if not args.reason.strip():
+            raise ProjectCtlError("--reason must be non-empty")
+        event_path, _ = control_paths(root, graph)
+        events = read_events(event_path)
+        states, transition_errors = replay_states(graph, events)
+        if transition_errors:
+            raise ProjectCtlError("event history is invalid")
+        state = states[node["id"]]
+        if state not in TRANSITIONS["node_contract_amended"][0]:
+            raise ProjectCtlError(
+                f"node {node['id']} is {state}, not running; only a running attempt "
+                "can be amended in place"
+            )
+        start_event = latest_start(events, node["id"])
+        if start_event is None:
+            raise ProjectCtlError("running node has no start event")
+        from_hash = effective_node_spec_sha256(events, start_event)
+        to_hash = node_spec_sha256(node)
+        if from_hash == to_hash:
+            raise ProjectCtlError(
+                "node contract is unchanged since start or the last amendment; "
+                "nothing to amend"
+            )
+        executor = start_event["actor"]
+        # Identities are self-asserted (same trust model as graph edits); the
+        # owner quote is the authority. Still, the executor may not record an
+        # amendment of its own contract.
+        if args.actor == executor.get("id"):
+            raise ProjectCtlError(
+                "the running executor cannot amend its own contract; the amendment "
+                "must be recorded by another actor"
+            )
+        if args.role in {node["owner_role"], executor.get("role")}:
+            raise ProjectCtlError(
+                f"amendment role {args.role!r} is the executor role; record it as "
+                "planner/owner instead"
+            )
+        # The running executor must still qualify under the amended contract;
+        # otherwise the attempt could never be accepted.
+        if executor.get("role") != node["owner_role"]:
+            raise ProjectCtlError(
+                f"amended owner_role {node['owner_role']!r} does not match running "
+                f"executor role {executor.get('role')!r}; block/resume and start a "
+                "new attempt"
+            )
+        if not route_meets(str(executor.get("route_class")), node["route_class"]):
+            raise ProjectCtlError(
+                f"running executor route {executor.get('route_class')!r} does not "
+                f"satisfy amended route_class {node['route_class']!r}; block/resume "
+                "and start a new attempt"
+            )
+        attempt = start_event["attempt"]
+        # Numbered per attempt so A->B, B->A, A->B never collide on the key.
+        amendment_number = (
+            sum(
+                1
+                for item in events
+                if item.get("event_type") == "node_contract_amended"
+                and item.get("node_id") == node["id"]
+                and item.get("attempt") == attempt
+            )
+            + 1
+        )
+        if graph_sha256(root) != graph_hash:
+            raise ProjectCtlError("work-graph.yaml changed before amendment event; retry")
+        event, created = append_idempotent_event(
+            event_path,
+            events,
+            make_event(
+                events=events,
+                graph=graph,
+                graph_hash=graph_hash,
+                event_type="node_contract_amended",
+                idempotency_key=(
+                    f"node_contract_amended:{node['id']}:{attempt}:"
+                    f"{amendment_number}:{to_hash}"
+                ),
+                actor_id=args.actor,
+                actor_role=args.role,
+                route_class=args.route_class,
+                model=args.model,
+                node_id=node["id"],
+                attempt=attempt,
+                from_status=state,
+                to_status="running",
+                reason=args.reason,
+                usage=event_usage(),
+                metadata={
+                    "from_node_spec_sha256": from_hash,
+                    "to_node_spec_sha256": to_hash,
+                    "owner_quote": args.owner_quote,
+                    "graph_revision": graph["graph_revision"],
+                },
+            ),
+        )
+        write_status(root, graph, events)
+    return {
+        "node_id": node["id"],
+        "state": "running",
+        "attempt": attempt,
+        "from_node_spec_sha256": from_hash,
+        "to_node_spec_sha256": to_hash,
+        "event_id": event["event_id"],
+        "created": created,
+    }
+
+
+GLOBAL_VALUE_OPTIONS = ("--project", "--format")
+
+
+def invoked_command(argv: list[str]) -> str | None:
+    """First positional token of argv, i.e. the subcommand name, if any."""
+    index = 0
+    while index < len(argv):
+        token = argv[index]
+        if token == "--":
+            return argv[index + 1] if index + 1 < len(argv) else None
+        if token.startswith("-"):
+            # argparse accepts unambiguous prefixes such as --proj X.
+            if (
+                token.startswith("--")
+                and "=" not in token
+                and len(token) > 2
+                and any(option.startswith(token) for option in GLOBAL_VALUE_OPTIONS)
+            ):
+                index += 1
+            index += 1
+            continue
+        return token
+    return None
+
+
+def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Validate and operate a local Graph Engineering project."
     )
@@ -3022,6 +3648,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--static-only", action="store_true", help="Skip event/evidence validation"
     )
     validate_parser.set_defaults(handler=command_validate)
+
+    verify_parser = subparsers.add_parser(
+        "verify-chain",
+        help="Verify the hash chain and flag a ledger that lags file changes",
+    )
+    verify_parser.add_argument(
+        "--stale-days",
+        type=nonnegative_int,
+        default=STALE_DEFAULT_DAYS,
+        help=f"Warn when files are newer than the last event by more than N days (default {STALE_DEFAULT_DAYS})",
+    )
+    verify_parser.set_defaults(handler=command_verify_chain)
 
     status_parser = subparsers.add_parser(
         "status", aliases=["render"], help="Regenerate PROJECT-STATUS.md"
@@ -3114,11 +3752,36 @@ def build_parser() -> argparse.ArgumentParser:
     fail_parser.add_argument("--reason", required=True)
     fail_parser.add_argument("--evidence", action="append", default=[])
     fail_parser.set_defaults(handler=command_fail)
+
+    # The opt-in `amend` command is registered only when it is the command
+    # being invoked, so --help, usage and "invalid choice" output stay
+    # identical to the controller without it for every other invocation.
+    if invoked_command(sys.argv[1:] if argv is None else argv) != "amend":
+        return parser
+    amend_parser = subparsers.add_parser(
+        "amend",
+        help=(
+            "Bind a running attempt to an owner-approved amended node contract "
+            "(requires policies.contract_amendment: in_place)"
+        ),
+    )
+    amend_parser.add_argument("node_id")
+    amend_parser.add_argument("--actor", required=True)
+    amend_parser.add_argument("--role", default="planner")
+    amend_parser.add_argument("--route-class", choices=ROUTE_CLASSES)
+    amend_parser.add_argument("--model")
+    amend_parser.add_argument(
+        "--owner-quote",
+        required=True,
+        help="The owner's exact words approving the amendment",
+    )
+    amend_parser.add_argument("--reason", required=True)
+    amend_parser.set_defaults(handler=command_amend)
     return parser
 
 
 def main() -> int:
-    parser = build_parser()
+    parser = build_parser(sys.argv[1:])
     args = parser.parse_args()
     try:
         root = resolve_project_root(args.project)
@@ -3137,6 +3800,9 @@ def main() -> int:
             print(f"ERROR: {exc}", file=sys.stderr)
         return 1
     output_value({"ok": True, "result": result}, args.format)
+    # 校验类命令要能被脚本判读：有问题就返回非零，别让周检默默通过。
+    if isinstance(result, dict) and result.get("audit_failed"):
+        return 2
     return 0
 
 

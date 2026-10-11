@@ -61,6 +61,7 @@
         "project_initialized",
         "graph_validated",
         "node_started",
+        "node_contract_amended",
         "verification_failed",
         "node_submitted",
         "node_accepted",

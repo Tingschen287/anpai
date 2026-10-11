@@ -64,6 +64,33 @@
         },
         "project_budget": {
           "$ref": "#/$defs/project_budget"
+        },
+        "node_budget_overrun": {
+          "type": [
+            "object",
+            "null"
+          ],
+          "required": [
+            "max_extra_worker_rounds",
+            "max_extra_frontier_calls"
+          ],
+          "properties": {
+            "max_extra_worker_rounds": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "max_extra_frontier_calls": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false
+        },
+        "contract_amendment": {
+          "enum": [
+            "in_place",
+            null
+          ]
         }
       },
       "additionalProperties": true
