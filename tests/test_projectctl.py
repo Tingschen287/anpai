@@ -854,6 +854,7 @@ last_error: ""
             "contains a known unresolved item",
             "--unresolved",
             "edge case still fails",
+            "--confirm-unresolved",
         )
         self._write("4.eval/reports/build-review.md", "review\n")
         blocked_accept = self.run_cli(
@@ -1957,6 +1958,231 @@ last_error: ""
         amend_help = cli("--proj", str(self.root), "amend", "--help")
         self.assertEqual(amend_help.returncode, 0, amend_help.stderr)
         self.assertIn("--owner-quote OWNER_QUOTE", amend_help.stdout)
+
+    # --- 工具陷阱 1：带 unresolved_items 的提交不能被 accept ---
+
+    def _prepare_build_for_submit(self, note: str = "iteration completed") -> None:
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop(note)
+
+    def test_submit_with_unresolved_requires_explicit_confirmation(self) -> None:
+        """2026-10-15 n056 事故：已知问题被填进 --unresolved，评审判 accept 却记不上。"""
+        self._init()
+        self._start_build()
+        self._prepare_build_for_submit("known limitation found")
+        events_before = self._events()
+        head_before = (self.root / "4.eval/control/ledger-head.json").read_bytes()
+
+        refused = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "known limitation disclosed",
+            "--unresolved",
+            "edge case still fails",
+            expected=1,
+        )
+        error = json.loads(refused.stdout)["error"]
+        self.assertIn("unresolved_items", error)
+        self.assertIn("accept", error)
+        self.assertIn("rework", error)
+        self.assertIn("测试报告", error)
+        self.assertIn("--confirm-unresolved", error)
+        self.assertIn("edge case still fails", error)
+        # 不写任何事件，也不留下证据目录。
+        self.assertEqual(self._events(), events_before)
+        self.assertEqual(
+            (self.root / "4.eval/control/ledger-head.json").read_bytes(), head_before
+        )
+        self.assertFalse((self.root / "4.eval/control/evidence/build").exists())
+
+        # 文本模式下同样以非零退出，提示写到 stderr。
+        text_mode = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECTCTL),
+                "--project",
+                str(self.root),
+                "submit",
+                "build",
+                "--actor",
+                "worker-a",
+                "--summary",
+                "known limitation disclosed",
+                "--unresolved",
+                "edge case still fails",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(text_mode.returncode, 1)
+        self.assertIn("--confirm-unresolved", text_mode.stderr)
+        self.assertEqual(self._events(), events_before)
+
+        confirmed = self.run_cli(
+            "submit",
+            "build",
+            "--actor",
+            "worker-a",
+            "--summary",
+            "genuinely unfinished, reviewer must send back",
+            "--unresolved",
+            "edge case still fails",
+            "--confirm-unresolved",
+        )
+        self.assertIn("rework", confirmed.stderr)
+        self.assertIn("--confirm-unresolved", confirmed.stderr)
+        submitted = json.loads(confirmed.stdout)["result"]
+        manifest = json.loads((self.root / submitted["manifest"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest["unresolved_items"], ["edge case still fails"])
+        self.assertEqual(self._latest_event("node_submitted", "build")["to_status"], "submitted")
+
+    def test_submit_without_unresolved_is_unchanged(self) -> None:
+        self._init()
+        self._start_build()
+        self._prepare_build_for_submit()
+        result = self.run_cli(
+            "submit", "build", "--actor", "worker-a", "--summary", "implemented and verified"
+        )
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(
+            sorted(json.loads(result.stdout)["result"]),
+            ["attempt", "checks_passed", "created", "event_id", "manifest", "node_id", "state"],
+        )
+        # 新确认参数不出现在 submit --help，帮助输出保持原样。
+        help_result = subprocess.run(
+            [sys.executable, str(PROJECTCTL), "submit", "--help"],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(help_result.returncode, 0)
+        self.assertNotIn("confirm-unresolved", help_result.stdout)
+
+    # --- 工具陷阱 2：running/submitted 节点的规格被原地修改 ---
+
+    def _drift_error(self) -> str:
+        return json.loads(self.run_cli("validate", expected=1).stdout)["error"]
+
+    def test_validate_reports_spec_drift_of_running_node_immediately(self) -> None:
+        self._init()
+        self._start_build()
+        start_event = self._latest_event("node_started", "build")
+
+        # 只改 yaml、还没 init：原有「未验证」错误之外，同时报出漂移。
+        graph = self._load_graph()
+        self._add_build_criterion(graph["nodes"][0])
+        graph["graph_revision"] += 1
+        self._save_graph(graph)
+        before_init = self._drift_error()
+        self.assertIn("current graph revision/hash is not validated", before_init)
+        self.assertIn("规格漂移", before_init)
+
+        self._init()
+        error = self._drift_error()
+        self.assertIn("build", error)
+        self.assertIn("running", error)
+        self.assertIn(start_event["event_id"], error)
+        self.assertIn("node_started", error)
+        self.assertIn("block", error)
+        self.assertIn("resume", error)
+        self.assertIn("contract_amendment", error)
+        self.assertNotIn("current graph revision/hash is not validated", error)
+
+        # status 作为只读入口：照常生成状态，但在 stderr 与状态页报出漂移。
+        status = self.run_cli("status")
+        self.assertIn("build", status.stderr)
+        self.assertIn(start_event["event_id"], status.stderr)
+        drift = json.loads(status.stdout)["result"]["contract_drift"]
+        self.assertEqual([item["node_id"] for item in drift], ["build"])
+        self.assertEqual(drift[0]["bound_event_id"], start_event["event_id"])
+        self.assertIn("规格漂移", (self.root / "PROJECT-STATUS.md").read_text(encoding="utf-8"))
+
+        # 漂移检查不进入 mutation 的前置校验，恢复路径必须仍然可走。
+        self._write("4.eval/reports/blocker.md", "contract changed while running\n")
+        self.result_json(
+            "block",
+            "build",
+            "--actor",
+            "planner",
+            "--reason",
+            "node contract changed while running",
+            "--required-action",
+            "resume and start a new attempt",
+            "--evidence",
+            "4.eval/reports/blocker.md",
+        )
+        self.assertTrue(self.result_json("validate")["valid"])
+        self.result_json("resume", "build", "--actor", "planner", "--reason", "restart")
+        self._start_build()
+        self.assertTrue(self.result_json("validate")["valid"])
+        status = self.run_cli("status")
+        self.assertEqual(status.stderr, "")
+        self.assertNotIn("contract_drift", json.loads(status.stdout)["result"])
+        self.assertNotIn("规格漂移", (self.root / "PROJECT-STATUS.md").read_text(encoding="utf-8"))
+        self._submit_build()
+        self.assertEqual(self._review_build()["state"], "accepted")
+
+    def test_validate_reports_spec_drift_of_submitted_node(self) -> None:
+        self._init()
+        self._start_build()
+        self._submit_build()
+        submit_event = self._latest_event("node_submitted", "build")
+        self._revise_build_and_init(self._add_build_criterion)
+        error = self._drift_error()
+        self.assertIn("build", error)
+        self.assertIn("submitted", error)
+        self.assertIn(submit_event["event_id"], error)
+        self.assertIn("node_submitted", error)
+        self.assertIn("rework", error)
+        self.assertIn("procedural", error)
+
+        self._review_build("rework")
+        self.assertTrue(self.result_json("validate")["valid"])
+
+    def test_spec_drift_reverted_or_on_other_nodes_is_not_reported(self) -> None:
+        self._init()
+        self._start_build()
+        original = self._load_graph()["nodes"][0]
+
+        # 改的是另一个（planned）节点：不算漂移。
+        graph = self._load_graph()
+        graph["nodes"][1]["verification"]["acceptance_criteria"].append("extra gate check")
+        graph["graph_revision"] += 1
+        self._save_graph(graph)
+        self._init()
+        self.assertTrue(self.result_json("validate")["valid"])
+
+        # 改了运行中节点后再改回绑定版本：哈希一致，不报。
+        self._revise_build_and_init(self._add_build_criterion)
+        self._drift_error()
+        self._revise_build_and_init(lambda node: node.update(original))
+        self.assertTrue(self.result_json("validate")["valid"])
+        self.assertTrue(self.result_json("validate", "--static-only")["valid"])
+        self._submit_build()
+        self.assertEqual(self._review_build()["state"], "accepted")
+
+    def test_spec_drift_message_offers_amend_and_clears_after_it(self) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        self._start_build()
+        self._revise_build_and_init(self._add_build_criterion)
+        error = self._drift_error()
+        self.assertIn("amend build", error)
+        self._amend_build()
+        self.assertTrue(self.result_json("validate")["valid"])
+        amend_event = self._latest_event("node_contract_amended", "build")
+
+        # 修订之后再改：绑定点是最近一次 amend 事件。
+        self._revise_build_and_init(
+            lambda node: node["verification"]["acceptance_criteria"].append("second change")
+        )
+        error = self._drift_error()
+        self.assertIn(amend_event["event_id"], error)
+        self.assertIn("node_contract_amended", error)
 
 
 if __name__ == "__main__":

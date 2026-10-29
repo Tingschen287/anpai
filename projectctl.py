@@ -474,6 +474,124 @@ def effective_node_spec_sha256(
     return effective
 
 
+def node_contract_drift(
+    graph: dict[str, Any], events: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """running/submitted 节点里，当前规格哈希偏离已绑定哈希的那些。
+
+    绑定点：running 取该 attempt 的 node_started，或其后最近一次
+    node_contract_amended；submitted 取最近一次 node_submitted。这正是
+    submit / review accept 各自比对的哈希，所以这里报出的漂移必然会让它们拒绝。
+    只读，不写事件；也不进 ensure_valid，否则 block/review 这些恢复命令会被一起挡住。
+    """
+    node_map = nodes_by_id(graph)
+    if not node_map or not events:
+        return []
+    states, _ = replay_states(graph, events)
+    drifts: list[dict[str, Any]] = []
+    for node_id, node in node_map.items():
+        state = states.get(node_id)
+        bound_event: dict[str, Any] | None = None
+        bound_hash: Any = None
+        if state == "running":
+            start_event = latest_start(events, node_id)
+            if start_event is None:
+                continue
+            bound_event = start_event
+            bound_hash = start_event.get("metadata", {}).get("node_spec_sha256")
+            for event in events[events.index(start_event) + 1 :]:
+                if (
+                    event.get("event_type") == "node_contract_amended"
+                    and event.get("node_id") == node_id
+                    and event.get("attempt") == start_event.get("attempt")
+                ):
+                    bound_event = event
+                    bound_hash = event.get("metadata", {}).get("to_node_spec_sha256")
+        elif state == "submitted":
+            bound_event = next(
+                (
+                    event
+                    for event in reversed(events)
+                    if event.get("event_type") == "node_submitted"
+                    and event.get("node_id") == node_id
+                ),
+                None,
+            )
+            if bound_event is None:
+                continue
+            bound_hash = bound_event.get("metadata", {}).get("node_spec_sha256")
+        else:
+            continue
+        # 绑定哈希缺失或畸形属于账本问题，由 validate_evidence 另行报告。
+        if not isinstance(bound_hash, str) or not bound_hash:
+            continue
+        current_hash = node_spec_sha256(node)
+        if current_hash == bound_hash:
+            continue
+        drifts.append(
+            {
+                "node_id": node_id,
+                "state": state,
+                "attempt": bound_event.get("attempt"),
+                "bound_event_id": bound_event.get("event_id"),
+                "bound_event_type": bound_event.get("event_type"),
+                "bound_graph_revision": bound_event.get("graph_revision"),
+                "bound_node_spec_sha256": bound_hash,
+                "current_node_spec_sha256": current_hash,
+            }
+        )
+    return drifts
+
+
+def node_contract_drift_message(drift: dict[str, Any], *, amendment_enabled: bool) -> str:
+    node_id = drift["node_id"]
+    head = (
+        f"节点规格漂移：节点 {node_id} 处于 {drift['state']}（attempt {drift['attempt']}），"
+        f"但 work-graph.yaml 中它的当前规格哈希 {drift['current_node_spec_sha256'][:12]} "
+        f"与 {drift['bound_event_type']} 事件 {drift['bound_event_id']}"
+        f"（graph_revision {drift['bound_graph_revision']}）绑定的 "
+        f"{drift['bound_node_spec_sha256'][:12]} 不一致"
+    )
+    revert = "把该节点规格改回绑定版本（仍需递增 graph_revision 并 init）"
+    if drift["state"] == "running":
+        if amendment_enabled:
+            amend = (
+                f"或由 owner 认可后运行 amend {node_id} --owner-quote '<owner 原话>' "
+                "--reason '<原因>'，在同一 attempt 内绑定新规格"
+            )
+        else:
+            amend = (
+                "本项目未开启 policies.contract_amendment，不能用 amend 原地修订"
+            )
+        return (
+            f"{head}；不处理的话 submit 必然被拒。恢复：{revert}；"
+            f"或 block {node_id} → resume {node_id} → 重新 start（开新 attempt，"
+            f"按新规格执行）；{amend}"
+        )
+    return (
+        f"{head}；不处理的话 review accept 必然被拒。恢复：{revert}后正常评审；"
+        f"或由 reviewer 记 review {node_id} --decision rework（procedural rework，"
+        "blocker 注明规格在提交后被修改），再按新规格 start 新 attempt；"
+        "amend 不适用于 submitted 节点"
+    )
+
+
+def node_contract_drift_errors(root: Path) -> list[str]:
+    """validate/status 用的漂移报告；读不了 Graph 或账本时返回空，由原有校验报错。"""
+    try:
+        graph = load_graph(root)
+        event_path, _ = control_paths(root, graph)
+        events = read_events(event_path)
+        drifts = node_contract_drift(graph, events)
+    except (ProjectCtlError, OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    amendment_enabled = contract_amendment_enabled(graph)
+    return [
+        node_contract_drift_message(drift, amendment_enabled=amendment_enabled)
+        for drift in drifts
+    ]
+
+
 def attempt_count(events: list[dict[str, Any]], node_id: str) -> int:
     return sum(
         1
@@ -2097,6 +2215,32 @@ def node_overrun_status_lines(
     ]
 
 
+def node_contract_drift_status_lines(
+    graph: dict[str, Any], events: list[dict[str, Any]]
+) -> list[str]:
+    """PROJECT-STATUS section for running/submitted nodes whose spec drifted."""
+    drifts = node_contract_drift(graph, events)
+    if not drifts:
+        return []
+    return [
+        "## 节点规格漂移",
+        "",
+        "以下节点的当前规格与 start/submit 时绑定的规格不一致，submit 或 review accept "
+        "会被拒绝。运行 `projectctl validate` 查看每个节点的恢复路径。",
+        "",
+        "| id | status | attempt | 绑定事件 | 绑定哈希 | 当前哈希 |",
+        "|---|---|---:|---|---|---|",
+        *(
+            f"| {drift['node_id']} | {drift['state']} | {drift['attempt']} | "
+            f"{drift['bound_event_type']} {drift['bound_event_id']} | "
+            f"{drift['bound_node_spec_sha256'][:12]} | "
+            f"{drift['current_node_spec_sha256'][:12]} |"
+            for drift in drifts
+        ),
+        "",
+    ]
+
+
 def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]]) -> str:
     states, transition_errors = replay_states(graph, events)
     if transition_errors:
@@ -2215,6 +2359,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
         ]
     )
     lines.extend(node_overrun_status_lines(graph, events, states))
+    lines.extend(node_contract_drift_status_lines(graph, events))
     lines.extend(
         [
             "## 最近事件",
@@ -2494,6 +2639,14 @@ def command_verify_chain(args: argparse.Namespace, root: Path) -> dict[str, Any]
 
 def command_validate(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     with project_lock(root):
+        # 运行中/已提交节点的规格漂移只在 validate 里算失败项，不进 ensure_valid：
+        # 否则 block、review 这些恢复命令会被同一个错误挡住。没有漂移时走原路径，
+        # 输出与原版一致。
+        drift_errors = [] if args.static_only else node_contract_drift_errors(root)
+        if drift_errors:
+            errors = validate_project(root) + drift_errors
+            joined = "\n".join(f"- {error}" for error in errors)
+            raise ProjectCtlError(f"validation failed:\n{joined}")
         graph, _ = load_valid_graph_snapshot(
             root, include_events=not args.static_only
         )
@@ -2512,12 +2665,21 @@ def command_status(_args: argparse.Namespace, root: Path) -> dict[str, Any]:
         events = read_events(event_path)
         status_path = write_status(root, graph, events)
     states, _ = replay_states(graph, events)
-    return {
+    result: dict[str, Any] = {
         "project_id": graph["project_id"],
         "health": project_health(states),
         "status_path": str(status_path.relative_to(root)),
         "states": dict(Counter(states.values())),
     }
+    # 只读提醒：不改变退出码，没有漂移时输出与原版一致。
+    drifts = node_contract_drift(graph, events)
+    if drifts:
+        amendment_enabled = contract_amendment_enabled(graph)
+        for drift in drifts:
+            message = node_contract_drift_message(drift, amendment_enabled=amendment_enabled)
+            print(f"warning: {message}", file=sys.stderr)
+        result["contract_drift"] = drifts
+    return result
 
 
 def command_next(_args: argparse.Namespace, root: Path) -> list[dict[str, Any]]:
@@ -2779,7 +2941,42 @@ def run_verification(
     return checks
 
 
+UNRESOLVED_SUBMIT_NOTICE = (
+    "带 unresolved_items 的提交不能被 accept，只能 rework；"
+    "已知问题和限制应写进测试报告，不要填进 --unresolved"
+)
+
+
+def submitted_unresolved_items(args: argparse.Namespace) -> list[str]:
+    # 空串不是未解决项（见 manifest 里的同一归一规则）。
+    return [item.strip() for item in args.unresolved if item and item.strip()]
+
+
+def check_unresolved_confirmation(args: argparse.Namespace) -> None:
+    """--unresolved 会让本次提交无法 accept；要求显式确认后才继续。
+
+    2026-10-15 n056 事故：已知问题被填进 --unresolved，独立评审判 accept 却记不上，
+    只能 rework 再开一轮。检查放在任何加锁、验证、快照之前，拒绝时不写事件也不留证据目录。
+    """
+    items = submitted_unresolved_items(args)
+    if not items:
+        return
+    listed = "; ".join(items)
+    if not getattr(args, "confirm_unresolved", False):
+        raise ProjectCtlError(
+            f"{UNRESOLVED_SUBMIT_NOTICE}。本次 --unresolved: {listed}。"
+            "确属未完成、须评审打回的事项时，加 --confirm-unresolved 重新提交；"
+            "否则去掉 --unresolved，把问题写进测试报告后提交"
+        )
+    print(
+        f"warning: {UNRESOLVED_SUBMIT_NOTICE}（已用 --confirm-unresolved 确认）："
+        f"{listed}",
+        file=sys.stderr,
+    )
+
+
 def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    check_unresolved_confirmation(args)
     # Phase 1 only captures an immutable execution contract. Verification is
     # intentionally outside the project lock so status and other independent
     # nodes remain observable while a long check is running.
@@ -2926,9 +3123,7 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         # 空串不是未解决项。`--unresolved ''` 会让 manifest 得到 [""]，
         # 而 accept 闸门只判列表真假，于是把一次实质通过的评审挡成 rework。
         # 归一：去空白、丢空项；真有内容的未解决项仍照常阻断 accept。
-        "unresolved_items": [
-            item.strip() for item in args.unresolved if item and item.strip()
-        ],
+        "unresolved_items": submitted_unresolved_items(args),
         "budget_errors": [],
     }
     manifest_relative = (
@@ -3705,6 +3900,11 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     submit_parser.add_argument("--cost-cny", type=nonnegative_float, default=0.0)
     submit_parser.add_argument("--elapsed-seconds", type=nonnegative_float, default=0.0)
     submit_parser.add_argument("--unresolved", action="append", default=[])
+    # 不进 --help/usage：不带 --unresolved 时 submit 的帮助输出保持原样；
+    # 需要它的人会从拒绝提示里看到这个参数名。
+    submit_parser.add_argument(
+        "--confirm-unresolved", action="store_true", help=argparse.SUPPRESS
+    )
     submit_parser.set_defaults(handler=command_submit)
 
     review_parser = subparsers.add_parser(

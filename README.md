@@ -38,6 +38,31 @@ running/submitted -> fail
 - 已 accepted 的节点规格不可原地修改；变化使用 successor node。
 - `PROJECT-STATUS.md` 是生成物，不允许手改。
 
+## 两个结构防呆
+
+这两条来自真实事故（2026-10-15 owner 因此多批了几轮审批），已从「记住别这么做」变成
+控制器检查：
+
+- **`submit --unresolved` 要显式确认。** 带 `unresolved_items` 的提交不能被 `accept`，
+  只能 `rework`。命令里只要有非空的 `--unresolved`，`submit` 就先提示这一点，并要求
+  `--confirm-unresolved` 才继续；没有确认时以退出码 1 结束，不写事件、不留证据目录。
+  已知问题和已披露的限制写进测试报告，不要填进 `--unresolved`。不带 `--unresolved`
+  （或只有空串）时行为和输出不变；`--confirm-unresolved` 不出现在 `submit --help` 里，
+  拒绝提示会给出它的名字。
+- **运行中/已提交节点的规格漂移当场报。** `running` 节点绑定 `node_started`（或其后最近
+  一次 `node_contract_amended`）记录的规格哈希，`submitted` 节点绑定 `node_submitted`
+  记录的哈希。改了 `work-graph.yaml` 里这些节点的规格，`validate` 立即把它算作失败项，
+  报出节点、绑定事件和恢复路径，不必等到 `submit` / `review accept` 时才被拒：
+  - `running`：把规格改回绑定版本（递增 revision 并 `init`）；或 `block → resume →
+    start` 开新 attempt；或在开启 `contract_amendment` 的项目里用 `amend`。
+  - `submitted`：改回绑定版本后正常评审；或由 reviewer 记一次 procedural
+    `review --decision rework`，再按新规格 `start`。`amend` 不适用于 submitted。
+
+  `status` 照常生成状态页，但会在 stderr 打出同样的警告，JSON 结果多一个
+  `contract_drift` 字段，`PROJECT-STATUS.md` 多一节「节点规格漂移」；没有漂移时三者都与
+  原来一致。这项检查**不**进入其它命令的前置校验，所以 `block`、`resume`、`review`
+  这些恢复命令不会被它挡住。改节点预算同样算改规格（`budget` 是节点规格的一部分）。
+
 ## 可选策略（按项目开启）
 
 以下两个开关默认关闭，键不存在或值为 `null` 都视为关闭。对**不含
@@ -69,6 +94,35 @@ policies:
 - 关闭：删除 `policies.node_budget_overrun`。已写入的 `budget_overrun` 记录仍然有效；
   之后的超支重新变成硬错误。注意：已经超出节点预算的节点会立刻重新撞上硬上限，
   `review`、`resume` 等会拒绝执行，直到 Graph 调高该节点预算（并递增 revision）。
+
+#### 用它做「预授权余量」
+
+想在立项时声明「返工 2 轮内自动放行，超出才找人」，就用这个开关，不需要别的功能：
+
+- **计量方式。** 每次 `start`（包括 rework 后重新 start）记 1 个 worker round，执行档位是
+  `frontier` 时再记 1 次 frontier call；每次 `review` 的 `--route-class frontier` 记 1 次
+  frontier call；`submit --additional-worker-rounds/--additional-frontier-calls` 申报的
+  同 attempt 内额外轮次也计入。所以一轮返工 = 1 个 worker round + 0～2 次 frontier call。
+- **配多少。** 节点 `budget` 按「一次做成」的正常预算写；余量写在 policy 里：
+  `max_extra_worker_rounds` = 允许的返工轮数（例：2）；`max_extra_frontier_calls` =
+  返工轮数 × 每轮的 frontier 次数（执行和评审都是 frontier 时为 2 × 2 = 4，只有评审是
+  frontier 时为 2）。项目级 `project_budget` 始终是硬上限，要给余量留出空间，否则先撞
+  项目上限。
+- **余量内。** 超出节点预算但在 `上限 + extra` 内，命令照常执行，stderr 告警，事件
+  `metadata.budget_overrun` 留痕，`PROJECT-STATUS.md` 列出「节点预算软超支」——这是给
+  owner 事后看的审计记录，不需要事前审批。
+- **超出时。** 报 `node worker rounds budget exceeded: 6 > 5` 这类硬错误，命令不执行，
+  此时才找 owner。owner 同意后有两种调法，**优先调 policy**：
+  1. 调高 `policies.node_budget_overrun` 的余量（或 `project_budget`）——它们不属于任何
+     节点规格，递增 revision 并 `init` 后，运行中/已提交节点的绑定哈希不受影响；
+  2. 调高节点自己的 `budget`——只在节点处于 `ready`、`rework`、`blocked` 时这样做；
+     节点 `running`/`submitted` 时改它就是规格漂移，`validate` 会报，`submit` /
+     `accept` 会被拒。
+- **局限。** 余量是项目级的，所有节点同一个值，不能逐节点声明；只放宽 worker rounds 和
+  frontier calls。token 预算（`soft_token_budget`）本来就只是告警、从不阻断，所以
+  「token 在预算 110% 内放行」天然成立，但「超出 110% 才找人」控制器表达不了——超出后
+  仍只是 stderr 告警。需要硬性的花费门禁时用 `max_cost_cny`（硬上限，不受软超支放宽），
+  token 的升级靠节点 `stop_conditions.budget` 和执行者自觉停下。
 
 ### 运行中契约原地修订 `contract_amendment`
 
