@@ -640,8 +640,34 @@ def route_meets(actual: str, required: str) -> bool:
     return ROUTE_RANK.get(actual, -1) >= ROUTE_RANK.get(required, 99)
 
 
+# 只给人看的字段：不进节点规格哈希，运行中或已提交的节点补改它不算规格漂移。
+NODE_DISPLAY_FIELDS = ("name",)
+
+
 def node_spec_sha256(node: dict[str, Any]) -> str:
-    return sha256_bytes(canonical_json(node))
+    spec = {key: value for key, value in node.items() if key not in NODE_DISPLAY_FIELDS}
+    return sha256_bytes(canonical_json(spec))
+
+
+def node_code(node_id: str, all_ids: list[str]) -> str:
+    """节点 id 里能唯一认出它的最短前缀段：n003_build_auth_server → n003。"""
+    parts = node_id.split("_")
+    for size in range(1, len(parts) + 1):
+        prefix = "_".join(parts[:size])
+        matches = [
+            other for other in all_ids if other == prefix or other.startswith(prefix + "_")
+        ]
+        if matches == [node_id]:
+            return prefix
+    return node_id
+
+
+def node_label(node: dict[str, Any], all_ids: list[str]) -> str:
+    """汇报和状态页里称呼节点的写法：简称 + 编号；没有简称时用 id。"""
+    name = node.get("name")
+    if isinstance(name, str) and name.strip():
+        return f"{name.strip()} {node_code(node['id'], all_ids)}"
+    return node["id"]
 
 
 def node_budget_overrun_policy(graph: dict[str, Any]) -> dict[str, int] | None:
@@ -896,6 +922,10 @@ def validate_graph_static(root: Path, graph: dict[str, Any]) -> list[str]:
             errors.append(f"{label}.kind must be one of {NODE_KINDS}")
         if not isinstance(node.get("title"), str) or not node.get("title", "").strip():
             errors.append(f"{label}.title must be non-empty")
+        if "name" in node and (
+            not isinstance(node["name"], str) or not node["name"].strip()
+        ):
+            errors.append(f"{label}.name must be a non-empty short Chinese name when present")
         if not isinstance(node.get("objective"), str) or not node.get("objective", "").strip():
             errors.append(f"{label}.objective must be non-empty")
         risk = node.get("risk")
@@ -2191,6 +2221,7 @@ def node_overrun_status_lines(
     if node_budget_overrun_policy(graph) is None:
         return []
     rows: list[str] = []
+    all_ids = [item["id"] for item in graph["nodes"]]
     for node in graph["nodes"]:
         used = accumulated_usage(events, node["id"])
         limit = node["budget"]
@@ -2199,7 +2230,7 @@ def node_overrun_status_lines(
             or used["frontier_calls"] > limit["max_frontier_calls"]
         ):
             rows.append(
-                f"| {node['id']} | {states[node['id']]} | "
+                f"| {node_label(node, all_ids)} | {states[node['id']]} | "
                 f"{used['worker_rounds']}/{limit['max_worker_rounds']} | "
                 f"{used['frontier_calls']}/{limit['max_frontier_calls']} |"
             )
@@ -2208,7 +2239,7 @@ def node_overrun_status_lines(
     return [
         "## 节点预算软超支",
         "",
-        "| id | status | worker_rounds | frontier_calls |",
+        "| 节点 | status | worker_rounds | frontier_calls |",
         "|---|---|---:|---:|",
         *rows,
         "",
@@ -2247,6 +2278,8 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
         raise ProjectCtlError("cannot render invalid event history")
     node_map = nodes_by_id(graph)
     frontmatter = load_readme_frontmatter(root)
+    all_ids = [node["id"] for node in graph["nodes"]]
+    name_zh = str(frontmatter.get("name_zh") or "").strip()
     counts = Counter(states.values())
     usage = accumulated_usage(events)
     project_budget = graph["policies"]["project_budget"]
@@ -2263,7 +2296,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
     lines = [
         "<!-- GENERATED FILE — DO NOT EDIT. -->",
         "",
-        f"# {graph['project_id']} — 当前状态",
+        f"# {f'[{name_zh}] ' if name_zh else ''}{graph['project_id']} — 当前状态",
         "",
         f"- 生成时间：{utc_now()}",
         f"- 项目生命周期：{frontmatter.get('stage', '')}",
@@ -2284,7 +2317,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
             "",
             "## 下一可执行节点",
             "",
-            "| id | title | route_class | owner_role | dependencies |",
+            "| 节点 | title | route_class | owner_role | dependencies |",
             "|---|---|---|---|---|",
         ]
     )
@@ -2292,7 +2325,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
         for node in ready_nodes:
             dependencies = ", ".join(node["depends_on"]) or "none"
             lines.append(
-                f"| {node['id']} | {node['title']} | {node['route_class']} | "
+                f"| {node_label(node, all_ids)} | {node['title']} | {node['route_class']} | "
                 f"{node['owner_role']} | {dependencies} |"
             )
     else:
@@ -2303,7 +2336,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
             "",
             "## 执行中与待评审",
             "",
-            "| id | status | actor | attempt | latest evidence |",
+            "| 节点 | status | actor | attempt | latest evidence |",
             "|---|---|---|---:|---|",
         ]
     )
@@ -2314,7 +2347,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
             actor = latest.get("actor", {}).get("id", "")
             evidence = ", ".join(latest.get("evidence_refs", [])) or "none"
             lines.append(
-                f"| {node['id']} | {states[node['id']]} | {actor} | "
+                f"| {node_label(node, all_ids)} | {states[node['id']]} | {actor} | "
                 f"{attempt_count(events, node['id'])} | {evidence} |"
             )
     else:
@@ -2325,7 +2358,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
             "",
             "## 阻塞与失败",
             "",
-            "| id | status | reason | required action |",
+            "| 节点 | status | reason | required action |",
             "|---|---|---|---|",
         ]
     )
@@ -2335,7 +2368,7 @@ def render_status(root: Path, graph: dict[str, Any], events: list[dict[str, Any]
             latest = node_events[-1] if node_events else {}
             required = latest.get("metadata", {}).get("required_action", "")
             lines.append(
-                f"| {node['id']} | {states[node['id']]} | "
+                f"| {node_label(node, all_ids)} | {states[node['id']]} | "
                 f"{latest.get('reason', '')} | {required} |"
             )
     else:

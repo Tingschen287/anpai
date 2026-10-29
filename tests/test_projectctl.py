@@ -2165,6 +2165,54 @@ last_error: ""
         self._submit_build()
         self.assertEqual(self._review_build()["state"], "accepted")
 
+    def test_node_name_is_display_only_and_shown_in_status(self) -> None:
+        self._init()
+        self._start_build()
+
+        # 运行中的节点补简称：要升 revision，但不算规格漂移，照常提交验收。
+        graph = self._load_graph()
+        graph["nodes"][0]["name"] = "构建"
+        graph["graph_revision"] += 1
+        self._save_graph(graph)
+        self._init()
+        self.assertTrue(self.result_json("validate")["valid"])
+
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        self._write("README.md", readme.replace("---\n", "---\nname_zh: 演示\n", 1))
+        self.run_cli("status")
+        status = (self.root / "PROJECT-STATUS.md").read_text(encoding="utf-8")
+        self.assertIn("# [演示] demo-project", status)
+        self.assertIn("| 构建 build | running |", status)
+
+        self._submit_build()
+        self.assertEqual(self._review_build()["state"], "accepted")
+
+    def test_node_name_must_be_non_empty_text(self) -> None:
+        graph = self._load_graph()
+        graph["nodes"][0]["name"] = "  "
+        self._save_graph(graph)
+        error = json.loads(self.run_cli("validate", "--static-only", expected=1).stdout)["error"]
+        self.assertIn("node build.name", error)
+
+    def test_node_code_is_shortest_unique_prefix(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("projectctl_mod", PROJECTCTL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        ids = [
+            "n003_build_auth_server",
+            "n005a_probe_cancel",
+            "mv2_contract",
+            "mv2_contract_gate",
+            "s0_08_ticket",
+            "s0_09_deploy",
+        ]
+        codes = [module.node_code(node_id, ids) for node_id in ids]
+        self.assertEqual(
+            codes, ["n003", "n005a", "mv2_contract", "mv2_contract_gate", "s0_08", "s0_09"]
+        )
+
     def test_spec_drift_message_offers_amend_and_clears_after_it(self) -> None:
         self._set_policies(contract_amendment="in_place")
         self._init()
