@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import fcntl
+import os
 import subprocess
 import sys
 import tempfile
@@ -2476,6 +2477,70 @@ last_error: ""
         project = self.result_json("read-project")["project"]
         self.assertNotIn("SYNTHETIC-SECRET", project["short_name"])
         self.assertIn("[REDACTED]", project["short_name"])
+
+    def test_read_text_and_structured_response_redact_quoted_secret_keys(self) -> None:
+        self._init()
+        relative = "4.eval/control/evidence/quoted-secrets.txt"
+        secrets = [
+            "SYNTHETIC-SECRET",
+            "SYNTHETIC-PASSWORD",
+            "SYNTHETIC-TOKEN",
+            "SYNTHETIC-ACCESS-KEY",
+            "SYNTHETIC-PRIVATE-KEY",
+        ]
+        self._write(
+            relative,
+            '{"api_key":"SYNTHETIC-SECRET","password":"SYNTHETIC-PASSWORD"}\n'
+            "'TOKEN' : 'SYNTHETIC-TOKEN'\n"
+            '  "Access-Key" = "SYNTHETIC-ACCESS-KEY"\n'
+            'Private_Key: "SYNTHETIC-PRIVATE-KEY"\n'
+            '{"safe":"SYNTHETIC-PUBLIC","api_keynote":"SYNTHETIC-NOT-A-KEY"}\n',
+        )
+        text = self.result_json("read-text", relative)["file"]["text"]
+        for secret in secrets:
+            self.assertNotIn(secret, text)
+        self.assertEqual(text.count("[REDACTED]"), 5)
+        self.assertIn('"safe":"SYNTHETIC-PUBLIC"', text)
+        self.assertIn('"api_keynote":"SYNTHETIC-NOT-A-KEY"', text)
+
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        structured_secret = '{"api_key":"SYNTHETIC-SECRET","password":"SYNTHETIC-PASSWORD"}'
+        self._write(
+            "README.md",
+            readme.replace("---\n", f"---\nname_zh: '{structured_secret}'\n", 1),
+        )
+        short_name = self.result_json("read-project")["project"]["short_name"]
+        self.assertNotIn("SYNTHETIC-SECRET", short_name)
+        self.assertNotIn("SYNTHETIC-PASSWORD", short_name)
+        self.assertEqual(short_name.count("[REDACTED]"), 2)
+
+        safe_name = '{"safe":"SYNTHETIC-PUBLIC","api_keynote":"SYNTHETIC-NOT-A-KEY"}'
+        self._write(
+            "README.md",
+            readme.replace("---\n", f"---\nname_zh: '{safe_name}'\n", 1),
+        )
+        self.assertEqual(self.result_json("read-project")["project"]["short_name"], safe_name)
+
+    def test_open_project_file_rejects_fifo_without_blocking(self) -> None:
+        import signal
+
+        self._init()
+        module = self._module("projectctl_fifo")
+        relative = "4.eval/control/evidence/pipe"
+        (self.root / relative).parent.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(self.root / relative)
+
+        def alarm(_signum, _frame):
+            raise TimeoutError("FIFO open blocked")
+
+        previous_handler = signal.signal(signal.SIGALRM, alarm)
+        signal.setitimer(signal.ITIMER_REAL, 1)
+        try:
+            with self.assertRaisesRegex(module.ProjectCtlError, "not a regular readable file"):
+                module.open_project_file(self.root.resolve(), relative)
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous_handler)
 
     def test_read_snapshot_retries_when_graph_changes_during_read(self) -> None:
         self._init()

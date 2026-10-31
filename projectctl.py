@@ -3831,8 +3831,8 @@ ANSI_SEQUENCE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
 )
 SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?im)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd|authorization|"
-    r"private[_-]?key)\b([ \t]*[:=][ \t]*)(?:"
+    r"(?im)(?P<key>(?P<quote>[\"']?)\b(?:api[_-]?key|access[_-]?key|secret|token|password|"
+    r"passwd|authorization|private[_-]?key)\b(?P=quote))(?P<separator>[ \t]*[:=][ \t]*)(?:"
     r"\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[^\r\n]*)"
 )
 BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)[a-z0-9._~+/=-]{8,}")
@@ -3856,7 +3856,7 @@ def sanitize_read_text(value: str, *, limit: int | None = None) -> str:
     )
     value = PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", value)
     value = BEARER_TOKEN_RE.sub(r"\1[REDACTED]", value)
-    value = SECRET_ASSIGNMENT_RE.sub(r"\1\2[REDACTED]", value)
+    value = SECRET_ASSIGNMENT_RE.sub(r"\g<key>\g<separator>[REDACTED]", value)
     if limit is not None and len(value) > limit:
         return value[:limit] + "\n[TRUNCATED]"
     return value
@@ -4004,19 +4004,21 @@ def open_project_file(root: Path, relative: str) -> int:
                     if parent_descriptor != root_descriptor:
                         os.close(parent_descriptor)
                     parent_descriptor = next_descriptor
-                descriptor = os.open(parts[-1], flags, dir_fd=parent_descriptor)
+                descriptor = os.open(
+                    parts[-1], flags | os.O_NONBLOCK, dir_fd=parent_descriptor
+                )
+                try:
+                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                        raise ProjectCtlError(f"not a regular readable file: {relative}")
+                except Exception:
+                    os.close(descriptor)
+                    raise
+                return descriptor
             finally:
                 if parent_descriptor != root_descriptor:
                     os.close(parent_descriptor)
         finally:
             os.close(root_descriptor)
-        try:
-            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                raise ProjectCtlError(f"not a regular readable file: {relative}")
-        except Exception:
-            os.close(descriptor)
-            raise
-        return descriptor
     except OSError as exc:
         raise ProjectCtlError(f"not a regular readable file: {relative}: {exc}") from exc
 

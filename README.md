@@ -199,8 +199,9 @@ python3 .../projectctl.py --project . --format json read-text <project_relative_
   `--cursor` 返回该事件之后的增量。下次增量使用响应的 `page.next_cursor`，
   不要用全局 `event_cursor` 覆盖分页位置。读取前校验事件哈希链，损坏会明确报错。
 - `read-text`：只接受项目内相对路径，从项目根目录描述符逐层以 `O_NOFOLLOW` 打开，
-  拒绝任何路径组件软链并校验普通文件；内容、大小和哈希来自同一描述符。返回 UTF-8
-  纯文本，全文去掉 ANSI/控制序列并打码疑似密钥后才截断。默认上限 1 MiB，
+  最终组件另加 `O_NONBLOCK`，取得描述符后立即 `fstat`，拒绝软链、FIFO、设备等一切
+  非普通文件；内容、大小和哈希来自同一描述符。返回 UTF-8 纯文本，全文去掉
+  ANSI/控制序列并打码疑似密钥（含 JSON/YAML 单双引号键名）后才截断。默认上限 1 MiB，
   `--max-bytes` 最大 5 MiB；源文件处理上限 50 MiB，超限明确报错。截断时
   `file.truncated` 为 true，哈希仍是完整源文件的 sha256。
 
