@@ -179,7 +179,7 @@ python3 .../projectctl.py --project . amend <node_id> --actor planner \
 
 以下子命令不取得项目锁、不追加事件、不重写 `PROJECT-STATUS.md`，供本机界面轮询。
 每个结果都带读取时的 `graph.revision`、`graph.sha256`、`event_cursor`、`project_root`
-与 `content_policy: "metadata-only"`；Graph 或事件账本不可读时返回错误，不用空结果代替：
+与 `content_policy: "metadata-only"`；数据源不可读时返回错误，不用空结果代替：
 
 ```bash
 python3 .../projectctl.py --project . --format json read-project
@@ -189,45 +189,52 @@ python3 .../projectctl.py --project . --format json read-events --cursor <event_
 python3 .../projectctl.py --project . --format json read-file <project_relative_path>
 ```
 
-**读取接口不返回任何文件正文。** 证据、评审报告、loop 日志、manifest 的内容一律不经
-这些命令（也不经安排仓的读取服务 socket）；接口只给路径、大小、sha256、mtime 与账本里
-的引用关系，原文由 GUI 用 `project_root` 拼上相对路径在本机自己打开。因此这里没有
-「对任意文本打码」的实现。
+**读取接口不返回任何原文。** 文件正文（证据、评审报告、loop 日志、manifest）和人写文本
+字段都不经这些命令（也不经安排仓的读取服务 socket）：
 
-- `read-project`：项目 id、简称、生命周期、健康度、九种节点状态计数和预算用量/上限。
-- `read-node`：状态经过（含阻塞事件的 `required_action`）、每个 attempt 的执行者/模型、
-  合同绑定与摘要、`loop_log_before`、提交（manifest 路径与哈希）、评审结论、证据清单、
-  当前 loop 日志元数据、节点预算。证据与 loop 日志只有 `path`、`readable`、`sha256`、
-  `size_bytes`、`mtime_ns`（另带所属 `event_id`、`event_type`、`attempt`）。评审结论来自
-  控制器写的 `review.json`：只有内嵌哈希、账本 `review_sha256` 与实际内容一致时才返回其中的
-  `decision` 与 `blockers` 标题（`record.verified=true`），否则 `verified=false` 且不返回。
-  attempt 使用启动及后续 `node_contract_amended` 形成的有效绑定；历史正文无法从当前 Graph
-  确认时 `contract.text_available=false`，正文为 null，不拿当前合同冒充历史合同。
-- `read-events`：默认按时间正序返回尾部一页；`--before` 向旧事件翻页，`--cursor` 返回
-  该事件之后的增量，下次增量用响应的 `page.next_cursor`。读取前校验事件哈希链，损坏会
-  明确报错。每个事件是**逐字段白名单投影**：顶层只保留 id、seq、类型、时间、节点、attempt、
-  状态迁移、Graph 版本与哈希、链哈希、`reason`、`actor`（id/model/role/route_class）、
-  `evidence_refs`、`usage`（六个数值）与已知的 `metadata` 键（各类 sha256、manifest/review
-  路径、`required_action`、`loop_log_before`、`evidence_snapshots`、`budget_overrun`）。
-  未知字段直接丢弃，不是打码后返回；`owner_quote` 也不返回。sha256 字段不是 64 位小写
-  十六进制就返回 null。投影后的事件不能用来重算 `event_sha256`（它是完整记录的哈希）。
-- `read-file`：只接受项目内相对路径，从项目根目录描述符逐层以 `O_NOFOLLOW` 打开，最终
-  组件另加 `O_NONBLOCK`，取得描述符后立即 `fstat`，拒绝 `..`、绝对路径、软链（含指出项目
-  的父目录软链）、FIFO、设备等一切非普通文件。返回 `path`、`sha256`、`size_bytes`、
-  `mtime_ns`（同一描述符）与 `references`：账本中引用该文件的事件、节点、attempt 与身份
-  （`evidence`、`manifest`、`review_record`、`loop_log`、`snapshot_source`、`snapshot`）。
-  源文件处理上限 50 MiB，超限明确报错。
+- 文件只给 `path`、`sha256`、`size_bytes`、`mtime_ns` 与账本引用。
+- 人写文本字段只给摘要 `{length, sha256, source, field}`，GUI 按 `project_root/source`
+  在本机打开原文、按 `field` 定位：事件 `reason_digest`、`metadata.required_action_digest`、
+  `metadata.budget_overrun_digests`（source 为事件账本），评审 `reason_digest` 与
+  `record.blocker_digests`（source 为该 `review.json`），提交 `summary_digest`，节点
+  `title_digest`、合同 `objective_digest` 与 `acceptance_criteria_digests`
+  （source 为 `work-graph.yaml`，field 如 `nodes[<id>].objective`）。
+- 其余字段都是格式受控的标识或枚举，格式不符返回 null、不做 `str()` 转换：项目 id
+  （小写字母数字连字符）、简称（中文/字母数字/空格/`·`/`-`，最多 16 字）、生命周期
+  （discovery…sunset 七选一）、节点 id、事件 id（`evt_NNNNNN_xxxxxxxx`）、时间戳、
+  九种状态、四种路由档、已知事件类型、actor 的 id/model/role（标识符字符集，最长 128）、
+  sha256（64 位小写十六进制）、项目内相对路径（逐段检查，无 `..`、空白与控制字符）。
+- 映射一律按固定键白名单输出，未知键丢弃：事件顶层、`actor`、`usage`、`metadata`、
+  `loop_log_before`、`evidence_snapshots`；预算上限只输出 Graph 合同定义的键
+  （项目：`max_worker_rounds`、`max_frontier_calls`、`soft_token_budget`、`max_cost_cny`、
+  `max_elapsed_hours`；节点同前四个加 `max_elapsed_minutes`），非数值为 null。
 
-仍会返回的少量人写短字段：事件 `reason`、阻塞事件 `required_action`（两者本就出现在
-`PROJECT-STATUS.md` 的「阻塞与失败」表）、评审 `blockers` 标题（`review --blocker` 写入的
-结构化字段，经哈希校验）、README 的 `name_zh`/`stage` 与 Graph 的节点标题、合同目标和验收
-标准（静态规格）。它们都不是证据或评审正文；一律去掉终端控制序列、控制字符与双向控制
-字符，折成单行并限长（标签 128、短文本 300、合同文本 2000 字符，超出以 `…` 结尾），
-非字符串返回 null。处理前先把输入截到上限的常数倍，耗时与原字段长度无关。读取路径上的
-YAML 解析错误只报类型与行列，不回显源文本。
+命令说明：
 
-Graph 的版本与哈希来自同一份字节；读取期间 Graph 变化会有限重试，账本打开失败不会伪造
-空账本。节点响应内同一路径的文件哈希只计算一次。
+- `read-project`：项目 id、简称、生命周期、健康度、九种节点状态计数、预算用量与上限。
+- `read-node`：状态经过、每个 attempt 的执行者/模型、合同绑定与合同摘要、
+  `loop_log_before`、提交、评审结论（`review.json` 内嵌哈希、账本 `review_sha256` 与实际
+  内容一致时 `record.verified=true` 并给 `decision` 与 blocker 摘要）、证据清单、当前 loop
+  日志元数据、节点预算。历史合同无法从当前 Graph 确认时 `text_available=false`，摘要为 null。
+- `read-events`：尾部分页（`--before`）与游标增量（`--cursor`，下次用 `page.next_cursor`）。
+  读取前校验事件哈希链；投影后的事件不能用来重算 `event_sha256`。
+- `read-file`：项目内单个普通文件的元数据与 `references`（引用它的事件、节点、attempt 与身份：
+  `evidence`、`manifest`、`review_record`、`loop_log`、`snapshot_source`、`snapshot`）。
+
+**数据源一律安全打开。** README、`work-graph.yaml`、事件账本、`review.json` 与证据文件都从
+项目根目录描述符逐层 `O_NOFOLLOW` 打开，最终组件另加 `O_NONBLOCK`，取得描述符后立即 `fstat`
+只接受普通文件，解析与哈希用同一份字节；软链（含父目录软链）、`..`、绝对路径、FIFO、设备
+一律拒绝。读取期间 Graph 变化会有限重试。源文件处理上限 50 MiB，README 与 `review.json`
+1 MiB。
+
+**错误是固定错误码。** 读取命令失败时 JSON 为 `{"ok": false, "error": "<code>: <固定说明>"}`，
+说明里最多附行号与本模块常量里的字段名，不含任何输入或来源文本；原始异常只写本机 stderr。
+错误码：`project_unresolved`、`graph_unreadable`、`graph_invalid`、`graph_changed_retry`、
+`ledger_unreadable`、`ledger_invalid`、`ledger_chain_invalid`、`history_invalid`、
+`readme_unreadable`、`frontmatter_invalid`、`node_not_found`、`cursor_not_found`、
+`argument_invalid`、`path_outside_project`、`file_not_found`、`file_unreadable`、
+`file_too_large`、`record_invalid`、`read_failed`。证据条目与评审记录读不到时在条目内给
+`error_code`，不让整个响应失败。非读取命令的错误输出与原来逐字一致。
 
 ## 验证实现
 
