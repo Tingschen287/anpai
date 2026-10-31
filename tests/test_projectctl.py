@@ -13,8 +13,6 @@ from pathlib import Path
 
 import yaml
 
-import redaction_corpus
-
 
 PROJECTCTL = Path(__file__).resolve().parents[1] / "projectctl.py"
 
@@ -2248,6 +2246,8 @@ last_error: ""
         result = self.result_json("read-project")
         self.assertEqual(result["graph"]["revision"], 1)
         self.assertEqual(result["event_cursor"], self._events()[-1]["event_id"])
+        self.assertEqual(result["content_policy"], "metadata-only")
+        self.assertEqual(result["project_root"], str(self.root.resolve()))
         self.assertEqual(result["project"]["id"], "demo-project")
         self.assertEqual(result["project"]["lifecycle"], "design")
         self.assertEqual(result["project"]["health"], "on_track")
@@ -2356,32 +2356,274 @@ last_error: ""
             self.result_json("read-project")
             self.result_json("read-node", "build")
             self.result_json("read-events", "--limit", "2")
-            self.result_json("read-text", "README.md", "--max-bytes", "128")
+            self.result_json("read-file", "README.md")
         self.assertEqual(fingerprints(), before)
 
-    def test_read_text_limits_sanitizes_and_rejects_path_escape(self) -> None:
-        self._init()
-        relative = "4.eval/control/evidence/note.txt"
-        secret = "do-not-return-this-secret"
-        self._write(
-            relative,
-            f"\x1b[31mapi_key={secret}\x1b[0m\n" + "x" * 300,
-        )
-        result = self.result_json("read-text", relative, "--max-bytes", "128")
-        file = result["file"]
-        self.assertTrue(file["truncated"])
-        self.assertNotIn(secret, file["text"])
-        self.assertNotIn("\x1b", file["text"])
-        self.assertIn("[REDACTED]", file["text"])
-        self.assertIn(secret, (self.root / relative).read_text(encoding="utf-8"))
+    LEAK_MARKER = "SYNTH_SECRET_9f3a"
 
+    def _seed_secret_fixture(self) -> None:
+        """证据、评审报告、loop 日志、额外文件与账本未知字段都写入同一个合成密钥。
+
+        之后任何读取接口的返回体里都不应出现它；_files_with_secret() 证明夹具确实带着它。
+        """
+        secret = self.LEAK_MARKER
+        self._init()
+        self._start_build()
+        self._write("2.code/out.txt", "ok")
+        self._record_build_loop(f"loop body api_key={secret} password: {secret}")
+        self._write("4.eval/control/evidence/extra.txt", f"evidence body token={secret}\n")
+        self.result_json(
+            "submit", "build", "--actor", "worker-a", "--summary", "implemented and verified"
+        )
+        self._write("4.eval/reports/build-review.md", f"review body {secret}\n")
+        self.result_json(
+            "review", "build", "--decision", "rework", "--reviewer", "reviewer-b",
+            "--route-class", "balanced", "--model", "kimi",
+            "--report", "4.eval/reports/build-review.md",
+            "--reason", "independent review decision: rework",
+            "--blocker", "B1 short blocker title",
+        )
+        events = self._events()
+        last = events[-1]
+        last["details"] = {"stdout": f"leaked {secret}"}
+        last["metadata"]["debug_dump"] = f"leaked {secret}"
+        last["metadata"]["owner_quote"] = f"owner said {secret}"
+        last["actor"]["session_token"] = secret
+        last["usage"]["note"] = secret
+        events[1]["metadata"]["graph_sha256"] = secret
+        self._rewrite_ledger(events)
+
+    def _files_with_secret(self) -> list[str]:
+        found = []
+        for path in sorted(self.root.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                if self.LEAK_MARKER.encode() in path.read_bytes():
+                    found.append(path.relative_to(self.root).as_posix())
+        return found
+
+    def _all_read_outputs(self) -> dict[str, str]:
+        outputs: dict[str, str] = {}
+
+        def run(*arguments: str) -> None:
+            result = self.run_cli(*arguments)
+            self.assertTrue(json.loads(result.stdout)["ok"], result.stdout)
+            outputs[" ".join(arguments)] = result.stdout + result.stderr
+
+        run("read-project")
+        run("read-node", "build")
+        run("read-node", "final_gate")
+        run("read-events", "--limit", "500")
+        first = self._events()[0]["event_id"]
+        run("read-events", "--cursor", first, "--limit", "500")
+        run("read-events", "--before", self._events()[-1]["event_id"], "--limit", "500")
+        for relative in self._files_with_secret():
+            run("read-file", relative)
+        return outputs
+
+    def test_read_interfaces_never_return_file_bodies_with_positive_control(self) -> None:
+        self._seed_secret_fixture()
+        carriers = self._files_with_secret()
+        # 阳性对照一：密钥确实在证据、评审报告、loop、快照与账本里。
+        for expected in (
+            "4.eval/loops/build.md",
+            "4.eval/control/evidence/extra.txt",
+            "4.eval/reports/build-review.md",
+            "4.eval/control/events.jsonl",
+        ):
+            self.assertIn(expected, carriers)
+        self.assertTrue(any("/snapshots/" in path for path in carriers), carriers)
+        outputs = self._all_read_outputs()
+        self.assertGreaterEqual(len(outputs), 6 + len(carriers))
+        for command, output in outputs.items():
+            with self.subTest(command=command):
+                self.assertNotIn(self.LEAK_MARKER, output)
+
+        # 阳性对照二：把事件投影换成原样返回，同一断言立刻抓到泄漏。
+        import types
+
+        module = self._module("projectctl_leak_control")
+        module.project_event = lambda event: event
+        leaked = module.command_read_events(
+            types.SimpleNamespace(cursor=None, before=None, limit=500), self.root.resolve()
+        )
+        self.assertIn(self.LEAK_MARKER, json.dumps(leaked))
+
+    def test_read_events_drop_unknown_fields_and_malformed_hashes(self) -> None:
+        self._seed_secret_fixture()
+        events = self.result_json("read-events", "--limit", "500")["events"]
+        last = events[-1]
+        self.assertEqual(last["event_type"], "node_rework")
+        self.assertNotIn("details", last)
+        self.assertNotIn("debug_dump", last["metadata"])
+        self.assertNotIn("owner_quote", last["metadata"])
+        self.assertNotIn("session_token", last["actor"])
+        self.assertNotIn("note", last["usage"])
+        self.assertEqual(
+            set(last["actor"]), {"id", "model", "role", "route_class"} & set(last["actor"])
+        )
+        self.assertIsNone(events[1]["metadata"]["graph_sha256"])
+        self.assertRegex(events[0]["event_sha256"], "^[0-9a-f]{64}$")
+
+    def test_read_node_returns_review_blockers_and_file_metadata_only(self) -> None:
+        self._seed_secret_fixture()
+        node = self.result_json("read-node", "build")["node"]
+        review = node["attempts"][0]["reviews"][0]
+        self.assertEqual(review["decision"], "rework")
+        self.assertTrue(review["record"]["verified"])
+        self.assertEqual(review["record"]["decision"], "rework")
+        self.assertEqual(review["record"]["blockers"], ["B1 short blocker title"])
+        self.assertEqual(node["loop_log"]["path"], "4.eval/loops/build.md")
+        loop_path = self.root / "4.eval/loops/build.md"
+        self.assertEqual(
+            node["loop_log"]["sha256"], hashlib.sha256(loop_path.read_bytes()).hexdigest()
+        )
+        self.assertEqual(node["loop_log"]["mtime_ns"], loop_path.stat().st_mtime_ns)
+        self.assertTrue(node["attempts"][0]["loop_log_before"]["exists"])
+        for item in node["evidence"]:
+            self.assertEqual(
+                set(item),
+                {"path", "readable", "sha256", "size_bytes", "mtime_ns", "event_id",
+                 "event_type", "attempt"},
+            )
+            self.assertEqual(item["attempt"], 1)
+
+        review_path = self.root / review["review_path"]
+        record = json.loads(review_path.read_text(encoding="utf-8"))
+        record["blockers"] = ["tampered blocker"]
+        review_path.write_text(json.dumps(record), encoding="utf-8")
+        tampered = self.result_json("read-node", "build")["node"]["attempts"][0]["reviews"][0]
+        self.assertFalse(tampered["record"]["verified"])
+        self.assertIsNone(tampered["record"]["blockers"])
+        self.assertIn("hash mismatch", tampered["record"]["error"])
+
+    def test_read_file_returns_metadata_and_ledger_references_without_content(self) -> None:
+        self._seed_secret_fixture()
+        relative = "4.eval/loops/build.md"
+        path = self.root / relative
+        file = self.result_json("read-file", relative)["file"]
+        self.assertEqual(
+            set(file),
+            {"path", "sha256", "size_bytes", "mtime_ns", "references", "references_truncated"},
+        )
+        self.assertEqual(file["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(file["size_bytes"], path.stat().st_size)
+        self.assertEqual(file["mtime_ns"], path.stat().st_mtime_ns)
+        roles = {(item["role"], item["attempt"]) for item in file["references"]}
+        self.assertIn(("loop_log", 1), roles)
+        review_event = self._latest_event("node_rework", "build")
+        report_snapshot = next(
+            path for path in review_event["evidence_refs"]
+            if path != review_event["metadata"]["review_path"]
+        )
+        report = self.result_json("read-file", report_snapshot)["file"]
+        self.assertIn(
+            ("evidence", "node_rework", 1),
+            {(item["role"], item["event_type"], item["attempt"]) for item in report["references"]},
+        )
+        record = self.result_json("read-file", review_event["metadata"]["review_path"])["file"]
+        self.assertIn("review_record", {item["role"] for item in record["references"]})
+        unreferenced = self.result_json("read-file", "4.eval/control/evidence/extra.txt")["file"]
+        self.assertEqual(unreferenced["references"], [])
+
+    def test_read_file_rejects_paths_outside_project(self) -> None:
+        self._init()
         outside = Path(self.temporary.name) / "outside.txt"
-        outside.write_text("token=outside-secret\n", encoding="utf-8")
+        outside.write_text("outside\n", encoding="utf-8")
+        (self.root / "4.eval/control/evidence").mkdir(parents=True, exist_ok=True)
         (self.root / "4.eval/control/evidence/escape.txt").symlink_to(outside)
-        for candidate in ("../outside.txt", "4.eval/control/evidence/escape.txt"):
-            error = self.run_cli("read-text", candidate, expected=1)
-            self.assertTrue(json.loads(error.stdout)["error"])
-        self.assertEqual(outside.read_text(encoding="utf-8"), "token=outside-secret\n")
+        (self.root / "linked-dir").symlink_to(Path(self.temporary.name), target_is_directory=True)
+        for candidate in (
+            "../outside.txt",
+            "4.eval/../../outside.txt",
+            str(outside),
+            "4.eval/control/evidence/escape.txt",
+            "linked-dir/outside.txt",
+            "4.eval/control/missing.txt",
+            "4.eval/control",
+        ):
+            with self.subTest(candidate=candidate):
+                error = self.run_cli("read-file", candidate, expected=1)
+                self.assertTrue(json.loads(error.stdout)["error"])
+
+    def test_read_commands_100_times_change_no_file_in_project(self) -> None:
+        self._seed_secret_fixture()
+
+        def fingerprints():
+            entries = {}
+            for path in sorted(self.root.rglob("*")):
+                status = path.lstat()
+                digest = (
+                    hashlib.sha256(path.read_bytes()).hexdigest()
+                    if path.is_file() and not path.is_symlink()
+                    else None
+                )
+                entries[path.relative_to(self.root).as_posix()] = (digest, status.st_mtime_ns)
+            return entries
+
+        before = fingerprints()
+        commands = [
+            ("read-project",),
+            ("read-node", "build"),
+            ("read-events", "--limit", "50"),
+            ("read-file", "4.eval/loops/build.md"),
+        ]
+        for _ in range(25):
+            for command in commands:
+                self.result_json(*command)
+        self.assertEqual(fingerprints(), before)
+
+    def test_short_text_strips_control_sequences_and_caps_length(self) -> None:
+        module = self._module("projectctl_short_text")
+        self.assertEqual(module.short_text("\x1b[31mred\x1b[0m\nnext\x07"), "red next")
+        self.assertEqual(module.short_text("\x1b]0;title\x07ok"), "ok")
+        self.assertEqual(module.short_text("a‮b⁦c"), "abc")
+        self.assertIsNone(module.short_text(123))
+        self.assertIsNone(module.short_text({"nested": "value"}))
+        capped = module.short_text("x" * 1000, 10)
+        self.assertEqual(capped, "x" * 10 + "…")
+        start = time.perf_counter()
+        hostile = module.short_text("\x1b]" * 2_000_000 + "\x1b[" * 2_000_000)
+        self.assertLess(time.perf_counter() - start, 0.5)
+        self.assertNotIn("\x1b", hostile)
+
+    def test_ledger_reason_is_capped_single_line_text(self) -> None:
+        self._init()
+        events = self._events()
+        events[-1]["reason"] = "\x1b[2Jline1\nline2 " + "y" * 2000
+        self._rewrite_ledger(events)
+        reason = self.result_json("read-events", "--limit", "1")["events"][0]["reason"]
+        self.assertTrue(reason.startswith("line1 line2 y"))
+        self.assertTrue(reason.endswith("…"))
+        self.assertLessEqual(len(reason), 301)
+
+    def test_read_errors_do_not_echo_graph_source_text(self) -> None:
+        self._init()
+        graph_path = self.root / "work-graph.yaml"
+        graph_path.write_text(
+            graph_path.read_text(encoding="utf-8") + f"\nbroken: [{self.LEAK_MARKER}\n",
+            encoding="utf-8",
+        )
+        error = json.loads(self.run_cli("read-project", expected=1).stdout)["error"]
+        self.assertIn("cannot read YAML", error)
+        self.assertNotIn(self.LEAK_MARKER, error)
+
+    def test_read_file_enforces_source_processing_limit(self) -> None:
+        import types
+
+        self._init()
+        module = self._module("projectctl_source_limit")
+        relative = "4.eval/control/evidence/note.txt"
+        self._write(relative, "12345")
+        module.READ_SOURCE_MAX_BYTES = 4
+        with self.assertRaisesRegex(module.ProjectCtlError, "processing limit"):
+            module.command_read_file(types.SimpleNamespace(path=relative), self.root.resolve())
+
+    def test_redaction_helpers_are_gone(self) -> None:
+        module = self._module("projectctl_no_redaction")
+        for name in ("sanitize_read_text", "sanitize_read_json", "redact_sensitive_assignments"):
+            self.assertFalse(hasattr(module, name), name)
+        help_text = self.run_cli("--help").stdout
+        self.assertNotIn("read-text", help_text)
 
     def test_read_commands_fail_clearly_when_event_log_is_missing(self) -> None:
         (self.root / "4.eval/control").mkdir(parents=True, exist_ok=True)
@@ -2389,7 +2631,7 @@ last_error: ""
             result = self.run_cli(*arguments, expected=1)
             self.assertIn("event log is not readable", json.loads(result.stdout)["error"])
 
-    def test_read_text_rejects_final_file_replaced_by_symlink_before_open(self) -> None:
+    def test_read_file_rejects_final_file_replaced_by_symlink_before_open(self) -> None:
         import types
 
         self._init()
@@ -2413,15 +2655,15 @@ last_error: ""
         module.os.open = replace_before_open
         try:
             with self.assertRaises(module.ProjectCtlError):
-                module.command_read_text(
-                    types.SimpleNamespace(path=relative, max_bytes=128), self.root.resolve()
+                module.command_read_file(
+                    types.SimpleNamespace(path=relative), self.root.resolve()
                 )
         finally:
             module.os.open = original_open
         self.assertTrue(replaced)
         self.assertEqual(outside.read_text(encoding="utf-8"), "SYNTHETIC-OUTSIDE-CONTENT\n")
 
-    def test_read_text_rejects_parent_replaced_by_symlink_before_open(self) -> None:
+    def test_read_file_rejects_parent_replaced_by_symlink_before_open(self) -> None:
         import types
 
         self._init()
@@ -2446,82 +2688,12 @@ last_error: ""
         module.os.open = replace_before_open
         try:
             with self.assertRaises(module.ProjectCtlError):
-                module.command_read_text(
-                    types.SimpleNamespace(path=relative, max_bytes=128), self.root.resolve()
+                module.command_read_file(
+                    types.SimpleNamespace(path=relative), self.root.resolve()
                 )
         finally:
             module.os.open = original_open
         self.assertTrue(replaced)
-
-    def test_read_text_redacts_truncated_pem_and_full_assignment_values(self) -> None:
-        self._init()
-        relative = "4.eval/control/evidence/secrets.txt"
-        self._write(
-            relative,
-            "-----BEGIN " + "PRIVATE KEY-----\nSYNTHETIC-KEY-BODY\n-----END PRIVATE KEY-----\n",
-        )
-        pem = self.result_json("read-text", relative, "--max-bytes", "50")["file"]["text"]
-        self.assertNotIn("BEGIN PRIVATE KEY", pem)
-        self.assertNotIn("SYNTHETIC-KEY-BODY", pem)
-        self.assertIn("[REDACTED PRIVATE KEY]", pem)
-
-        self._write(
-            relative,
-            'api_key="hello world secret"\ntoken: whole token with spaces\nsafe=yes\n',
-        )
-        text = self.result_json("read-text", relative)["file"]["text"]
-        self.assertNotIn("hello world secret", text)
-        self.assertNotIn("whole token with spaces", text)
-        self.assertIn("safe=yes", text)
-
-        readme = (self.root / "README.md").read_text(encoding="utf-8")
-        self._write("README.md", readme.replace("---\n", "---\nname_zh: api_key=SYNTHETIC-SECRET\n", 1))
-        project = self.result_json("read-project")["project"]
-        self.assertNotIn("SYNTHETIC-SECRET", project["short_name"])
-        self.assertIn("[REDACTED]", project["short_name"])
-
-    def test_read_text_and_structured_response_redact_quoted_secret_keys(self) -> None:
-        self._init()
-        relative = "4.eval/control/evidence/quoted-secrets.txt"
-        secrets = [
-            "SYNTHETIC-SECRET",
-            "SYNTHETIC-PASSWORD",
-            "SYNTHETIC-TOKEN",
-            "SYNTHETIC-ACCESS-KEY",
-            "SYNTHETIC-PRIVATE-KEY",
-        ]
-        self._write(
-            relative,
-            '{"api_key":"SYNTHETIC-SECRET","password":"SYNTHETIC-PASSWORD"}\n'
-            "'TOKEN' : 'SYNTHETIC-TOKEN'\n"
-            '  "Access-Key" = "SYNTHETIC-ACCESS-KEY"\n'
-            'Private_Key: "SYNTHETIC-PRIVATE-KEY"\n'
-            '{"safe":"SYNTHETIC-PUBLIC","api_keynote":"SYNTHETIC-NOT-A-KEY"}\n',
-        )
-        text = self.result_json("read-text", relative)["file"]["text"]
-        for secret in secrets:
-            self.assertNotIn(secret, text)
-        self.assertEqual(text.count("[REDACTED]"), 5)
-        self.assertIn('"safe":"SYNTHETIC-PUBLIC"', text)
-        self.assertIn('"api_keynote":"SYNTHETIC-NOT-A-KEY"', text)
-
-        readme = (self.root / "README.md").read_text(encoding="utf-8")
-        structured_secret = '{"api_key":"SYNTHETIC-SECRET","password":"SYNTHETIC-PASSWORD"}'
-        self._write(
-            "README.md",
-            readme.replace("---\n", f"---\nname_zh: '{structured_secret}'\n", 1),
-        )
-        short_name = self.result_json("read-project")["project"]["short_name"]
-        self.assertNotIn("SYNTHETIC-SECRET", short_name)
-        self.assertNotIn("SYNTHETIC-PASSWORD", short_name)
-        self.assertEqual(short_name.count("[REDACTED]"), 2)
-
-        safe_name = '{"safe":"SYNTHETIC-PUBLIC","api_keynote":"SYNTHETIC-NOT-A-KEY"}'
-        self._write(
-            "README.md",
-            readme.replace("---\n", f"---\nname_zh: '{safe_name}'\n", 1),
-        )
-        self.assertEqual(self.result_json("read-project")["project"]["short_name"], safe_name)
 
     def test_open_project_file_rejects_fifo_without_blocking(self) -> None:
         import signal
@@ -2589,19 +2761,6 @@ last_error: ""
             ],
         )
 
-    def test_read_text_enforces_source_processing_limit(self) -> None:
-        import types
-
-        self._init()
-        module = self._module("projectctl_source_limit")
-        relative = "4.eval/control/evidence/note.txt"
-        self._write(relative, "12345")
-        module.READ_SOURCE_MAX_BYTES = 4
-        with self.assertRaisesRegex(module.ProjectCtlError, "processing limit"):
-            module.command_read_text(
-                types.SimpleNamespace(path=relative, max_bytes=1), self.root.resolve()
-            )
-
     def test_read_node_reuses_evidence_hashes_within_response(self) -> None:
         import types
 
@@ -2621,7 +2780,9 @@ last_error: ""
         result = module.command_read_node(types.SimpleNamespace(node_id="build"), self.root.resolve())
         paths = [item["path"] for item in result["node"]["evidence"]]
         self.assertTrue(paths)
-        self.assertEqual(len(calls), len(set(paths)))
+        # 证据与 loop 日志共用同一缓存：每个路径只算一次哈希。
+        self.assertEqual(len(calls), len(set(paths) | {result["node"]["loop_log"]["path"]}))
+        self.assertEqual(len(calls), len(set(calls)))
 
     def test_read_events_rejects_corrupt_hash_chain(self) -> None:
         self._init()
@@ -2631,232 +2792,6 @@ last_error: ""
         path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
         error = self.run_cli("read-events", expected=1)
         self.assertIn("event_sha256 mismatch", json.loads(error.stdout)["error"])
-
-
-class RedactionCorpusTests(unittest.TestCase):
-    """固定打码样本：正例必须遮蔽合成秘密并保留键名，反例逐字原样返回。"""
-
-    def _sanitize(self, text: str) -> str:
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("projectctl_redaction", PROJECTCTL)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module.sanitize_read_text(text)
-
-    def test_positive_cases_redact_secret_and_keep_key(self) -> None:
-        for case in redaction_corpus.POSITIVE_CASES:
-            with self.subTest(case=case.case_id):
-                result = self._sanitize(case.source)
-                self.assertNotIn(case.secret, result)
-                self.assertEqual(result, case.expected)
-
-    def test_negative_cases_unchanged_verbatim(self) -> None:
-        for case_id, source in redaction_corpus.NEGATIVE_CASES:
-            with self.subTest(case=case_id):
-                self.assertEqual(self._sanitize(source), source)
-
-    def test_corpus_sizes_meet_minimum(self) -> None:
-        self.assertGreaterEqual(len(redaction_corpus.POSITIVE_CASES), 30)
-        self.assertGreaterEqual(len(redaction_corpus.NEGATIVE_CASES), 10)
-
-    def test_r9_prefix_key_repro_through_read_text(self) -> None:
-        """评审 3 的 R9 复现：前缀键 + JSON 引号键不得原样返回。"""
-        self._init_project()
-        relative = "4.eval/control/evidence/r9-repro.txt"
-        content = (
-            "OPENAI_API_KEY=SYNTHETIC-SK-R9\n"
-            'export AWS_SECRET_ACCESS_KEY="SYNTHETIC-AWS-R9"\n'
-            '{"client_secret":"SYNTHETIC-CS-R9"}\n'
-            '"access_token": "SYNTHETIC-AT-R9"\n'
-        )
-        self._write_project(relative, content)
-        text = self._read_text(relative)
-        for secret in (
-            "SYNTHETIC-SK-R9",
-            "SYNTHETIC-AWS-R9",
-            "SYNTHETIC-CS-R9",
-            "SYNTHETIC-AT-R9",
-        ):
-            self.assertNotIn(secret, text)
-        self.assertEqual(text.count("[REDACTED]"), 4)
-        # 不误伤：同文件里的预算字段原样返回
-        self._write_project(relative, "soft_token_budget: 10000\ninput_tokens=4096\n")
-        self.assertEqual(self._read_text(relative), "soft_token_budget: 10000\ninput_tokens=4096\n")
-
-    def _init_project(self) -> None:
-        """手工搭最小项目快照（Graph + 单事件账本），不运行 projectctl 写命令。"""
-        self.project = tempfile.TemporaryDirectory()
-        self.addCleanup(self.project.cleanup)
-        self.root = Path(self.project.name) / "demo-project"
-        self.root.mkdir()
-        self._write_project("README.md", DEMO_README)
-        self._write_project("work-graph.yaml", DEMO_GRAPH)
-        event = {
-            "schema_version": "1.0",
-            "seq": 1,
-            "event_id": "evt_000001_redaction",
-            "idempotency_key": "init:1",
-            "occurred_at": "2026-10-31T00:00:00+00:00",
-            "project_id": "demo-project",
-            "graph_revision": 1,
-            "graph_sha256": "0" * 64,
-            "event_type": "project_initialized",
-            "node_id": None,
-            "attempt": None,
-            "from_status": None,
-            "to_status": None,
-            "actor": {"id": "planner", "role": "planner", "route_class": None, "model": None},
-            "reason": "",
-            "evidence_refs": [],
-            "usage": {},
-            "metadata": {},
-            "prev_event_sha256": "0" * 64,
-        }
-        event["event_sha256"] = hashlib.sha256(
-            json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest()
-        self._write_project(
-            "4.eval/control/events.jsonl", json.dumps(event, ensure_ascii=False) + "\n"
-        )
-
-    def _write_project(self, relative: str, content: str) -> None:
-        path = self.root / relative
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-
-    def _read_text(self, relative: str) -> str:
-        result = subprocess.run(
-            [
-                sys.executable,
-                str(PROJECTCTL),
-                "--project",
-                str(self.root),
-                "--format",
-                "json",
-                "read-text",
-                relative,
-            ],
-            text=True,
-            capture_output=True,
-            check=False,
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return json.loads(result.stdout)["result"]["file"]["text"]
-
-
-DEMO_README = """---
-project-id: demo-project
-domain: demo
-scenario: project
-stage: design
-execution-mode: graph
-risk-tier: medium
-owner: tester
-started: 2026-07-30
-last-updated: 2026-07-30
-key-links:
-  repo: ""
-  prd: ""
-  eval-report: ""
-  dingtalk-project: ""
----
-
-# Demo Project
-"""
-
-DEMO_GRAPH = """schema_version: "1.0"
-project_id: demo-project
-graph_revision: 1
-state_control:
-  event_log: 4.eval/control/events.jsonl
-  status_projection: PROJECT-STATUS.md
-  loop_log_directory: 4.eval/loops
-policies:
-  max_parallel_nodes: 2
-  independent_review_required: true
-  evidence_required_before_submission: true
-  project_budget:
-    max_worker_rounds: 5
-    max_frontier_calls: 2
-    soft_token_budget: 10000
-    max_cost_cny: null
-    max_elapsed_hours: 8
-nodes:
-  - id: build
-    title: Build
-    kind: task
-    objective: Produce and verify 2.code/out.txt
-    depends_on: []
-    risk: low
-    route_class: economy
-    owner_role: executor
-    read_scope: [README.md]
-    write_scope: [2.code, 4.eval/loops/build.md]
-    resources: [3.prompts/goals/build.md]
-    deliverables: [2.code/out.txt]
-    verification:
-      commands: ["true"]
-      acceptance_criteria: [out.txt exists]
-      evidence_paths: [2.code/out.txt, 4.eval/loops/build.md]
-    budget:
-      max_worker_rounds: 2
-      max_frontier_calls: 0
-      soft_token_budget: 1000
-      max_cost_cny: null
-      max_elapsed_minutes: 2
-    review_policy:
-      required: true
-      reviewer_role: reviewer
-      route_class: balanced
-      independent_from_executor: true
-    stop_conditions:
-      success: checks pass
-      blocked: dependency unavailable
-      failed: objective cannot be met
-      budget: budget exhausted
-      safety: approval boundary
-"""
-
-
-class AnsiSanitizePerformanceTests(unittest.TestCase):
-    """S1：构造性 ANSI 序列不得引起平方级回溯。"""
-
-    def _module(self):
-        import importlib.util
-
-        spec = importlib.util.spec_from_file_location("projectctl_ansi_perf", PROJECTCTL)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module
-
-    def test_osc_flood_is_linear(self) -> None:
-        module = self._module()
-        hostile = "\x1b]" * 200_000  # 无结束符的 OSC，400000 字符
-        start = time.perf_counter()
-        sanitized = module.sanitize_read_text(hostile)
-        elapsed = time.perf_counter() - start
-        self.assertNotIn("\x1b", sanitized)
-        self.assertLess(elapsed, 1.0, f"sanitize took {elapsed:.3f}s for {len(hostile)} chars")
-
-    def test_csi_flood_is_linear(self) -> None:
-        module = self._module()
-        hostile = "\x1b[?1;2c" * 50_000
-        start = time.perf_counter()
-        sanitized = module.sanitize_read_text(hostile)
-        elapsed = time.perf_counter() - start
-        self.assertNotIn("\x1b", sanitized)
-        self.assertLess(elapsed, 1.0, f"sanitize took {elapsed:.3f}s for {len(hostile)} chars")
-
-    def test_key_value_flood_is_linear(self) -> None:
-        module = self._module()
-        hostile = "api_key=SYNTHETIC-FLOOD-VALUE\n" * 40_000  # 1 MiB 打码负载
-        start = time.perf_counter()
-        sanitized = module.sanitize_read_text(hostile)
-        elapsed = time.perf_counter() - start
-        self.assertNotIn("SYNTHETIC-FLOOD-VALUE", sanitized)
-        self.assertEqual(sanitized.count("[REDACTED]"), 40_000)
-        self.assertLess(elapsed, 1.0, f"sanitize took {elapsed:.3f}s for {len(hostile)} chars")
 
 
 if __name__ == "__main__":

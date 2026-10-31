@@ -3827,136 +3827,190 @@ def command_amend(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     }
 
 
-# ANSI 清理必须线性：OSC 体不允许跨行、封顶 1024 字符，且体里不能再含
-# ESC，否则「无结束符的 \x1b ]」会让 re 对每个起点扫到文件尾，呈平方级。
-ANSI_SEQUENCE_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]{0,1024}(?:\x07|\x1b\\)?)"
-)
-BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)[a-z0-9._~+/=-]{8,}")
-PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?"
-    r"(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
-    re.DOTALL,
-)
-# 「键 = 值」打码是结构化判定，不是又一条正则：先定位键名加冒号/等号，
-# 再把键名切段做后缀匹配，命中才决定值遮到哪里。三种写法（KEY=VALUE、
-# key: value、"key": value）与 export/set 前缀、任意嵌套自然统一。
-KEY_SEPARATOR_RE = re.compile(
-    r"(?P<key>(?P<quote>[\"']?)[A-Za-z_][A-Za-z0-9_.-]*(?P=quote))"
-    r"(?P<separator>[ \t]*[:=][ \t]*)"
-)
-# 驼峰切分用零宽边界：小写/数字后跟大写切开，大写后跟「大写+小写」切开
-# （AWSKey → AWS|Key）。全大写段（API、KEY）不会被拆成单字母。
-CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z0-9])")
-# 敏感词只看键名结尾：最后一段命中 SEGMENTS，或最后两段拼成 `x_y` 命中
-# PAIRS。token/secret 已是单段敏感词，所以 PAIRS 只需要收尾是 key/keys/id
-# 的组合；soft_token_budget、input_tokens、token_count 因此不会被误伤。
-SENSITIVE_KEY_SUFFIX_SEGMENTS = frozenset({
-    "password", "passwd", "pwd", "pass", "secret", "token", "apikey", "appkey",
-    "credential", "credentials", "auth", "authorization", "cookie", "cookies",
-    "session", "passphrase", "privatekey", "accesstoken", "refreshtoken",
-})
-SENSITIVE_KEY_SUFFIX_PAIRS = frozenset({
-    "api_key", "api_keys", "access_key", "access_keys", "secret_key",
-    "secret_keys", "private_key", "private_keys", "signing_key", "session_key",
-    "encryption_key", "shared_key", "master_key", "app_key", "secret_id",
-})
-READ_TEXT_MAX_BYTES = 5 * 1024 * 1024
+# 只读接口只返回「元数据白名单投影」，不返回任何自由文本原文（rev 175）。
+#
+# 证据、评审报告、loop 日志与 manifest 的正文一律不经读取接口与 socket；接口只给
+# 路径、大小、sha256、mtime、所属事件与 attempt，原文由 GUI 按本机路径自己打开。
+# 事件同理：逐字段白名单投影，未知字段直接丢弃（不是打码后返回）。因此这里没有
+# 「对任意文本打码」的实现，也就没有「打码漏了一种写法」这类问题。
+#
+# 仍会返回的少量人写短字段，及其不构成原文泄漏面的理由：
+# - 事件 `reason` 与阻塞事件的 `metadata.required_action`：控制器命令的一行
+#   `--reason`/`--required-action` 参数，PROJECT-STATUS.md 的「阻塞与失败」表本就
+#   原样展示它们；
+# - 评审记录 review.json 的 `decision` 与 `blockers`：控制器 `review --blocker` 写入的
+#   结构化标题，经 review_sha256 校验后才返回，不是评审报告正文；
+# - README frontmatter 的 `name_zh`/`stage`：PROJECT-STATUS.md 标题与首行本就展示；
+# - Graph 里的节点标题、合同目标与验收标准：work-graph.yaml 是静态规格，节点标题
+#   在 PROJECT-STATUS.md 展示，合同摘要是设计稿 §5.1 第 2 条要求的字段。
+# 这些字段一律经 short_text 限长、去掉控制序列与双向控制字符，非字符串返回 null。
 READ_SOURCE_MAX_BYTES = 50 * 1024 * 1024
-READ_STRING_MAX_CHARS = 16 * 1024
+READ_RECORD_MAX_BYTES = 1024 * 1024
 READ_SNAPSHOT_ATTEMPTS = 3
+READ_LABEL_CHARS = 128
+READ_SHORT_TEXT_CHARS = 300
+READ_CONTRACT_TEXT_CHARS = 2000
+READ_PATH_CHARS = 512
+READ_LIST_ITEMS = 100
+READ_FILE_REFERENCES = 200
+SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+# 输入先截到上限的几倍再做处理，工作量与原文长度无关；序列体不含 ESC，线性。
+TERMINAL_SEQUENCE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?)")
+BIDI_CONTROL_CHARACTERS = frozenset(
+    chr(code) for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F, 0x061C)
+)
 
 
-def key_tail_is_sensitive(key_name: str) -> bool:
-    """键名按 `_ - .` 与驼峰切段后，最后一段/最后两段组合是否命中敏感词。
-
-    切段全部小写化再匹配，`ApiKey`、`api-key`、`API_KEY` 等价。前缀（如
-    `DB_PASSWORD` 的 `DB`）不参与判定：敏感词必须落在键名结尾，因此
-    `soft_token_budget`、`input_tokens`、`token_count` 不会命中。
-    """
-    segments: list[str] = []
-    for chunk in re.split(r"[_\-.]", key_name):
-        segments.extend(part for part in CAMEL_BOUNDARY_RE.split(chunk) if part)
-    if not segments:
-        return False
-    lowered = [part.lower() for part in segments]
-    if lowered[-1] in SENSITIVE_KEY_SUFFIX_SEGMENTS:
-        return True
-    if len(lowered) >= 2:
-        return f"{lowered[-2]}_{lowered[-1]}" in SENSITIVE_KEY_SUFFIX_PAIRS
-    return False
-
-
-def redact_sensitive_assignments(value: str) -> str:
-    """逐个「键 = 值」判定并遮蔽敏感值，线性扫描整段文本。
-
-    值的边界：带配对引号（`"`/`'`，允许 `\\"`、`\\n` 转义）时遮到闭引号；
-    否则遮到行尾（空格、逗号都算值的一部分，JSON 里 `"key":"v",` 的逗号
-    保留）。非敏感键的任何内容都不动。
-    """
-    pieces: list[str] = []
-    position = 0
-    while True:
-        match = KEY_SEPARATOR_RE.search(value, position)
-        if match is None:
-            break
-        raw_key = match.group("key")
-        key_name = raw_key[1:-1] if raw_key[0] in "\"'" else raw_key
-        pieces.append(value[position:match.end("separator")])
-        position = match.end("separator")
-        if not key_tail_is_sensitive(key_name):
+def short_text(value: Any, limit: int = READ_SHORT_TEXT_CHARS) -> str | None:
+    """人写短字段的显示形态：单行、无控制序列、限长；非字符串一律 null。"""
+    if not isinstance(value, str):
+        return None
+    clipped = len(value) > limit * 4 + 16
+    bounded = TERMINAL_SEQUENCE_RE.sub("", value[: limit * 4 + 16])
+    characters: list[str] = []
+    for character in bounded:
+        code = ord(character)
+        if character in "\t\n\r":
+            characters.append(" ")
+        elif code < 32 or 127 <= code < 160 or character in BIDI_CONTROL_CHARACTERS:
             continue
-        index = match.end()
-        limit = len(value)
-        end_of_line = value.find("\n", index)
-        if end_of_line != -1:
-            limit = end_of_line
-        if index < limit and value[index] in "\"'":
-            closing_quote = value[index]
-            index += 1
-            while index < limit:
-                character = value[index]
-                if character == "\\" and index + 1 < limit:
-                    index += 2
-                    continue
-                if character == closing_quote:
-                    index += 1
-                    break
-                index += 1
         else:
-            index = limit
-        pieces.append("[REDACTED]")
-        position = index
-    pieces.append(value[position:])
-    return "".join(pieces)
+            characters.append(character)
+    text = "".join(characters).strip()
+    if len(text) > limit or clipped:
+        return text[:limit].rstrip() + "…"
+    return text
 
 
-def sanitize_read_text(value: str, *, limit: int | None = None) -> str:
-    value = ANSI_SEQUENCE_RE.sub("", value)
-    value = "".join(
-        character
-        for character in value
-        if character in "\n\t" or (ord(character) >= 32 and ord(character) not in range(127, 160))
+def label_field(value: Any) -> str | None:
+    return short_text(value, READ_LABEL_CHARS)
+
+
+def path_field(value: Any) -> str | None:
+    return short_text(value, READ_PATH_CHARS)
+
+
+def sha256_field(value: Any) -> str | None:
+    return value if isinstance(value, str) and SHA256_HEX_RE.fullmatch(value) else None
+
+
+def int_field(value: Any) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def number_field(value: Any) -> int | float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return value
+
+
+def bool_field(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def list_field(value: Any, item: Any) -> list[Any] | None:
+    if not isinstance(value, list):
+        return None
+    return [item(entry) for entry in value[:READ_LIST_ITEMS]]
+
+
+def mapping_field(value: Any, fields: dict[str, Any]) -> dict[str, Any] | None:
+    """按字段白名单投影一个映射；不在白名单里的键直接丢弃。"""
+    if not isinstance(value, dict):
+        return None
+    return {key: project(value[key]) for key, project in fields.items() if key in value}
+
+
+ACTOR_FIELDS: dict[str, Any] = {
+    "id": label_field,
+    "model": label_field,
+    "role": label_field,
+    "route_class": label_field,
+}
+USAGE_FIELDS: dict[str, Any] = {
+    key: number_field
+    for key in (
+        "cost_cny",
+        "elapsed_seconds",
+        "frontier_calls",
+        "input_tokens",
+        "output_tokens",
+        "worker_rounds",
     )
-    value = PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", value)
-    value = BEARER_TOKEN_RE.sub(r"\1[REDACTED]", value)
-    value = redact_sensitive_assignments(value)
-    if limit is not None and len(value) > limit:
-        return value[:limit] + "\n[TRUNCATED]"
-    return value
+}
+FILE_STATE_FIELDS: dict[str, Any] = {
+    "path": path_field,
+    "exists": bool_field,
+    "sha256": sha256_field,
+    "size_bytes": int_field,
+}
+EVIDENCE_SNAPSHOT_FIELDS: dict[str, Any] = {
+    "type": label_field,
+    "source_path": path_field,
+    "snapshot_path": path_field,
+    "sha256": sha256_field,
+    "size_bytes": int_field,
+}
+# metadata 的已知键（见 command_start/submit/review/block/fail/amend）。owner_quote
+# 是 owner 原话、PROJECT-STATUS.md 不展示，按「未知即丢弃」同样不返回。
+EVENT_METADATA_FIELDS: dict[str, Any] = {
+    "graph_sha256": sha256_field,
+    "graph_revision": int_field,
+    "node_spec_sha256": sha256_field,
+    "from_node_spec_sha256": sha256_field,
+    "to_node_spec_sha256": sha256_field,
+    "manifest_path": path_field,
+    "manifest_sha256": sha256_field,
+    "review_path": path_field,
+    "review_sha256": sha256_field,
+    "required_action": short_text,
+    "loop_log_before": lambda value: mapping_field(value, FILE_STATE_FIELDS),
+    "evidence_snapshots": lambda value: list_field(
+        value, lambda item: mapping_field(item, EVIDENCE_SNAPSHOT_FIELDS)
+    ),
+    "budget_overrun": lambda value: list_field(value, short_text),
+}
+EVENT_FIELDS: dict[str, Any] = {
+    "event_id": label_field,
+    "seq": int_field,
+    "schema_version": label_field,
+    "event_type": label_field,
+    "occurred_at": label_field,
+    "project_id": label_field,
+    "node_id": label_field,
+    "attempt": int_field,
+    "from_status": label_field,
+    "to_status": label_field,
+    "graph_revision": int_field,
+    "graph_sha256": sha256_field,
+    "prev_event_sha256": sha256_field,
+    "event_sha256": sha256_field,
+    "reason": short_text,
+    "actor": lambda value: mapping_field(value, ACTOR_FIELDS),
+    "evidence_refs": lambda value: list_field(value, path_field),
+    "usage": lambda value: mapping_field(value, USAGE_FIELDS),
+    "metadata": lambda value: mapping_field(value, EVENT_METADATA_FIELDS),
+}
+EVENT_PROJECTION_NOTE = (
+    "whitelist projection: unknown fields are dropped; event_sha256 is the ledger hash "
+    "of the full record and cannot be recomputed from this projection"
+)
 
 
-def sanitize_read_json(value: Any) -> Any:
-    if isinstance(value, str):
-        return sanitize_read_text(value, limit=READ_STRING_MAX_CHARS)
-    if isinstance(value, list):
-        return [sanitize_read_json(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            sanitize_read_text(str(key), limit=256): sanitize_read_json(item)
-            for key, item in value.items()
-        }
-    return value
+def project_event(event: dict[str, Any]) -> dict[str, Any]:
+    projected = mapping_field(event, EVENT_FIELDS)
+    assert projected is not None
+    return projected
+
+
+def project_limits(limits: Any) -> dict[str, Any]:
+    if not isinstance(limits, dict):
+        return {}
+    return {
+        key: number_field(value)
+        for key, value in limits.items()
+        if isinstance(key, str) and len(key) <= READ_LABEL_CHARS
+    }
 
 
 def read_graph_bytes(root: Path) -> tuple[dict[str, Any], str]:
@@ -3965,10 +4019,36 @@ def read_graph_bytes(root: Path) -> tuple[dict[str, Any], str]:
         raw = path.read_bytes()
         graph = yaml.safe_load(raw)
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ProjectCtlError(f"cannot read YAML {path}: {exc}") from exc
+        raise ProjectCtlError(f"cannot read YAML {path}: {yaml_error_location(exc)}") from exc
     if not isinstance(graph, dict):
         raise ProjectCtlError(f"YAML root must be a mapping: {path}")
     return graph, sha256_bytes(raw)
+
+
+def yaml_error_location(exc: BaseException) -> str:
+    """读取接口的报错不带出源文本：PyYAML 的消息会附上出错行的原文片段。"""
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        return f"{type(exc).__name__} at line {mark.line + 1}, column {mark.column + 1}"
+    if isinstance(exc, OSError):
+        return exc.strerror or type(exc).__name__
+    return type(exc).__name__
+
+
+def read_frontmatter(root: Path) -> dict[str, Any]:
+    try:
+        return load_readme_frontmatter(root)
+    except yaml.YAMLError as exc:  # pragma: no cover - load_readme_frontmatter wraps it
+        raise ProjectCtlError(f"README.md frontmatter: {yaml_error_location(exc)}") from exc
+    except ProjectCtlError as exc:
+        cause = exc.__cause__
+        if isinstance(cause, yaml.YAMLError):
+            raise ProjectCtlError(
+                f"invalid README.md frontmatter: {yaml_error_location(cause)}"
+            ) from exc
+        raise
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ProjectCtlError(f"README.md is not readable: {yaml_error_location(exc)}") from exc
 
 
 def read_event_bytes(path: Path) -> list[dict[str, Any]]:
@@ -4029,46 +4109,48 @@ def read_snapshot(root: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]]
     raise AssertionError("unreachable")
 
 
-def read_envelope(graph: dict[str, Any], graph_hash: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+def read_envelope(
+    root: Path, graph: dict[str, Any], graph_hash: str, events: list[dict[str, Any]]
+) -> dict[str, Any]:
     return {
-        "graph": {"revision": graph["graph_revision"], "sha256": graph_hash},
-        "event_cursor": events[-1].get("event_id") if events else None,
+        "graph": {"revision": int_field(graph.get("graph_revision")), "sha256": graph_hash},
+        "event_cursor": label_field(events[-1].get("event_id")) if events else None,
+        # GUI 打开原文用：项目内相对路径拼在这个本机根目录下，由 GUI 自己读。
+        "project_root": str(root),
+        "content_policy": "metadata-only",
     }
 
 
-def read_budget(usage: dict[str, int | float], limits: dict[str, Any]) -> dict[str, Any]:
+def read_budget(usage: dict[str, int | float], limits: Any) -> dict[str, Any]:
     return {
         "used": {
             **usage,
             "tokens": usage["input_tokens"] + usage["output_tokens"],
             "elapsed_minutes": usage["elapsed_seconds"] / 60,
         },
-        "limits": limits,
+        "limits": project_limits(limits),
     }
 
 
 def command_read_project(_args: argparse.Namespace, root: Path) -> dict[str, Any]:
     graph, graph_hash, events = read_snapshot(root)
-    frontmatter = load_readme_frontmatter(root)
+    frontmatter = read_frontmatter(root)
     states, _ = replay_states(graph, events)
     project_budget = graph["policies"]["project_budget"]
-    return sanitize_read_json(
-        {
-            **read_envelope(graph, graph_hash, events),
-            "project": {
-                "id": graph["project_id"],
-                "short_name": frontmatter.get("name_zh")
-                or frontmatter.get("name")
-                or graph["project_id"],
-                "lifecycle": frontmatter.get("stage"),
-                "health": project_health(states),
-                "node_counts": {
-                    state: Counter(states.values()).get(state, 0) for state in NODE_STATES
-                },
-                "budget": read_budget(accumulated_usage(events), project_budget),
-            },
-        }
-    )
+    counts = Counter(states.values())
+    return {
+        **read_envelope(root, graph, graph_hash, events),
+        "project": {
+            "id": label_field(graph.get("project_id")),
+            "short_name": label_field(
+                frontmatter.get("name_zh") or frontmatter.get("name") or graph.get("project_id")
+            ),
+            "lifecycle": label_field(frontmatter.get("stage")),
+            "health": project_health(states),
+            "node_counts": {state: counts.get(state, 0) for state in NODE_STATES},
+            "budget": read_budget(accumulated_usage(events), project_budget),
+        },
+    }
 
 
 def open_project_file(root: Path, relative: str) -> int:
@@ -4128,45 +4210,69 @@ def bounded_file_digest(handle: Any, relative: str) -> tuple[str, int]:
     return digest.hexdigest(), processed
 
 
+def file_metadata(root: Path, relative: Any, cache: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """一个项目内文件的元数据：只有路径、可读性、大小、sha256、mtime，没有正文。"""
+    if not isinstance(relative, str):
+        return {"path": None, "readable": False, "error": "path is not a string"}
+    if relative not in cache:
+        metadata: dict[str, Any] = {
+            "path": path_field(relative),
+            "readable": False,
+            "sha256": None,
+            "size_bytes": None,
+            "mtime_ns": None,
+        }
+        try:
+            with os.fdopen(open_project_file(root, relative), "rb") as handle:
+                mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
+                digest, size = bounded_file_digest(handle, relative)
+            metadata.update(readable=True, sha256=digest, size_bytes=size, mtime_ns=mtime_ns)
+        except (ProjectCtlError, OSError, ValueError) as exc:
+            metadata["error"] = short_text(str(exc))
+        cache[relative] = metadata
+    return dict(cache[relative])
+
+
 def evidence_entry(
     root: Path,
-    relative: str,
+    relative: Any,
     event: dict[str, Any],
     cache: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    if relative not in cache:
-        metadata: dict[str, Any] = {"readable": False, "sha256": None, "size_bytes": None}
-        try:
-            with os.fdopen(open_project_file(root, relative), "rb") as handle:
-                digest, size = bounded_file_digest(handle, relative)
-            metadata.update(readable=True, sha256=digest, size_bytes=size)
-        except (ProjectCtlError, OSError) as exc:
-            metadata["error"] = str(exc)
-        cache[relative] = metadata
     return {
-        "path": relative,
-        "event_id": event.get("event_id"),
-        "attempt": event.get("attempt"),
-        **cache[relative],
+        **file_metadata(root, relative, cache),
+        "event_id": label_field(event.get("event_id")),
+        "event_type": label_field(event.get("event_type")),
+        "attempt": int_field(event.get("attempt")),
     }
+
+
+def event_metadata(event: dict[str, Any]) -> dict[str, Any]:
+    metadata = event.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def event_evidence_refs(event: dict[str, Any]) -> list[Any]:
+    refs = event.get("evidence_refs")
+    return refs[:READ_LIST_ITEMS] if isinstance(refs, list) else []
 
 
 def attempt_contract(
     node: dict[str, Any], event: dict[str, Any], *, amended: bool = False
 ) -> dict[str, Any]:
-    metadata = event.get("metadata", {})
+    metadata = event_metadata(event)
     spec_hash = (
         metadata.get("to_node_spec_sha256") if amended else metadata.get("node_spec_sha256")
     )
     text_available = spec_hash == node_spec_sha256(node)
     return {
-        "graph_revision": event.get("graph_revision"),
-        "graph_sha256": event.get("graph_sha256"),
-        "node_spec_sha256": spec_hash,
+        "graph_revision": int_field(event.get("graph_revision")),
+        "graph_sha256": sha256_field(event.get("graph_sha256")),
+        "node_spec_sha256": sha256_field(spec_hash),
         "text_available": text_available,
-        "objective": node.get("objective") if text_available else None,
+        "objective": contract_text(node.get("objective")) if text_available else None,
         "acceptance_criteria": (
-            node.get("verification", {}).get("acceptance_criteria", [])
+            list_field(node.get("verification", {}).get("acceptance_criteria", []), contract_text)
             if text_available
             else None
         ),
@@ -4174,25 +4280,85 @@ def attempt_contract(
     }
 
 
-def review_summary(event: dict[str, Any]) -> dict[str, Any]:
-    metadata = event.get("metadata", {})
-    return {
-        "event_id": event.get("event_id"),
-        "occurred_at": event.get("occurred_at"),
-        "decision": "accept" if event.get("event_type") == "node_accepted" else "rework",
-        "reviewer": event.get("actor"),
-        "reason": event.get("reason", ""),
-        "report_path": next(
-            (
-                path
-                for path in event.get("evidence_refs", [])
-                if path != metadata.get("review_path")
-            ),
-            metadata.get("review_path"),
-        ),
-        "review_path": metadata.get("review_path"),
-        "review_sha256": metadata.get("review_sha256"),
+def contract_text(value: Any) -> str | None:
+    return short_text(value, READ_CONTRACT_TEXT_CHARS)
+
+
+def review_record_summary(root: Path, relative: Any, expected_hash: Any) -> dict[str, Any]:
+    """评审记录 review.json 的结构化结论：decision 与 blockers 标题，不含报告正文。
+
+    review.json 由控制器 `review` 写入并在账本里记了 review_sha256；只有内嵌哈希、
+    账本哈希与实际内容三者一致才返回其中的结构化字段，否则 verified=false。
+    """
+    summary: dict[str, Any] = {
+        "path": path_field(relative),
+        "verified": False,
+        "decision": None,
+        "blockers": None,
     }
+    if not isinstance(relative, str):
+        summary["error"] = "review record path is missing"
+        return summary
+    try:
+        with os.fdopen(open_project_file(root, relative), "rb") as handle:
+            raw = handle.read(READ_RECORD_MAX_BYTES + 1)
+        if len(raw) > READ_RECORD_MAX_BYTES:
+            raise ProjectCtlError("review record exceeds the processing limit")
+        value = json.loads(raw.decode("utf-8"))
+        if not isinstance(value, dict):
+            raise ProjectCtlError("review record must be an object")
+        without_hash = dict(value)
+        embedded_hash = without_hash.pop("review_sha256", None)
+        actual_hash = sha256_bytes(canonical_json(without_hash))
+        if embedded_hash != actual_hash or expected_hash != actual_hash:
+            raise ProjectCtlError("review record hash mismatch")
+    except (ProjectCtlError, OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
+        summary["error"] = short_text(str(exc))
+        return summary
+    summary.update(
+        verified=True,
+        decision=label_field(value.get("decision")),
+        blockers=list_field(value.get("blockers"), short_text),
+    )
+    return summary
+
+
+def review_summary(root: Path, event: dict[str, Any]) -> dict[str, Any]:
+    metadata = event_metadata(event)
+    review_path = metadata.get("review_path")
+    return {
+        "event_id": label_field(event.get("event_id")),
+        "occurred_at": label_field(event.get("occurred_at")),
+        "decision": "accept" if event.get("event_type") == "node_accepted" else "rework",
+        "reviewer": mapping_field(event.get("actor"), ACTOR_FIELDS),
+        "reason": short_text(event.get("reason")),
+        "report_path": path_field(
+            next(
+                (path for path in event_evidence_refs(event) if path != review_path),
+                review_path,
+            )
+        ),
+        "review_path": path_field(review_path),
+        "review_sha256": sha256_field(metadata.get("review_sha256")),
+        "record": review_record_summary(root, review_path, metadata.get("review_sha256")),
+    }
+
+
+def status_entry(event: dict[str, Any]) -> dict[str, Any]:
+    entry = {
+        "event_id": label_field(event.get("event_id")),
+        "occurred_at": label_field(event.get("occurred_at")),
+        "event_type": label_field(event.get("event_type")),
+        "attempt": int_field(event.get("attempt")),
+        "from_status": label_field(event.get("from_status")),
+        "to_status": label_field(event.get("to_status")),
+        "reason": short_text(event.get("reason")),
+        "actor": mapping_field(event.get("actor"), ACTOR_FIELDS),
+    }
+    required_action = event_metadata(event).get("required_action")
+    if required_action is not None:
+        entry["required_action"] = short_text(required_action)
+    return entry
 
 
 def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
@@ -4203,10 +4369,10 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     states, _ = replay_states(graph, events)
     node_events = [event for event in events if event.get("node_id") == args.node_id]
     attempts: dict[int, dict[str, Any]] = {}
-    evidence_cache: dict[str, dict[str, Any]] = {}
+    file_cache: dict[str, dict[str, Any]] = {}
     for event in node_events:
         attempt_number = event.get("attempt")
-        if not isinstance(attempt_number, int):
+        if not isinstance(attempt_number, int) or isinstance(attempt_number, bool):
             continue
         attempt = attempts.setdefault(
             attempt_number,
@@ -4214,74 +4380,68 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
                 "attempt": attempt_number,
                 "executor": None,
                 "contract": None,
+                "loop_log_before": None,
                 "submissions": [],
                 "reviews": [],
                 "evidence": [],
             },
         )
-        if event.get("event_type") == "node_started":
-            attempt["executor"] = event.get("actor")
+        event_type = event.get("event_type")
+        metadata = event_metadata(event)
+        if event_type == "node_started":
+            attempt["executor"] = mapping_field(event.get("actor"), ACTOR_FIELDS)
             attempt["contract"] = attempt_contract(node, event)
-        if event.get("event_type") == "node_contract_amended":
+            attempt["loop_log_before"] = mapping_field(
+                metadata.get("loop_log_before"), FILE_STATE_FIELDS
+            )
+        if event_type == "node_contract_amended":
             attempt["contract"] = attempt_contract(node, event, amended=True)
-        if event.get("event_type") == "node_submitted":
+        if event_type == "node_submitted":
             attempt["submissions"].append(
                 {
-                    "event_id": event.get("event_id"),
-                    "occurred_at": event.get("occurred_at"),
-                    "summary": event.get("reason", ""),
-                    "manifest_path": event.get("metadata", {}).get("manifest_path"),
-                    "manifest_sha256": event.get("metadata", {}).get("manifest_sha256"),
+                    "event_id": label_field(event.get("event_id")),
+                    "occurred_at": label_field(event.get("occurred_at")),
+                    "summary": short_text(event.get("reason")),
+                    "manifest_path": path_field(metadata.get("manifest_path")),
+                    "manifest_sha256": sha256_field(metadata.get("manifest_sha256")),
                 }
             )
-        if event.get("event_type") in {"node_accepted", "node_rework"}:
-            attempt["reviews"].append(review_summary(event))
-        for relative in event.get("evidence_refs", []):
-            attempt["evidence"].append(evidence_entry(root, relative, event, evidence_cache))
+        if event_type in {"node_accepted", "node_rework"}:
+            attempt["reviews"].append(review_summary(root, event))
+        for relative in event_evidence_refs(event):
+            attempt["evidence"].append(evidence_entry(root, relative, event, file_cache))
     for attempt_number, attempt in attempts.items():
         attempt_events = [event for event in node_events if event.get("attempt") == attempt_number]
-        attempt["budget"] = read_budget(accumulated_usage(attempt_events), node["budget"])
-    result = {
-        **read_envelope(graph, graph_hash, events),
+        attempt["budget"] = read_budget(accumulated_usage(attempt_events), node.get("budget"))
+    verification = node.get("verification")
+    criteria = verification.get("acceptance_criteria", []) if isinstance(verification, dict) else []
+    return {
+        **read_envelope(root, graph, graph_hash, events),
         "node": {
-            "id": node["id"],
-            "title": node.get("title"),
-            "short_name": node.get("name"),
+            "id": label_field(node["id"]),
+            "title": short_text(node.get("title")),
+            "short_name": label_field(node.get("name")),
             "status": states[node["id"]],
             "contract": {
-                "objective": node.get("objective"),
-                "depends_on": node.get("depends_on", []),
-                "read_scope": node.get("read_scope", []),
-                "write_scope": node.get("write_scope", []),
-                "deliverables": node.get("deliverables", []),
-                "acceptance_criteria": node.get("verification", {}).get(
-                    "acceptance_criteria", []
-                ),
+                "objective": contract_text(node.get("objective")),
+                "depends_on": list_field(node.get("depends_on", []), label_field),
+                "read_scope": list_field(node.get("read_scope", []), path_field),
+                "write_scope": list_field(node.get("write_scope", []), path_field),
+                "deliverables": list_field(node.get("deliverables", []), path_field),
+                "acceptance_criteria": list_field(criteria, contract_text),
                 "spec_sha256": node_spec_sha256(node),
             },
-            "status_history": [
-                {
-                    "event_id": event.get("event_id"),
-                    "occurred_at": event.get("occurred_at"),
-                    "event_type": event.get("event_type"),
-                    "attempt": event.get("attempt"),
-                    "from_status": event.get("from_status"),
-                    "to_status": event.get("to_status"),
-                    "reason": event.get("reason", ""),
-                    "actor": event.get("actor"),
-                }
-                for event in node_events
-            ],
+            "status_history": [status_entry(event) for event in node_events],
             "attempts": [attempts[key] for key in sorted(attempts)],
             "evidence": [
-                evidence_entry(root, relative, event, evidence_cache)
+                evidence_entry(root, relative, event, file_cache)
                 for event in node_events
-                for relative in event.get("evidence_refs", [])
+                for relative in event_evidence_refs(event)
             ],
-            "budget": read_budget(accumulated_usage(events, node["id"]), node["budget"]),
+            "loop_log": file_metadata(root, f"4.eval/loops/{node['id']}.md", file_cache),
+            "budget": read_budget(accumulated_usage(events, node["id"]), node.get("budget")),
         },
     }
-    return sanitize_read_json(result)
 
 
 def event_index(events: list[dict[str, Any]], cursor: str) -> int:
@@ -4309,64 +4469,74 @@ def command_read_events(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         has_more = start > 0
         direction = "tail"
     next_cursor = page[-1].get("event_id") if page else args.cursor
-    result = {
-        **read_envelope(graph, graph_hash, events),
-        "events": page,
+    return {
+        **read_envelope(root, graph, graph_hash, events),
+        "projection": EVENT_PROJECTION_NOTE,
+        "events": [project_event(event) for event in page],
         "page": {
             "direction": direction,
-            "cursor": next_cursor,
-            "next_cursor": next_cursor,
-            "before_cursor": page[0].get("event_id") if page else args.before,
+            "cursor": label_field(next_cursor),
+            "next_cursor": label_field(next_cursor),
+            "before_cursor": label_field(page[0].get("event_id") if page else args.before),
             "has_more": has_more,
         },
     }
-    return sanitize_read_json(result)
 
 
-def command_read_text(args: argparse.Namespace, root: Path) -> dict[str, Any]:
-    if not 1 <= args.max_bytes <= READ_TEXT_MAX_BYTES:
-        raise ProjectCtlError(f"--max-bytes must be between 1 and {READ_TEXT_MAX_BYTES}")
+def normalized_reference(value: Any) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    return Path(value).as_posix()
+
+
+def file_references(events: list[dict[str, Any]], relative: str) -> list[dict[str, Any]]:
+    """账本里哪些事件引用了这个文件、以什么身份（证据、manifest、评审记录、loop 日志、快照）。"""
+    target = normalized_reference(relative)
+    references: list[dict[str, Any]] = []
+    for event in events:
+        metadata = event_metadata(event)
+        candidates: list[tuple[str, Any]] = [
+            ("evidence", path) for path in event_evidence_refs(event)
+        ]
+        candidates.append(("manifest", metadata.get("manifest_path")))
+        candidates.append(("review_record", metadata.get("review_path")))
+        loop_before = metadata.get("loop_log_before")
+        if isinstance(loop_before, dict):
+            candidates.append(("loop_log", loop_before.get("path")))
+        snapshots = metadata.get("evidence_snapshots")
+        for snapshot in snapshots[:READ_LIST_ITEMS] if isinstance(snapshots, list) else []:
+            if isinstance(snapshot, dict):
+                candidates.append(("snapshot_source", snapshot.get("source_path")))
+                candidates.append(("snapshot", snapshot.get("snapshot_path")))
+        for role in sorted({role for role, path in candidates if normalized_reference(path) == target}):
+            references.append(
+                {
+                    "event_id": label_field(event.get("event_id")),
+                    "event_type": label_field(event.get("event_type")),
+                    "node_id": label_field(event.get("node_id")),
+                    "attempt": int_field(event.get("attempt")),
+                    "role": role,
+                }
+            )
+    return references
+
+
+def command_read_file(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    """项目内单个文件的元数据。正文不经此接口返回，GUI 按 project_root/path 自己打开。"""
     graph, graph_hash, events = read_snapshot(root)
     with os.fdopen(open_project_file(root, args.path), "rb") as handle:
-        if os.fstat(handle.fileno()).st_size > READ_SOURCE_MAX_BYTES:
-            raise ProjectCtlError(
-                f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {args.path}"
-            )
-        source = handle.read(READ_SOURCE_MAX_BYTES + 1)
-    if len(source) > READ_SOURCE_MAX_BYTES:
-        raise ProjectCtlError(
-            f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {args.path}"
-        )
-    try:
-        full_text = source.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ProjectCtlError(f"not valid UTF-8 text: {args.path}") from exc
-    if "\x00" in full_text:
-        raise ProjectCtlError(f"not plain text (NUL byte): {args.path}")
-    sanitized = sanitize_read_text(full_text).encode("utf-8")
-    truncated = len(sanitized) > args.max_bytes
-    raw = sanitized[: args.max_bytes]
-    while raw:
-        try:
-            text = raw.decode("utf-8")
-            break
-        except UnicodeDecodeError as exc:
-            if exc.reason != "unexpected end of data" or exc.end != len(raw):
-                raise ProjectCtlError(f"not valid UTF-8 text: {args.path}") from exc
-            raw = raw[:-1]
-    else:
-        text = ""
-    if truncated:
-        text += "\n[TRUNCATED]"
+        mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
+        digest, size = bounded_file_digest(handle, args.path)
+    references = file_references(events, args.path)
     return {
-        **read_envelope(graph, graph_hash, events),
+        **read_envelope(root, graph, graph_hash, events),
         "file": {
-            "path": args.path,
-            "sha256": sha256_bytes(source),
-            "size_bytes": len(source),
-            "text": text,
-            "truncated": truncated,
-            "max_bytes": args.max_bytes,
+            "path": path_field(args.path),
+            "sha256": digest,
+            "size_bytes": size,
+            "mtime_ns": mtime_ns,
+            "references": references[:READ_FILE_REFERENCES],
+            "references_truncated": len(references) > READ_FILE_REFERENCES,
         },
     }
 
@@ -4465,12 +4635,13 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     read_events_parser.add_argument("--limit", type=nonnegative_int, default=50)
     read_events_parser.set_defaults(handler=command_read_events)
 
-    read_text_parser = subparsers.add_parser(
-        "read-text", help="Read bounded, sanitized plain text inside the project"
+    read_file_parser = subparsers.add_parser(
+        "read-file",
+        help="Read metadata (size, sha256, mtime, ledger references) of a project file; "
+        "never returns file content",
     )
-    read_text_parser.add_argument("path")
-    read_text_parser.add_argument("--max-bytes", type=nonnegative_int, default=1024 * 1024)
-    read_text_parser.set_defaults(handler=command_read_text)
+    read_file_parser.add_argument("path")
+    read_file_parser.set_defaults(handler=command_read_file)
 
     start_parser = subparsers.add_parser("start", help="Start one ready or rework node")
     start_parser.add_argument("node_id")
