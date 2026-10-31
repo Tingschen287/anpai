@@ -175,6 +175,30 @@ python3 .../projectctl.py --project . amend <node_id> --actor planner \
 - 关闭：删除 `policies.contract_amendment`（需递增 revision 并 `init`）。`amend` 命令随即
   拒绝执行；更早 revision 中的 `node_contract_amended` 事件仍是有效历史，校验照常通过。
 
+## 不写盘的 JSON 读取
+
+以下子命令不取得项目锁、不追加事件、不重写 `PROJECT-STATUS.md`，供本机界面轮询。
+每个结果都带读取时的 `graph.revision`、`graph.sha256` 和 `event_cursor`；Graph 或事件账本
+不可读时返回错误，不用空结果代替：
+
+```bash
+python3 .../projectctl.py --project . --format json read-project
+python3 .../projectctl.py --project . --format json read-node <node_id>
+python3 .../projectctl.py --project . --format json read-events --limit 50
+python3 .../projectctl.py --project . --format json read-events --cursor <event_id> --limit 50
+python3 .../projectctl.py --project . --format json read-text <project_relative_path>
+```
+
+- `read-project`：项目 id、简称、生命周期、健康度、九种节点状态计数和预算用量/上限。
+- `read-node`：状态经过、每个 attempt 的执行者/模型/合同绑定、提交与评审结论、
+  证据路径与当前 sha256、节点预算。
+- `read-events`：默认按时间正序返回尾部一页；`--before` 继续向旧事件翻页，
+  `--cursor` 返回该事件之后的增量。下次增量使用响应的 `page.next_cursor`，
+  不要用全局 `event_cursor` 覆盖分页位置。
+- `read-text`：只接受项目内相对路径，解析后越界（包括软链越界）会拒绝；返回 UTF-8
+  纯文本，去掉 ANSI/控制序列并打码疑似密钥。默认上限 1 MiB，`--max-bytes` 最大
+  5 MiB；截断时 `file.truncated` 为 true，哈希仍是完整文件的 sha256。
+
 ## 验证实现
 
 ```bash

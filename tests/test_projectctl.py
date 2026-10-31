@@ -2232,6 +2232,155 @@ last_error: ""
         self.assertIn(amend_event["event_id"], error)
         self.assertIn("node_contract_amended", error)
 
+    def test_read_project_summary_has_graph_cursor_counts_and_budget(self) -> None:
+        self._init()
+        result = self.result_json("read-project")
+        self.assertEqual(result["graph"]["revision"], 1)
+        self.assertEqual(result["event_cursor"], self._events()[-1]["event_id"])
+        self.assertEqual(result["project"]["id"], "demo-project")
+        self.assertEqual(result["project"]["lifecycle"], "design")
+        self.assertEqual(result["project"]["health"], "on_track")
+        self.assertEqual(result["project"]["node_counts"]["ready"], 1)
+        self.assertEqual(result["project"]["budget"]["used"]["worker_rounds"], 0)
+        self.assertEqual(result["project"]["budget"]["limits"]["max_worker_rounds"], 5)
+
+    def test_read_node_contains_history_attempts_reviews_and_evidence_hashes(self) -> None:
+        self._init()
+        self._start_build()
+        self._submit_build()
+        self._review_build("rework")
+        result = self.result_json("read-node", "build")
+        node = result["node"]
+        self.assertEqual(node["status"], "rework")
+        self.assertEqual(len(node["attempts"]), 1)
+        attempt = node["attempts"][0]
+        self.assertEqual(attempt["executor"]["id"], "worker-a")
+        self.assertEqual(attempt["executor"]["model"], "glm")
+        self.assertEqual(attempt["reviews"][0]["decision"], "rework")
+        self.assertIn("acceptance_criteria", attempt["contract"])
+        self.assertTrue(node["status_history"])
+        self.assertTrue(node["evidence"])
+        self.assertTrue(all(item["sha256"] for item in node["evidence"]))
+        self.assertIn("used", node["budget"])
+        self.assertIn("limits", node["budget"])
+
+    def test_read_events_tail_pages_and_cursor_increment(self) -> None:
+        self._init()
+        self._start_build()
+        first = self.result_json("read-events", "--limit", "1")
+        self.assertEqual(len(first["events"]), 1)
+        self.assertEqual(first["events"][0]["event_type"], "node_started")
+        self.assertTrue(first["page"]["has_more"])
+        older = self.result_json(
+            "read-events", "--before", first["page"]["before_cursor"], "--limit", "1"
+        )
+        self.assertEqual(older["events"][0]["event_type"], "graph_validated")
+        increment = self.result_json(
+            "read-events", "--cursor", older["page"]["next_cursor"], "--limit", "1"
+        )
+        self.assertEqual(increment["events"], first["events"])
+        empty = self.result_json("read-events", "--cursor", first["page"]["next_cursor"])
+        self.assertEqual(empty["events"], [])
+        self.assertEqual(empty["event_cursor"], first["event_cursor"])
+        error = self.run_cli("read-events", "--cursor", "evt_missing", expected=1)
+        self.assertIn("unknown event cursor", json.loads(error.stdout)["error"])
+
+    def test_event_snapshot_cursor_covers_event_appended_during_read(self) -> None:
+        import importlib.util
+        import types
+
+        self._init()
+        spec = importlib.util.spec_from_file_location("projectctl_read_race", PROJECTCTL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        graph = self._load_graph()
+        events = self._events()
+        appended = module.make_event(
+            events=events,
+            graph=graph,
+            graph_hash=module.graph_sha256(self.root),
+            event_type="external_sync",
+            idempotency_key="read-race:new-event",
+            actor_id="test-writer",
+            actor_role="planner",
+            route_class=None,
+            model=None,
+        )
+        original_read_events = module.read_events
+
+        def append_after_snapshot(path):
+            captured = original_read_events(path)
+            module.append_event_unlocked(path, appended)
+            return captured
+
+        module.read_events = append_after_snapshot
+        arguments = types.SimpleNamespace(cursor=None, before=None, limit=50)
+        snapshot = module.command_read_events(arguments, self.root.resolve())
+        module.read_events = original_read_events
+        increment = module.command_read_events(arguments, self.root.resolve())
+        self.assertEqual(snapshot["event_cursor"], events[-1]["event_id"])
+        self.assertNotIn(appended["event_id"], [event["event_id"] for event in snapshot["events"]])
+        after = module.command_read_events(
+            types.SimpleNamespace(
+                cursor=snapshot["page"]["next_cursor"], before=None, limit=50
+            ),
+            self.root.resolve(),
+        )
+        self.assertEqual([event["event_id"] for event in after["events"]], [appended["event_id"]])
+        self.assertEqual(increment["event_cursor"], appended["event_id"])
+
+    def test_read_commands_100_times_do_not_change_ledger_or_status(self) -> None:
+        self._init()
+        watched = [
+            self.root / "PROJECT-STATUS.md",
+            self.root / "4.eval/control/events.jsonl",
+            self.root / "4.eval/control/ledger-head.json",
+        ]
+
+        def fingerprints():
+            return {
+                str(path): (hashlib.sha256(path.read_bytes()).hexdigest(), path.stat().st_mtime_ns)
+                for path in watched
+            }
+
+        before = fingerprints()
+        for _ in range(25):
+            self.result_json("read-project")
+            self.result_json("read-node", "build")
+            self.result_json("read-events", "--limit", "2")
+            self.result_json("read-text", "README.md", "--max-bytes", "128")
+        self.assertEqual(fingerprints(), before)
+
+    def test_read_text_limits_sanitizes_and_rejects_path_escape(self) -> None:
+        self._init()
+        relative = "4.eval/control/evidence/note.txt"
+        secret = "do-not-return-this-secret"
+        self._write(
+            relative,
+            f"\x1b[31mapi_key={secret}\x1b[0m\n" + "x" * 300,
+        )
+        result = self.result_json("read-text", relative, "--max-bytes", "128")
+        file = result["file"]
+        self.assertTrue(file["truncated"])
+        self.assertNotIn(secret, file["text"])
+        self.assertNotIn("\x1b", file["text"])
+        self.assertIn("[REDACTED]", file["text"])
+        self.assertIn(secret, (self.root / relative).read_text(encoding="utf-8"))
+
+        outside = Path(self.temporary.name) / "outside.txt"
+        outside.write_text("token=outside-secret\n", encoding="utf-8")
+        (self.root / "4.eval/control/evidence/escape.txt").symlink_to(outside)
+        for candidate in ("../outside.txt", "4.eval/control/evidence/escape.txt"):
+            error = self.run_cli("read-text", candidate, expected=1)
+            self.assertTrue(json.loads(error.stdout)["error"])
+        self.assertEqual(outside.read_text(encoding="utf-8"), "token=outside-secret\n")
+
+    def test_read_commands_fail_clearly_when_event_log_is_missing(self) -> None:
+        (self.root / "4.eval/control").mkdir(parents=True, exist_ok=True)
+        for arguments in (("read-project",), ("read-node", "build"), ("read-events",)):
+            result = self.run_cli(*arguments, expected=1)
+            self.assertIn("event log is not readable", json.loads(result.stdout)["error"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3826,6 +3826,320 @@ def command_amend(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     }
 
 
+ANSI_SEQUENCE_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
+)
+SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd|authorization|"
+    r"private[_-]?key)\b(\s*[:=]\s*)([\"']?)[^\s,\"'}]+"
+)
+BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)[a-z0-9._~+/=-]{8,}")
+PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+    re.DOTALL,
+)
+READ_TEXT_MAX_BYTES = 5 * 1024 * 1024
+READ_STRING_MAX_CHARS = 16 * 1024
+
+
+def sanitize_read_text(value: str, *, limit: int | None = None) -> str:
+    value = ANSI_SEQUENCE_RE.sub("", value)
+    value = "".join(
+        character
+        for character in value
+        if character in "\n\t" or (ord(character) >= 32 and ord(character) not in range(127, 160))
+    )
+    value = PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", value)
+    value = BEARER_TOKEN_RE.sub(r"\1[REDACTED]", value)
+    value = SECRET_ASSIGNMENT_RE.sub(r"\1\2\3[REDACTED]", value)
+    if limit is not None and len(value) > limit:
+        return value[:limit] + "\n[TRUNCATED]"
+    return value
+
+
+def sanitize_read_json(value: Any) -> Any:
+    if isinstance(value, str):
+        return sanitize_read_text(value, limit=READ_STRING_MAX_CHARS)
+    if isinstance(value, list):
+        return [sanitize_read_json(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            sanitize_read_text(str(key), limit=256): sanitize_read_json(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def read_snapshot(root: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
+    graph = load_graph(root)
+    graph_hash = graph_sha256(root)
+    event_path, _ = control_paths(root, graph)
+    if not event_path.is_file():
+        raise ProjectCtlError(f"event log is not readable: {event_path.relative_to(root)}")
+    events = read_events(event_path)
+    _, transition_errors = replay_states(graph, events)
+    if transition_errors:
+        raise ProjectCtlError("cannot read invalid event history")
+    return graph, graph_hash, events
+
+
+def read_envelope(graph: dict[str, Any], graph_hash: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+    return {
+        "graph": {"revision": graph["graph_revision"], "sha256": graph_hash},
+        "event_cursor": events[-1].get("event_id") if events else None,
+    }
+
+
+def read_budget(usage: dict[str, int | float], limits: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "used": {
+            **usage,
+            "tokens": usage["input_tokens"] + usage["output_tokens"],
+            "elapsed_minutes": usage["elapsed_seconds"] / 60,
+        },
+        "limits": limits,
+    }
+
+
+def command_read_project(_args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    graph, graph_hash, events = read_snapshot(root)
+    frontmatter = load_readme_frontmatter(root)
+    states, _ = replay_states(graph, events)
+    project_budget = graph["policies"]["project_budget"]
+    return {
+        **read_envelope(graph, graph_hash, events),
+        "project": {
+            "id": graph["project_id"],
+            "short_name": frontmatter.get("name_zh") or frontmatter.get("name") or graph["project_id"],
+            "lifecycle": frontmatter.get("stage"),
+            "health": project_health(states),
+            "node_counts": {state: Counter(states.values()).get(state, 0) for state in NODE_STATES},
+            "budget": read_budget(accumulated_usage(events), project_budget),
+        },
+    }
+
+
+def evidence_entry(root: Path, relative: str, event: dict[str, Any]) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "path": relative,
+        "event_id": event.get("event_id"),
+        "attempt": event.get("attempt"),
+        "readable": False,
+        "sha256": None,
+        "size_bytes": None,
+    }
+    try:
+        path = safe_project_path(root, relative)
+        if path is None or not path.is_file():
+            entry["error"] = "not a regular readable file"
+            return entry
+        entry.update(
+            readable=True,
+            sha256=sha256_file(path),
+            size_bytes=path.stat().st_size,
+        )
+    except (ProjectCtlError, OSError) as exc:
+        entry["error"] = str(exc)
+    return entry
+
+
+def review_summary(event: dict[str, Any]) -> dict[str, Any]:
+    metadata = event.get("metadata", {})
+    return {
+        "event_id": event.get("event_id"),
+        "occurred_at": event.get("occurred_at"),
+        "decision": "accept" if event.get("event_type") == "node_accepted" else "rework",
+        "reviewer": event.get("actor"),
+        "reason": event.get("reason", ""),
+        "report_path": next(
+            (
+                path
+                for path in event.get("evidence_refs", [])
+                if path != metadata.get("review_path")
+            ),
+            metadata.get("review_path"),
+        ),
+        "review_path": metadata.get("review_path"),
+        "review_sha256": metadata.get("review_sha256"),
+    }
+
+
+def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    graph, graph_hash, events = read_snapshot(root)
+    node = nodes_by_id(graph).get(args.node_id)
+    if node is None:
+        raise ProjectCtlError(f"unknown node: {args.node_id}")
+    states, _ = replay_states(graph, events)
+    node_events = [event for event in events if event.get("node_id") == args.node_id]
+    attempts: dict[int, dict[str, Any]] = {}
+    for event in node_events:
+        attempt_number = event.get("attempt")
+        if not isinstance(attempt_number, int):
+            continue
+        attempt = attempts.setdefault(
+            attempt_number,
+            {
+                "attempt": attempt_number,
+                "executor": None,
+                "contract": None,
+                "submissions": [],
+                "reviews": [],
+                "evidence": [],
+            },
+        )
+        if event.get("event_type") == "node_started":
+            attempt["executor"] = event.get("actor")
+            attempt["contract"] = {
+                "graph_revision": event.get("graph_revision"),
+                "graph_sha256": event.get("graph_sha256"),
+                "node_spec_sha256": event.get("metadata", {}).get("node_spec_sha256"),
+                "objective": node.get("objective"),
+                "acceptance_criteria": node.get("verification", {}).get(
+                    "acceptance_criteria", []
+                ),
+            }
+        if event.get("event_type") == "node_submitted":
+            attempt["submissions"].append(
+                {
+                    "event_id": event.get("event_id"),
+                    "occurred_at": event.get("occurred_at"),
+                    "summary": event.get("reason", ""),
+                    "manifest_path": event.get("metadata", {}).get("manifest_path"),
+                    "manifest_sha256": event.get("metadata", {}).get("manifest_sha256"),
+                }
+            )
+        if event.get("event_type") in {"node_accepted", "node_rework"}:
+            attempt["reviews"].append(review_summary(event))
+        for relative in event.get("evidence_refs", []):
+            attempt["evidence"].append(evidence_entry(root, relative, event))
+    for attempt_number, attempt in attempts.items():
+        attempt_events = [event for event in node_events if event.get("attempt") == attempt_number]
+        attempt["budget"] = read_budget(accumulated_usage(attempt_events), node["budget"])
+    result = {
+        **read_envelope(graph, graph_hash, events),
+        "node": {
+            "id": node["id"],
+            "title": node.get("title"),
+            "short_name": node.get("name"),
+            "status": states[node["id"]],
+            "contract": {
+                "objective": node.get("objective"),
+                "depends_on": node.get("depends_on", []),
+                "read_scope": node.get("read_scope", []),
+                "write_scope": node.get("write_scope", []),
+                "deliverables": node.get("deliverables", []),
+                "acceptance_criteria": node.get("verification", {}).get(
+                    "acceptance_criteria", []
+                ),
+                "spec_sha256": node_spec_sha256(node),
+            },
+            "status_history": [
+                {
+                    "event_id": event.get("event_id"),
+                    "occurred_at": event.get("occurred_at"),
+                    "event_type": event.get("event_type"),
+                    "attempt": event.get("attempt"),
+                    "from_status": event.get("from_status"),
+                    "to_status": event.get("to_status"),
+                    "reason": event.get("reason", ""),
+                    "actor": event.get("actor"),
+                }
+                for event in node_events
+            ],
+            "attempts": [attempts[key] for key in sorted(attempts)],
+            "evidence": [
+                evidence_entry(root, relative, event)
+                for event in node_events
+                for relative in event.get("evidence_refs", [])
+            ],
+            "budget": read_budget(accumulated_usage(events, node["id"]), node["budget"]),
+        },
+    }
+    return sanitize_read_json(result)
+
+
+def event_index(events: list[dict[str, Any]], cursor: str) -> int:
+    for index, event in enumerate(events):
+        if event.get("event_id") == cursor:
+            return index
+    raise ProjectCtlError(f"unknown event cursor: {cursor}")
+
+
+def command_read_events(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    if args.cursor and args.before:
+        raise ProjectCtlError("--cursor and --before are mutually exclusive")
+    if not 1 <= args.limit <= 500:
+        raise ProjectCtlError("--limit must be between 1 and 500")
+    graph, graph_hash, events = read_snapshot(root)
+    if args.cursor:
+        start = event_index(events, args.cursor) + 1
+        page = events[start : start + args.limit]
+        has_more = start + len(page) < len(events)
+        direction = "incremental"
+    else:
+        end = event_index(events, args.before) if args.before else len(events)
+        start = max(0, end - args.limit)
+        page = events[start:end]
+        has_more = start > 0
+        direction = "tail"
+    next_cursor = page[-1].get("event_id") if page else args.cursor
+    result = {
+        **read_envelope(graph, graph_hash, events),
+        "events": page,
+        "page": {
+            "direction": direction,
+            "cursor": next_cursor,
+            "next_cursor": next_cursor,
+            "before_cursor": page[0].get("event_id") if page else args.before,
+            "has_more": has_more,
+        },
+    }
+    return sanitize_read_json(result)
+
+
+def command_read_text(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    if not 1 <= args.max_bytes <= READ_TEXT_MAX_BYTES:
+        raise ProjectCtlError(f"--max-bytes must be between 1 and {READ_TEXT_MAX_BYTES}")
+    graph, graph_hash, events = read_snapshot(root)
+    path = safe_project_path(root, args.path)
+    if path is None or not path.is_file():
+        raise ProjectCtlError(f"not a regular readable file: {args.path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        prefix = handle.read(args.max_bytes + 1)
+        digest.update(prefix)
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    truncated = len(prefix) > args.max_bytes
+    raw = prefix[: args.max_bytes]
+    while raw:
+        try:
+            text = raw.decode("utf-8")
+            break
+        except UnicodeDecodeError as exc:
+            if exc.reason != "unexpected end of data" or exc.end != len(raw):
+                raise ProjectCtlError(f"not valid UTF-8 text: {args.path}") from exc
+            raw = raw[:-1]
+    else:
+        text = ""
+    if "\x00" in text:
+        raise ProjectCtlError(f"not plain text (NUL byte): {args.path}")
+    text = sanitize_read_text(text)
+    if truncated:
+        text += "\n[TRUNCATED]"
+    return {
+        **read_envelope(graph, graph_hash, events),
+        "file": {
+            "path": args.path,
+            "sha256": digest.hexdigest(),
+            "size_bytes": path.stat().st_size,
+            "text": text,
+            "truncated": truncated,
+            "max_bytes": args.max_bytes,
+        },
+    }
+
+
 GLOBAL_VALUE_OPTIONS = ("--project", "--format")
 
 
@@ -3900,6 +4214,32 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     brief_parser = subparsers.add_parser("brief", help="Render one bounded node contract")
     brief_parser.add_argument("node_id")
     brief_parser.set_defaults(handler=command_brief)
+
+    read_project_parser = subparsers.add_parser(
+        "read-project", help="Read the project summary without writing any file"
+    )
+    read_project_parser.set_defaults(handler=command_read_project)
+
+    read_node_parser = subparsers.add_parser(
+        "read-node", help="Read node history, attempts, reviews, evidence and budget"
+    )
+    read_node_parser.add_argument("node_id")
+    read_node_parser.set_defaults(handler=command_read_node)
+
+    read_events_parser = subparsers.add_parser(
+        "read-events", help="Read an event tail page or an increment after a cursor"
+    )
+    read_events_parser.add_argument("--cursor", help="Return events strictly after this event id")
+    read_events_parser.add_argument("--before", help="Return a tail page before this event id")
+    read_events_parser.add_argument("--limit", type=nonnegative_int, default=50)
+    read_events_parser.set_defaults(handler=command_read_events)
+
+    read_text_parser = subparsers.add_parser(
+        "read-text", help="Read bounded, sanitized plain text inside the project"
+    )
+    read_text_parser.add_argument("path")
+    read_text_parser.add_argument("--max-bytes", type=nonnegative_int, default=1024 * 1024)
+    read_text_parser.set_defaults(handler=command_read_text)
 
     start_parser = subparsers.add_parser("start", help="Start one ready or rework node")
     start_parser.add_argument("node_id")
