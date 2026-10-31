@@ -189,15 +189,23 @@ python3 .../projectctl.py --project . --format json read-events --cursor <event_
 python3 .../projectctl.py --project . --format json read-text <project_relative_path>
 ```
 
-- `read-project`：项目 id、简称、生命周期、健康度、九种节点状态计数和预算用量/上限。
+- `read-project`：项目 id、简称、生命周期、健康度、九种节点状态计数和预算用量/上限；
+  外部文字同样经过打码与限长。
 - `read-node`：状态经过、每个 attempt 的执行者/模型/合同绑定、提交与评审结论、
-  证据路径与当前 sha256、节点预算。
+  证据路径与当前 sha256、节点预算。attempt 使用启动及后续 `node_contract_amended`
+  形成的有效绑定；历史正文无法从当前 Graph 确认时，`contract.text_available=false`，
+  正文为 null 并附 `unavailable_reason`，不会拿当前合同冒充历史合同。
 - `read-events`：默认按时间正序返回尾部一页；`--before` 继续向旧事件翻页，
   `--cursor` 返回该事件之后的增量。下次增量使用响应的 `page.next_cursor`，
-  不要用全局 `event_cursor` 覆盖分页位置。
-- `read-text`：只接受项目内相对路径，解析后越界（包括软链越界）会拒绝；返回 UTF-8
-  纯文本，去掉 ANSI/控制序列并打码疑似密钥。默认上限 1 MiB，`--max-bytes` 最大
-  5 MiB；截断时 `file.truncated` 为 true，哈希仍是完整文件的 sha256。
+  不要用全局 `event_cursor` 覆盖分页位置。读取前校验事件哈希链，损坏会明确报错。
+- `read-text`：只接受项目内相对路径，从项目根目录描述符逐层以 `O_NOFOLLOW` 打开，
+  拒绝任何路径组件软链并校验普通文件；内容、大小和哈希来自同一描述符。返回 UTF-8
+  纯文本，全文去掉 ANSI/控制序列并打码疑似密钥后才截断。默认上限 1 MiB，
+  `--max-bytes` 最大 5 MiB；源文件处理上限 50 MiB，超限明确报错。截断时
+  `file.truncated` 为 true，哈希仍是完整源文件的 sha256。
+
+Graph 的版本与哈希来自同一份字节；读取期间 Graph 变化会有限重试，账本打开失败
+不会伪造空账本。节点响应内同一路径的证据哈希只计算一次。
 
 ## 验证实现
 

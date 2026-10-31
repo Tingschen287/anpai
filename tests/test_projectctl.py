@@ -26,6 +26,14 @@ class ProjectCtlTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
+    def _module(self, name: str = "projectctl_test_module"):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(name, PROJECTCTL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
     def _write(self, relative: str, content: str = "complete\n") -> None:
         path = self.root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -2286,13 +2294,10 @@ last_error: ""
         self.assertIn("unknown event cursor", json.loads(error.stdout)["error"])
 
     def test_event_snapshot_cursor_covers_event_appended_during_read(self) -> None:
-        import importlib.util
         import types
 
         self._init()
-        spec = importlib.util.spec_from_file_location("projectctl_read_race", PROJECTCTL)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        module = self._module("projectctl_read_race")
         graph = self._load_graph()
         events = self._events()
         appended = module.make_event(
@@ -2306,17 +2311,17 @@ last_error: ""
             route_class=None,
             model=None,
         )
-        original_read_events = module.read_events
+        original_read_event_bytes = module.read_event_bytes
 
         def append_after_snapshot(path):
-            captured = original_read_events(path)
+            captured = original_read_event_bytes(path)
             module.append_event_unlocked(path, appended)
             return captured
 
-        module.read_events = append_after_snapshot
+        module.read_event_bytes = append_after_snapshot
         arguments = types.SimpleNamespace(cursor=None, before=None, limit=50)
         snapshot = module.command_read_events(arguments, self.root.resolve())
-        module.read_events = original_read_events
+        module.read_event_bytes = original_read_event_bytes
         increment = module.command_read_events(arguments, self.root.resolve())
         self.assertEqual(snapshot["event_cursor"], events[-1]["event_id"])
         self.assertNotIn(appended["event_id"], [event["event_id"] for event in snapshot["events"]])
@@ -2380,6 +2385,185 @@ last_error: ""
         for arguments in (("read-project",), ("read-node", "build"), ("read-events",)):
             result = self.run_cli(*arguments, expected=1)
             self.assertIn("event log is not readable", json.loads(result.stdout)["error"])
+
+    def test_read_text_rejects_final_file_replaced_by_symlink_before_open(self) -> None:
+        import types
+
+        self._init()
+        module = self._module("projectctl_final_file_race")
+        relative = "4.eval/control/evidence/note.txt"
+        self._write(relative, "inside\n")
+        target = self.root / relative
+        outside = Path(self.temporary.name) / "outside.txt"
+        outside.write_text("SYNTHETIC-OUTSIDE-CONTENT\n", encoding="utf-8")
+        original_open = module.os.open
+        replaced = False
+
+        def replace_before_open(path, flags, **kwargs):
+            nonlocal replaced
+            if path == "note.txt" and "dir_fd" in kwargs and not replaced:
+                target.unlink()
+                target.symlink_to(outside)
+                replaced = True
+            return original_open(path, flags, **kwargs)
+
+        module.os.open = replace_before_open
+        try:
+            with self.assertRaises(module.ProjectCtlError):
+                module.command_read_text(
+                    types.SimpleNamespace(path=relative, max_bytes=128), self.root.resolve()
+                )
+        finally:
+            module.os.open = original_open
+        self.assertTrue(replaced)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "SYNTHETIC-OUTSIDE-CONTENT\n")
+
+    def test_read_text_rejects_parent_replaced_by_symlink_before_open(self) -> None:
+        import types
+
+        self._init()
+        module = self._module("projectctl_parent_race")
+        relative = "4.eval/control/evidence/note.txt"
+        self._write(relative, "inside\n")
+        parent = self.root / "4.eval/control/evidence"
+        outside = Path(self.temporary.name) / "outside"
+        outside.mkdir()
+        (outside / "note.txt").write_text("SYNTHETIC-OUTSIDE-CONTENT\n", encoding="utf-8")
+        original_open = module.os.open
+        replaced = False
+
+        def replace_before_open(path, flags, **kwargs):
+            nonlocal replaced
+            if path == "evidence" and "dir_fd" in kwargs and not replaced:
+                parent.rename(self.root / "4.eval/control/evidence-real")
+                parent.symlink_to(outside, target_is_directory=True)
+                replaced = True
+            return original_open(path, flags, **kwargs)
+
+        module.os.open = replace_before_open
+        try:
+            with self.assertRaises(module.ProjectCtlError):
+                module.command_read_text(
+                    types.SimpleNamespace(path=relative, max_bytes=128), self.root.resolve()
+                )
+        finally:
+            module.os.open = original_open
+        self.assertTrue(replaced)
+
+    def test_read_text_redacts_truncated_pem_and_full_assignment_values(self) -> None:
+        self._init()
+        relative = "4.eval/control/evidence/secrets.txt"
+        self._write(
+            relative,
+            "-----BEGIN " + "PRIVATE KEY-----\nSYNTHETIC-KEY-BODY\n-----END PRIVATE KEY-----\n",
+        )
+        pem = self.result_json("read-text", relative, "--max-bytes", "50")["file"]["text"]
+        self.assertNotIn("BEGIN PRIVATE KEY", pem)
+        self.assertNotIn("SYNTHETIC-KEY-BODY", pem)
+        self.assertIn("[REDACTED PRIVATE KEY]", pem)
+
+        self._write(
+            relative,
+            'api_key="hello world secret"\ntoken: whole token with spaces\nsafe=yes\n',
+        )
+        text = self.result_json("read-text", relative)["file"]["text"]
+        self.assertNotIn("hello world secret", text)
+        self.assertNotIn("whole token with spaces", text)
+        self.assertIn("safe=yes", text)
+
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        self._write("README.md", readme.replace("---\n", "---\nname_zh: api_key=SYNTHETIC-SECRET\n", 1))
+        project = self.result_json("read-project")["project"]
+        self.assertNotIn("SYNTHETIC-SECRET", project["short_name"])
+        self.assertIn("[REDACTED]", project["short_name"])
+
+    def test_read_snapshot_retries_when_graph_changes_during_read(self) -> None:
+        self._init()
+        module = self._module("projectctl_graph_retry")
+        actual = module.graph_sha256(self.root)
+        calls = 0
+
+        def changing_hash(root):
+            nonlocal calls
+            calls += 1
+            return "0" * 64 if calls == 1 else actual
+
+        module.graph_sha256 = changing_hash
+        graph, graph_hash, events = module.read_snapshot(self.root.resolve())
+        self.assertEqual(calls, 2)
+        self.assertEqual(graph["graph_revision"], 1)
+        self.assertEqual(graph_hash, actual)
+        self.assertTrue(events)
+
+    def test_read_node_marks_historical_contract_and_uses_amended_binding(self) -> None:
+        self._set_policies(contract_amendment="in_place")
+        self._init()
+        self._start_build()
+        original = self.result_json("read-node", "build")["node"]["attempts"][0]["contract"]
+        self.assertTrue(original["text_available"])
+
+        self._revise_build_and_init(
+            lambda node: node.update(objective="synthetic amended objective")
+        )
+        historical = self.result_json("read-node", "build")["node"]["attempts"][0]["contract"]
+        self.assertFalse(historical["text_available"])
+        self.assertIsNone(historical["objective"])
+        self.assertIsNone(historical["acceptance_criteria"])
+        self.assertIn("unavailable", historical["unavailable_reason"])
+
+        self._amend_build()
+        amended = self.result_json("read-node", "build")["node"]["attempts"][0]["contract"]
+        self.assertTrue(amended["text_available"])
+        self.assertEqual(amended["objective"], "synthetic amended objective")
+        self.assertEqual(
+            amended["node_spec_sha256"],
+            self._latest_event("node_contract_amended", "build")["metadata"][
+                "to_node_spec_sha256"
+            ],
+        )
+
+    def test_read_text_enforces_source_processing_limit(self) -> None:
+        import types
+
+        self._init()
+        module = self._module("projectctl_source_limit")
+        relative = "4.eval/control/evidence/note.txt"
+        self._write(relative, "12345")
+        module.READ_SOURCE_MAX_BYTES = 4
+        with self.assertRaisesRegex(module.ProjectCtlError, "processing limit"):
+            module.command_read_text(
+                types.SimpleNamespace(path=relative, max_bytes=1), self.root.resolve()
+            )
+
+    def test_read_node_reuses_evidence_hashes_within_response(self) -> None:
+        import types
+
+        self._init()
+        self._start_build()
+        self._submit_build()
+        self._review_build("rework")
+        module = self._module("projectctl_evidence_cache")
+        original = module.bounded_file_digest
+        calls = []
+
+        def counted(handle, relative):
+            calls.append(relative)
+            return original(handle, relative)
+
+        module.bounded_file_digest = counted
+        result = module.command_read_node(types.SimpleNamespace(node_id="build"), self.root.resolve())
+        paths = [item["path"] for item in result["node"]["evidence"]]
+        self.assertTrue(paths)
+        self.assertEqual(len(calls), len(set(paths)))
+
+    def test_read_events_rejects_corrupt_hash_chain(self) -> None:
+        self._init()
+        path = self.root / "4.eval/control/events.jsonl"
+        events = self._events()
+        events[0]["event_sha256"] = "0" * 64
+        path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
+        error = self.run_cli("read-events", expected=1)
+        self.assertIn("event_sha256 mismatch", json.loads(error.stdout)["error"])
 
 
 if __name__ == "__main__":

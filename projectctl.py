@@ -12,6 +12,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3830,16 +3831,20 @@ ANSI_SEQUENCE_RE = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
 )
 SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?i)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd|authorization|"
-    r"private[_-]?key)\b(\s*[:=]\s*)([\"']?)[^\s,\"'}]+"
+    r"(?im)\b(api[_-]?key|access[_-]?key|secret|token|password|passwd|authorization|"
+    r"private[_-]?key)\b([ \t]*[:=][ \t]*)(?:"
+    r"\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[^\r\n]*)"
 )
 BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)[a-z0-9._~+/=-]{8,}")
 PRIVATE_KEY_RE = re.compile(
-    r"-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----",
+    r"-----BEGIN [^-\r\n]*PRIVATE KEY-----.*?"
+    r"(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
     re.DOTALL,
 )
 READ_TEXT_MAX_BYTES = 5 * 1024 * 1024
+READ_SOURCE_MAX_BYTES = 50 * 1024 * 1024
 READ_STRING_MAX_CHARS = 16 * 1024
+READ_SNAPSHOT_ATTEMPTS = 3
 
 
 def sanitize_read_text(value: str, *, limit: int | None = None) -> str:
@@ -3851,7 +3856,7 @@ def sanitize_read_text(value: str, *, limit: int | None = None) -> str:
     )
     value = PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", value)
     value = BEARER_TOKEN_RE.sub(r"\1[REDACTED]", value)
-    value = SECRET_ASSIGNMENT_RE.sub(r"\1\2\3[REDACTED]", value)
+    value = SECRET_ASSIGNMENT_RE.sub(r"\1\2[REDACTED]", value)
     if limit is not None and len(value) > limit:
         return value[:limit] + "\n[TRUNCATED]"
     return value
@@ -3870,17 +3875,74 @@ def sanitize_read_json(value: Any) -> Any:
     return value
 
 
+def read_graph_bytes(root: Path) -> tuple[dict[str, Any], str]:
+    path = root / "work-graph.yaml"
+    try:
+        raw = path.read_bytes()
+        graph = yaml.safe_load(raw)
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        raise ProjectCtlError(f"cannot read YAML {path}: {exc}") from exc
+    if not isinstance(graph, dict):
+        raise ProjectCtlError(f"YAML root must be a mapping: {path}")
+    return graph, sha256_bytes(raw)
+
+
+def read_event_bytes(path: Path) -> list[dict[str, Any]]:
+    try:
+        raw = path.read_bytes()
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ProjectCtlError(f"event log is not readable: {path}: {exc}") from exc
+    events: list[dict[str, Any]] = []
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        try:
+            value = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ProjectCtlError(f"{path}:{line_number}: invalid JSON: {exc}") from exc
+        if not isinstance(value, dict):
+            raise ProjectCtlError(f"{path}:{line_number}: event must be an object")
+        events.append(value)
+    return events
+
+
+def validate_read_hash_chain(events: list[dict[str, Any]]) -> list[str]:
+    errors: list[str] = []
+    previous_hash = "0" * 64
+    for index, event in enumerate(events, start=1):
+        if event.get("prev_event_sha256") != previous_hash:
+            errors.append(f"event line {index}: prev_event_sha256 chain mismatch")
+        claimed_hash = event.get("event_sha256")
+        without_hash = dict(event)
+        without_hash.pop("event_sha256", None)
+        try:
+            actual_hash = sha256_bytes(canonical_json(without_hash))
+        except (TypeError, ValueError) as exc:
+            errors.append(f"event line {index}: event is not canonical JSON: {exc}")
+        else:
+            if claimed_hash != actual_hash:
+                errors.append(f"event line {index}: event_sha256 mismatch")
+        previous_hash = claimed_hash if isinstance(claimed_hash, str) else ""
+    return errors
+
+
 def read_snapshot(root: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
-    graph = load_graph(root)
-    graph_hash = graph_sha256(root)
-    event_path, _ = control_paths(root, graph)
-    if not event_path.is_file():
-        raise ProjectCtlError(f"event log is not readable: {event_path.relative_to(root)}")
-    events = read_events(event_path)
-    _, transition_errors = replay_states(graph, events)
-    if transition_errors:
-        raise ProjectCtlError("cannot read invalid event history")
-    return graph, graph_hash, events
+    for attempt in range(READ_SNAPSHOT_ATTEMPTS):
+        graph, graph_hash = read_graph_bytes(root)
+        event_path, _ = control_paths(root, graph)
+        events = read_event_bytes(event_path)
+        if graph_sha256(root) != graph_hash:
+            if attempt + 1 < READ_SNAPSHOT_ATTEMPTS:
+                continue
+            raise ProjectCtlError("work-graph.yaml changed during read; retry")
+        integrity_errors = validate_read_hash_chain(events)
+        _, transition_errors = replay_states(graph, events)
+        if integrity_errors or transition_errors:
+            detail = (integrity_errors + transition_errors)[0]
+            raise ProjectCtlError(f"cannot read invalid event history: {detail}")
+        return graph, graph_hash, events
+    raise AssertionError("unreachable")
 
 
 def read_envelope(graph: dict[str, Any], graph_hash: str, events: list[dict[str, Any]]) -> dict[str, Any]:
@@ -3906,41 +3968,124 @@ def command_read_project(_args: argparse.Namespace, root: Path) -> dict[str, Any
     frontmatter = load_readme_frontmatter(root)
     states, _ = replay_states(graph, events)
     project_budget = graph["policies"]["project_budget"]
+    return sanitize_read_json(
+        {
+            **read_envelope(graph, graph_hash, events),
+            "project": {
+                "id": graph["project_id"],
+                "short_name": frontmatter.get("name_zh")
+                or frontmatter.get("name")
+                or graph["project_id"],
+                "lifecycle": frontmatter.get("stage"),
+                "health": project_health(states),
+                "node_counts": {
+                    state: Counter(states.values()).get(state, 0) for state in NODE_STATES
+                },
+                "budget": read_budget(accumulated_usage(events), project_budget),
+            },
+        }
+    )
+
+
+def open_project_file(root: Path, relative: str) -> int:
+    path = Path(relative)
+    if not relative or not path.parts or path.is_absolute() or any(part == ".." for part in path.parts):
+        raise ProjectCtlError(f"not a regular readable file: {relative}")
+    flags = os.O_RDONLY | os.O_NOFOLLOW
+    root_flags = flags | os.O_DIRECTORY
+    try:
+        root_descriptor = os.open(root, root_flags)
+        try:
+            parent_descriptor = root_descriptor
+            parts = path.parts
+            try:
+                for component in parts[:-1]:
+                    next_descriptor = os.open(component, root_flags, dir_fd=parent_descriptor)
+                    if parent_descriptor != root_descriptor:
+                        os.close(parent_descriptor)
+                    parent_descriptor = next_descriptor
+                descriptor = os.open(parts[-1], flags, dir_fd=parent_descriptor)
+            finally:
+                if parent_descriptor != root_descriptor:
+                    os.close(parent_descriptor)
+        finally:
+            os.close(root_descriptor)
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ProjectCtlError(f"not a regular readable file: {relative}")
+        except Exception:
+            os.close(descriptor)
+            raise
+        return descriptor
+    except OSError as exc:
+        raise ProjectCtlError(f"not a regular readable file: {relative}: {exc}") from exc
+
+
+def bounded_file_digest(handle: Any, relative: str) -> tuple[str, int]:
+    size = os.fstat(handle.fileno()).st_size
+    if size > READ_SOURCE_MAX_BYTES:
+        raise ProjectCtlError(
+            f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {relative}"
+        )
+    digest = hashlib.sha256()
+    processed = 0
+    while True:
+        chunk = handle.read(min(1024 * 1024, READ_SOURCE_MAX_BYTES + 1 - processed))
+        if not chunk:
+            break
+        processed += len(chunk)
+        if processed > READ_SOURCE_MAX_BYTES:
+            raise ProjectCtlError(
+                f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {relative}"
+            )
+        digest.update(chunk)
+    return digest.hexdigest(), processed
+
+
+def evidence_entry(
+    root: Path,
+    relative: str,
+    event: dict[str, Any],
+    cache: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    if relative not in cache:
+        metadata: dict[str, Any] = {"readable": False, "sha256": None, "size_bytes": None}
+        try:
+            with os.fdopen(open_project_file(root, relative), "rb") as handle:
+                digest, size = bounded_file_digest(handle, relative)
+            metadata.update(readable=True, sha256=digest, size_bytes=size)
+        except (ProjectCtlError, OSError) as exc:
+            metadata["error"] = str(exc)
+        cache[relative] = metadata
     return {
-        **read_envelope(graph, graph_hash, events),
-        "project": {
-            "id": graph["project_id"],
-            "short_name": frontmatter.get("name_zh") or frontmatter.get("name") or graph["project_id"],
-            "lifecycle": frontmatter.get("stage"),
-            "health": project_health(states),
-            "node_counts": {state: Counter(states.values()).get(state, 0) for state in NODE_STATES},
-            "budget": read_budget(accumulated_usage(events), project_budget),
-        },
-    }
-
-
-def evidence_entry(root: Path, relative: str, event: dict[str, Any]) -> dict[str, Any]:
-    entry: dict[str, Any] = {
         "path": relative,
         "event_id": event.get("event_id"),
         "attempt": event.get("attempt"),
-        "readable": False,
-        "sha256": None,
-        "size_bytes": None,
+        **cache[relative],
     }
-    try:
-        path = safe_project_path(root, relative)
-        if path is None or not path.is_file():
-            entry["error"] = "not a regular readable file"
-            return entry
-        entry.update(
-            readable=True,
-            sha256=sha256_file(path),
-            size_bytes=path.stat().st_size,
-        )
-    except (ProjectCtlError, OSError) as exc:
-        entry["error"] = str(exc)
-    return entry
+
+
+def attempt_contract(
+    node: dict[str, Any], event: dict[str, Any], *, amended: bool = False
+) -> dict[str, Any]:
+    metadata = event.get("metadata", {})
+    spec_hash = (
+        metadata.get("to_node_spec_sha256") if amended else metadata.get("node_spec_sha256")
+    )
+    text_available = spec_hash == node_spec_sha256(node)
+    return {
+        "graph_revision": event.get("graph_revision"),
+        "graph_sha256": event.get("graph_sha256"),
+        "node_spec_sha256": spec_hash,
+        "text_available": text_available,
+        "objective": node.get("objective") if text_available else None,
+        "acceptance_criteria": (
+            node.get("verification", {}).get("acceptance_criteria", [])
+            if text_available
+            else None
+        ),
+        **({} if text_available else {"unavailable_reason": "historical contract text is unavailable"}),
+    }
 
 
 def review_summary(event: dict[str, Any]) -> dict[str, Any]:
@@ -3972,6 +4117,7 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     states, _ = replay_states(graph, events)
     node_events = [event for event in events if event.get("node_id") == args.node_id]
     attempts: dict[int, dict[str, Any]] = {}
+    evidence_cache: dict[str, dict[str, Any]] = {}
     for event in node_events:
         attempt_number = event.get("attempt")
         if not isinstance(attempt_number, int):
@@ -3989,15 +4135,9 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         )
         if event.get("event_type") == "node_started":
             attempt["executor"] = event.get("actor")
-            attempt["contract"] = {
-                "graph_revision": event.get("graph_revision"),
-                "graph_sha256": event.get("graph_sha256"),
-                "node_spec_sha256": event.get("metadata", {}).get("node_spec_sha256"),
-                "objective": node.get("objective"),
-                "acceptance_criteria": node.get("verification", {}).get(
-                    "acceptance_criteria", []
-                ),
-            }
+            attempt["contract"] = attempt_contract(node, event)
+        if event.get("event_type") == "node_contract_amended":
+            attempt["contract"] = attempt_contract(node, event, amended=True)
         if event.get("event_type") == "node_submitted":
             attempt["submissions"].append(
                 {
@@ -4011,7 +4151,7 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         if event.get("event_type") in {"node_accepted", "node_rework"}:
             attempt["reviews"].append(review_summary(event))
         for relative in event.get("evidence_refs", []):
-            attempt["evidence"].append(evidence_entry(root, relative, event))
+            attempt["evidence"].append(evidence_entry(root, relative, event, evidence_cache))
     for attempt_number, attempt in attempts.items():
         attempt_events = [event for event in node_events if event.get("attempt") == attempt_number]
         attempt["budget"] = read_budget(accumulated_usage(attempt_events), node["budget"])
@@ -4048,7 +4188,7 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             ],
             "attempts": [attempts[key] for key in sorted(attempts)],
             "evidence": [
-                evidence_entry(root, relative, event)
+                evidence_entry(root, relative, event, evidence_cache)
                 for event in node_events
                 for relative in event.get("evidence_refs", [])
             ],
@@ -4101,17 +4241,25 @@ def command_read_text(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     if not 1 <= args.max_bytes <= READ_TEXT_MAX_BYTES:
         raise ProjectCtlError(f"--max-bytes must be between 1 and {READ_TEXT_MAX_BYTES}")
     graph, graph_hash, events = read_snapshot(root)
-    path = safe_project_path(root, args.path)
-    if path is None or not path.is_file():
-        raise ProjectCtlError(f"not a regular readable file: {args.path}")
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        prefix = handle.read(args.max_bytes + 1)
-        digest.update(prefix)
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    truncated = len(prefix) > args.max_bytes
-    raw = prefix[: args.max_bytes]
+    with os.fdopen(open_project_file(root, args.path), "rb") as handle:
+        if os.fstat(handle.fileno()).st_size > READ_SOURCE_MAX_BYTES:
+            raise ProjectCtlError(
+                f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {args.path}"
+            )
+        source = handle.read(READ_SOURCE_MAX_BYTES + 1)
+    if len(source) > READ_SOURCE_MAX_BYTES:
+        raise ProjectCtlError(
+            f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {args.path}"
+        )
+    try:
+        full_text = source.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ProjectCtlError(f"not valid UTF-8 text: {args.path}") from exc
+    if "\x00" in full_text:
+        raise ProjectCtlError(f"not plain text (NUL byte): {args.path}")
+    sanitized = sanitize_read_text(full_text).encode("utf-8")
+    truncated = len(sanitized) > args.max_bytes
+    raw = sanitized[: args.max_bytes]
     while raw:
         try:
             text = raw.decode("utf-8")
@@ -4122,17 +4270,14 @@ def command_read_text(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             raw = raw[:-1]
     else:
         text = ""
-    if "\x00" in text:
-        raise ProjectCtlError(f"not plain text (NUL byte): {args.path}")
-    text = sanitize_read_text(text)
     if truncated:
         text += "\n[TRUNCATED]"
     return {
         **read_envelope(graph, graph_hash, events),
         "file": {
             "path": args.path,
-            "sha256": digest.hexdigest(),
-            "size_bytes": path.stat().st_size,
+            "sha256": sha256_bytes(source),
+            "size_bytes": len(source),
             "text": text,
             "truncated": truncated,
             "max_bytes": args.max_bytes,
