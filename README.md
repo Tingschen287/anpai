@@ -205,6 +205,28 @@ python3 .../projectctl.py --project . --format json read-text <project_relative_
   `--max-bytes` 最大 5 MiB；源文件处理上限 50 MiB，超限明确报错。截断时
   `file.truncated` 为 true，哈希仍是完整源文件的 sha256。
 
+### 密钥打码：「键 = 值」结构化判定
+
+四类读取共用同一个打码函数，判定不看又一条正则，而是逐个识别键值结构：
+
+- 识别 `KEY=VALUE`（含 `export KEY=...`）、`key: value`（YAML）、`"key": value`
+  （JSON，单双引号均可）三种写法，键名允许任意前缀与点号/连字符/驼峰。
+- 键名按 `_` `-` `.` 和驼峰切段后，**最后一段**命中敏感词（password、passwd、pwd、
+  pass、secret、token、apikey、credential、auth、authorization、cookie、session、
+  passphrase 等），或**最后两段**拼成 `api_key`、`access_key`、`secret_key`、
+  `private_key`、`client_secret`、`session_key`、`encryption_key` 等组合，即把整个值
+  遮成 `[REDACTED]`。值带配对引号时遮到闭引号，否则遮到行尾（空格、逗号一并遮掉，
+  宁多勿漏）。
+- 敏感词不在键名结尾的不遮：`soft_token_budget`、`input_tokens`、`token_count`、
+  `tokenizer`、`api_keynote`、`cookies_enabled` 均原样返回。
+- PEM 私钥整块遮蔽（含未闭合截断），`Bearer`/`Authorization` 头单独遮蔽；
+  打码先于截断执行，截断不会把尾巴上的秘密放出来。
+- ANSI 清理对无结束符的 OSC 序列封顶在单行 1024 字符，构造性输入（如
+  连续 `\x1b]`）不会引起平方级回溯。
+- 打码行为由 `tests/redaction_corpus.py` 固定样本逐条锁定：正例覆盖 .env、
+  shell export、JSON、YAML、INI、驼峰、前缀、带空格值、PEM、Bearer；
+  反例锁定不误伤。
+
 Graph 的版本与哈希来自同一份字节；读取期间 Graph 变化会有限重试，账本打开失败
 不会伪造空账本。节点响应内同一路径的证据哈希只计算一次。
 

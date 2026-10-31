@@ -3827,13 +3827,10 @@ def command_amend(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     }
 
 
+# ANSI 清理必须线性：OSC 体不允许跨行、封顶 1024 字符，且体里不能再含
+# ESC，否则「无结束符的 \x1b ]」会让 re 对每个起点扫到文件尾，呈平方级。
 ANSI_SEQUENCE_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
-)
-SECRET_ASSIGNMENT_RE = re.compile(
-    r"(?im)(?P<key>(?P<quote>[\"']?)\b(?:api[_-]?key|access[_-]?key|secret|token|password|"
-    r"passwd|authorization|private[_-]?key)\b(?P=quote))(?P<separator>[ \t]*[:=][ \t]*)(?:"
-    r"\"(?:\\.|[^\"\\])*\"?|'(?:\\.|[^'\\])*'?|[^\r\n]*)"
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b\r\n]{0,1024}(?:\x07|\x1b\\)?)"
 )
 BEARER_TOKEN_RE = re.compile(r"(?i)\b(bearer\s+)[a-z0-9._~+/=-]{8,}")
 PRIVATE_KEY_RE = re.compile(
@@ -3841,10 +3838,97 @@ PRIVATE_KEY_RE = re.compile(
     r"(?:-----END [^-\r\n]*PRIVATE KEY-----|\Z)",
     re.DOTALL,
 )
+# 「键 = 值」打码是结构化判定，不是又一条正则：先定位键名加冒号/等号，
+# 再把键名切段做后缀匹配，命中才决定值遮到哪里。三种写法（KEY=VALUE、
+# key: value、"key": value）与 export/set 前缀、任意嵌套自然统一。
+KEY_SEPARATOR_RE = re.compile(
+    r"(?P<key>(?P<quote>[\"']?)[A-Za-z_][A-Za-z0-9_.-]*(?P=quote))"
+    r"(?P<separator>[ \t]*[:=][ \t]*)"
+)
+# 驼峰切分用零宽边界：小写/数字后跟大写切开，大写后跟「大写+小写」切开
+# （AWSKey → AWS|Key）。全大写段（API、KEY）不会被拆成单字母。
+CAMEL_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z0-9])")
+# 敏感词只看键名结尾：最后一段命中 SEGMENTS，或最后两段拼成 `x_y` 命中
+# PAIRS。token/secret 已是单段敏感词，所以 PAIRS 只需要收尾是 key/keys/id
+# 的组合；soft_token_budget、input_tokens、token_count 因此不会被误伤。
+SENSITIVE_KEY_SUFFIX_SEGMENTS = frozenset({
+    "password", "passwd", "pwd", "pass", "secret", "token", "apikey", "appkey",
+    "credential", "credentials", "auth", "authorization", "cookie", "cookies",
+    "session", "passphrase", "privatekey", "accesstoken", "refreshtoken",
+})
+SENSITIVE_KEY_SUFFIX_PAIRS = frozenset({
+    "api_key", "api_keys", "access_key", "access_keys", "secret_key",
+    "secret_keys", "private_key", "private_keys", "signing_key", "session_key",
+    "encryption_key", "shared_key", "master_key", "app_key", "secret_id",
+})
 READ_TEXT_MAX_BYTES = 5 * 1024 * 1024
 READ_SOURCE_MAX_BYTES = 50 * 1024 * 1024
 READ_STRING_MAX_CHARS = 16 * 1024
 READ_SNAPSHOT_ATTEMPTS = 3
+
+
+def key_tail_is_sensitive(key_name: str) -> bool:
+    """键名按 `_ - .` 与驼峰切段后，最后一段/最后两段组合是否命中敏感词。
+
+    切段全部小写化再匹配，`ApiKey`、`api-key`、`API_KEY` 等价。前缀（如
+    `DB_PASSWORD` 的 `DB`）不参与判定：敏感词必须落在键名结尾，因此
+    `soft_token_budget`、`input_tokens`、`token_count` 不会命中。
+    """
+    segments: list[str] = []
+    for chunk in re.split(r"[_\-.]", key_name):
+        segments.extend(part for part in CAMEL_BOUNDARY_RE.split(chunk) if part)
+    if not segments:
+        return False
+    lowered = [part.lower() for part in segments]
+    if lowered[-1] in SENSITIVE_KEY_SUFFIX_SEGMENTS:
+        return True
+    if len(lowered) >= 2:
+        return f"{lowered[-2]}_{lowered[-1]}" in SENSITIVE_KEY_SUFFIX_PAIRS
+    return False
+
+
+def redact_sensitive_assignments(value: str) -> str:
+    """逐个「键 = 值」判定并遮蔽敏感值，线性扫描整段文本。
+
+    值的边界：带配对引号（`"`/`'`，允许 `\\"`、`\\n` 转义）时遮到闭引号；
+    否则遮到行尾（空格、逗号都算值的一部分，JSON 里 `"key":"v",` 的逗号
+    保留）。非敏感键的任何内容都不动。
+    """
+    pieces: list[str] = []
+    position = 0
+    while True:
+        match = KEY_SEPARATOR_RE.search(value, position)
+        if match is None:
+            break
+        raw_key = match.group("key")
+        key_name = raw_key[1:-1] if raw_key[0] in "\"'" else raw_key
+        pieces.append(value[position:match.end("separator")])
+        position = match.end("separator")
+        if not key_tail_is_sensitive(key_name):
+            continue
+        index = match.end()
+        limit = len(value)
+        end_of_line = value.find("\n", index)
+        if end_of_line != -1:
+            limit = end_of_line
+        if index < limit and value[index] in "\"'":
+            closing_quote = value[index]
+            index += 1
+            while index < limit:
+                character = value[index]
+                if character == "\\" and index + 1 < limit:
+                    index += 2
+                    continue
+                if character == closing_quote:
+                    index += 1
+                    break
+                index += 1
+        else:
+            index = limit
+        pieces.append("[REDACTED]")
+        position = index
+    pieces.append(value[position:])
+    return "".join(pieces)
 
 
 def sanitize_read_text(value: str, *, limit: int | None = None) -> str:
@@ -3856,7 +3940,7 @@ def sanitize_read_text(value: str, *, limit: int | None = None) -> str:
     )
     value = PRIVATE_KEY_RE.sub("[REDACTED PRIVATE KEY]", value)
     value = BEARER_TOKEN_RE.sub(r"\1[REDACTED]", value)
-    value = SECRET_ASSIGNMENT_RE.sub(r"\g<key>\g<separator>[REDACTED]", value)
+    value = redact_sensitive_assignments(value)
     if limit is not None and len(value) > limit:
         return value[:limit] + "\n[TRUNCATED]"
     return value

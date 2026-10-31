@@ -13,6 +13,8 @@ from pathlib import Path
 
 import yaml
 
+import redaction_corpus
+
 
 PROJECTCTL = Path(__file__).resolve().parents[1] / "projectctl.py"
 
@@ -2629,6 +2631,232 @@ last_error: ""
         path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
         error = self.run_cli("read-events", expected=1)
         self.assertIn("event_sha256 mismatch", json.loads(error.stdout)["error"])
+
+
+class RedactionCorpusTests(unittest.TestCase):
+    """固定打码样本：正例必须遮蔽合成秘密并保留键名，反例逐字原样返回。"""
+
+    def _sanitize(self, text: str) -> str:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("projectctl_redaction", PROJECTCTL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module.sanitize_read_text(text)
+
+    def test_positive_cases_redact_secret_and_keep_key(self) -> None:
+        for case in redaction_corpus.POSITIVE_CASES:
+            with self.subTest(case=case.case_id):
+                result = self._sanitize(case.source)
+                self.assertNotIn(case.secret, result)
+                self.assertEqual(result, case.expected)
+
+    def test_negative_cases_unchanged_verbatim(self) -> None:
+        for case_id, source in redaction_corpus.NEGATIVE_CASES:
+            with self.subTest(case=case_id):
+                self.assertEqual(self._sanitize(source), source)
+
+    def test_corpus_sizes_meet_minimum(self) -> None:
+        self.assertGreaterEqual(len(redaction_corpus.POSITIVE_CASES), 30)
+        self.assertGreaterEqual(len(redaction_corpus.NEGATIVE_CASES), 10)
+
+    def test_r9_prefix_key_repro_through_read_text(self) -> None:
+        """评审 3 的 R9 复现：前缀键 + JSON 引号键不得原样返回。"""
+        self._init_project()
+        relative = "4.eval/control/evidence/r9-repro.txt"
+        content = (
+            "OPENAI_API_KEY=SYNTHETIC-SK-R9\n"
+            'export AWS_SECRET_ACCESS_KEY="SYNTHETIC-AWS-R9"\n'
+            '{"client_secret":"SYNTHETIC-CS-R9"}\n'
+            '"access_token": "SYNTHETIC-AT-R9"\n'
+        )
+        self._write_project(relative, content)
+        text = self._read_text(relative)
+        for secret in (
+            "SYNTHETIC-SK-R9",
+            "SYNTHETIC-AWS-R9",
+            "SYNTHETIC-CS-R9",
+            "SYNTHETIC-AT-R9",
+        ):
+            self.assertNotIn(secret, text)
+        self.assertEqual(text.count("[REDACTED]"), 4)
+        # 不误伤：同文件里的预算字段原样返回
+        self._write_project(relative, "soft_token_budget: 10000\ninput_tokens=4096\n")
+        self.assertEqual(self._read_text(relative), "soft_token_budget: 10000\ninput_tokens=4096\n")
+
+    def _init_project(self) -> None:
+        """手工搭最小项目快照（Graph + 单事件账本），不运行 projectctl 写命令。"""
+        self.project = tempfile.TemporaryDirectory()
+        self.addCleanup(self.project.cleanup)
+        self.root = Path(self.project.name) / "demo-project"
+        self.root.mkdir()
+        self._write_project("README.md", DEMO_README)
+        self._write_project("work-graph.yaml", DEMO_GRAPH)
+        event = {
+            "schema_version": "1.0",
+            "seq": 1,
+            "event_id": "evt_000001_redaction",
+            "idempotency_key": "init:1",
+            "occurred_at": "2026-10-31T00:00:00+00:00",
+            "project_id": "demo-project",
+            "graph_revision": 1,
+            "graph_sha256": "0" * 64,
+            "event_type": "project_initialized",
+            "node_id": None,
+            "attempt": None,
+            "from_status": None,
+            "to_status": None,
+            "actor": {"id": "planner", "role": "planner", "route_class": None, "model": None},
+            "reason": "",
+            "evidence_refs": [],
+            "usage": {},
+            "metadata": {},
+            "prev_event_sha256": "0" * 64,
+        }
+        event["event_sha256"] = hashlib.sha256(
+            json.dumps(event, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        self._write_project(
+            "4.eval/control/events.jsonl", json.dumps(event, ensure_ascii=False) + "\n"
+        )
+
+    def _write_project(self, relative: str, content: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def _read_text(self, relative: str) -> str:
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(PROJECTCTL),
+                "--project",
+                str(self.root),
+                "--format",
+                "json",
+                "read-text",
+                relative,
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)["result"]["file"]["text"]
+
+
+DEMO_README = """---
+project-id: demo-project
+domain: demo
+scenario: project
+stage: design
+execution-mode: graph
+risk-tier: medium
+owner: tester
+started: 2026-07-30
+last-updated: 2026-07-30
+key-links:
+  repo: ""
+  prd: ""
+  eval-report: ""
+  dingtalk-project: ""
+---
+
+# Demo Project
+"""
+
+DEMO_GRAPH = """schema_version: "1.0"
+project_id: demo-project
+graph_revision: 1
+state_control:
+  event_log: 4.eval/control/events.jsonl
+  status_projection: PROJECT-STATUS.md
+  loop_log_directory: 4.eval/loops
+policies:
+  max_parallel_nodes: 2
+  independent_review_required: true
+  evidence_required_before_submission: true
+  project_budget:
+    max_worker_rounds: 5
+    max_frontier_calls: 2
+    soft_token_budget: 10000
+    max_cost_cny: null
+    max_elapsed_hours: 8
+nodes:
+  - id: build
+    title: Build
+    kind: task
+    objective: Produce and verify 2.code/out.txt
+    depends_on: []
+    risk: low
+    route_class: economy
+    owner_role: executor
+    read_scope: [README.md]
+    write_scope: [2.code, 4.eval/loops/build.md]
+    resources: [3.prompts/goals/build.md]
+    deliverables: [2.code/out.txt]
+    verification:
+      commands: ["true"]
+      acceptance_criteria: [out.txt exists]
+      evidence_paths: [2.code/out.txt, 4.eval/loops/build.md]
+    budget:
+      max_worker_rounds: 2
+      max_frontier_calls: 0
+      soft_token_budget: 1000
+      max_cost_cny: null
+      max_elapsed_minutes: 2
+    review_policy:
+      required: true
+      reviewer_role: reviewer
+      route_class: balanced
+      independent_from_executor: true
+    stop_conditions:
+      success: checks pass
+      blocked: dependency unavailable
+      failed: objective cannot be met
+      budget: budget exhausted
+      safety: approval boundary
+"""
+
+
+class AnsiSanitizePerformanceTests(unittest.TestCase):
+    """S1：构造性 ANSI 序列不得引起平方级回溯。"""
+
+    def _module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("projectctl_ansi_perf", PROJECTCTL)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def test_osc_flood_is_linear(self) -> None:
+        module = self._module()
+        hostile = "\x1b]" * 200_000  # 无结束符的 OSC，400000 字符
+        start = time.perf_counter()
+        sanitized = module.sanitize_read_text(hostile)
+        elapsed = time.perf_counter() - start
+        self.assertNotIn("\x1b", sanitized)
+        self.assertLess(elapsed, 1.0, f"sanitize took {elapsed:.3f}s for {len(hostile)} chars")
+
+    def test_csi_flood_is_linear(self) -> None:
+        module = self._module()
+        hostile = "\x1b[?1;2c" * 50_000
+        start = time.perf_counter()
+        sanitized = module.sanitize_read_text(hostile)
+        elapsed = time.perf_counter() - start
+        self.assertNotIn("\x1b", sanitized)
+        self.assertLess(elapsed, 1.0, f"sanitize took {elapsed:.3f}s for {len(hostile)} chars")
+
+    def test_key_value_flood_is_linear(self) -> None:
+        module = self._module()
+        hostile = "api_key=SYNTHETIC-FLOOD-VALUE\n" * 40_000  # 1 MiB 打码负载
+        start = time.perf_counter()
+        sanitized = module.sanitize_read_text(hostile)
+        elapsed = time.perf_counter() - start
+        self.assertNotIn("SYNTHETIC-FLOOD-VALUE", sanitized)
+        self.assertEqual(sanitized.count("[REDACTED]"), 40_000)
+        self.assertLess(elapsed, 1.0, f"sanitize took {elapsed:.3f}s for {len(hostile)} chars")
 
 
 if __name__ == "__main__":
