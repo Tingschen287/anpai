@@ -4,6 +4,8 @@ import hashlib
 import json
 import fcntl
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2268,7 +2270,7 @@ last_error: ""
         self.assertEqual(attempt["executor"]["id"], "worker-a")
         self.assertEqual(attempt["executor"]["model"], "glm")
         self.assertEqual(attempt["reviews"][0]["decision"], "rework")
-        self.assertIn("acceptance_criteria", attempt["contract"])
+        self.assertIn("acceptance_criteria_digests", attempt["contract"])
         self.assertTrue(node["status_history"])
         self.assertTrue(node["evidence"])
         self.assertTrue(all(item["sha256"] for item in node["evidence"]))
@@ -2294,7 +2296,7 @@ last_error: ""
         self.assertEqual(empty["events"], [])
         self.assertEqual(empty["event_cursor"], first["event_cursor"])
         error = self.run_cli("read-events", "--cursor", "evt_missing", expected=1)
-        self.assertIn("unknown event cursor", json.loads(error.stdout)["error"])
+        self.assertTrue(json.loads(error.stdout)["error"].startswith("cursor_not_found: "))
 
     def test_event_snapshot_cursor_covers_event_appended_during_read(self) -> None:
         import types
@@ -2314,17 +2316,18 @@ last_error: ""
             route_class=None,
             model=None,
         )
-        original_read_event_bytes = module.read_event_bytes
+        original_parse = module.parse_read_events
+        event_path = self.root / "4.eval/control/events.jsonl"
 
-        def append_after_snapshot(path):
-            captured = original_read_event_bytes(path)
-            module.append_event_unlocked(path, appended)
+        def append_after_snapshot(raw):
+            captured = original_parse(raw)
+            module.append_event_unlocked(event_path, appended)
             return captured
 
-        module.read_event_bytes = append_after_snapshot
+        module.parse_read_events = append_after_snapshot
         arguments = types.SimpleNamespace(cursor=None, before=None, limit=50)
         snapshot = module.command_read_events(arguments, self.root.resolve())
-        module.read_event_bytes = original_read_event_bytes
+        module.parse_read_events = original_parse
         increment = module.command_read_events(arguments, self.root.resolve())
         self.assertEqual(snapshot["event_cursor"], events[-1]["event_id"])
         self.assertNotIn(appended["event_id"], [event["event_id"] for event in snapshot["events"]])
@@ -2362,36 +2365,53 @@ last_error: ""
     LEAK_MARKER = "SYNTH_SECRET_9f3a"
 
     def _seed_secret_fixture(self) -> None:
-        """证据、评审报告、loop 日志、额外文件与账本未知字段都写入同一个合成密钥。
+        """同一个合成标记写进所有文本通道：证据、评审报告、loop、快照、提交说明、评审
+        reason 与 blockers、账本 reason / required_action / budget_overrun / 未知字段、
+        Graph 节点标题 / 合同目标 / 验收标准 / 预算未知键、README 简称与生命周期。
 
         之后任何读取接口的返回体里都不应出现它；_files_with_secret() 证明夹具确实带着它。
         """
-        secret = self.LEAK_MARKER
+        marker = self.LEAK_MARKER
         self._init()
         self._start_build()
         self._write("2.code/out.txt", "ok")
-        self._record_build_loop(f"loop body api_key={secret} password: {secret}")
-        self._write("4.eval/control/evidence/extra.txt", f"evidence body token={secret}\n")
+        self._record_build_loop(f"loop body api_key={marker} password: {marker}")
+        self._write("4.eval/control/evidence/extra.txt", f"evidence body token={marker}\n")
         self.result_json(
-            "submit", "build", "--actor", "worker-a", "--summary", "implemented and verified"
+            "submit", "build", "--actor", "worker-a", "--summary", f"summary {marker}"
         )
-        self._write("4.eval/reports/build-review.md", f"review body {secret}\n")
+        self._write("4.eval/reports/build-review.md", f"review body {marker}\n")
         self.result_json(
             "review", "build", "--decision", "rework", "--reviewer", "reviewer-b",
             "--route-class", "balanced", "--model", "kimi",
             "--report", "4.eval/reports/build-review.md",
-            "--reason", "independent review decision: rework",
-            "--blocker", "B1 short blocker title",
+            "--reason", f"password: {marker}",
+            "--blocker", f"B1 blocker {marker}",
         )
         events = self._events()
         last = events[-1]
-        last["details"] = {"stdout": f"leaked {secret}"}
-        last["metadata"]["debug_dump"] = f"leaked {secret}"
-        last["metadata"]["owner_quote"] = f"owner said {secret}"
-        last["actor"]["session_token"] = secret
-        last["usage"]["note"] = secret
-        events[1]["metadata"]["graph_sha256"] = secret
+        last["details"] = {"stdout": f"leaked {marker}"}
+        last["metadata"]["debug_dump"] = f"leaked {marker}"
+        last["metadata"]["owner_quote"] = f"owner said {marker}"
+        last["metadata"]["required_action"] = f"rotate {marker}"
+        last["metadata"]["budget_overrun"] = [f"overrun {marker}"]
+        last["actor"]["session_token"] = marker
+        last["usage"]["note"] = marker
+        events[1]["metadata"]["graph_sha256"] = marker
+        events[1]["reason"] = f"api_key={marker}"
         self._rewrite_ledger(events)
+        graph = self._load_graph()
+        graph["policies"]["project_budget"][marker] = 1
+        graph["policies"]["project_budget"]["max_cost_cny"] = {marker: marker}
+        build = graph["nodes"][0]
+        build["title"] = f"title {marker}"
+        build["objective"] = f"objective password: {marker}"
+        build["verification"]["acceptance_criteria"].append(f"criterion {marker}")
+        build["budget"][marker] = 2
+        self._save_graph(graph)
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        readme = readme.replace("stage: design\n", f"stage: {marker}\nname_zh: {marker}\n", 1)
+        self._write("README.md", readme)
 
     def _files_with_secret(self) -> list[str]:
         found = []
@@ -2420,11 +2440,26 @@ last_error: ""
             run("read-file", relative)
         return outputs
 
-    def test_read_interfaces_never_return_file_bodies_with_positive_control(self) -> None:
+    def _run_main(self, module, *arguments: str) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        previous = sys.argv
+        sys.argv = ["projectctl.py", "--project", str(self.root), "--format", "json", *arguments]
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = module.main()
+        finally:
+            sys.argv = previous
+        return code, stdout.getvalue()
+
+    def test_read_interfaces_never_return_text_with_positive_control(self) -> None:
         self._seed_secret_fixture()
         carriers = self._files_with_secret()
-        # 阳性对照一：密钥确实在证据、评审报告、loop、快照与账本里。
         for expected in (
+            "README.md",
+            "work-graph.yaml",
             "4.eval/loops/build.md",
             "4.eval/control/evidence/extra.txt",
             "4.eval/reports/build-review.md",
@@ -2432,23 +2467,86 @@ last_error: ""
         ):
             self.assertIn(expected, carriers)
         self.assertTrue(any("/snapshots/" in path for path in carriers), carriers)
+        self.assertTrue(any(path.endswith("review.json") for path in carriers), carriers)
         outputs = self._all_read_outputs()
         self.assertGreaterEqual(len(outputs), 6 + len(carriers))
+        raw_text_keys = {
+            "text", "reason", "objective", "acceptance_criteria", "required_action", "blockers",
+            "title", "summary", "budget_overrun", "owner_quote", "details",
+        }
+
+        def keys(value) -> set:
+            if isinstance(value, dict):
+                return set(value) | set().union(*(keys(item) for item in value.values()))
+            if isinstance(value, list):
+                return set().union(*(keys(item) for item in value)) if value else set()
+            return set()
+
         for command, output in outputs.items():
             with self.subTest(command=command):
                 self.assertNotIn(self.LEAK_MARKER, output)
+                self.assertEqual(keys(json.loads(output)) & raw_text_keys, set())
 
-        # 阳性对照二：把事件投影换成原样返回，同一断言立刻抓到泄漏。
-        import types
+    def test_text_fields_are_length_and_sha256_digests(self) -> None:
+        self._seed_secret_fixture()
+        marker = self.LEAK_MARKER
 
-        module = self._module("projectctl_leak_control")
-        module.project_event = lambda event: event
-        leaked = module.command_read_events(
-            types.SimpleNamespace(cursor=None, before=None, limit=500), self.root.resolve()
+        def digest(text: str) -> str:
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        node = self.result_json("read-node", "build")["node"]
+        self.assertEqual(node["title_digest"]["sha256"], digest(f"title {marker}"))
+        self.assertEqual(node["title_digest"]["source"], "work-graph.yaml")
+        self.assertEqual(node["title_digest"]["field"], "nodes[build].title")
+        contract = node["contract"]
+        self.assertEqual(
+            contract["objective_digest"],
+            {
+                "length": len(f"objective password: {marker}"),
+                "sha256": digest(f"objective password: {marker}"),
+                "source": "work-graph.yaml",
+                "field": "nodes[build].objective",
+            },
         )
-        self.assertIn(self.LEAK_MARKER, json.dumps(leaked))
+        self.assertEqual(
+            contract["acceptance_criteria_digests"][-1]["sha256"], digest(f"criterion {marker}")
+        )
+        self.assertNotIn("objective", contract)
+        self.assertNotIn("acceptance_criteria", contract)
+        review = node["attempts"][0]["reviews"][0]
+        self.assertEqual(review["reason_digest"]["sha256"], digest(f"password: {marker}"))
+        self.assertEqual(
+            review["record"]["blocker_digests"][0]["sha256"], digest(f"B1 blocker {marker}")
+        )
+        self.assertEqual(review["record"]["blocker_digests"][0]["source"], review["review_path"])
+        self.assertEqual(
+            node["attempts"][0]["submissions"][0]["summary_digest"]["sha256"],
+            digest(f"summary {marker}"),
+        )
+        history = node["status_history"][-1]
+        self.assertEqual(
+            history["required_action_digest"]["field"], "metadata.required_action"
+        )
+        self.assertNotIn("reason", history)
 
-    def test_read_events_drop_unknown_fields_and_malformed_hashes(self) -> None:
+        events = self.result_json("read-events", "--limit", "500")["events"]
+        last = events[-1]
+        self.assertNotIn("reason", last)
+        self.assertEqual(last["reason_digest"]["source"], "4.eval/control/events.jsonl")
+        self.assertEqual(
+            last["metadata"]["required_action_digest"]["sha256"], digest(f"rotate {marker}")
+        )
+        self.assertEqual(
+            last["metadata"]["budget_overrun_digests"][0]["sha256"], digest(f"overrun {marker}")
+        )
+        self.assertNotIn("required_action", last["metadata"])
+        self.assertNotIn("budget_overrun", last["metadata"])
+
+        project = self.result_json("read-project")["project"]
+        self.assertIsNone(project["short_name"])
+        self.assertIsNone(project["lifecycle"])
+
+    def test_read_events_drop_unknown_fields_and_malformed_values(self) -> None:
         self._seed_secret_fixture()
         events = self.result_json("read-events", "--limit", "500")["events"]
         last = events[-1]
@@ -2458,20 +2556,265 @@ last_error: ""
         self.assertNotIn("owner_quote", last["metadata"])
         self.assertNotIn("session_token", last["actor"])
         self.assertNotIn("note", last["usage"])
-        self.assertEqual(
-            set(last["actor"]), {"id", "model", "role", "route_class"} & set(last["actor"])
-        )
         self.assertIsNone(events[1]["metadata"]["graph_sha256"])
         self.assertRegex(events[0]["event_sha256"], "^[0-9a-f]{64}$")
+        module = self._module("projectctl_formats")
+        malformed = module.project_event(
+            {
+                "event_id": "evt_1 password",
+                "event_type": "made_up",
+                "occurred_at": "yesterday",
+                "from_status": "weird",
+                "actor": {"id": "has space", "route_class": "ultra", "extra": "x"},
+                "evidence_refs": ["../escape", "/abs", "ok/path.md", "a b"],
+                "usage": {"input_tokens": "12", "worker_rounds": True},
+            },
+            "4.eval/control/events.jsonl",
+        )
+        self.assertEqual(
+            malformed,
+            {
+                "event_id": None,
+                "event_type": None,
+                "occurred_at": None,
+                "from_status": None,
+                "actor": {"id": None, "route_class": None},
+                "evidence_refs": [None, None, "ok/path.md", None],
+                "usage": {"input_tokens": None, "worker_rounds": None},
+            },
+        )
 
-    def test_read_node_returns_review_blockers_and_file_metadata_only(self) -> None:
+    def test_budget_limits_are_a_fixed_key_whitelist(self) -> None:
+        self._seed_secret_fixture()
+        project = self.result_json("read-project")["project"]["budget"]["limits"]
+        self.assertEqual(
+            list(project),
+            ["max_worker_rounds", "max_frontier_calls", "soft_token_budget", "max_cost_cny",
+             "max_elapsed_hours"],
+        )
+        self.assertIsNone(project["max_cost_cny"])  # 嵌套映射值 → null
+        node = self.result_json("read-node", "build")["node"]
+        for limits in [node["budget"]["limits"]] + [a["budget"]["limits"] for a in node["attempts"]]:
+            self.assertEqual(
+                list(limits),
+                ["max_worker_rounds", "max_frontier_calls", "soft_token_budget", "max_cost_cny",
+                 "max_elapsed_minutes"],
+            )
+        module = self._module("projectctl_budget_whitelist")
+        self.assertEqual(
+            module.budget_limits_projection(
+                {"unknown": 1, "max_worker_rounds": "3", "max_frontier_calls": [1]},
+                module.NODE_BUDGET_KEYS,
+            ),
+            dict.fromkeys(module.NODE_BUDGET_KEYS),
+        )
+        self.assertEqual(
+            module.budget_limits_projection("not a mapping", module.PROJECT_BUDGET_KEYS),
+            dict.fromkeys(module.PROJECT_BUDGET_KEYS),
+        )
+
+    def test_read_errors_are_fixed_codes_without_input_or_source_text(self) -> None:
+        marker = self.LEAK_MARKER
+        self._init()
+        cases = [
+            (("read-node", marker), "node_not_found"),
+            (("read-events", "--cursor", marker), "cursor_not_found"),
+            (("read-events", "--before", marker), "cursor_not_found"),
+            (("read-file", f"../{marker}"), "path_outside_project"),
+            (("read-file", f"4.eval/{marker}.txt"), "file_not_found"),
+            (("read-file", "4.eval"), "file_unreadable"),
+        ]
+        for arguments, code in cases:
+            with self.subTest(arguments=arguments):
+                result = self.run_cli(*arguments, expected=1)
+                error = json.loads(result.stdout)["error"]
+                self.assertTrue(error.startswith(code + ": "), error)
+                self.assertNotIn(marker, result.stdout)
+
+        missing = subprocess.run(
+            [sys.executable, str(PROJECTCTL), "--project",
+             str(Path(self.temporary.name) / marker), "--format", "json", "read-project"],
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(missing.returncode, 1)
+        self.assertTrue(json.loads(missing.stdout)["error"].startswith("project_unresolved: "))
+        self.assertNotIn(marker, missing.stdout)
+
+        # 事件类型被换成合成标记、哈希链重新封好：重放失败，报错不带来源值。
+        events = self._events()
+        events[-1]["event_type"] = marker
+        self._rewrite_ledger(events)
+        for arguments in (("read-project",), ("read-node", "build"), ("read-events",),
+                          ("read-file", "README.md")):
+            with self.subTest(arguments=arguments):
+                result = self.run_cli(*arguments, expected=1)
+                self.assertEqual(
+                    json.loads(result.stdout)["error"],
+                    "history_invalid: event history failed state replay",
+                )
+                self.assertNotIn(marker, result.stdout)
+                self.assertIn(marker, result.stderr)  # 原始细节只在本机 stderr
+
+        graph_path = self.root / "work-graph.yaml"
+        graph_path.write_text(
+            graph_path.read_text(encoding="utf-8") + f"\nbroken: [{marker}\n", encoding="utf-8"
+        )
+        result = self.run_cli("read-project", expected=1)
+        self.assertTrue(json.loads(result.stdout)["error"].startswith("graph_invalid: "))
+        self.assertNotIn(marker, result.stdout)
+
+    def test_fixed_sources_refuse_symlinks_out_of_project(self) -> None:
+        marker = self.LEAK_MARKER
+        self._init()
+        outside = Path(self.temporary.name) / "outside"
+        outside.mkdir()
+        readme = (self.root / "README.md").read_text(encoding="utf-8")
+        (outside / "README.md").write_text(
+            readme.replace("stage: design", "stage: poc\nname_zh: 外部"), encoding="utf-8"
+        )
+        (outside / "marker.txt").write_text(marker, encoding="utf-8")
+
+        def relink(relative: str, target: Path) -> None:
+            path = self.root / relative
+            backup = path.with_name(path.name + ".real")
+            path.rename(backup)
+            path.symlink_to(target, target_is_directory=target.is_dir())
+            self.addCleanup(lambda: (path.unlink(), backup.rename(path)))
+
+        # README 链到项目外：拒绝，不读外部 frontmatter。
+        relink("README.md", outside / "README.md")
+        result = self.run_cli("read-project", expected=1)
+        self.assertTrue(json.loads(result.stdout)["error"].startswith("readme_unreadable: "))
+        self.doCleanups()
+
+        graph_copy = outside / "work-graph.yaml"
+        graph_copy.write_bytes((self.root / "work-graph.yaml").read_bytes())
+        relink("work-graph.yaml", graph_copy)
+        for arguments in (("read-project",), ("read-events",), ("read-node", "build")):
+            result = self.run_cli(*arguments, expected=1)
+            self.assertTrue(json.loads(result.stdout)["error"].startswith("graph_unreadable: "))
+        self.doCleanups()
+
+        ledger_copy = outside / "events.jsonl"
+        ledger_copy.write_bytes((self.root / "4.eval/control/events.jsonl").read_bytes())
+        relink("4.eval/control/events.jsonl", ledger_copy)
+        result = self.run_cli("read-events", expected=1)
+        self.assertTrue(json.loads(result.stdout)["error"].startswith("ledger_unreadable: "))
+        self.doCleanups()
+
+        control_copy = outside / "control"
+        shutil.copytree(self.root / "4.eval/control", control_copy)
+        relink("4.eval/control", control_copy)
+        result = self.run_cli("read-events", expected=1)
+        self.assertTrue(json.loads(result.stdout)["error"].startswith("ledger_unreadable: "))
+        self.doCleanups()
+        self.assertTrue(self.result_json("read-project")["project"]["id"])
+
+    def test_ledger_replaced_by_symlink_between_check_and_open_is_refused(self) -> None:
+        self._init()
+        module = self._module("projectctl_ledger_race")
+        ledger = self.root / "4.eval/control/events.jsonl"
+        outside = Path(self.temporary.name) / "outside-events.jsonl"
+        outside.write_bytes(ledger.read_bytes())
+        original_open = module.os.open
+        replaced = False
+
+        def replace_before_open(path, flags, **kwargs):
+            nonlocal replaced
+            if path == "events.jsonl" and "dir_fd" in kwargs and not replaced:
+                ledger.unlink()
+                ledger.symlink_to(outside)
+                replaced = True
+            return original_open(path, flags, **kwargs)
+
+        module.os.open = replace_before_open
+        try:
+            with self.assertRaises(module.ReadError) as raised:
+                module.read_snapshot(self.root.resolve())
+        finally:
+            module.os.open = original_open
+        self.assertTrue(replaced)
+        self.assertEqual(raised.exception.code, "ledger_unreadable")
+
+    def test_mutation_controls_each_fix_is_load_bearing(self) -> None:
+        """撤掉任一修复，同一 0 命中断言立刻变红。"""
+        import types
+
+        self._seed_secret_fixture()
+        marker = self.LEAK_MARKER
+        root = self.root.resolve()
+
+        with self.subTest(fix="event whitelist projection"):
+            module = self._module("projectctl_mut_projection")
+            module.project_event = lambda event, ledger: event
+            leaked = module.command_read_events(
+                types.SimpleNamespace(cursor=None, before=None, limit=500), root
+            )
+            self.assertIn(marker, json.dumps(leaked))
+
+        with self.subTest(fix="text digests"):
+            module = self._module("projectctl_mut_digest")
+            module.text_digest = lambda value, source, field: value
+            leaked = module.command_read_node(types.SimpleNamespace(node_id="build"), root)
+            self.assertIn(marker, json.dumps(leaked))
+
+        with self.subTest(fix="budget key whitelist"):
+            module = self._module("projectctl_mut_budget")
+            module.budget_limits_projection = lambda limits, keys: dict(limits)
+            leaked = module.command_read_project(types.SimpleNamespace(), root)
+            self.assertIn(marker, json.dumps(leaked))
+
+        with self.subTest(fix="short-name format check"):
+            module = self._module("projectctl_mut_short_name")
+            module.SHORT_NAME_RE = re.compile(r".*", re.DOTALL)
+            leaked = module.command_read_project(types.SimpleNamespace(), root)
+            self.assertIn(marker, json.dumps(leaked))
+
+        events = self._events()
+        events[-1]["event_type"] = marker
+        self._rewrite_ledger(events)
+        with self.subTest(fix="fixed error codes"):
+            # 修复前的行为：把底层异常文本原样放进响应。账本里 event_type 是合成标记，
+            # 重放错误文本带着它。
+            baseline = self._module("projectctl_errors_baseline")
+            code, safe = self._run_main(baseline, "read-node", "build")
+            self.assertEqual(code, 1)
+            self.assertNotIn(marker, safe)
+            module = self._module("projectctl_mut_errors")
+            module.read_failure = lambda exc: module.ProjectCtlError(str(exc.__cause__ or exc))
+            code, raw = self._run_main(module, "read-node", "build")
+            self.assertEqual(code, 1)
+            self.assertIn(marker, raw)
+
+    def test_mutation_control_safe_open_for_fixed_sources(self) -> None:
+        import types
+
+        marker = self.LEAK_MARKER
+        self._init()
+        outside = Path(self.temporary.name) / "outside-readme.md"
+        readme = self.root / "README.md"
+        outside.write_text(
+            readme.read_text(encoding="utf-8").replace("stage: design", "stage: poc\nname_zh: 外部"),
+            encoding="utf-8",
+        )
+        readme.rename(self.root / "README.real.md")
+        readme.symlink_to(outside)
+        module = self._module("projectctl_mut_safe_open")
+        with self.assertRaises(module.ReadError):
+            module.command_read_project(types.SimpleNamespace(), self.root.resolve())
+        module.read_project_bytes = lambda root, relative, limit, **kwargs: (root / relative).read_bytes()
+        leaked = module.command_read_project(types.SimpleNamespace(), self.root.resolve())
+        self.assertEqual(leaked["project"]["short_name"], "外部")
+        self.assertNotIn(marker, json.dumps(leaked))
+
+    def test_read_node_returns_review_record_and_file_metadata_only(self) -> None:
         self._seed_secret_fixture()
         node = self.result_json("read-node", "build")["node"]
         review = node["attempts"][0]["reviews"][0]
         self.assertEqual(review["decision"], "rework")
         self.assertTrue(review["record"]["verified"])
         self.assertEqual(review["record"]["decision"], "rework")
-        self.assertEqual(review["record"]["blockers"], ["B1 short blocker title"])
+        self.assertEqual(len(review["record"]["blocker_digests"]), 1)
         self.assertEqual(node["loop_log"]["path"], "4.eval/loops/build.md")
         loop_path = self.root / "4.eval/loops/build.md"
         self.assertEqual(
@@ -2493,8 +2836,8 @@ last_error: ""
         review_path.write_text(json.dumps(record), encoding="utf-8")
         tampered = self.result_json("read-node", "build")["node"]["attempts"][0]["reviews"][0]
         self.assertFalse(tampered["record"]["verified"])
-        self.assertIsNone(tampered["record"]["blockers"])
-        self.assertIn("hash mismatch", tampered["record"]["error"])
+        self.assertIsNone(tampered["record"]["blocker_digests"])
+        self.assertEqual(tampered["record"]["error_code"], "record_invalid")
 
     def test_read_file_returns_metadata_and_ledger_references_without_content(self) -> None:
         self._seed_secret_fixture()
@@ -2532,18 +2875,18 @@ last_error: ""
         (self.root / "4.eval/control/evidence").mkdir(parents=True, exist_ok=True)
         (self.root / "4.eval/control/evidence/escape.txt").symlink_to(outside)
         (self.root / "linked-dir").symlink_to(Path(self.temporary.name), target_is_directory=True)
-        for candidate in (
-            "../outside.txt",
-            "4.eval/../../outside.txt",
-            str(outside),
-            "4.eval/control/evidence/escape.txt",
-            "linked-dir/outside.txt",
-            "4.eval/control/missing.txt",
-            "4.eval/control",
+        for candidate, code in (
+            ("../outside.txt", "path_outside_project"),
+            ("4.eval/../../outside.txt", "path_outside_project"),
+            (str(outside), "path_outside_project"),
+            ("4.eval/control/evidence/escape.txt", "path_outside_project"),
+            ("linked-dir/outside.txt", "path_outside_project"),
+            ("4.eval/control/missing.txt", "file_not_found"),
+            ("4.eval/control", "file_unreadable"),
         ):
             with self.subTest(candidate=candidate):
                 error = self.run_cli("read-file", candidate, expected=1)
-                self.assertTrue(json.loads(error.stdout)["error"])
+                self.assertTrue(json.loads(error.stdout)["error"].startswith(code + ": "))
 
     def test_read_commands_100_times_change_no_file_in_project(self) -> None:
         self._seed_secret_fixture()
@@ -2572,41 +2915,6 @@ last_error: ""
                 self.result_json(*command)
         self.assertEqual(fingerprints(), before)
 
-    def test_short_text_strips_control_sequences_and_caps_length(self) -> None:
-        module = self._module("projectctl_short_text")
-        self.assertEqual(module.short_text("\x1b[31mred\x1b[0m\nnext\x07"), "red next")
-        self.assertEqual(module.short_text("\x1b]0;title\x07ok"), "ok")
-        self.assertEqual(module.short_text("a‮b⁦c"), "abc")
-        self.assertIsNone(module.short_text(123))
-        self.assertIsNone(module.short_text({"nested": "value"}))
-        capped = module.short_text("x" * 1000, 10)
-        self.assertEqual(capped, "x" * 10 + "…")
-        start = time.perf_counter()
-        hostile = module.short_text("\x1b]" * 2_000_000 + "\x1b[" * 2_000_000)
-        self.assertLess(time.perf_counter() - start, 0.5)
-        self.assertNotIn("\x1b", hostile)
-
-    def test_ledger_reason_is_capped_single_line_text(self) -> None:
-        self._init()
-        events = self._events()
-        events[-1]["reason"] = "\x1b[2Jline1\nline2 " + "y" * 2000
-        self._rewrite_ledger(events)
-        reason = self.result_json("read-events", "--limit", "1")["events"][0]["reason"]
-        self.assertTrue(reason.startswith("line1 line2 y"))
-        self.assertTrue(reason.endswith("…"))
-        self.assertLessEqual(len(reason), 301)
-
-    def test_read_errors_do_not_echo_graph_source_text(self) -> None:
-        self._init()
-        graph_path = self.root / "work-graph.yaml"
-        graph_path.write_text(
-            graph_path.read_text(encoding="utf-8") + f"\nbroken: [{self.LEAK_MARKER}\n",
-            encoding="utf-8",
-        )
-        error = json.loads(self.run_cli("read-project", expected=1).stdout)["error"]
-        self.assertIn("cannot read YAML", error)
-        self.assertNotIn(self.LEAK_MARKER, error)
-
     def test_read_file_enforces_source_processing_limit(self) -> None:
         import types
 
@@ -2614,13 +2922,19 @@ last_error: ""
         module = self._module("projectctl_source_limit")
         relative = "4.eval/control/evidence/note.txt"
         self._write(relative, "12345")
+        snapshot = module.read_snapshot(self.root.resolve())
+        module.read_snapshot = lambda root: snapshot
         module.READ_SOURCE_MAX_BYTES = 4
-        with self.assertRaisesRegex(module.ProjectCtlError, "processing limit"):
+        with self.assertRaises(module.ReadError) as raised:
             module.command_read_file(types.SimpleNamespace(path=relative), self.root.resolve())
+        self.assertEqual(raised.exception.code, "file_too_large")
 
     def test_redaction_helpers_are_gone(self) -> None:
         module = self._module("projectctl_no_redaction")
-        for name in ("sanitize_read_text", "sanitize_read_json", "redact_sensitive_assignments"):
+        for name in (
+            "sanitize_read_text", "sanitize_read_json", "redact_sensitive_assignments",
+            "short_text", "project_limits",
+        ):
             self.assertFalse(hasattr(module, name), name)
         help_text = self.run_cli("--help").stdout
         self.assertNotIn("read-text", help_text)
@@ -2629,7 +2943,7 @@ last_error: ""
         (self.root / "4.eval/control").mkdir(parents=True, exist_ok=True)
         for arguments in (("read-project",), ("read-node", "build"), ("read-events",)):
             result = self.run_cli(*arguments, expected=1)
-            self.assertIn("event log is not readable", json.loads(result.stdout)["error"])
+            self.assertTrue(json.loads(result.stdout)["error"].startswith("ledger_unreadable: "))
 
     def test_read_file_rejects_final_file_replaced_by_symlink_before_open(self) -> None:
         import types
@@ -2710,7 +3024,7 @@ last_error: ""
         previous_handler = signal.signal(signal.SIGALRM, alarm)
         signal.setitimer(signal.ITIMER_REAL, 1)
         try:
-            with self.assertRaisesRegex(module.ProjectCtlError, "not a regular readable file"):
+            with self.assertRaisesRegex(module.ProjectCtlError, "^file_unreadable: "):
                 module.open_project_file(self.root.resolve(), relative)
         finally:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -2727,8 +3041,9 @@ last_error: ""
             calls += 1
             return "0" * 64 if calls == 1 else actual
 
-        module.graph_sha256 = changing_hash
-        graph, graph_hash, events = module.read_snapshot(self.root.resolve())
+        module.read_graph_digest = changing_hash
+        graph, graph_hash, events, ledger = module.read_snapshot(self.root.resolve())
+        self.assertEqual(ledger, "4.eval/control/events.jsonl")
         self.assertEqual(calls, 2)
         self.assertEqual(graph["graph_revision"], 1)
         self.assertEqual(graph_hash, actual)
@@ -2746,14 +3061,17 @@ last_error: ""
         )
         historical = self.result_json("read-node", "build")["node"]["attempts"][0]["contract"]
         self.assertFalse(historical["text_available"])
-        self.assertIsNone(historical["objective"])
-        self.assertIsNone(historical["acceptance_criteria"])
+        self.assertIsNone(historical["objective_digest"])
+        self.assertIsNone(historical["acceptance_criteria_digests"])
         self.assertIn("unavailable", historical["unavailable_reason"])
 
         self._amend_build()
         amended = self.result_json("read-node", "build")["node"]["attempts"][0]["contract"]
         self.assertTrue(amended["text_available"])
-        self.assertEqual(amended["objective"], "synthetic amended objective")
+        self.assertEqual(
+            amended["objective_digest"]["sha256"],
+            hashlib.sha256(b"synthetic amended objective").hexdigest(),
+        )
         self.assertEqual(
             amended["node_spec_sha256"],
             self._latest_event("node_contract_amended", "build")["metadata"][
@@ -2791,7 +3109,10 @@ last_error: ""
         events[0]["event_sha256"] = "0" * 64
         path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
         error = self.run_cli("read-events", expected=1)
-        self.assertIn("event_sha256 mismatch", json.loads(error.stdout)["error"])
+        self.assertEqual(
+            json.loads(error.stdout)["error"],
+            "ledger_chain_invalid: event log hash chain is broken (line 1, field event_sha256)",
+        )
 
 
 if __name__ == "__main__":

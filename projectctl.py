@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -3827,71 +3828,159 @@ def command_amend(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     }
 
 
-# 只读接口只返回「元数据白名单投影」，不返回任何自由文本原文（rev 175）。
+# 只读接口只返回「元数据」，不返回任何自由文本原文（rev 175，attempt 6 收紧）。
 #
-# 证据、评审报告、loop 日志与 manifest 的正文一律不经读取接口与 socket；接口只给
-# 路径、大小、sha256、mtime、所属事件与 attempt，原文由 GUI 按本机路径自己打开。
-# 事件同理：逐字段白名单投影，未知字段直接丢弃（不是打码后返回）。因此这里没有
-# 「对任意文本打码」的实现，也就没有「打码漏了一种写法」这类问题。
-#
-# 仍会返回的少量人写短字段，及其不构成原文泄漏面的理由：
-# - 事件 `reason` 与阻塞事件的 `metadata.required_action`：控制器命令的一行
-#   `--reason`/`--required-action` 参数，PROJECT-STATUS.md 的「阻塞与失败」表本就
-#   原样展示它们；
-# - 评审记录 review.json 的 `decision` 与 `blockers`：控制器 `review --blocker` 写入的
-#   结构化标题，经 review_sha256 校验后才返回，不是评审报告正文；
-# - README frontmatter 的 `name_zh`/`stage`：PROJECT-STATUS.md 标题与首行本就展示；
-# - Graph 里的节点标题、合同目标与验收标准：work-graph.yaml 是静态规格，节点标题
-#   在 PROJECT-STATUS.md 展示，合同摘要是设计稿 §5.1 第 2 条要求的字段。
-# 这些字段一律经 short_text 限长、去掉控制序列与双向控制字符，非字符串返回 null。
+# - 文件（证据、评审报告、loop 日志、manifest）：路径、大小、sha256、mtime、账本引用。
+# - 人写文本字段（事件 reason、required_action、budget_overrun，评审 blockers 与 reason，
+#   提交说明，节点标题、合同目标与验收标准）：只返回 {length, sha256, source, field}，
+#   原文由 GUI 按 source + field 在本机自己读（events.jsonl、review.json、work-graph.yaml）。
+# - 其余字段都是格式受控的标识或枚举：id、时间戳、状态、路由档、事件类型、简称、生命周期、
+#   路径。格式不符合规则一律返回 null，不做 str() 转换。
+# - 映射一律按固定键白名单输出，未知键丢弃；没有任何地方遍历输入的键。
+# - 错误一律是固定错误码 + 固定说明（只可能附带行号与本模块常量里的字段名），
+#   原始异常只写本机 stderr，不进响应。
+# - 读取的每个数据源（README、work-graph.yaml、事件账本、证据文件）都从项目根目录描述符
+#   逐层 O_NOFOLLOW 打开，校验普通文件，解析与哈希用同一份字节。
 READ_SOURCE_MAX_BYTES = 50 * 1024 * 1024
 READ_RECORD_MAX_BYTES = 1024 * 1024
 READ_SNAPSHOT_ATTEMPTS = 3
-READ_LABEL_CHARS = 128
-READ_SHORT_TEXT_CHARS = 300
-READ_CONTRACT_TEXT_CHARS = 2000
-READ_PATH_CHARS = 512
 READ_LIST_ITEMS = 100
 READ_FILE_REFERENCES = 200
+README_RELATIVE = "README.md"
+GRAPH_RELATIVE = "work-graph.yaml"
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
-# 输入先截到上限的几倍再做处理，工作量与原文长度无关；序列体不含 ESC，线性。
-TERMINAL_SEQUENCE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]?|\][^\x07\x1b]*(?:\x07|\x1b\\)?)")
-BIDI_CONTROL_CHARACTERS = frozenset(
-    chr(code) for code in (*range(0x202A, 0x202F), *range(0x2066, 0x206A), 0x200E, 0x200F, 0x061C)
+IDENTIFIER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@+/-]{0,127}")
+PROJECT_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+NODE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
+EVENT_ID_RE = re.compile(r"evt_[0-9]{6,}_[0-9a-f]{8}")
+TIMESTAMP_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?"
+    r"(?:Z|[+-][0-9]{2}:[0-9]{2})"
 )
+SCHEMA_VERSION_RE = re.compile(r"[0-9]{1,3}\.[0-9]{1,3}")
+# 简称：中文或字母数字开头，最多 16 个字符，只允许中文、字母数字、空格、·、- 。
+SHORT_NAME_RE = re.compile(
+    r"[0-9A-Za-z㐀-鿿豈-﫿][0-9A-Za-z㐀-鿿豈-﫿·・ -]{0,15}"
+)
+PATH_SEGMENT_RE = re.compile(r"[^\x00-\x20\x7f/\\]{1,255}")
+LIFECYCLE_STAGES = frozenset(
+    {"discovery", "design", "poc", "dev", "online", "maintained", "sunset"}
+)
+EVENT_TYPES_KNOWN = frozenset({*TRANSITIONS, "project_initialized", "graph_validated", "external_sync"})
+SNAPSHOT_TYPES = frozenset({"file", "directory"})
+PROJECT_BUDGET_KEYS = (
+    "max_worker_rounds",
+    "max_frontier_calls",
+    "soft_token_budget",
+    "max_cost_cny",
+    "max_elapsed_hours",
+)
+NODE_BUDGET_KEYS = (
+    "max_worker_rounds",
+    "max_frontier_calls",
+    "soft_token_budget",
+    "max_cost_cny",
+    "max_elapsed_minutes",
+)
+READ_ERROR_MESSAGES = {
+    "project_unresolved": "project root with work-graph.yaml was not found",
+    "graph_unreadable": "work-graph.yaml cannot be read as a regular project file",
+    "graph_invalid": "work-graph.yaml is not a valid graph",
+    "graph_changed_retry": "work-graph.yaml changed during read; retry",
+    "ledger_unreadable": "event log cannot be read as a regular project file",
+    "ledger_invalid": "event log contains an invalid line",
+    "ledger_chain_invalid": "event log hash chain is broken",
+    "history_invalid": "event history failed state replay",
+    "readme_unreadable": "README.md cannot be read as a regular project file",
+    "frontmatter_invalid": "README.md frontmatter is missing or invalid",
+    "node_not_found": "requested node does not exist in the graph",
+    "cursor_not_found": "requested event cursor does not exist",
+    "argument_invalid": "read arguments are invalid",
+    "path_outside_project": "path must be project-relative, without '..', and must not traverse symlinks",
+    "file_not_found": "file does not exist",
+    "file_unreadable": "file is not a readable regular file",
+    "file_too_large": "file exceeds the read processing limit",
+    "record_invalid": "controller record failed validation",
+    "read_failed": "read failed",
+}
 
 
-def short_text(value: Any, limit: int = READ_SHORT_TEXT_CHARS) -> str | None:
-    """人写短字段的显示形态：单行、无控制序列、限长；非字符串一律 null。"""
+class ReadError(ProjectCtlError):
+    """读取接口的错误：固定错误码 + 固定说明，绝不拼入来源值。"""
+
+    def __init__(self, code: str, *, line: int | None = None, field: str | None = None) -> None:
+        if code not in READ_ERROR_MESSAGES:
+            code = "read_failed"
+        self.code = code
+        detail = ""
+        if line is not None:
+            detail += f" (line {int(line)}"
+            detail += f", field {field})" if field else ")"
+        super().__init__(f"{code}: {READ_ERROR_MESSAGES[code]}{detail}")
+
+
+def read_failure(exc: BaseException) -> ReadError:
+    """把读取命令的任何异常换成固定错误；原始异常只写本机 stderr。"""
+    cause: BaseException = exc
+    if isinstance(exc, ReadError):
+        error = exc
+        cause = exc.__cause__ or exc
+    elif isinstance(exc, ProjectCtlError) and str(exc).startswith("work-graph.yaml not found"):
+        error = ReadError("project_unresolved")
+    else:
+        error = ReadError("read_failed")
+    if cause is not error:
+        print(
+            f"projectctl read detail ({error.code}): {type(cause).__name__}: {cause}",
+            file=sys.stderr,
+        )
+    return error
+
+
+def text_digest(value: Any, source: str, field: str) -> dict[str, Any] | None:
+    """人写文本只给长度与 sha256，以及去哪里读原文（source 文件 + field 位置）。"""
     if not isinstance(value, str):
         return None
-    clipped = len(value) > limit * 4 + 16
-    bounded = TERMINAL_SEQUENCE_RE.sub("", value[: limit * 4 + 16])
-    characters: list[str] = []
-    for character in bounded:
-        code = ord(character)
-        if character in "\t\n\r":
-            characters.append(" ")
-        elif code < 32 or 127 <= code < 160 or character in BIDI_CONTROL_CHARACTERS:
-            continue
-        else:
-            characters.append(character)
-    text = "".join(characters).strip()
-    if len(text) > limit or clipped:
-        return text[:limit].rstrip() + "…"
-    return text
+    return {
+        "length": len(value),
+        "sha256": sha256_bytes(value.encode("utf-8", "surrogatepass")),
+        "source": source,
+        "field": field,
+    }
 
 
-def label_field(value: Any) -> str | None:
-    return short_text(value, READ_LABEL_CHARS)
+def pattern_field(pattern: re.Pattern[str]) -> Any:
+    def project(value: Any) -> str | None:
+        return value if isinstance(value, str) and pattern.fullmatch(value) else None
+
+    return project
+
+
+def enum_field(allowed: Any) -> Any:
+    def project(value: Any) -> str | None:
+        return value if isinstance(value, str) and value in allowed else None
+
+    return project
+
+
+identifier_field = pattern_field(IDENTIFIER_RE)
+event_id_field = pattern_field(EVENT_ID_RE)
+node_id_field = pattern_field(NODE_ID_RE)
+timestamp_field = pattern_field(TIMESTAMP_RE)
+sha256_field = pattern_field(SHA256_HEX_RE)
+state_field = enum_field(NODE_STATES)
+route_field = enum_field(ROUTE_CLASSES)
+event_type_field = enum_field(EVENT_TYPES_KNOWN)
 
 
 def path_field(value: Any) -> str | None:
-    return short_text(value, READ_PATH_CHARS)
-
-
-def sha256_field(value: Any) -> str | None:
-    return value if isinstance(value, str) and SHA256_HEX_RE.fullmatch(value) else None
+    """项目内相对路径：逐段检查，不允许空段、`.`、`..`、空白与控制字符。"""
+    if not isinstance(value, str) or not value or len(value) > 512 or value.startswith("/"):
+        return None
+    for segment in value.split("/"):
+        if segment in ("", ".", "..") or not PATH_SEGMENT_RE.fullmatch(segment):
+            return None
+    return value
 
 
 def int_field(value: Any) -> int | None:
@@ -3915,17 +4004,17 @@ def list_field(value: Any, item: Any) -> list[Any] | None:
 
 
 def mapping_field(value: Any, fields: dict[str, Any]) -> dict[str, Any] | None:
-    """按字段白名单投影一个映射；不在白名单里的键直接丢弃。"""
+    """按字段白名单投影一个映射；只遍历白名单，不在白名单里的键直接丢弃。"""
     if not isinstance(value, dict):
         return None
     return {key: project(value[key]) for key, project in fields.items() if key in value}
 
 
 ACTOR_FIELDS: dict[str, Any] = {
-    "id": label_field,
-    "model": label_field,
-    "role": label_field,
-    "route_class": label_field,
+    "id": identifier_field,
+    "model": identifier_field,
+    "role": identifier_field,
+    "route_class": route_field,
 }
 USAGE_FIELDS: dict[str, Any] = {
     key: number_field
@@ -3945,14 +4034,14 @@ FILE_STATE_FIELDS: dict[str, Any] = {
     "size_bytes": int_field,
 }
 EVIDENCE_SNAPSHOT_FIELDS: dict[str, Any] = {
-    "type": label_field,
+    "type": enum_field(SNAPSHOT_TYPES),
     "source_path": path_field,
     "snapshot_path": path_field,
     "sha256": sha256_field,
     "size_bytes": int_field,
 }
-# metadata 的已知键（见 command_start/submit/review/block/fail/amend）。owner_quote
-# 是 owner 原话、PROJECT-STATUS.md 不展示，按「未知即丢弃」同样不返回。
+# metadata 的结构化已知键；人写文本键（required_action、budget_overrun）在
+# project_event 里单独转成摘要，owner_quote 等其余键一律丢弃。
 EVENT_METADATA_FIELDS: dict[str, Any] = {
     "graph_sha256": sha256_field,
     "graph_revision": int_field,
@@ -3963,238 +4052,148 @@ EVENT_METADATA_FIELDS: dict[str, Any] = {
     "manifest_sha256": sha256_field,
     "review_path": path_field,
     "review_sha256": sha256_field,
-    "required_action": short_text,
     "loop_log_before": lambda value: mapping_field(value, FILE_STATE_FIELDS),
     "evidence_snapshots": lambda value: list_field(
         value, lambda item: mapping_field(item, EVIDENCE_SNAPSHOT_FIELDS)
     ),
-    "budget_overrun": lambda value: list_field(value, short_text),
 }
 EVENT_FIELDS: dict[str, Any] = {
-    "event_id": label_field,
+    "event_id": event_id_field,
     "seq": int_field,
-    "schema_version": label_field,
-    "event_type": label_field,
-    "occurred_at": label_field,
-    "project_id": label_field,
-    "node_id": label_field,
+    "schema_version": pattern_field(SCHEMA_VERSION_RE),
+    "event_type": event_type_field,
+    "occurred_at": timestamp_field,
+    "project_id": pattern_field(PROJECT_ID_RE),
+    "node_id": node_id_field,
     "attempt": int_field,
-    "from_status": label_field,
-    "to_status": label_field,
+    "from_status": state_field,
+    "to_status": state_field,
     "graph_revision": int_field,
     "graph_sha256": sha256_field,
     "prev_event_sha256": sha256_field,
     "event_sha256": sha256_field,
-    "reason": short_text,
     "actor": lambda value: mapping_field(value, ACTOR_FIELDS),
     "evidence_refs": lambda value: list_field(value, path_field),
     "usage": lambda value: mapping_field(value, USAGE_FIELDS),
-    "metadata": lambda value: mapping_field(value, EVENT_METADATA_FIELDS),
 }
 EVENT_PROJECTION_NOTE = (
-    "whitelist projection: unknown fields are dropped; event_sha256 is the ledger hash "
-    "of the full record and cannot be recomputed from this projection"
+    "whitelist projection: unknown fields are dropped; free-text fields are returned as "
+    "{length, sha256, source, field} digests; event_sha256 is the ledger hash of the full "
+    "record and cannot be recomputed from this projection"
 )
 
 
-def project_event(event: dict[str, Any]) -> dict[str, Any]:
+def event_metadata(event: dict[str, Any]) -> dict[str, Any]:
+    metadata = event.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def event_evidence_refs(event: dict[str, Any]) -> list[Any]:
+    refs = event.get("evidence_refs")
+    return refs[:READ_LIST_ITEMS] if isinstance(refs, list) else []
+
+
+def project_event(event: dict[str, Any], ledger: str) -> dict[str, Any]:
     projected = mapping_field(event, EVENT_FIELDS)
     assert projected is not None
+    if "reason" in event:
+        projected["reason_digest"] = text_digest(event["reason"], ledger, "reason")
+    if "metadata" in event:
+        source = event_metadata(event)
+        metadata = mapping_field(source, EVENT_METADATA_FIELDS) or {}
+        if "required_action" in source:
+            metadata["required_action_digest"] = text_digest(
+                source["required_action"], ledger, "metadata.required_action"
+            )
+        if "budget_overrun" in source:
+            metadata["budget_overrun_digests"] = (
+                [
+                    text_digest(item, ledger, f"metadata.budget_overrun[{index}]")
+                    for index, item in enumerate(source["budget_overrun"][:READ_LIST_ITEMS])
+                ]
+                if isinstance(source["budget_overrun"], list)
+                else None
+            )
+        projected["metadata"] = metadata
     return projected
 
 
-def project_limits(limits: Any) -> dict[str, Any]:
-    if not isinstance(limits, dict):
-        return {}
-    return {
-        key: number_field(value)
-        for key, value in limits.items()
-        if isinstance(key, str) and len(key) <= READ_LABEL_CHARS
-    }
+def budget_limits_projection(limits: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    """预算上限只输出 Graph 合同定义的固定键；未知键丢弃，非数值为 null。"""
+    source = limits if isinstance(limits, dict) else {}
+    return {key: number_field(source.get(key)) for key in keys}
 
 
-def read_graph_bytes(root: Path) -> tuple[dict[str, Any], str]:
-    path = root / "work-graph.yaml"
-    try:
-        raw = path.read_bytes()
-        graph = yaml.safe_load(raw)
-    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
-        raise ProjectCtlError(f"cannot read YAML {path}: {yaml_error_location(exc)}") from exc
-    if not isinstance(graph, dict):
-        raise ProjectCtlError(f"YAML root must be a mapping: {path}")
-    return graph, sha256_bytes(raw)
-
-
-def yaml_error_location(exc: BaseException) -> str:
-    """读取接口的报错不带出源文本：PyYAML 的消息会附上出错行的原文片段。"""
-    mark = getattr(exc, "problem_mark", None)
-    if mark is not None:
-        return f"{type(exc).__name__} at line {mark.line + 1}, column {mark.column + 1}"
-    if isinstance(exc, OSError):
-        return exc.strerror or type(exc).__name__
-    return type(exc).__name__
-
-
-def read_frontmatter(root: Path) -> dict[str, Any]:
-    try:
-        return load_readme_frontmatter(root)
-    except yaml.YAMLError as exc:  # pragma: no cover - load_readme_frontmatter wraps it
-        raise ProjectCtlError(f"README.md frontmatter: {yaml_error_location(exc)}") from exc
-    except ProjectCtlError as exc:
-        cause = exc.__cause__
-        if isinstance(cause, yaml.YAMLError):
-            raise ProjectCtlError(
-                f"invalid README.md frontmatter: {yaml_error_location(cause)}"
-            ) from exc
-        raise
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ProjectCtlError(f"README.md is not readable: {yaml_error_location(exc)}") from exc
-
-
-def read_event_bytes(path: Path) -> list[dict[str, Any]]:
-    try:
-        raw = path.read_bytes()
-        text = raw.decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ProjectCtlError(f"event log is not readable: {path}: {exc}") from exc
-    events: list[dict[str, Any]] = []
-    for line_number, raw_line in enumerate(text.splitlines(), start=1):
-        if not raw_line.strip():
-            continue
-        try:
-            value = json.loads(raw_line)
-        except json.JSONDecodeError as exc:
-            raise ProjectCtlError(f"{path}:{line_number}: invalid JSON: {exc}") from exc
-        if not isinstance(value, dict):
-            raise ProjectCtlError(f"{path}:{line_number}: event must be an object")
-        events.append(value)
-    return events
-
-
-def validate_read_hash_chain(events: list[dict[str, Any]]) -> list[str]:
-    errors: list[str] = []
-    previous_hash = "0" * 64
-    for index, event in enumerate(events, start=1):
-        if event.get("prev_event_sha256") != previous_hash:
-            errors.append(f"event line {index}: prev_event_sha256 chain mismatch")
-        claimed_hash = event.get("event_sha256")
-        without_hash = dict(event)
-        without_hash.pop("event_sha256", None)
-        try:
-            actual_hash = sha256_bytes(canonical_json(without_hash))
-        except (TypeError, ValueError) as exc:
-            errors.append(f"event line {index}: event is not canonical JSON: {exc}")
-        else:
-            if claimed_hash != actual_hash:
-                errors.append(f"event line {index}: event_sha256 mismatch")
-        previous_hash = claimed_hash if isinstance(claimed_hash, str) else ""
-    return errors
-
-
-def read_snapshot(root: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]]]:
-    for attempt in range(READ_SNAPSHOT_ATTEMPTS):
-        graph, graph_hash = read_graph_bytes(root)
-        event_path, _ = control_paths(root, graph)
-        events = read_event_bytes(event_path)
-        if graph_sha256(root) != graph_hash:
-            if attempt + 1 < READ_SNAPSHOT_ATTEMPTS:
-                continue
-            raise ProjectCtlError("work-graph.yaml changed during read; retry")
-        integrity_errors = validate_read_hash_chain(events)
-        _, transition_errors = replay_states(graph, events)
-        if integrity_errors or transition_errors:
-            detail = (integrity_errors + transition_errors)[0]
-            raise ProjectCtlError(f"cannot read invalid event history: {detail}")
-        return graph, graph_hash, events
-    raise AssertionError("unreachable")
-
-
-def read_envelope(
-    root: Path, graph: dict[str, Any], graph_hash: str, events: list[dict[str, Any]]
-) -> dict[str, Any]:
-    return {
-        "graph": {"revision": int_field(graph.get("graph_revision")), "sha256": graph_hash},
-        "event_cursor": label_field(events[-1].get("event_id")) if events else None,
-        # GUI 打开原文用：项目内相对路径拼在这个本机根目录下，由 GUI 自己读。
-        "project_root": str(root),
-        "content_policy": "metadata-only",
-    }
-
-
-def read_budget(usage: dict[str, int | float], limits: Any) -> dict[str, Any]:
-    return {
-        "used": {
-            **usage,
-            "tokens": usage["input_tokens"] + usage["output_tokens"],
-            "elapsed_minutes": usage["elapsed_seconds"] / 60,
-        },
-        "limits": project_limits(limits),
-    }
-
-
-def command_read_project(_args: argparse.Namespace, root: Path) -> dict[str, Any]:
-    graph, graph_hash, events = read_snapshot(root)
-    frontmatter = read_frontmatter(root)
-    states, _ = replay_states(graph, events)
-    project_budget = graph["policies"]["project_budget"]
-    counts = Counter(states.values())
-    return {
-        **read_envelope(root, graph, graph_hash, events),
-        "project": {
-            "id": label_field(graph.get("project_id")),
-            "short_name": label_field(
-                frontmatter.get("name_zh") or frontmatter.get("name") or graph.get("project_id")
-            ),
-            "lifecycle": label_field(frontmatter.get("stage")),
-            "health": project_health(states),
-            "node_counts": {state: counts.get(state, 0) for state in NODE_STATES},
-            "budget": read_budget(accumulated_usage(events), project_budget),
-        },
-    }
+def check_read_relative(relative: Any) -> list[str]:
+    if not isinstance(relative, str) or not relative or relative.startswith("/") or "\x00" in relative:
+        raise ReadError("path_outside_project")
+    parts = relative.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ReadError("path_outside_project")
+    return parts
 
 
 def open_project_file(root: Path, relative: str) -> int:
-    path = Path(relative)
-    if not relative or not path.parts or path.is_absolute() or any(part == ".." for part in path.parts):
-        raise ProjectCtlError(f"not a regular readable file: {relative}")
+    """从项目根目录描述符逐层打开：每层 O_NOFOLLOW，最终组件另加 O_NONBLOCK 并立即
+    fstat 只接受普通文件。检查与读取用同一个描述符，没有检查后再按路径打开的窗口。"""
+    parts = check_read_relative(relative)
     flags = os.O_RDONLY | os.O_NOFOLLOW
-    root_flags = flags | os.O_DIRECTORY
+    directory_flags = flags | os.O_DIRECTORY
     try:
-        root_descriptor = os.open(root, root_flags)
+        root_descriptor = os.open(root, directory_flags)
+    except OSError as exc:
+        raise ReadError("file_unreadable") from exc
+    parent_descriptor = root_descriptor
+    try:
         try:
-            parent_descriptor = root_descriptor
-            parts = path.parts
-            try:
-                for component in parts[:-1]:
-                    next_descriptor = os.open(component, root_flags, dir_fd=parent_descriptor)
-                    if parent_descriptor != root_descriptor:
-                        os.close(parent_descriptor)
-                    parent_descriptor = next_descriptor
-                descriptor = os.open(
-                    parts[-1], flags | os.O_NONBLOCK, dir_fd=parent_descriptor
-                )
-                try:
-                    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-                        raise ProjectCtlError(f"not a regular readable file: {relative}")
-                except Exception:
-                    os.close(descriptor)
-                    raise
-                return descriptor
-            finally:
+            for component in parts[:-1]:
+                next_descriptor = os.open(component, directory_flags, dir_fd=parent_descriptor)
                 if parent_descriptor != root_descriptor:
                     os.close(parent_descriptor)
-        finally:
-            os.close(root_descriptor)
-    except OSError as exc:
-        raise ProjectCtlError(f"not a regular readable file: {relative}: {exc}") from exc
+                parent_descriptor = next_descriptor
+            descriptor = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=parent_descriptor)
+        except OSError as exc:
+            if exc.errno == errno.ENOENT:
+                raise ReadError("file_not_found") from exc
+            if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+                # O_NOFOLLOW 碰到软链（或软链形成的「非目录」）：可能指出项目，一律拒绝。
+                raise ReadError("path_outside_project") from exc
+            raise ReadError("file_unreadable") from exc
+        try:
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                raise ReadError("file_unreadable")
+        except BaseException:
+            os.close(descriptor)
+            raise
+        return descriptor
+    finally:
+        if parent_descriptor != root_descriptor:
+            os.close(parent_descriptor)
+        os.close(root_descriptor)
+
+
+def read_project_bytes(
+    root: Path, relative: str, limit: int, *, unreadable_code: str = "file_unreadable"
+) -> bytes:
+    """固定数据源（README、Graph、账本、评审记录）的安全读取：同一描述符检查并读取。"""
+    try:
+        descriptor = open_project_file(root, relative)
+    except ReadError as exc:
+        if unreadable_code == "file_unreadable":
+            raise
+        raise ReadError(unreadable_code) from exc
+    with os.fdopen(descriptor, "rb") as handle:
+        if os.fstat(handle.fileno()).st_size > limit:
+            raise ReadError("file_too_large")
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        raise ReadError("file_too_large")
+    return data
 
 
 def bounded_file_digest(handle: Any, relative: str) -> tuple[str, int]:
-    size = os.fstat(handle.fileno()).st_size
-    if size > READ_SOURCE_MAX_BYTES:
-        raise ProjectCtlError(
-            f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {relative}"
-        )
+    if os.fstat(handle.fileno()).st_size > READ_SOURCE_MAX_BYTES:
+        raise ReadError("file_too_large")
     digest = hashlib.sha256()
     processed = 0
     while True:
@@ -4203,17 +4202,177 @@ def bounded_file_digest(handle: Any, relative: str) -> tuple[str, int]:
             break
         processed += len(chunk)
         if processed > READ_SOURCE_MAX_BYTES:
-            raise ProjectCtlError(
-                f"source file exceeds {READ_SOURCE_MAX_BYTES} byte processing limit: {relative}"
-            )
+            raise ReadError("file_too_large")
         digest.update(chunk)
     return digest.hexdigest(), processed
+
+
+def yaml_error_line(exc: BaseException) -> int | None:
+    mark = getattr(exc, "problem_mark", None)
+    return mark.line + 1 if mark is not None else None
+
+
+def read_graph_raw(root: Path) -> bytes:
+    return read_project_bytes(
+        root, GRAPH_RELATIVE, READ_SOURCE_MAX_BYTES, unreadable_code="graph_unreadable"
+    )
+
+
+def read_graph_digest(root: Path) -> str:
+    return sha256_bytes(read_graph_raw(root))
+
+
+def parse_read_graph(raw: bytes) -> dict[str, Any]:
+    try:
+        graph = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ReadError("graph_invalid", line=yaml_error_line(exc)) from exc
+    if not isinstance(graph, dict):
+        raise ReadError("graph_invalid")
+    return graph
+
+
+def read_event_relative(graph: dict[str, Any]) -> str:
+    state_control = graph.get("state_control")
+    relative = state_control.get("event_log") if isinstance(state_control, dict) else None
+    if not isinstance(relative, str):
+        raise ReadError("graph_invalid")
+    return relative
+
+
+def parse_read_events(raw: bytes) -> list[dict[str, Any]]:
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReadError("ledger_invalid") from exc
+    events: list[dict[str, Any]] = []
+    for line_number, raw_line in enumerate(text.splitlines(), start=1):
+        if not raw_line.strip():
+            continue
+        try:
+            value = json.loads(raw_line)
+        except json.JSONDecodeError as exc:
+            raise ReadError("ledger_invalid", line=line_number) from exc
+        if not isinstance(value, dict):
+            raise ReadError("ledger_invalid", line=line_number)
+        events.append(value)
+    return events
+
+
+def read_hash_chain_error(events: list[dict[str, Any]]) -> ReadError | None:
+    previous_hash = "0" * 64
+    for index, event in enumerate(events, start=1):
+        if event.get("prev_event_sha256") != previous_hash:
+            return ReadError("ledger_chain_invalid", line=index, field="prev_event_sha256")
+        claimed_hash = event.get("event_sha256")
+        without_hash = dict(event)
+        without_hash.pop("event_sha256", None)
+        try:
+            actual_hash = sha256_bytes(canonical_json(without_hash))
+        except (TypeError, ValueError):
+            return ReadError("ledger_chain_invalid", line=index, field="event_sha256")
+        if claimed_hash != actual_hash:
+            return ReadError("ledger_chain_invalid", line=index, field="event_sha256")
+        previous_hash = claimed_hash
+    return None
+
+
+def read_snapshot(root: Path) -> tuple[dict[str, Any], str, list[dict[str, Any]], str]:
+    """返回 (graph, graph_sha256, events, 账本相对路径)。Graph 版本与哈希同源。"""
+    for attempt in range(READ_SNAPSHOT_ATTEMPTS):
+        raw = read_graph_raw(root)
+        graph = parse_read_graph(raw)
+        graph_hash = sha256_bytes(raw)
+        ledger = read_event_relative(graph)
+        events = parse_read_events(
+            read_project_bytes(
+                root, ledger, READ_SOURCE_MAX_BYTES, unreadable_code="ledger_unreadable"
+            )
+        )
+        if read_graph_digest(root) != graph_hash:
+            if attempt + 1 < READ_SNAPSHOT_ATTEMPTS:
+                continue
+            raise ReadError("graph_changed_retry")
+        chain_error = read_hash_chain_error(events)
+        if chain_error is not None:
+            raise chain_error
+        _, transition_errors = replay_states(graph, events)
+        if transition_errors:
+            # 重放错误文本含来源值（事件 id、类型、状态），只作为异常链留给本机 stderr。
+            raise ReadError("history_invalid") from ProjectCtlError(transition_errors[0])
+        return graph, graph_hash, events, ledger
+    raise AssertionError("unreachable")
+
+
+def read_frontmatter(root: Path) -> dict[str, Any]:
+    raw = read_project_bytes(
+        root, README_RELATIVE, READ_RECORD_MAX_BYTES, unreadable_code="readme_unreadable"
+    )
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ReadError("frontmatter_invalid") from exc
+    match = re.match(r"\A---\s*\n(.*?)\n---\s*\n", text, re.DOTALL)
+    if not match:
+        raise ReadError("frontmatter_invalid")
+    try:
+        value = yaml.safe_load(match.group(1))
+    except yaml.YAMLError as exc:
+        raise ReadError("frontmatter_invalid", line=yaml_error_line(exc)) from exc
+    if not isinstance(value, dict):
+        raise ReadError("frontmatter_invalid")
+    return value
+
+
+def read_envelope(
+    root: Path, graph: dict[str, Any], graph_hash: str, events: list[dict[str, Any]]
+) -> dict[str, Any]:
+    return {
+        "graph": {"revision": int_field(graph.get("graph_revision")), "sha256": graph_hash},
+        "event_cursor": event_id_field(events[-1].get("event_id")) if events else None,
+        # GUI 打开原文用：项目内相对路径拼在这个本机根目录下，由 GUI 自己读。
+        "project_root": str(root),
+        "content_policy": "metadata-only",
+    }
+
+
+def read_budget(usage: dict[str, int | float], limits: Any, keys: tuple[str, ...]) -> dict[str, Any]:
+    # usage 来自 accumulated_usage，键集合固定为 event_usage() 的六个键。
+    return {
+        "used": {
+            **usage,
+            "tokens": usage["input_tokens"] + usage["output_tokens"],
+            "elapsed_minutes": usage["elapsed_seconds"] / 60,
+        },
+        "limits": budget_limits_projection(limits, keys),
+    }
+
+
+def command_read_project(_args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    graph, graph_hash, events, _ = read_snapshot(root)
+    frontmatter = read_frontmatter(root)
+    states, _ = replay_states(graph, events)
+    policies = graph.get("policies")
+    project_budget = policies.get("project_budget") if isinstance(policies, dict) else None
+    counts = Counter(states.values())
+    short_name = frontmatter.get("name_zh")
+    return {
+        **read_envelope(root, graph, graph_hash, events),
+        "project": {
+            "id": pattern_field(PROJECT_ID_RE)(graph.get("project_id")),
+            "short_name": pattern_field(SHORT_NAME_RE)(short_name),
+            "lifecycle": enum_field(LIFECYCLE_STAGES)(frontmatter.get("stage")),
+            "health": project_health(states),
+            "node_counts": {state: counts.get(state, 0) for state in NODE_STATES},
+            "budget": read_budget(accumulated_usage(events), project_budget, PROJECT_BUDGET_KEYS),
+        },
+    }
 
 
 def file_metadata(root: Path, relative: Any, cache: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """一个项目内文件的元数据：只有路径、可读性、大小、sha256、mtime，没有正文。"""
     if not isinstance(relative, str):
-        return {"path": None, "readable": False, "error": "path is not a string"}
+        return {"path": None, "readable": False, "error_code": "path_outside_project"}
     if relative not in cache:
         metadata: dict[str, Any] = {
             "path": path_field(relative),
@@ -4227,8 +4386,10 @@ def file_metadata(root: Path, relative: Any, cache: dict[str, dict[str, Any]]) -
                 mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
                 digest, size = bounded_file_digest(handle, relative)
             metadata.update(readable=True, sha256=digest, size_bytes=size, mtime_ns=mtime_ns)
-        except (ProjectCtlError, OSError, ValueError) as exc:
-            metadata["error"] = short_text(str(exc))
+        except ReadError as exc:
+            metadata["error_code"] = exc.code
+        except OSError:
+            metadata["error_code"] = "file_unreadable"
         cache[relative] = metadata
     return dict(cache[relative])
 
@@ -4241,20 +4402,33 @@ def evidence_entry(
 ) -> dict[str, Any]:
     return {
         **file_metadata(root, relative, cache),
-        "event_id": label_field(event.get("event_id")),
-        "event_type": label_field(event.get("event_type")),
+        "event_id": event_id_field(event.get("event_id")),
+        "event_type": event_type_field(event.get("event_type")),
         "attempt": int_field(event.get("attempt")),
     }
 
 
-def event_metadata(event: dict[str, Any]) -> dict[str, Any]:
-    metadata = event.get("metadata")
-    return metadata if isinstance(metadata, dict) else {}
+def node_field_prefix(node: dict[str, Any]) -> str:
+    return f"nodes[{node_id_field(node.get('id')) or '?'}]"
 
 
-def event_evidence_refs(event: dict[str, Any]) -> list[Any]:
-    refs = event.get("evidence_refs")
-    return refs[:READ_LIST_ITEMS] if isinstance(refs, list) else []
+def contract_digests(node: dict[str, Any]) -> dict[str, Any]:
+    prefix = node_field_prefix(node)
+    verification = node.get("verification")
+    criteria = verification.get("acceptance_criteria") if isinstance(verification, dict) else None
+    return {
+        "objective_digest": text_digest(node.get("objective"), GRAPH_RELATIVE, f"{prefix}.objective"),
+        "acceptance_criteria_digests": (
+            [
+                text_digest(
+                    item, GRAPH_RELATIVE, f"{prefix}.verification.acceptance_criteria[{index}]"
+                )
+                for index, item in enumerate(criteria[:READ_LIST_ITEMS])
+            ]
+            if isinstance(criteria, list)
+            else None
+        ),
+    }
 
 
 def attempt_contract(
@@ -4265,73 +4439,69 @@ def attempt_contract(
         metadata.get("to_node_spec_sha256") if amended else metadata.get("node_spec_sha256")
     )
     text_available = spec_hash == node_spec_sha256(node)
+    unavailable = {"objective_digest": None, "acceptance_criteria_digests": None}
     return {
         "graph_revision": int_field(event.get("graph_revision")),
         "graph_sha256": sha256_field(event.get("graph_sha256")),
         "node_spec_sha256": sha256_field(spec_hash),
         "text_available": text_available,
-        "objective": contract_text(node.get("objective")) if text_available else None,
-        "acceptance_criteria": (
-            list_field(node.get("verification", {}).get("acceptance_criteria", []), contract_text)
-            if text_available
-            else None
-        ),
+        **(contract_digests(node) if text_available else unavailable),
         **({} if text_available else {"unavailable_reason": "historical contract text is unavailable"}),
     }
 
 
-def contract_text(value: Any) -> str | None:
-    return short_text(value, READ_CONTRACT_TEXT_CHARS)
-
-
 def review_record_summary(root: Path, relative: Any, expected_hash: Any) -> dict[str, Any]:
-    """评审记录 review.json 的结构化结论：decision 与 blockers 标题，不含报告正文。
+    """评审记录 review.json 的结构化结论：decision 与 blockers 摘要，不含任何原文。
 
-    review.json 由控制器 `review` 写入并在账本里记了 review_sha256；只有内嵌哈希、
-    账本哈希与实际内容三者一致才返回其中的结构化字段，否则 verified=false。
+    只有内嵌哈希、账本 review_sha256 与实际内容三者一致才返回，否则 verified=false。
     """
     summary: dict[str, Any] = {
         "path": path_field(relative),
         "verified": False,
         "decision": None,
-        "blockers": None,
+        "blocker_digests": None,
     }
-    if not isinstance(relative, str):
-        summary["error"] = "review record path is missing"
-        return summary
     try:
-        with os.fdopen(open_project_file(root, relative), "rb") as handle:
-            raw = handle.read(READ_RECORD_MAX_BYTES + 1)
-        if len(raw) > READ_RECORD_MAX_BYTES:
-            raise ProjectCtlError("review record exceeds the processing limit")
+        raw = read_project_bytes(root, relative, READ_RECORD_MAX_BYTES)
         value = json.loads(raw.decode("utf-8"))
         if not isinstance(value, dict):
-            raise ProjectCtlError("review record must be an object")
+            raise ReadError("record_invalid")
         without_hash = dict(value)
         embedded_hash = without_hash.pop("review_sha256", None)
         actual_hash = sha256_bytes(canonical_json(without_hash))
         if embedded_hash != actual_hash or expected_hash != actual_hash:
-            raise ProjectCtlError("review record hash mismatch")
-    except (ProjectCtlError, OSError, UnicodeDecodeError, ValueError, TypeError) as exc:
-        summary["error"] = short_text(str(exc))
+            raise ReadError("record_invalid")
+    except ReadError as exc:
+        summary["error_code"] = exc.code
         return summary
+    except (OSError, UnicodeDecodeError, ValueError, TypeError):
+        summary["error_code"] = "record_invalid"
+        return summary
+    blockers = value.get("blockers")
     summary.update(
         verified=True,
-        decision=label_field(value.get("decision")),
-        blockers=list_field(value.get("blockers"), short_text),
+        decision=enum_field({"accept", "rework"})(value.get("decision")),
+        blocker_digests=(
+            [
+                text_digest(item, relative, f"blockers[{index}]")
+                for index, item in enumerate(blockers[:READ_LIST_ITEMS])
+            ]
+            if isinstance(blockers, list)
+            else None
+        ),
     )
     return summary
 
 
-def review_summary(root: Path, event: dict[str, Any]) -> dict[str, Any]:
+def review_summary(root: Path, event: dict[str, Any], ledger: str) -> dict[str, Any]:
     metadata = event_metadata(event)
     review_path = metadata.get("review_path")
     return {
-        "event_id": label_field(event.get("event_id")),
-        "occurred_at": label_field(event.get("occurred_at")),
+        "event_id": event_id_field(event.get("event_id")),
+        "occurred_at": timestamp_field(event.get("occurred_at")),
         "decision": "accept" if event.get("event_type") == "node_accepted" else "rework",
         "reviewer": mapping_field(event.get("actor"), ACTOR_FIELDS),
-        "reason": short_text(event.get("reason")),
+        "reason_digest": text_digest(event.get("reason"), ledger, "reason"),
         "report_path": path_field(
             next(
                 (path for path in event_evidence_refs(event) if path != review_path),
@@ -4344,28 +4514,30 @@ def review_summary(root: Path, event: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def status_entry(event: dict[str, Any]) -> dict[str, Any]:
+def status_entry(event: dict[str, Any], ledger: str) -> dict[str, Any]:
     entry = {
-        "event_id": label_field(event.get("event_id")),
-        "occurred_at": label_field(event.get("occurred_at")),
-        "event_type": label_field(event.get("event_type")),
+        "event_id": event_id_field(event.get("event_id")),
+        "occurred_at": timestamp_field(event.get("occurred_at")),
+        "event_type": event_type_field(event.get("event_type")),
         "attempt": int_field(event.get("attempt")),
-        "from_status": label_field(event.get("from_status")),
-        "to_status": label_field(event.get("to_status")),
-        "reason": short_text(event.get("reason")),
+        "from_status": state_field(event.get("from_status")),
+        "to_status": state_field(event.get("to_status")),
+        "reason_digest": text_digest(event.get("reason"), ledger, "reason"),
         "actor": mapping_field(event.get("actor"), ACTOR_FIELDS),
     }
-    required_action = event_metadata(event).get("required_action")
-    if required_action is not None:
-        entry["required_action"] = short_text(required_action)
+    metadata = event_metadata(event)
+    if "required_action" in metadata:
+        entry["required_action_digest"] = text_digest(
+            metadata["required_action"], ledger, "metadata.required_action"
+        )
     return entry
 
 
 def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
-    graph, graph_hash, events = read_snapshot(root)
+    graph, graph_hash, events, ledger = read_snapshot(root)
     node = nodes_by_id(graph).get(args.node_id)
     if node is None:
-        raise ProjectCtlError(f"unknown node: {args.node_id}")
+        raise ReadError("node_not_found")
     states, _ = replay_states(graph, events)
     node_events = [event for event in events if event.get("node_id") == args.node_id]
     attempts: dict[int, dict[str, Any]] = {}
@@ -4399,47 +4571,51 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         if event_type == "node_submitted":
             attempt["submissions"].append(
                 {
-                    "event_id": label_field(event.get("event_id")),
-                    "occurred_at": label_field(event.get("occurred_at")),
-                    "summary": short_text(event.get("reason")),
+                    "event_id": event_id_field(event.get("event_id")),
+                    "occurred_at": timestamp_field(event.get("occurred_at")),
+                    "summary_digest": text_digest(event.get("reason"), ledger, "reason"),
                     "manifest_path": path_field(metadata.get("manifest_path")),
                     "manifest_sha256": sha256_field(metadata.get("manifest_sha256")),
                 }
             )
         if event_type in {"node_accepted", "node_rework"}:
-            attempt["reviews"].append(review_summary(root, event))
+            attempt["reviews"].append(review_summary(root, event, ledger))
         for relative in event_evidence_refs(event):
             attempt["evidence"].append(evidence_entry(root, relative, event, file_cache))
     for attempt_number, attempt in attempts.items():
         attempt_events = [event for event in node_events if event.get("attempt") == attempt_number]
-        attempt["budget"] = read_budget(accumulated_usage(attempt_events), node.get("budget"))
-    verification = node.get("verification")
-    criteria = verification.get("acceptance_criteria", []) if isinstance(verification, dict) else []
+        attempt["budget"] = read_budget(
+            accumulated_usage(attempt_events), node.get("budget"), NODE_BUDGET_KEYS
+        )
+    node_id = node["id"]
     return {
         **read_envelope(root, graph, graph_hash, events),
         "node": {
-            "id": label_field(node["id"]),
-            "title": short_text(node.get("title")),
-            "short_name": label_field(node.get("name")),
-            "status": states[node["id"]],
+            "id": node_id_field(node_id),
+            "title_digest": text_digest(
+                node.get("title"), GRAPH_RELATIVE, f"{node_field_prefix(node)}.title"
+            ),
+            "short_name": pattern_field(SHORT_NAME_RE)(node.get("name")),
+            "status": states[node_id],
             "contract": {
-                "objective": contract_text(node.get("objective")),
-                "depends_on": list_field(node.get("depends_on", []), label_field),
+                **contract_digests(node),
+                "depends_on": list_field(node.get("depends_on", []), node_id_field),
                 "read_scope": list_field(node.get("read_scope", []), path_field),
                 "write_scope": list_field(node.get("write_scope", []), path_field),
                 "deliverables": list_field(node.get("deliverables", []), path_field),
-                "acceptance_criteria": list_field(criteria, contract_text),
                 "spec_sha256": node_spec_sha256(node),
             },
-            "status_history": [status_entry(event) for event in node_events],
+            "status_history": [status_entry(event, ledger) for event in node_events],
             "attempts": [attempts[key] for key in sorted(attempts)],
             "evidence": [
                 evidence_entry(root, relative, event, file_cache)
                 for event in node_events
                 for relative in event_evidence_refs(event)
             ],
-            "loop_log": file_metadata(root, f"4.eval/loops/{node['id']}.md", file_cache),
-            "budget": read_budget(accumulated_usage(events, node["id"]), node.get("budget")),
+            "loop_log": file_metadata(root, f"4.eval/loops/{node_id}.md", file_cache),
+            "budget": read_budget(
+                accumulated_usage(events, node_id), node.get("budget"), NODE_BUDGET_KEYS
+            ),
         },
     }
 
@@ -4448,15 +4624,15 @@ def event_index(events: list[dict[str, Any]], cursor: str) -> int:
     for index, event in enumerate(events):
         if event.get("event_id") == cursor:
             return index
-    raise ProjectCtlError(f"unknown event cursor: {cursor}")
+    raise ReadError("cursor_not_found")
 
 
 def command_read_events(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     if args.cursor and args.before:
-        raise ProjectCtlError("--cursor and --before are mutually exclusive")
+        raise ReadError("argument_invalid")
     if not 1 <= args.limit <= 500:
-        raise ProjectCtlError("--limit must be between 1 and 500")
-    graph, graph_hash, events = read_snapshot(root)
+        raise ReadError("argument_invalid")
+    graph, graph_hash, events, ledger = read_snapshot(root)
     if args.cursor:
         start = event_index(events, args.cursor) + 1
         page = events[start : start + args.limit]
@@ -4472,12 +4648,13 @@ def command_read_events(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     return {
         **read_envelope(root, graph, graph_hash, events),
         "projection": EVENT_PROJECTION_NOTE,
-        "events": [project_event(event) for event in page],
+        "ledger_path": path_field(ledger),
+        "events": [project_event(event, ledger) for event in page],
         "page": {
             "direction": direction,
-            "cursor": label_field(next_cursor),
-            "next_cursor": label_field(next_cursor),
-            "before_cursor": label_field(page[0].get("event_id") if page else args.before),
+            "cursor": event_id_field(next_cursor),
+            "next_cursor": event_id_field(next_cursor),
+            "before_cursor": event_id_field(page[0].get("event_id") if page else args.before),
             "has_more": has_more,
         },
     }
@@ -4511,9 +4688,9 @@ def file_references(events: list[dict[str, Any]], relative: str) -> list[dict[st
         for role in sorted({role for role, path in candidates if normalized_reference(path) == target}):
             references.append(
                 {
-                    "event_id": label_field(event.get("event_id")),
-                    "event_type": label_field(event.get("event_type")),
-                    "node_id": label_field(event.get("node_id")),
+                    "event_id": event_id_field(event.get("event_id")),
+                    "event_type": event_type_field(event.get("event_type")),
+                    "node_id": node_id_field(event.get("node_id")),
                     "attempt": int_field(event.get("attempt")),
                     "role": role,
                 }
@@ -4523,7 +4700,7 @@ def file_references(events: list[dict[str, Any]], relative: str) -> list[dict[st
 
 def command_read_file(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     """项目内单个文件的元数据。正文不经此接口返回，GUI 按 project_root/path 自己打开。"""
-    graph, graph_hash, events = read_snapshot(root)
+    graph, graph_hash, events, _ = read_snapshot(root)
     with os.fdopen(open_project_file(root, args.path), "rb") as handle:
         mtime_ns = os.fstat(handle.fileno()).st_mtime_ns
         digest, size = bounded_file_digest(handle, args.path)
@@ -4539,6 +4716,11 @@ def command_read_file(args: argparse.Namespace, root: Path) -> dict[str, Any]:
             "references_truncated": len(references) > READ_FILE_REFERENCES,
         },
     }
+
+
+READ_HANDLERS = frozenset(
+    {command_read_project, command_read_node, command_read_events, command_read_file}
+)
 
 
 GLOBAL_VALUE_OPTIONS = ("--project", "--format")
@@ -4758,9 +4940,17 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser(sys.argv[1:])
     args = parser.parse_args()
+    # 读取命令（read-*）：任何异常都换成固定错误码，原始异常只写本机 stderr。
+    # 其余命令的错误输出与原来逐字一致。
+    read_command = getattr(args, "handler", None) in READ_HANDLERS
     try:
-        root = resolve_project_root(args.project)
-        result = args.handler(args, root)
+        try:
+            root = resolve_project_root(args.project)
+            result = args.handler(args, root)
+        except Exception as exc:
+            if read_command:
+                raise read_failure(exc) from None
+            raise
     except (ProjectCtlError, OSError, ValueError, json.JSONDecodeError) as exc:
         if args.format == "json":
             print(
