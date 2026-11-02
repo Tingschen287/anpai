@@ -107,8 +107,32 @@ print(json.dumps({'ok': True, 'result': {'argv': sys.argv[1:]}}))
         self.assertIn("--cursor", self.calls()[2])
         self.assertEqual(self.calls()[3][-2:], ["read-file", "evidence/note.txt"])
 
+    def test_node_directory_forwards_only_the_read_subcommand(self) -> None:
+        """n081：node_directory 只转发 read-node-directory，请求里多带的键（node_id、path、
+        写命令名）不进 projectctl 参数。"""
+        response = self.request(
+            {
+                "op": "node_directory",
+                "project": "/synthetic/project",
+                "node_id": "n001",
+                "path": "../escape",
+                "command": "submit",
+            }
+        )
+        self.assertTrue(response["ok"])
+        call = self.calls()[-1]
+        self.assertEqual(call[call.index("--format") + 2 :], ["read-node-directory"])
+        self.assertNotIn("submit", call)
+        self.assertNotIn("../escape", call)
+        missing = self.request({"op": "node_directory"})
+        self.assertEqual(missing["error"], "argument_invalid")
+        self.assertEqual(len(self.calls()), 1)
+
     def test_write_and_unknown_operations_are_rejected_without_calling_projectctl(self) -> None:
-        for operation in ("start", "submit", "review", "write", "text", "amend", None):
+        for operation in (
+            "start", "submit", "review", "write", "text", "amend", "block", "resume", "fail",
+            "init", "node-directory", "read-node-directory", "nodes", None,
+        ):
             response = self.request({"op": operation, "project": "/synthetic/project"})
             self.assertEqual(
                 response,
