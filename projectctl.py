@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -19,6 +21,7 @@ import sys
 import tempfile
 import time
 import uuid
+import warnings
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
@@ -3837,10 +3840,13 @@ def command_amend(args: argparse.Namespace, root: Path) -> dict[str, Any]:
 # - 其余字段都是格式受控的标识或枚举：id、时间戳、状态、路由档、事件类型、简称、生命周期、
 #   路径。格式不符合规则一律返回 null，不做 str() 转换。
 # - 映射一律按固定键白名单输出，未知键丢弃；没有任何地方遍历输入的键。
-# - 错误一律是固定错误码 + 固定说明（只可能附带行号与本模块常量里的字段名），
-#   原始异常只写本机 stderr，不进响应。
-# - 读取的每个数据源（README、work-graph.yaml、事件账本、证据文件）都从项目根目录描述符
-#   逐层 O_NOFOLLOW 打开，校验普通文件，解析与哈希用同一份字节。
+# - 错误一律是固定错误码 + 固定说明（只可能附带行号与本模块常量里的字段名）。stdout 与
+#   stderr 都只有这一行；原始异常默认丢弃，只有显式设置 PROJECTCTL_READ_DEBUG=1 时才写到
+#   本机 stderr 供调试（attempt 7，R15）。参数解析错误同样换成固定码，不回显参数。
+# - 项目根目录描述符从 / 起逐级 openat(O_NOFOLLOW|O_DIRECTORY) 取得，祖先或根本身是软链
+#   即拒绝；一次读取命令全程复用这一个描述符（attempt 7，R17）。读取的每个数据源（README、
+#   work-graph.yaml、事件账本、证据文件）再从它逐层 O_NOFOLLOW 打开，校验普通文件，解析与
+#   哈希用同一份字节。
 READ_SOURCE_MAX_BYTES = 50 * 1024 * 1024
 READ_RECORD_MAX_BYTES = 1024 * 1024
 READ_SNAPSHOT_ATTEMPTS = 3
@@ -3882,8 +3888,10 @@ NODE_BUDGET_KEYS = (
     "max_cost_cny",
     "max_elapsed_minutes",
 )
+READ_DEBUG_ENV = "PROJECTCTL_READ_DEBUG"
 READ_ERROR_MESSAGES = {
     "project_unresolved": "project root with work-graph.yaml was not found",
+    "project_root_unsafe": "project root path must be absolute and must not traverse symlinks",
     "graph_unreadable": "work-graph.yaml cannot be read as a regular project file",
     "graph_invalid": "work-graph.yaml is not a valid graph",
     "graph_changed_retry": "work-graph.yaml changed during read; retry",
@@ -3919,8 +3927,14 @@ class ReadError(ProjectCtlError):
         super().__init__(f"{code}: {READ_ERROR_MESSAGES[code]}{detail}")
 
 
+def read_debug_enabled() -> bool:
+    """只有显式设置 PROJECTCTL_READ_DEBUG=1 才输出原始细节；默认关闭。"""
+    return os.environ.get(READ_DEBUG_ENV) == "1"
+
+
 def read_failure(exc: BaseException) -> ReadError:
-    """把读取命令的任何异常换成固定错误；原始异常只写本机 stderr。"""
+    """把读取命令的任何异常换成固定错误。原始异常默认丢弃（stdout、stderr 都不出现）；
+    只有 PROJECTCTL_READ_DEBUG=1 时写到本机 stderr。"""
     cause: BaseException = exc
     if isinstance(exc, ReadError):
         error = exc
@@ -3929,9 +3943,9 @@ def read_failure(exc: BaseException) -> ReadError:
         error = ReadError("project_unresolved")
     else:
         error = ReadError("read_failed")
-    if cause is not error:
+    if cause is not error and read_debug_enabled():
         print(
-            f"projectctl read detail ({error.code}): {type(cause).__name__}: {cause}",
+            f"projectctl read debug ({error.code}): {type(cause).__name__}: {cause}",
             file=sys.stderr,
         )
     return error
@@ -4133,16 +4147,78 @@ def check_read_relative(relative: Any) -> list[str]:
     return parts
 
 
+# 逐级打开祖先目录只需要「可进入」权限：Linux 用 O_PATH，macOS 用 O_SEARCH，都没有时退回只读。
+ROOT_WALK_FLAGS = (
+    getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
+) | os.O_DIRECTORY | os.O_NOFOLLOW
+ROOT_ERROR_CODES = frozenset({"project_unresolved", "project_root_unsafe"})
+_READ_ROOT: contextvars.ContextVar[tuple[str, int] | None] = contextvars.ContextVar(
+    "projectctl_read_root", default=None
+)
+
+
+def open_root_directory(root: Path) -> int:
+    """从 / 起逐级 openat(O_NOFOLLOW|O_DIRECTORY) 打开到项目根，返回根目录描述符。
+
+    不按绝对路径一次 open：那样 O_NOFOLLOW 只管最后一级，祖先目录被换成软链时仍会跟随。
+    这里每一级都在上一级的描述符里打开，任何一级（含根本身）是软链都会失败并拒绝。"""
+    text = os.fspath(root)
+    if not os.path.isabs(text) or "\x00" in text:
+        raise ReadError("project_root_unsafe")
+    parts = [part for part in text.split("/") if part]
+    if any(part in (".", "..") for part in parts):
+        raise ReadError("project_root_unsafe")
+    try:
+        descriptor = os.open("/", ROOT_WALK_FLAGS)
+    except OSError as exc:
+        raise ReadError("project_unresolved") from exc
+    try:
+        for part in parts:
+            next_descriptor = os.open(part, ROOT_WALK_FLAGS, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+        if not stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise ReadError("project_root_unsafe")
+    except OSError as exc:
+        os.close(descriptor)
+        if exc.errno in (errno.ELOOP, errno.ENOTDIR, errno.EMLINK):
+            raise ReadError("project_root_unsafe") from exc
+        raise ReadError("project_unresolved") from exc
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+@contextlib.contextmanager
+def read_root_session(root: Path) -> Iterator[int]:
+    """一次读取命令只安全打开一次项目根，期间所有数据源都从这个描述符打开。"""
+    descriptor = open_root_directory(root)
+    token = _READ_ROOT.set((os.fspath(root), descriptor))
+    try:
+        yield descriptor
+    finally:
+        _READ_ROOT.reset(token)
+        os.close(descriptor)
+
+
+def acquire_root_descriptor(root: Path) -> tuple[int, bool]:
+    """返回 (根描述符, 是否需要调用方关闭)。处在 read_root_session 内则复用会话描述符；
+    否则（直接调用的辅助函数）按同样的逐级方式现开一个。"""
+    held = _READ_ROOT.get()
+    if held is not None and held[0] == os.fspath(root):
+        return held[1], False
+    return open_root_directory(root), True
+
+
 def open_project_file(root: Path, relative: str) -> int:
     """从项目根目录描述符逐层打开：每层 O_NOFOLLOW，最终组件另加 O_NONBLOCK 并立即
-    fstat 只接受普通文件。检查与读取用同一个描述符，没有检查后再按路径打开的窗口。"""
+    fstat 只接受普通文件。检查与读取用同一个描述符，没有检查后再按路径打开的窗口。
+    根描述符本身由 open_root_directory 从 / 起逐级安全取得。"""
     parts = check_read_relative(relative)
     flags = os.O_RDONLY | os.O_NOFOLLOW
     directory_flags = flags | os.O_DIRECTORY
-    try:
-        root_descriptor = os.open(root, directory_flags)
-    except OSError as exc:
-        raise ReadError("file_unreadable") from exc
+    root_descriptor, owns_root = acquire_root_descriptor(root)
     parent_descriptor = root_descriptor
     try:
         try:
@@ -4169,7 +4245,8 @@ def open_project_file(root: Path, relative: str) -> int:
     finally:
         if parent_descriptor != root_descriptor:
             os.close(parent_descriptor)
-        os.close(root_descriptor)
+        if owns_root:
+            os.close(root_descriptor)
 
 
 def read_project_bytes(
@@ -4179,7 +4256,7 @@ def read_project_bytes(
     try:
         descriptor = open_project_file(root, relative)
     except ReadError as exc:
-        if unreadable_code == "file_unreadable":
+        if unreadable_code == "file_unreadable" or exc.code in ROOT_ERROR_CODES:
             raise
         raise ReadError(unreadable_code) from exc
     with os.fdopen(descriptor, "rb") as handle:
@@ -4937,16 +5014,62 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     return parser
 
 
+def read_invocation_format(argv: list[str]) -> str:
+    """参数解析失败时 args 不可用，只从原始参数里认出 --format json。"""
+    for index, token in enumerate(argv):
+        if token == "--":
+            break
+        if token == "--format=json" or (
+            token == "--format" and index + 1 < len(argv) and argv[index + 1] == "json"
+        ):
+            return "json"
+    return "text"
+
+
+def emit_read_error(error: ReadError, output_format: str) -> None:
+    if output_format == "json":
+        print(json.dumps({"ok": False, "error": str(error)}, ensure_ascii=False, indent=2))
+    else:
+        print(f"ERROR: {error}", file=sys.stderr)
+
+
+def parse_read_arguments(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
+    """读取命令的参数解析：argparse 的报错会回显参数原文，这里截下，换成固定错误码。
+    --help 照常输出到 stdout。调试开关打开时才把原报错写到 stderr。"""
+    captured = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(captured):
+            return parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code in (0, None):
+            raise
+        if read_debug_enabled():
+            sys.stderr.write(captured.getvalue())
+        emit_read_error(ReadError("argument_invalid"), read_invocation_format(argv))
+        raise SystemExit(2) from None
+
+
 def main() -> int:
-    parser = build_parser(sys.argv[1:])
-    args = parser.parse_args()
-    # 读取命令（read-*）：任何异常都换成固定错误码，原始异常只写本机 stderr。
-    # 其余命令的错误输出与原来逐字一致。
+    argv = sys.argv[1:]
+    parser = build_parser(argv)
+    # 读取命令（read-*，含拼错的 read-xxx）：参数错误、任何异常都换成固定错误码，
+    # stdout 与 stderr 都不出现原始异常或来源值。其余命令的输出与原来逐字一致。
+    read_invocation = (invoked_command(argv) or "").startswith("read-")
+    if read_invocation:
+        if not read_debug_enabled():
+            warnings.simplefilter("ignore")
+        args = parse_read_arguments(parser, argv)
+    else:
+        args = parser.parse_args(argv)
     read_command = getattr(args, "handler", None) in READ_HANDLERS
     try:
         try:
             root = resolve_project_root(args.project)
-            result = args.handler(args, root)
+            if read_command:
+                with read_root_session(root):
+                    result = args.handler(args, root)
+            else:
+                result = args.handler(args, root)
         except Exception as exc:
             if read_command:
                 raise read_failure(exc) from None

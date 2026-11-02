@@ -17,6 +17,14 @@ import yaml
 
 
 PROJECTCTL = Path(__file__).resolve().parents[1] / "projectctl.py"
+READ_DEBUG_ENV = "PROJECTCTL_READ_DEBUG"
+
+
+def cli_env(**extra: str) -> dict[str, str]:
+    """子进程环境：默认去掉读取调试开关，测试的是「默认关闭」的行为。"""
+    env = {key: value for key, value in os.environ.items() if key != READ_DEBUG_ENV}
+    env.update(extra)
+    return env
 
 
 class ProjectCtlTests(unittest.TestCase):
@@ -193,7 +201,13 @@ last_error: ""
         }
         self._write("work-graph.yaml", yaml.safe_dump(graph, sort_keys=False, allow_unicode=True))
 
-    def run_cli(self, *arguments: str, expected: int = 0) -> subprocess.CompletedProcess[str]:
+    def run_cli(
+        self,
+        *arguments: str,
+        expected: int = 0,
+        output_format: str = "json",
+        env: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
             [
                 sys.executable,
@@ -201,12 +215,13 @@ last_error: ""
                 "--project",
                 str(self.root),
                 "--format",
-                "json",
+                output_format,
                 *arguments,
             ],
             text=True,
             capture_output=True,
             check=False,
+            env=env if env is not None else cli_env(),
         )
         if result.returncode != expected:
             self.fail(
@@ -2614,8 +2629,15 @@ last_error: ""
         )
 
     def test_read_errors_are_fixed_codes_without_input_or_source_text(self) -> None:
+        """R15：stdout 与 stderr 都只有固定错误码，原始异常与来源值默认不出现在任一通道。"""
         marker = self.LEAK_MARKER
         self._init()
+
+        def assert_clean(result: subprocess.CompletedProcess[str]) -> None:
+            self.assertNotIn(marker, result.stdout)
+            self.assertNotIn(marker, result.stderr)
+            self.assertEqual(result.stderr, "")  # json 格式下 stderr 为空
+
         cases = [
             (("read-node", marker), "node_not_found"),
             (("read-events", "--cursor", marker), "cursor_not_found"),
@@ -2629,18 +2651,32 @@ last_error: ""
                 result = self.run_cli(*arguments, expected=1)
                 error = json.loads(result.stdout)["error"]
                 self.assertTrue(error.startswith(code + ": "), error)
-                self.assertNotIn(marker, result.stdout)
+                assert_clean(result)
+
+        # 参数解析错误：argparse 原本会把参数原文回显到 stderr。
+        for arguments in (
+            ("read-events", "--limit", marker),
+            ("read-node", "build", f"--{marker}"),
+            (f"read-{marker}",),
+        ):
+            with self.subTest(arguments=arguments):
+                result = self.run_cli(*arguments, expected=2)
+                self.assertEqual(
+                    json.loads(result.stdout)["error"],
+                    "argument_invalid: read arguments are invalid",
+                )
+                assert_clean(result)
 
         missing = subprocess.run(
             [sys.executable, str(PROJECTCTL), "--project",
              str(Path(self.temporary.name) / marker), "--format", "json", "read-project"],
-            text=True, capture_output=True, check=False,
+            text=True, capture_output=True, check=False, env=cli_env(),
         )
         self.assertEqual(missing.returncode, 1)
         self.assertTrue(json.loads(missing.stdout)["error"].startswith("project_unresolved: "))
-        self.assertNotIn(marker, missing.stdout)
+        assert_clean(missing)
 
-        # 事件类型被换成合成标记、哈希链重新封好：重放失败，报错不带来源值。
+        # 事件类型被换成合成标记、哈希链重新封好：重放失败，stdout、stderr 都不带来源值。
         events = self._events()
         events[-1]["event_type"] = marker
         self._rewrite_ledger(events)
@@ -2652,16 +2688,224 @@ last_error: ""
                     json.loads(result.stdout)["error"],
                     "history_invalid: event history failed state replay",
                 )
-                self.assertNotIn(marker, result.stdout)
-                self.assertIn(marker, result.stderr)  # 原始细节只在本机 stderr
+                assert_clean(result)
+        # text 格式：stderr 只有固定的一行。
+        text = self.run_cli("read-project", expected=1, output_format="text")
+        self.assertEqual(text.stdout, "")
+        self.assertEqual(
+            text.stderr, "ERROR: history_invalid: event history failed state replay\n"
+        )
+        # 调试开关只在显式设置时生效：同一失败，打开后 stderr 才有原始细节。
+        debug = self.run_cli(
+            "read-project", expected=1, env=cli_env(**{READ_DEBUG_ENV: "1"})
+        )
+        self.assertNotIn(marker, debug.stdout)
+        self.assertIn(marker, debug.stderr)
+        for value in ("0", "true", "yes", ""):
+            with self.subTest(debug_value=value):
+                off = self.run_cli(
+                    "read-project", expected=1, env=cli_env(**{READ_DEBUG_ENV: value})
+                )
+                self.assertEqual(off.stderr, "")
+        self._rewrite_ledger(self._events()[:-1])
 
         graph_path = self.root / "work-graph.yaml"
         graph_path.write_text(
             graph_path.read_text(encoding="utf-8") + f"\nbroken: [{marker}\n", encoding="utf-8"
         )
-        result = self.run_cli("read-project", expected=1)
-        self.assertTrue(json.loads(result.stdout)["error"].startswith("graph_invalid: "))
-        self.assertNotIn(marker, result.stdout)
+        for output_format in ("json", "text"):
+            result = self.run_cli("read-project", expected=1, output_format=output_format)
+            self.assertNotIn(marker, result.stdout + result.stderr)
+            self.assertIn("graph_invalid: ", result.stdout + result.stderr)
+
+    def test_read_failure_writes_no_source_text_to_stderr_by_default(self) -> None:
+        """评审 6 的复现：纯内存解析坏 YAML，经正式 read_failure，stderr 不得保留源文本。"""
+        import contextlib
+        import io
+
+        marker = self.LEAK_MARKER
+        module = self._module("projectctl_read_failure_stderr")
+        previous = os.environ.pop(READ_DEBUG_ENV, None)
+        self.addCleanup(
+            lambda: os.environ.__setitem__(READ_DEBUG_ENV, previous) if previous is not None else None
+        )
+        failures = []
+        try:
+            module.parse_read_graph(f"broken: [{marker}\n".encode())
+        except Exception as exc:  # noqa: BLE001
+            failures.append(exc)
+        failures.append(KeyError(marker))
+        failures.append(module.ProjectCtlError(f"cannot read {marker}"))
+        for failure in failures:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                error = module.read_failure(failure)
+            self.assertNotIn(marker, str(error))
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertEqual(stderr.getvalue(), "")
+        # 变异对照：恢复 attempt 6 的「原始异常写 stderr」，同一断言抓到源文本。
+        os.environ[READ_DEBUG_ENV] = "1"
+        try:
+            stderr = io.StringIO()
+            with contextlib.redirect_stderr(stderr):
+                module.read_failure(failures[0])
+            self.assertIn(marker, stderr.getvalue())
+        finally:
+            os.environ.pop(READ_DEBUG_ENV, None)
+
+    def _anchor_layout(self) -> tuple[Path, Path, Path, Path]:
+        """临时合成夹具：base/anchor/project 是真项目，base/outside 是项目外目录。
+        返回 (anchor, project, outside, 已解析的项目根)。"""
+        marker = self.LEAK_MARKER
+        self._init()
+        base = Path(self.temporary.name).resolve() / "layout"
+        anchor = base / "anchor"
+        project = anchor / "project"
+        anchor.mkdir(parents=True)
+        shutil.copytree(self.root, project)
+        (project / "probe.txt").write_text("inside\n", encoding="utf-8")
+        outside = base / "outside"
+        shutil.copytree(self.root, outside / "project")
+        (outside / "project" / "probe.txt").write_text(marker, encoding="utf-8")
+        readme = outside / "project" / "README.md"
+        readme.write_text(
+            readme.read_text(encoding="utf-8").replace("stage: design", "stage: poc\nname_zh: 外部"),
+            encoding="utf-8",
+        )
+        return anchor, project, outside, project.resolve()
+
+    def _swap_to_symlink(self, path: Path, target: Path) -> None:
+        path.rename(path.with_name(path.name + ".real"))
+        path.symlink_to(target, target_is_directory=True)
+
+    def test_project_root_ancestor_replaced_by_symlink_after_resolution_is_refused(self) -> None:
+        """R17：解析出 anchor/project 后、打开根之前，anchor 被换成指向外部的软链 → 拒绝。"""
+        import types
+
+        marker = self.LEAK_MARKER
+        anchor, _, outside, root = self._anchor_layout()
+        self._swap_to_symlink(anchor, outside)
+
+        module = self._module("projectctl_root_ancestor_swap")
+        with self.assertRaises(module.ReadError) as raised:
+            module.open_project_file(root, "probe.txt")
+        self.assertEqual(raised.exception.code, "project_root_unsafe")
+        for command, namespace in (
+            (module.command_read_project, types.SimpleNamespace()),
+            (module.command_read_events, types.SimpleNamespace(cursor=None, before=None, limit=10)),
+            (module.command_read_file, types.SimpleNamespace(path="probe.txt")),
+        ):
+            with self.subTest(command=command.__name__):
+                with self.assertRaises(module.ReadError) as raised:
+                    command(namespace, root)
+                self.assertEqual(raised.exception.code, "project_root_unsafe")
+
+        # 经 main：解析在替换之前完成（模拟竞态），替换后才打开根。
+        anchor.unlink()
+        anchor.with_name("anchor.real").rename(anchor)
+        module = self._module("projectctl_root_ancestor_swap_main")
+        original_resolve = module.resolve_project_root
+
+        def resolve_then_swap(candidate):
+            resolved = original_resolve(candidate)
+            self._swap_to_symlink(anchor, outside)
+            return resolved
+
+        module.resolve_project_root = resolve_then_swap
+        for arguments in (("read-project",), ("read-file", "probe.txt")):
+            with self.subTest(main=arguments):
+                if anchor.is_symlink():
+                    anchor.unlink()
+                    anchor.with_name("anchor.real").rename(anchor)
+                code, output = self._run_main_at(module, root, *arguments)
+                self.assertEqual(code, 1)
+                self.assertTrue(
+                    json.loads(output)["error"].startswith("project_root_unsafe: "), output
+                )
+                self.assertNotIn(marker, output)
+                self.assertNotIn("外部", output)
+
+    def test_project_root_itself_symlink_is_refused(self) -> None:
+        """R17：根本身是软链（解析后被替换，或直接以软链路径打开）→ 拒绝。"""
+        marker = self.LEAK_MARKER
+        anchor, project, outside, root = self._anchor_layout()
+        module = self._module("projectctl_root_itself_swap")
+        self._swap_to_symlink(project, outside / "project")
+        with self.assertRaises(module.ReadError) as raised:
+            module.open_project_file(root, "probe.txt")
+        self.assertEqual(raised.exception.code, "project_root_unsafe")
+        with self.assertRaises(module.ReadError) as raised:
+            module.read_snapshot(root)
+        self.assertEqual(raised.exception.code, "project_root_unsafe")
+
+        link = anchor / "link-to-project"
+        link.symlink_to(outside / "project", target_is_directory=True)
+        with self.assertRaises(module.ReadError) as raised:
+            module.open_root_directory(link)
+        self.assertEqual(raised.exception.code, "project_root_unsafe")
+        for unsafe in (Path("relative/project"), Path(str(root) + "/../project")):
+            with self.assertRaises(module.ReadError) as raised:
+                module.open_root_directory(unsafe)
+            self.assertEqual(raised.exception.code, "project_root_unsafe")
+        self.assertNotIn(marker, (anchor / "project.real" / "probe.txt").read_text(encoding="utf-8"))
+
+    def test_read_session_reuses_one_root_descriptor_for_the_whole_read(self) -> None:
+        """R17：一次读取全程复用同一个根描述符。会话打开后再替换祖先，读到的仍是原项目；
+        根目录只从 / 逐级打开一次。"""
+        import types
+
+        anchor, _, outside, root = self._anchor_layout()
+        module = self._module("projectctl_root_session")
+        opened_roots = []
+        original_open_root = module.open_root_directory
+
+        def counting_open_root(path):
+            opened_roots.append(path)
+            return original_open_root(path)
+
+        module.open_root_directory = counting_open_root
+        with module.read_root_session(root):
+            self._swap_to_symlink(anchor, outside)
+            project = module.command_read_project(types.SimpleNamespace(), root)
+            node = module.command_read_node(types.SimpleNamespace(node_id="build"), root)
+            probe = module.command_read_file(types.SimpleNamespace(path="probe.txt"), root)
+        self.assertEqual(opened_roots, [root])
+        self.assertNotEqual(project["project"]["short_name"], "外部")
+        self.assertEqual(node["node"]["id"], "build")
+        self.assertEqual(probe["file"]["sha256"], hashlib.sha256(b"inside\n").hexdigest())
+        # 会话结束后不再复用：同一路径现开，祖先是软链 → 拒绝。
+        with self.assertRaises(module.ReadError) as raised:
+            module.command_read_project(types.SimpleNamespace(), root)
+        self.assertEqual(raised.exception.code, "project_root_unsafe")
+
+    def test_mutation_control_root_opened_by_absolute_path(self) -> None:
+        """变异对照：根描述符换回 attempt 6 的「按绝对路径 os.open(root, O_NOFOLLOW)」，
+        祖先替换后读到外部文件（评审 6 的 outside_file_read: true）。"""
+        marker = self.LEAK_MARKER
+        anchor, _, outside, root = self._anchor_layout()
+        self._swap_to_symlink(anchor, outside)
+        module = self._module("projectctl_mut_root_open")
+        module.open_root_directory = lambda path: module.os.open(
+            path, module.os.O_RDONLY | module.os.O_NOFOLLOW | module.os.O_DIRECTORY
+        )
+        descriptor = module.open_project_file(root, "probe.txt")
+        with os.fdopen(descriptor, "rb") as handle:
+            self.assertEqual(handle.read().decode(), marker)
+
+    def _run_main_at(self, module, root: Path, *arguments: str) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        previous = sys.argv
+        sys.argv = ["projectctl.py", "--project", str(root), "--format", "json", *arguments]
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = module.main()
+        finally:
+            sys.argv = previous
+        self.assertNotIn(self.LEAK_MARKER, stderr.getvalue())
+        return code, stdout.getvalue()
 
     def test_fixed_sources_refuse_symlinks_out_of_project(self) -> None:
         marker = self.LEAK_MARKER
