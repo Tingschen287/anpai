@@ -20,13 +20,13 @@ public struct ShellRoute: Codable, Equatable, Sendable {
 @MainActor
 @Observable
 public final class ShellPreferences {
-    public var accent: AccentTheme { didSet { save(accent.rawValue, for: "accent") } }
-    public var appearance: AppearancePreference { didSet { save(appearance.rawValue, for: "appearance") } }
-    public var logo: LogoPreference { didSet { save(logo.rawValue, for: "logo") } }
-    public var customLogoPath: String? { didSet { save(customLogoPath, for: "customLogoPath") } }
-    public var route: ShellRoute { didSet { save(route, for: "route") } }
-    public var contextVisible: Bool? { didSet { save(contextVisible, for: "contextVisible") } }
-    public var quotaNumbers: Bool { didSet { save(quotaNumbers, for: "quotaNumbers") } }
+    public var accent: AccentTheme { didSet { saveText(accent.rawValue, "accent") } }
+    public var appearance: AppearancePreference { didSet { saveText(appearance.rawValue, "appearance") } }
+    public var logo: LogoPreference { didSet { saveText(logo.rawValue, "logo") } }
+    public var customLogoPath: String? { didSet { saveText(customLogoPath, "customLogoPath") } }
+    public var route: ShellRoute { didSet { saveCodable(route, "route") } }
+    public var contextVisible: Bool? { didSet { saveFlag(contextVisible, "contextVisible") } }
+    public var quotaNumbers: Bool { didSet { saveFlag(quotaNumbers, "quotaNumbers") } }
 
     private let defaults: UserDefaults
 
@@ -69,9 +69,9 @@ public final class ShellPreferences {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
     }
 
-    private func save(_ value: String?, for key: String) { defaults.set(value, forKey: key) }
-    private func save(_ value: Bool?, for key: String) { defaults.set(value, forKey: key) }
-    private func save<T: Encodable>(_ value: T, for key: String) {
+    private func saveText(_ value: String?, _ key: String) { defaults.set(value, forKey: key) }
+    private func saveFlag(_ value: Bool?, _ key: String) { defaults.set(value, forKey: key) }
+    private func saveCodable<T: Encodable>(_ value: T, _ key: String) {
         defaults.set(try? JSONEncoder().encode(value), forKey: key)
     }
 }
