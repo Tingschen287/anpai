@@ -48,6 +48,7 @@ struct AnpaiApp: App {
                         }
                     } else {
                         await store.refresh()
+                        store.restoreSelection(state.route)
                         (quota as? LiveQuotaModel)?.start()
                     }
                 }

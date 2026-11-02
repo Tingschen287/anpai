@@ -39,4 +39,27 @@ struct ProjectStoreTests {
         await store.refresh()
         #expect(store.errorCode == "graph_unreadable")
     }
+
+    @Test func restartRestoresTheSavedObjectFromTheReadService() async {
+        let store = ProjectStore(client: FixtureReader())
+        await store.refresh()
+        store.restoreSelection(ShellRoute(section: .conversation, nodeID: "n079_gui_shell"))
+        #expect(store.selectedNode?.id == "n079_gui_shell")
+        #expect(store.selectedNode?.actor == "kimi-n079-a1")
+    }
+
+    @Test func restartWithoutSavedObjectShowsNothing() async {
+        let store = ProjectStore(client: FixtureReader())
+        await store.refresh()
+        store.restoreSelection(ShellRoute(section: .conversation))
+        #expect(store.selectedNode == nil)
+    }
+
+    @Test func restartOnADeletedNodeShowsNothingWithoutAnError() async {
+        let store = ProjectStore(client: FixtureReader())
+        await store.refresh()
+        store.restoreSelection(ShellRoute(section: .conversation, nodeID: "n000_gone"))
+        #expect(store.selectedNode == nil)
+        #expect(store.errorCode == nil)
+    }
 }

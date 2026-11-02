@@ -52,4 +52,10 @@ public final class ProjectStore {
             errorCode = "invalid_response"
         }
     }
+
+    /// Restores the object the shell was left on (design §2.3, owner Q4: pending decisions never jump).
+    /// Uses the project read already in hand, so a node that disappeared does not raise an error.
+    public func restoreSelection(_ route: ShellRoute) {
+        selectedNode = route.nodeID.flatMap { id in snapshot?.nodes.first { $0.id == id } }
+    }
 }
