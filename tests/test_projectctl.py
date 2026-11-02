@@ -2382,6 +2382,7 @@ last_error: ""
         for _ in range(25):
             self.result_json("read-project")
             self.result_json("read-node", "build")
+            self.result_json("read-node-directory")
             self.result_json("read-events", "--limit", "2")
             self.result_json("read-file", "README.md")
         self.assertEqual(fingerprints(), before)
@@ -2429,6 +2430,7 @@ last_error: ""
         graph["policies"]["project_budget"]["max_cost_cny"] = {marker: marker}
         build = graph["nodes"][0]
         build["title"] = f"title {marker}"
+        build["name"] = marker
         build["objective"] = f"objective password: {marker}"
         build["verification"]["acceptance_criteria"].append(f"criterion {marker}")
         build["budget"][marker] = 2
@@ -2456,6 +2458,7 @@ last_error: ""
         run("read-project")
         run("read-node", "build")
         run("read-node", "final_gate")
+        run("read-node-directory")
         run("read-events", "--limit", "500")
         first = self._events()[0]["event_id"]
         run("read-events", "--cursor", first, "--limit", "500")
@@ -2675,6 +2678,8 @@ last_error: ""
         for arguments in (
             ("read-events", "--limit", marker),
             ("read-node", "build", f"--{marker}"),
+            ("read-node-directory", marker),
+            ("read-node-directory", f"--{marker}"),
             (f"read-{marker}",),
         ):
             for result in run_all(*arguments, expected=2):
@@ -2698,8 +2703,8 @@ last_error: ""
         events = self._events()
         events[-1]["event_type"] = marker
         self._rewrite_ledger(events)
-        for arguments in (("read-project",), ("read-node", "build"), ("read-events",),
-                          ("read-file", "README.md")):
+        for arguments in (("read-project",), ("read-node", "build"), ("read-node-directory",),
+                          ("read-events",), ("read-file", "README.md")):
             for result in run_all(*arguments, expected=1):
                 self.assertEqual(
                     json.loads(result.stdout)["error"],
@@ -2718,8 +2723,9 @@ last_error: ""
             graph_path.read_text(encoding="utf-8") + f"\nbroken: [{marker}\n", encoding="utf-8"
         )
         for output_format in ("json", "text"):
-            for result in run_all("read-project", expected=1, output_format=output_format):
-                self.assertIn("graph_invalid: ", result.stdout + result.stderr)
+            for command in ("read-project", "read-node-directory"):
+                for result in run_all(command, expected=1, output_format=output_format):
+                    self.assertIn("graph_invalid: ", result.stdout + result.stderr)
 
     def test_read_failure_writes_no_source_text_in_any_mode(self) -> None:
         """评审 6/7 的复现：纯内存解析坏 YAML，经正式 read_failure，不设置与设置旧调试开关
@@ -2835,6 +2841,7 @@ last_error: ""
         self.assertEqual(raised.exception.code, "project_root_unsafe")
         for command, namespace in (
             (module.command_read_project, types.SimpleNamespace()),
+            (module.command_read_node_directory, types.SimpleNamespace()),
             (module.command_read_events, types.SimpleNamespace(cursor=None, before=None, limit=10)),
             (module.command_read_file, types.SimpleNamespace(path="probe.txt")),
         ):
@@ -2855,7 +2862,7 @@ last_error: ""
             return resolved
 
         module.resolve_project_root = resolve_then_swap
-        for arguments in (("read-project",), ("read-file", "probe.txt")):
+        for arguments in (("read-project",), ("read-node-directory",), ("read-file", "probe.txt")):
             with self.subTest(main=arguments):
                 if anchor.is_symlink():
                     anchor.unlink()
@@ -2911,8 +2918,10 @@ last_error: ""
             self._swap_to_symlink(anchor, outside)
             project = module.command_read_project(types.SimpleNamespace(), root)
             node = module.command_read_node(types.SimpleNamespace(node_id="build"), root)
+            directory = module.command_read_node_directory(types.SimpleNamespace(), root)
             probe = module.command_read_file(types.SimpleNamespace(path="probe.txt"), root)
         self.assertEqual(opened_roots, [root])
+        self.assertEqual([entry["id"] for entry in directory["nodes"]], ["build", "final_gate"])
         self.assertNotEqual(project["project"]["short_name"], "外部")
         self.assertEqual(node["node"]["id"], "build")
         self.assertEqual(probe["file"]["sha256"], hashlib.sha256(b"inside\n").hexdigest())
@@ -3194,6 +3203,7 @@ last_error: ""
         commands = [
             ("read-project",),
             ("read-node", "build"),
+            ("read-node-directory",),
             ("read-events", "--limit", "50"),
             ("read-file", "4.eval/loops/build.md"),
         ]
@@ -3228,7 +3238,9 @@ last_error: ""
 
     def test_read_commands_fail_clearly_when_event_log_is_missing(self) -> None:
         (self.root / "4.eval/control").mkdir(parents=True, exist_ok=True)
-        for arguments in (("read-project",), ("read-node", "build"), ("read-events",)):
+        for arguments in (
+            ("read-project",), ("read-node", "build"), ("read-node-directory",), ("read-events",)
+        ):
             result = self.run_cli(*arguments, expected=1)
             self.assertTrue(json.loads(result.stdout)["error"].startswith("ledger_unreadable: "))
 
@@ -3401,6 +3413,285 @@ last_error: ""
             "ledger_chain_invalid: event log hash chain is broken (line 1, field event_sha256)",
         )
 
+
+    # ---- n081：完整节点目录 read-node-directory ----
+
+    def _add_planned_node(self, node_id: str, **extra) -> None:
+        """在 Graph 末尾追加一个从未开工、也没有任何事件的节点（依赖 final_gate，始终 planned）。
+        须在 _init 之前调用，让 init 校验并登记这一版 Graph。"""
+        graph = self._load_graph()
+        node = self._node(
+            node_id,
+            depends_on=["final_gate"],
+            kind="task",
+            risk="low",
+            route_class="economy",
+            reviewer_route="balanced",
+            deliverable=f"2.code/{node_id}.txt",
+            goal=f"3.prompts/goals/{node_id}.md",
+            command=f"test -s 2.code/{node_id}.txt",
+        )
+        self._write(f"3.prompts/goals/{node_id}.md")
+        self._write(f"4.eval/loops/{node_id}.md", "loop\n")
+        node.update(extra)
+        graph["nodes"].append(node)
+        self._save_graph(graph)
+
+    def test_read_node_directory_lists_every_graph_node_including_never_started(self) -> None:
+        self._add_planned_node("later_task", name="后续任务")
+        self._init()
+        self._start_build()
+        self._submit_build()
+        self._review_build("rework")
+        self.result_json("start", "build", "--actor", "worker-c", "--model", "deepseek")
+        result = self.result_json("read-node-directory")
+        graph_ids = [node["id"] for node in self._load_graph()["nodes"]]
+        self.assertEqual(result["node_count"], len(graph_ids))
+        self.assertEqual([entry["id"] for entry in result["nodes"]], graph_ids)
+        self.assertEqual(result["content_policy"], "metadata-only")
+        self.assertEqual(result["event_cursor"], self._events()[-1]["event_id"])
+        self.assertEqual(
+            result["graph"]["sha256"],
+            hashlib.sha256((self.root / "work-graph.yaml").read_bytes()).hexdigest(),
+        )
+        entries = {entry["id"]: entry for entry in result["nodes"]}
+        build = entries["build"]
+        self.assertEqual(build["status"], "running")
+        self.assertEqual(build["attempt_count"], 2)
+        self.assertEqual(build["latest_attempt"], 2)
+        self.assertEqual(build["latest_executor"]["id"], "worker-c")
+        self.assertEqual(build["latest_executor"]["model"], "deepseek")
+        self.assertEqual(build["last_event"]["event_type"], "node_started")
+        self.assertEqual(build["last_event"]["event_id"], self._events()[-1]["event_id"])
+        # 从未有事件的节点照样出现：状态来自 Graph 重放，轮次 0，执行者与最近事件为 null。
+        node_ids_with_events = {event.get("node_id") for event in self._events()}
+        for never in ("final_gate", "later_task"):
+            self.assertNotIn(never, node_ids_with_events)
+            self.assertEqual(entries[never]["status"], "planned")
+            self.assertEqual(entries[never]["attempt_count"], 0)
+            self.assertIsNone(entries[never]["latest_attempt"])
+            self.assertIsNone(entries[never]["latest_executor"])
+            self.assertIsNone(entries[never]["last_event"])
+        self.assertEqual(entries["later_task"]["short_name"], "后续任务")
+        self.assertIsNone(entries["build"]["short_name"])  # 没写 name → null
+        self.assertEqual(entries["later_task"]["code"], "later")
+        self.assertEqual(entries["final_gate"]["code"], "final")
+        # 与 read-node 逐个对照：状态、轮次数、最近执行者一致。
+        for node_id in graph_ids:
+            node = self.result_json("read-node", node_id)["node"]
+            self.assertEqual(entries[node_id]["status"], node["status"])
+            self.assertEqual(entries[node_id]["attempt_count"], len(node["attempts"]))
+            self.assertEqual(entries[node_id]["short_name"], node["short_name"])
+            self.assertEqual(entries[node_id]["title_digest"], node["title_digest"])
+            latest = node["attempts"][-1]["executor"] if node["attempts"] else None
+            self.assertEqual(entries[node_id]["latest_executor"], latest)
+        # 每条只有白名单键。
+        for entry in result["nodes"]:
+            self.assertEqual(
+                set(entry),
+                {"id", "code", "short_name", "title_digest", "status", "attempt_count",
+                 "latest_attempt", "latest_executor", "last_event"},
+            )
+        self.assertEqual(
+            set(result),
+            {"graph", "event_cursor", "project_root", "content_policy", "node_count", "nodes"},
+        )
+
+    def test_read_node_directory_returns_more_than_list_cap_without_truncation(self) -> None:
+        """节点数超过其它列表的 100 条上限时也不截断：条数始终等于 Graph 节点数。"""
+        self._init()
+        graph = self._load_graph()
+        template = graph["nodes"][0]
+        for index in range(150):
+            node = json.loads(json.dumps(template))
+            node["id"] = f"bulk{index:03d}_item"
+            node["depends_on"] = ["final_gate"]
+            graph["nodes"].append(node)
+        self._save_graph(graph)
+        result = self.result_json("read-node-directory")
+        self.assertEqual(result["node_count"], 152)
+        self.assertEqual(len(result["nodes"]), 152)
+        self.assertEqual(result["nodes"][-1]["code"], "bulk149")
+
+    def test_node_short_name_uses_the_project_short_name_rule(self) -> None:
+        """节点简称与项目简称同一条规则：同一个候选值写进 README name_zh 与节点 name，
+        read-project 与 read-node-directory 的判定逐个相同。阳性对照：合规值原样返回。"""
+        import types
+
+        self._init()
+        module = self._module("projectctl_node_short_name")
+        readme_template = (self.root / "README.md").read_text(encoding="utf-8")
+        valid = ["节点目录", "SwiftUI 外壳", "登录中心·授权", "G1-外壳", "A", "一二三四五六七八九十一二三四五六"]
+        invalid = [
+            "一二三四五六七八九十一二三四五六七",  # 17 个字符，超长
+            " 前导空格",
+            "-开头",
+            "名_称",
+            "<b>粗</b>",
+            "名\n称",
+            "名\x1b[31m称",
+            "rm -rf /",
+            "密码: x",
+            self.LEAK_MARKER,
+            "",
+        ]
+        non_strings = [17, ["列表"], {"k": "v"}, True]
+        candidates = [(value, True) for value in valid] + [(value, False) for value in invalid]
+        candidates += [(value, False) for value in non_strings]
+        for value, accepted in candidates:
+            with self.subTest(value=value):
+                graph = self._load_graph()
+                graph["nodes"][1]["name"] = value
+                self._save_graph(graph)
+                self._write(
+                    "README.md",
+                    readme_template.replace(
+                        "stage: design\n",
+                        "stage: design\n" + yaml.safe_dump({"name_zh": value}, allow_unicode=True),
+                        1,
+                    ),
+                )
+                with module.read_root_session(self.root.resolve()):
+                    project = module.command_read_project(types.SimpleNamespace(), self.root.resolve())
+                    directory = module.command_read_node_directory(
+                        types.SimpleNamespace(), self.root.resolve()
+                    )
+                node_name = directory["nodes"][1]["short_name"]
+                self.assertEqual(node_name, project["project"]["short_name"])
+                self.assertEqual(node_name, value if accepted else None)
+                self.assertEqual(directory["node_count"], 2)
+
+    def test_read_node_directory_rejects_ambiguous_node_tables(self) -> None:
+        self._init()
+        graph = self._load_graph()
+        graph["nodes"].append(dict(graph["nodes"][1]))  # 重复 id
+        self._save_graph(graph)
+        error = self.run_cli("read-node-directory", expected=1)
+        self.assertEqual(
+            json.loads(error.stdout)["error"], "graph_invalid: work-graph.yaml is not a valid graph"
+        )
+        module = self._module("projectctl_directory_nodes")
+        for nodes in ("not a list", [{"title": "no id"}], ["string node"], [{"id": 7}]):
+            with self.subTest(nodes=nodes):
+                with self.assertRaises(module.ReadError) as raised:
+                    module.directory_graph_nodes({"nodes": nodes})
+                self.assertEqual(raised.exception.code, "graph_invalid")
+        # 不合格的 id 照样占一条（条数不变），但 id 与编号为 null，不回显原值。
+        graph["nodes"].pop()
+        bad = dict(graph["nodes"][1])
+        bad["id"] = f"bad_{self.LEAK_MARKER} x"
+        bad["depends_on"] = ["final_gate"]
+        graph["nodes"].append(bad)
+        self._save_graph(graph)
+        result = self.run_cli("read-node-directory")
+        self.assertNotIn(self.LEAK_MARKER, result.stdout + result.stderr)
+        directory = json.loads(result.stdout)["result"]
+        self.assertEqual(directory["node_count"], 3)
+        self.assertIsNone(directory["nodes"][2]["id"])
+        self.assertIsNone(directory["nodes"][2]["code"])
+        self.assertEqual(directory["nodes"][2]["title_digest"]["field"], "nodes[?].title")
+
+    def test_mutation_control_directory_from_events_misses_never_started_nodes(self) -> None:
+        """变异对照：把节点目录换回 n079 外壳的做法（由事件去重得到节点），从未有事件的节点
+        消失，「条数 = Graph 节点数」的断言立刻抓到。"""
+        import types
+
+        self._add_planned_node("later_task")
+        self._init()
+        self._start_build()
+        module = self._module("projectctl_mut_directory_from_events")
+        root = self.root.resolve()
+
+        def from_events(graph):
+            with_events = {event.get("node_id") for event in self._events()}
+            return [node for node in graph["nodes"] if node["id"] in with_events]
+
+        module.directory_graph_nodes = from_events
+        with module.read_root_session(root):
+            mutated = module.command_read_node_directory(types.SimpleNamespace(), root)
+        graph_count = len(self._load_graph()["nodes"])
+        self.assertEqual(graph_count, 3)
+        self.assertNotEqual(mutated["node_count"], graph_count)
+        self.assertEqual([entry["id"] for entry in mutated["nodes"]], ["build"])
+        baseline = self._module("projectctl_directory_baseline")
+        with baseline.read_root_session(root):
+            correct = baseline.command_read_node_directory(types.SimpleNamespace(), root)
+        self.assertEqual(correct["node_count"], graph_count)
+
+    def test_mutation_control_unvalidated_node_name_leaks(self) -> None:
+        """变异对照：简称不过格式校验直接返回时，合成标记出现在输出里（阳性对照成立）。"""
+        import types
+
+        self._init()
+        graph = self._load_graph()
+        graph["nodes"][0]["name"] = f"名称 {self.LEAK_MARKER}"
+        self._save_graph(graph)
+        root = self.root.resolve()
+        baseline = self._module("projectctl_name_baseline")
+        with baseline.read_root_session(root):
+            clean = baseline.command_read_node_directory(types.SimpleNamespace(), root)
+        self.assertNotIn(self.LEAK_MARKER, json.dumps(clean, ensure_ascii=False))
+        module = self._module("projectctl_mut_name_unvalidated")
+        module.pattern_field = lambda pattern: (lambda value: value)
+        with module.read_root_session(root):
+            leaked = module.command_read_node_directory(types.SimpleNamespace(), root)
+        self.assertIn(self.LEAK_MARKER, json.dumps(leaked, ensure_ascii=False))
+
+    REAL_PROJECT = Path(
+        os.environ.get(
+            "PROJECTCTL_REAL_PROJECT",
+            str(Path.home() / "ai/00.projects/infra-visible-agent-orchestration"),
+        )
+    )
+
+    @unittest.skipUnless(
+        (REAL_PROJECT / "work-graph.yaml").is_file(), "real project not present on this machine"
+    )
+    def test_read_node_directory_matches_real_project_graph(self) -> None:
+        """真实项目对照：条数与 id 顺序等于 work-graph.yaml 的节点；从未有事件的节点都在，
+        且恰好是目录里 last_event 为 null 的那些。Graph 在读取期间变化时重试。"""
+        root = self.REAL_PROJECT
+        for _ in range(5):
+            raw = (root / "work-graph.yaml").read_bytes()
+            graph = yaml.safe_load(raw)
+            result = subprocess.run(
+                [sys.executable, str(PROJECTCTL), "--project", str(root), "--format", "json",
+                 "read-node-directory"],
+                text=True, capture_output=True, check=False, env=cli_env(),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertEqual(result.stderr, "")
+            directory = json.loads(result.stdout)["result"]
+            if directory["graph"]["sha256"] == hashlib.sha256(raw).hexdigest():
+                break
+            time.sleep(0.5)
+        else:
+            self.fail("work-graph.yaml kept changing during the read")
+        graph_ids = [node["id"] for node in graph["nodes"]]
+        self.assertGreater(len(graph_ids), 67)  # n079 评审时事件去重只看到 67 个
+        self.assertEqual(directory["node_count"], len(graph_ids))
+        self.assertEqual([entry["id"] for entry in directory["nodes"]], graph_ids)
+        ledger = root / graph["state_control"]["event_log"]
+        with_events = {
+            json.loads(line).get("node_id")
+            for line in ledger.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        }
+        never = [node_id for node_id in graph_ids if node_id not in with_events]
+        self.assertEqual(
+            never, [entry["id"] for entry in directory["nodes"] if entry["last_event"] is None]
+        )
+        for entry in directory["nodes"]:
+            if entry["id"] in never:
+                self.assertEqual(entry["attempt_count"], 0)
+                self.assertIsNone(entry["latest_executor"])
+        names = {node["id"]: node.get("name") for node in graph["nodes"]}
+        for entry in directory["nodes"]:
+            name = names[entry["id"]]
+            if isinstance(name, str) and re.fullmatch(r"[一-鿿]{2,8}", name):
+                self.assertEqual(entry["short_name"], name)
+            if name is None:
+                self.assertIsNone(entry["short_name"])
 
 if __name__ == "__main__":
     unittest.main()

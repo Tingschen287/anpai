@@ -4682,6 +4682,80 @@ def command_read_node(args: argparse.Namespace, root: Path) -> dict[str, Any]:
     }
 
 
+def directory_graph_nodes(graph: dict[str, Any]) -> list[dict[str, Any]]:
+    """节点目录按 Graph 顺序逐个列出节点；节点表不是映射列表、缺 id 或 id 重复都算 Graph 无效，
+    保证返回条数与 Graph 节点数一一对应，不静默合并或丢弃。"""
+    nodes = graph.get("nodes")
+    if not isinstance(nodes, list):
+        raise ReadError("graph_invalid")
+    seen: set[str] = set()
+    for node in nodes:
+        node_id = node.get("id") if isinstance(node, dict) else None
+        if not isinstance(node_id, str) or node_id in seen:
+            raise ReadError("graph_invalid")
+        seen.add(node_id)
+    return nodes
+
+
+def command_read_node_directory(_args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    """完整节点目录：Graph 里每个节点一条（含从未有事件的节点），按 Graph 顺序。
+
+    每条只有编号、格式校验过的简称（Graph 的 name 字段，规则与项目简称相同，不合规为 null）、
+    标题摘要、当前状态、attempt 数、最近一次开工的执行者与最近一条事件的定位；不含任何原文。
+    """
+    graph, graph_hash, events, _ = read_snapshot(root)
+    nodes = directory_graph_nodes(graph)
+    states, _ = replay_states(graph, events)
+    all_ids = [node["id"] for node in nodes]
+    attempt_counts: Counter[str] = Counter()
+    latest_starts: dict[str, dict[str, Any]] = {}
+    latest_events: dict[str, dict[str, Any]] = {}
+    for event in events:
+        node_id = event.get("node_id")
+        if not isinstance(node_id, str):
+            continue
+        latest_events[node_id] = event
+        if event.get("event_type") == "node_started":
+            attempt_counts[node_id] += 1
+            latest_starts[node_id] = event
+    entries = []
+    for node in nodes:
+        node_id = node["id"]
+        start = latest_starts.get(node_id)
+        last = latest_events.get(node_id)
+        entries.append(
+            {
+                "id": node_id_field(node_id),
+                # 编号是 id 的唯一前缀段（n081_read_node_directory → n081）；id 不合格时同为 null。
+                "code": (
+                    node_id_field(node_code(node_id, all_ids)) if node_id_field(node_id) else None
+                ),
+                "short_name": pattern_field(SHORT_NAME_RE)(node.get("name")),
+                "title_digest": text_digest(
+                    node.get("title"), GRAPH_RELATIVE, f"{node_field_prefix(node)}.title"
+                ),
+                "status": states[node_id],
+                "attempt_count": attempt_counts[node_id],
+                "latest_attempt": int_field(start.get("attempt")) if start else None,
+                "latest_executor": mapping_field(start.get("actor"), ACTOR_FIELDS) if start else None,
+                "last_event": (
+                    {
+                        "event_id": event_id_field(last.get("event_id")),
+                        "event_type": event_type_field(last.get("event_type")),
+                        "occurred_at": timestamp_field(last.get("occurred_at")),
+                    }
+                    if last
+                    else None
+                ),
+            }
+        )
+    return {
+        **read_envelope(root, graph, graph_hash, events),
+        "node_count": len(entries),
+        "nodes": entries,
+    }
+
+
 def event_index(events: list[dict[str, Any]], cursor: str) -> int:
     for index, event in enumerate(events):
         if event.get("event_id") == cursor:
@@ -4781,7 +4855,13 @@ def command_read_file(args: argparse.Namespace, root: Path) -> dict[str, Any]:
 
 
 READ_HANDLERS = frozenset(
-    {command_read_project, command_read_node, command_read_events, command_read_file}
+    {
+        command_read_project,
+        command_read_node,
+        command_read_node_directory,
+        command_read_events,
+        command_read_file,
+    }
 )
 
 
@@ -4870,6 +4950,13 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     )
     read_node_parser.add_argument("node_id")
     read_node_parser.set_defaults(handler=command_read_node)
+
+    read_node_directory_parser = subparsers.add_parser(
+        "read-node-directory",
+        help="Read every graph node with code, validated short name, status, attempt count "
+        "and latest executor",
+    )
+    read_node_directory_parser.set_defaults(handler=command_read_node_directory)
 
     read_events_parser = subparsers.add_parser(
         "read-events", help="Read an event tail page or an increment after a cursor"
