@@ -221,15 +221,22 @@ python3 .../projectctl.py --project . --format json read-file <project_relative_
 - `read-file`：项目内单个普通文件的元数据与 `references`（引用它的事件、节点、attempt 与身份：
   `evidence`、`manifest`、`review_record`、`loop_log`、`snapshot_source`、`snapshot`）。
 
-**数据源一律安全打开。** README、`work-graph.yaml`、事件账本、`review.json` 与证据文件都从
-项目根目录描述符逐层 `O_NOFOLLOW` 打开，最终组件另加 `O_NONBLOCK`，取得描述符后立即 `fstat`
-只接受普通文件，解析与哈希用同一份字节；软链（含父目录软链）、`..`、绝对路径、FIFO、设备
-一律拒绝。读取期间 Graph 变化会有限重试。源文件处理上限 50 MiB，README 与 `review.json`
-1 MiB。
+**数据源一律安全打开。** 项目根目录描述符从 `/` 起逐级 `openat(O_NOFOLLOW|O_DIRECTORY)`
+取得（Linux 用 `O_PATH`、macOS 用 `O_SEARCH`），祖先目录或根本身在解析之后被换成软链都会被
+拒绝（`project_root_unsafe`）；一次读取命令只打开一次根，全程复用这一个描述符。README、
+`work-graph.yaml`、事件账本、`review.json` 与证据文件再从根描述符逐层 `O_NOFOLLOW` 打开，
+最终组件另加 `O_NONBLOCK`，取得描述符后立即 `fstat` 只接受普通文件，解析与哈希用同一份字节；
+软链（含父目录软链）、`..`、绝对路径、FIFO、设备一律拒绝。读取期间 Graph 变化会有限重试。
+源文件处理上限 50 MiB，README 与 `review.json` 1 MiB。`--project` 给的路径先按原有方式
+`resolve()` 规范化（与其他命令一致），保护的是规范化之后到读取结束这段时间。
 
-**错误是固定错误码。** 读取命令失败时 JSON 为 `{"ok": false, "error": "<code>: <固定说明>"}`，
-说明里最多附行号与本模块常量里的字段名，不含任何输入或来源文本；原始异常只写本机 stderr。
-错误码：`project_unresolved`、`graph_unreadable`、`graph_invalid`、`graph_changed_retry`、
+**错误是固定错误码，stdout 与 stderr 都是。** 读取命令失败时 JSON 为
+`{"ok": false, "error": "<code>: <固定说明>"}`（`--format text` 时 stderr 只有
+`ERROR: <code>: <固定说明>` 一行），说明里最多附行号与本模块常量里的字段名，不含任何输入或
+来源文本。原始异常默认丢弃，任何通道都不出现；参数解析错误（argparse 原本会回显参数）也换成
+`argument_invalid`，退出码 2。需要调试时显式设置 `PROJECTCTL_READ_DEBUG=1`，原始细节才写到
+本机 stderr；其他取值或不设置都视为关闭。
+错误码：`project_unresolved`、`project_root_unsafe`、`graph_unreadable`、`graph_invalid`、`graph_changed_retry`、
 `ledger_unreadable`、`ledger_invalid`、`ledger_chain_invalid`、`history_invalid`、
 `readme_unreadable`、`frontmatter_invalid`、`node_not_found`、`cursor_not_found`、
 `argument_invalid`、`path_outside_project`、`file_not_found`、`file_unreadable`、
