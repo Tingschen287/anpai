@@ -49,6 +49,29 @@ enum Renderer {
                        to: base.appendingPathComponent("settings\(dark ? "-dark" : "").png"))
             state.showsSettings = false
         }
+        preferences.appearance = .light
+        preferences.contextVisible = true
+        await snap(width: 1440, height: 900, dark: false,
+                   to: base.appendingPathComponent("shell-1440-four-columns.png"),
+                   store: store, quota: quota, preferences: preferences, state: state,
+                   ringState: ringState, ringActions: ringActions)
+        preferences.contextVisible = nil
+        for dark in [false, true] {
+            preferences.appearance = dark ? .dark : .light
+            preferences.accent = .orange
+            await snap(width: 1440, height: 900, dark: dark,
+                       to: base.appendingPathComponent("accent-orange-1440\(dark ? "-dark" : "").png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
+        }
+        preferences.accent = .neutral
+        preferences.appearance = .light
+        let down = ProjectStore(client: DownReader())
+        await down.refresh()
+        await snap(width: 1440, height: 900, dark: false,
+                   to: base.appendingPathComponent("service-down-1440.png"),
+                   store: down, quota: quota, preferences: preferences, state: state,
+                   ringState: ringState, ringActions: ringActions)
         return true
     }
 
@@ -84,4 +107,9 @@ enum Renderer {
 private final class ScaledWindow: NSWindow {
     var scale: CGFloat = 2
     override var backingScaleFactor: CGFloat { scale }
+}
+
+private struct DownReader: ProjectReading {
+    func readProject() async throws -> ProjectSnapshot { throw ReadServiceError.unavailable }
+    func readNode(id: String) async throws -> NodeSummary { throw ReadServiceError.unavailable }
 }

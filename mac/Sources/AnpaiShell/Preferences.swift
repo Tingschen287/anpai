@@ -61,11 +61,11 @@ public final class ShellPreferences {
 
     public enum LogoImportError: Error { case invalidImage }
 
-    private static func value<T: RawRepresentable>(_ type: T.Type, for key: String, in defaults: UserDefaults) -> T? where T.RawValue == String {
+    private nonisolated static func value<T: RawRepresentable>(_ type: T.Type, for key: String, in defaults: UserDefaults) -> T? where T.RawValue == String {
         defaults.string(forKey: key).flatMap(T.init(rawValue:))
     }
 
-    private static func codable<T: Decodable>(_ type: T.Type, for key: String, in defaults: UserDefaults) -> T? {
+    private nonisolated static func codable<T: Decodable>(_ type: T.Type, for key: String, in defaults: UserDefaults) -> T? {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
     }
 

@@ -4,13 +4,19 @@ public struct MainColumn: View {
     let store: ProjectStore
     let state: ShellState
     let showsContext: Bool
+    let accent: Color
+    let ink: Color
     let toggleContext: () -> Void
     @Environment(\.colorScheme) private var scheme
 
-    public init(store: ProjectStore, state: ShellState, showsContext: Bool, toggleContext: @escaping () -> Void) {
+    public init(store: ProjectStore, state: ShellState, showsContext: Bool,
+                accent: Color = .clear, ink: Color = .clear,
+                toggleContext: @escaping () -> Void) {
         self.store = store
         self.state = state
         self.showsContext = showsContext
+        self.accent = accent
+        self.ink = ink
         self.toggleContext = toggleContext
     }
 
@@ -22,7 +28,7 @@ public struct MainColumn: View {
                     Image(systemName: "person.2").foregroundStyle(ShellPalette.muted(dark))
                     Text("员工").font(.system(size: 15, weight: .semibold))
                 } else {
-                    BotAvatar(size: 30, color: .clear)
+                    BotAvatar(size: 30, color: accent, ink: ink)
                     Text(store.snapshot?.project.name ?? "安排").font(.system(size: 15, weight: .semibold))
                     if let node = store.selectedNode {
                         Text(node.id).font(.system(size: 12.5)).foregroundStyle(ShellPalette.muted(dark)).lineLimit(1)

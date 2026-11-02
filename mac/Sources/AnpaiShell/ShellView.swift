@@ -22,6 +22,7 @@ public struct ShellView: View {
     public var body: some View {
         GeometryReader { geometry in
             let dark = preferences.appearance.isDark
+            let colors = preferences.accent.colors(dark: dark)
             let showsContext = preferences.contextVisible ?? ColumnLayout.defaultsContext(width: geometry.size.width)
             let layout = ColumnLayout.make(width: geometry.size.width,
                                            showsContext: showsContext && !state.showsBoard,
@@ -48,7 +49,8 @@ public struct ShellView: View {
                     } else {
                         ListColumn(store: store, preferences: preferences, state: state)
                             .frame(width: layout.list)
-                        MainColumn(store: store, state: state, showsContext: showsContext) {
+                        MainColumn(store: store, state: state, showsContext: showsContext,
+                                   accent: colors.accent, ink: colors.ink) {
                             preferences.contextVisible = !showsContext
                         }
                         .frame(width: layout.main)

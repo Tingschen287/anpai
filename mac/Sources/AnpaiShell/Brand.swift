@@ -77,11 +77,13 @@ private struct A4Mark: View {
 public struct BotAvatar: View {
     var size: CGFloat = 36
     var color: Color = Color(hex: 0x8B5CF6)
+    var ink: Color = .white
     var status: String?
 
-    public init(size: CGFloat = 36, color: Color = Color(hex: 0x8B5CF6), status: String? = nil) {
+    public init(size: CGFloat = 36, color: Color = Color(hex: 0x8B5CF6), ink: Color = .white, status: String? = nil) {
         self.size = size
         self.color = color
+        self.ink = ink
         self.status = status
     }
 
@@ -89,8 +91,8 @@ public struct BotAvatar: View {
         ZStack {
             RoundedRectangle(cornerRadius: size * 0.34).fill(color)
             HStack(spacing: size * 0.13) {
-                Capsule().fill(.white).frame(width: size * 0.09, height: size * 0.18)
-                Capsule().fill(.white).frame(width: size * 0.09, height: size * 0.18)
+                Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)
+                Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)
             }
             .offset(y: -size * 0.05)
         }

@@ -33,7 +33,8 @@ public struct ListColumn: View {
             } else {
                 Button { state.select(leadID: "main") } label: {
                     VStack(spacing: 6) {
-                        BotAvatar(size: 56, color: preferences.accent.colors(dark: dark).accent)
+                        BotAvatar(size: 56, color: preferences.accent.colors(dark: dark).accent,
+                                  ink: preferences.accent.colors(dark: dark).ink)
                         Text(store.snapshot?.project.name ?? "安排")
                             .font(.system(size: 12, weight: .semibold))
                             .foregroundStyle(ShellPalette.text(dark))
