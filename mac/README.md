@@ -1,0 +1,43 @@
+# 安排 Mac 外壳
+
+macOS 15 原生 SwiftUI 外壳。项目与节点只经 n075 的 Unix socket 读取服务取得；界面偏好只存本机。
+
+## 构建与运行
+
+把量仓（含 n078 的 `LiangUI` / `LiangKit`）放在安排仓同级、目录名 `liang-n079`，然后：
+
+```bash
+cd mac
+swift build
+.build/debug/Anpai
+```
+
+先启动读取服务（在安排仓根目录）：
+
+```bash
+python3.12 svc/read_service.py serve \
+  --socket /tmp/anpai-read-$UID.sock \
+  --projectctl /path/to/project-control/projectctl.py
+```
+
+默认项目为当前用户 `~/ai/00.projects/infra-visible-agent-orchestration`。可用环境变量覆盖：
+`ANPAI_READ_SOCKET` 与 `ANPAI_PROJECT`。读取服务未启动时，外壳明确显示错误，不使用合成项目数据。
+
+## 测试与截图
+
+本机 CLT 26.3 的测试需要：
+
+```bash
+F=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
+swift test -Xswiftc -F -Xswiftc "$F" \
+  -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
+  -Xlinker -F -Xlinker "$F" -Xlinker -rpath -Xlinker "$F"
+```
+
+离屏截图不读项目服务或真实额度，使用 n078 自带的合成额度夹具：
+
+```bash
+ANPAI_RENDER=/tmp/anpai-shots .build/debug/Anpai
+```
+
+输出 1440×900、2000×1100 的浅色/深色外壳，以及悬停、卡片、完整看板与设置截图。正常启动永远不启用这套合成夹具。

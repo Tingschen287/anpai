@@ -1,0 +1,77 @@
+import AppKit
+import Foundation
+import Observation
+
+public struct ShellRoute: Codable, Equatable, Sendable {
+    public enum Section: String, Codable, Sendable { case conversation, staff }
+    public var section: Section
+    public var leadID: String
+    public var workerID: String?
+    public var nodeID: String?
+
+    public init(section: Section = .conversation, leadID: String = "main", workerID: String? = nil, nodeID: String? = nil) {
+        self.section = section
+        self.leadID = leadID
+        self.workerID = workerID
+        self.nodeID = nodeID
+    }
+}
+
+@MainActor
+@Observable
+public final class ShellPreferences {
+    public var accent: AccentTheme { didSet { save(accent.rawValue, for: "accent") } }
+    public var appearance: AppearancePreference { didSet { save(appearance.rawValue, for: "appearance") } }
+    public var logo: LogoPreference { didSet { save(logo.rawValue, for: "logo") } }
+    public var customLogoPath: String? { didSet { save(customLogoPath, for: "customLogoPath") } }
+    public var route: ShellRoute { didSet { save(route, for: "route") } }
+    public var contextVisible: Bool? { didSet { save(contextVisible, for: "contextVisible") } }
+    public var quotaNumbers: Bool { didSet { save(quotaNumbers, for: "quotaNumbers") } }
+
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        accent = Self.value(AccentTheme.self, for: "accent", in: defaults) ?? .neutral
+        appearance = Self.value(AppearancePreference.self, for: "appearance", in: defaults) ?? .light
+        logo = Self.value(LogoPreference.self, for: "logo", in: defaults) ?? .a4
+        customLogoPath = defaults.string(forKey: "customLogoPath")
+        route = Self.codable(ShellRoute.self, for: "route", in: defaults) ?? ShellRoute()
+        contextVisible = defaults.object(forKey: "contextVisible") as? Bool
+        quotaNumbers = defaults.bool(forKey: "quotaNumbers")
+    }
+
+    public func remember(_ route: ShellRoute) { self.route = route }
+
+    public func importLogo(from source: URL) throws {
+        let data = try Data(contentsOf: source)
+        guard NSImage(data: data) != nil else { throw LogoImportError.invalidImage }
+        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Anpai", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = folder.appendingPathComponent("owner-logo.png")
+        guard let image = NSImage(data: data), let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff), let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw LogoImportError.invalidImage
+        }
+        try png.write(to: target, options: .atomic)
+        customLogoPath = target.path
+        logo = .custom
+    }
+
+    public enum LogoImportError: Error { case invalidImage }
+
+    private static func value<T: RawRepresentable>(_ type: T.Type, for key: String, in defaults: UserDefaults) -> T? where T.RawValue == String {
+        defaults.string(forKey: key).flatMap(T.init(rawValue:))
+    }
+
+    private static func codable<T: Decodable>(_ type: T.Type, for key: String, in defaults: UserDefaults) -> T? {
+        defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
+    }
+
+    private func save(_ value: String?, for key: String) { defaults.set(value, forKey: key) }
+    private func save(_ value: Bool?, for key: String) { defaults.set(value, forKey: key) }
+    private func save<T: Encodable>(_ value: T, for key: String) {
+        defaults.set(try? JSONEncoder().encode(value), forKey: key)
+    }
+}

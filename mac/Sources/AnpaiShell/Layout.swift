@@ -1,0 +1,20 @@
+import CoreGraphics
+import Foundation
+
+public struct ColumnLayout: Equatable, Sendable {
+    public var rail: CGFloat
+    public var list: CGFloat
+    public var main: CGFloat
+    public var context: CGFloat
+
+    public var total: CGFloat { rail + list + main + context }
+
+    public static func make(width: CGFloat, showsContext: Bool, quotaNumbers: Bool = false) -> ColumnLayout {
+        let rail: CGFloat = quotaNumbers ? 132 : 76
+        let list = max(250, width * 0.20)
+        let context = showsContext ? max(300, width * 0.25) : 0
+        return ColumnLayout(rail: rail, list: list, main: max(0, width - rail - list - context), context: context)
+    }
+
+    public static func defaultsContext(width: CGFloat) -> Bool { width >= 1600 }
+}
