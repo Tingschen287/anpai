@@ -18,18 +18,22 @@ public struct ReadServiceClient: ProjectReading, Sendable {
 
     public func readProject() async throws -> ProjectSnapshot {
         async let projectData = request(["op": "project", "project": projectRoot])
-        async let eventsData = request(["op": "events", "project": projectRoot, "limit": 500])
+        async let pages = readAllEvents()
         let projectResponse = try await JSONDecoder().decode(ProjectEnvelope.self, from: projectData)
-        let eventsResponse = try await JSONDecoder().decode(EventsEnvelope.self, from: eventsData)
+        let events = try await pages
+        // The whole ledger walked back to front: every node that ever had an
+        // event appears, however long ago its last one was (R2 — a tail page
+        // alone drops quiet nodes), and status/attempt/actor for one node all
+        // come from that same walk.
         var nodes: [NodeSummary] = []
-        var indices: [String: Int] = [:]
-        for event in eventsResponse.result.events.reversed() {
+        var byID: [String: Int] = [:]
+        for event in events.reversed() {
             guard let id = event.nodeID else { continue }
-            if let index = indices[id] {
+            if let index = byID[id] {
                 if nodes[index].status.isEmpty, let status = event.toStatus { nodes[index].status = status }
                 continue
             }
-            indices[id] = nodes.count
+            byID[id] = nodes.count
             nodes.append(NodeSummary(id: id, status: event.toStatus ?? "", attempt: event.attempt,
                                      actor: event.actor?.id))
         }
@@ -44,6 +48,24 @@ public struct ReadServiceClient: ProjectReading, Sendable {
         )
     }
 
+    /// Every event in the ledger: the newest tail page, then older pages by
+    /// `before` until the service says `has_more` is false (R2). The list the
+    /// context column shows is this walk's node set — events are the catalogue,
+    /// not an incremental feed.
+    private func readAllEvents() async throws -> [EventDTO] {
+        var collected: [EventDTO] = []
+        var before: String?
+        repeat {
+            var call: [String: Any] = ["op": "events", "project": projectRoot, "limit": Self.page]
+            if let before { call["before"] = before }
+            let data = try await request(call)
+            let response = try JSONDecoder().decode(EventsEnvelope.self, from: data)
+            collected.append(contentsOf: response.result.events)
+            before = response.result.page.hasMore ? response.result.page.beforeCursor : nil
+        } while before != nil
+        return collected
+    }
+
     public func readNode(id: String) async throws -> NodeSummary {
         let data = try await request(["op": "node", "project": projectRoot, "node_id": id])
         let response = try JSONDecoder().decode(NodeEnvelope.self, from: data)
@@ -51,6 +73,9 @@ public struct ReadServiceClient: ProjectReading, Sendable {
         return NodeSummary(id: response.result.node.id, status: response.result.node.status,
                            attempt: attempt?.attempt, actor: attempt?.executor?.id)
     }
+
+    /// One `read-events` page. The service caps `limit` (n075: 500).
+    private static let page = 500
 
     private func request(_ object: [String: Any]) async throws -> Data {
         let socketPath = socketPath
@@ -153,7 +178,21 @@ private struct EventDTO: Decodable {
 }
 
 private struct EventsEnvelope: Decodable {
-    struct Result: Decodable { var events: [EventDTO] }
+    struct Result: Decodable {
+        var events: [EventDTO]
+        var page: Page
+
+        enum CodingKeys: String, CodingKey { case events, page }
+    }
+    struct Page: Decodable {
+        var beforeCursor: String?
+        var hasMore: Bool
+
+        enum CodingKeys: String, CodingKey {
+            case beforeCursor = "before_cursor"
+            case hasMore = "has_more"
+        }
+    }
     var result: Result
 }
 

@@ -1,16 +1,31 @@
+import Foundation
 import Testing
 @testable import AnpaiShell
 
-private struct FixtureReader: ProjectReading {
+private final class FixtureReader: ProjectReading, @unchecked Sendable {
     var failure: ReadServiceError?
+    var snapshot: ProjectSnapshot = .fixture
+    var nodesByID: [String: NodeSummary] = [:]
+    /// Ids the ledger never knew: reading them answers node_not_found.
+    var notFound: Set<String> = []
+
+    init(failure: ReadServiceError? = nil, snapshot: ProjectSnapshot = .fixture,
+         nodesByID: [String: NodeSummary] = [:], notFound: Set<String> = []) {
+        self.failure = failure
+        self.snapshot = snapshot
+        self.nodesByID = nodesByID
+        self.notFound = notFound
+    }
 
     func readProject() async throws -> ProjectSnapshot {
         if let failure { throw failure }
-        return .fixture
+        return snapshot
     }
 
     func readNode(id: String) async throws -> NodeSummary {
+        if notFound.contains(id) { throw ReadServiceError.remote("node_not_found") }
         if let failure { throw failure }
+        if let node = nodesByID[id] { return node }
         return NodeSummary(id: id, status: "running", attempt: 3, actor: "fixture-reader")
     }
 }
@@ -43,7 +58,7 @@ struct ProjectStoreTests {
     @Test func restartRestoresTheSavedObjectFromTheReadService() async {
         let store = ProjectStore(client: FixtureReader())
         await store.refresh()
-        store.restoreSelection(ShellRoute(section: .conversation, nodeID: "n079_gui_shell"))
+        await store.restoreSelection(ShellRoute(section: .conversation, nodeID: "n079_gui_shell"))
         #expect(store.selectedNode?.id == "n079_gui_shell")
         #expect(store.selectedNode?.actor == "kimi-n079-a1")
     }
@@ -51,15 +66,33 @@ struct ProjectStoreTests {
     @Test func restartWithoutSavedObjectShowsNothing() async {
         let store = ProjectStore(client: FixtureReader())
         await store.refresh()
-        store.restoreSelection(ShellRoute(section: .conversation))
+        await store.restoreSelection(ShellRoute(section: .conversation))
         #expect(store.selectedNode == nil)
     }
 
     @Test func restartOnADeletedNodeShowsNothingWithoutAnError() async {
-        let store = ProjectStore(client: FixtureReader())
+        // The reader answers node_not_found for an id the ledger never knew.
+        let reader = FixtureReader(notFound: ["n000_gone"])
+        let store = ProjectStore(client: reader)
         await store.refresh()
-        store.restoreSelection(ShellRoute(section: .conversation, nodeID: "n000_gone"))
+        await store.restoreSelection(ShellRoute(section: .conversation, nodeID: "n000_gone"))
         #expect(store.selectedNode == nil)
         #expect(store.errorCode == nil)
+    }
+
+    // R2 — a node the project snapshot no longer lists is still restored by
+    // asking for its saved id alone.
+    @Test func restartRestoresAQuietNodeByItsSavedIDAlone() async {
+        let reader = FixtureReader(nodesByID: [
+            "n064_personal_area": NodeSummary(id: "n064_personal_area", status: "accepted", attempt: 2, actor: "opus-n064-a2"),
+        ])
+        let store = ProjectStore(client: reader)
+        await store.refresh()
+        // n064 is not in the fixture snapshot: no event put it there.
+        #expect(store.snapshot?.nodes.first { $0.id == "n064_personal_area" } == nil)
+        await store.restoreSelection(ShellRoute(section: .conversation, nodeID: "n064_personal_area"))
+        #expect(store.selectedNode?.id == "n064_personal_area")
+        #expect(store.selectedNode?.attempt == 2)
+        #expect(store.selectedNode?.actor == "opus-n064-a2")
     }
 }

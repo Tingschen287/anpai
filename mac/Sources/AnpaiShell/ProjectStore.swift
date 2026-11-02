@@ -53,9 +53,29 @@ public final class ProjectStore {
         }
     }
 
-    /// Restores the object the shell was left on (design §2.3, owner Q4: pending decisions never jump).
-    /// Uses the project read already in hand, so a node that disappeared does not raise an error.
-    public func restoreSelection(_ route: ShellRoute) {
-        selectedNode = route.nodeID.flatMap { id in snapshot?.nodes.first { $0.id == id } }
+    /// Restores the object the shell was left on (design §2.3, owner Q4:
+    /// pending decisions never jump). The project read already in hand
+    /// answers first; a node it no longer lists is still asked for by its
+    /// saved id (R2 — a quiet node whose last event fell outside any recent
+    /// window stays restorable), and only a node the ledger itself has never
+    /// heard of is dropped without an error.
+    public func restoreSelection(_ route: ShellRoute) async {
+        guard let id = route.nodeID else {
+            selectedNode = nil
+            return
+        }
+        if let current = snapshot?.nodes.first(where: { $0.id == id }) {
+            selectedNode = current
+            return
+        }
+        guard let client else {
+            selectedNode = nil
+            return
+        }
+        do {
+            selectedNode = try await client.readNode(id: id)
+        } catch {
+            selectedNode = nil
+        }
     }
 }
