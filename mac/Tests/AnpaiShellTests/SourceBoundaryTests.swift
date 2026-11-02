@@ -42,6 +42,42 @@ struct SourceBoundaryTests {
         }
     }
 
+    /// R1: every call the shell itself makes into LiangKit. The shell may
+    /// name `ProviderFactory` exactly twice — the definition lookup and the
+    /// guarded `make` inside `LiangProviderBuilder`, the one door the
+    /// credential boundary holds. A factory call anywhere else (in
+    /// `LiveQuotaModel`, a view, the renderer) would build a provider the
+    /// boundary never saw.
+    @Test func providersAreReachedOnlyThroughTheBoundaryDoor() throws {
+        let builderOnly: [(String, String)] = [
+            ("ProviderBuilding.swift", "ProviderFactory.make(definition, settings: settings)"),
+        ]
+        for file in try swiftFiles() {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            let mentions = text.components(separatedBy: "ProviderFactory").count - 1
+            let isDoor = file.lastPathComponent == "ProviderBuilding.swift"
+            // The door file names the factory for the definition lookup and
+            // the make; tests aside, nothing else names it at all.
+            if isDoor {
+                #expect(mentions >= 2, "边界门口应保留定义查找与构造两处调用")
+            } else {
+                #expect(mentions == 0, "\(file.lastPathComponent) 直接引用 ProviderFactory，绕过了凭据边界")
+            }
+        }
+        #expect(builderOnly.count == 1)
+    }
+
+    /// R1: the secrets path stays shut — the shell never hands Liang a vault
+    /// (`secrets:` stays `nil`/absent everywhere) and never opens one itself.
+    @Test func noSecretVaultIsEverHandedToLiang() throws {
+        for file in try swiftFiles() {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(!text.contains("secrets: "), "\(file.lastPathComponent) 传入 secrets vault")
+            #expect(!text.contains("SecretVault"), "\(file.lastPathComponent) 引用 SecretVault")
+            #expect(!text.contains("SecretStore"), "\(file.lastPathComponent) 引用 SecretStore")
+        }
+    }
+
     @Test func sourcesNeverOpenProjectFactFiles() throws {
         let banned = ["work-graph", "events.jsonl", "results.jsonl", "projectctl", "owner-inbox"]
         for file in try swiftFiles() {

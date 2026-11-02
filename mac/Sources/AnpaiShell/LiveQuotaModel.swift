@@ -19,16 +19,25 @@ public final class LiveQuotaModel: QuotaDataSource {
     private static let archive = ["claude-code-3p"]
     private static let usageOnly: Set = ["opencode-go"]
     private let providers: [String: Provider]
+    /// Sources the credential boundary refused (R1): shown as「在量里查看」,
+    /// never built, never asked for a quota.
+    public private(set) var refused: Set<String> = []
     private var refreshing: Task<Void, Never>?
 
-    public init() {
-        let settings = ShellProviderSettings()
+    public init(builder: ProviderBuilding = LiangProviderBuilder()) {
+        let wanted = Self.personal + Self.company + [Self.openCodePlan] + Self.archive
         var made: [String: Provider] = [:]
-        for id in Self.personal + Self.company + [Self.openCodePlan] + Self.archive {
-            if let provider = try? ProviderFactory.make(id, settings: settings) { made[id] = provider }
+        var refused: Set<String> = []
+        for id in wanted {
+            if let provider = builder.make(id) {
+                made[id] = provider
+            } else {
+                refused.insert(id)
+            }
         }
         providers = made
-        rows = (Self.personal + Self.company + [Self.openCodePlan] + Self.archive).map { QuotaRow(id: $0) }
+        self.refused = refused
+        rows = wanted.map { QuotaRow(id: $0) }
     }
 
     public var shownPersonal: [QuotaRow] { rows.filter { Self.personal.contains($0.id) && $0.available } }
@@ -85,6 +94,8 @@ public final class LiveQuotaModel: QuotaDataSource {
         isRefreshing = true
         defer { isRefreshing = false }
         let year = wantsYear
+        // Sources the boundary refused are never read — not even probed — so
+        // nothing behind them (a keychain item, a vault, a browser) is touched.
         let reads = providers.map { id, provider in
             Task { @MainActor in await Self.read(provider, id: id, year: year) }
         }
