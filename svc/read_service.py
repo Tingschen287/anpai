@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Local-only project read service backed by projectctl read subcommands.
 
-The service relays metadata-only JSON: no evidence, review, loop-log or event
-body text crosses the socket (projectctl returns whitelist projections only).
+The service relays metadata-only JSON (ops project, node, node_directory, events,
+file): no evidence, review, loop-log or event body text crosses the socket
+(projectctl returns whitelist projections only).
 The optional owner inbox view (op "inbox", n077) follows the same rule: entry
 text is returned as byte ranges plus sha256, never as text.
 """
@@ -112,6 +113,10 @@ class ProjectCtlClient:
         ]
         if operation == "project":
             arguments.append("read-project")
+        elif operation == "node_directory":
+            # 完整节点目录（n081）：Graph 全部节点的编号、校验过的简称、状态、轮次与最近执行者。
+            # 不带任何参数，请求里的其它键一律不转发。
+            arguments.append("read-node-directory")
         elif operation == "node":
             node_id = request.get("node_id")
             if not isinstance(node_id, str) or not node_id:

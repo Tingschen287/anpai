@@ -2,8 +2,8 @@
 
 `read_service.py` 用 Python 标准库实现，与 projectctl 同语言、无第三方依赖，也无需改动
 安排仓现有 Go 构建。它只监听 Unix stream socket（不创建 TCP 监听器），socket 权限为
-`0600`，只把四类只读请求转发给 projectctl 的 `read-project`、`read-node`、
-`read-events`、`read-file`；另可只读地提供 owner 收件箱的结构化视图（见文末）。服务不读取凭据、不联网，
+`0600`，只把五类只读请求转发给 projectctl 的 `read-project`、`read-node`、
+`read-node-directory`、`read-events`、`read-file`；另可只读地提供 owner 收件箱的结构化视图（见文末）。服务不读取凭据、不联网，
 也没有任何写入操作。
 
 **socket 上不传任何原文。** 文件正文与人写文本（事件原因、处置要求、评审 blocker、合同
@@ -43,10 +43,17 @@ python3.12 svc/read_service.py health --socket /tmp/anpai-read-$UID.sock
 {"op":"health"}
 {"op":"project","project":"/path/to/project"}
 {"op":"node","project":"/path/to/project","node_id":"n075_read_interface"}
+{"op":"node_directory","project":"/path/to/project"}
 {"op":"events","project":"/path/to/project","limit":50}
 {"op":"events","project":"/path/to/project","cursor":"evt_000123_abcd","limit":50}
 {"op":"file","project":"/path/to/project","path":"4.eval/control/reviews/.../review.json"}
 ```
+
+`node_directory`（n081）返回 Graph 全部节点（含从未有事件的节点），`result.node_count` 等于
+Graph 节点数；每条有 `id`、`code`（如 `n081`）、`short_name`（Graph 的 `name`，与项目简称
+同一条格式规则，不合规为 null）、`title_digest`、`status`、`attempt_count`、`latest_attempt`、
+`latest_executor`、`last_event`。界面列表先用它取全集，再用事件游标增量更新；请求里除
+`op`、`project` 外的键不转发。
 
 增量事件读取使用上一次响应的 `result.page.next_cursor`。响应保留 projectctl 的
 `graph` 与 `event_cursor` 元数据。读不到的数据源不会伪装为空结果。
