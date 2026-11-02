@@ -85,12 +85,6 @@ enum Renderer {
         }
         preferences.accent = .neutral
         preferences.appearance = .light
-        let down = ProjectStore(client: DownReader())
-        await down.refresh()
-        await snap(width: 1440, height: 900, dark: false,
-                   to: base.appendingPathComponent("service-down-1440.png"),
-                   store: down, quota: quota, preferences: preferences, state: state,
-                   ringState: ringState, ringActions: ringActions)
         return true
     }
 
@@ -126,9 +120,4 @@ enum Renderer {
 private final class ScaledWindow: NSWindow {
     var scale: CGFloat = 2
     override var backingScaleFactor: CGFloat { scale }
-}
-
-private struct DownReader: ProjectReading {
-    func readProject() async throws -> ProjectSnapshot { throw ReadServiceError.unavailable }
-    func readNode(id: String) async throws -> NodeSummary { throw ReadServiceError.unavailable }
 }
