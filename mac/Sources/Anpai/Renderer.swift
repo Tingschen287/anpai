@@ -48,6 +48,13 @@ enum Renderer {
                        to: base.appendingPathComponent("hover-claude\(dark ? "-dark" : "").png"),
                        store: store, quota: quota, preferences: preferences, state: state,
                        ringState: ringState, ringActions: ringActions)
+            // R5: the same hover on the last ring — the line follows the ring
+            // it explains instead of sitting at one fixed height.
+            ringState.hover = "company"
+            await snap(width: 1440, height: 900, dark: dark,
+                       to: base.appendingPathComponent("hover-company\(dark ? "-dark" : "").png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
             ringState.hover = nil
             ringState.open = "claude"
             await snap(width: 1440, height: 900, dark: dark,
