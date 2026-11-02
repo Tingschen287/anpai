@@ -34,7 +34,7 @@ public struct ContextColumn: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(snapshot.project.name).font(.system(size: 13, weight: .semibold))
+                            Text(snapshot.project.displayName).font(.system(size: 13, weight: .semibold))
                             Spacer()
                             Text("\(snapshot.nodes.count)").font(.system(size: 12)).foregroundStyle(ShellPalette.muted(dark))
                         }
@@ -46,7 +46,7 @@ public struct ContextColumn: View {
                             } label: {
                                 HStack(spacing: 10) {
                                     Circle().fill(StatusColor.color(node.status)).frame(width: 8, height: 8)
-                                    Text(node.id).lineLimit(1).truncationMode(.middle)
+                                    Text(node.displayName).lineLimit(1).truncationMode(.middle)
                                     Spacer(minLength: 6)
                                     Text(node.status).font(.system(size: 12)).foregroundStyle(ShellPalette.muted(dark))
                                 }

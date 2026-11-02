@@ -29,9 +29,9 @@ public struct MainColumn: View {
                     Text("员工").font(.system(size: 15, weight: .semibold))
                 } else {
                     BotAvatar(size: 30, color: accent, ink: ink)
-                    Text(store.snapshot?.project.name ?? "安排").font(.system(size: 15, weight: .semibold))
+                    Text(store.snapshot?.project.displayName ?? "安排").font(.system(size: 15, weight: .semibold))
                     if let node = store.selectedNode {
-                        Text(node.id).font(.system(size: 12.5)).foregroundStyle(ShellPalette.muted(dark)).lineLimit(1)
+                        Text(node.displayName).font(.system(size: 12.5)).foregroundStyle(ShellPalette.muted(dark)).lineLimit(1)
                     }
                 }
                 Spacer()
@@ -54,7 +54,7 @@ public struct MainColumn: View {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 10) {
                         Circle().fill(StatusColor.color(node.status)).frame(width: 9, height: 9)
-                        Text(node.id).font(.system(size: 20, weight: .semibold))
+                        Text(node.displayName).font(.system(size: 20, weight: .semibold))
                     }
                     HStack(spacing: 24) {
                         Text(node.status)

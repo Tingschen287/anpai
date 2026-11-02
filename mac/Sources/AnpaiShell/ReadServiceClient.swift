@@ -39,7 +39,7 @@ public struct ReadServiceClient: ProjectReading, Sendable {
         }
         return ProjectSnapshot(
             project: ProjectSummary(id: projectResponse.result.project.id,
-                                    name: projectResponse.result.project.shortName,
+                                    name: projectResponse.result.project.shortName ?? projectResponse.result.project.id,
                                     health: projectResponse.result.project.health,
                                     nodeCounts: projectResponse.result.project.nodeCounts),
             nodes: nodes,
@@ -70,7 +70,8 @@ public struct ReadServiceClient: ProjectReading, Sendable {
         let data = try await request(["op": "node", "project": projectRoot, "node_id": id])
         let response = try JSONDecoder().decode(NodeEnvelope.self, from: data)
         let attempt = response.result.node.attempts.last
-        return NodeSummary(id: response.result.node.id, status: response.result.node.status,
+        return NodeSummary(id: response.result.node.id, shortName: response.result.node.shortName,
+                           status: response.result.node.status,
                            attempt: attempt?.attempt, actor: attempt?.executor?.id)
     }
 
@@ -140,7 +141,7 @@ private struct ProjectEnvelope: Decodable {
     struct Result: Decodable {
         struct Project: Decodable {
             var id: String
-            var shortName: String
+            var shortName: String?
             var health: String
             var nodeCounts: [String: Int]
 
@@ -204,8 +205,14 @@ private struct NodeEnvelope: Decodable {
                 var executor: ActorDTO?
             }
             var id: String
+            var shortName: String?
             var status: String
             var attempts: [Attempt]
+
+            enum CodingKeys: String, CodingKey {
+                case id, status, attempts
+                case shortName = "short_name"
+            }
         }
         var node: Node
     }

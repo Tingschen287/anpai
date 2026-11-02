@@ -1,5 +1,29 @@
 import Foundation
 
+public struct NodeSummary: Identifiable, Equatable, Sendable {
+    public var id: String
+    /// The read service's `short_name` — the Graph node's `name` field. `nil`
+    /// for every node the graph has not named yet; the views then show the id
+    /// alone (R3: the field itself is n080's to fill).
+    public var shortName: String?
+    public var status: String
+    public var attempt: Int?
+    public var actor: String?
+
+    public init(id: String, shortName: String? = nil, status: String, attempt: Int? = nil, actor: String? = nil) {
+        self.id = id
+        self.shortName = shortName
+        self.status = status
+        self.attempt = attempt
+        self.actor = actor
+    }
+
+    /// 「简称 编号」when the read service returned a short name, else the bare id.
+    public var displayName: String {
+        if let shortName, !shortName.isEmpty { "\(shortName) \(id)" } else { id }
+    }
+}
+
 public struct ProjectSummary: Equatable, Sendable {
     public var id: String
     public var name: String
@@ -12,20 +36,9 @@ public struct ProjectSummary: Equatable, Sendable {
         self.health = health
         self.nodeCounts = nodeCounts
     }
-}
 
-public struct NodeSummary: Identifiable, Equatable, Sendable {
-    public var id: String
-    public var status: String
-    public var attempt: Int?
-    public var actor: String?
-
-    public init(id: String, status: String, attempt: Int? = nil, actor: String? = nil) {
-        self.id = id
-        self.status = status
-        self.attempt = attempt
-        self.actor = actor
-    }
+    /// 「简称 · 编号」— the owner's rule for how a project is written (R3).
+    public var displayName: String { "\(name) · \(id)" }
 }
 
 public struct ProjectSnapshot: Equatable, Sendable {
@@ -47,9 +60,9 @@ public struct ProjectSnapshot: Equatable, Sendable {
             nodeCounts: ["running": 2, "ready": 3, "accepted": 59]
         ),
         nodes: [
-            NodeSummary(id: "n079_gui_shell", status: "running", attempt: 1, actor: "kimi-n079-a1"),
-            NodeSummary(id: "n077_inbox_bridge", status: "running", attempt: 1, actor: "opus-n077-a1"),
-            NodeSummary(id: "n075_read_interface", status: "accepted", attempt: 8, actor: "opus-n075-a8"),
+            NodeSummary(id: "n079_gui_shell", shortName: "SwiftUI 外壳", status: "running", attempt: 1, actor: "kimi-n079-a1"),
+            NodeSummary(id: "n077_inbox_bridge", shortName: "收件箱桥", status: "running", attempt: 1, actor: "opus-n077-a1"),
+            NodeSummary(id: "n075_read_interface", shortName: "读取接口", status: "accepted", attempt: 8, actor: "opus-n075-a8"),
             NodeSummary(id: "n078_liang_package_split", status: "accepted", attempt: 1, actor: "sonnet-n078-a1"),
             NodeSummary(id: "n076_dispatch_effort", status: "ready"),
         ],

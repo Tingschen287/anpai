@@ -37,6 +37,25 @@ struct ReadServiceClientTests {
         #expect(snapshot.graphRevision == 184)
     }
 
+    @Test func readNodeTakesTheShortNameTheServiceReturns() async throws {
+        let script: [(request: [String: Any], response: String)] = [
+            (["op": "node", "node_id": "n080_projectctl_home"], node),
+        ]
+        let socket = try ScriptedSocket(script: script)
+        socket.start()
+        defer { socket.close() }
+        let client = ReadServiceClient(socketPath: socket.path, projectRoot: "/proj")
+
+        let summary = try await client.readNode(id: "n080_projectctl_home")
+        #expect(summary.shortName == "控制器搬家")
+        #expect(summary.displayName == "控制器搬家 n080_projectctl_home")
+        // A node with no short name shows its id alone (R3's fallback).
+        #expect(NodeSummary(id: "n079_gui_shell", status: "running").displayName == "n079_gui_shell")
+        // A project is written「简称 · 编号」(R3).
+        #expect(ProjectSummary(id: "infra-visible-agent-orchestration", name: "安排", health: "running",
+                               nodeCounts: [:]).displayName == "安排 · infra-visible-agent-orchestration")
+    }
+
     // MARK: - the scripted socket
 
     private let project = """
@@ -61,6 +80,10 @@ struct ReadServiceClientTests {
     /// including one whose only event is far outside any single page.
     private let pageOne = ["n001_baseline_requirements", "n079_gui_shell"]
     private let pageTwo = ["n064_personal_area", "n001_baseline_requirements"]
+
+    private let node = """
+        {"ok":true,"result":{"graph":{"revision":184,"sha256":"a"},"event_cursor":"evt_000858_z","node":{"id":"n080_projectctl_home","title_digest":{"length":10,"sha256":"b","source":"work-graph.yaml","field":"nodes[n080_projectctl_home].title"},"short_name":"控制器搬家","status":"ready","contract":{},"status_history":[],"attempts":[{"attempt":1,"executor":{"id":"glm-n080-a1","role":"workbench_executor"},"contract":null,"loop_log_before":null,"submissions":[],"reviews":[],"evidence":[],"budget":{"used":{},"limits":{}}}],"evidence":[],"loop_log":{"path":"4.eval/loops/n080_projectctl_home.md","readable":false},"budget":{"used":{},"limits":{}}}}}
+        """
 }
 
 /// A one-shot Unix stream socket speaking n075's line protocol: each script
