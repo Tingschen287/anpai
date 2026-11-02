@@ -119,6 +119,27 @@ python3.12 svc/inbox_write_service.py serve --socket /tmp/anpai-inbox-write-$UID
   `cdhash`，程序改一个字节就失效）；进程链上不能有已知 Agent CLI；macOS 以外一律拒绝。细节见 `owner_identity.py` 文件头。
 - 错误响应只有固定错误码与固定说明，stderr 只写 `inbox write service error: <错误码>`。
 
+## 派工思考程度（n076，设计稿 §5.1 第 9a 条）
+
+只读。启动时用三个参数指定来源，请求里不能带路径：
+
+```bash
+python3.12 svc/read_service.py serve \
+  --socket /tmp/anpai-read-$UID.sock \
+  --projectctl /path/to/01.assets/project-control/projectctl.py \
+  --dispatch-state ~/.local/state/dispatch \
+  --dispatch-routing ~/ai/01.assets/skills/dispatch/routing.json \
+  --dispatch-catalog ~/ai/01.assets/skills/dispatch/effort_catalog.json
+```
+
+```json
+{"op":"dispatch_effort","limit":50}
+```
+
+返回各 CLI 的取值表（没开放的 `open: false`、`values: []`）、各执行者能不能调以及允许范围，
+还有账本里每次派工的思考程度、相对默认值的调整（up/down/none）、能力档和有效消耗档。
+调整原因只给 `{chars, sha256}`，原文不进 socket。不返回 argv 里的其它参数、前缀或产物路径。
+
 ## 测试
 
 ```bash
