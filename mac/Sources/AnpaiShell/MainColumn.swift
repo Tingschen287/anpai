@@ -43,6 +43,9 @@ public struct MainColumn: View {
             .frame(height: 60)
             .overlay(alignment: .bottom) { Rectangle().fill(ShellPalette.line(dark)).frame(height: 1) }
 
+            // Node detail belongs to the conversation page alone; the staff
+            // page never shows a node even if one is still selected (R4).
+            let node = state.route.section == .staff ? nil : store.selectedNode
             if let error = store.errorCode {
                 VStack(spacing: 12) {
                     Image(systemName: "exclamationmark.circle").font(.system(size: 28))
@@ -50,7 +53,7 @@ public struct MainColumn: View {
                 }
                 .foregroundStyle(ShellPalette.muted(dark))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let node = store.selectedNode {
+            } else if let node {
                 VStack(alignment: .leading, spacing: 18) {
                     HStack(spacing: 10) {
                         Circle().fill(StatusColor.color(node.status)).frame(width: 9, height: 9)

@@ -21,11 +21,11 @@ struct AnpaiApp: App {
         let defaults = screenshot ? UserDefaults(suiteName: "Anpai.Render")! : .standard
         if screenshot { defaults.removePersistentDomain(forName: "Anpai.Render") }
         let preferences = ShellPreferences(defaults: defaults)
-        let state = ShellState(preferences: preferences)
-        let ringState = ShellRingState(numbers: preferences.quotaNumbers)
         _preferences = State(initialValue: preferences)
         // Offscreen fixtures never touch the read service; live rendering goes through it.
         let projectStore = rendering ? ProjectStore(snapshot: .fixture) : ProjectStore(client: ReadServiceClient.local())
+        let state = ShellState(preferences: preferences) { [weak projectStore] in projectStore?.selectedNode = nil }
+        let ringState = ShellRingState(numbers: preferences.quotaNumbers)
         _store = State(initialValue: projectStore)
         _quota = State(initialValue: screenshot ? SyntheticQuotaModel() : LiveQuotaModel())
         _state = State(initialValue: state)

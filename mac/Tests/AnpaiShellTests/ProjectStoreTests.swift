@@ -95,4 +95,43 @@ struct ProjectStoreTests {
         #expect(store.selectedNode?.attempt == 2)
         #expect(store.selectedNode?.actor == "opus-n064-a2")
     }
+
+    // R4 — switching to the staff entry clears the selected object, so the
+    // staff page never keeps showing a node detail, and the saved route no
+    // longer points at it after a restart.
+    @Test func switchingEntryClearsSelectionAndRouteTogether() async {
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProjectStore(client: FixtureReader())
+        let state = ShellState(preferences: ShellPreferences(defaults: defaults)) { store.selectedNode = nil }
+        await store.selectNode(id: "n079_gui_shell")
+        state.select(nodeID: "n079_gui_shell")
+        #expect(store.selectedNode != nil)
+
+        state.select(section: .staff)
+        #expect(store.selectedNode == nil)
+        #expect(state.route.section == .staff)
+        #expect(state.route.nodeID == nil)
+        // What a restart would read back: the staff section, no node.
+        let reloaded = ShellPreferences(defaults: defaults)
+        #expect(reloaded.route.section == .staff)
+        #expect(reloaded.route.nodeID == nil)
+    }
+
+    // R4 — the same holds when a lead is picked from the list column.
+    @Test func pickingALeadClearsTheNodeSelection() async {
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = ProjectStore(client: FixtureReader())
+        let state = ShellState(preferences: ShellPreferences(defaults: defaults)) { store.selectedNode = nil }
+        await store.selectNode(id: "n079_gui_shell")
+        state.select(nodeID: "n079_gui_shell")
+
+        state.select(leadID: "main")
+        #expect(store.selectedNode == nil)
+        #expect(state.route.nodeID == nil)
+        #expect(state.route.section == .conversation)
+    }
 }
