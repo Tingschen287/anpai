@@ -3841,8 +3841,8 @@ def command_amend(args: argparse.Namespace, root: Path) -> dict[str, Any]:
 #   路径。格式不符合规则一律返回 null，不做 str() 转换。
 # - 映射一律按固定键白名单输出，未知键丢弃；没有任何地方遍历输入的键。
 # - 错误一律是固定错误码 + 固定说明（只可能附带行号与本模块常量里的字段名）。stdout 与
-#   stderr 都只有这一行；原始异常默认丢弃，只有显式设置 PROJECTCTL_READ_DEBUG=1 时才写到
-#   本机 stderr 供调试（attempt 7，R15）。参数解析错误同样换成固定码，不回显参数。
+#   stderr 都只有这一行；原始异常在任何运行模式下都丢弃，没有调试开关（attempt 8，R15）。
+#   参数解析错误同样换成固定码，不回显参数。
 # - 项目根目录描述符从 / 起逐级 openat(O_NOFOLLOW|O_DIRECTORY) 取得，祖先或根本身是软链
 #   即拒绝；一次读取命令全程复用这一个描述符（attempt 7，R17）。读取的每个数据源（README、
 #   work-graph.yaml、事件账本、证据文件）再从它逐层 O_NOFOLLOW 打开，校验普通文件，解析与
@@ -3888,7 +3888,6 @@ NODE_BUDGET_KEYS = (
     "max_cost_cny",
     "max_elapsed_minutes",
 )
-READ_DEBUG_ENV = "PROJECTCTL_READ_DEBUG"
 READ_ERROR_MESSAGES = {
     "project_unresolved": "project root with work-graph.yaml was not found",
     "project_root_unsafe": "project root path must be absolute and must not traverse symlinks",
@@ -3927,28 +3926,14 @@ class ReadError(ProjectCtlError):
         super().__init__(f"{code}: {READ_ERROR_MESSAGES[code]}{detail}")
 
 
-def read_debug_enabled() -> bool:
-    """只有显式设置 PROJECTCTL_READ_DEBUG=1 才输出原始细节；默认关闭。"""
-    return os.environ.get(READ_DEBUG_ENV) == "1"
-
-
 def read_failure(exc: BaseException) -> ReadError:
-    """把读取命令的任何异常换成固定错误。原始异常默认丢弃（stdout、stderr 都不出现）；
-    只有 PROJECTCTL_READ_DEBUG=1 时写到本机 stderr。"""
-    cause: BaseException = exc
+    """把读取命令的任何异常换成固定错误。原始异常在任何运行模式下都丢弃：不写 stdout，
+    不写 stderr，也没有调试开关。只返回固定码、固定说明与安全定位（行号、常量字段名）。"""
     if isinstance(exc, ReadError):
-        error = exc
-        cause = exc.__cause__ or exc
-    elif isinstance(exc, ProjectCtlError) and str(exc).startswith("work-graph.yaml not found"):
-        error = ReadError("project_unresolved")
-    else:
-        error = ReadError("read_failed")
-    if cause is not error and read_debug_enabled():
-        print(
-            f"projectctl read debug ({error.code}): {type(cause).__name__}: {cause}",
-            file=sys.stderr,
-        )
-    return error
+        return exc
+    if isinstance(exc, ProjectCtlError) and str(exc).startswith("work-graph.yaml not found"):
+        return ReadError("project_unresolved")
+    return ReadError("read_failed")
 
 
 def text_digest(value: Any, source: str, field: str) -> dict[str, Any] | None:
@@ -5035,7 +5020,7 @@ def emit_read_error(error: ReadError, output_format: str) -> None:
 
 def parse_read_arguments(parser: argparse.ArgumentParser, argv: list[str]) -> argparse.Namespace:
     """读取命令的参数解析：argparse 的报错会回显参数原文，这里截下，换成固定错误码。
-    --help 照常输出到 stdout。调试开关打开时才把原报错写到 stderr。"""
+    --help 照常输出到 stdout。原报错在任何运行模式下都丢弃。"""
     captured = io.StringIO()
     try:
         with contextlib.redirect_stderr(captured):
@@ -5043,8 +5028,6 @@ def parse_read_arguments(parser: argparse.ArgumentParser, argv: list[str]) -> ar
     except SystemExit as exc:
         if exc.code in (0, None):
             raise
-        if read_debug_enabled():
-            sys.stderr.write(captured.getvalue())
         emit_read_error(ReadError("argument_invalid"), read_invocation_format(argv))
         raise SystemExit(2) from None
 
@@ -5056,8 +5039,7 @@ def main() -> int:
     # stdout 与 stderr 都不出现原始异常或来源值。其余命令的输出与原来逐字一致。
     read_invocation = (invoked_command(argv) or "").startswith("read-")
     if read_invocation:
-        if not read_debug_enabled():
-            warnings.simplefilter("ignore")
+        warnings.simplefilter("ignore")
         args = parse_read_arguments(parser, argv)
     else:
         args = parser.parse_args(argv)

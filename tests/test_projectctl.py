@@ -17,14 +17,23 @@ import yaml
 
 
 PROJECTCTL = Path(__file__).resolve().parents[1] / "projectctl.py"
+# attempt 7 曾有的调试开关名。attempt 8 起已删除；测试在「设置了它」的环境下也要求零命中。
 READ_DEBUG_ENV = "PROJECTCTL_READ_DEBUG"
 
 
 def cli_env(**extra: str) -> dict[str, str]:
-    """子进程环境：默认去掉读取调试开关，测试的是「默认关闭」的行为。"""
+    """子进程环境：去掉旧调试开关后再叠加 extra。"""
     env = {key: value for key, value in os.environ.items() if key != READ_DEBUG_ENV}
     env.update(extra)
     return env
+
+
+# 读取错误测试在这些环境下各跑一遍：不设置、以及设置旧调试开关的几种取值。
+READ_ERROR_ENVS = (
+    {},
+    {READ_DEBUG_ENV: "1"},
+    {READ_DEBUG_ENV: "true"},
+)
 
 
 class ProjectCtlTests(unittest.TestCase):
@@ -2629,14 +2638,25 @@ last_error: ""
         )
 
     def test_read_errors_are_fixed_codes_without_input_or_source_text(self) -> None:
-        """R15：stdout 与 stderr 都只有固定错误码，原始异常与来源值默认不出现在任一通道。"""
+        """R15：任何运行模式下 stdout 与 stderr 都只有固定错误码，原始异常与来源值
+        在任一通道都不出现。设置旧调试开关 PROJECTCTL_READ_DEBUG=1 后同样零命中。"""
         marker = self.LEAK_MARKER
         self._init()
 
-        def assert_clean(result: subprocess.CompletedProcess[str]) -> None:
-            self.assertNotIn(marker, result.stdout)
-            self.assertNotIn(marker, result.stderr)
-            self.assertEqual(result.stderr, "")  # json 格式下 stderr 为空
+        def run_all(*arguments: str, expected: int, output_format: str = "json"):
+            results = []
+            for extra in READ_ERROR_ENVS:
+                with self.subTest(arguments=arguments, env=extra, output_format=output_format):
+                    result = self.run_cli(
+                        *arguments, expected=expected, output_format=output_format,
+                        env=cli_env(**extra),
+                    )
+                    self.assertNotIn(marker, result.stdout)
+                    self.assertNotIn(marker, result.stderr)
+                    if output_format == "json":
+                        self.assertEqual(result.stderr, "")  # json 格式下 stderr 为空
+                    results.append(result)
+            return results
 
         cases = [
             (("read-node", marker), "node_not_found"),
@@ -2647,11 +2667,9 @@ last_error: ""
             (("read-file", "4.eval"), "file_unreadable"),
         ]
         for arguments, code in cases:
-            with self.subTest(arguments=arguments):
-                result = self.run_cli(*arguments, expected=1)
+            for result in run_all(*arguments, expected=1):
                 error = json.loads(result.stdout)["error"]
                 self.assertTrue(error.startswith(code + ": "), error)
-                assert_clean(result)
 
         # 参数解析错误：argparse 原本会把参数原文回显到 stderr。
         for arguments in (
@@ -2659,22 +2677,22 @@ last_error: ""
             ("read-node", "build", f"--{marker}"),
             (f"read-{marker}",),
         ):
-            with self.subTest(arguments=arguments):
-                result = self.run_cli(*arguments, expected=2)
+            for result in run_all(*arguments, expected=2):
                 self.assertEqual(
                     json.loads(result.stdout)["error"],
                     "argument_invalid: read arguments are invalid",
                 )
-                assert_clean(result)
 
-        missing = subprocess.run(
-            [sys.executable, str(PROJECTCTL), "--project",
-             str(Path(self.temporary.name) / marker), "--format", "json", "read-project"],
-            text=True, capture_output=True, check=False, env=cli_env(),
-        )
-        self.assertEqual(missing.returncode, 1)
-        self.assertTrue(json.loads(missing.stdout)["error"].startswith("project_unresolved: "))
-        assert_clean(missing)
+        for extra in READ_ERROR_ENVS:
+            missing = subprocess.run(
+                [sys.executable, str(PROJECTCTL), "--project",
+                 str(Path(self.temporary.name) / marker), "--format", "json", "read-project"],
+                text=True, capture_output=True, check=False, env=cli_env(**extra),
+            )
+            self.assertEqual(missing.returncode, 1)
+            self.assertTrue(json.loads(missing.stdout)["error"].startswith("project_unresolved: "))
+            self.assertNotIn(marker, missing.stdout + missing.stderr)
+            self.assertEqual(missing.stderr, "")
 
         # 事件类型被换成合成标记、哈希链重新封好：重放失败，stdout、stderr 都不带来源值。
         events = self._events()
@@ -2682,31 +2700,17 @@ last_error: ""
         self._rewrite_ledger(events)
         for arguments in (("read-project",), ("read-node", "build"), ("read-events",),
                           ("read-file", "README.md")):
-            with self.subTest(arguments=arguments):
-                result = self.run_cli(*arguments, expected=1)
+            for result in run_all(*arguments, expected=1):
                 self.assertEqual(
                     json.loads(result.stdout)["error"],
                     "history_invalid: event history failed state replay",
                 )
-                assert_clean(result)
         # text 格式：stderr 只有固定的一行。
-        text = self.run_cli("read-project", expected=1, output_format="text")
-        self.assertEqual(text.stdout, "")
-        self.assertEqual(
-            text.stderr, "ERROR: history_invalid: event history failed state replay\n"
-        )
-        # 调试开关只在显式设置时生效：同一失败，打开后 stderr 才有原始细节。
-        debug = self.run_cli(
-            "read-project", expected=1, env=cli_env(**{READ_DEBUG_ENV: "1"})
-        )
-        self.assertNotIn(marker, debug.stdout)
-        self.assertIn(marker, debug.stderr)
-        for value in ("0", "true", "yes", ""):
-            with self.subTest(debug_value=value):
-                off = self.run_cli(
-                    "read-project", expected=1, env=cli_env(**{READ_DEBUG_ENV: value})
-                )
-                self.assertEqual(off.stderr, "")
+        for text in run_all("read-project", expected=1, output_format="text"):
+            self.assertEqual(text.stdout, "")
+            self.assertEqual(
+                text.stderr, "ERROR: history_invalid: event history failed state replay\n"
+            )
         self._rewrite_ledger(self._events()[:-1])
 
         graph_path = self.root / "work-graph.yaml"
@@ -2714,12 +2718,12 @@ last_error: ""
             graph_path.read_text(encoding="utf-8") + f"\nbroken: [{marker}\n", encoding="utf-8"
         )
         for output_format in ("json", "text"):
-            result = self.run_cli("read-project", expected=1, output_format=output_format)
-            self.assertNotIn(marker, result.stdout + result.stderr)
-            self.assertIn("graph_invalid: ", result.stdout + result.stderr)
+            for result in run_all("read-project", expected=1, output_format=output_format):
+                self.assertIn("graph_invalid: ", result.stdout + result.stderr)
 
-    def test_read_failure_writes_no_source_text_to_stderr_by_default(self) -> None:
-        """评审 6 的复现：纯内存解析坏 YAML，经正式 read_failure，stderr 不得保留源文本。"""
+    def test_read_failure_writes_no_source_text_in_any_mode(self) -> None:
+        """评审 6/7 的复现：纯内存解析坏 YAML，经正式 read_failure，不设置与设置旧调试开关
+        PROJECTCTL_READ_DEBUG=1 时 stdout、stderr 都为空，错误文本不带源文本。"""
         import contextlib
         import io
 
@@ -2727,31 +2731,70 @@ last_error: ""
         module = self._module("projectctl_read_failure_stderr")
         previous = os.environ.pop(READ_DEBUG_ENV, None)
         self.addCleanup(
-            lambda: os.environ.__setitem__(READ_DEBUG_ENV, previous) if previous is not None else None
+            lambda: os.environ.__setitem__(READ_DEBUG_ENV, previous)
+            if previous is not None else os.environ.pop(READ_DEBUG_ENV, None)
         )
         failures = []
         try:
             module.parse_read_graph(f"broken: [{marker}\n".encode())
         except Exception as exc:  # noqa: BLE001
             failures.append(exc)
+        self.assertIn(marker, str(failures[0].__cause__))  # 阳性对照：底层异常确实带源文本
         failures.append(KeyError(marker))
         failures.append(module.ProjectCtlError(f"cannot read {marker}"))
-        for failure in failures:
-            stdout, stderr = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
-                error = module.read_failure(failure)
-            self.assertNotIn(marker, str(error))
-            self.assertEqual(stdout.getvalue(), "")
-            self.assertEqual(stderr.getvalue(), "")
-        # 变异对照：恢复 attempt 6 的「原始异常写 stderr」，同一断言抓到源文本。
-        os.environ[READ_DEBUG_ENV] = "1"
-        try:
-            stderr = io.StringIO()
-            with contextlib.redirect_stderr(stderr):
-                module.read_failure(failures[0])
-            self.assertIn(marker, stderr.getvalue())
-        finally:
+        for extra in READ_ERROR_ENVS:
             os.environ.pop(READ_DEBUG_ENV, None)
+            os.environ.update(extra)
+            for failure in failures:
+                with self.subTest(env=extra, failure=type(failure).__name__):
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        error = module.read_failure(failure)
+                    self.assertNotIn(marker, str(error))
+                    self.assertEqual(stdout.getvalue(), "")
+                    self.assertEqual(stderr.getvalue(), "")
+        os.environ.pop(READ_DEBUG_ENV, None)
+        # 结构检查：读取路径里不再读取任何调试环境变量。
+        source = PROJECTCTL.read_text(encoding="utf-8")
+        self.assertNotIn(READ_DEBUG_ENV, source)
+        self.assertNotIn("read_debug_enabled", source)
+
+    def test_mutation_control_raw_exception_to_stderr_is_caught(self) -> None:
+        """变异对照：把 read_failure 换回 attempt 6/7 调试分支的「原始异常写 stderr」，
+        经 main 的同一零命中断言立刻抓到源文本。"""
+        import contextlib
+        import io
+
+        marker = self.LEAK_MARKER
+        self._init()
+        graph_path = self.root / "work-graph.yaml"
+        graph_path.write_text(
+            graph_path.read_text(encoding="utf-8") + f"\nbroken: [{marker}\n", encoding="utf-8"
+        )
+
+        def run(module) -> str:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            previous = sys.argv
+            sys.argv = ["projectctl.py", "--project", str(self.root), "--format", "json",
+                        "read-project"]
+            try:
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(module.main(), 1)
+            finally:
+                sys.argv = previous
+            return stdout.getvalue() + stderr.getvalue()
+
+        self.assertNotIn(marker, run(self._module("projectctl_raw_stderr_baseline")))
+        module = self._module("projectctl_mut_raw_stderr")
+        original = module.read_failure
+
+        def leaky(exc):
+            cause = exc.__cause__ or exc
+            print(f"projectctl read debug: {cause}", file=sys.stderr)
+            return original(exc)
+
+        module.read_failure = leaky
+        self.assertIn(marker, run(module))
 
     def _anchor_layout(self) -> tuple[Path, Path, Path, Path]:
         """临时合成夹具：base/anchor/project 是真项目，base/outside 是项目外目录。
