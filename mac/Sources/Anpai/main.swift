@@ -10,19 +10,24 @@ struct AnpaiApp: App {
     @State private var state: ShellState
     @State private var ringState: ShellRingState
     @State private var ringActions: ShellRingActions
-    private let rendering: Bool
+    private let screenshot: Bool
 
     init() {
-        let rendering = ProcessInfo.processInfo.environment["ANPAI_RENDER"] != nil
-        self.rendering = rendering
-        let defaults = rendering ? UserDefaults(suiteName: "Anpai.Render")! : .standard
-        if rendering { defaults.removePersistentDomain(forName: "Anpai.Render") }
+        let environment = ProcessInfo.processInfo.environment
+        let rendering = environment["ANPAI_RENDER"] != nil
+        let liveRendering = environment["ANPAI_RENDER_LIVE"] != nil
+        let screenshot = rendering || liveRendering
+        self.screenshot = screenshot
+        let defaults = screenshot ? UserDefaults(suiteName: "Anpai.Render")! : .standard
+        if screenshot { defaults.removePersistentDomain(forName: "Anpai.Render") }
         let preferences = ShellPreferences(defaults: defaults)
         let state = ShellState(preferences: preferences)
         let ringState = ShellRingState(numbers: preferences.quotaNumbers)
         _preferences = State(initialValue: preferences)
-        _store = State(initialValue: rendering ? ProjectStore(snapshot: .fixture) : ProjectStore(client: ReadServiceClient.local()))
-        _quota = State(initialValue: rendering ? SyntheticQuotaModel() : LiveQuotaModel())
+        // Offscreen fixtures never touch the read service; live rendering goes through it.
+        let projectStore = rendering ? ProjectStore(snapshot: .fixture) : ProjectStore(client: ReadServiceClient.local())
+        _store = State(initialValue: projectStore)
+        _quota = State(initialValue: screenshot ? SyntheticQuotaModel() : LiveQuotaModel())
         _state = State(initialValue: state)
         _ringState = State(initialValue: ringState)
         _ringActions = State(initialValue: ShellRingActions(state: ringState, preferences: preferences) {
@@ -36,7 +41,7 @@ struct AnpaiApp: App {
                       ringState: ringState, ringActions: ringActions)
                 .frame(minWidth: 1100, minHeight: 700)
                 .task {
-                    if rendering {
+                    if screenshot {
                         if await Renderer.runIfAsked(store: store, quota: quota, preferences: preferences,
                                                      state: state, ringState: ringState, ringActions: ringActions) {
                             exit(0)

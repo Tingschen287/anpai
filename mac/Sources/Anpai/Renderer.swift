@@ -7,6 +7,25 @@ import SwiftUI
 enum Renderer {
     static func runIfAsked(store: ProjectStore, quota: any QuotaDataSource, preferences: ShellPreferences,
                            state: ShellState, ringState: ShellRingState, ringActions: ShellRingActions) async -> Bool {
+        if let folder = ProcessInfo.processInfo.environment["ANPAI_RENDER_LIVE"] {
+            let base = URL(fileURLWithPath: folder)
+            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+            preferences.appearance = .light
+            preferences.contextVisible = true
+            state.showsBoard = false
+            state.showsSettings = false
+            ringState.hover = nil
+            ringState.open = nil
+            await store.refresh()
+            let nodes = store.snapshot?.nodes.count ?? -1
+            let revision = store.snapshot?.graphRevision ?? -1
+            print("live read: error=\(store.errorCode ?? "none") nodes=\(nodes) graphRevision=\(revision)")
+            await snap(width: 1440, height: 900, dark: false,
+                       to: base.appendingPathComponent("live-read-service-1440.png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
+            return true
+        }
         guard let folder = ProcessInfo.processInfo.environment["ANPAI_RENDER"] else { return false }
         let base = URL(fileURLWithPath: folder)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)

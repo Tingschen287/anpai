@@ -34,10 +34,23 @@ swift test -Xswiftc -F -Xswiftc "$F" \
   -Xlinker -F -Xlinker "$F" -Xlinker -rpath -Xlinker "$F"
 ```
 
+测试用 Swift Testing（本机没有 XCTest 可跑）。除布局、偏好、额度交互、对比度外，
+`SourceBoundaryTests` 会扫描 `Sources/`：不许出现网络 API、钥匙串、项目事实文件名。
+
 离屏截图不读项目服务或真实额度，使用 n078 自带的合成额度夹具：
 
 ```bash
 ANPAI_RENDER=/tmp/anpai-shots .build/debug/Anpai
 ```
 
-输出 1440×900、2000×1100 的浅色/深色外壳，以及悬停、卡片、完整看板与设置截图。正常启动永远不启用这套合成夹具。
+输出 1440×900、2000×1100 的浅色/深色外壳，1440 手动开上下文栏的四栏图、主题色（橙）
+生效图、悬停、卡片、完整看板与设置（浅色深色）。正常启动永远不启用这套合成夹具。
+
+要多验证一次真实读取链路，先启动上面的读取服务，再：
+
+```bash
+ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
+```
+
+它经 socket 读一次项目和节点，打印 `live read: error=... nodes=... graphRevision=...`，
+画出 `live-read-service-1440.png` 后退出。服务没起时会打印 `error=service_unavailable`。
