@@ -184,6 +184,7 @@ python3 .../projectctl.py --project . amend <node_id> --actor planner \
 ```bash
 python3 .../projectctl.py --project . --format json read-project
 python3 .../projectctl.py --project . --format json read-node <node_id>
+python3 .../projectctl.py --project . --format json read-node-directory
 python3 .../projectctl.py --project . --format json read-events --limit 50
 python3 .../projectctl.py --project . --format json read-events --cursor <event_id> --limit 50
 python3 .../projectctl.py --project . --format json read-file <project_relative_path>
@@ -216,6 +217,15 @@ python3 .../projectctl.py --project . --format json read-file <project_relative_
   `loop_log_before`、提交、评审结论（`review.json` 内嵌哈希、账本 `review_sha256` 与实际
   内容一致时 `record.verified=true` 并给 `decision` 与 blocker 摘要）、证据清单、当前 loop
   日志元数据、节点预算。历史合同无法从当前 Graph 确认时 `text_available=false`，摘要为 null。
+- `read-node-directory`：完整节点目录，Graph 里每个节点一条、按 Graph 顺序，含从未有事件的
+  节点，`node_count` 等于 Graph 节点数（不分页、不截断；节点表缺 id 或 id 重复返回
+  `graph_invalid`）。每条：`id`、`code`（id 的最短唯一前缀段，如 `n081`）、`short_name`
+  （Graph 的 `name` 字段，与项目简称同一条格式规则，不合规为 null）、`title_digest`、
+  `status`、`attempt_count`、`latest_attempt`、`latest_executor`（最近一次开工的 actor
+  id/model/role/route_class）、`last_event`（最近一条事件的 id、类型、时间）；没有事件的
+  节点后三项为 null。界面列表用它取全集，再用 `read-events --cursor <event_cursor>` 增量更新。
+  单独一个命令而不是给 `read-project` 加字段：`read-project` 是定长摘要、被高频轮询，
+  目录随节点数增长，分开后既有字段与响应大小都不变。
 - `read-events`：尾部分页（`--before`）与游标增量（`--cursor`，下次用 `page.next_cursor`）。
   读取前校验事件哈希链；投影后的事件不能用来重算 `event_sha256`。
 - `read-file`：项目内单个普通文件的元数据与 `references`（引用它的事件、节点、attempt 与身份：
