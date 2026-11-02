@@ -233,9 +233,9 @@ python3 .../projectctl.py --project . --format json read-file <project_relative_
 **错误是固定错误码，stdout 与 stderr 都是。** 读取命令失败时 JSON 为
 `{"ok": false, "error": "<code>: <固定说明>"}`（`--format text` 时 stderr 只有
 `ERROR: <code>: <固定说明>` 一行），说明里最多附行号与本模块常量里的字段名，不含任何输入或
-来源文本。原始异常默认丢弃，任何通道都不出现；参数解析错误（argparse 原本会回显参数）也换成
-`argument_invalid`，退出码 2。需要调试时显式设置 `PROJECTCTL_READ_DEBUG=1`，原始细节才写到
-本机 stderr；其他取值或不设置都视为关闭。
+来源文本。原始异常在任何运行模式下都丢弃，任何通道都不出现，没有调试开关；参数解析错误
+（argparse 原本会回显参数）也换成 `argument_invalid`，退出码 2。排查读取失败时，用错误码与
+附带的行号、字段名，再在本机自己打开对应文件查看。
 错误码：`project_unresolved`、`project_root_unsafe`、`graph_unreadable`、`graph_invalid`、`graph_changed_retry`、
 `ledger_unreadable`、`ledger_invalid`、`ledger_chain_invalid`、`history_invalid`、
 `readme_unreadable`、`frontmatter_invalid`、`node_not_found`、`cursor_not_found`、
