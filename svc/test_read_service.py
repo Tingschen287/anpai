@@ -325,6 +325,24 @@ class DispatchEffortReadTests(unittest.TestCase):
                     "argv": ["kimi", "-p", "{prompt}"],
                     "prefix": "PREFIX_SECRET_SHOULD_NOT_LEAK",
                 },
+                "haiku": {
+                    "model": "claude-haiku-4-5",
+                    "tier": "economy",
+                    "argv": ["claude", "-p", "{prompt}"],
+                    "reasoning": {"default": "更高", "min": "低", "max": "最高"},
+                },
+                "opus46": {
+                    "model": "claude-opus-4-6",
+                    "tier": "balanced",
+                    "argv": ["claude", "-p", "{prompt}"],
+                    "reasoning": {"default": "高", "min": "低", "max": "最高"},
+                },
+                "unknown-model": {
+                    "model": "claude-not-listed",
+                    "tier": "economy",
+                    "argv": ["claude", "-p", "{prompt}"],
+                    "reasoning": {"default": "中", "min": "低", "max": "高"},
+                },
             }
         }
         self.routing = self.root / "routing.json"
@@ -345,6 +363,32 @@ class DispatchEffortReadTests(unittest.TestCase):
                 },
                 "grok": {"open": False, "label": "Grok", "note": "不开放"},
                 "kimi": {"open": False, "label": "Kimi Code", "note": "不支持"},
+                "claude": {
+                    "open": True,
+                    "label": "Claude Code",
+                    "argv": {
+                        "低": ["--effort", "low"],
+                        "中": ["--effort", "medium"],
+                        "高": ["--effort", "high"],
+                        "更高": ["--effort", "xhigh"],
+                        "最高": ["--effort", "max"],
+                    },
+                },
+            },
+            "models": {
+                "sources": [
+                    {
+                        "family": "claude",
+                        "version": "model-config.md 存档 2026-10-27，sha256 dc68a8ca89a4824b",
+                        "ref": "4.eval/results/n070_dispatch_capability_design/research/raw/claude/model-config.md",
+                        "rule": "表里没列出的模型不支持 effort",
+                    }
+                ],
+                "entries": {
+                    "gpt-6.1-sol": ["低", "中", "高", "更高", "最高"],
+                    "claude-haiku-4-5": [],
+                    "claude-opus-4-6": ["低", "中", "高", "最高"],
+                },
             },
         }
         self.catalog = self.root / "effort_catalog.json"
@@ -402,7 +446,33 @@ class DispatchEffortReadTests(unittest.TestCase):
         kimi = next(item for item in response["result"]["executors"] if item["name"] == "kimi-k3.1-pro")
         self.assertFalse(kimi["adjustable"])
         self.assertEqual(kimi["values"], [])
+        haiku = next(item for item in response["result"]["executors"] if item["name"] == "haiku")
+        self.assertEqual(haiku["model_values"], [])
+        self.assertEqual(haiku["values"], [])
+        self.assertFalse(haiku["adjustable"])
+        self.assertNotIn("更高", haiku["values"])
+        opus46 = next(item for item in response["result"]["executors"] if item["name"] == "opus46")
+        self.assertEqual(opus46["values"], ["低", "中", "高", "最高"])
+        self.assertNotIn("更高", opus46["values"])
+        self.assertTrue(opus46["adjustable"])
+        unknown = next(item for item in response["result"]["executors"] if item["name"] == "unknown-model")
+        self.assertIsNone(unknown["model_values"])
+        self.assertEqual(unknown["values"], [])
+        self.assertFalse(unknown["adjustable"])
+        source = response["result"]["model_support"]["sources"][0]
+        self.assertIn("2026-10-27", source["version"])
+        self.assertIn("model-config.md", source["ref"])
+        self.assertEqual(response["result"]["model_support"]["entries"]["claude-haiku-4-5"], [])
         self.assertFalse(self.log.exists())
+
+    def test_catalog_without_model_table_is_invalid(self) -> None:
+        catalog = json.loads(self.catalog.read_text(encoding="utf-8"))
+        catalog.pop("models")
+        bare = self.root / "bare-catalog.json"
+        bare.write_text(json.dumps(catalog), encoding="utf-8")
+        with self.assertRaises(ReadServiceError) as caught:
+            read_service.dispatch_effort_view(str(self.state), str(self.routing), str(bare), 10)
+        self.assertEqual(caught.exception.code, "dispatch_invalid")
 
     def test_request_cannot_choose_a_path(self) -> None:
         response = self.request({"op": "dispatch_effort", "path": str(self.root / "other.json")})

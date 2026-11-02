@@ -138,6 +138,7 @@ python3.12 svc/read_service.py serve \
 
 返回各 CLI 的取值表（没开放的 `open: false`、`values: []`）、各执行者能不能调以及允许范围，
 还有账本里每次派工的思考程度、相对默认值的调整（up/down/none）、能力档和有效消耗档。
+执行者的 `values` 是定义范围和 `effort_catalog.json` 里模型支持表的交集。未知模型、或不支持思考程度的模型（如 `claude-haiku-4-5`）`values` 为空。响应里的 `model_support.sources` 带来源版本。派工用的是同一份表。
 调整原因只给 `{chars, sha256}`，原文不进 socket。不返回 argv 里的其它参数、前缀或产物路径。
 
 ## 测试

@@ -376,6 +376,43 @@ def _effort_or_none(value: Any) -> str | None:
     return None
 
 
+def _model_table(catalog: dict[str, Any]) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    """模型支持表。未登记是未知，空列表是不支持。与 dispatch 共用 effort_catalog.json 的 models。"""
+    models = catalog.get("models")
+    if not isinstance(models, dict):
+        raise ReadServiceError("dispatch_invalid")
+    sources = models.get("sources")
+    entries = models.get("entries")
+    if not isinstance(sources, list) or not sources or not isinstance(entries, dict):
+        raise ReadServiceError("dispatch_invalid")
+    clean_sources: list[dict[str, str]] = []
+    for source in sources:
+        if not isinstance(source, dict):
+            raise ReadServiceError("dispatch_invalid")
+        version = source.get("version")
+        ref = source.get("ref")
+        if not isinstance(version, str) or not version or not isinstance(ref, str) or not ref:
+            raise ReadServiceError("dispatch_invalid")
+        item = {"version": version, "ref": ref}
+        family = source.get("family")
+        rule = source.get("rule")
+        if isinstance(family, str):
+            item["family"] = family
+        if isinstance(rule, str):
+            item["rule"] = rule
+        clean_sources.append(item)
+    clean_entries: dict[str, list[str]] = {}
+    for model, levels in entries.items():
+        if not isinstance(model, str) or not model or not isinstance(levels, list):
+            raise ReadServiceError("dispatch_invalid")
+        if any(not isinstance(level, str) or level not in DISPATCH_EFFORT_VALUES for level in levels):
+            raise ReadServiceError("dispatch_invalid")
+        if len(levels) != len(set(levels)):
+            raise ReadServiceError("dispatch_invalid")
+        clean_entries[model] = list(levels)
+    return clean_sources, clean_entries
+
+
 def dispatch_effort_view(state_dir: str, routing_path: str, catalog_path: str, limit: int) -> dict[str, Any]:
     if os.path.islink(state_dir) or not os.path.isdir(state_dir):
         raise ReadServiceError("dispatch_unsafe")
@@ -387,6 +424,7 @@ def dispatch_effort_view(state_dir: str, routing_path: str, catalog_path: str, l
     families = catalog.get("families")
     if values != list(DISPATCH_EFFORT_VALUES) or not isinstance(families, dict):
         raise ReadServiceError("dispatch_invalid")
+    model_sources, model_entries = _model_table(catalog)
     rank = {value: index for index, value in enumerate(DISPATCH_EFFORT_VALUES)}
     tables: dict[str, Any] = {}
     for name, fam in families.items():
@@ -418,9 +456,17 @@ def dispatch_effort_view(state_dir: str, routing_path: str, catalog_path: str, l
         low = _effort_or_none(block.get("min")) if block else None
         high = _effort_or_none(block.get("max")) if block else None
         definition_invalid = bool(block) and (default is None or low is None or high is None or rank[low] > rank[high] or not rank[low] <= rank[default] <= rank[high])
-        adjustable = opened and block is not None and not definition_invalid
-        allowed = [value for value in DISPATCH_EFFORT_VALUES if adjustable and rank[low] <= rank[value] <= rank[high]]
         model = spec.get("model") if isinstance(spec.get("model"), str) else ""
+        support = model_entries[model] if model in model_entries else None
+        model_supports = support is not None and len(support) > 0
+        adjustable = opened and block is not None and not definition_invalid and model_supports
+        allowed = [
+            value for value in DISPATCH_EFFORT_VALUES
+            if adjustable and rank[low] <= rank[value] <= rank[high] and value in support
+        ]
+        if adjustable and (default not in allowed or not allowed):
+            adjustable = False
+            allowed = []
         tier = spec.get("tier") if spec.get("tier") in {"frontier", "balanced", "economy"} else ""
         executors_out.append({
             "name": name,
@@ -433,6 +479,7 @@ def dispatch_effort_view(state_dir: str, routing_path: str, catalog_path: str, l
             "default": default if adjustable else None,
             "min": low if adjustable else None,
             "max": high if adjustable else None,
+            "model_values": None if support is None else list(support),
             "values": allowed,
         })
     ledger_path = os.path.join(state_dir, "ledger.tsv")
@@ -467,7 +514,12 @@ def dispatch_effort_view(state_dir: str, routing_path: str, catalog_path: str, l
                         "sha256": hashlib.sha256(reason.encode("utf-8")).hexdigest(),
                     },
                 })
-    return {"value_tables": tables, "executors": executors_out, "runs": runs}
+    return {
+        "value_tables": tables,
+        "model_support": {"sources": model_sources, "entries": model_entries},
+        "executors": executors_out,
+        "runs": runs,
+    }
 
 
 def serve(socket_path: str, projectctl: str, inbox_path: str | None = None,
