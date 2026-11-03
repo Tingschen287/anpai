@@ -5,6 +5,9 @@ import Observation
 import Providers
 import Quotas
 
+/// 内嵌的量模块驱动的外壳额度数据源：取数、账号归属、历史全部经量包
+/// （LiangKit）的 provider 走，与量 App 同一条代码路径。快照落盘与冷启动
+/// 恢复经 `LiangKeptQuotas`（同一归属键规则）。
 @MainActor
 @Observable
 public final class LiveQuotaModel: QuotaDataSource {
@@ -19,34 +22,30 @@ public final class LiveQuotaModel: QuotaDataSource {
     private static let archive = ["claude-code-3p"]
     private static let usageOnly: Set = ["opencode-go"]
     private let providers: [String: Provider]
-    private let snapshots: any QuotaSnapshotReading
+    private let kept: LiangKeptQuotas
     private var refreshing: Task<Void, Never>?
 
     public init(builder: ProviderBuilding = LiangProviderBuilder(),
-                snapshots: any QuotaSnapshotReading = LiangQuotaSnapshots()) {
+                kept: LiangKeptQuotas = LiangKeptQuotas()) {
+        self.kept = kept
         let wanted = Self.personal + Self.company + [Self.openCodePlan] + Self.archive
         var made: [String: Provider] = [:]
         for id in wanted {
-            // `nil` means the boundary refused the definition. It is not built
-            // and never refreshed. Its ring still shows, from the snapshot
-            // file or as unknown.
             if let provider = builder.make(id) { made[id] = provider }
         }
         providers = made
-        self.snapshots = snapshots
-        rows = wanted.map { id in
+        rows = kept.restoring(wanted.map { id in
             var row = QuotaRow(id: id)
             if Self.usageOnly.contains(id) {
                 row.isUsageOnly = true
                 row.colorsByModel = true
             }
             return row
-        }
-        applySnapshots()
+        }, ownerships: Self.ownerships(of: made))
     }
 
     /// Personal rings, including a source with no figures yet. That one draws
-    /// as unavailable. Hiding it was the missing entry (R1b).
+    /// as unavailable.
     public var shownPersonal: [QuotaRow] { rows.filter { Self.personal.contains($0.id) } }
     public var showsCompany: Bool { !companyRows.isEmpty }
     public var companyRows: [QuotaRow] { rows.filter { Self.company.contains($0.id) } }
@@ -93,7 +92,8 @@ public final class LiveQuotaModel: QuotaDataSource {
         }
         let hover = quota.map { "\(title) \(Int($0.percentRemaining.rounded()))%" } ?? "套餐未知"
         return QuotaPlan(title: title, quota: quota, unknown: "套餐未知", hover: hover, spent: spent,
-                         isStale: row?.isStale ?? false, capturedAt: row?.snapshot?.capturedAt)
+                         isStale: row?.isStale ?? false, capturedAt: row?.snapshot?.capturedAt,
+                         staleness: row?.staleness)
     }
 
     private func load() async {
@@ -101,47 +101,58 @@ public final class LiveQuotaModel: QuotaDataSource {
         isRefreshing = true
         defer { isRefreshing = false }
         let year = wantsYear
-        applySnapshots()
-        // Only providers the boundary allowed are in `providers`. The rest
-        // keep the snapshot applied above, or stay unknown.
-        let reads = providers.map { id, provider in
-            Task { @MainActor in await Self.read(provider, id: id, year: year) }
+        let reads = (Self.personal + Self.company + [Self.openCodePlan] + Self.archive).compactMap { id in
+            providers[id].map { provider in Task { @MainActor in await Self.read(provider, id: id, year: year) } }
         }
         for read in reads {
-            var row = await read.value
-            if let index = rows.firstIndex(where: { $0.id == row.id }) {
-                if row.snapshot == nil, let kept = rows[index].snapshot {
-                    let reason: QuotaRefreshFailure = row.error?.contains("rateLimited") == true ? .rateLimited : .other
-                    row.snapshot = kept
-                    row.available = true
-                    row.staleness = rows[index].staleness ?? QuotaStaleness(reason: reason, lastSuccessAt: kept.capturedAt)
-                    row.error = nil
-                    row.needsSignIn = false
-                }
-                rows[index] = row
-            }
+            let result = await read.value
+            // 归属在取数之后读：成功按实际回答的来源定键，失败只在本轮确认
+            // 过的键里找退路（量的规则，AppModel 同款）。
+            let provider = providers[result.row.id]
+            let ownership = provider.map { Self.ownership(of: $0, answeredBy: result.answeredBy) } ?? ""
+            let held = provider.map(Self.ownerships(of:)) ?? []
+            let row = kept.merging(result.row, failure: result.failure, sourceUnavailable: result.sourceUnavailable,
+                                   ownership: ownership, ownerships: held)
+            if let index = rows.firstIndex(where: { $0.id == row.id }) { rows[index] = row }
         }
         lastRefresh = Date()
+        for provider in providers.values { provider.closeCredentialRound() }
     }
 
-    private static func read(_ provider: Provider, id: String, year: Bool) async -> QuotaRow {
+    private struct ReadResult {
+        var row: QuotaRow
+        var failure: Error?
+        var sourceUnavailable = false
+        var answeredBy: String?
+    }
+
+    private static func read(_ provider: Provider, id: String, year: Bool) async -> ReadResult {
         var row = QuotaRow(id: id)
         row.isUsageOnly = usageOnly.contains(id)
         row.colorsByModel = id == "opencode-go"
+        var failure: Error?
+        var sourceUnavailable = false
+        var answeredBy: String?
         let account = provider.defaultAccount
-        if !usageOnly.contains(id), !archive.contains(id), await provider.isAvailable(account) {
-            row.available = true
-            do {
-                row.snapshot = try await provider.refresh(account, .background)
-            } catch {
-                row.error = String(describing: error)
-                row.needsSignIn = row.error?.contains("authenticationRequired") == true
+        if !usageOnly.contains(id), !archive.contains(id) {
+            if await provider.isAvailable(account) {
+                row.available = true
+                do {
+                    row.snapshot = try await provider.refresh(account, .background)
+                    answeredBy = account.answeredBy
+                } catch {
+                    failure = error
+                    row.error = String(describing: error)
+                    row.needsSignIn = row.error?.contains("authenticationRequired") == true
+                }
+            } else {
+                sourceUnavailable = true
             }
         }
         if let history = provider.usageHistory {
             await history.read()
-            if let failure = history.readError {
-                if row.error == nil { row.error = failure }
+            if let readFailure = history.readError {
+                if row.error == nil { row.error = readFailure }
                 row.available = true
             } else {
                 if let today = history.report?.today { row.today = increment(today) }
@@ -154,27 +165,66 @@ public final class LiveQuotaModel: QuotaDataSource {
                 if !row.available { row.available = row.today != nil || row.days.contains { !$0.isEmpty } }
             }
         }
-        return row
+        return ReadResult(row: row, failure: failure, sourceUnavailable: sourceUnavailable, answeredBy: answeredBy)
     }
 
-    /// Fills rows from the snapshot file. A source with no keep stays
-    /// unavailable (the ring is still listed). OpenCode has no keep of its
-    /// own; its ring shows when the company plan keep is present.
-    private func applySnapshots() {
-        let kept = snapshots.load()
-        for index in rows.indices {
-            guard let item = kept[rows[index].id] else { continue }
-            rows[index].snapshot = item.snapshot
-            rows[index].available = true
-            rows[index].staleness = item.staleness
-            rows[index].error = nil
-            rows[index].needsSignIn = false
+    // MARK: - 归属（量的规则，AppModel 同款，全部调量包公开类型）
+
+    /// 每个来源当前可能属于谁：登录文件的账号，或本轮确认过的每把 key 的
+    /// 指纹，或本机账户目录。
+    static func ownerships(of providers: [String: Provider]) -> [String: [String]] {
+        var owners: [String: [String]] = [:]
+        for (id, provider) in providers {
+            owners[id] = ownerships(of: provider)
         }
-        if rows.first(where: { $0.id == Self.openCodePlan })?.snapshot != nil,
-           let index = rows.firstIndex(where: { $0.id == "opencode-go" }) {
-            rows[index].available = true
-            rows[index].isUsageOnly = true
+        return owners
+    }
+
+    static func ownership(of provider: Provider, answeredBy: String? = nil) -> String? {
+        if let signedIn = provider.definition.accounts?.folder?.signedInAs {
+            let sources = provider.dataSources(for: provider.defaultAccount)
+            guard !sources.isEmpty else { return nil }
+            let id = sources.compactMap { $0.value(of: signedIn.id) }.first ?? ""
+            guard !id.isEmpty else { return nil }
+            let email = sources.compactMap { $0.value(of: signedIn.email) }.first ?? ""
+            return id + "|" + email
         }
+        let sources = provider.dataSources(for: provider.defaultAccount)
+        if let answeredBy, let answered = sources.first(where: { $0.kind == answeredBy }) {
+            return attribution(of: answered, providerId: provider.id)
+        }
+        var kind: String? = provider.configuration.activeKind
+        var seen: Set<String> = []
+        var attribution: String?
+        while let current = kind, seen.insert(current).inserted,
+              let source = sources.first(where: { $0.kind == current }) {
+            if let owner = Self.attribution(of: source, providerId: provider.id) {
+                attribution = owner
+            }
+            kind = source.definition.fallback?.to
+        }
+        return attribution
+    }
+
+    static func ownerships(of provider: Provider) -> [String] {
+        if provider.definition.accounts?.folder?.signedInAs != nil {
+            if let owner = ownership(of: provider) { return [owner] }
+            return []
+        }
+        let sources = provider.dataSources(for: provider.defaultAccount)
+        var owners: [String] = []
+        for source in sources.sorted(by: { $0.kind == provider.configuration.activeKind && $1.kind != provider.configuration.activeKind }) {
+            guard let owner = attribution(of: source, providerId: provider.id), !owners.contains(owner) else { continue }
+            owners.append(owner)
+        }
+        return owners
+    }
+
+    private static func attribution(of source: DataSource, providerId: String) -> String? {
+        guard source.needsCredential else {
+            return AttributionFingerprint.of("local:" + providerId + ":" + NSUserName())
+        }
+        return source.tokenFingerprint
     }
 
     private static func increment(_ day: DailyUsageStat) -> Int {
