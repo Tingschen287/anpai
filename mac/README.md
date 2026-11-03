@@ -35,7 +35,8 @@ python3.12 svc/read_service.py serve \
 
 ```bash
 F=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
-swift test -Xswiftc -F -Xswiftc "$F" \
+swift test --disable-automatic-resolution --disable-keychain --disable-netrc --disable-prefetching \
+  -Xswiftc -F -Xswiftc "$F" \
   -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
   -Xlinker -F -Xlinker "$F" -Xlinker -rpath -Xlinker "$F"
 ```
