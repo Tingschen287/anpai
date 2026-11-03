@@ -292,5 +292,227 @@ print(json.dumps({'ok': True, 'result': {'argv': sys.argv[1:]}}))
             ProjectCtlClient(str(self.root / "missing.py"))
 
 
+class DispatchEffortReadTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.projectctl = self.root / "fake_projectctl.py"
+        self.projectctl.write_text("import json,sys\nprint(json.dumps({'ok': True, 'result': {}}))\n", encoding="utf-8")
+        self.log = self.root / "calls.jsonl"
+        self.state = self.root / "state"
+        self.state.mkdir()
+        reason = "REASON_MARKER_n076_9f3a 要逐小时推演"
+        self.reason = reason
+        (self.state / "ledger.tsv").write_text(
+            "ts\trole\texecutor\tmodel\tstatus\texit\tseconds\tinput_tokens\toutput_tokens\tout_dir\t"
+            "effort\teffort_default\teffort_adjustment\teffort_reason\teffective_tier\tcapability_tier\n"
+            "2026-11-02T00:00:00+00:00\treview\tcodex-review\tgpt-6.1-sol\tok\t0\t3\t\t\t"
+            "/secret/out-dir\t最高\t中\tup\t" + reason + "\tfrontier\tbalanced\n",
+            encoding="utf-8",
+        )
+        (self.state / "prefix-secret.txt").write_text("PREFIX_SECRET_SHOULD_NOT_LEAK", encoding="utf-8")
+        routing = {
+            "executors": {
+                "codex-review": {
+                    "model": "gpt-6.1-sol",
+                    "tier": "balanced",
+                    "prefix": "PREFIX_SECRET_SHOULD_NOT_LEAK",
+                    "argv": ["codex", "exec", "{prompt}"],
+                    "reasoning": {"default": "中", "min": "低", "max": "最高"},
+                },
+                "kimi-k3.1-pro": {
+                    "model": "kimi-code/k3.1-pro",
+                    "argv": ["kimi", "-p", "{prompt}"],
+                    "prefix": "PREFIX_SECRET_SHOULD_NOT_LEAK",
+                },
+                "haiku": {
+                    "model": "claude-haiku-4-5",
+                    "tier": "economy",
+                    "argv": ["claude", "-p", "{prompt}"],
+                    "reasoning": {"default": "更高", "min": "低", "max": "最高"},
+                },
+                "opus46": {
+                    "model": "claude-opus-4-6",
+                    "tier": "balanced",
+                    "argv": ["claude", "-p", "{prompt}"],
+                    "reasoning": {"default": "高", "min": "低", "max": "最高"},
+                },
+                "unknown-model": {
+                    "model": "claude-not-listed",
+                    "tier": "economy",
+                    "argv": ["claude", "-p", "{prompt}"],
+                    "reasoning": {"default": "中", "min": "低", "max": "高"},
+                },
+            }
+        }
+        self.routing = self.root / "routing.json"
+        self.routing.write_text(json.dumps(routing), encoding="utf-8")
+        catalog = {
+            "values": ["低", "中", "高", "更高", "最高"],
+            "families": {
+                "codex": {
+                    "open": True,
+                    "label": "Codex",
+                    "argv": {
+                        "低": ["--config", "model_reasoning_effort=low"],
+                        "中": ["--config", "model_reasoning_effort=medium"],
+                        "高": ["--config", "model_reasoning_effort=high"],
+                        "更高": ["--config", "model_reasoning_effort=xhigh"],
+                        "最高": ["--config", "model_reasoning_effort=max"],
+                    },
+                },
+                "grok": {"open": False, "label": "Grok", "note": "不开放"},
+                "kimi": {"open": False, "label": "Kimi Code", "note": "不支持"},
+                "claude": {
+                    "open": True,
+                    "label": "Claude Code",
+                    "argv": {
+                        "低": ["--effort", "low"],
+                        "中": ["--effort", "medium"],
+                        "高": ["--effort", "high"],
+                        "更高": ["--effort", "xhigh"],
+                        "最高": ["--effort", "max"],
+                    },
+                },
+            },
+            "models": {
+                "sources": [
+                    {
+                        "family": "claude",
+                        "version": "model-config.md 存档 2026-10-27，sha256 dc68a8ca89a4824b",
+                        "ref": "4.eval/results/n070_dispatch_capability_design/research/raw/claude/model-config.md",
+                        "rule": "表里没列出的模型不支持 effort",
+                    }
+                ],
+                "entries": {
+                    "gpt-6.1-sol": ["低", "中", "高", "更高", "最高"],
+                    "claude-haiku-4-5": [],
+                    "claude-opus-4-6": ["低", "中", "高", "最高"],
+                },
+            },
+        }
+        self.catalog = self.root / "effort_catalog.json"
+        self.catalog.write_text(json.dumps(catalog), encoding="utf-8")
+        self.socket_path = self.root / "read.sock"
+        self.server = ReadServer(
+            str(self.socket_path),
+            ProjectCtlClient(str(self.projectctl), timeout=5),
+            dispatch_state=str(self.state),
+            dispatch_routing=str(self.routing),
+            dispatch_catalog=str(self.catalog),
+        )
+        os.chmod(self.socket_path, 0o600)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.temporary.cleanup()
+
+    def request(self, value: dict) -> dict:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+            connection.settimeout(5)
+            connection.connect(str(self.socket_path))
+            connection.sendall(json.dumps(value).encode("utf-8") + b"\n")
+            return json.loads(connection.makefile("rb").readline())
+
+    def test_returns_effort_fields_and_hides_reason_text(self) -> None:
+        response = self.request({"op": "dispatch_effort", "limit": 10})
+        self.assertTrue(response["ok"])
+        body = json.dumps(response, ensure_ascii=False)
+        self.assertNotIn(self.reason, body)
+        self.assertNotIn("PREFIX_SECRET_SHOULD_NOT_LEAK", body)
+        self.assertNotIn("/secret/out-dir", body)
+        self.assertNotIn("projectctl", body)
+        run = response["result"]["runs"][0]
+        self.assertEqual(run["effort"], "最高")
+        self.assertEqual(run["default_effort"], "中")
+        self.assertEqual(run["adjustment"], "up")
+        self.assertEqual(run["effective_tier"], "frontier")
+        self.assertEqual(run["capability_tier"], "balanced")
+        self.assertEqual(run["reason"]["chars"], len(self.reason))
+        import hashlib
+        self.assertEqual(run["reason"]["sha256"], hashlib.sha256(self.reason.encode()).hexdigest())
+        codex = response["result"]["value_tables"]["codex"]
+        self.assertTrue(codex["open"])
+        self.assertEqual(codex["values"][-1]["argv"], ["--config", "model_reasoning_effort=max"])
+        self.assertFalse(response["result"]["value_tables"]["grok"]["open"])
+        self.assertEqual(response["result"]["value_tables"]["grok"]["values"], [])
+        review = next(item for item in response["result"]["executors"] if item["name"] == "codex-review")
+        self.assertEqual(review["values"], ["低", "中", "高", "更高", "最高"])
+        self.assertEqual(review["default"], "中")
+        kimi = next(item for item in response["result"]["executors"] if item["name"] == "kimi-k3.1-pro")
+        self.assertFalse(kimi["adjustable"])
+        self.assertEqual(kimi["values"], [])
+        haiku = next(item for item in response["result"]["executors"] if item["name"] == "haiku")
+        self.assertEqual(haiku["model_values"], [])
+        self.assertEqual(haiku["values"], [])
+        self.assertFalse(haiku["adjustable"])
+        self.assertNotIn("更高", haiku["values"])
+        opus46 = next(item for item in response["result"]["executors"] if item["name"] == "opus46")
+        self.assertEqual(opus46["values"], ["低", "中", "高", "最高"])
+        self.assertNotIn("更高", opus46["values"])
+        self.assertTrue(opus46["adjustable"])
+        unknown = next(item for item in response["result"]["executors"] if item["name"] == "unknown-model")
+        self.assertIsNone(unknown["model_values"])
+        self.assertEqual(unknown["values"], [])
+        self.assertFalse(unknown["adjustable"])
+        source = response["result"]["model_support"]["sources"][0]
+        self.assertIn("2026-10-27", source["version"])
+        self.assertIn("model-config.md", source["ref"])
+        self.assertEqual(response["result"]["model_support"]["entries"]["claude-haiku-4-5"], [])
+        self.assertFalse(self.log.exists())
+
+    def test_catalog_without_model_table_is_invalid(self) -> None:
+        catalog = json.loads(self.catalog.read_text(encoding="utf-8"))
+        catalog.pop("models")
+        bare = self.root / "bare-catalog.json"
+        bare.write_text(json.dumps(catalog), encoding="utf-8")
+        with self.assertRaises(ReadServiceError) as caught:
+            read_service.dispatch_effort_view(str(self.state), str(self.routing), str(bare), 10)
+        self.assertEqual(caught.exception.code, "dispatch_invalid")
+
+    def test_request_cannot_choose_a_path(self) -> None:
+        response = self.request({"op": "dispatch_effort", "path": str(self.root / "other.json")})
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"], "argument_invalid")
+        self.assertNotIn(str(self.root), json.dumps(response))
+
+
+class DispatchEffortUnconfiguredTests(unittest.TestCase):
+    def test_unconfigured_dispatch_effort_is_rejected(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        root = Path(temporary.name)
+        projectctl = root / "fake_projectctl.py"
+        projectctl.write_text("import json\nprint(json.dumps({'ok': True, 'result': {}}))\n", encoding="utf-8")
+        log = root / "calls.jsonl"
+        projectctl.write_text(
+            "import json,sys\nfrom pathlib import Path\n"
+            f"Path({str(log)!r}).open('a').write('called\\n')\n"
+            "print(json.dumps({'ok': True, 'result': {}}))\n",
+            encoding="utf-8",
+        )
+        socket_path = root / "read.sock"
+        server = ReadServer(str(socket_path), ProjectCtlClient(str(projectctl), timeout=5))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(5)
+                connection.connect(str(socket_path))
+                connection.sendall(b'{"op":"dispatch_effort"}\n')
+                response = json.loads(connection.makefile("rb").readline())
+            self.assertEqual(response["error"], "dispatch_not_configured")
+            self.assertNotIn("dispatch_effort", json.dumps(response))
+            self.assertFalse(log.exists())
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            temporary.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main()
