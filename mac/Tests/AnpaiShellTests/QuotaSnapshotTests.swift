@@ -1,4 +1,5 @@
 import Foundation
+import Providers
 import Testing
 @testable import AnpaiShell
 
@@ -42,7 +43,7 @@ struct QuotaSnapshotTests {
         #expect(openCode.available)
         #expect(model.plan(for: "opencode-go")?.quota?.percentRemaining == 86)
         #expect(model.showsCompany)
-        #expect(model.companyRows.allSatisfy(\.available))
+        #expect(model.companyRows.allSatisfy { $0.available })
         #expect(model.companyTightest?.percentRemaining == 23)
     }
 

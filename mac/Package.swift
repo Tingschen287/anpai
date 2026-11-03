@@ -9,7 +9,8 @@ let package = Package(
         .executable(name: "Anpai", targets: ["Anpai"]),
     ],
     dependencies: [
-        // 量 main 8a224dd（保留最后成功额度）。用本机 clone 的路径，离线可构建。
+        // 量：本机 clone，离线构建。路径上的 HEAD 是 98e62e9，其中包含
+        // 8a224dd 的「保留最后成功额度」。不改用 git URL，避免构建时再去拉仓。
         .package(path: "/Users/joy/ai/05.code/github/Tingschen287/liang"),
     ],
     targets: [

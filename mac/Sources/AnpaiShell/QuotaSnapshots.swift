@@ -29,8 +29,13 @@ public struct LiangQuotaSnapshots: QuotaSnapshotReading, Sendable {
     }
 
     /// Same path 量 uses for `quota-snapshots.json`.
+    /// `ANPAI_QUOTA_SNAPSHOT` points a render or a test at another file.
+    /// The shell still never opens a credential store.
     public static var defaultURL: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        if let path = ProcessInfo.processInfo.environment["ANPAI_QUOTA_SNAPSHOT"], !path.isEmpty {
+            return URL(fileURLWithPath: path)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent(".liang/quota-snapshots.json")
     }
 
@@ -72,13 +77,13 @@ private struct DiskKeep: Decodable {
 
     private static func tier(_ stored: String?) -> AccountTier? {
         switch stored {
-        case nil: nil
-        case "claudeMax": .claudeMax
-        case "claudePro": .claudePro
-        case "claudeApi": .claudeApi
+        case nil: return nil
+        case "claudeMax": return .claudeMax
+        case "claudePro": return .claudePro
+        case "claudeApi": return .claudeApi
         default:
             let name = stored ?? ""
-            .custom(name.hasPrefix("custom:") ? String(name.dropFirst(7)) : name)
+            return .custom(name.hasPrefix("custom:") ? String(name.dropFirst(7)) : name)
         }
     }
 }
