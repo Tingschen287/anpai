@@ -37,6 +37,22 @@ struct ReadServiceClientTests {
         #expect(snapshot.graphRevision == 184)
     }
 
+    /// R2a: the same node on a newer page and an older page. The service
+    /// returns each page oldest-first. The newer page must win status,
+    /// attempt and actor together — the old page used to stick.
+    @Test func newerPageWinsWhenTheSameNodeCrossesPages() {
+        let older = ReadServiceClient.LedgerEvent(nodeID: "n079_gui_shell", toStatus: "running", attempt: 1, actorID: "old")
+        let newer = ReadServiceClient.LedgerEvent(nodeID: "n079_gui_shell", toStatus: "accepted", attempt: 2, actorID: "new")
+        let onlyOnOlder = ReadServiceClient.LedgerEvent(nodeID: "n064_personal_area", toStatus: "planned", attempt: nil, actorID: nil)
+        // Newest window first, each page time-ascending, matching read-events.
+        let nodes = ReadServiceClient.mergeNodes(pagesNewestFirst: [[newer], [onlyOnOlder, older]])
+        let node = nodes.first { $0.id == "n079_gui_shell" }
+        #expect(node?.status == "accepted")
+        #expect(node?.attempt == 2)
+        #expect(node?.actor == "new")
+        #expect(nodes.contains { $0.id == "n064_personal_area" })
+    }
+
     @Test func readNodeTakesTheShortNameTheServiceReturns() async throws {
         let script: [(request: [String: Any], response: String)] = [
             (["op": "node", "node_id": "n080_projectctl_home"], node),

@@ -21,22 +21,7 @@ public struct ReadServiceClient: ProjectReading, Sendable {
         async let pages = readAllEvents()
         let projectResponse = try await JSONDecoder().decode(ProjectEnvelope.self, from: projectData)
         let events = try await pages
-        // The whole ledger walked back to front: every node that ever had an
-        // event appears, however long ago its last one was (R2 — a tail page
-        // alone drops quiet nodes), and status/attempt/actor for one node all
-        // come from that same walk.
-        var nodes: [NodeSummary] = []
-        var byID: [String: Int] = [:]
-        for event in events.reversed() {
-            guard let id = event.nodeID else { continue }
-            if let index = byID[id] {
-                if nodes[index].status.isEmpty, let status = event.toStatus { nodes[index].status = status }
-                continue
-            }
-            byID[id] = nodes.count
-            nodes.append(NodeSummary(id: id, status: event.toStatus ?? "", attempt: event.attempt,
-                                     actor: event.actor?.id))
-        }
+        let nodes = Self.mergeNodes(pagesNewestFirst: events)
         return ProjectSnapshot(
             project: ProjectSummary(id: projectResponse.result.project.id,
                                     name: projectResponse.result.project.shortName ?? projectResponse.result.project.id,
@@ -48,22 +33,64 @@ public struct ReadServiceClient: ProjectReading, Sendable {
         )
     }
 
-    /// Every event in the ledger: the newest tail page, then older pages by
-    /// `before` until the service says `has_more` is false (R2). The list the
-    /// context column shows is this walk's node set — events are the catalogue,
-    /// not an incremental feed.
-    private func readAllEvents() async throws -> [EventDTO] {
-        var collected: [EventDTO] = []
+    /// Every event page, newest window first. Each page stays in the service's
+    /// time order (oldest event of that page first). `mergeNodes` joins them.
+    private func readAllEvents() async throws -> [[LedgerEvent]] {
+        var pages: [[LedgerEvent]] = []
         var before: String?
         repeat {
             var call: [String: Any] = ["op": "events", "project": projectRoot, "limit": Self.page]
             if let before { call["before"] = before }
             let data = try await request(call)
             let response = try JSONDecoder().decode(EventsEnvelope.self, from: data)
-            collected.append(contentsOf: response.result.events)
+            pages.append(response.result.events.map(LedgerEvent.init))
             before = response.result.page.hasMore ? response.result.page.beforeCursor : nil
         } while before != nil
-        return collected
+        return pages
+    }
+
+    /// One ledger event reduced to the fields a node row can show.
+    struct LedgerEvent: Equatable, Sendable {
+        var nodeID: String?
+        var toStatus: String?
+        var attempt: Int?
+        var actorID: String?
+
+        fileprivate init(_ event: EventDTO) {
+            nodeID = event.nodeID
+            toStatus = event.toStatus
+            attempt = event.attempt
+            actorID = event.actor?.id
+        }
+
+        init(nodeID: String?, toStatus: String?, attempt: Int?, actorID: String?) {
+            self.nodeID = nodeID
+            self.toStatus = toStatus
+            self.attempt = attempt
+            self.actorID = actorID
+        }
+    }
+
+    /// Pages arrive newest-window first. Each page is time-ascending, the
+    /// order `read-events` returns. Appending the new page and then the old
+    /// page and reversing the whole list puts the old page's last event
+    /// ahead of the new page, so the old status, attempt and actor stick
+    /// (R2a). Join oldest page first, then walk newest-first: the first
+    /// time a node is seen is its newest event.
+    static func mergeNodes(pagesNewestFirst pages: [[LedgerEvent]]) -> [NodeSummary] {
+        let chronological = pages.reversed().flatMap { $0 }
+        var nodes: [NodeSummary] = []
+        var byID: [String: Int] = [:]
+        for event in chronological.reversed() {
+            guard let id = event.nodeID else { continue }
+            if let index = byID[id] {
+                if nodes[index].status.isEmpty, let status = event.toStatus { nodes[index].status = status }
+                continue
+            }
+            byID[id] = nodes.count
+            nodes.append(NodeSummary(id: id, status: event.toStatus ?? "", attempt: event.attempt, actor: event.actorID))
+        }
+        return nodes
     }
 
     public func readNode(id: String) async throws -> NodeSummary {
