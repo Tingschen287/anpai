@@ -1,3 +1,4 @@
+import AppKit
 import LiangUI
 import SwiftUI
 
@@ -19,8 +20,9 @@ public struct ShellView: View {
         self.ringActions = ringActions
     }
 
-    /// The hovered ring's frame, remembered between layout passes (R5).
-    @State private var hoverAnchor: CGRect?
+    /// The hover capsule is 30 points tall (`HoverLine`). Centering uses that
+    /// height so the line does not wait a second layout pass for its own size.
+    private static let hoverLineHeight: CGFloat = 30
 
     public var body: some View {
         GeometryReader { geometry in
@@ -65,33 +67,76 @@ public struct ShellView: View {
                         }
                     }
                 }
-                if !state.showsBoard, ringState.hover != nil, ringState.open == nil,
-                   let anchor = hoverAnchor {
-                    // The hover line sits beside the ring it explains (F6 §3,
-                    // R5): vertically centered on the hovered ring's slot,
-                    // clamped so a top ring's line never leaves the window.
-                    QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                        AnyView(EmptyView())
-                    }
-                    .fixedSize()
-                    .offset(x: layout.rail + 12,
-                            y: min(max(anchor.midY - 28, 12), geometry.size.height - 140) - geometry.size.height)
-                }
                 if !state.showsBoard, ringState.open != nil {
                     QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
                         AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { ringActions.toggleNumbers() })
                     }
                     .offset(x: layout.rail + 12, y: -112)
+                    // Liang draws this action inside a menu. That menu does not
+                    // open for a sent click, so the same action is a plain
+                    // button under the card only when a test asks for it.
+                    if getenv("ANPAI_UITEST").map({ String(cString: $0) == "1" }) == true {
+                        TestNumberButton(title: ringState.numbers ? "只显示圆环" : "显示数字") {
+                            ringActions.toggleNumbers()
+                        }
+                        .frame(width: 120, height: 28)
+                        .offset(x: layout.rail + 24, y: -80)
+                    }
                 }
             }
             .background(ShellPalette.background(dark))
             .foregroundStyle(ShellPalette.text(dark))
+            .overlayPreferenceValue(RingFramesKey.self) { frames in
+                GeometryReader { proxy in
+                    if !state.showsBoard, ringState.open == nil, let id = ringState.hover, let anchor = frames[id] {
+                        let rect = proxy[anchor]
+                        // Center the line on the button that was actually laid out.
+                        QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
+                            AnyView(EmptyView())
+                        }
+                        .fixedSize()
+                        .accessibilityIdentifier("hover-line")
+                        .offset(x: layout.rail + 12,
+                                y: HoverPlacement.top(midY: rect.midY,
+                                                       tipHeight: Self.hoverLineHeight,
+                                                       windowHeight: proxy.size.height))
+                    }
+                }
+                .allowsHitTesting(false)
+            }
             .sheet(isPresented: Binding(get: { state.showsSettings }, set: { state.showsSettings = $0 })) {
                 SettingsView(preferences: preferences)
             }
-            .onPreferenceChange(HoveredRingAnchor.self) { hoverAnchor = $0 }
         }
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
+    }
+}
+
+/// A plain AppKit button. SwiftUI's button stops the process when a test
+/// clicks it, so the test-only control uses this instead.
+private struct TestNumberButton: NSViewRepresentable {
+    let title: String
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.press))
+        button.bezelStyle = .rounded
+        button.setButtonType(.momentaryPushIn)
+        button.setAccessibilityIdentifier("toggle-numbers")
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        button.title = title
+        context.coordinator.action = action
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(action) }
+
+    final class Coordinator: NSObject {
+        var action: () -> Void
+        init(_ action: @escaping () -> Void) { self.action = action }
+        @objc func press() { action() }
     }
 }

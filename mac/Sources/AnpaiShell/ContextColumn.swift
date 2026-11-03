@@ -57,6 +57,8 @@ public struct ContextColumn: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(node.displayName)
+                            .accessibilityIdentifier("node-\(node.id)")
                         }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 16)

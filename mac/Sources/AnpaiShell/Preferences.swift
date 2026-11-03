@@ -27,6 +27,9 @@ public final class ShellPreferences {
     public var route: ShellRoute { didSet { saveCodable(route, "route") } }
     public var contextVisible: Bool? { didSet { saveFlag(contextVisible, "contextVisible") } }
     public var quotaNumbers: Bool { didSet { saveFlag(quotaNumbers, "quotaNumbers") } }
+    /// Where an uploaded logo is copied. The app uses its support folder.
+    /// Tests point this at a temporary directory.
+    public var logoDirectory: URL?
 
     private let defaults: UserDefaults
 
@@ -46,7 +49,7 @@ public final class ShellPreferences {
     public func importLogo(from source: URL) throws {
         let data = try Data(contentsOf: source)
         guard NSImage(data: data) != nil else { throw LogoImportError.invalidImage }
-        let folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let folder = logoDirectory ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Anpai", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = folder.appendingPathComponent("owner-logo.png")

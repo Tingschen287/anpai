@@ -108,12 +108,15 @@ enum Renderer {
         let host = NSHostingView(rootView: view.environment(\.displayScale, 2))
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         host.frame = NSRect(origin: .zero, size: size)
-        host.layoutSubtreeIfNeeded()
-        try? await Task.sleep(for: .milliseconds(450))
         let window = ScaledWindow(contentRect: host.bounds, styleMask: .borderless, backing: .buffered, defer: false)
         window.scale = 2
         window.contentView = host
+        window.setFrameOrigin(NSPoint(x: 40, y: 80))
+        window.orderFrontRegardless()
         host.frame = NSRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        // Preferences (ring frames, tip size) land on the next turn of the loop.
+        try? await Task.sleep(for: .milliseconds(350))
         host.layoutSubtreeIfNeeded()
         host.display()
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * 2), pixelsHigh: Int(size.height * 2),

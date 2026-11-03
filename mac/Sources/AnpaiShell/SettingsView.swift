@@ -3,11 +3,15 @@ import SwiftUI
 
 public struct SettingsView: View {
     let preferences: ShellPreferences
+    var chooseFile: () -> URL?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var imageFailed = false
 
-    public init(preferences: ShellPreferences) { self.preferences = preferences }
+    public init(preferences: ShellPreferences, chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
+        self.preferences = preferences
+        self.chooseFile = chooseFile
+    }
 
     public var body: some View {
         let dark = scheme == .dark
@@ -69,6 +73,7 @@ public struct SettingsView: View {
                                   ink: preferences.accent.colors(dark: dark).ink)
                     }
                     SmallIconButton("square.and.arrow.up", help: "上传图片") { chooseImage() }
+                        .accessibilityIdentifier("upload-logo")
                 }
                 if imageFailed {
                     Text("图片读取失败").font(.system(size: 12)).foregroundStyle(ShellPalette.blocked)
@@ -96,16 +101,21 @@ public struct SettingsView: View {
     }
 
     private func chooseImage() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = chooseFile() else { return }
         do {
             try preferences.importLogo(from: url)
             imageFailed = false
         } catch {
             imageFailed = true
         }
+    }
+
+    public static func chooseWithPanel() -> URL? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.image]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK else { return nil }
+        return panel.url
     }
 }
