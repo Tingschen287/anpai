@@ -4,11 +4,13 @@ macOS 15 原生 SwiftUI 外壳。项目与节点只经 n075 的 Unix socket 读�
 
 ## 构建与运行
 
-依赖量仓本机 clone（`/Users/joy/ai/05.code/github/Tingschen287/liang`，提交 `8a224dd`，含非敏感额度快照）。然后：
+依赖量仓本机 clone；路径、固定提交和离线准备方法见下。然后：
 
 ```bash
 cd mac
-swift build
+export ANPAI_LIANG_PATH=/path/to/liang  # 并排存放时可省略
+scripts/check-liang.sh
+swift build --disable-automatic-resolution --disable-keychain --disable-netrc
 .build/debug/Anpai
 ```
 
@@ -66,5 +68,21 @@ ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
 打印 `live read: error=... nodes=... graphRevision=...`，画出 `live-read-service-1440.png` 后退出。
 服务没起时会打印 `error=service_unavailable`。正常启动同样走这份快照，不用合成夹具。
 
-SwiftPM 依赖是本机量仓路径 `/Users/joy/ai/05.code/github/Tingschen287/liang`
-（写报告时 clone HEAD 为 `98e62e9`，含 `8a224dd` 的快照保留）。不要改成会在构建时再拉取的 git URL。
+## 依赖量仓与离线构建
+
+`Package.swift` 从 `ANPAI_LIANG_PATH` 或默认相对路径 `../../liang` 定位量仓；
+环境变量的相对路径以 `mac/` 为基准。每次构建或测试前运行
+`scripts/check-liang.sh`，它要求 HEAD 恰好是
+`98e62e9fdf671ae251f9a943dcecf5717ca0fc76`，并拒绝包清单和源码目录的未提交或
+未跟踪改动。其他提交（包括后代）不通过。清单本身只选择路径，不校验版本。
+
+离线准备：
+
+1. 在联网机器上把量仓检出到上述固定提交，保留 `.git` 供校验；保留本仓
+   `mac/Package.resolved`。
+2. 使用相同架构和 Swift 工具链，在联网机器上设置 `ANPAI_LIANG_PATH`，进入
+   `mac/` 校验后执行 `swift package --disable-keychain --disable-netrc resolve`，
+   再构建一次以预备所有锁定依赖和构建产物。
+3. 将两个仓库、锁文件和完整 `mac/.build` 一起带到离线机器。重新设置量仓路径，
+   先运行校验脚本，再运行上面的构建命令；测试同样禁用自动解析与凭据查找。
+   缺少缓存时先补齐，不改变锁文件。此准备方法仍需在干净离线环境完整验证。
