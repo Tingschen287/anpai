@@ -2,7 +2,7 @@
 # 校验与 Package.swift 一致的量仓路径、固定提交和参与构建的文件。
 set -euo pipefail
 
-expected=98e62e9fdf671ae251f9a943dcecf5717ca0fc76
+expected=fa16e0430462b9333af2b23fe3c5c8dade2058fe
 package_dir="$(cd "$(dirname "$0")/.." && pwd -P)"
 liang="${ANPAI_LIANG_PATH:-../../liang}"
 case "$liang" in

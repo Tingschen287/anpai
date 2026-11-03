@@ -85,7 +85,7 @@ ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
 约定相对路径 `../../liang`（两个仓库并排放在同一上层目录的布局）解析；
 环境变量的相对路径以 `mac/` 为基准。`Package.swift` 只选择路径，不校验版本；
 每次构建或测试前必须运行 `scripts/check-liang.sh`。脚本要求量仓 HEAD **恰好**为
-`98e62e9fdf671ae251f9a943dcecf5717ca0fc76`，并拒绝包清单和源码目录中的未提交或
+`fa16e0430462b9333af2b23fe3c5c8dade2058fe`，并拒绝包清单和源码目录中的未提交或
 未跟踪改动；其他提交（包括后代提交）不通过。
 
 离线机器构建步骤：
