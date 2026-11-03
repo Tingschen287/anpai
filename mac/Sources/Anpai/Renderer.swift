@@ -47,6 +47,13 @@ enum Renderer {
                     print("quota fixture: missing card history")
                     exit(1)
                 }
+                let quotaIDs = ["grok", "kimi", "antigravity", "grok-team", "minimax", "zai", "deepseek"]
+                guard quotaIDs.allSatisfy({ id in
+                    live.rows.first(where: { $0.id == id })?.snapshot?.quotas.contains { $0.percentRemaining > 0 } == true
+                }), live.plan(for: "opencode-go")?.quota?.percentRemaining == 86 else {
+                    print("quota fixture: missing quota figures or OpenCode plan")
+                    exit(1)
+                }
             }
             for dark in [false, true] {
                 preferences.appearance = dark ? .dark : .light

@@ -22,9 +22,14 @@ enum OfflineQuotaFixture {
         for sample in samples {
             let quotaFile = home.appendingPathComponent("\(sample.id)-usage.json")
             try? Data(sample.quotaJSON.utf8).write(to: quotaFile, options: .atomic)
+            let mapping: Mapping = sample.id == "jwipc"
+                ? .json(JSONMapping(quotas: [QuotaRule(
+                    kind: .weekly, left: .init(money: .value([.path("$.remaining")]),
+                                              of: .value([.path("$.cap")]), currency: "CNY"))]))
+                : .usage(UsageMapping())
             let source = DataSourceDefinition(
                 kind: "fixture", label: "Fixture", credential: .environment("ANPAI_FIXTURE_ACCOUNT"),
-                fetch: .file(FileCall(path: PathPattern(quotaFile.path))), mapping: .usage(UsageMapping()))
+                fetch: .file(FileCall(path: PathPattern(quotaFile.path))), mapping: mapping)
             let definition = ProviderDefinition(profile: ProviderProfile(id: sample.id, name: sample.id),
                                                 dataSources: [source], defaultDataSource: "fixture")
             var history: UsageHistory?
@@ -66,7 +71,7 @@ enum OfflineQuotaFixture {
             Sample(id: "kimi", quotaJSON: quota(14), model: "kimi-k2"),
             Sample(id: "antigravity", quotaJSON: quota(80), model: "gemini-3-pro"),
             Sample(id: "opencode-go", quotaJSON: #"{"quotas":[]}"#, model: "glm-4.7"),
-            Sample(id: "jwipc", quotaJSON: #"{"quotas":[{"type":"weekly","percentRemaining":86,"dollarUsed":70,"dollarCap":500}]}"#, model: nil),
+            Sample(id: "jwipc", quotaJSON: #"{"remaining":430,"cap":500}"#, model: nil),
             Sample(id: "grok-team", quotaJSON: quota(70), model: nil),
             Sample(id: "minimax", quotaJSON: quota(44), model: nil),
             Sample(id: "zai", quotaJSON: quota(23), model: nil),
