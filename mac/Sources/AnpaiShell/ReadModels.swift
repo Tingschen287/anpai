@@ -2,9 +2,9 @@ import Foundation
 
 public struct NodeSummary: Identifiable, Equatable, Sendable {
     public var id: String
-    /// The read service's `short_name` — the Graph node's `name` field. `nil`
-    /// for every node the graph has not named yet; the views then show the id
-    /// alone (R3: the field itself is n080's to fill).
+    /// The read service's `short_name` — the Graph node's `name` field.
+    /// `nil` when the graph has not named the node, or the name failed the
+    /// service's format check. Views then show the id alone.
     public var shortName: String?
     public var status: String
     public var attempt: Int?
@@ -21,6 +21,17 @@ public struct NodeSummary: Identifiable, Equatable, Sendable {
     /// 「简称 编号」when the read service returned a short name, else the bare id.
     public var displayName: String {
         if let shortName, !shortName.isEmpty { "\(shortName) \(id)" } else { id }
+    }
+
+    /// A later catalogue row must not wipe a name already in hand (R3).
+    /// A new non-empty name replaces the old one. An empty new name keeps
+    /// the one we already had.
+    public func keepingShortName(from earlier: NodeSummary?) -> NodeSummary {
+        guard shortName == nil || shortName?.isEmpty == true,
+              let name = earlier?.shortName, !name.isEmpty else { return self }
+        var kept = self
+        kept.shortName = name
+        return kept
     }
 }
 

@@ -25,10 +25,19 @@ public final class ProjectStore {
         isLoading = true
         defer { isLoading = false }
         do {
+            let previous = snapshot?.nodes ?? []
+            let selected = selectedNode
             snapshot = try await client.readProject()
             errorCode = nil
-            if let selectedNode, let current = snapshot?.nodes.first(where: { $0.id == selectedNode.id }) {
-                self.selectedNode = current
+            let known = previous + (selected.map { [$0] } ?? [])
+            if var nodes = snapshot?.nodes {
+                nodes = nodes.map { node in
+                    node.keepingShortName(from: Self.named(node.id, in: known))
+                }
+                snapshot?.nodes = nodes
+            }
+            if let selected, let current = snapshot?.nodes.first(where: { $0.id == selected.id }) {
+                self.selectedNode = current.keepingShortName(from: selected)
             }
         } catch let error as ReadServiceError {
             errorCode = error.code
@@ -42,10 +51,11 @@ public final class ProjectStore {
             selectedNode = nil
             return
         }
-        selectedNode = snapshot?.nodes.first { $0.id == id }
+        let listed = snapshot?.nodes.first { $0.id == id }
+        selectedNode = listed
         guard let client else { return }
         do {
-            selectedNode = try await client.readNode(id: id)
+            selectedNode = try await client.readNode(id: id).keepingShortName(from: listed)
         } catch let error as ReadServiceError {
             errorCode = error.code
         } catch {
@@ -64,7 +74,15 @@ public final class ProjectStore {
             selectedNode = nil
             return
         }
-        if let current = snapshot?.nodes.first(where: { $0.id == id }) {
+        if var current = snapshot?.nodes.first(where: { $0.id == id }) {
+            // The catalogue row is the snapshot for status. If it has no
+            // name, ask read-node — that op can still carry short_name —
+            // and keep the name on the catalogue row (R3).
+            if current.shortName == nil || current.shortName?.isEmpty == true, let client {
+                if let fetched = try? await client.readNode(id: id) {
+                    current = current.keepingShortName(from: fetched)
+                }
+            }
             selectedNode = current
             return
         }
@@ -77,5 +95,10 @@ public final class ProjectStore {
         } catch {
             selectedNode = nil
         }
+    }
+
+    /// The latest row in `nodes` that actually carries a short name.
+    private static func named(_ id: String, in nodes: [NodeSummary]) -> NodeSummary? {
+        nodes.last { $0.id == id && ($0.shortName?.isEmpty == false) }
     }
 }
