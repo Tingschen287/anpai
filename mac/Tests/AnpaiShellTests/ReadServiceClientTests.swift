@@ -2,18 +2,14 @@ import Foundation
 import Testing
 @testable import AnpaiShell
 
-/// R2: the node list is a catalogue, not an increment — every node the ledger
-/// ever recorded appears, pages are walked until `has_more` says stop, and a
-/// node whose last event is older than one page still shows. These tests run
-/// against a scripted Unix socket that speaks n075's line protocol, so the
-/// paging logic itself is what is under test.
+/// The node list is `node_directory`: every Graph node, including ones that
+/// never had an event. These tests speak the line protocol on a scripted socket.
 @MainActor
 struct ReadServiceClientTests {
-    @Test func readProjectWalksEveryEventsPageUntilHasMoreIsFalse() async throws {
+    @Test func readProjectListsEveryDirectoryNodeIncludingOnesWithNoEvents() async throws {
         let script: [(request: [String: Any], response: String)] = [
             (["op": "project"], project),
-            (["op": "events", "limit": 500], events(ids: pageOne, before: "evt_000499_x", hasMore: true)),
-            (["op": "events", "limit": 500, "before": "evt_000499_x"], events(ids: pageTwo, before: "evt_000399_y", hasMore: false)),
+            (["op": "node_directory"], directory),
         ]
         let socket = try ScriptedSocket(script: script)
         socket.start()
@@ -22,18 +18,18 @@ struct ReadServiceClientTests {
 
         let snapshot = try await client.readProject()
 
-        // Page one's newest node and page two's old node are both there.
-        #expect(snapshot.nodes.contains { $0.id == "n079_gui_shell" })
-        #expect(snapshot.nodes.contains { $0.id == "n001_baseline_requirements" })
-        // A node whose only event sits in the oldest page — beyond any single
-        // tail read — is exactly the node a one-page list used to drop.
-        #expect(snapshot.nodes.contains { $0.id == "n064_personal_area" })
-        // Status, attempt and actor for a node all come from one walk of the
-        // same ledger, so the three fields agree with one snapshot.
-        let latest = snapshot.nodes.first { $0.id == "n079_gui_shell" }
-        #expect(latest?.status == "running")
-        #expect(latest?.attempt == 2)
-        #expect(latest?.actor == "glm-n079-a2")
+        #expect(snapshot.nodes.map(\.id) == ["n064_personal_area", "n079_gui_shell", "n080_projectctl_home"])
+        let quiet = snapshot.nodes[0]
+        #expect(quiet.status == "planned")
+        #expect(quiet.attempt == nil)
+        #expect(quiet.actor == nil)
+        #expect(quiet.shortName == nil)
+        let running = snapshot.nodes[1]
+        #expect(running.shortName == "SwiftUI 外壳")
+        #expect(running.displayName == "SwiftUI 外壳 n079_gui_shell")
+        #expect(running.status == "running")
+        #expect(running.attempt == 2)
+        #expect(running.actor == "glm-n079-a2")
         #expect(snapshot.graphRevision == 184)
     }
 
@@ -78,24 +74,11 @@ struct ReadServiceClientTests {
         {"ok":true,"result":{"graph":{"revision":184,"sha256":"a"},"event_cursor":"evt_000858_z","project_root":"/proj","content_policy":"metadata-only","project":{"id":"infra-visible-agent-orchestration","short_name":"安排","lifecycle":"poc","health":"blocked","node_counts":{"planned":12},"budget":{"used":{},"limits":{}}}}}
         """
 
-    /// Ledger order: newest last. The service returns a tail page's events
-    /// oldest-first, `before_cursor` naming the page's first event.
-    private func events(ids: [String], before: String, hasMore: Bool) -> String {
-        let list = ids.enumerated().map { index, id in
-            let isStart = id == "n079_gui_shell"
-            return """
-            {"event_id":"evt_000\(400 + index)_x","seq":\(400 + index),"event_type":\(isStart ? "\"node_started\"" : "\"node_accepted\""),"occurred_at":"2026-11-02T00:00:00Z","project_id":"infra-visible-agent-orchestration","node_id":"\(id)","attempt":\(isStart ? 2 : 1),"to_status":\(isStart ? "\"running\"" : "\"accepted\""),"actor":\(isStart ? "{\"id\":\"glm-n079-a2\",\"role\":\"workbench_executor\"}" : "{\"id\":\"opus-n001-a1\"}")}
-            """
-        }.joined(separator: ",")
-        return """
-        {"ok":true,"result":{"graph":{"revision":184,"sha256":"a"},"event_cursor":"evt_000858_z","events":[\(list)],"page":{"direction":"tail","cursor":"evt_000500_x","next_cursor":"evt_000500_x","before_cursor":"\(before)","has_more":\(hasMore)},"ledger_path":"4.eval/control/events.jsonl"}}
+    /// Graph order. The first node never had an event (`latest_attempt` null).
+    /// An unqualified id comes back null and is dropped, not shown as a row.
+    private let directory = """
+        {"ok":true,"result":{"graph":{"revision":184,"sha256":"a"},"event_cursor":"evt_000858_z","node_count":4,"nodes":[{"id":"n064_personal_area","code":"n064","short_name":null,"status":"planned","attempt_count":0,"latest_attempt":null,"latest_executor":null,"last_event":null},{"id":"n079_gui_shell","code":"n079","short_name":"SwiftUI 外壳","status":"running","attempt_count":2,"latest_attempt":2,"latest_executor":{"id":"glm-n079-a2","model":"glm","role":"workbench_executor","route_class":"balanced"},"last_event":{"event_id":"evt_1","event_type":"node_started","occurred_at":"2026-11-02T00:00:00Z"}},{"id":null,"code":null,"short_name":null,"status":"planned","attempt_count":0,"latest_attempt":null,"latest_executor":null,"last_event":null},{"id":"n080_projectctl_home","code":"n080","short_name":"控制器搬家","status":"ready","attempt_count":1,"latest_attempt":1,"latest_executor":{"id":"glm-n080-a1"},"last_event":{"event_id":"evt_2","event_type":"node_ready","occurred_at":"2026-11-01T00:00:00Z"}}]}}
         """
-    }
-
-    /// Page one (the newest tail): two nodes. Page two (older): two more,
-    /// including one whose only event is far outside any single page.
-    private let pageOne = ["n001_baseline_requirements", "n079_gui_shell"]
-    private let pageTwo = ["n064_personal_area", "n001_baseline_requirements"]
 
     private let node = """
         {"ok":true,"result":{"graph":{"revision":184,"sha256":"a"},"event_cursor":"evt_000858_z","node":{"id":"n080_projectctl_home","title_digest":{"length":10,"sha256":"b","source":"work-graph.yaml","field":"nodes[n080_projectctl_home].title"},"short_name":"控制器搬家","status":"ready","contract":{},"status_history":[],"attempts":[{"attempt":1,"executor":{"id":"glm-n080-a1","role":"workbench_executor"},"contract":null,"loop_log_before":null,"submissions":[],"reviews":[],"evidence":[],"budget":{"used":{},"limits":{}}}],"evidence":[],"loop_log":{"path":"4.eval/loops/n080_projectctl_home.md","readable":false},"budget":{"used":{},"limits":{}}}}}

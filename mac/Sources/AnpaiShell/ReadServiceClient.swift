@@ -18,10 +18,16 @@ public struct ReadServiceClient: ProjectReading, Sendable {
 
     public func readProject() async throws -> ProjectSnapshot {
         async let projectData = request(["op": "project", "project": projectRoot])
-        async let pages = readAllEvents()
+        async let directoryData = request(["op": "node_directory", "project": projectRoot])
         let projectResponse = try await JSONDecoder().decode(ProjectEnvelope.self, from: projectData)
-        let events = try await pages
-        let nodes = Self.mergeNodes(pagesNewestFirst: events)
+        let directory = try await JSONDecoder().decode(DirectoryEnvelope.self, from: directoryData)
+        // Graph order, including nodes that never had an event (R2b). Status,
+        // attempt and actor come from this one directory snapshot.
+        let nodes = directory.result.nodes.compactMap { node -> NodeSummary? in
+            guard let id = node.id else { return nil }
+            return NodeSummary(id: id, shortName: node.shortName, status: node.status,
+                               attempt: node.latestAttempt, actor: node.latestExecutor?.id)
+        }
         return ProjectSnapshot(
             project: ProjectSummary(id: projectResponse.result.project.id,
                                     name: projectResponse.result.project.shortName ?? projectResponse.result.project.id,
@@ -33,35 +39,14 @@ public struct ReadServiceClient: ProjectReading, Sendable {
         )
     }
 
-    /// Every event page, newest window first. Each page stays in the service's
-    /// time order (oldest event of that page first). `mergeNodes` joins them.
-    private func readAllEvents() async throws -> [[LedgerEvent]] {
-        var pages: [[LedgerEvent]] = []
-        var before: String?
-        repeat {
-            var call: [String: Any] = ["op": "events", "project": projectRoot, "limit": Self.page]
-            if let before { call["before"] = before }
-            let data = try await request(call)
-            let response = try JSONDecoder().decode(EventsEnvelope.self, from: data)
-            pages.append(response.result.events.map(LedgerEvent.init))
-            before = response.result.page.hasMore ? response.result.page.beforeCursor : nil
-        } while before != nil
-        return pages
-    }
-
     /// One ledger event reduced to the fields a node row can show.
+    /// The live catalogue is `node_directory` (R2b). This stays so a paged
+    /// event walk cannot regress to letting an older page cover a newer one.
     struct LedgerEvent: Equatable, Sendable {
         var nodeID: String?
         var toStatus: String?
         var attempt: Int?
         var actorID: String?
-
-        fileprivate init(_ event: EventDTO) {
-            nodeID = event.nodeID
-            toStatus = event.toStatus
-            attempt = event.attempt
-            actorID = event.actor?.id
-        }
 
         init(nodeID: String?, toStatus: String?, attempt: Int?, actorID: String?) {
             self.nodeID = nodeID
@@ -101,9 +86,6 @@ public struct ReadServiceClient: ProjectReading, Sendable {
                            status: response.result.node.status,
                            attempt: attempt?.attempt, actor: attempt?.executor?.id)
     }
-
-    /// One `read-events` page. The service caps `limit` (n075: 500).
-    private static let page = 500
 
     private func request(_ object: [String: Any]) async throws -> Data {
         let socketPath = socketPath
@@ -192,33 +174,22 @@ private struct ProjectEnvelope: Decodable {
 
 private struct ActorDTO: Decodable { var id: String? }
 
-private struct EventDTO: Decodable {
-    var nodeID: String?
-    var toStatus: String?
-    var attempt: Int?
-    var actor: ActorDTO?
-
-    enum CodingKeys: String, CodingKey {
-        case attempt, actor
-        case nodeID = "node_id"
-        case toStatus = "to_status"
-    }
-}
-
-private struct EventsEnvelope: Decodable {
+private struct DirectoryEnvelope: Decodable {
     struct Result: Decodable {
-        var events: [EventDTO]
-        var page: Page
-
-        enum CodingKeys: String, CodingKey { case events, page }
+        var nodes: [DirectoryNode]
     }
-    struct Page: Decodable {
-        var beforeCursor: String?
-        var hasMore: Bool
+    struct DirectoryNode: Decodable {
+        var id: String?
+        var shortName: String?
+        var status: String
+        var latestAttempt: Int?
+        var latestExecutor: ActorDTO?
 
         enum CodingKeys: String, CodingKey {
-            case beforeCursor = "before_cursor"
-            case hasMore = "has_more"
+            case id, status
+            case shortName = "short_name"
+            case latestAttempt = "latest_attempt"
+            case latestExecutor = "latest_executor"
         }
     }
     var result: Result
