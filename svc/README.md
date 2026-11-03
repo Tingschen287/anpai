@@ -2,8 +2,8 @@
 
 `read_service.py` 用 Python 标准库实现，与 projectctl 同语言、无第三方依赖，也无需改动
 安排仓现有 Go 构建。它只监听 Unix stream socket（不创建 TCP 监听器），socket 权限为
-`0600`，只把四类只读请求转发给 projectctl 的 `read-project`、`read-node`、
-`read-events`、`read-file`。服务不读取凭据、不联网，也没有项目写入操作。
+`0600`，只把只读请求转发给 projectctl 的 `read-project`、`read-node`、
+`read-node-directory`、`read-events`、`read-file`。服务不读取凭据、不联网，也没有项目写入操作。
 
 **socket 上不传任何原文。** 文件正文与人写文本（事件原因、处置要求、评审 blocker、合同
 目标与验收标准等）都不经本服务：文件只有路径、大小、sha256、mtime 与账本引用；人写文本只有
@@ -42,6 +42,7 @@ python3.12 svc/read_service.py health --socket /tmp/anpai-read-$UID.sock
 {"op":"health"}
 {"op":"project","project":"/path/to/project"}
 {"op":"node","project":"/path/to/project","node_id":"n075_read_interface"}
+{"op":"node_directory","project":"/path/to/project"}
 {"op":"events","project":"/path/to/project","limit":50}
 {"op":"events","project":"/path/to/project","cursor":"evt_000123_abcd","limit":50}
 {"op":"file","project":"/path/to/project","path":"4.eval/control/reviews/.../review.json"}
