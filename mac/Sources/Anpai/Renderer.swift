@@ -27,6 +27,74 @@ enum Renderer {
                        ringState: ringState, ringActions: ringActions)
             return true
         }
+        if let folder = ProcessInfo.processInfo.environment["ANPAI_RENDER_QUOTA"] {
+            let base = URL(fileURLWithPath: folder)
+            try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+            let unknown = ProcessInfo.processInfo.environment["ANPAI_QUOTA_UNKNOWN"] == "1"
+            for dark in [false, true] {
+                preferences.appearance = dark ? .dark : .light
+                preferences.contextVisible = true
+                preferences.quotaNumbers = false
+                state.showsBoard = false
+                ringState.hover = nil
+                ringState.open = nil
+                ringState.numbers = false
+                let name = unknown ? "quota-unknown-1440" : "quota-shell-1440"
+                await snap(width: 1440, height: 900, dark: dark,
+                           to: base.appendingPathComponent("\(name)\(dark ? "-dark" : "").png"),
+                           store: store, quota: quota, preferences: preferences, state: state,
+                           ringState: ringState, ringActions: ringActions)
+            }
+            guard !unknown else {
+                preferences.appearance = .light
+                ringState.open = "claude"
+                await snap(width: 1440, height: 900, dark: false,
+                           to: base.appendingPathComponent("quota-unknown-card.png"),
+                           store: store, quota: quota, preferences: preferences, state: state,
+                           ringState: ringState, ringActions: ringActions)
+                ringState.open = nil
+                state.showsBoard = true
+                await snap(width: 2000, height: 1100, dark: false,
+                           to: base.appendingPathComponent("quota-unknown-board.png"),
+                           store: store, quota: quota, preferences: preferences, state: state,
+                           ringState: ringState, ringActions: ringActions)
+                return true
+            }
+            preferences.appearance = .light
+            ringState.hover = "grok"
+            await snap(width: 1440, height: 900, dark: false,
+                       to: base.appendingPathComponent("quota-hover-grok.png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
+            ringState.hover = "company"
+            await snap(width: 1440, height: 900, dark: false,
+                       to: base.appendingPathComponent("quota-hover-company.png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
+            ringState.hover = nil
+            for id in ["grok", "kimi", "antigravity", "opencode-go", "company"] {
+                ringState.open = id
+                await snap(width: 1440, height: 900, dark: false,
+                           to: base.appendingPathComponent("quota-card-\(id).png"),
+                           store: store, quota: quota, preferences: preferences, state: state,
+                           ringState: ringState, ringActions: ringActions)
+            }
+            ringState.open = nil
+            ringState.numbers = true
+            preferences.quotaNumbers = true
+            await snap(width: 1440, height: 900, dark: false,
+                       to: base.appendingPathComponent("quota-numbers-1440.png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
+            ringState.numbers = false
+            preferences.quotaNumbers = false
+            state.showsBoard = true
+            await snap(width: 2000, height: 1100, dark: false,
+                       to: base.appendingPathComponent("quota-board-2000.png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
+            return true
+        }
         guard let folder = ProcessInfo.processInfo.environment["ANPAI_RENDER"] else { return false }
         let base = URL(fileURLWithPath: folder)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)

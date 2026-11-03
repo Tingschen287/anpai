@@ -46,12 +46,25 @@ ANPAI_RENDER=/tmp/anpai-shots .build/debug/Anpai
 输出 1440×900、2000×1100 的浅色/深色外壳，1440 手动开上下文栏的四栏图、主题色（橙）
 生效图、悬停、卡片、完整看板与设置（浅色深色）。正常启动永远不启用这套合成夹具。
 
+额度证据走 `LiveQuotaModel` 读一份快照文件，不读钥匙串。不设 `ANPAI_QUOTA_SNAPSHOT`
+时，下面这条会写一份夹具再画：Grok、Kimi、Antigravity、OpenCode、公司有数字，
+Claude 和 Codex 没有快照，圆环保持未知。
+
+```bash
+ANPAI_RENDER_QUOTA=/tmp/anpai-quota .build/debug/Anpai
+ANPAI_QUOTA_UNKNOWN=1 ANPAI_RENDER_QUOTA=/tmp/anpai-quota-unknown .build/debug/Anpai
+```
+
 要多验证一次真实读取链路，先启动上面的读取服务，再：
 
 ```bash
 ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
 ```
 
-它经 socket 读一次项目和节点，额度用本机 `~/.liang/quota-snapshots.json`（不读钥匙串），
+它经 socket 读一次项目和 `node_directory`，额度用本机 `~/.liang/quota-snapshots.json`
+（可用 `ANPAI_QUOTA_SNAPSHOT` 改指到别的文件，不读钥匙串），
 打印 `live read: error=... nodes=... graphRevision=...`，画出 `live-read-service-1440.png` 后退出。
 服务没起时会打印 `error=service_unavailable`。正常启动同样走这份快照，不用合成夹具。
+
+SwiftPM 依赖是本机量仓路径 `/Users/joy/ai/05.code/github/Tingschen287/liang`
+（写报告时 clone HEAD 为 `98e62e9`，含 `8a224dd` 的快照保留）。不要改成会在构建时再拉取的 git URL。

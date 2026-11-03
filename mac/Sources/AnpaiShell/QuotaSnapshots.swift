@@ -123,6 +123,25 @@ private struct DiskQuota: Decodable {
     }
 }
 
+/// A small on-disk keep for offscreen shots. Same shape 量 writes.
+/// Claude and Codex are absent, so those rings stay unknown.
+public enum QuotaSnapshotFixture {
+    public static let json = """
+    {"grok@one":{"providerId":"grok","capturedAt":720000000,"accountTier":"custom:SuperGrok","quotas":[{"percentRemaining":40,"quotaKey":"weekly","providerId":"grok"}],"staleness":{"reason":"timeout","lastSuccessAt":720000000}},
+     "kimi@one":{"providerId":"kimi","capturedAt":720000000,"quotas":[{"percentRemaining":14,"quotaKey":"session","providerId":"kimi"}]},
+     "antigravity@one":{"providerId":"antigravity","capturedAt":720000000,"quotas":[{"percentRemaining":80,"quotaKey":"session","providerId":"antigravity"}]},
+     "jwipc@plan":{"providerId":"jwipc","capturedAt":720000000,"accountTier":"custom:员工周限额","quotas":[{"percentRemaining":86,"quotaKey":"weekly","providerId":"jwipc","dollarUsed":69.34,"dollarCap":500,"dollarRemaining":430.66,"currency":"CNY"}]},
+     "grok-team@one":{"providerId":"grok-team","capturedAt":720000000,"quotas":[{"percentRemaining":70,"quotaKey":"session","providerId":"grok-team"}]},
+     "minimax@one":{"providerId":"minimax","capturedAt":720000000,"quotas":[{"percentRemaining":44,"quotaKey":"session","providerId":"minimax"}]},
+     "zai@one":{"providerId":"zai","capturedAt":720000000,"quotas":[{"percentRemaining":23,"quotaKey":"session","providerId":"zai"}]},
+     "deepseek@one":{"providerId":"deepseek","capturedAt":720000000,"quotas":[{"percentRemaining":100,"quotaKey":"time:余额","providerId":"deepseek","dollarRemaining":38.2,"currency":"CNY"}]}}
+    """
+
+    public static func writeSample(to url: URL) throws {
+        try json.write(to: url, atomically: true, encoding: .utf8)
+    }
+}
+
 private struct FlexDecimal: Decodable {
     var decimal: Decimal
 

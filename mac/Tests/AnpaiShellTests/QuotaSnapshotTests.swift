@@ -47,6 +47,24 @@ struct QuotaSnapshotTests {
         #expect(model.companyTightest?.percentRemaining == 23)
     }
 
+    @Test func shippedFixtureFillsRejectedSourcesAndLeavesClaudeUnknown() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-\(UUID().uuidString).json")
+        try QuotaSnapshotFixture.writeSample(to: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let model = LiveQuotaModel(builder: RefusingBuilder(), snapshots: LiangQuotaSnapshots(url: url))
+        #expect(model.shownPersonal.map(\.id) == ["claude", "codex", "grok", "kimi", "antigravity", "opencode-go"])
+        #expect(model.shownPersonal.first { $0.id == "grok" }?.tightest?.percentRemaining == 40)
+        #expect(model.shownPersonal.first { $0.id == "kimi" }?.available == true)
+        #expect(model.shownPersonal.first { $0.id == "antigravity" }?.available == true)
+        #expect(model.shownPersonal.first { $0.id == "opencode-go" }?.available == true)
+        #expect(model.plan(for: "opencode-go")?.quota?.percentRemaining == 86)
+        #expect(model.shownPersonal.first { $0.id == "claude" }?.available == false)
+        #expect(model.shownPersonal.first { $0.id == "codex" }?.snapshot == nil)
+        #expect(model.companyRows.map(\.id) == ["grok-team", "minimax", "zai", "deepseek"])
+        #expect(model.companyRows.allSatisfy { $0.available })
+        #expect(model.showsCompany)
+    }
+
     @Test func aMissingSnapshotFileLeavesEveryEntryUnknown() {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("missing-\(UUID().uuidString).json")
         let model = LiveQuotaModel(builder: RefusingBuilder(), snapshots: LiangQuotaSnapshots(url: url))
