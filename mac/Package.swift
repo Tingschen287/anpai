@@ -35,13 +35,17 @@ let package = Package(
             name: "AnpaiShell",
             dependencies: [
                 .product(name: "LiangKit", package: "Liang"),
+                .product(name: "LiangCore", package: "Liang"),
                 .product(name: "LiangUI", package: "Liang"),
             ],
             path: "Sources/AnpaiShell"
         ),
         .executableTarget(
             name: "Anpai",
-            dependencies: ["AnpaiShell"],
+            dependencies: ["AnpaiShell",
+                           .product(name: "LiangKit", package: "Liang"),
+                           .product(name: "LiangCore", package: "Liang"),
+                           .product(name: "LiangUI", package: "Liang")],
             path: "Sources/Anpai"
         ),
         .testTarget(

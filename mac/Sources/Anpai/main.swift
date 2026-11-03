@@ -17,18 +17,6 @@ struct AnpaiApp: App {
         let rendering = environment["ANPAI_RENDER"] != nil
         let liveRendering = environment["ANPAI_RENDER_LIVE"] != nil
         let quotaShots = environment["ANPAI_RENDER_QUOTA"] != nil
-        let offline: OfflineProviderBuilder?
-        if quotaShots {
-            // 额度截图全部走离线替身：文件当接口、环境变量当钥匙、JSONL 当
-            // 历史（构造路径与量 App 同一条，见 OfflineProviderBuilder）。
-            // UNKNOWN 变体一个来源都不给：全部来源保持未知。
-            let home = FileManager.default.temporaryDirectory
-                .appendingPathComponent("anpai-render-quota-\(UUID().uuidString)", isDirectory: true)
-            let samples = environment["ANPAI_QUOTA_UNKNOWN"] == "1" ? [] : OfflineProviderBuilder.screenshotSamples()
-            offline = OfflineProviderBuilder(home: home, samples: samples)
-        } else {
-            offline = nil
-        }
         let screenshot = rendering || liveRendering || quotaShots
         self.screenshot = screenshot
         let defaults = screenshot ? UserDefaults(suiteName: "Anpai.Render")! : .standard
@@ -40,12 +28,20 @@ struct AnpaiApp: App {
         let state = ShellState(preferences: preferences) { [weak projectStore] in projectStore?.selectedNode = nil }
         let ringState = ShellRingState(numbers: preferences.quotaNumbers)
         _store = State(initialValue: projectStore)
-        // Layout shots stay on the synthetic fixture. A quota shot reads its
-        // offline sources through the same live model a normal launch uses;
-        // so does a live launch, with the real embedded 量 builder.
-        let builder: ProviderBuilding = offline ?? LiangProviderBuilder()
-        let kept = quotaShots ? LiangKeptQuotas(url: nil) : LiangKeptQuotas()
-        _quota = State(initialValue: rendering ? SyntheticQuotaModel() : LiveQuotaModel(builder: builder, kept: kept))
+        // Only normal launches construct Liang's production model. Screenshot
+        // launches use isolated fixture providers and in-memory snapshots.
+        let quota: any QuotaDataSource
+        if rendering {
+            quota = SyntheticQuotaModel()
+        } else if quotaShots {
+            let home = FileManager.default.temporaryDirectory
+                .appendingPathComponent("anpai-render-quota-\(UUID().uuidString)", isDirectory: true)
+            let samples = environment["ANPAI_QUOTA_UNKNOWN"] == "1" ? [] : OfflineQuotaFixture.screenshotSamples()
+            quota = LiveQuotaModel(core: OfflineQuotaFixture.makeModel(home: home, samples: samples))
+        } else {
+            quota = LiveQuotaModel()
+        }
+        _quota = State(initialValue: quota)
         _state = State(initialValue: state)
         _ringState = State(initialValue: ringState)
         _ringActions = State(initialValue: ShellRingActions(state: ringState, preferences: preferences) {

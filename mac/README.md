@@ -42,9 +42,7 @@ swift test -Xswiftc -F -Xswiftc "$F" \
 
 测试用 Swift Testing（本机没有 XCTest 可跑）。除布局、偏好、额度交互、对比度外，
 `SourceBoundaryTests` 会扫描 `Sources/`：不许出现网络 API 与项目事实文件名；钥匙串
-字样只允许出现在内嵌量模块的三个文件（`ProviderBuilding.swift`、
-`LiveQuotaModel.swift`、`QuotaSnapshots.swift`）里——方案 C 之后，读钥匙串的就是
-内嵌的量模块本身，按量 App 相同的规则读。
+接口不允许出现在任何外壳源码中；只有内嵌的 LiangCore 按量 App 相同规则读取。
 
 布局截图不读项目服务，使用 n078 自带的合成额度夹具：
 
@@ -55,10 +53,10 @@ ANPAI_RENDER=/tmp/anpai-shots .build/debug/Anpai
 输出 1440×900、2000×1100 的浅色/深色外壳，1440 手动开上下文栏的四栏图、主题色（橙）
 生效图、悬停、卡片、完整看板与设置（浅色深色）。正常启动永远不启用这套合成夹具。
 
-额度证据截图走 `LiveQuotaModel` 与内嵌量模块的离线替身（`OfflineProviderBuilder`）：
-临时目录里的本地 JSON 文件当接口（无网络）、环境变量当钥匙（不读真实钥匙串）、
-本地 JSONL 当历史——构造路径与量 App 同一条（`ProviderFactory.make`），截图因此
-是真实读取与映射代码的产物。Grok、Kimi、Antigravity、OpenCode、公司有数字与
+额度证据截图通过 `QuotaModel(providers:sourceIDs:snapshots:now:)` 注入离线夹具：
+临时目录里的本地 JSON 文件当接口、固定的合成账号、本地 JSONL 当历史；网络、CLI、
+RPC 和钥匙串均为替身。刷新、归属、快照和历史都由量的共享模型处理。夹具自建来源，
+不是生产来源阵容的离线集成；后者需要量的 `ProviderFactory` 增加注入参数。Grok、Kimi、Antigravity、OpenCode、公司有数字与
 历史，Claude 和 Codex 没有来源，圆环保持未知。
 
 ```bash
