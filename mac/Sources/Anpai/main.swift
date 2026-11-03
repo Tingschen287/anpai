@@ -60,9 +60,11 @@ struct AnpaiApp: App {
                             exit(0)
                         }
                     } else {
+                        // Start quota polling before waiting for the read service;
+                        // a stalled socket must not hold the first pass up.
+                        (quota as? LiveQuotaModel)?.start()
                         await store.refresh()
                         await store.restoreSelection(state.route)
-                        (quota as? LiveQuotaModel)?.start()
                     }
                 }
         }

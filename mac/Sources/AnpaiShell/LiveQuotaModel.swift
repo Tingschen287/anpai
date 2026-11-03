@@ -4,15 +4,23 @@ import LiangUI
 import Observation
 import Quotas
 
+private final class RefreshLoop {
+    var task: Task<Void, Never>?
+    deinit { task?.cancel() }
+}
+
 /// Adapts the shared Liang model to the display interface required by LiangUI.
 /// Refresh, account attribution, snapshots, and history remain in LiangCore.
 @MainActor
 @Observable
 public final class LiveQuotaModel: QuotaDataSource {
     private let core: QuotaModel
+    private let refreshInterval: Duration
+    private let refreshLoop = RefreshLoop()
 
-    public init(core: QuotaModel) {
+    public init(core: QuotaModel, refreshInterval: Duration = .seconds(180)) {
         self.core = core
+        self.refreshInterval = refreshInterval
     }
 
     public convenience init() {
@@ -33,7 +41,19 @@ public final class LiveQuotaModel: QuotaDataSource {
     }
 
     public func start() {
-        Task { await refresh() }
+        guard refreshLoop.task == nil else { return }
+        let interval = refreshInterval
+        refreshLoop.task = Task { [weak self] in
+            while !Task.isCancelled {
+                guard self != nil else { return }
+                await self?.refresh()
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
+            }
+        }
     }
 
     public func refresh() async { await core.refresh() }

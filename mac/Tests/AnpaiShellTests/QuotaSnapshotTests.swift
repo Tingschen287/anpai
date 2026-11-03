@@ -12,6 +12,31 @@ import Testing
 /// shell adapter. All external connections are stubs; all files are temporary.
 @MainActor
 struct QuotaSnapshotTests {
+    @Test func startRefreshesRepeatedlyWithoutAddingLoops() async throws {
+        let fixture = try OfflineScene()
+        defer { fixture.cleanup() }
+        let calls = StubCalls()
+        let shell = LiveQuotaModel(core: fixture.makeCountingModel(calls: calls),
+                                   refreshInterval: .milliseconds(500))
+
+        shell.start()
+        try await waitUntil { calls.allCalls >= 1 && !shell.isRefreshing }
+        #expect(calls.allCalls == 1)
+
+        // A second window can start the same model after its first pass.
+        // An extra loop would issue an immediate additional request.
+        shell.start()
+        shell.start()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(calls.allCalls == 1)
+
+        try await waitUntil { calls.allCalls >= 2 && !shell.isRefreshing }
+        #expect(calls.allCalls == 2)
+        shell.start()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(calls.allCalls == 2)
+    }
+
     @Test func switchingAccountIsIsolatedInRunningAndRestartedModels() async throws {
         let fixture = try OfflineScene()
         defer { fixture.cleanup() }
@@ -98,7 +123,17 @@ struct QuotaSnapshotTests {
         #expect(shell.companyRows.allSatisfy { !$0.available })
         #expect(shell.plan(for: "opencode-go")?.quota == nil)
     }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<300 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw WaitTimeout()
+    }
 }
+
+private struct WaitTimeout: Error {}
 
 private final class ValueBox: @unchecked Sendable {
     private let lock = NSLock()
@@ -168,8 +203,36 @@ private final class OfflineScene {
                           snapshots: LastSuccessfulSnapshots(url: snapshotURL), now: { now })
     }
 
+    func makeCountingModel(calls: StubCalls) -> QuotaModel {
+        let source = DataSourceDefinition(kind: "fixture", label: "Fixture",
+                                          fetch: .http(HTTPRequest(url: "https://example.invalid/usage")),
+                                          mapping: .usage(UsageMapping()))
+        let definition = ProviderDefinition(profile: ProviderProfile(id: "grok", name: "Grok"),
+                                            dataSources: [source], defaultDataSource: "fixture")
+        let home = home, now = now
+        let provider = Provider(definition: definition, settings: InMemoryProviderSettings(),
+                                makeDataSource: { source, _ in
+            DataSources.make(source, providerId: definition.id, cliExecutor: NoCLI(calls: calls),
+                             network: CountingNetwork(calls: calls),
+                             makeTransport: { _, _, _, _ in NoTransport(calls: calls) },
+                             security: { _ in calls.record(); return (1, "") },
+                             environment: { _ in nil }, homeDirectory: home, now: { now })
+        }, isExecutable: { _ in false }, locate: { _ in nil })
+        return QuotaModel(providers: ["grok": provider], sourceIDs: ["grok"],
+                          snapshots: LastSuccessfulSnapshots(url: nil), now: { now })
+    }
+
     func breakQuotaFile() throws { try Data("not-json".utf8).write(to: quotaURL) }
     func cleanup() { try? FileManager.default.removeItem(at: home) }
+}
+
+private struct CountingNetwork: NetworkClient {
+    let calls: StubCalls
+    func request(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        calls.record()
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(#"{"quotas":[{"type":"weekly","percentRemaining":40}]}"#.utf8), response)
+    }
 }
 
 private struct NoNetwork: NetworkClient {
