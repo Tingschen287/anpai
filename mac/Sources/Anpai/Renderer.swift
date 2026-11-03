@@ -31,6 +31,8 @@ enum Renderer {
             let base = URL(fileURLWithPath: folder)
             try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
             let unknown = ProcessInfo.processInfo.environment["ANPAI_QUOTA_UNKNOWN"] == "1"
+            // 读一轮离线来源：截图因此是真实读取与映射路径的产物。
+            if let live = quota as? LiveQuotaModel { await live.refresh() }
             for dark in [false, true] {
                 preferences.appearance = dark ? .dark : .light
                 preferences.contextVisible = true
@@ -88,6 +90,9 @@ enum Renderer {
                        ringState: ringState, ringActions: ringActions)
             ringState.numbers = false
             preferences.quotaNumbers = false
+            // 看板先读近一年再截：验收要的是「加载完成」后的状态，不是
+            // 「正在读取近一年的记录…」。
+            if let live = quota as? LiveQuotaModel { await live.showYear() }
             state.showsBoard = true
             await snap(width: 2000, height: 1100, dark: false,
                        to: base.appendingPathComponent("quota-board-2000.png"),
