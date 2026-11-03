@@ -50,8 +50,10 @@ struct SourceBoundaryTests {
     }
 
     /// Production delegates to LiangCore; only the screenshot fixture may
-    /// construct its own synthetic providers and in-memory store.
+    /// construct its own synthetic providers and in-memory store. Only the
+    /// adapter may explicitly construct the shell's persistent store.
     @Test func productionUsesSharedModelWithoutCopyingItsImplementation() throws {
+        let adapterURL = sources.appendingPathComponent("AnpaiShell/LiveQuotaModel.swift")
         for file in try swiftFiles() {
             let text = try String(contentsOf: file, encoding: .utf8)
             #expect(!text.contains("ProviderFactory"), "\(file.lastPathComponent) 复制生产来源装配")
@@ -61,11 +63,14 @@ struct SourceBoundaryTests {
             if file.lastPathComponent != "OfflineQuotaFixture.swift" {
                 #expect(!text.contains("DataSources.make("))
                 #expect(!text.contains("DataSources.makeUsageLog("))
-                #expect(!text.contains("LastSuccessfulSnapshots("))
             }
+            let explicitStores = text.components(separatedBy: "LastSuccessfulSnapshots(").count - 1
+            #expect(explicitStores == (file == adapterURL ? 1 : 0), "\(file.lastPathComponent) 快照构造次数不符")
         }
-        let adapter = try String(contentsOf: sources.appendingPathComponent("AnpaiShell/LiveQuotaModel.swift"), encoding: .utf8)
-        #expect(adapter.contains("QuotaModel()"))
+        let adapter = try String(contentsOf: adapterURL, encoding: .utf8)
+        #expect(adapter.contains("QuotaModel(snapshots: LastSuccessfulSnapshots(url: snapshotURL))"))
+        let fixture = try String(contentsOf: sources.appendingPathComponent("Anpai/OfflineQuotaFixture.swift"), encoding: .utf8)
+        #expect(fixture.contains("snapshots: .init(url: nil)"))
         #expect(adapter.contains("await core.refresh()"))
         #expect(adapter.contains("await core.showYear()"))
     }

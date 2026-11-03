@@ -59,7 +59,7 @@ enum OfflineQuotaFixture {
                 }, usageHistory: history, isExecutable: { _ in false }, locate: { _ in nil })
         }
         return QuotaModel(providers: providers, sourceIDs: QuotaModel.lineup + QuotaModel.archive,
-                          snapshots: LastSuccessfulSnapshots(url: nil), now: { now })
+                          snapshots: .init(url: nil), now: { now })
     }
 
     static func screenshotSamples() -> [Sample] {

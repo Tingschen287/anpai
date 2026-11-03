@@ -12,6 +12,29 @@ import Testing
 /// shell adapter. All external connections are stubs; all files are temporary.
 @MainActor
 struct QuotaSnapshotTests {
+    @Test func shellSnapshotsStaySeparateFromLiangSnapshots() async throws {
+        let fixture = try OfflineScene()
+        defer { fixture.cleanup() }
+        fixture.account.set("fixture-account-a")
+        let shellURL = LiveQuotaModel.snapshotURL(in: fixture.home)
+        let liangURL = fixture.home.appendingPathComponent(".liang/quota-snapshots.json")
+        #expect(shellURL == fixture.home.appendingPathComponent("Library/Application Support/Anpai/quota-snapshots.json"))
+        #expect(shellURL != liangURL)
+
+        try FileManager.default.createDirectory(at: liangURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let liangSentinel = Data("liang-fixture-unchanged".utf8)
+        try liangSentinel.write(to: liangURL)
+        let shell = LiveQuotaModel(core: fixture.makeModel(snapshotURL: shellURL))
+        await shell.refresh()
+        #expect(shell.rows.first?.snapshot?.quotas.first?.percentRemaining == 40)
+        #expect(FileManager.default.fileExists(atPath: shellURL.path))
+        #expect(try Data(contentsOf: liangURL) == liangSentinel)
+        let restarted = LiveQuotaModel(core: fixture.makeModel(snapshotURL: shellURL))
+        #expect(restarted.rows.first?.snapshot?.quotas.first?.percentRemaining == 40)
+        #expect(restarted.rows.first?.staleness?.reason == .restored)
+        #expect(fixture.connections.allCalls == 0)
+    }
+
     @Test func startRefreshesRepeatedlyWithoutAddingLoops() async throws {
         let fixture = try OfflineScene()
         defer { fixture.cleanup() }
@@ -177,7 +200,7 @@ private final class OfflineScene {
         try Data(lines.joined(separator: "\n").utf8).write(to: historyURL)
     }
 
-    func makeModel() -> QuotaModel {
+    func makeModel(snapshotURL: URL? = nil) -> QuotaModel {
         let source = DataSourceDefinition(kind: "fixture", label: "Fixture",
                                           credential: .environment("FIXTURE_ACCOUNT"),
                                           fetch: .file(FileCall(path: PathPattern(quotaURL.path))),
@@ -200,7 +223,7 @@ private final class OfflineScene {
                              homeDirectory: home, now: { now })
         }, usageHistory: UsageHistory(log: log), isExecutable: { _ in false }, locate: { _ in nil })
         return QuotaModel(providers: ["grok": provider], sourceIDs: ["grok"],
-                          snapshots: LastSuccessfulSnapshots(url: snapshotURL), now: { now })
+                          snapshots: LastSuccessfulSnapshots(url: snapshotURL ?? self.snapshotURL), now: { now })
     }
 
     func makeCountingModel(calls: StubCalls) -> QuotaModel {

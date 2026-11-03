@@ -24,7 +24,13 @@ public final class LiveQuotaModel: QuotaDataSource {
     }
 
     public convenience init() {
-        self.init(core: QuotaModel())
+        let snapshotURL = Self.snapshotURL(in: FileManager.default.homeDirectoryForCurrentUser)
+        self.init(core: QuotaModel(snapshots: LastSuccessfulSnapshots(url: snapshotURL)))
+    }
+
+    static func snapshotURL(in home: URL) -> URL {
+        home.appendingPathComponent("Library/Application Support/Anpai", isDirectory: true)
+            .appendingPathComponent("quota-snapshots.json")
     }
 
     public var rows: [QuotaRow] { core.rows }

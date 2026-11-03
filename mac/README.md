@@ -74,9 +74,10 @@ ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
 ```
 
 它经 socket 读一次项目和 `node_directory`，额度经内嵌量模块按量 App 同一规则
-读本机钥匙串与 `~/.liang/quota-snapshots.json`，打印
+读本机钥匙串，快照单独保存在 `~/Library/Application Support/Anpai/quota-snapshots.json`，打印
 `live read: error=... nodes=... graphRevision=...`，画出 `live-read-service-1440.png`
-后退出。服务没起时会打印 `error=service_unavailable`。正常启动走同一条路径。
+后退出。服务没起时会打印 `error=service_unavailable`。正常启动时额度先刷新一次，
+之后每轮结束再等 180 秒刷新；多次打开窗口不会叠加轮询。安排与量 App 的快照互相独立。
 
 ## 依赖量仓与离线构建
 
