@@ -84,5 +84,7 @@ ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
    `mac/` 校验后执行 `swift package --disable-keychain --disable-netrc resolve`，
    再构建一次以预备所有锁定依赖和构建产物。
 3. 将两个仓库、锁文件和完整 `mac/.build` 一起带到离线机器。重新设置量仓路径，
-   先运行校验脚本，再运行上面的构建命令；测试同样禁用自动解析与凭据查找。
-   缺少缓存时先补齐，不改变锁文件。此准备方法仍需在干净离线环境完整验证。
+   运行校验脚本；首次迁移后运行
+   `swift package --disable-automatic-resolution --disable-keychain --disable-netrc clean`
+   清除引用旧路径的编译缓存，再运行上面的构建命令；测试同样禁用自动解析与
+   凭据查找。缺少缓存时先补齐，不改变锁文件。此准备方法仍需在干净离线环境完整验证。
