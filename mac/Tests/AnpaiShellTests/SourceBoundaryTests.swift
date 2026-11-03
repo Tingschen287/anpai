@@ -23,24 +23,25 @@ struct SourceBoundaryTests {
     }
 
     @Test func sourcesAddNoNetworkRequests() throws {
-        let banned = ["URLSession", "URLRequest", "NWConnection", "CFNetwork", "WebSocket",
+        let banned = ["URLSession", "NWConnection", "CFNetwork", "WebSocket",
                       "WKWebView", "http://", "https://", "anthropic.com", "claude.ai"]
         for file in try swiftFiles() {
             let text = try String(contentsOf: file, encoding: .utf8)
             for token in banned {
                 #expect(!text.contains(token), "\(file.lastPathComponent) 出现 \(token)")
             }
+            if file.lastPathComponent == "OfflineQuotaFixture.swift" {
+                #expect(text.contains("throw URLError(.notConnectedToInternet)"))
+            } else {
+                #expect(!text.contains("URLRequest"), "\(file.lastPathComponent) 构造网络请求")
+            }
         }
     }
 
-    /// 方案 C 之后的外壳钥匙串边界：只有内嵌量模块（`ProviderBuilding.swift`
-    /// 的构造门与 `LiveQuotaModel.swift` 的驱动层）经量包读钥匙串；这两处
-    /// 以外的外壳代码不出现钥匙串 API，也不自己碰任何凭据存储。
-    @Test func sourcesOutsideTheEmbeddedModuleReadNoCredentialStore() throws {
-        let embeddedModule: Set<String> = ["ProviderBuilding.swift", "LiveQuotaModel.swift", "QuotaSnapshots.swift"]
+    /// Only LiangCore may access a credential store; no shell file is exempt.
+    @Test func shellSourcesReadNoCredentialStore() throws {
         let banned = ["SecItem", "import Security", "security(", "Keychain", "password"]
         for file in try swiftFiles() {
-            guard !embeddedModule.contains(file.lastPathComponent) else { continue }
             let text = try String(contentsOf: file, encoding: .utf8)
             for token in banned {
                 #expect(!text.contains(token), "\(file.lastPathComponent) 出现 \(token)")
@@ -48,28 +49,25 @@ struct SourceBoundaryTests {
         }
     }
 
-    /// provider 的构造只发生在内嵌量模块的构造门（`ProviderBuilding.swift`）；
-    /// 外壳其他部分（列表、读取服务、设置、渲染）不引用量包的工厂。
-    @Test func providersAreReachedOnlyThroughTheEmbeddedModule() throws {
-        let gate = "ProviderBuilding.swift"
+    /// Production delegates to LiangCore; only the screenshot fixture may
+    /// construct its own synthetic providers and in-memory store.
+    @Test func productionUsesSharedModelWithoutCopyingItsImplementation() throws {
         for file in try swiftFiles() {
             let text = try String(contentsOf: file, encoding: .utf8)
-            let mentions = text.components(separatedBy: "ProviderFactory").count - 1
-            if file.lastPathComponent == gate {
-                #expect(mentions >= 1, "构造门应保留 ProviderFactory 调用")
-            } else {
-                #expect(mentions == 0, "\(file.lastPathComponent) 直接引用 ProviderFactory，绕过了内嵌量模块的构造门")
+            #expect(!text.contains("ProviderFactory"), "\(file.lastPathComponent) 复制生产来源装配")
+            for token in ["AttributionFingerprint", "ownerships(of", "LiangKeptQuotas", "StoredSnapshot"] {
+                #expect(!text.contains(token), "\(file.lastPathComponent) 复制共享额度逻辑：\(token)")
+            }
+            if file.lastPathComponent != "OfflineQuotaFixture.swift" {
+                #expect(!text.contains("DataSources.make("))
+                #expect(!text.contains("DataSources.makeUsageLog("))
+                #expect(!text.contains("LastSuccessfulSnapshots("))
             }
         }
-    }
-
-    /// 凭据库（`secrets:`）从不注入：内嵌量模块与量 App 一样不给 vault，
-    /// `setting` 类查找自然读不到 key。
-    @Test func noSecretVaultIsEverHandedToLiang() throws {
-        for file in try swiftFiles() {
-            let text = try String(contentsOf: file, encoding: .utf8)
-            #expect(!text.contains("secrets: "), "\(file.lastPathComponent) 传入 secrets vault")
-        }
+        let adapter = try String(contentsOf: sources.appendingPathComponent("AnpaiShell/LiveQuotaModel.swift"), encoding: .utf8)
+        #expect(adapter.contains("QuotaModel()"))
+        #expect(adapter.contains("await core.refresh()"))
+        #expect(adapter.contains("await core.showYear()"))
     }
 
     @Test func sourcesDoNotTellThePersonToLookElsewhere() throws {

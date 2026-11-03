@@ -50,7 +50,10 @@ let package = Package(
         ),
         .testTarget(
             name: "AnpaiShellTests",
-            dependencies: ["AnpaiShell"],
+            dependencies: ["AnpaiShell",
+                           .product(name: "LiangKit", package: "Liang"),
+                           .product(name: "LiangCore", package: "Liang"),
+                           .product(name: "LiangUI", package: "Liang")],
             path: "Tests/AnpaiShellTests"
         ),
     ]
