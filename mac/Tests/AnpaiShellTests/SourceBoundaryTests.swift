@@ -78,6 +78,13 @@ struct SourceBoundaryTests {
         }
     }
 
+    @Test func sourcesDoNotTellThePersonToLookElsewhere() throws {
+        for file in try swiftFiles() {
+            let text = try String(contentsOf: file, encoding: .utf8)
+            #expect(!text.contains("在量里查看"), "\(file.lastPathComponent) 还有额外说明")
+        }
+    }
+
     @Test func sourcesNeverOpenProjectFactFiles() throws {
         let banned = ["work-graph", "events.jsonl", "results.jsonl", "projectctl", "owner-inbox"]
         for file in try swiftFiles() {

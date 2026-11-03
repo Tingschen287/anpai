@@ -4,7 +4,7 @@ macOS 15 原生 SwiftUI 外壳。项目与节点只经 n075 的 Unix socket 读�
 
 ## 构建与运行
 
-把量仓（含 n078 的 `LiangUI` / `LiangKit`）放在安排仓同级、目录名 `liang-n079`，然后：
+依赖量仓本机 clone（`/Users/joy/ai/05.code/github/Tingschen287/liang`，提交 `8a224dd`，含非敏感额度快照）。然后：
 
 ```bash
 cd mac
@@ -37,7 +37,7 @@ swift test -Xswiftc -F -Xswiftc "$F" \
 测试用 Swift Testing（本机没有 XCTest 可跑）。除布局、偏好、额度交互、对比度外，
 `SourceBoundaryTests` 会扫描 `Sources/`：不许出现网络 API、钥匙串、项目事实文件名。
 
-离屏截图不读项目服务或真实额度，使用 n078 自带的合成额度夹具：
+布局截图不读项目服务，使用 n078 自带的合成额度夹具：
 
 ```bash
 ANPAI_RENDER=/tmp/anpai-shots .build/debug/Anpai
@@ -52,5 +52,6 @@ ANPAI_RENDER=/tmp/anpai-shots .build/debug/Anpai
 ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
 ```
 
-它经 socket 读一次项目和节点，打印 `live read: error=... nodes=... graphRevision=...`，
-画出 `live-read-service-1440.png` 后退出。服务没起时会打印 `error=service_unavailable`。
+它经 socket 读一次项目和节点，额度用本机 `~/.liang/quota-snapshots.json`（不读钥匙串），
+打印 `live read: error=... nodes=... graphRevision=...`，画出 `live-read-service-1440.png` 后退出。
+服务没起时会打印 `error=service_unavailable`。正常启动同样走这份快照，不用合成夹具。

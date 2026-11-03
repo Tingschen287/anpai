@@ -55,15 +55,6 @@ public struct RailView: View {
                 .foregroundStyle(LiangUI.Theme.text)
                 .background(HoverAnchorReader(state: ringState, ids: ringIDs))
             Rectangle().fill(ShellPalette.line(dark)).frame(width: 28, height: 1).padding(.vertical, 6)
-            // Sources the shell refuses to read a quota for (R1): no ring, no
-            // fetch — one line saying where they live instead.
-            if let refused = (quota as? LiveQuotaModel)?.refused, !refused.isEmpty {
-                Text("在量里查看")
-                    .font(.system(size: 10))
-                    .foregroundStyle(ShellPalette.muted(dark))
-                    .help("读取这些来源需要钥匙串或密钥，外壳不取：\(refused.sorted().joined(separator: "、"))")
-                    .accessibilityLabel("在量里查看：\(refused.sorted().joined(separator: "、"))")
-            }
             RailIconButton("gearshape", help: "设置") { state.showsSettings = true }
             RailIconButton(dark ? "sun.max" : "moon", help: dark ? "浅色" : "深色") {
                 preferences.appearance = dark ? .light : .dark

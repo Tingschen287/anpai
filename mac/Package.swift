@@ -9,14 +9,15 @@ let package = Package(
         .executable(name: "Anpai", targets: ["Anpai"]),
     ],
     dependencies: [
-        .package(path: "../../liang-n079"),
+        // 量 main 8a224dd（保留最后成功额度）。用本机 clone 的路径，离线可构建。
+        .package(path: "/Users/joy/ai/05.code/github/Tingschen287/liang"),
     ],
     targets: [
         .target(
             name: "AnpaiShell",
             dependencies: [
-                .product(name: "LiangKit", package: "liang-n079"),
-                .product(name: "LiangUI", package: "liang-n079"),
+                .product(name: "LiangKit", package: "Liang"),
+                .product(name: "LiangUI", package: "Liang"),
             ],
             path: "Sources/AnpaiShell"
         ),

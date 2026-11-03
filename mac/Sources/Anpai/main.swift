@@ -27,7 +27,10 @@ struct AnpaiApp: App {
         let state = ShellState(preferences: preferences) { [weak projectStore] in projectStore?.selectedNode = nil }
         let ringState = ShellRingState(numbers: preferences.quotaNumbers)
         _store = State(initialValue: projectStore)
-        _quota = State(initialValue: screenshot ? SyntheticQuotaModel() : LiveQuotaModel())
+        // Layout shots stay on the synthetic fixture. A normal launch and the
+        // live-read shot use the snapshot-backed model, so the rings are the
+        // ones a started app actually shows.
+        _quota = State(initialValue: rendering ? SyntheticQuotaModel() : LiveQuotaModel())
         _state = State(initialValue: state)
         _ringState = State(initialValue: ringState)
         _ringActions = State(initialValue: ShellRingActions(state: ringState, preferences: preferences) {

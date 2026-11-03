@@ -19,29 +19,36 @@ public final class LiveQuotaModel: QuotaDataSource {
     private static let archive = ["claude-code-3p"]
     private static let usageOnly: Set = ["opencode-go"]
     private let providers: [String: Provider]
-    /// Sources the credential boundary refused (R1): shown as「在量里查看」,
-    /// never built, never asked for a quota.
-    public private(set) var refused: Set<String> = []
+    private let snapshots: any QuotaSnapshotReading
     private var refreshing: Task<Void, Never>?
 
-    public init(builder: ProviderBuilding = LiangProviderBuilder()) {
+    public init(builder: ProviderBuilding = LiangProviderBuilder(),
+                snapshots: any QuotaSnapshotReading = LiangQuotaSnapshots()) {
         let wanted = Self.personal + Self.company + [Self.openCodePlan] + Self.archive
         var made: [String: Provider] = [:]
-        var refused: Set<String> = []
         for id in wanted {
-            if let provider = builder.make(id) {
-                made[id] = provider
-            } else {
-                refused.insert(id)
-            }
+            // `nil` means the boundary refused the definition. It is not built
+            // and never refreshed. Its ring still shows, from the snapshot
+            // file or as unknown.
+            if let provider = builder.make(id) { made[id] = provider }
         }
         providers = made
-        self.refused = refused
-        rows = wanted.map { QuotaRow(id: $0) }
+        self.snapshots = snapshots
+        rows = wanted.map { id in
+            var row = QuotaRow(id: id)
+            if Self.usageOnly.contains(id) {
+                row.isUsageOnly = true
+                row.colorsByModel = true
+            }
+            return row
+        }
+        applySnapshots()
     }
 
-    public var shownPersonal: [QuotaRow] { rows.filter { Self.personal.contains($0.id) && $0.available } }
-    public var showsCompany: Bool { companyRows.contains { $0.available } }
+    /// Personal rings, including a source with no figures yet. That one draws
+    /// as unavailable. Hiding it was the missing entry (R1b).
+    public var shownPersonal: [QuotaRow] { rows.filter { Self.personal.contains($0.id) } }
+    public var showsCompany: Bool { !companyRows.isEmpty }
     public var companyRows: [QuotaRow] { rows.filter { Self.company.contains($0.id) } }
     public var companyTightest: UsageQuota? {
         companyRows.compactMap(\.tightest).min { $0.percentRemaining < $1.percentRemaining }
@@ -94,17 +101,22 @@ public final class LiveQuotaModel: QuotaDataSource {
         isRefreshing = true
         defer { isRefreshing = false }
         let year = wantsYear
-        // Sources the boundary refused are never read — not even probed — so
-        // nothing behind them (a keychain item, a vault, a browser) is touched.
+        applySnapshots()
+        // Only providers the boundary allowed are in `providers`. The rest
+        // keep the snapshot applied above, or stay unknown.
         let reads = providers.map { id, provider in
             Task { @MainActor in await Self.read(provider, id: id, year: year) }
         }
         for read in reads {
             var row = await read.value
             if let index = rows.firstIndex(where: { $0.id == row.id }) {
-                if row.snapshot == nil, row.error?.contains("rateLimited") == true, let kept = rows[index].snapshot {
+                if row.snapshot == nil, let kept = rows[index].snapshot {
+                    let reason: QuotaRefreshFailure = row.error?.contains("rateLimited") == true ? .rateLimited : .other
                     row.snapshot = kept
+                    row.available = true
+                    row.staleness = rows[index].staleness ?? QuotaStaleness(reason: reason, lastSuccessAt: kept.capturedAt)
                     row.error = nil
+                    row.needsSignIn = false
                 }
                 rows[index] = row
             }
@@ -143,6 +155,26 @@ public final class LiveQuotaModel: QuotaDataSource {
             }
         }
         return row
+    }
+
+    /// Fills rows from the snapshot file. A source with no keep stays
+    /// unavailable (the ring is still listed). OpenCode has no keep of its
+    /// own; its ring shows when the company plan keep is present.
+    private func applySnapshots() {
+        let kept = snapshots.load()
+        for index in rows.indices {
+            guard let item = kept[rows[index].id] else { continue }
+            rows[index].snapshot = item.snapshot
+            rows[index].available = true
+            rows[index].staleness = item.staleness
+            rows[index].error = nil
+            rows[index].needsSignIn = false
+        }
+        if rows.first(where: { $0.id == Self.openCodePlan })?.snapshot != nil,
+           let index = rows.firstIndex(where: { $0.id == "opencode-go" }) {
+            rows[index].available = true
+            rows[index].isUsageOnly = true
+        }
     }
 
     private static func increment(_ day: DailyUsageStat) -> Int {

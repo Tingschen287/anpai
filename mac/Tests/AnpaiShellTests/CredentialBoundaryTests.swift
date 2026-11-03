@@ -88,23 +88,32 @@ struct CredentialBoundaryTests {
 
     @Test func shellModelNeverAsksForAKeychainBackedProvider() async {
         let tripwire = TripwireBuilder()
-        let model = LiveQuotaModel(builder: tripwire)
+        let model = LiveQuotaModel(builder: tripwire, snapshots: EmptySnapshots())
         #expect(model.rows.count == 12)
         await model.refresh()
-        // Everything built was verdicted local-only; everything refused was
-        // refused for a credential-store lookup; the shell's own refused set
-        // — what「在量里查看」stands for — is exactly that set.
+        // Everything built was verdicted local-only. Refused sources were
+        // never constructed. They still have a ring, drawn unknown.
         #expect(tripwire.builtVerdicts.values.allSatisfy { $0 == .localOnly })
         #expect(tripwire.refusedIDs.contains("grok"))
         #expect(tripwire.refusedIDs.contains("grok-team"))
         #expect(tripwire.refusedIDs.contains("kimi"))
-        #expect(model.refused == tripwire.refusedIDs)
-        // The rings the shell draws exclude every refused source.
-        for id in model.refused {
-            #expect(!model.shownPersonal.contains { $0.id == id })
-            #expect(!model.companyRows.contains { $0.id == id } || !model.showsCompany)
+        #expect(tripwire.refusedIDs.contains("antigravity"))
+        #expect(tripwire.refusedIDs.contains("opencode-go"))
+        for id in tripwire.refusedIDs {
+            #expect(tripwire.builtVerdicts[id] == nil)
         }
+        #expect(model.shownPersonal.map(\.id) == ["claude", "codex", "grok", "kimi", "antigravity", "opencode-go"])
+        #expect(model.companyRows.map(\.id) == ["grok-team", "minimax", "zai", "deepseek"])
+        #expect(model.showsCompany)
+        #expect(model.shownPersonal.first { $0.id == "grok" }?.available == false)
+        #expect(model.shownPersonal.first { $0.id == "grok" }?.snapshot == nil)
     }
+}
+
+/// No keep on disk: refused sources stay unknown, and the test does not
+/// touch the person's snapshot file.
+private struct EmptySnapshots: QuotaSnapshotReading {
+    func load() -> [String: KeptQuota] { [:] }
 }
 
 /// The injection point the review asked for: a builder that stands where a

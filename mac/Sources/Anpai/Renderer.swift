@@ -17,6 +17,7 @@ enum Renderer {
             ringState.hover = nil
             ringState.open = nil
             await store.refresh()
+            if let live = quota as? LiveQuotaModel { await live.refresh() }
             let nodes = store.snapshot?.nodes.count ?? -1
             let revision = store.snapshot?.graphRevision ?? -1
             print("live read: error=\(store.errorCode ?? "none") nodes=\(nodes) graphRevision=\(revision)")
