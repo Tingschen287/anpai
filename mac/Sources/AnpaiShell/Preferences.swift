@@ -31,17 +31,18 @@ public final class ShellPreferences {
     /// Tests point this at a temporary directory.
     public var logoDirectory: URL?
 
-    private let defaults: UserDefaults
+    private let defaults: UserDefaults?
 
-    public init(defaults: UserDefaults = .standard) {
+    /// Pass nil for an in-memory-only session, such as offline screenshots.
+    public init(defaults: UserDefaults? = .standard) {
         self.defaults = defaults
-        accent = Self.value(AccentTheme.self, for: "accent", in: defaults) ?? .neutral
-        appearance = Self.value(AppearancePreference.self, for: "appearance", in: defaults) ?? .light
-        logo = Self.value(LogoPreference.self, for: "logo", in: defaults) ?? .a4
-        customLogoPath = defaults.string(forKey: "customLogoPath")
-        route = Self.codable(ShellRoute.self, for: "route", in: defaults) ?? ShellRoute()
-        contextVisible = defaults.object(forKey: "contextVisible") as? Bool
-        quotaNumbers = defaults.bool(forKey: "quotaNumbers")
+        accent = defaults.flatMap { Self.value(AccentTheme.self, for: "accent", in: $0) } ?? .neutral
+        appearance = defaults.flatMap { Self.value(AppearancePreference.self, for: "appearance", in: $0) } ?? .light
+        logo = defaults.flatMap { Self.value(LogoPreference.self, for: "logo", in: $0) } ?? .a4
+        customLogoPath = defaults?.string(forKey: "customLogoPath")
+        route = defaults.flatMap { Self.codable(ShellRoute.self, for: "route", in: $0) } ?? ShellRoute()
+        contextVisible = defaults?.object(forKey: "contextVisible") as? Bool
+        quotaNumbers = defaults?.bool(forKey: "quotaNumbers") ?? false
     }
 
     public func remember(_ route: ShellRoute) { self.route = route }
@@ -72,9 +73,9 @@ public final class ShellPreferences {
         defaults.data(forKey: key).flatMap { try? JSONDecoder().decode(T.self, from: $0) }
     }
 
-    private func saveText(_ value: String?, _ key: String) { defaults.set(value, forKey: key) }
-    private func saveFlag(_ value: Bool?, _ key: String) { defaults.set(value, forKey: key) }
+    private func saveText(_ value: String?, _ key: String) { defaults?.set(value, forKey: key) }
+    private func saveFlag(_ value: Bool?, _ key: String) { defaults?.set(value, forKey: key) }
     private func saveCodable<T: Encodable>(_ value: T, _ key: String) {
-        defaults.set(try? JSONEncoder().encode(value), forKey: key)
+        defaults?.set(try? JSONEncoder().encode(value), forKey: key)
     }
 }

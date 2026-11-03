@@ -9,6 +9,16 @@ struct PreferencesTests {
         return (UserDefaults(suiteName: suite)!, suite)
     }
 
+    @Test func inMemoryPreferencesDoNotCarryAcrossSessions() {
+        let first = ShellPreferences(defaults: nil)
+        first.quotaNumbers = true
+        first.appearance = .dark
+        #expect(first.quotaNumbers)
+        let next = ShellPreferences(defaults: nil)
+        #expect(!next.quotaNumbers)
+        #expect(next.appearance == .light)
+    }
+
     @Test func visualPreferencesAndLastObjectSurviveRestart() {
         let (defaults, suite) = defaults()
         defer { defaults.removePersistentDomain(forName: suite) }

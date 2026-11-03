@@ -19,9 +19,8 @@ struct AnpaiApp: App {
         let quotaShots = environment["ANPAI_RENDER_QUOTA"] != nil
         let screenshot = rendering || liveRendering || quotaShots
         self.screenshot = screenshot
-        let defaults = screenshot ? UserDefaults(suiteName: "Anpai.Render")! : .standard
-        if screenshot { defaults.removePersistentDomain(forName: "Anpai.Render") }
-        let preferences = ShellPreferences(defaults: defaults)
+        // Rendering is temporary and must not change the user's preferences.
+        let preferences = ShellPreferences(defaults: screenshot ? nil : .standard)
         _preferences = State(initialValue: preferences)
         // Layout and quota shots never touch the read service. Live rendering does.
         let projectStore = (rendering || quotaShots) ? ProjectStore(snapshot: .fixture) : ProjectStore(client: ReadServiceClient.local())

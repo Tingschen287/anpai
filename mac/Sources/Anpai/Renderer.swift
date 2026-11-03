@@ -31,8 +31,23 @@ enum Renderer {
             let base = URL(fileURLWithPath: folder)
             try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
             let unknown = ProcessInfo.processInfo.environment["ANPAI_QUOTA_UNKNOWN"] == "1"
-            // 读一轮离线来源：截图因此是真实读取与映射路径的产物。
-            if let live = quota as? LiveQuotaModel { await live.refresh() }
+            // The fixture is injected into the same shared model as normal launch.
+            guard let live = quota as? LiveQuotaModel else {
+                print("quota fixture: missing shared model")
+                exit(1)
+            }
+            await live.refresh()
+            if !unknown {
+                let ids = ["grok", "kimi", "antigravity", "opencode-go"]
+                guard ids.allSatisfy({ id in
+                    guard let row = live.rows.first(where: { $0.id == id }) else { return false }
+                    return (row.today ?? 0) > 0 && row.days.contains { !$0.isEmpty }
+                        && row.hours.contains { $0.total > 0 }
+                }) else {
+                    print("quota fixture: missing card history")
+                    exit(1)
+                }
+            }
             for dark in [false, true] {
                 preferences.appearance = dark ? .dark : .light
                 preferences.contextVisible = true
@@ -92,7 +107,15 @@ enum Renderer {
             preferences.quotaNumbers = false
             // 看板先读近一年再截：验收要的是「加载完成」后的状态，不是
             // 「正在读取近一年的记录…」。
-            if let live = quota as? LiveQuotaModel { await live.showYear() }
+            await live.showYear()
+            let historyIDs = ["grok", "kimi", "antigravity", "opencode-go"]
+            guard live.wantsYear, historyIDs.allSatisfy({ id in
+                live.rows.first(where: { $0.id == id })?.year.contains { !$0.isEmpty } == true
+            }) else {
+                print("quota fixture: missing board history")
+                exit(1)
+            }
+            print("quota fixture: card and board history loaded for \(historyIDs.count) sources")
             state.showsBoard = true
             await snap(width: 2000, height: 1100, dark: false,
                        to: base.appendingPathComponent("quota-board-2000.png"),
