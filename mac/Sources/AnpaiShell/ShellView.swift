@@ -20,9 +20,8 @@ public struct ShellView: View {
         self.ringActions = ringActions
     }
 
-    /// The hover capsule is 30 points tall (`HoverLine`). Centering uses that
-    /// height so the line does not wait a second layout pass for its own size.
-    private static let hoverLineHeight: CGFloat = 30
+    /// The open card's height, measured once it is laid out, so it can be centered on its ring.
+    @State private var cardHeight: CGFloat = 0
 
     public var body: some View {
         GeometryReader { geometry in
@@ -38,19 +37,11 @@ public struct ShellView: View {
                              preferences: preferences, state: state)
                         .frame(width: layout.rail)
                     if state.showsBoard {
-                        FullDashboardView(model: quota, showsBrandMark: false, minimumSize: nil)
+                        // The board takes the columns' place; its own back button (and Esc)
+                        // brings them back. Its header shares the columns' 48-point row.
+                        FullDashboardView(model: quota, showsBrandMark: false, minimumSize: nil,
+                                          onClose: { state.showsBoard = false }, headerHeight: Metrics.header)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .overlay(alignment: .topTrailing) {
-                                Button {
-                                    state.showsBoard = false
-                                } label: {
-                                    Image(systemName: "xmark").frame(width: 30, height: 30)
-                                }
-                                .buttonStyle(LiangUI.QuietStyle(boxed: true))
-                                .padding(.trailing, 44)
-                                .padding(.top, 14)
-                                .accessibilityLabel("关闭完整看板")
-                            }
                     } else {
                         ListColumn(store: store, preferences: preferences, state: state)
                             .frame(width: layout.list)
@@ -67,42 +58,37 @@ public struct ShellView: View {
                         }
                     }
                 }
-                if !state.showsBoard, ringState.open != nil {
-                    QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                        AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { ringActions.toggleNumbers() })
+                // Liang draws this action inside a menu. That menu does not
+                // open for a sent click, so the same action is a plain
+                // button only when a test asks for it.
+                if !state.showsBoard, ringState.open != nil,
+                   getenv("ANPAI_UITEST").map({ String(cString: $0) == "1" }) == true {
+                    TestNumberButton(title: ringState.numbers ? "只显示圆环" : "显示数字") {
+                        ringActions.toggleNumbers()
                     }
-                    .offset(x: layout.rail + 12, y: -112)
-                    // Liang draws this action inside a menu. That menu does not
-                    // open for a sent click, so the same action is a plain
-                    // button under the card only when a test asks for it.
-                    if getenv("ANPAI_UITEST").map({ String(cString: $0) == "1" }) == true {
-                        TestNumberButton(title: ringState.numbers ? "只显示圆环" : "显示数字") {
-                            ringActions.toggleNumbers()
-                        }
-                        .frame(width: 120, height: 28)
-                        .offset(x: layout.rail + 24, y: -80)
-                    }
+                    .frame(width: 120, height: 28)
+                    .offset(x: layout.rail + 24, y: -80)
                 }
             }
             .background(ShellPalette.background(dark))
             .foregroundStyle(ShellPalette.text(dark))
+            // Hovering a ring shows its system tooltip and nothing else; a press
+            // opens the card beside that ring, like a popover from the rail.
             .overlayPreferenceValue(RingFramesKey.self) { frames in
                 GeometryReader { proxy in
-                    if !state.showsBoard, ringState.open == nil, let id = ringState.hover, let anchor = frames[id] {
+                    if !state.showsBoard, let id = ringState.open, let anchor = frames[id] {
                         let rect = proxy[anchor]
-                        // Center the line on the button that was actually laid out.
                         QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                            AnyView(EmptyView())
+                            AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { ringActions.toggleNumbers() })
                         }
-                        .fixedSize()
-                        .accessibilityIdentifier("hover-line")
-                        .offset(x: layout.rail + 12,
-                                y: HoverPlacement.top(midY: rect.midY,
-                                                       tipHeight: Self.hoverLineHeight,
-                                                       windowHeight: proxy.size.height))
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("quota-card")
+                        .offset(x: layout.rail + Space.xs,
+                                y: PopoverPlacement.top(midY: rect.midY, height: cardHeight,
+                                                        windowHeight: proxy.size.height))
                     }
                 }
-                .allowsHitTesting(false)
             }
             .sheet(isPresented: Binding(get: { state.showsSettings }, set: { state.showsSettings = $0 })) {
                 SettingsView(preferences: preferences)

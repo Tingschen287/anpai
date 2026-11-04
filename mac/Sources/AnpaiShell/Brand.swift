@@ -5,37 +5,44 @@ public struct BrandLogo: View {
     let customPath: String?
     let accent: Color
     let ink: Color
+    let size: CGFloat
 
-    public init(preference: LogoPreference, customPath: String?, accent: Color, ink: Color) {
+    public init(preference: LogoPreference, customPath: String?, accent: Color, ink: Color, size: CGFloat = Metrics.logo) {
         self.preference = preference
         self.customPath = customPath
         self.accent = accent
         self.ink = ink
+        self.size = size
+    }
+
+    /// A rounded square in the app icon's proportion.
+    static func shape(_ size: CGFloat) -> RoundedRectangle {
+        RoundedRectangle(cornerRadius: size * 0.27, style: .continuous)
     }
 
     public var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: 11).fill(accent)
+            Self.shape(size).fill(accent)
             content
         }
-        .frame(width: 38, height: 38)
-        .clipShape(RoundedRectangle(cornerRadius: 11))
+        .frame(width: size, height: size)
+        .clipShape(Self.shape(size))
         .accessibilityLabel("安排")
     }
 
     @ViewBuilder private var content: some View {
         switch preference {
         case .a4:
-            A4Mark(ink: ink)
+            A4Mark(ink: ink, size: size * 0.68)
         case .an:
-            Text("安").font(.system(size: 20, weight: .bold)).foregroundStyle(ink)
+            Text("安").font(.system(size: size * 0.52, weight: .bold)).foregroundStyle(ink)
         case .dot:
-            Circle().fill(ink).frame(width: 18, height: 18)
+            Circle().fill(ink).frame(width: size * 0.46, height: size * 0.46)
         case .custom:
             if let customPath, let image = NSImage(contentsOfFile: customPath) {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
-                A4Mark(ink: ink)
+                A4Mark(ink: ink, size: size * 0.68)
             }
         }
     }
@@ -43,6 +50,7 @@ public struct BrandLogo: View {
 
 private struct A4Mark: View {
     let ink: Color
+    let size: CGFloat
 
     var body: some View {
         Canvas { context, size in
@@ -70,7 +78,7 @@ private struct A4Mark: View {
                                      width: size.width * 6 / 48, height: size.height * 6 / 48)), with: .color(.black))
         }
         .compositingGroup()
-        .frame(width: 26, height: 26)
+        .frame(width: size, height: size)
     }
 }
 
@@ -89,7 +97,7 @@ public struct BotAvatar: View {
 
     public var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.34).fill(color)
+            RoundedRectangle(cornerRadius: size * 0.3, style: .continuous).fill(color)
             HStack(spacing: size * 0.13) {
                 Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)
                 Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)

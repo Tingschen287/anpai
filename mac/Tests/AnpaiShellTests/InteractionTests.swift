@@ -7,34 +7,125 @@ import Testing
 @Suite(.serialized)
 @MainActor
 struct InteractionTests {
-    @Test func hoverLineCentersOnTheRingAndStaysInsideTheWindow() {
-        #expect(HoverPlacement.top(midY: 220, tipHeight: 40, windowHeight: 900) == 200)
-        // A ring near the top cannot push the line out of the window.
-        #expect(HoverPlacement.top(midY: 10, tipHeight: 40, windowHeight: 900) == 8)
-        // A ring near the bottom keeps the line's own height inside.
-        #expect(HoverPlacement.top(midY: 880, tipHeight: 40, windowHeight: 900) == 852)
+    @Test func cardCentersOnTheRingAndStaysInsideTheWindow() {
+        #expect(PopoverPlacement.top(midY: 420, height: 400, windowHeight: 900) == 220)
+        // A ring near the top cannot push the card out of the window.
+        #expect(PopoverPlacement.top(midY: 10, height: 400, windowHeight: 900) == 8)
+        // A ring near the bottom keeps the card's own height inside.
+        #expect(PopoverPlacement.top(midY: 880, height: 400, windowHeight: 900) == 492)
+        // A card taller than the window keeps its top.
+        #expect(PopoverPlacement.top(midY: 300, height: 1200, windowHeight: 700) == 8)
     }
 
-    /// The line's center follows the ring that was laid out, not an index.
-    /// A moved mouse sets the hover when the ring accepts it. If it does not,
-    /// the same line is checked after the hover state the mouse would set.
-    @Test func hoverLineCentersOnTheLaidOutRing() async throws {
+    /// O1: every rail control — the two sections, each ring, settings — is one
+    /// 32-point square on one center line.
+    @Test func railControlsAreOneSizeOnOneLine() throws {
         let harness = try ShellHarness()
         defer { harness.close() }
-        let company = try #require(harness.host.companyRing())
-        harness.host.moveMouse(to: NSPoint(x: company.midX, y: company.midY))
-        await harness.settle()
-        if harness.ringState.hover != "company" {
-            harness.ringState.hover = "company"
+        var frames: [String: NSRect] = [:]
+        for id in ["section-conversation", "section-staff", "ring-claude", "ring-opencode-go", "ring-company", "open-settings"] {
+            guard let frame = harness.host.axFrame(id) else {
+                Issue.record("no \(id) in \(harness.host.axIdentifiers())")
+                continue
+            }
+            frames[id] = frame
+            #expect(abs(frame.width - Metrics.control) < 0.5 && abs(frame.height - Metrics.control) < 0.5, "\(id) \(frame)")
+        }
+        let centers = frames.values.map(\.midX)
+        #expect((centers.max() ?? 0) - (centers.min() ?? 0) < 0.5)
+        #expect(frames.values.allSatisfy { $0.maxX <= Metrics.rail })
+    }
+
+    /// O3: the rail's logo, the list's header buttons, the main title and the
+    /// context title sit on one center line.
+    @Test func everyColumnHeaderSharesOneCenterLine() throws {
+        let harness = try ShellHarness()
+        defer { harness.close() }
+        var centers: [String: CGFloat] = [:]
+        for id in ["rail-logo", "list-search", "main-title", "context-title"] {
+            guard let frame = harness.host.axFrame(id) else {
+                Issue.record("no \(id) in \(harness.host.axIdentifiers())")
+                continue
+            }
+            centers[id] = frame.midY
+        }
+        let line = harness.host.window.contentLayoutRect.height - Metrics.header / 2
+        for (id, center) in centers {
+            #expect(abs(center - line) < 1, "\(id) center \(center), header line \(line)")
+        }
+    }
+
+    /// O3: the lead row and「要你定」start on one left edge with one height.
+    @Test func leadAndDecisionRowsShareALeftEdge() throws {
+        let harness = try ShellHarness()
+        defer { harness.close() }
+        let lead = try #require(harness.host.axFrame("lead-main"), "\(harness.host.axIdentifiers())")
+        let decisions = try #require(harness.host.axFrame("decisions"), "\(harness.host.axIdentifiers())")
+        #expect(abs(lead.minX - decisions.minX) < 0.5)
+        #expect(abs(lead.width - decisions.width) < 0.5)
+        #expect(abs(lead.height - Metrics.row) < 0.5 && abs(decisions.height - Metrics.row) < 0.5)
+        #expect(abs(lead.minX - (Metrics.rail + Space.xs)) < 0.5)
+    }
+
+    /// O2: hovering a ring lights its own square and draws nothing else — the
+    /// line of quota is the system tooltip — so nothing lands on the list.
+    @Test func hoveringARingDrawsNothingOverTheList() async throws {
+        let harness = try ShellHarness()
+        defer { harness.close() }
+        let before = harness.host.axElements().filter { $0.frame.minX >= Metrics.rail - 0.5 }
+        for id in ["claude", "company"] {
+            harness.ringState.hover = id
             await harness.settle()
+            let after = harness.host.axElements().filter { $0.frame.minX >= Metrics.rail - 0.5 }
+            #expect(after.map(\.id).sorted() == before.map(\.id).sorted(), "hover \(id) added \(after.map(\.id))")
+            #expect(harness.host.axFrame("quota-card") == nil)
         }
-        let ring = try #require(harness.host.companyRing())
-        guard let line = harness.host.hoverLine() else {
-            Issue.record("no hover line hover=\(String(describing: harness.ringState.hover)); \(harness.host.debugTree())")
-            return
+        harness.ringState.hover = nil
+    }
+
+    /// Pressing a ring opens its card beside the rail, centered on that ring.
+    @Test func pressingARingOpensItsCardBesideIt() async throws {
+        let harness = try ShellHarness()
+        defer { harness.close() }
+        let ring = try #require(harness.host.axFrame("ring-claude"), "\(harness.host.axIdentifiers())")
+        harness.host.click(at: NSPoint(x: ring.midX, y: ring.midY))
+        await harness.settle()
+        if harness.ringState.open != "claude" { Issue.record("ring click hit \(harness.host.lastHit)") }
+        #expect(harness.ringState.open == "claude")
+        let card = try #require(harness.host.axFrame("quota-card"), "\(harness.host.axIdentifiers())")
+        #expect(abs(card.minX - (Metrics.rail + Space.xs)) < 0.5)
+        #expect(abs(card.midY - ring.midY) < 1)
+    }
+
+    /// O5: the board's back button closes it, and in the narrowest window the
+    /// back button, range tabs, data time and refresh neither overlap nor leave the window.
+    @Test func theBoardsBackButtonClosesItAndTheHeaderNeverOverlaps() async throws {
+        let harness = try ShellHarness(size: CGSize(width: 1100, height: 700))
+        defer { harness.close() }
+        harness.state.showsBoard = true
+        await harness.settle()
+        var frames: [(String, NSRect)] = []
+        for id in ["board-close", "board-range", "board-freshness", "board-refresh"] {
+            guard let frame = harness.host.axFrame(id) else {
+                Issue.record("no \(id) in \(harness.host.axIdentifiers())")
+                continue
+            }
+            frames.append((id, frame))
+            #expect(frame.minX >= Metrics.rail && frame.maxX <= 1100, "\(id) \(frame)")
         }
-        #expect(abs(line.midY - ring.midY) < 14)
-        #expect(line.minX + 8 >= ring.maxX)
+        for (index, (first, a)) in frames.enumerated() {
+            for (second, b) in frames.dropFirst(index + 1) {
+                #expect(!a.intersects(b), "\(first) \(a) overlaps \(second) \(b)")
+            }
+        }
+        // The back button opens the header, on the columns' 48-point line.
+        let back = try #require(frames.first { $0.0 == "board-close" }?.1)
+        #expect(frames.allSatisfy { $0.0 == "board-close" || $0.1.minX > back.maxX })
+        #expect(abs(back.midY - (700 - Metrics.header / 2)) < 1)
+        harness.host.click(at: NSPoint(x: back.midX, y: back.midY))
+        await harness.settle()
+        if harness.state.showsBoard { Issue.record("back click hit \(harness.host.lastHit)") }
+        #expect(!harness.state.showsBoard)
     }
 
     @Test func clickingANodeThenRestartingRestoresIt() async throws {
@@ -43,7 +134,7 @@ struct InteractionTests {
         let label = NodeSummary(id: "n079_gui_shell", shortName: "SwiftUI 外壳", status: "running").displayName
         harness.host.click(identifier: "node-n079_gui_shell", fallback: harness.host.topNodeRow())
         await harness.settle()
-        if harness.state.route.nodeID == nil { Issue.record("node click hit \(harness.host.lastHit) ids \(harness.host.identifiers())") }
+        if harness.state.route.nodeID == nil { Issue.record("node click hit \(harness.host.lastHit) ids \(harness.host.axIdentifiers())") }
         #expect(harness.state.route.nodeID == "n079_gui_shell")
         #expect(harness.store.selectedNode?.id == "n079_gui_shell")
 
@@ -60,9 +151,9 @@ struct InteractionTests {
         defer { harness.close() }
         harness.host.click(identifier: "node-n079_gui_shell", fallback: harness.host.topNodeRow())
         await harness.settle()
-        harness.host.click(identifier: "section-staff", fallback: harness.host.staffButton())
+        harness.host.click(identifier: "section-staff", fallback: NSPoint(x: Metrics.rail / 2, y: 900 - 104))
         await harness.settle()
-        if harness.state.route.section != .staff { Issue.record("staff click hit \(harness.host.lastHit) ids \(harness.host.identifiers())") }
+        if harness.state.route.section != .staff { Issue.record("staff click hit \(harness.host.lastHit) ids \(harness.host.axIdentifiers())") }
         #expect(harness.state.route.section == .staff)
         #expect(harness.state.route.nodeID == nil)
         #expect(harness.store.selectedNode == nil)
@@ -84,10 +175,10 @@ struct InteractionTests {
         defer { try? FileManager.default.removeItem(at: folder) }
 
         let host = try ViewHost(SettingsView(preferences: preferences, chooseFile: { image }),
-                                size: CGSize(width: 520, height: 360))
+                                size: CGSize(width: 520, height: 340))
         defer { host.close() }
-        host.click(identifier: "upload-logo", fallback: NSPoint(x: 196, y: 117))
-        if preferences.logo != .custom { Issue.record("upload hit \(host.lastHit) ids \(host.identifiers())") }
+        host.click(identifier: "upload-logo", fallback: NSPoint(x: 184, y: 128))
+        if preferences.logo != .custom { Issue.record("upload hit \(host.lastHit) ids \(host.axIdentifiers())") }
         #expect(preferences.logo == .custom)
         let saved = try #require(preferences.customLogoPath)
         #expect(saved.hasPrefix(folder.path))
@@ -102,14 +193,14 @@ struct InteractionTests {
         defer { unsetenv("ANPAI_UITEST") }
         let harness = try ShellHarness()
         defer { harness.close() }
-        harness.host.click(identifier: "ring-claude", fallback: harness.host.topRing())
+        harness.host.click(identifier: "ring-claude", fallback: NSPoint(x: Metrics.rail / 2, y: 900 - 600))
         await harness.settle()
-        if harness.ringState.open != "claude" { Issue.record("ring click hit \(harness.host.lastHit) ids \(harness.host.identifiers())") }
+        if harness.ringState.open != "claude" { Issue.record("ring click hit \(harness.host.lastHit) ids \(harness.host.axIdentifiers())") }
         #expect(harness.ringState.open == "claude")
 
         // Same action as the card menu. The menu itself does not open for a sent click.
         harness.host.click(identifier: "toggle-numbers", fallback: harness.host.numberButton())
-        if !harness.ringState.numbers { Issue.record("number click hit \(harness.host.lastHit) ids \(harness.host.identifiers())") }
+        if !harness.ringState.numbers { Issue.record("number click hit \(harness.host.lastHit) ids \(harness.host.axIdentifiers())") }
         #expect(harness.ringState.numbers)
         #expect(harness.preferences.quotaNumbers)
 
@@ -128,7 +219,7 @@ private struct ShellHarness {
     let host: ViewHost<ShellView>
     private let suite: String
 
-    init() throws {
+    init(size: CGSize = CGSize(width: 1440, height: 900)) throws {
         suite = "AnpaiTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         self.defaults = defaults
@@ -144,7 +235,7 @@ private struct ShellHarness {
         self.ringState = ringState
         host = try ViewHost(ShellView(store: store, quota: SyntheticQuotaModel(), preferences: preferences,
                                       state: state, ringState: ringState, ringActions: actions),
-                            size: CGSize(width: 1440, height: 900))
+                            size: size)
     }
 
     func settle() async {
@@ -172,6 +263,9 @@ private final class ViewHost<V: View> {
     init(_ view: V, size: CGSize) throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        // SwiftUI builds its accessibility tree only for an assistive client;
+        // this flag, set in-process, asks for it so tests can find elements by identifier.
+        app.setValue(true, forKey: "accessibilityEnhancedUserInterface")
         let host = NSHostingView(rootView: view)
         host.frame = NSRect(origin: .zero, size: size)
         let window: NSWindow
@@ -200,26 +294,27 @@ private final class ViewHost<V: View> {
     /// First node row: the top status dot, then into the row beside it.
     func topNodeRow() -> NSPoint { point(where: { abs($0.width - 8) < 1 && abs($0.height - 8) < 1 && $0.minX > 1000 }, nudgeX: 36) }
 
-    /// The button under the conversation icon.
-    func staffButton() -> NSPoint {
-        let chat = rect(where: { abs($0.width - 44) < 1 && abs($0.height - 44) < 1 && $0.minX < 80 })
-        guard let chat else { return NSPoint(x: 38, y: 760) }
-        return NSPoint(x: chat.midX, y: chat.minY - 28)
+    /// SwiftUI's accessibility tree, read in this process: every element that
+    /// has an identifier, with its frame in window coordinates.
+    func axElements() -> [(id: String, frame: NSRect)] {
+        var out: [(id: String, frame: NSRect)] = []
+        func walk(_ element: Any, depth: Int) {
+            guard depth < 60 else { return }
+            let object = element as AnyObject
+            if let id = object.accessibilityIdentifier?(), !id.isEmpty, let screen = object.accessibilityFrame?() {
+                out.append((id, window.convertFromScreen(screen)))
+            }
+            for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
+        }
+        if let content = window.contentView { walk(content, depth: 0) }
+        return out
     }
 
-    /// Top quota ring.
-    func topRing() -> NSPoint { point(where: { abs($0.width - 32) < 1 && abs($0.height - 32) < 1 && $0.minX < 80 }, nudgeX: 0) }
-
-    /// Lowest quota ring in the rail: the company ring.
-    func companyRing() -> NSRect? {
-        rect(where: { abs($0.width - 32) < 1 && abs($0.height - 32) < 1 && $0.minX < 90 }, pickHighest: false)
+    func axFrame(_ identifier: String) -> NSRect? {
+        axElements().first { $0.id == identifier }?.frame
     }
 
-    /// The hover capsule sits to the right of the rail and is about 30 points tall.
-    func hoverLine() -> NSRect? {
-        let lines = hitRects().filter { abs($0.height - 30) < 2 && $0.width > 80 && $0.minX > 70 }
-        return lines.max { $0.width < $1.width }
-    }
+    func axIdentifiers() -> String { axElements().map(\.id).joined(separator: ",") }
 
     func moveMouse(to point: NSPoint) {
         window.makeKey()
@@ -260,7 +355,7 @@ private final class ViewHost<V: View> {
     }
 
     func click(identifier: String, fallback: NSPoint) {
-        if let rect = frame(identifier: identifier) {
+        if let rect = frame(identifier: identifier) ?? axFrame(identifier) {
             click(at: NSPoint(x: rect.midX, y: rect.midY))
             return
         }

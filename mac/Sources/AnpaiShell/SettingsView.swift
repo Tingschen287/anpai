@@ -15,24 +15,24 @@ public struct SettingsView: View {
 
     public var body: some View {
         let dark = scheme == .dark
-        VStack(alignment: .leading, spacing: 24) {
+        VStack(alignment: .leading, spacing: Space.l) {
             HStack {
-                Text("设置").font(.system(size: 17, weight: .semibold))
+                Text("设置").font(.system(size: 15, weight: .semibold))
                 Spacer()
                 SmallIconButton("xmark", help: "关闭") { dismiss() }
             }
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 Text("主题色").font(.system(size: 13, weight: .semibold))
-                HStack(spacing: 16) {
+                HStack(spacing: Space.m) {
                     ForEach(AccentTheme.allCases, id: \.self) { accent in
                         Button {
                             preferences.accent = accent
                         } label: {
-                            VStack(spacing: 6) {
+                            VStack(spacing: Space.xs) {
                                 Circle()
                                     .fill(accent.colors(dark: dark).accent)
-                                    .frame(width: 34, height: 34)
+                                    .frame(width: Metrics.control, height: Metrics.control)
                                     .overlay(Circle().stroke(ShellPalette.line(dark)))
                                     .overlay {
                                         if preferences.accent == accent {
@@ -50,18 +50,18 @@ public struct SettingsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 Text("Logo").font(.system(size: 13, weight: .semibold))
-                HStack(spacing: 14) {
+                HStack(spacing: Space.m) {
                     ForEach([LogoPreference.a4, .an, .dot], id: \.self) { logo in
                         Button { preferences.logo = logo } label: {
                             BrandLogo(preference: logo, customPath: preferences.customLogoPath,
                                       accent: preferences.accent.colors(dark: dark).accent,
-                                      ink: preferences.accent.colors(dark: dark).ink)
+                                      ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
                                 .overlay {
-                                    RoundedRectangle(cornerRadius: 11)
+                                    BrandLogo.shape(Metrics.control + Space.xs)
                                         .stroke(preferences.logo == logo ? ShellPalette.text(dark) : .clear, lineWidth: 2)
-                                        .padding(-4)
+                                        .padding(-Space.xxs)
                                 }
                         }
                         .buttonStyle(.plain)
@@ -70,7 +70,7 @@ public struct SettingsView: View {
                     if preferences.logo == .custom, preferences.customLogoPath != nil {
                         BrandLogo(preference: .custom, customPath: preferences.customLogoPath,
                                   accent: preferences.accent.colors(dark: dark).accent,
-                                  ink: preferences.accent.colors(dark: dark).ink)
+                                  ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
                     }
                     SmallIconButton("square.and.arrow.up", help: "上传图片") { chooseImage() }
                         .accessibilityIdentifier("upload-logo")
@@ -80,7 +80,7 @@ public struct SettingsView: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: Space.s) {
                 Text("外观").font(.system(size: 13, weight: .semibold))
                 Picker("外观", selection: Binding(
                     get: { preferences.appearance },
@@ -94,7 +94,7 @@ public struct SettingsView: View {
                 .frame(width: 240)
             }
         }
-        .padding(24)
+        .padding(Space.l)
         .frame(width: 520)
         .background(ShellPalette.background(dark))
         .foregroundStyle(ShellPalette.text(dark))

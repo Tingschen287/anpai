@@ -1,5 +1,8 @@
 import SwiftUI
 
+/// The list: a header row with search and add, then rows on one grid — each
+/// row's fill 8 points in from the column edges, its 28-point icon 8 points
+/// further in, so the lead and「要你定」share a left edge, an icon size and a height.
 public struct ListColumn: View {
     let store: ProjectStore
     let preferences: ShellPreferences
@@ -14,60 +17,74 @@ public struct ListColumn: View {
 
     public var body: some View {
         let dark = scheme == .dark
-        VStack(spacing: 0) {
-            HStack {
+        let colors = preferences.accent.colors(dark: dark)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Space.xxs) {
                 Spacer()
                 SmallIconButton("magnifyingglass", help: "搜索") {}
+                    .accessibilityIdentifier("list-search")
                 SmallIconButton("plus", help: "添加 bot") {}
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 14)
+            .frame(height: Metrics.header)
 
             if state.route.section == .staff {
                 Text("员工")
-                    .font(.system(size: 15, weight: .semibold))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 22)
-                    .padding(.top, 16)
+                    .font(.system(size: 13, weight: .semibold))
+                    .padding(.horizontal, Space.xs)
+                    .frame(height: Metrics.row)
                 Spacer()
             } else {
-                Button { state.select(leadID: "main") } label: {
-                    VStack(spacing: 6) {
-                        BotAvatar(size: 56, color: preferences.accent.colors(dark: dark).accent,
-                                  ink: preferences.accent.colors(dark: dark).ink)
-                        Text(store.snapshot?.project.displayName ?? "安排")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(ShellPalette.text(dark))
-                    }
-                    .padding(.horizontal, 14).padding(.vertical, 8)
-                    .background(RoundedRectangle(cornerRadius: 14).fill(ShellPalette.selected(dark)))
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity)
-                .padding(.top, 8)
-
-                VStack(spacing: 6) {
-                    HStack(spacing: 11) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 11).fill(preferences.accent.colors(dark: dark).accent)
-                            Image(systemName: "tray")
-                                .font(.system(size: 16))
-                                .foregroundStyle(preferences.accent.colors(dark: dark).ink)
+                VStack(spacing: Space.xxs) {
+                    Button { state.select(leadID: "main") } label: {
+                        ListRow(title: store.snapshot?.project.displayName ?? "安排", selected: true) {
+                            BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
                         }
-                        .frame(width: 36, height: 36)
-                        Text("要你定").font(.system(size: 14, weight: .semibold))
-                        Spacer()
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 9)
-                    .contentShape(Rectangle())
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("lead-main")
+                    ListRow(title: "要你定", selected: false) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
+                            Image(systemName: "tray")
+                                .font(.system(size: Metrics.headerSymbol, weight: .medium))
+                                .foregroundStyle(colors.ink)
+                        }
+                        .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    }
+                    .accessibilityIdentifier("decisions")
                 }
-                .padding(.horizontal, 10)
-                .padding(.top, 12)
                 Spacer()
             }
         }
+        .padding(.horizontal, Space.xs)
         .frame(maxHeight: .infinity)
         .background(ShellPalette.sidebar(dark))
-        .overlay(alignment: .trailing) { Rectangle().fill(ShellPalette.line(dark)).frame(width: 1) }
+        .overlay(alignment: .trailing) { Hairline(vertical: true) }
+    }
+}
+
+/// One list row: an icon, a title, the selection fill when chosen.
+struct ListRow<Icon: View>: View {
+    let title: String
+    let selected: Bool
+    @ViewBuilder let icon: Icon
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        HStack(spacing: Space.xs) {
+            icon
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(ShellPalette.text(dark))
+                .lineLimit(1).truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, Space.xs)
+        .frame(height: Metrics.row)
+        .background(RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous)
+            .fill(selected ? ShellPalette.selected(dark) : .clear))
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
     }
 }

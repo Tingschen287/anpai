@@ -10,7 +10,7 @@ public struct ColumnLayout: Equatable, Sendable {
     public var total: CGFloat { rail + list + main + context }
 
     public static func make(width: CGFloat, showsContext: Bool, quotaNumbers: Bool = false) -> ColumnLayout {
-        let rail: CGFloat = quotaNumbers ? 132 : 76
+        let rail = quotaNumbers ? Metrics.railNumbers : Metrics.rail
         let list = max(250, width * 0.20)
         let context = showsContext ? max(300, width * 0.25) : 0
         return ColumnLayout(rail: rail, list: list, main: max(0, width - rail - list - context), context: context)
