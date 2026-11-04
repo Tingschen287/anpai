@@ -55,6 +55,7 @@ enum Renderer {
                     exit(1)
                 }
             }
+            printTooltips(quota)
             for dark in [false, true] {
                 preferences.appearance = dark ? .dark : .light
                 preferences.contextVisible = true
@@ -124,15 +125,45 @@ enum Renderer {
             }
             print("quota fixture: card and board history loaded for \(historyIDs.count) sources")
             state.showsBoard = true
-            await snap(width: 2000, height: 1100, dark: false,
-                       to: base.appendingPathComponent("quota-board-2000.png"),
-                       store: store, quota: quota, preferences: preferences, state: state,
+            for dark in [false, true] {
+                preferences.appearance = dark ? .dark : .light
+                let tail = dark ? "-dark" : ""
+                for (width, height) in [(2000, 1100), (1440, 900), (1100, 700)] {
+                    let name = width == 2000 ? "quota-board-2000" : "quota-board-\(width)x\(height)"
+                    await snap(width: width, height: height, dark: dark,
+                               to: base.appendingPathComponent("\(name)\(tail).png"),
+                               store: store, quota: quota, preferences: preferences, state: state,
+                               ringState: ringState, ringActions: ringActions)
+                }
+            }
+            state.showsBoard = false
+            preferences.appearance = .light
+            // The owner's real-machine frame: the read service not started, a ring hovered.
+            // A socket that does not exist answers service_unavailable, as it did there.
+            let down = ProjectStore(client: ReadServiceClient(
+                socketPath: FileManager.default.temporaryDirectory.appendingPathComponent("anpai-render-no-service.sock").path,
+                projectRoot: "/nonexistent"))
+            await down.refresh()
+            print("owner frame: read error=\(down.errorCode ?? "none")")
+            preferences.contextVisible = nil
+            ringState.hover = "claude"
+            await snap(width: 1440, height: 900, dark: false,
+                       to: base.appendingPathComponent("owner-compare-shell-1440.png"),
+                       store: down, quota: quota, preferences: preferences, state: state,
                        ringState: ringState, ringActions: ringActions)
+            ringState.hover = nil
             return true
         }
         guard let folder = ProcessInfo.processInfo.environment["ANPAI_RENDER"] else { return false }
         let base = URL(fileURLWithPath: folder)
         try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        printTooltips(quota)
+        func shot(_ name: String, width: Int, height: Int, dark: Bool) async {
+            await snap(width: width, height: height, dark: dark,
+                       to: base.appendingPathComponent("\(name)\(dark ? "-dark" : "").png"),
+                       store: store, quota: quota, preferences: preferences, state: state,
+                       ringState: ringState, ringActions: ringActions)
+        }
         for dark in [false, true] {
             preferences.appearance = dark ? .dark : .light
             preferences.contextVisible = nil
@@ -140,63 +171,60 @@ enum Renderer {
             state.showsSettings = false
             ringState.hover = nil
             ringState.open = nil
-            for width in [1440, 2000] {
-                let height = width == 1440 ? 900 : 1100
-                await snap(width: width, height: height, dark: dark,
-                           to: base.appendingPathComponent("shell-\(width)\(dark ? "-dark" : "").png"),
-                           store: store, quota: quota, preferences: preferences, state: state,
-                           ringState: ringState, ringActions: ringActions)
-            }
+            // Narrow (the window's minimum), the owner's 1440, and wide.
+            await shot("shell-1100x700", width: 1100, height: 700, dark: dark)
+            await shot("shell-1440", width: 1440, height: 900, dark: dark)
+            await shot("shell-2000", width: 2000, height: 1100, dark: dark)
+            // A hovered ring: only its own square lights; the tooltip is the system's.
             ringState.hover = "claude"
-            await snap(width: 1440, height: 900, dark: dark,
-                       to: base.appendingPathComponent("hover-claude\(dark ? "-dark" : "").png"),
-                       store: store, quota: quota, preferences: preferences, state: state,
-                       ringState: ringState, ringActions: ringActions)
-            // R5: the same hover on the last ring — the line follows the ring
-            // it explains instead of sitting at one fixed height.
-            ringState.hover = "company"
-            await snap(width: 1440, height: 900, dark: dark,
-                       to: base.appendingPathComponent("hover-company\(dark ? "-dark" : "").png"),
-                       store: store, quota: quota, preferences: preferences, state: state,
-                       ringState: ringState, ringActions: ringActions)
+            await shot("hover-claude", width: 1440, height: 900, dark: dark)
             ringState.hover = nil
+            // A pressed ring: the card opens beside it, kept inside the window.
             ringState.open = "claude"
-            await snap(width: 1440, height: 900, dark: dark,
-                       to: base.appendingPathComponent("card-claude\(dark ? "-dark" : "").png"),
-                       store: store, quota: quota, preferences: preferences, state: state,
-                       ringState: ringState, ringActions: ringActions)
+            await shot("card-claude", width: 1440, height: 900, dark: dark)
+            ringState.open = "company"
+            await shot("card-company-1100x700", width: 1100, height: 700, dark: dark)
             ringState.open = nil
             state.showsBoard = true
-            await snap(width: 2000, height: 1100, dark: dark,
-                       to: base.appendingPathComponent("board-2000\(dark ? "-dark" : "").png"),
-                       store: store, quota: quota, preferences: preferences, state: state,
-                       ringState: ringState, ringActions: ringActions)
+            await shot("board-1100x700", width: 1100, height: 700, dark: dark)
+            await shot("board-2000", width: 2000, height: 1100, dark: dark)
             state.showsBoard = false
+            ringState.numbers = true
+            preferences.quotaNumbers = true
+            await shot("numbers-1440", width: 1440, height: 900, dark: dark)
+            ringState.numbers = false
+            preferences.quotaNumbers = false
             state.showsSettings = true
             await draw(view: SettingsView(preferences: preferences)
                 .environment(\.colorScheme, dark ? .dark : .light),
-                       size: CGSize(width: 520, height: 360), dark: dark,
+                       size: CGSize(width: 520, height: 340), dark: dark,
                        to: base.appendingPathComponent("settings\(dark ? "-dark" : "").png"))
             state.showsSettings = false
         }
         preferences.appearance = .light
         preferences.contextVisible = true
-        await snap(width: 1440, height: 900, dark: false,
-                   to: base.appendingPathComponent("shell-1440-four-columns.png"),
-                   store: store, quota: quota, preferences: preferences, state: state,
-                   ringState: ringState, ringActions: ringActions)
+        await shot("shell-1440-four-columns", width: 1440, height: 900, dark: false)
         preferences.contextVisible = nil
         for dark in [false, true] {
             preferences.appearance = dark ? .dark : .light
             preferences.accent = .orange
-            await snap(width: 1440, height: 900, dark: dark,
-                       to: base.appendingPathComponent("accent-orange-1440\(dark ? "-dark" : "").png"),
-                       store: store, quota: quota, preferences: preferences, state: state,
-                       ringState: ringState, ringActions: ringActions)
+            await shot("accent-orange-1440", width: 1440, height: 900, dark: dark)
         }
         preferences.accent = .neutral
         preferences.appearance = .light
         return true
+    }
+
+    /// What each ring's system tooltip says. A bitmap of the view cannot show
+    /// the tooltip's own window, so the words go to the log instead.
+    private static func printTooltips(_ quota: any QuotaDataSource) {
+        for row in quota.shownPersonal {
+            let text = QuotaText.hoverText(row: row, plan: quota.plan(for: row.id))
+            print("tooltip ring-\(row.id): \(text.replacingOccurrences(of: "\n", with: " ⏎ "))")
+        }
+        if quota.showsCompany {
+            print("tooltip ring-company: \(QuotaText.companyHoverText(quota).replacingOccurrences(of: "\n", with: " ⏎ "))")
+        }
     }
 
     private static func snap(width: Int, height: Int, dark: Bool, to url: URL,

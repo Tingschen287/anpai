@@ -51,8 +51,17 @@ swift test --disable-automatic-resolution --disable-keychain --disable-netrc --d
 ANPAI_RENDER=/tmp/anpai-shots .build/debug/Anpai
 ```
 
-输出 1440×900、2000×1100 的浅色/深色外壳，1440 手动开上下文栏的四栏图、主题色（橙）
-生效图、悬停、卡片、完整看板与设置（浅色深色）。正常启动永远不启用这套合成夹具。
+输出浅色/深色两套：窄（1100×700，窗口最小尺寸）、1440×900、宽（2000×1100）外壳，
+悬停圆环（只亮圆环自己的方块；一行额度是系统 tooltip，位图画不出 tooltip 窗口，
+文字打印在日志 `tooltip ring-…` 行）、点开卡片（贴着圆环打开）、窄窗口下最低处的公司
+卡片、窄与宽两种完整看板、数字模式与设置；另有 1440 四栏图和主题色（橙）生效图。
+正常启动永远不启用这套合成夹具。
+
+外壳的间距与尺寸都来自 `Sources/AnpaiShell/Metrics.swift`：4pt 栅格的 `Space`，和
+`Metrics`（各栏标题行 48、侧栏 56、侧栏控件 32 见方、圆环 24、列表行 40、图标 28 等），
+`MetricsTests` 检查它们都是 4 的倍数；`InteractionTests` 检查侧栏控件同尺寸同中线、
+各栏标题行同一中线、主管行与「要你定」同一左边缘、悬停圆环不在侧栏外画任何东西、
+卡片贴圆环打开、窄窗口完整看板的返回/时间范围/数据时间/刷新互不重叠且返回按钮可关闭。
 
 额度证据截图通过 `QuotaModel(providers:sourceIDs:snapshots:now:)` 注入离线夹具：
 临时目录里的本地 JSON 文件当接口、固定的合成账号、本地 JSONL 当历史；网络、CLI、
@@ -65,7 +74,9 @@ ANPAI_RENDER_QUOTA=/tmp/anpai-quota .build/debug/Anpai
 ANPAI_QUOTA_UNKNOWN=1 ANPAI_RENDER_QUOTA=/tmp/anpai-quota-unknown .build/debug/Anpai
 ```
 
-看板截图先 `showYear()` 读近一年再画，落在「加载完成」状态。
+看板截图先 `showYear()` 读近一年再画，落在「加载完成」状态；看板在 2000×1100、
+1440×900、1100×700 各画浅色深色。`owner-compare-shell-1440.png` 复现 owner 真机那一帧：
+读取服务没起（不存在的 socket，`service_unavailable`）、悬停 Claude 圆环。
 
 要多验证一次真实读取链路，先启动上面的读取服务，再：
 
