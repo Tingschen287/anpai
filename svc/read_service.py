@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
 """Local-only project read service backed by projectctl read subcommands.
 
-The service relays metadata-only JSON: no evidence, review, loop-log or event
-body text crosses the socket (projectctl returns whitelist projections only).
+The service relays metadata-only JSON (ops project, node, node_directory, events,
+file): no evidence, review, loop-log or event body text crosses the socket
+(projectctl returns whitelist projections only).
+The optional owner inbox view (op "inbox", n077) follows the same rule: entry
+text is returned as byte ranges plus sha256, never as text.
+The dispatch effort view (op "dispatch_effort", n076) is also read-only: effort
+enums and the fixed value table cross the socket; the adjustment reason is only
+a character count plus sha256.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -19,6 +26,9 @@ import subprocess
 import sys
 import threading
 from typing import Any
+
+from inbox import InboxError
+from inbox_answers import inbox_view
 
 
 MAX_REQUEST_BYTES = 64 * 1024
@@ -43,7 +53,24 @@ SERVICE_ERROR_MESSAGES = {
     "projectctl_invalid_response": "projectctl returned an invalid response",
     "projectctl_failed": "projectctl read failed",
     "internal_error": "internal read service error",
+    # 收件箱读取（n077）：文件路径由服务启动参数 --inbox 指定，请求里不能指定路径。
+    "inbox_not_configured": "inbox read is not configured on this service",
+    "inbox_unsafe": "inbox is not a single regular file",
+    "inbox_unreadable": "inbox could not be read",
+    "inbox_too_large": "inbox is too large",
+    "inbox_invalid_encoding": "inbox is not valid UTF-8",
+    "answers_unsafe": "answers file is not a single regular file",
+    "answers_unreadable": "answers file could not be read",
+    "answers_too_large": "answers file is too large",
+    # 派工思考程度（n076，设计稿 §5.1 第 9a 条）。路径只来自启动参数。
+    "dispatch_not_configured": "dispatch effort read is not configured on this service",
+    "dispatch_unsafe": "dispatch effort source is not a single regular file",
+    "dispatch_unreadable": "dispatch effort source could not be read",
+    "dispatch_invalid": "dispatch effort source is invalid",
+    "dispatch_too_large": "dispatch effort source is too large",
 }
+DISPATCH_EFFORT_MAX_BYTES = 2_000_000
+DISPATCH_EFFORT_VALUES = ("低", "中", "高", "更高", "最高")
 # projectctl 读取命令的固定错误码（见 projectctl READ_ERROR_MESSAGES）；svc 只转发错误码。
 PROJECTCTL_READ_ERROR_CODES = frozenset(
     {
@@ -98,6 +125,10 @@ class ProjectCtlClient:
         ]
         if operation == "project":
             arguments.append("read-project")
+        elif operation == "node_directory":
+            # 完整节点目录（n081）：Graph 全部节点的编号、校验过的简称、状态、轮次与最近执行者。
+            # 不带任何参数，请求里的其它键一律不转发。
+            arguments.append("read-node-directory")
         elif operation == "node":
             node_id = request.get("node_id")
             if not isinstance(node_id, str) or not node_id:
@@ -207,10 +238,18 @@ class ReadServer(socketserver.ThreadingUnixStreamServer):
         *,
         max_connections: int = MAX_CONCURRENT_CONNECTIONS,
         connection_read_timeout: float = CONNECTION_READ_TIMEOUT,
+        inbox_path: str | None = None,
+        dispatch_state: str | None = None,
+        dispatch_routing: str | None = None,
+        dispatch_catalog: str | None = None,
     ) -> None:
         if max_connections < 1 or connection_read_timeout <= 0:
             raise ValueError("connection limits must be positive")
         self.client = client
+        self.inbox_path = os.path.abspath(inbox_path) if inbox_path else None
+        self.dispatch_state = os.path.abspath(dispatch_state) if dispatch_state else None
+        self.dispatch_routing = os.path.abspath(dispatch_routing) if dispatch_routing else None
+        self.dispatch_catalog = os.path.abspath(dispatch_catalog) if dispatch_catalog else None
         self.connection_read_timeout = connection_read_timeout
         self._connection_slots = threading.BoundedSemaphore(max_connections)
         super().__init__(socket_path, ReadRequestHandler)
@@ -246,10 +285,249 @@ class ReadServer(socketserver.ThreadingUnixStreamServer):
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         if request.get("op") == "health":
             return {"ok": True, "result": {"status": "ok", "service": "anpai-read", "version": 1}}
+        if request.get("op") == "inbox":
+            return self.read_inbox()
+        if request.get("op") == "dispatch_effort":
+            return self.read_dispatch_effort(request)
         return self.client.call(request)
 
+    def read_inbox(self) -> dict[str, Any]:
+        """收件箱的结构化结果：待你定、已定、信任档位表，叠加答复文件里未合并的答复。
+        只读、不写盘，人写文本只给字节范围与 sha256，答复只给 request_id 与 sha256。
 
-def serve(socket_path: str, projectctl: str) -> int:
+        写回答复不在本服务：见 inbox_write_service.py（另一个进程、另一个 socket，只给 owner 界面）。
+        """
+        if not self.inbox_path:
+            raise ReadServiceError("inbox_not_configured")
+        try:
+            result = inbox_view(self.inbox_path)
+        except InboxError as exc:
+            code = exc.code if exc.code in SERVICE_ERROR_MESSAGES else "internal_error"
+            log_code(code)
+            raise ReadServiceError(code) from exc
+        return {"ok": True, "result": result}
+
+    def read_dispatch_effort(self, request: dict[str, Any]) -> dict[str, Any]:
+        """§5.1 第 9a 条。只读。原因只给字数和 sha256，不回原文。"""
+        if any(key not in {"op", "limit"} for key in request):
+            raise ReadServiceError("argument_invalid")
+        limit = request.get("limit", 50)
+        if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
+            raise ReadServiceError("argument_invalid")
+        if not self.dispatch_state or not self.dispatch_routing or not self.dispatch_catalog:
+            raise ReadServiceError("dispatch_not_configured")
+        try:
+            result = dispatch_effort_view(
+                self.dispatch_state, self.dispatch_routing, self.dispatch_catalog, limit
+            )
+        except ReadServiceError:
+            raise
+        except Exception as exc:
+            log_code("internal_error")
+            raise ReadServiceError("internal_error") from exc
+        return {"ok": True, "result": result}
+
+
+def _regular_file(path: str) -> None:
+    if os.path.islink(path) or not os.path.isfile(path):
+        raise ReadServiceError("dispatch_unsafe")
+    try:
+        size = os.path.getsize(path)
+    except OSError as exc:
+        log_code("dispatch_unreadable")
+        raise ReadServiceError("dispatch_unreadable") from exc
+    if size > DISPATCH_EFFORT_MAX_BYTES:
+        raise ReadServiceError("dispatch_too_large")
+
+
+def _read_json_file(path: str) -> Any:
+    _regular_file(path)
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+        return json.loads(text)
+    except (OSError, UnicodeError) as exc:
+        log_code("dispatch_unreadable")
+        raise ReadServiceError("dispatch_unreadable") from exc
+    except json.JSONDecodeError as exc:
+        log_code("dispatch_invalid")
+        raise ReadServiceError("dispatch_invalid") from exc
+
+
+def _family_of(spec: dict[str, Any]) -> str:
+    argv = spec.get("argv") if isinstance(spec.get("argv"), list) else []
+    argv0 = os.path.basename(str(argv[0])).lower() if argv else ""
+    mapped = {
+        "codex": "codex", "claude": "claude", "grok": "grok", "kimi": "kimi",
+        "opencode": "opencode", "agy": "antigravity",
+    }
+    if argv0 in mapped:
+        return mapped[argv0]
+    kind = spec.get("kind")
+    if isinstance(kind, str):
+        return kind
+    model = spec.get("model") if isinstance(spec.get("model"), str) else ""
+    if model.startswith("opencode/") or model.startswith("jwipc/"):
+        return "opencode"
+    if model.startswith("kimi"):
+        return "kimi"
+    return ""
+
+
+def _effort_or_none(value: Any) -> str | None:
+    if isinstance(value, str) and value in DISPATCH_EFFORT_VALUES:
+        return value
+    return None
+
+
+def _model_table(catalog: dict[str, Any]) -> tuple[list[dict[str, str]], dict[str, list[str]]]:
+    """模型支持表。未登记是未知，空列表是不支持。与 dispatch 共用 effort_catalog.json 的 models。"""
+    models = catalog.get("models")
+    if not isinstance(models, dict):
+        raise ReadServiceError("dispatch_invalid")
+    sources = models.get("sources")
+    entries = models.get("entries")
+    if not isinstance(sources, list) or not sources or not isinstance(entries, dict):
+        raise ReadServiceError("dispatch_invalid")
+    clean_sources: list[dict[str, str]] = []
+    for source in sources:
+        if not isinstance(source, dict):
+            raise ReadServiceError("dispatch_invalid")
+        version = source.get("version")
+        ref = source.get("ref")
+        if not isinstance(version, str) or not version or not isinstance(ref, str) or not ref:
+            raise ReadServiceError("dispatch_invalid")
+        item = {"version": version, "ref": ref}
+        family = source.get("family")
+        rule = source.get("rule")
+        if isinstance(family, str):
+            item["family"] = family
+        if isinstance(rule, str):
+            item["rule"] = rule
+        clean_sources.append(item)
+    clean_entries: dict[str, list[str]] = {}
+    for model, levels in entries.items():
+        if not isinstance(model, str) or not model or not isinstance(levels, list):
+            raise ReadServiceError("dispatch_invalid")
+        if any(not isinstance(level, str) or level not in DISPATCH_EFFORT_VALUES for level in levels):
+            raise ReadServiceError("dispatch_invalid")
+        if len(levels) != len(set(levels)):
+            raise ReadServiceError("dispatch_invalid")
+        clean_entries[model] = list(levels)
+    return clean_sources, clean_entries
+
+
+def dispatch_effort_view(state_dir: str, routing_path: str, catalog_path: str, limit: int) -> dict[str, Any]:
+    if os.path.islink(state_dir) or not os.path.isdir(state_dir):
+        raise ReadServiceError("dispatch_unsafe")
+    catalog = _read_json_file(catalog_path)
+    routing = _read_json_file(routing_path)
+    if not isinstance(catalog, dict) or not isinstance(routing, dict):
+        raise ReadServiceError("dispatch_invalid")
+    values = catalog.get("values")
+    families = catalog.get("families")
+    if values != list(DISPATCH_EFFORT_VALUES) or not isinstance(families, dict):
+        raise ReadServiceError("dispatch_invalid")
+    model_sources, model_entries = _model_table(catalog)
+    rank = {value: index for index, value in enumerate(DISPATCH_EFFORT_VALUES)}
+    tables: dict[str, Any] = {}
+    for name, fam in families.items():
+        if not isinstance(name, str) or not isinstance(fam, dict):
+            continue
+        opened = fam.get("open") is True
+        item: dict[str, Any] = {"open": opened, "label": fam.get("label") if isinstance(fam.get("label"), str) else name}
+        if opened and isinstance(fam.get("argv"), dict):
+            item["values"] = [
+                {"unified": value, "argv": list(fam["argv"][value])}
+                for value in DISPATCH_EFFORT_VALUES
+                if isinstance(fam["argv"].get(value), list)
+            ]
+        else:
+            item["values"] = []
+            note = fam.get("note")
+            if isinstance(note, str):
+                item["note"] = note
+        tables[name] = item
+    executors_out = []
+    executors = routing.get("executors") if isinstance(routing.get("executors"), dict) else {}
+    for name, spec in executors.items():
+        if not isinstance(name, str) or not isinstance(spec, dict):
+            continue
+        family = _family_of(spec)
+        opened = bool(isinstance(tables.get(family), dict) and tables[family].get("open") is True)
+        block = spec.get("reasoning") if isinstance(spec.get("reasoning"), dict) else None
+        default = _effort_or_none(block.get("default")) if block else None
+        low = _effort_or_none(block.get("min")) if block else None
+        high = _effort_or_none(block.get("max")) if block else None
+        definition_invalid = bool(block) and (default is None or low is None or high is None or rank[low] > rank[high] or not rank[low] <= rank[default] <= rank[high])
+        model = spec.get("model") if isinstance(spec.get("model"), str) else ""
+        support = model_entries[model] if model in model_entries else None
+        model_supports = support is not None and len(support) > 0
+        adjustable = opened and block is not None and not definition_invalid and model_supports
+        allowed = [
+            value for value in DISPATCH_EFFORT_VALUES
+            if adjustable and rank[low] <= rank[value] <= rank[high] and value in support
+        ]
+        if adjustable and (default not in allowed or not allowed):
+            adjustable = False
+            allowed = []
+        tier = spec.get("tier") if spec.get("tier") in {"frontier", "balanced", "economy"} else ""
+        executors_out.append({
+            "name": name,
+            "model": model,
+            "family": family,
+            "tier": tier,
+            "open": opened,
+            "adjustable": adjustable,
+            "definition_invalid": definition_invalid,
+            "default": default if adjustable else None,
+            "min": low if adjustable else None,
+            "max": high if adjustable else None,
+            "model_values": None if support is None else list(support),
+            "values": allowed,
+        })
+    ledger_path = os.path.join(state_dir, "ledger.tsv")
+    runs: list[dict[str, Any]] = []
+    if os.path.lexists(ledger_path):
+        if os.path.islink(ledger_path):
+            raise ReadServiceError("dispatch_unsafe")
+        _regular_file(ledger_path)
+        try:
+            text = Path(ledger_path).read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            log_code("dispatch_unreadable")
+            raise ReadServiceError("dispatch_unreadable") from exc
+        lines = [line for line in text.splitlines() if line.strip()]
+        if lines:
+            keys = lines[0].split("\t")
+            for line in lines[1:][-limit:]:
+                row = dict(zip(keys, line.split("\t")))
+                reason = row.get("effort_reason") or ""
+                runs.append({
+                    "role": row.get("role") or "",
+                    "executor": row.get("executor") or "",
+                    "model": row.get("model") or "",
+                    "status": row.get("status") or "",
+                    "effort": row.get("effort") if row.get("effort") in DISPATCH_EFFORT_VALUES else "",
+                    "default_effort": row.get("effort_default") if row.get("effort_default") in DISPATCH_EFFORT_VALUES else "",
+                    "adjustment": row.get("effort_adjustment") if row.get("effort_adjustment") in {"up", "down", "none"} else "",
+                    "effective_tier": row.get("effective_tier") if row.get("effective_tier") in {"frontier", "balanced", "economy"} else "",
+                    "capability_tier": row.get("capability_tier") if row.get("capability_tier") in {"frontier", "balanced", "economy"} else "",
+                    "reason": {
+                        "chars": len(reason),
+                        "sha256": hashlib.sha256(reason.encode("utf-8")).hexdigest(),
+                    },
+                })
+    return {
+        "value_tables": tables,
+        "model_support": {"sources": model_sources, "entries": model_entries},
+        "executors": executors_out,
+        "runs": runs,
+    }
+
+
+def serve(socket_path: str, projectctl: str, inbox_path: str | None = None,
+          dispatch_state: str | None = None, dispatch_routing: str | None = None,
+          dispatch_catalog: str | None = None) -> int:
     path = Path(socket_path).expanduser().absolute()
     if len(os.fsencode(path)) > 96:
         raise ReadServiceError("argument_invalid", "socket path is too long; use a path of at most 96 bytes")
@@ -259,7 +537,10 @@ def serve(socket_path: str, projectctl: str) -> int:
     client = ProjectCtlClient(projectctl)
     previous_umask = os.umask(0o177)
     try:
-        server = ReadServer(str(path), client)
+        server = ReadServer(
+            str(path), client, inbox_path=inbox_path, dispatch_state=dispatch_state,
+            dispatch_routing=dispatch_routing, dispatch_catalog=dispatch_catalog,
+        )
     finally:
         os.umask(previous_umask)
     try:
@@ -295,12 +576,19 @@ def main(argv: list[str] | None = None) -> int:
     serve_parser = subparsers.add_parser("serve")
     serve_parser.add_argument("--socket", required=True)
     serve_parser.add_argument("--projectctl", required=True)
+    serve_parser.add_argument("--inbox", help="owner inbox file to serve read-only (op: inbox)")
+    serve_parser.add_argument("--dispatch-state", help="dispatch state dir for read-only op dispatch_effort")
+    serve_parser.add_argument("--dispatch-routing", help="dispatch routing.json for read-only op dispatch_effort")
+    serve_parser.add_argument("--dispatch-catalog", help="effort_catalog.json for read-only op dispatch_effort")
     health_parser = subparsers.add_parser("health")
     health_parser.add_argument("--socket", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "serve":
-            return serve(args.socket, args.projectctl)
+            return serve(
+                args.socket, args.projectctl, args.inbox, args.dispatch_state,
+                args.dispatch_routing, args.dispatch_catalog,
+            )
         response = health(args.socket)
         print(json.dumps(response, ensure_ascii=False, indent=2, allow_nan=False))
         return 0 if response.get("ok") else 1
