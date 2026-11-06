@@ -1,0 +1,89 @@
+import SwiftUI
+
+public struct MainColumn: View {
+    let store: ProjectStore
+    let state: ShellState
+    let showsContext: Bool
+    let accent: Color
+    let ink: Color
+    let toggleContext: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    public init(store: ProjectStore, state: ShellState, showsContext: Bool,
+                accent: Color = .clear, ink: Color = .clear,
+                toggleContext: @escaping () -> Void) {
+        self.store = store
+        self.state = state
+        self.showsContext = showsContext
+        self.accent = accent
+        self.ink = ink
+        self.toggleContext = toggleContext
+    }
+
+    public var body: some View {
+        let dark = scheme == .dark
+        VStack(spacing: 0) {
+            HStack(spacing: Space.xs) {
+                if state.route.section == .staff {
+                    Image(systemName: "person.2").font(.system(size: Metrics.railSymbol))
+                        .foregroundStyle(ShellPalette.muted(dark))
+                        .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    Text("员工").font(.system(size: 15, weight: .semibold))
+                } else {
+                    BotAvatar(size: Metrics.rowIcon, color: accent, ink: ink)
+                    Text(store.snapshot?.project.displayName ?? "安排").font(.system(size: 15, weight: .semibold))
+                        .lineLimit(1)
+                        .accessibilityIdentifier("main-title")
+                    if let node = store.selectedNode {
+                        Text(node.displayName).font(.system(size: 13)).foregroundStyle(ShellPalette.muted(dark))
+                            .lineLimit(1).truncationMode(.middle)
+                            .padding(.leading, Space.xxs)
+                    }
+                }
+                Spacer(minLength: Space.xs)
+                if state.route.section == .conversation {
+                    SmallIconButton("sidebar.right", help: "项目与节点", selected: showsContext, action: toggleContext)
+                }
+            }
+            .padding(.leading, Space.m).padding(.trailing, Space.xs)
+            .frame(height: Metrics.header)
+            .overlay(alignment: .bottom) { Hairline() }
+
+            // Node detail belongs to the conversation page alone; the staff
+            // page never shows a node even if one is still selected (R4).
+            let node = state.route.section == .staff ? nil : store.selectedNode
+            if let error = store.errorCode {
+                VStack(spacing: Space.s) {
+                    Image(systemName: "exclamationmark.circle").font(.system(size: 24, weight: .light))
+                    Text("读取服务不可用 · \(error)").font(.system(size: 13))
+                }
+                .foregroundStyle(ShellPalette.muted(dark))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let node {
+                VStack(alignment: .leading, spacing: Space.s) {
+                    HStack(spacing: Space.xs) {
+                        Circle().fill(StatusColor.color(node.status)).frame(width: 8, height: 8)
+                        Text(node.displayName).font(.system(size: 20, weight: .semibold))
+                    }
+                    HStack(spacing: Space.l) {
+                        Text(node.status)
+                        if let attempt = node.attempt { Text("第 \(attempt) 轮") }
+                        if let actor = node.actor { Text(actor).lineLimit(1) }
+                    }
+                    .font(.system(size: 13)).foregroundStyle(ShellPalette.muted(dark))
+                    .padding(.leading, Space.m)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                .padding(Space.l)
+            } else {
+                Image(systemName: state.route.section == .staff ? "person.2" : "bubble.left.and.bubble.right")
+                    .font(.system(size: 28, weight: .light))
+                    .foregroundStyle(ShellPalette.line(dark))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(ShellPalette.background(dark))
+    }
+}

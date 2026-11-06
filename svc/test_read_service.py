@@ -92,20 +92,24 @@ print(json.dumps({'ok': True, 'result': {'argv': sys.argv[1:]}}))
         self.assertEqual(stat.S_IMODE(self.socket_path.stat().st_mode), 0o600)
         self.assertEqual(self.calls(), [])
 
-    def test_four_read_operations_forward_only_to_read_subcommands(self) -> None:
+    def test_read_operations_forward_only_to_read_subcommands(self) -> None:
         project = "/synthetic/project"
         requests = [
             {"op": "project", "project": project},
             {"op": "node", "project": project, "node_id": "n001"},
+            {"op": "node_directory", "project": project},
             {"op": "events", "project": project, "cursor": "evt_1", "limit": 2},
             {"op": "file", "project": project, "path": "evidence/note.txt"},
         ]
         responses = [self.request(request) for request in requests]
         self.assertTrue(all(response["ok"] for response in responses))
         commands = [call[call.index("--format") + 2] for call in self.calls()]
-        self.assertEqual(commands, ["read-project", "read-node", "read-events", "read-file"])
-        self.assertIn("--cursor", self.calls()[2])
-        self.assertEqual(self.calls()[3][-2:], ["read-file", "evidence/note.txt"])
+        self.assertEqual(
+            commands,
+            ["read-project", "read-node", "read-node-directory", "read-events", "read-file"],
+        )
+        self.assertIn("--cursor", self.calls()[3])
+        self.assertEqual(self.calls()[4][-2:], ["read-file", "evidence/note.txt"])
 
     def test_node_directory_forwards_only_the_read_subcommand(self) -> None:
         """n081：node_directory 只转发 read-node-directory，请求里多带的键（node_id、path、

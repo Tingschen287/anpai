@@ -1,0 +1,128 @@
+import AppKit
+import LiangUI
+import SwiftUI
+
+public struct ShellView: View {
+    let store: ProjectStore
+    let quota: any QuotaDataSource
+    let preferences: ShellPreferences
+    let state: ShellState
+    let ringState: ShellRingState
+    let ringActions: ShellRingActions
+
+    public init(store: ProjectStore, quota: any QuotaDataSource, preferences: ShellPreferences, state: ShellState,
+                ringState: ShellRingState, ringActions: ShellRingActions) {
+        self.store = store
+        self.quota = quota
+        self.preferences = preferences
+        self.state = state
+        self.ringState = ringState
+        self.ringActions = ringActions
+    }
+
+    /// The open card's height, measured once it is laid out, so it can be centered on its ring.
+    @State private var cardHeight: CGFloat = 0
+
+    public var body: some View {
+        GeometryReader { geometry in
+            let dark = preferences.appearance.isDark
+            let colors = preferences.accent.colors(dark: dark)
+            let showsContext = preferences.contextVisible ?? ColumnLayout.defaultsContext(width: geometry.size.width)
+            let layout = ColumnLayout.make(width: geometry.size.width,
+                                           showsContext: showsContext && !state.showsBoard,
+                                           quotaNumbers: preferences.quotaNumbers)
+            ZStack(alignment: .bottomLeading) {
+                HStack(spacing: 0) {
+                    RailView(quota: quota, ringState: ringState, ringActions: ringActions,
+                             preferences: preferences, state: state)
+                        .frame(width: layout.rail)
+                    if state.showsBoard {
+                        // The board takes the columns' place; its own back button (and Esc)
+                        // brings them back. Its header shares the columns' 48-point row.
+                        FullDashboardView(model: quota, showsBrandMark: false, minimumSize: nil,
+                                          onClose: { state.showsBoard = false }, headerHeight: Metrics.header)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        ListColumn(store: store, preferences: preferences, state: state)
+                            .frame(width: layout.list)
+                        MainColumn(store: store, state: state, showsContext: showsContext,
+                                   accent: colors.accent, ink: colors.ink) {
+                            preferences.contextVisible = !showsContext
+                        }
+                        .frame(width: layout.main)
+                        if showsContext {
+                            ContextColumn(store: store, state: state) {
+                                preferences.contextVisible = false
+                            }
+                            .frame(width: layout.context)
+                        }
+                    }
+                }
+                // Liang draws this action inside a menu. That menu does not
+                // open for a sent click, so the same action is a plain
+                // button only when a test asks for it.
+                if !state.showsBoard, ringState.open != nil,
+                   getenv("ANPAI_UITEST").map({ String(cString: $0) == "1" }) == true {
+                    TestNumberButton(title: ringState.numbers ? "只显示圆环" : "显示数字") {
+                        ringActions.toggleNumbers()
+                    }
+                    .frame(width: 120, height: 28)
+                    .offset(x: layout.rail + 24, y: -80)
+                }
+            }
+            .background(ShellPalette.background(dark))
+            .foregroundStyle(ShellPalette.text(dark))
+            // Hovering a ring shows its system tooltip and nothing else; a press
+            // opens the card beside that ring, like a popover from the rail.
+            .overlayPreferenceValue(RingFramesKey.self) { frames in
+                GeometryReader { proxy in
+                    if !state.showsBoard, let id = ringState.open, let anchor = frames[id] {
+                        let rect = proxy[anchor]
+                        QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
+                            AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { ringActions.toggleNumbers() })
+                        }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
+                        .accessibilityElement(children: .contain)
+                        .accessibilityIdentifier("quota-card")
+                        .offset(x: layout.rail + Space.xs,
+                                y: PopoverPlacement.top(midY: rect.midY, height: cardHeight,
+                                                        windowHeight: proxy.size.height))
+                    }
+                }
+            }
+            .sheet(isPresented: Binding(get: { state.showsSettings }, set: { state.showsSettings = $0 })) {
+                SettingsView(preferences: preferences)
+            }
+        }
+        .environment(\.colorScheme, preferences.appearance.colorScheme)
+        .preferredColorScheme(preferences.appearance.colorScheme)
+    }
+}
+
+/// A plain AppKit button. SwiftUI's button stops the process when a test
+/// clicks it, so the test-only control uses this instead.
+private struct TestNumberButton: NSViewRepresentable {
+    let title: String
+    let action: () -> Void
+
+    func makeNSView(context: Context) -> NSButton {
+        let button = NSButton(title: title, target: context.coordinator, action: #selector(Coordinator.press))
+        button.bezelStyle = .rounded
+        button.setButtonType(.momentaryPushIn)
+        button.setAccessibilityIdentifier("toggle-numbers")
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        button.title = title
+        context.coordinator.action = action
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(action) }
+
+    final class Coordinator: NSObject {
+        var action: () -> Void
+        init(_ action: @escaping () -> Void) { self.action = action }
+        @objc func press() { action() }
+    }
+}

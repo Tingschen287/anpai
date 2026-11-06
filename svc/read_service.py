@@ -134,6 +134,9 @@ class ProjectCtlClient:
             if not isinstance(node_id, str) or not node_id:
                 raise ReadServiceError("argument_invalid")
             arguments.extend(["read-node", node_id])
+        elif operation == "node_directory":
+            # n081：Graph 全量节点目录。外壳的节点清单只读这一次。
+            arguments.append("read-node-directory")
         elif operation == "events":
             arguments.append("read-events")
             limit = request.get("limit", 50)

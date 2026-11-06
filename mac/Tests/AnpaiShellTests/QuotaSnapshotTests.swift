@@ -1,0 +1,284 @@
+import DataSources
+import Foundation
+import LiangCore
+import LiangSupport
+import Observation
+import Providers
+import Quotas
+import Testing
+@testable import AnpaiShell
+
+/// Synthetic file sources exercise the public LiangCore model and the actual
+/// shell adapter. All external connections are stubs; all files are temporary.
+@MainActor
+struct QuotaSnapshotTests {
+    @Test func shellSnapshotsStaySeparateFromLiangSnapshots() async throws {
+        let fixture = try OfflineScene()
+        defer { fixture.cleanup() }
+        fixture.account.set("fixture-account-a")
+        let shellURL = LiveQuotaModel.snapshotURL(in: fixture.home)
+        let liangURL = fixture.home.appendingPathComponent(".liang/quota-snapshots.json")
+        #expect(shellURL == fixture.home.appendingPathComponent("Library/Application Support/Anpai/quota-snapshots.json"))
+        #expect(shellURL != liangURL)
+
+        try FileManager.default.createDirectory(at: liangURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let liangSentinel = Data("liang-fixture-unchanged".utf8)
+        try liangSentinel.write(to: liangURL)
+        let shell = LiveQuotaModel(core: fixture.makeModel(snapshotURL: shellURL))
+        await shell.refresh()
+        #expect(shell.rows.first?.snapshot?.quotas.first?.percentRemaining == 40)
+        #expect(FileManager.default.fileExists(atPath: shellURL.path))
+        #expect(try Data(contentsOf: liangURL) == liangSentinel)
+        let restarted = LiveQuotaModel(core: fixture.makeModel(snapshotURL: shellURL))
+        #expect(restarted.rows.first?.snapshot?.quotas.first?.percentRemaining == 40)
+        #expect(restarted.rows.first?.staleness?.reason == .restored)
+        #expect(fixture.connections.allCalls == 0)
+    }
+
+    @Test func startRefreshesRepeatedlyWithoutAddingLoops() async throws {
+        let fixture = try OfflineScene()
+        defer { fixture.cleanup() }
+        let calls = StubCalls()
+        let shell = LiveQuotaModel(core: fixture.makeCountingModel(calls: calls),
+                                   refreshInterval: .milliseconds(500))
+
+        shell.start()
+        try await waitUntil { calls.allCalls >= 1 && !shell.isRefreshing }
+        #expect(calls.allCalls == 1)
+
+        // A second window can start the same model after its first pass.
+        // An extra loop would issue an immediate additional request.
+        shell.start()
+        shell.start()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(calls.allCalls == 1)
+
+        try await waitUntil { calls.allCalls >= 2 && !shell.isRefreshing }
+        #expect(calls.allCalls == 2)
+        shell.start()
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(calls.allCalls == 2)
+    }
+
+    @Test func switchingAccountIsIsolatedInRunningAndRestartedModels() async throws {
+        let fixture = try OfflineScene()
+        defer { fixture.cleanup() }
+        fixture.account.set("fixture-account-a")
+        let core = fixture.makeModel()
+        let shell = LiveQuotaModel(core: core)
+        let changed = Flag()
+        withObservationTracking { _ = shell.rows } onChange: { changed.set() }
+        await shell.refresh()
+        let original = try #require(shell.rows.first?.snapshot)
+        #expect(original.quotas.first?.percentRemaining == 40)
+        #expect(changed.value)
+        #expect(shell.rows.first?.snapshot?.quotas == core.rows.first?.snapshot?.quotas)
+
+        let coldA = LiveQuotaModel(core: fixture.makeModel())
+        #expect(coldA.rows.first?.snapshot?.quotas == original.quotas)
+        #expect(coldA.rows.first?.staleness?.reason == .restored)
+
+        fixture.account.set("fixture-account-b")
+        try fixture.breakQuotaFile()
+        await shell.refresh()
+        #expect(shell.rows.first?.snapshot == nil)
+        #expect(shell.rows.first?.staleness == nil)
+        let coldB = LiveQuotaModel(core: fixture.makeModel())
+        #expect(coldB.rows.first?.snapshot == nil)
+        await coldB.refresh()
+        #expect(coldB.rows.first?.snapshot == nil)
+
+        fixture.account.set("fixture-account-a")
+        await shell.refresh()
+        #expect(shell.rows.first?.snapshot?.quotas == original.quotas)
+        #expect(shell.rows.first?.staleness != nil)
+        #expect(fixture.connections.allCalls == 0)
+    }
+
+    @Test func deletingCredentialIsolatesCacheButPreservesLocalHistory() async throws {
+        let fixture = try OfflineScene()
+        defer { fixture.cleanup() }
+        fixture.account.set("fixture-account-a")
+        let shell = LiveQuotaModel(core: fixture.makeModel())
+        await shell.refresh()
+        #expect(shell.rows.first?.snapshot != nil)
+        let saved = try Data(contentsOf: fixture.snapshotURL)
+
+        fixture.account.set(nil)
+        await shell.refresh()
+        #expect(shell.rows.first?.snapshot == nil)
+        #expect(shell.rows.first?.staleness == nil)
+        #expect(shell.rows.first?.today == 1540)
+        #expect(shell.rows.first?.available == true)
+        #expect(try Data(contentsOf: fixture.snapshotURL) == saved)
+        let cold = LiveQuotaModel(core: fixture.makeModel())
+        #expect(cold.rows.first?.snapshot == nil)
+        await cold.refresh()
+        #expect(cold.rows.first?.snapshot == nil)
+        #expect(cold.rows.first?.today == 1540)
+        #expect(fixture.connections.allCalls == 0)
+    }
+
+    @Test func cardAndBoardReadNonzeroHistoryThroughSharedModel() async throws {
+        let fixture = try OfflineScene()
+        defer { fixture.cleanup() }
+        fixture.account.set("fixture-account-a")
+        let core = fixture.makeModel()
+        let shell = LiveQuotaModel(core: core)
+        await shell.refresh()
+        let card = try #require(shell.rows.first)
+        #expect(card.today == 1540)
+        #expect(card.days.contains { $0.inputTokens == 1200 && $0.outputTokens == 340 })
+        #expect(card.hours.reduce(0) { $0 + $1.total } == 1540)
+        #expect(card.year.isEmpty)
+        await shell.showYear()
+        #expect(shell.wantsYear && core.wantsYear)
+        #expect(shell.rows.first?.year.contains { $0.inputTokens == 1200 && $0.outputTokens == 340 } == true)
+        #expect(shell.rows.first?.year == core.rows.first?.year)
+        #expect(fixture.connections.allCalls == 0)
+    }
+
+    @Test func missingSourcesShowUnknown() {
+        let core = QuotaModel(providers: [:], sourceIDs: QuotaModel.lineup,
+                              snapshots: LastSuccessfulSnapshots(url: nil))
+        let shell = LiveQuotaModel(core: core)
+        #expect(shell.shownPersonal.allSatisfy { !$0.available && $0.snapshot == nil })
+        #expect(shell.companyRows.allSatisfy { !$0.available })
+        #expect(shell.plan(for: "opencode-go")?.quota == nil)
+    }
+
+    private func waitUntil(_ condition: () -> Bool) async throws {
+        for _ in 0..<300 {
+            if condition() { return }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        throw WaitTimeout()
+    }
+}
+
+private struct WaitTimeout: Error {}
+
+private final class ValueBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: String?
+    func set(_ value: String?) { lock.withLock { stored = value } }
+    func get() -> String? { lock.withLock { stored } }
+}
+
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored = false
+    func set() { lock.withLock { stored = true } }
+    var value: Bool { lock.withLock { stored } }
+}
+
+private final class StubCalls: @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    func record() { lock.withLock { calls += 1 } }
+    var allCalls: Int { lock.withLock { calls } }
+}
+
+@MainActor
+private final class OfflineScene {
+    let home = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-test-\(UUID().uuidString)")
+    let account = ValueBox()
+    let connections = StubCalls()
+    let now = Date(timeIntervalSince1970: 1_793_708_000)
+    var quotaURL: URL { home.appendingPathComponent("usage.json") }
+    var snapshotURL: URL { home.appendingPathComponent("state/snapshots.json") }
+    var historyURL: URL { home.appendingPathComponent("history.jsonl") }
+
+    init() throws {
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try Data(#"{"quotas":[{"type":"weekly","percentRemaining":40}]}"#.utf8).write(to: quotaURL)
+        let formatter = ISO8601DateFormatter()
+        let lines = [0, 29, 300].map { day -> String in
+            let timestamp = formatter.string(from: now.addingTimeInterval(TimeInterval(-day * 86400) - 600))
+            return #"{"t":"\#(timestamp)","m":"fixture-model","i":1200,"o":340}"#
+        }
+        try Data(lines.joined(separator: "\n").utf8).write(to: historyURL)
+    }
+
+    func makeModel(snapshotURL: URL? = nil) -> QuotaModel {
+        let source = DataSourceDefinition(kind: "fixture", label: "Fixture",
+                                          credential: .environment("FIXTURE_ACCOUNT"),
+                                          fetch: .file(FileCall(path: PathPattern(quotaURL.path))),
+                                          mapping: .usage(UsageMapping()))
+        let definition = ProviderDefinition(profile: ProviderProfile(id: "grok", name: "Grok"),
+                                            dataSources: [source], defaultDataSource: "fixture")
+        let logDefinition = UsageLog.Definition(
+            records: .init(files: historyURL.path, at: "$.t", model: "$.m",
+                           tokens: .init(input: "$.i", output: "$.o")), sessionGap: 1800)
+        let home = home, now = now, account = account, calls = connections
+        let log = DataSources.makeUsageLog(logDefinition, environment: { _ in nil }, homeDirectory: home,
+                                           now: { now })
+        let provider = Provider(definition: definition, settings: InMemoryProviderSettings(),
+                                makeDataSource: { source, _ in
+            DataSources.make(source, providerId: definition.id, cliExecutor: NoCLI(calls: calls),
+                             network: NoNetwork(calls: calls),
+                             makeTransport: { _, _, _, _ in NoTransport(calls: calls) },
+                             security: { _ in calls.record(); return (1, "") },
+                             environment: { $0 == "FIXTURE_ACCOUNT" ? account.get() : nil },
+                             homeDirectory: home, now: { now })
+        }, usageHistory: UsageHistory(log: log), isExecutable: { _ in false }, locate: { _ in nil })
+        return QuotaModel(providers: ["grok": provider], sourceIDs: ["grok"],
+                          snapshots: LastSuccessfulSnapshots(url: snapshotURL ?? self.snapshotURL), now: { now })
+    }
+
+    func makeCountingModel(calls: StubCalls) -> QuotaModel {
+        let source = DataSourceDefinition(kind: "fixture", label: "Fixture",
+                                          fetch: .http(HTTPRequest(url: "https://example.invalid/usage")),
+                                          mapping: .usage(UsageMapping()))
+        let definition = ProviderDefinition(profile: ProviderProfile(id: "grok", name: "Grok"),
+                                            dataSources: [source], defaultDataSource: "fixture")
+        let home = home, now = now
+        let provider = Provider(definition: definition, settings: InMemoryProviderSettings(),
+                                makeDataSource: { source, _ in
+            DataSources.make(source, providerId: definition.id, cliExecutor: NoCLI(calls: calls),
+                             network: CountingNetwork(calls: calls),
+                             makeTransport: { _, _, _, _ in NoTransport(calls: calls) },
+                             security: { _ in calls.record(); return (1, "") },
+                             environment: { _ in nil }, homeDirectory: home, now: { now })
+        }, isExecutable: { _ in false }, locate: { _ in nil })
+        return QuotaModel(providers: ["grok": provider], sourceIDs: ["grok"],
+                          snapshots: LastSuccessfulSnapshots(url: nil), now: { now })
+    }
+
+    func breakQuotaFile() throws { try Data("not-json".utf8).write(to: quotaURL) }
+    func cleanup() { try? FileManager.default.removeItem(at: home) }
+}
+
+private struct CountingNetwork: NetworkClient {
+    let calls: StubCalls
+    func request(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        calls.record()
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        return (Data(#"{"quotas":[{"type":"weekly","percentRemaining":40}]}"#.utf8), response)
+    }
+}
+
+private struct NoNetwork: NetworkClient {
+    let calls: StubCalls
+    func request(_ request: URLRequest) async throws -> (Data, URLResponse) {
+        calls.record()
+        throw URLError(.notConnectedToInternet)
+    }
+}
+
+private struct NoCLI: CLIExecutor {
+    let calls: StubCalls
+    func locate(_ binary: String) -> String? { calls.record(); return nil }
+    func execute(binary: String, args: [String], input: String?, timeout: TimeInterval,
+                 workingDirectory: URL?, autoResponses: [String: String]) async throws -> CLIResult {
+        calls.record()
+        throw UsageError.noData
+    }
+}
+
+private struct NoTransport: RPCTransport {
+    let calls: StubCalls
+    func send(_ data: Data) throws { calls.record(); throw UsageError.noData }
+    func receive() async throws -> Data { calls.record(); throw UsageError.noData }
+    func close() {}
+}
