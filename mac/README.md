@@ -96,16 +96,15 @@ ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
 约定相对路径 `../../liang`（两个仓库并排放在同一上层目录的布局）解析；
 环境变量的相对路径以 `mac/` 为基准。`Package.swift` 只选择路径，不校验版本；
 每次构建或测试前必须运行 `scripts/check-liang.sh`。脚本要求量仓 HEAD **恰好**为
-`dfdce36e6cbd050b328495679efc79caa80cadd2`（量仓分支 `feat/anpai-unified-palette`：
+`72f7702a46791f14ed6cf95dab03b0e1addc65ce`（量仓 PR #4 的合并提交：
 统一外壳配色中恢复用量图形原配色、完整看板原地返回、小圆环描边与 tooltip 文本），并拒绝包清单和
-源码目录中的未提交或未跟踪改动；其他提交（包括后代提交）不通过。该分支合入量 main 后，
-钉住的提交改为合并后的提交。
+源码目录中的未提交或未跟踪改动；其他提交（包括后代提交）不通过。
 
 列表头的搜索和「添加 bot」尚未实现，暂时隐藏，标题行仍保持 48pt；实现后再放回。
 
 离线机器构建步骤：
 
-1. 在联网机器上把量仓检出到上述完整提交，并保留 `.git` 供校验；安排仓及
+1. 在联网机器上获取量仓 main 的合并提交，并以 `git checkout --detach 72f7702a46791f14ed6cf95dab03b0e1addc65ce` 检出；保留 `.git` 供校验；安排仓及
    其 `mac/Package.resolved` 保持同一版本。
 2. 使用相同架构和 Swift 工具链，在联网机器上设置 `ANPAI_LIANG_PATH`，进入
    `mac/` 校验后执行 `swift package --disable-keychain --disable-netrc resolve`，
