@@ -23,7 +23,7 @@ swift build --disable-automatic-resolution --disable-keychain --disable-netrc
 ```bash
 python3.12 svc/read_service.py serve \
   --socket /tmp/anpai-read-$UID.sock \
-  --projectctl /path/to/project-control/projectctl.py
+  --projectctl "$PWD/project-control/projectctl.py"
 ```
 
 默认项目为当前用户 `~/ai/00.projects/infra-visible-agent-orchestration`。可用环境变量覆盖：

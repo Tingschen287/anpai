@@ -24,6 +24,11 @@
 
 ## 依赖
 
+Graph 控制器随本仓版本维护，入口是 `project-control/projectctl.py`，依赖与用法见
+[`project-control/README.md`](project-control/README.md)。工作区旧路径
+`01.assets/project-control/projectctl.py` 在 owner 切换后作为兼容入口；迁移与回滚步骤见
+[`docs/projectctl-migration.md`](docs/projectctl-migration.md)。
+
 | 要什么 | 说明 |
 |---|---|
 | Go 1.27.1 或更新 | 只用来编译，版本以 [`work/go.mod`](work/go.mod) 为准 |

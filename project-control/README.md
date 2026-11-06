@@ -1,11 +1,24 @@
 # projectctl — Graph Engineering V1 控制器
 
 `projectctl.py` 把项目的静态 `work-graph.yaml`、追加式事件账本、不可变证据和当前状态
-投影连成一个可校验控制面。完整方法见
-`../../03.knowledge/playbook/graph-engineering-workflow.md`。
+投影连成一个可校验控制面。代码、schemas、测试与依赖的唯一维护位置是安排仓的
+`project-control/`。需要 Python 3.11+（Linux/WSL，沿用 `fcntl` 后端）和 PyYAML：
+
+```bash
+python3.12 -m pip install -r project-control/requirements.txt
+python3.12 project-control/projectctl.py --project /path/to/project validate
+python3.12 -m unittest discover -s project-control/tests -v
+```
+
+上面从安排仓根目录运行；控制器接受显式 `--project`，不要求在仓根启动。
+工作区方法论仍位于工作区的 `03.knowledge/playbook/graph-engineering-workflow.md`，
+它不是控制器的运行依赖。历史来源、旧入口的定位、延后切换与回滚见
+[`../docs/projectctl-migration.md`](../docs/projectctl-migration.md)。
 
 ## 项目入口
 
+旧工作区的兼容入口保留以下调用方式（切换必须由 owner 在场执行）。
+`01.assets/project-control/` 切换后仅留转发脚本和兼容说明，业务修改都进安排仓。
 从 `00.projects/<project-id>/` 运行：
 
 ```bash
@@ -256,7 +269,7 @@ python3 .../projectctl.py --project . --format json read-file <project_relative_
 ## 验证实现
 
 ```bash
-python3 -m unittest discover -s 01.assets/project-control/tests -v
+python3.12 -m unittest discover -s project-control/tests -v
 ```
 
 机器约束位于 `schemas/`。控制器还执行 JSON Schema 难以表达的 DAG、路径、状态重放、

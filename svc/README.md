@@ -19,7 +19,7 @@ projectctl README「不写盘的 JSON 读取」。
 ```bash
 python3.12 svc/read_service.py serve \
   --socket /tmp/anpai-read-$UID.sock \
-  --projectctl /path/to/01.assets/project-control/projectctl.py
+  --projectctl "$PWD/project-control/projectctl.py"
 ```
 
 服务在前台运行。已存在的 socket 路径不会被覆盖；路径最长 96 字节。停止时向该进程发送
@@ -92,7 +92,7 @@ owner 的答复只追加进同目录的答复文件 `owner-inbox.answers.jsonl`�
 
 ```bash
 python3.12 svc/read_service.py serve --socket /tmp/anpai-read-$UID.sock \
-  --projectctl /path/to/01.assets/project-control/projectctl.py \
+  --projectctl "$PWD/project-control/projectctl.py" \
   --inbox /path/to/00.projects/owner-inbox.md
 
 codesign -s - /Applications/Anpai.app            # 本机 ad-hoc 签名（或用本地证书签）
@@ -126,7 +126,7 @@ python3.12 svc/inbox_write_service.py serve --socket /tmp/anpai-inbox-write-$UID
 ```bash
 python3.12 svc/read_service.py serve \
   --socket /tmp/anpai-read-$UID.sock \
-  --projectctl /path/to/01.assets/project-control/projectctl.py \
+  --projectctl "$PWD/project-control/projectctl.py" \
   --dispatch-state ~/.local/state/dispatch \
   --dispatch-routing ~/ai/01.assets/skills/dispatch/routing.json \
   --dispatch-catalog ~/ai/01.assets/skills/dispatch/effort_catalog.json

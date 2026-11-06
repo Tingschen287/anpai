@@ -8,6 +8,12 @@ Windows-native and macOS adapters are roadmap items, not current behavior.
 
 ## Sources of truth
 
+- Graph controller: `project-control/projectctl.py`; schemas, tests, dependency
+  declaration and controller README live alongside it. The old workspace
+  `01.assets/project-control/projectctl.py` is a compatibility entry point after
+  owner cutover; never maintain a second implementation there.
+- Controller migration and deferred workspace cutover: `docs/projectctl-migration.md`.
+
 - Shared TUI: `src/deck_tui.py`
 - Agent Deck: `src/ai_launcher.py`
 - Host Deck: `src/host_deck.py`
