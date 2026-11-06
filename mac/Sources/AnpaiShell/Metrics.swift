@@ -12,7 +12,7 @@ public enum Space {
 
 public enum Metrics {
     /// Every column's top bar has this height, its controls on one center line:
-    /// the rail's logo, the list's search and add, the main and context titles,
+    /// the rail's logo, the reserved list header, the main and context titles,
     /// and the full board's header when it replaces the columns.
     public static let header: CGFloat = 48
     /// The rail: one control and 12 points either side.

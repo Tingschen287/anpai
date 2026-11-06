@@ -36,13 +36,12 @@ struct InteractionTests {
         #expect(frames.values.allSatisfy { $0.maxX <= Metrics.rail })
     }
 
-    /// O3: the rail's logo, the list's header buttons, the main title and the
-    /// context title sit on one center line.
+    /// O3: the rail's logo, main title and context title share one center line.
     @Test func everyColumnHeaderSharesOneCenterLine() throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         var centers: [String: CGFloat] = [:]
-        for id in ["rail-logo", "list-search", "main-title", "context-title"] {
+        for id in ["rail-logo", "main-title", "context-title"] {
             guard let frame = harness.host.axFrame(id) else {
                 Issue.record("no \(id) in \(harness.host.axIdentifiers())")
                 continue
@@ -53,6 +52,11 @@ struct InteractionTests {
         for (id, center) in centers {
             #expect(abs(center - line) < 1, "\(id) center \(center), header line \(line)")
         }
+        // The empty list header still reserves the same 48 points.
+        let lead = try #require(harness.host.axFrame("lead-main"))
+        #expect(abs(lead.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
+        #expect(!harness.host.axLabels().contains("搜索"))
+        #expect(!harness.host.axLabels().contains("添加 bot"))
     }
 
     /// O3: the lead row and「要你定」start on one left edge with one height.
@@ -315,6 +319,18 @@ private final class ViewHost<V: View> {
     }
 
     func axIdentifiers() -> String { axElements().map(\.id).joined(separator: ",") }
+
+    func axLabels() -> [String] {
+        var labels: [String] = []
+        func walk(_ element: Any, depth: Int) {
+            guard depth < 60 else { return }
+            let object = element as AnyObject
+            if let label = object.accessibilityLabel?(), !label.isEmpty { labels.append(label) }
+            for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth: depth + 1) }
+        }
+        if let content = window.contentView { walk(content, depth: 0) }
+        return labels
+    }
 
     func moveMouse(to point: NSPoint) {
         window.makeKey()

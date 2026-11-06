@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The list: a header row with search and add, then rows on one grid — each
+/// The list: a reserved header row, then rows on one grid — each
 /// row's fill 8 points in from the column edges, its 28-point icon 8 points
 /// further in, so the lead and「要你定」share a left edge, an icon size and a height.
 public struct ListColumn: View {
@@ -21,9 +21,7 @@ public struct ListColumn: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: Space.xxs) {
                 Spacer()
-                SmallIconButton("magnifyingglass", help: "搜索") {}
-                    .accessibilityIdentifier("list-search")
-                SmallIconButton("plus", help: "添加 bot") {}
+                // 搜索与添加 bot 将在功能实现后放回此处。
             }
             .frame(height: Metrics.header)
 
