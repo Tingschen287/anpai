@@ -96,8 +96,8 @@ ANPAI_RENDER_LIVE=/tmp/anpai-live .build/debug/Anpai
 约定相对路径 `../../liang`（两个仓库并排放在同一上层目录的布局）解析；
 环境变量的相对路径以 `mac/` 为基准。`Package.swift` 只选择路径，不校验版本；
 每次构建或测试前必须运行 `scripts/check-liang.sh`。脚本要求量仓 HEAD **恰好**为
-`e170042e29b1accff2e8f7e3cab5f862e3ff0a74`（量仓分支 `feat/anpai-unified-palette`：
-统一配色中恢复热力图来源色、完整看板原地返回、小圆环描边与 tooltip 文本），并拒绝包清单和
+`a4b2b32c33ccaff1c8485a1382ac1685c8d5aaf6`（量仓分支 `feat/anpai-unified-palette`：
+统一外壳配色中恢复用量图形原配色、完整看板原地返回、小圆环描边与 tooltip 文本），并拒绝包清单和
 源码目录中的未提交或未跟踪改动；其他提交（包括后代提交）不通过。该分支合入量 main 后，
 钉住的提交改为合并后的提交。
 
