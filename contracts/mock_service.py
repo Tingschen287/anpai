@@ -3,6 +3,7 @@ import argparse
 import copy
 import hashlib
 import json
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from jsonschema import Draft202012Validator, FormatChecker
@@ -24,7 +25,13 @@ class Handler(BaseHTTPRequestHandler):
     messages = []
     # Only tests can seed these in-process. The mock exposes no proof issuer.
     test_proofs = {}
+    test_resume_proofs = {}
     answered = set()
+    lease = None
+    lease_generation = 0
+    lease_lock = threading.Lock()
+    actions = {}
+    resumptions = []
 
     def log_message(self, *_):
         pass
@@ -50,7 +57,8 @@ class Handler(BaseHTTPRequestHandler):
                     if raw is not None:
                         validate(param['schema'], int(raw) if param['schema'].get('type') == 'integer' else raw)
                 elif param['in'] == 'header' and param.get('required'):
-                    validate(param['schema'], self.headers.get(param['name']))
+                    raw = self.headers.get(param['name'])
+                    validate(param['schema'], int(raw) if raw is not None and param['schema'].get('type') == 'integer' else raw)
                 elif param['in'] == 'path':
                     index = fixture['path'].split('/').index('{' + param['name'] + '}')
                     validate(param['schema'], url.path.split('/')[index])
@@ -74,6 +82,68 @@ class Handler(BaseHTTPRequestHandler):
             if cache_key is not None:
                 self.cache[cache_key] = (fingerprint, status, copy.deepcopy(body))
             return self.respond(status, body)
+
+        if fixture['path'].startswith('/v1/sessions/{id}/lease'):
+            with self.lease_lock:
+                if url.path.split('/')[3] != 'fixture':
+                    return self.respond(404, error('NOT_FOUND'))
+                verb = url.path.rsplit('/', 1)[1]
+                current = Handler.lease
+                if verb == 'acquire':
+                    if current is not None:
+                        return self.respond(409, error('CONFLICT'))
+                    Handler.lease_generation += 1
+                    current = {'session_id':'fixture', 'held':True, 'holder':data['holder'],
+                               'lease_id':'lease-'+str(Handler.lease_generation), 'generation':Handler.lease_generation,
+                               'expires_at':'2026-11-09T00:00:30Z', 'can_write':True, '_principal':principal}
+                    Handler.lease = current
+                elif verb in ('renew', 'release'):
+                    if current is None or current['_principal'] != principal or data != {k:current[k] for k in ('lease_id','generation')}:
+                        return self.respond(409, error('CONFLICT'))
+                    if verb == 'release':
+                        Handler.lease = current = None
+                if current is None:
+                    view = {'session_id':'fixture', 'held':False, 'holder':None, 'lease_id':None,
+                            'generation':Handler.lease_generation, 'expires_at':None, 'can_write':False}
+                else:
+                    view = {k:v for k,v in current.items() if k != '_principal'}
+                    if verb == 'lease' and not (principal == current['_principal'] and self.headers.get('X-Anpai-Lease') == current['lease_id'] and self.headers.get('X-Anpai-Fence') == str(current['generation'])):
+                        view.update(lease_id=None, can_write=False)
+                return success(201, view) if method == 'post' else self.respond(200, view)
+
+        if fixture['path'] == '/v1/sessions/{id}/resume':
+            session_id = url.path.split('/')[3]
+            current = Handler.lease
+            binding = (principal, session_id, data['lease_id'], data['generation'])
+            if current is None or (current['_principal'], session_id, current['lease_id'], current['generation']) != binding:
+                return self.respond(409, error('CONFLICT'))
+            if self.test_resume_proofs.get(data['proof']) != binding:
+                return self.respond(403, error('HUMAN_PROOF_REQUIRED'))
+            del self.test_resume_proofs[data['proof']]
+            Handler.resumptions.append(session_id)
+            body = dict(fixture['response'], id='resumed-'+str(len(self.resumptions)), state='starting')
+            return success(201, body)
+
+        if fixture['path'] in ('/v1/actions', '/v1/plugins/{id}/actions/{action}') and method == 'post':
+            if fixture['path'].startswith('/v1/plugins/'):
+                parts = url.path.split('/')
+                if data['target'] != {'kind':'plugin','plugin_id':parts[3]} or data['action'] != parts[5]:
+                    return self.respond(409, error('CONFLICT'))
+            if data['target']['kind'] == 'core' and data['action'] == 'workspace.init':
+                effect, outcome, status, shadow, executed, decision = 'local', 'allow', 'succeeded', False, True, None
+                output = {'path':'fixture/output.txt','sha256':'a'*64}
+            elif data['target'] == {'kind':'plugin','plugin_id':'fixture'} and data['action'] == 'fixture':
+                effect, outcome, status, shadow, executed, decision, output = 'external', 'decision', 'awaiting_decision', True, False, 'fixture', None
+            else:
+                return self.respond(404, error('NOT_FOUND'))
+            action = {'id':'action-'+str(len(self.actions)+1), **data, 'effect':effect, 'outcome':outcome,
+                      'status':status, 'shadow':shadow, 'executed':executed, 'output_ref':output,
+                      'decision_id':decision, 'created_at':'2026-11-09T00:00:00Z'}
+            self.actions[action['id']] = action
+            return success(201, action)
+        if fixture['path'] == '/v1/actions/{id}':
+            action = self.actions.get(url.path.rsplit('/', 1)[1])
+            return self.respond(200, action) if action else self.respond(404, error('NOT_FOUND'))
 
         if fixture['path'] == '/v1/content' and method == 'post':
             digest = hashlib.sha256(data['text'].encode('utf-8')).hexdigest()
@@ -101,6 +171,9 @@ class Handler(BaseHTTPRequestHandler):
                 remaining = [item for item in self.messages if item['seq'] > after]
                 page = remaining[:limit]
                 return self.respond(200, {'items': page, 'next_after': page[-1]['seq'] if len(remaining) > limit else None})
+            lease = Handler.lease
+            if lease is None or lease['_principal'] != principal or self.headers.get('X-Anpai-Lease') != lease['lease_id'] or self.headers.get('X-Anpai-Fence') != str(lease['generation']):
+                return self.respond(409, error('CONFLICT'))
             item = self.contents.get(data['body_ref']['sha256'])
             if item is None or principal not in item['owners'] or item['body_ref'] != data['body_ref']:
                 return self.respond(403, error('FORBIDDEN'))
@@ -108,7 +181,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.respond(409, error('CONFLICT'))
             message = dict(data, **{'from': 'fixture-human', 'trust': 'owner', 'hop': 0})
             self.messages.append({'seq': len(self.messages)+1, 'session_id': session_id, 'created_at': '2026-11-09T00:00:00Z', 'message': message})
-            return success(201, message)
+            turn = {'id':'turn-'+str(len(self.messages)), 'session_id':session_id, 'state':'running', 'started_at':'2026-11-09T00:00:00Z'}
+            return success(201, {'message':message, 'turn':turn})
         if fixture['path'] == '/v1/auth/browser':
             return self.respond(200, {'expires_in':300}, {'Set-Cookie':'anpai_browser=fixture-ws-only; HttpOnly; SameSite=Strict; Path=/v1; Max-Age=300'})
         if fixture['path'] == '/v1/stream/events':

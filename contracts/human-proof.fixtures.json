@@ -11,6 +11,13 @@
       "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "proof": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
       "expires_at": "2026-11-09T00:01:00Z"
+    },
+    {
+      "type": "issue_resume",
+      "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "session_id": "session-1",
+      "lease_id": "lease-1",
+      "generation": 1
     }
   ],
   "negative": [
@@ -26,6 +33,13 @@
       "request_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
       "proof": "short",
       "expires_at": "2026-11-09T00:01:00Z"
+    },
+    {
+      "type": "issue_resume",
+      "request_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "session_id": "session-1",
+      "lease_id": "lease-1",
+      "generation": 0
     }
   ]
 }

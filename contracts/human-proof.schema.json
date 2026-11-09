@@ -32,6 +32,38 @@
       "type": "object",
       "properties": {
         "type": {
+          "const": "issue_resume"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "session_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "lease_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "type",
+        "request_id",
+        "session_id",
+        "lease_id",
+        "generation"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
           "const": "issued"
         },
         "request_id": {

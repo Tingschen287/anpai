@@ -1,12 +1,12 @@
 # A2 接口契约草案 1
 
 状态：待独立技术复核和 owner 批准。字段和路径尚未定稿。
-依据：v4 §3–§10、§20；Graph revision 193。这里不实现产品服务。
+依据：v4 §3–§10、§20 和 Graph revision 194 的四条 ADR。这里不实现产品服务。
 
 ## 文件与联调
 
 - `openapi.json`：OpenAPI 3.1，全部 HTTP 路径、输入、输出与错误。
-- `ws.schema.json`：10 类增量事件，带类型化 payload。
+- `ws.schema.json`：11 类增量事件，带类型化 payload。
 - `message.schema.json`：落盘信封；HTTP MessageInput 是客户端输入。
 - `plugin-rpc.schema.json`、`plugin-manifest.schema.json`：stdio RPC 与声明式清单。
 - `human-proof.schema.json`：本机签名桥的请求与响应。
@@ -35,7 +35,7 @@ ID 为非空字符串；时间是 UTC RFC3339；路径与引用是本机相对�
 Bot 的 executors 是有序列表，PUT 时增加 version，历史不可覆盖；Session 锁定 bot_version。
 Task 增加 change 和 revision，明确改动验收范围；每次改标题、责任 bot、证据或 change 必须递增 revision。
 Review 绑定 revision；reviewer_bot 来自会话身份，不能是 owner_bot 或该 Task 的任一 executor。
-最后一次 pass 必须覆盖对应修订及其之后全部 Run；终态不得再改动，后续工作新建 Task。
+最后一次 pass 必须覆盖对应修订及其之后全部 Run；本地 Task 终态不得再改动，后续工作新建 Task。Graph 真值重新打开终态时依下文递增 revision 并重新验收。
 Task.graph_ref 是项目/节点引用，Graph 是项目状态唯一事实源，HTTP 不直接更改它的 state。
 Memory POST 始终生成 Candidate，不能直接写共享记忆；接受候选需后续人工知识回路。
 
@@ -78,10 +78,10 @@ event.emit 的 source 必须匹配插件授予的来源，trust 由认证来源�
 键和响应至少保留7天；超过窗口客户端不得自动重试未知结果，先查询。
 PUT/PATCH 必须 If-Match 当前 version/revision；过期409，不覆盖别人的修改。
 Event 去重另按 source+dedupe_key，Message 按 mid，Candidate 按 dedupe_key。
-Session 重启将 starting/idle/busy 标 unknown；不自动启动或重放输入，unknown 不复用，需要显式新建会话。
+Session 重启将 starting/idle/busy 标 unknown；不自动启动或重放输入。人显式续接时创建新的 Session 记录并保留原生会话关联，旧的 unknown 记录不复用。
 改动 Task 进入 done 必须有覆盖所有 Run 的本 revision 独立 pass Review；所有 Task 完成前均不能有未结 Run。
-动作第一版 shadow=true/executed=false：allow 也是草稿，禁止把影子判定当外部执行许可。
-人的回答必须匹配 options；答复和动作调度在同事务内记录，执行幂等键 decision id。同键同请求重试返回原成功响应；换键重复答复才返回409。
+对外动作第一版 shadow=true/executed=false：allow 也是草稿，禁止把影子判定当外部执行许可。本地动作经服务闸门允许后可以执行。
+人的回答必须匹配 options；答复和重新走闸门的调度在同事务内记录，幂等键为 decision id。同键同请求重试返回原成功响应；换键重复答复才返回409。
 
 ## WS 与补拉
 
@@ -93,17 +93,17 @@ after 是排他的全局游标；items 升序，next_after 是有更多数据时
 正常重启 epoch 不变；恢复备份或重建数据库更换 epoch；旧 epoch 或已过保留期410/CURSOR_EXPIRED，重新读快照。
 保留期草案7天；不存在的未来游标400。慢消费者关闭4408，必须补拉；不能静默丢事件。
 session.output data 为 session_id/chunk/offset，offset 是过滤后 UTF-8 流的字节偏移；内容是数据，不能当指令。
-WS fixtures 含10类，供本地客户端独立开发；生产 WS 握手/续订、留存与身份实现留 B2。
+WS fixtures 含11类，供本地客户端独立开发；生产 WS 握手/续订、留存与身份实现留 B2。
 
 ## 插件 RPC
 
 UTF-8 NDJSON，一行一个 JSON-RPC 2.0 对象；stdout 只放协议，stderr 日志。
 最大单行1MiB，超限拒绝并断开；id 正整数，一连接内不可重复；响应匹配请求 id。
 initialize 必须首个请求，protocol_version=1；完成后才允许其他方法；shutdown 后不得继续。
-服务→插件 initialize/action.invoke/shutdown；插件→服务 event.emit/panel.update；禁止反向调用。
+服务→插件 initialize/action.invoke/lifecycle.deliver/shutdown；插件→服务 event.emit/panel.update/task.project；禁止反向调用。
 全部方法使用 request/response（包括 emit/update，便于确认落盘），不允许 notification/batch。
 result/error 二选一；解析错误 id=null；未知方法 -32601，参数 -32602，未初始化 -32001，未授权 -32003。
-initialize result 为 {protocol_version,capabilities}，emit/update/shutdown 为 {accepted}，action.invoke 为 {output_ref}；按请求 method 和 id 关联。
+initialize result 为 {protocol_version,capabilities}，emit/update/lifecycle.deliver/shutdown 为 {accepted}，task.project 为 {projection,reason}，action.invoke 为 {output_ref}；按请求 method 和 id 关联。
 action.invoke 必须通过动作闸门；panel.update 只接受声明面板、6种 kind，不运行 HTML/JS。插件 event.emit 提交原文给宿主过滤，不能用自行写盘的 raw_ref 绕过过滤。
 run 为 argv 数组，不经 shell；超时30秒，重启后未确认动作标 unknown，不重放。
 
@@ -140,7 +140,7 @@ owner session 可创建 Task/Run/Review/Event/Decision/Message/候选、调用�
 插件只允许其注册 source 的 event.emit、声明面板 panel.update、获 grant 的动作；不能写 bot 配置或答复 Decision。
 Mac 证明句柄由代码签名身份适配器在本机验证用户答复后签发；网页 Passkey 路径关闭，B2 不得把任意 proof 字符串当有效。
 If-Match 格式为双引号包围的十进制 version/revision，如 `"3"`，必须等于读取时值。
-RPC result 现分为 initialize `{protocol_version,capabilities}`、emit/update/shutdown `{accepted}`、action `{output_ref}`；需按调用 method 关联验证。
+RPC result 现分为 initialize `{protocol_version,capabilities}`、emit/update/lifecycle.deliver/shutdown `{accepted}`、task.project `{projection,reason}`、action `{output_ref}`；需按调用 method 关联验证。
 面板 data 现分六种具体结构；manifest.run 至少一个 argv；argv[0] 必须可执行，由插件安装适配器检查。
 HTTP 假服务实现补拉限页、排他游标与 epoch 失配；WS 使用同一 ws.fixtures 的确定性假传输；handshake.fixtures 验证 epoch/after 参数，尚无真实 socket upgrade。
 因此可独立开发列表、表单、面板、状态渲染和补拉客户端；真实 WS 握手、身份验证、动作副作用和连接器 E2E 不在 A2 验证范围。
@@ -208,3 +208,29 @@ Bot.listen 和 Line.inputs 使用 `{version:1,rules:[...]}`，不再接受任意
 插件 id 与其内部 panel/action id 均为 1–64 位字母、数字、`.`、`_`、`-`，首位为字母或数字；同一插件内唯一，可在不同插件重复。全局身份始终是有序对 `(plugin_id,panel_id)`，不可用拼接字符串猜测。RPC `panel.update` 只传该插件的本地 Panel，宿主从认证连接确定 plugin_id、拒绝未声明 id/kind，然后发布 WS `panel.updated` 的 `{plugin_id,panel}`；客户端按有序对更新。按钮 action 也按相同插件作用域解析。不得信任插件自报其他插件身份或跨插件覆盖面板。
 
 **理由：**描述与数据分离，统一按插件和本地 ID 寻址，让通用客户端无需内置 Graph 或钉钉知识。
+
+## Graph 真值投影与生命周期（P1-8）
+
+插件清单及发现结果中的 `subscriptions` 声明 `task.created`、`task.updated`、`run.created`、`run.started`、`run.finished`；权限通过后，宿主使用服务→插件 `lifecycle.deliver` 投递带 event_id、单调 seq、kind、cause_id 和类型化快照的 request。created Run 为 queued 或 running，started 为 running，finished 为 done/failed/unknown。直接创建 running Run 时按顺序同时投递 created 和 started。事件与对象改变及订阅者 outbox 在同一 store 事务提交，插件确认 `{accepted:true}` 后记 ack；断线按 seq 至少一次重投，插件按 event_id 幂等处理，先前失败未确认的事件不能跳过。禁用时停止投递，重新启用继续；超出七天留存导致缺口时，插件必须先重新读取授权快照并建立新游标，不能静默跳过。cause_id 用于因果追踪，插件不得因自身投影事件产生无限回环。具体 projectctl 的 start、submit 和独立 accept 由 Graph 插件处理，核心只调用通用 RPC，不引用 Graph 代码。
+
+Graph 插件从 Graph 控制器读取节点和递增事件版本，以插件→服务 `task.project` 提交 task_id、原始 project/node、source_revision、source_state、归一化 state。调用不含 plugin_id；宿主从已认证连接确定身份，只接受注册为该 Task 投影源且获 `tasks.project` grant 的启用插件，校验引用、权限及单调版本。相同版本和相同内容重试返回原结果，版本回退或同版本不同内容冲突。插件不能访问 SQLite；只有 `core.store` 写观察、投影、出站事件与任务行。
+
+store 先持久保存原始观察，再独立事务应用最新观察；`GET /v1/tasks/{id}/projection` 同时给原始状态、映射状态和 applied/blocked_reason，故 Graph 已 accepted 而本地验收尚缺时真值不丢，返回 pending/REVIEW_REQUIRED。任务按通用状态归一：planned/ready→new，running→running，submitted/rework/blocked/failed→waiting，accepted→done，superseded→dropped；不识别的状态拒绝并要求插件升级，不能猜成成功。apply 可以跨越普通 HTTP 状态转移以反映 Graph，但仍执行未结 Run 和独立 Review 闸门；先把 Graph 独立评审及其本地身份、修订和 Run 水位通过正常服务接口记录，再重试 apply。Graph 把 done/dropped 投影回其他状态时递增任务 revision，旧 pass 失效；普通 HTTP 修改 Graph 状态仍报 GRAPH_OWNED。任何原因暂不能应用时，窗口显示原始观察和未应用原因，不把旧 Task.state 冒充 Graph 真值。
+
+## 动作调用和审批后闸门（P1-9）
+
+`GET /v1/actions` 发现核心动作，插件发现结果列出插件动作；描述各自有 id、参数与 effect。`POST /v1/actions` 的 target 为 `{kind:"core"}` 或 `{kind:"plugin",plugin_id}`，插件专用路径中的 id/action 必须与请求体一致。effect 由服务的受信动作登记和安全策略确定，客户端不能提交；插件清单声明 effect，但宿主不得把策略认定的对外动作降为本地。未知动作或无法判定 effect 一律拒绝。核心和插件动作均先经闸门，local allow 可以执行，例如 workspace 初始化、Graph 的本机重跑、核心知识候选批准落盘；返回状态、服务生成的输出引用，并在 `action_invocations` 持久化供 `GET /v1/actions/{id}` 按权限查询。路径引用仍须原子落盘、哈希校验与对象级授权。执行中断、超时或重启无法证明结果时记 unknown，保留调用和已知输出，不自动重放；人工核查后另建新调用。
+
+external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shadowed 草稿或输出引用；deny 为 denied；decision 为 awaiting_decision。服务不会在影子模式调用能产生对外副作用的插件动作。即使人的答案批准，服务也必须重新执行闸门并记录新的 `action_gate_checks`；新规则可再次拒绝或要求决定，不能复用旧 allow。Decision 有 action 时必须指定属于 options 的 `action_approve_option`；只有人签名答出的该选项才可触发重新评估，且动作目标、名称和规范化参数必须与原 Decision 绑定。拒绝或过期不等于批准。答复、调度记录和人类证明消费的原子性与 P1-2 不变；外部影子结果不能使 Decision 冒充已执行。action 身份、effect 和闸门记录不可篡改或删除。
+
+## 连接器、显式续接与输入租约（P1-10）
+
+`GET /v1/connectors` 和 `/v1/status` 返回每个连接器版本与 capabilities：resume、stream_json、interrupt、json_schema、sandbox、native_resume_exclusive、plan_mode_read_only、service_lease_required。未知能力用 null 或 unknown，不能从 CLI 名称推断。A3 的 Claude Code 2.1.319 实测同一 native id 双进程续接均成功，故 native_resume_exclusive=false；Kimi Code 2.4.1 在 ACP load 时拒绝第二实例，故为 true，但两者均 service_lease_required=true。Kimi plan 经批准仍可写，plan_mode_read_only=false；sandbox=tool_permissions 只代表工具权限策略，不是 OS 强制只读沙箱。A3 没测过的 CLI、版本和能力不继承这些结论。
+
+服务以 `(connector_id,native_session_id)` 建立唯一 input resource；新建 Session 在 native id 未知前先用临时 resource，得到 id 时原子合并或拒绝冲突。多次续接产生的 Session 记录必须绑定同一 resource。窗口和服务管理的终端均用 `/v1/sessions/{id}/lease` 查询，`/acquire` 申请、`/renew` 续租、`/release` 释放。一次仅一个 window 或 terminal holder；获得 lease_id 和单调 generation。租约默认 30 秒、建议每 10 秒续租；写消息和打断须附 `X-Anpai-Lease`、`X-Anpai-Fence`，服务在入队及实际发给 CLI 前都核验 resource、principal、未过期句柄与 generation。GET 不泄漏其他持有者的 lease_id，未持有者 can_write=false，窗口只读；持有者提交句柄与 fence 后可读回自身状态。过期只撤销写资格，只有确认旧进程已退出或旧输入通道已被服务切断，才能发新租约；不能仅凭超时让仍可写的进程并行。服务重启使所有旧句柄失效并递增 generation；未能确认原进程已停止时拒绝新的输入。未经服务代理的终端输入无法受此租约保护，必须先接管到服务输入通道或保持只读；同一 OS 用户不是恶意进程隔离边界。
+
+显式续接使用 `POST /v1/sessions/{id}/resume`，带当前 lease_id/generation、confirm=true、proof。原生 UI 用既有受信本机签名桥发 `issue_resume`，经用户确认取得一次性 proof；其绑定 principal、旧 session id、lease_id 和 generation，签发、失效、消费和重试规则与 Decision 证明相同。服务核验旧会话可续接、租约及 proof，并在同一事务消费 proof 和记录新 Session；按相同幂等键重试返回原响应。未知会话的旧 Session 和旧轮次保留 unknown；新的 Session 关联同一 native id，不自动重放原消息、工具或 Run，旧进程状态不明时不启动。两家 SIGKILL 后未见完成回执，恢复成功只证明能打开，不证明上一轮完成；正在运行的 Session、Turn 和 Run 失去结果时均记 unknown。
+
+每次发送返回 `SessionSendReceipt`，包含持久的 turn id；`GET /v1/sessions/{id}/turns/{turn_id}` 查询状态。打断一经服务接受即将该 turn 原子标为 interrupted；此后收到的正文、工具、usage、done 或 error 都保留原 turn_id、标 `late=true`，可审计但不得使 interrupted 变 succeeded，不能算到续接后的新 turn。下轮开始前须完成旧输入通道的停止或隔离。`session.output` 和 `session.turn_event` 均带 turn_id/late；客户端按服务给的身份归属，不按到达时间猜轮次。已结束或 unknown 轮次的迟到事件也标 late，不自动改判。Claude 的 message_stop/exit 0 不能单独证明成功，需最终非错误 result；Kimi end_turn 不证明工具成功，另看 tool 状态。Kimi 取消后的 usage_update 是上下文 used/size，不是本轮计费 token；未报告的输入和输出 token 用 null，不填 0。
+
+**验证范围：**契约测试可验证形状、数据库约束、假宿主租约和恢复场景；无法用本仓契约证明真实 CLI 互斥、操作系统沙箱、签名桥或插件宿主实现。A3 原始版本的实测证据仅用于确定契约，产品连接器必须另做端到端复验。

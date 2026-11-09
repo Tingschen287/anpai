@@ -45,7 +45,7 @@ class SchemaTests(unittest.TestCase):
         self.assertEqual(patch['request']['state'],patch['response']['state'])
         rpc = read('plugin.fixtures.json')['positive']
         requests = {v['id']:v['method'] for v in rpc if 'method' in v}
-        expected = {'initialize':{'protocol_version','capabilities'},'action.invoke':{'output_ref'},'event.emit':{'accepted'}}
+        expected = {'initialize':{'protocol_version','capabilities'},'action.invoke':{'output_ref'},'event.emit':{'accepted'},'task.project':{'projection','reason'}}
         for value in rpc:
             if 'result' in value:
                 self.assertEqual(set(value['result']),expected[requests[value['id']]])
@@ -143,6 +143,55 @@ class SchemaTests(unittest.TestCase):
         empty = dict(base, answer=None, answered_by=None, answered_via=None)
         validate({'$ref':'#/components/schemas/Decision'}, empty)
         with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Decision'}, dict(base, answered_by=None))
+
+    def test_lifecycle_rpc_and_projection_authentication_shape(self):
+        rpc = Draft202012Validator(read('plugin-rpc.schema.json'))
+        events = read('ws.fixtures.json')['positive']
+        task = next(x['data'] for x in events if x['type']=='task.updated')
+        run = next(x['data'] for x in events if x['type']=='run.finished')
+        for index, (kind, data) in enumerate((('task.created',task), ('task.updated',task), ('run.created',dict(run,status='queued')), ('run.started',dict(run,status='running')), ('run.finished',run)), 1):
+            req = {'jsonrpc':'2.0','id':index,'method':'lifecycle.deliver', 'params':{'event_id':'e'+str(index),'seq':index,'kind':kind,'cause_id':None,'data':data}}
+            rpc.validate(req)
+            bad = copy.deepcopy(req); bad['params']['data'] = run if kind.startswith('task.') else task
+            with self.assertRaises(ValidationError): rpc.validate(bad)
+            if kind == 'run.finished':
+                bad = copy.deepcopy(req); bad['params']['data']['status'] = 'running'
+                with self.assertRaises(ValidationError): rpc.validate(bad)
+        projection = {'jsonrpc':'2.0','id':9,'method':'task.project','params':{'task_id':'t','source_ref':{'project':'p','node':'n'},'source_revision':3,'source_state':'accepted','state':'done'}}
+        rpc.validate(projection)
+        forged = copy.deepcopy(projection); forged['params']['plugin_id'] = 'other'
+        with self.assertRaises(ValidationError): rpc.validate(forged)
+
+    def test_actions_targets_shadow_and_connector_findings(self):
+        external = copy.deepcopy(next(f for f in FIXTURES if f['path']=='/v1/actions')['response'])
+        validate({'$ref':'#/components/schemas/Action'}, external)
+        for invalid in (dict(external,executed=True), dict(external,shadow=False), dict(external,status='succeeded',outcome='allow',executed=True)):
+            with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Action'}, invalid)
+        local = dict(external,target={'kind':'core'},effect='local',outcome='allow',status='succeeded',shadow=False,executed=True,decision_id=None,output_ref={'path':'workspace/result.txt','sha256':'a'*64})
+        validate({'$ref':'#/components/schemas/Action'}, local)
+        with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/ActionInput'}, {'target':{'kind':'core','plugin_id':'forged'},'action':'init','arguments':{}})
+        connectors = next(f for f in FIXTURES if f['path']=='/v1/connectors')['response']['items']
+        claude, kimi = [x['capabilities'] for x in connectors]
+        self.assertFalse(claude['native_resume_exclusive'])
+        self.assertTrue(kimi['native_resume_exclusive'])
+        self.assertFalse(kimi['plan_mode_read_only'])
+        for connector in connectors:
+            validate({'$ref':'#/components/schemas/Connector'}, connector)
+            invalid = copy.deepcopy(connector); invalid['capabilities']['service_lease_required'] = False
+            with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Connector'}, invalid)
+        usage = {'input_tokens':None,'output_tokens':None,'context_used':161,'context_size':1048576}
+        validate({'$ref':'#/components/schemas/Usage'}, usage)
+        with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Usage'}, dict(usage,input_tokens=-1))
+
+    def test_resume_requires_bound_human_proof(self):
+        request = {'lease_id':'lease-1','generation':1,'confirm':True,'proof':'x'*32}
+        validate({'$ref':'#/components/schemas/ResumeInput'}, request)
+        for invalid in (dict(request,confirm=False), {k:v for k,v in request.items() if k!='proof'}, dict(request,generation=0)):
+            with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/ResumeInput'}, invalid)
+        bridge = Draft202012Validator(read('human-proof.schema.json'))
+        issue = {'type':'issue_resume','request_id':'a'*32,'session_id':'s','lease_id':'lease-1','generation':1}
+        bridge.validate(issue)
+        with self.assertRaises(ValidationError): bridge.validate(dict(issue,principal='human'))
 
 class StoreTests(unittest.TestCase):
     def setUp(self):
@@ -269,6 +318,143 @@ class StoreTests(unittest.TestCase):
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'GRAPH_OWNED'):
             self.db.execute("UPDATE tasks SET state='waiting' WHERE id='t'")
 
+    def test_graph_projection_preserves_truth_and_review_gate(self):
+        self.db.execute("UPDATE tasks SET graph_ref=? WHERE id='t'", ('{"project":"p","node":"n"}',))
+        self.db.execute("INSERT INTO plugins VALUES('graph','hash',1)")
+        self.db.execute("INSERT INTO plugins VALUES('other','hash',1)")
+        self.db.execute("INSERT INTO projection_owners VALUES('t','graph')")
+        observe = 'INSERT INTO task_projection_observations VALUES(?,?,?,?,?,?)'
+        ref = '{"project":"p","node":"n"}'
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute(observe, ('t','graph',ref,1,'blocked','waiting'))
+        self.db.execute("INSERT INTO grants VALUES('graph','tasks.project')")
+        self.db.execute(observe, ('t','graph',ref,1,'blocked','waiting'))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'GRAPH_OWNED'):
+            self.db.execute("UPDATE tasks SET state='waiting' WHERE id='t'")
+        self.db.execute("INSERT INTO task_projection_applications VALUES('t',1)")
+        self.assertEqual(self.db.execute("SELECT state FROM tasks WHERE id='t'").fetchone()[0], 'waiting')
+        for row in [('t','other',ref,2,'running','running'), ('t','graph','{"project":"p","node":"wrong"}',2,'running','running'), ('t','graph',ref,1,'running','running')]:
+            with self.assertRaises(sqlite3.IntegrityError): self.db.execute(observe,row)
+        self.db.execute(observe, ('t','graph',ref,2,'accepted','done'))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
+            self.db.execute("INSERT INTO task_projection_applications VALUES('t',2)")
+        self.assertEqual(self.db.execute("SELECT source_state FROM task_projection_observations WHERE source_revision=2").fetchone()[0], 'accepted')
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r','t',1,'reviewer','pass','{}')")
+        self.db.execute("INSERT INTO task_projection_applications VALUES('t',2)")
+        self.assertEqual(self.db.execute("SELECT state FROM tasks WHERE id='t'").fetchone()[0], 'done')
+        self.db.execute(observe, ('t','graph',ref,3,'rework','waiting'))
+        self.db.execute("INSERT INTO task_projection_applications VALUES('t',3)")
+        self.assertEqual(self.db.execute("SELECT state,revision FROM tasks WHERE id='t'").fetchone(), ('waiting',2))
+        self.db.execute(observe, ('t','graph',ref,4,'accepted','done'))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
+            self.db.execute("INSERT INTO task_projection_applications VALUES('t',4)")
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r2','t',2,'reviewer','pass','{}')")
+        self.db.execute("INSERT INTO task_projection_applications VALUES('t',4)")
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO task_projection_applications VALUES('t',1)")
+        self.db.execute("UPDATE plugins SET enabled=0 WHERE id='graph'")
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute(observe, ('t','graph',ref,5,'running','running'))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM projection_context').fetchone()[0], 0)
+
+    def test_lifecycle_outbox_only_delivers_subscribed_events(self):
+        self.db.execute("INSERT INTO plugins VALUES('graph','hash',1)")
+        self.db.execute("INSERT INTO lifecycle_subscriptions VALUES('graph','run.finished')")
+        self.db.execute("INSERT INTO lifecycle_events(event_id,kind,data) VALUES('e1','run.finished','{}')")
+        self.db.execute("INSERT INTO lifecycle_deliveries VALUES('graph','e1','pending')")
+        self.db.execute("UPDATE lifecycle_deliveries SET status='acked' WHERE event_id='e1'")
+        self.assertEqual(self.db.execute("SELECT status FROM lifecycle_deliveries WHERE event_id='e1'").fetchone()[0], 'acked')
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO lifecycle_deliveries VALUES('graph','e1','pending')")
+        self.db.execute("INSERT INTO lifecycle_events(event_id,kind,data) VALUES('e2','task.created','{}')")
+        with self.assertRaisesRegex(sqlite3.IntegrityError,'FORBIDDEN'):
+            self.db.execute("INSERT INTO lifecycle_deliveries VALUES('graph','e2','pending')")
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE lifecycle_deliveries SET status='pending' WHERE event_id='e1'")
+
+    def _action_decision(self, answer):
+        self.db.execute("INSERT INTO plugins VALUES('plugin','hash',1)")
+        action = json.dumps({'target':{'kind':'plugin','plugin_id':'plugin'},'action':'send','arguments':{}},separators=(',',':'))
+        self.db.execute("INSERT INTO decisions(id,context,options,recommend,action,action_approve_option) VALUES('d','ctx','[\"yes\",\"no\"]','yes',?,'yes')", (action,))
+        self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,plugin_id,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at) VALUES('a','owner','plugin','plugin','send','{}','external','decision','awaiting_decision',1,0,'d','now')")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',1,NULL,'decision',1)")
+        self.db.execute("INSERT INTO principals VALUES('human','human','mac_signed')")
+        self.db.execute("UPDATE decisions SET state='answered',answer=?,answered_by='human',answered_via='mac_signed' WHERE id='d'", (answer,))
+
+    def test_decision_approval_rechecks_gate_and_external_stays_shadow(self):
+        self._action_decision('yes')
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
+            self.db.execute("UPDATE action_invocations SET status='shadowed',outcome='allow' WHERE id='a'")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',1)")
+        self.db.execute("UPDATE action_invocations SET status='shadowed',outcome='allow' WHERE id='a'")
+        self.assertEqual(self.db.execute("SELECT status,shadow,executed FROM action_invocations WHERE id='a'").fetchone(), ('shadowed',1,0))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
+            self.db.execute("UPDATE decisions SET state='executed' WHERE id='d'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE action_invocations SET executed=1 WHERE id='a'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE action_invocations SET effect='local' WHERE id='a'")
+
+    def test_rejected_decision_cannot_authorize_action(self):
+        self._action_decision('no')
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
+            self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',1)")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
+            self.db.execute("UPDATE action_invocations SET status='shadowed',outcome='allow' WHERE id='a'")
+
+    def test_approved_local_action_executes_only_after_recheck(self):
+        action = json.dumps({'target':{'kind':'core'},'action':'candidate.apply','arguments':{}},separators=(',',':'))
+        self.db.execute("INSERT INTO decisions(id,context,options,recommend,action,action_approve_option) VALUES('d','ctx','[\"yes\",\"no\"]','yes',?,'yes')", (action,))
+        self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at) VALUES('a','owner','core','candidate.apply','{}','local','decision','awaiting_decision',0,0,'d','now')")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',1,NULL,'decision',0)")
+        self.db.execute("INSERT INTO principals VALUES('human','human','mac_signed')")
+        self.db.execute("UPDATE decisions SET state='answered',answer='yes',answered_by='human',answered_via='mac_signed' WHERE id='d'")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
+            self.db.execute("UPDATE decisions SET state='executed' WHERE id='d'")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',0)")
+        self.db.execute("UPDATE action_invocations SET status='queued',outcome='allow' WHERE id='a'")
+        self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='a'")
+        self.db.execute("UPDATE action_invocations SET status='succeeded' WHERE id='a'")
+        self.db.execute("UPDATE decisions SET state='executed' WHERE id='d'")
+        self.assertEqual(self.db.execute("SELECT state FROM decisions WHERE id='d'").fetchone()[0], 'executed')
+
+    def test_local_action_result_and_unknown_on_restart(self):
+        self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,action,arguments,effect,outcome,status,shadow,executed,created_at) VALUES('local','owner','core','workspace.init','{}','local','allow','queued',0,0,'now')")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
+            self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='local'")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('local',1,NULL,'allow',0)")
+        self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='local'")
+        ref = json.dumps({'path':'workspace/result.txt','sha256':'a'*64})
+        self.db.execute("UPDATE action_invocations SET status='succeeded',output_ref=? WHERE id='local'", (ref,))
+        self.assertEqual(json.loads(self.db.execute("SELECT output_ref FROM action_invocations WHERE id='local'").fetchone()[0]), json.loads(ref))
+        self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,action,arguments,effect,outcome,status,shadow,executed,created_at) VALUES('uncertain','owner','core','workspace.init','{}','local','allow','queued',0,0,'now')")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('uncertain',1,NULL,'allow',0)")
+        self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='uncertain'")
+        self.db.commit(); self.db.executescript((ROOT/'recover.sql').read_text())
+        self.assertEqual(self.db.execute("SELECT status FROM action_invocations WHERE id='uncertain'").fetchone()[0], 'unknown')
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE action_invocations SET status='running' WHERE id='uncertain'")
+
+    def test_native_session_lease_fencing_across_resumes(self):
+        self.db.execute("INSERT INTO input_resources VALUES('resource','claude','native-1',1)")
+        self.db.executemany("INSERT INTO session_input_resources VALUES(?, 'resource')", [('worker-session',),('reviewer-session',)])
+        self.db.execute("INSERT INTO input_leases VALUES('resource','lease-1',1,'owner','terminal','later')")
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO input_resources VALUES('alias','claude','native-1',1)")
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO input_leases VALUES('resource','lease-2',1,'owner','window','later')")
+        self.db.execute("DELETE FROM input_leases WHERE resource_id='resource'")
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO input_leases VALUES('resource','old-again',1,'owner','window','later')")
+        self.db.execute("UPDATE input_resources SET generation=2 WHERE id='resource'")
+        self.db.execute("INSERT INTO input_leases VALUES('resource','lease-2',2,'owner','window','later')")
+        self.assertEqual(self.db.execute("SELECT generation FROM input_leases").fetchone()[0], 2)
+
+    def test_interrupt_late_events_and_kill_unknown_are_not_success(self):
+        self.db.execute("INSERT INTO session_turns VALUES('turn-1','worker-session','running','now')")
+        self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','text',0,'{}')")
+        self.db.execute("UPDATE session_turns SET state='interrupted' WHERE id='turn-1'")
+        for kind in ('text','usage','done'):
+            self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1',?,1,'{}')", (kind,))
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','usage',0,'{}')")
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE session_turns SET state='succeeded' WHERE id='turn-1'")
+        self.db.execute("INSERT INTO session_turns VALUES('turn-2','worker-session','running','now')")
+        self.db.commit(); self.db.executescript((ROOT/'recover.sql').read_text())
+        self.assertEqual(self.db.execute("SELECT state FROM session_turns WHERE id='turn-2'").fetchone()[0], 'unknown')
+        self.assertEqual(self.db.execute("SELECT turn_id,kind,late FROM turn_events ORDER BY seq DESC LIMIT 1").fetchone(), ('turn-1','done',1))
+        with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE session_turns SET state='succeeded' WHERE id='turn-2'")
+
     def test_only_verified_human_answers(self):
         self.db.execute("INSERT INTO decisions(id,context,options,recommend) VALUES('d','fixture','[]','yes')")
         self.db.execute("INSERT INTO principals VALUES('bot','bot','session')")
@@ -317,7 +503,12 @@ class HttpTests(unittest.TestCase):
         Handler.contents = {}
         Handler.messages = []
         Handler.test_proofs = {}
+        Handler.test_resume_proofs = {}
         Handler.answered = set()
+        Handler.lease = None
+        Handler.lease_generation = 0
+        Handler.actions = {}
+        Handler.resumptions = []
 
     def request(self, path='/v1/status', method='GET', body=None, headers=None, include_headers=False):
         h = {'Authorization':'Bearer fixture-only','Idempotency-Key':'test-'+self.id()}
@@ -359,9 +550,12 @@ class HttpTests(unittest.TestCase):
         status, ref = self.request('/v1/content', 'POST', {'text':'hello', 'media_type':'text/plain'})
         self.assertEqual(status, 201)
         self.assertEqual(ref['sha256'], hashlib.sha256(b'hello').hexdigest())
+        _, lease = self.request('/v1/sessions/fixture/lease/acquire', 'POST', {'holder':'window'})
+        lease_headers = {'X-Anpai-Lease':lease['lease_id'], 'X-Anpai-Fence':str(lease['generation'])}
         data = {'mid':'m1', 'thread':'fixture', 'to':'bot', 'kind':'notice', 'body_ref':ref}
-        status, message = self.request('/v1/sessions/fixture/messages', 'POST', data)
+        status, receipt = self.request('/v1/sessions/fixture/messages', 'POST', data, lease_headers)
         self.assertEqual(status, 201)
+        message = receipt['message']
         status, history = self.request('/v1/sessions/fixture/messages?after=0&limit=1')
         self.assertEqual((status, history['items'][0]['message']), (200, message))
         status, content = self.request('/v1/content/' + ref['sha256'])
@@ -369,7 +563,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request('/v1/content/' + ref['sha256'], headers={'Authorization':'Bearer fixture-other'})[0], 403)
         self.assertEqual(self.request('/v1/sessions/fixture/messages', headers={'Authorization':'Bearer fixture-other'})[0], 403)
         forged = dict(data, mid='m2', body_ref=dict(ref, path='another/body.txt'))
-        self.assertEqual(self.request('/v1/sessions/fixture/messages', 'POST', forged, headers={'Idempotency-Key':'forged'})[0], 403)
+        self.assertEqual(self.request('/v1/sessions/fixture/messages', 'POST', forged, headers={**lease_headers, 'Idempotency-Key':'forged'})[0], 403)
 
     def test_proof_bound_answer_replay_and_conflicts(self):
         Handler.test_proofs['proof-fixture'] = ('owner', 'd', 'fixture')
@@ -395,6 +589,61 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(first,self.request('/v1/bots','POST',f['request']))
         self.assertEqual(self.request('/v1/bots','POST',dict(f['request'],name='other'))[0],409)
 
+    def test_lease_blocks_double_writer_and_stale_fence(self):
+        path = '/v1/sessions/fixture/lease/'
+        status, first = self.request(path+'acquire','POST',{'holder':'terminal'},{'Idempotency-Key':'lease-1'})
+        self.assertEqual(status,201)
+        self.assertEqual(self.request(path+'acquire','POST',{'holder':'window'},{'Idempotency-Key':'lease-2'})[0],409)
+        self.assertFalse(self.request('/v1/sessions/fixture/lease')[1]['can_write'])
+        handle = {'lease_id':first['lease_id'],'generation':first['generation']}
+        self.assertEqual(self.request(path+'release','POST',handle,{'Idempotency-Key':'release'})[0],201)
+        _, second = self.request(path+'acquire','POST',{'holder':'window'},{'Idempotency-Key':'lease-3'})
+        self.assertGreater(second['generation'],first['generation'])
+        self.assertEqual(self.request(path+'renew','POST',handle,{'Idempotency-Key':'stale'})[0],409)
+        _, ref = self.request('/v1/content','POST',{'text':'hi','media_type':'text/plain'})
+        body = {'mid':'m','thread':'t','to':'bot','kind':'notice','body_ref':ref}
+        stale = {'X-Anpai-Lease':first['lease_id'],'X-Anpai-Fence':str(first['generation'])}
+        live = {'X-Anpai-Lease':second['lease_id'],'X-Anpai-Fence':str(second['generation'])}
+        self.assertEqual(self.request('/v1/sessions/fixture/messages','POST',body,stale)[0],409)
+        self.assertEqual(self.request('/v1/sessions/fixture/messages','POST',body,live)[0],201)
+
+    def test_concurrent_lease_acquisition_has_one_winner(self):
+        barrier = threading.Barrier(2)
+        results = []
+        def acquire(holder):
+            barrier.wait()
+            status, _ = self.request('/v1/sessions/fixture/lease/acquire','POST',{'holder':holder},{'Idempotency-Key':holder})
+            results.append(status)
+        threads = [threading.Thread(target=acquire,args=(holder,)) for holder in ('window','terminal')]
+        for thread in threads: thread.start()
+        for thread in threads: thread.join(timeout=5)
+        self.assertEqual(sorted(results),[201,409])
+
+    def test_explicit_resume_proof_is_bound_and_never_replays(self):
+        _, lease = self.request('/v1/sessions/fixture/lease/acquire','POST',{'holder':'window'})
+        proof = 'r'*32
+        body = {'lease_id':lease['lease_id'],'generation':lease['generation'],'confirm':True,'proof':proof}
+        Handler.test_resume_proofs[proof] = ('owner','fixture',lease['lease_id'],lease['generation'])
+        path = '/v1/sessions/fixture/resume'
+        self.assertEqual(self.request(path,'POST',dict(body,proof='x'*32),{'Idempotency-Key':'bad'})[0],403)
+        first = self.request(path,'POST',body,{'Idempotency-Key':'resume'})
+        self.assertEqual(first[0],201)
+        self.assertEqual(first,self.request(path,'POST',body,{'Idempotency-Key':'resume'}))
+        self.assertEqual(self.request(path,'POST',body,{'Idempotency-Key':'again'})[0],403)
+        self.assertEqual(Handler.resumptions,['fixture'])
+        self.assertEqual(Handler.messages,[])
+
+    def test_action_result_query_and_plugin_path_binding(self):
+        local = {'target':{'kind':'core'},'action':'workspace.init','arguments':{}}
+        status, action = self.request('/v1/actions','POST',local,{'Idempotency-Key':'local'})
+        self.assertEqual((status,action['status'],action['executed']), (201,'succeeded',True))
+        validate({'$ref':'#/components/schemas/Action'}, action)
+        self.assertEqual(self.request('/v1/actions/'+action['id'])[1],action)
+        external = {'target':{'kind':'plugin','plugin_id':'fixture'},'action':'fixture','arguments':{}}
+        status, action = self.request('/v1/plugins/fixture/actions/fixture','POST',external,{'Idempotency-Key':'external'})
+        self.assertEqual((status,action['shadow'],action['executed']), (201,True,False))
+        self.assertEqual(self.request('/v1/plugins/other/actions/fixture','POST',external,{'Idempotency-Key':'mismatch'})[0],409)
+
     def test_stream_fixture_http(self):
         status,body=self.request('/v1/stream/events?after=0&limit=50')
         self.assertEqual(status,200)
@@ -411,7 +660,7 @@ class HttpTests(unittest.TestCase):
             if page['next_after'] is None:
                 break
             after = page['next_after']
-        self.assertEqual([e['seq'] for e in received],list(range(1,11)))
+        self.assertEqual([e['seq'] for e in received],list(range(1,len(read('ws.fixtures.json')['positive'])+1)))
         self.assertEqual(self.request('/v1/stream/events?epoch=old')[0],410)
         self.assertEqual(self.request('/v1/stream/events?after=99')[0],400)
 
