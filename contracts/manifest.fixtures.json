@@ -1,0 +1,4 @@
+{
+ "positive": [{"id": "fixture", "name": "fixture", "version": "fixture", "run": ["fixture-plugin"], "activation": [], "events": [], "panels": [], "actions": [], "permissions": []}],
+ "negative": [{"id": "fixture", "name": "fixture", "version": "fixture", "run": ["fixture-plugin"], "activation": [], "events": [], "panels": [], "actions": [], "permissions": "*"}]
+}
