@@ -1,5 +1,7 @@
 """Fixture HTTP server for UI work; no real actions, identity or connector backend."""
 import argparse
+import copy
+import hashlib
 import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,6 +20,11 @@ def error(code):
 class Handler(BaseHTTPRequestHandler):
     token = 'fixture-only'
     cache = {}
+    contents = {}
+    messages = []
+    # Only tests can seed these in-process. The mock exposes no proof issuer.
+    test_proofs = {}
+    answered = set()
 
     def log_message(self, *_):
         pass
@@ -25,7 +32,8 @@ class Handler(BaseHTTPRequestHandler):
     def handle_request(self):
         from urllib.parse import urlsplit, parse_qs
         url = urlsplit(self.path)
-        if self.headers.get('Authorization') != 'Bearer ' + self.token:
+        principal = {'Bearer fixture-only': 'owner', 'Bearer fixture-other': 'other'}.get(self.headers.get('Authorization'))
+        if principal is None:
             return self.respond(401, error('UNAUTHENTICATED'))
         if self.headers.get('Origin') not in (None, 'http://127.0.0.1:18761'):
             return self.respond(403, error('FORBIDDEN'))
@@ -43,12 +51,64 @@ class Handler(BaseHTTPRequestHandler):
                         validate(param['schema'], int(raw) if param['schema'].get('type') == 'integer' else raw)
                 elif param['in'] == 'header' and param.get('required'):
                     validate(param['schema'], self.headers.get(param['name']))
+                elif param['in'] == 'path':
+                    index = fixture['path'].split('/').index('{' + param['name'] + '}')
+                    validate(param['schema'], url.path.split('/')[index])
             data = None
             if 'requestBody' in operation:
                 data = json.loads(self.rfile.read(int(self.headers.get('Content-Length', '0'))))
                 validate(operation['requestBody']['content']['application/json']['schema'], data)
         except Exception:
             return self.respond(400, error('INVALID_REQUEST'))
+        cache_key = None
+        fingerprint = json.dumps(data, sort_keys=True, ensure_ascii=False)
+        if method != 'get':
+            cache_key = (principal, method, url.path, self.headers['Idempotency-Key'])
+            if cache_key in self.cache:
+                saved_fingerprint, status, body = self.cache[cache_key]
+                if saved_fingerprint != fingerprint:
+                    return self.respond(409, error('IDEMPOTENCY_CONFLICT'))
+                return self.respond(status, body)
+
+        def success(status, body):
+            if cache_key is not None:
+                self.cache[cache_key] = (fingerprint, status, copy.deepcopy(body))
+            return self.respond(status, body)
+
+        if fixture['path'] == '/v1/content' and method == 'post':
+            digest = hashlib.sha256(data['text'].encode('utf-8')).hexdigest()
+            ref = {'path': 'bodies/' + digest + '.txt', 'sha256': digest}
+            item = self.contents.setdefault(digest, {'body_ref': ref, 'text': data['text'], 'media_type': 'text/plain', 'owners': set()})
+            item['owners'].add(principal)
+            return success(201, ref)
+        if fixture['path'] == '/v1/content/{sha256}':
+            item = self.contents.get(url.path.rsplit('/', 1)[1])
+            if item is None:
+                return self.respond(404, error('NOT_FOUND'))
+            if principal not in item['owners']:
+                return self.respond(403, error('FORBIDDEN'))
+            return self.respond(200, {k: item[k] for k in ('body_ref', 'text', 'media_type')})
+        if fixture['path'] == '/v1/sessions/{id}/messages':
+            session_id = url.path.split('/')[3]
+            if session_id != 'fixture':
+                return self.respond(404, error('NOT_FOUND'))
+            if principal != 'owner':
+                return self.respond(403, error('FORBIDDEN'))
+            if method == 'get':
+                query = parse_qs(url.query)
+                after = int(query.get('after', ['0'])[0])
+                limit = int(query.get('limit', ['50'])[0])
+                remaining = [item for item in self.messages if item['seq'] > after]
+                page = remaining[:limit]
+                return self.respond(200, {'items': page, 'next_after': page[-1]['seq'] if len(remaining) > limit else None})
+            item = self.contents.get(data['body_ref']['sha256'])
+            if item is None or principal not in item['owners'] or item['body_ref'] != data['body_ref']:
+                return self.respond(403, error('FORBIDDEN'))
+            if any(entry['message']['mid'] == data['mid'] for entry in self.messages):
+                return self.respond(409, error('CONFLICT'))
+            message = dict(data, **{'from': 'fixture-human', 'trust': 'owner', 'hop': 0})
+            self.messages.append({'seq': len(self.messages)+1, 'session_id': session_id, 'created_at': '2026-11-09T00:00:00Z', 'message': message})
+            return success(201, message)
         if fixture['path'] == '/v1/auth/browser':
             return self.respond(200, {'expires_in':300}, {'Set-Cookie':'anpai_browser=fixture-ws-only; HttpOnly; SameSite=Strict; Path=/v1; Max-Age=300'})
         if fixture['path'] == '/v1/stream/events':
@@ -65,15 +125,20 @@ class Handler(BaseHTTPRequestHandler):
             page = remaining[:limit]
             return self.respond(200, {'items': page, 'next_after': page[-1]['seq'] if len(remaining) > limit else None})
         if fixture['path'].endswith('/answer'):
-            return self.respond(403, error('HUMAN_PROOF_REQUIRED'))
-        if method != 'get':
-            key = (method, url.path, self.headers['Idempotency-Key'])
-            fingerprint = json.dumps(data, sort_keys=True)
-            if key in self.cache and self.cache[key] != fingerprint:
-                return self.respond(409, error('IDEMPOTENCY_CONFLICT'))
-            self.cache[key] = fingerprint
+            decision_id = url.path.split('/')[3]
+            binding = self.test_proofs.get(data['proof'])
+            if decision_id in self.answered:
+                return self.respond(409, error('CONFLICT'))
+            if data['answer'] not in fixture['response']['options']:
+                return self.respond(400, error('INVALID_REQUEST'))
+            if binding != (principal, decision_id, data['answer']):
+                return self.respond(403, error('HUMAN_PROOF_REQUIRED'))
+            del self.test_proofs[data['proof']]
+            self.answered.add(decision_id)
+            body = dict(fixture['response'], answer=data['answer'])
+            return success(201, body)
         status = int(next(iter(operation['responses'])))
-        return self.respond(status, fixture['response'])
+        return success(status, fixture['response']) if cache_key is not None else self.respond(status, fixture['response'])
 
     @staticmethod
     def matches(template, path):

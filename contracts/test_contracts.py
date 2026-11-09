@@ -1,11 +1,15 @@
 import copy
+import hashlib
+import html
+import http.client
 import json
+import socket
 import sqlite3
+import sys
 import threading
 import unittest
 from pathlib import Path
-from urllib.request import Request, urlopen
-from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from http.server import ThreadingHTTPServer
 from jsonschema import Draft202012Validator, ValidationError, FormatChecker
 from openapi_spec_validator import validate_spec
@@ -66,6 +70,80 @@ class SchemaTests(unittest.TestCase):
             for status in ('400','401','403','404','409','410','422','429','501'):
                 self.assertEqual(op['responses'][status]['content']['application/json']['schema']['$ref'], '#/components/schemas/Error')
 
+    def test_embedded_components_match_openapi(self):
+        for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
+            self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)
+
+    def test_versioned_rules_accept_known_fields_and_reject_unknown_grammar(self):
+        rules = {'version': 1, 'rules': [
+            {'match': {'source': 'dingtalk', 'text_contains': 'urgent'}, 'route': 'wake'},
+            {'match': {'source': 'dingtalk'}, 'route': 'list'}]}
+        validate({'$ref':'#/components/schemas/ListenRules'}, rules)
+        def route(event):
+            for rule in rules['rules']:
+                match = rule['match']
+                if all((value in event.get('text', '') if key == 'text_contains' else event.get(key) == value) for key, value in match.items()):
+                    return rule['route']
+            return 'ignore'
+        self.assertEqual(route({'source':'dingtalk', 'text':'urgent request'}), 'wake')
+        self.assertEqual(route({'source':'dingtalk', 'text':'normal'}), 'list')
+        self.assertEqual(route({'source':'email', 'text':'urgent'}), 'ignore')
+        for invalid in ({'version': 2, 'rules': []}, {'version':1, 'rules':[{'match': {'regex':'.*'}, 'route':'wake'}]}, {'version':1, 'rules':[{'match': {}, 'route':'wake'}]}):
+            with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/ListenRules'}, invalid)
+
+    def test_limit_metric_period_and_scope(self):
+        limit = {'scope':'bot','key':'worker','metric':'tokens','period':'day','timezone':'Asia/Taipei','window_start':'2026-11-08T16:00:00Z','maximum':100,'used':20,'tripped':False}
+        validate({'$ref':'#/components/schemas/Limit'}, limit)
+        for invalid in (dict(limit, metric='wakeups'), dict(limit, period='thread'), dict(limit, scope='global', key='worker')):
+            with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Limit'}, invalid)
+
+    def test_external_text_redaction_and_safe_rendering_vectors(self):
+        fixture = read('security.fixtures.json')
+        case = fixture['external_text']
+        redacted = case['input']
+        for secret in case['known_secrets']:
+            redacted = redacted.replace(secret, '[REDACTED]')
+        self.assertEqual(redacted, case['redacted'])
+        for surface in ('raw_ref', 'summary', 'session.output', 'log'):
+            with self.subTest(surface=surface):
+                self.assertNotIn(case['known_secrets'][0], redacted)
+        escaped = html.escape(redacted, quote=True)
+        self.assertNotIn('<script>', escaped)
+        self.assertIn('&lt;script&gt;', escaped)
+        for link in fixture['links']:
+            parsed = urlsplit(link['url'])
+            allowed = parsed.scheme.lower() in ('http','https') and bool(parsed.hostname)
+            self.assertEqual(allowed, link['allowed'], link['url'])
+
+    def test_plugin_discovery_and_panel_namespace(self):
+        plugin = next(f for f in FIXTURES if f['path']=='/v1/plugins' and f['method']=='get')['response']['items'][0]
+        validate({'$ref':'#/components/schemas/Plugin'}, plugin)
+        self.assertEqual(plugin['actions'][0]['parameters']['properties']['text']['type'], 'string')
+        incomplete = dict(plugin); incomplete.pop('panels')
+        with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Plugin'}, incomplete)
+        panel = {'id':'inbox','title':'Inbox','slot':'right','kind':'list','data':{'items':[]}}
+        updates = [{'plugin_id':'dingtalk','panel':panel}, {'plugin_id':'another','panel':panel}]
+        for update in updates: validate({'$ref':'#/components/schemas/PanelUpdate'}, update)
+        self.assertEqual(len({(u['plugin_id'], u['panel']['id']) for u in updates}), 2)
+        with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/PanelUpdate'}, {'panel':panel})
+        rpc = read('plugin.fixtures.json')['positive'][2]
+        forged = copy.deepcopy(rpc); forged['params']['plugin_id'] = 'another'
+        with self.assertRaises(ValidationError): Draft202012Validator(read('plugin-rpc.schema.json')).validate(forged)
+        event = read('plugin.fixtures.json')['positive'][1]
+        Draft202012Validator(read('plugin-rpc.schema.json')).validate(event)
+        unfiltered_ref = copy.deepcopy(event)
+        unfiltered_ref['params'].pop('raw_text')
+        unfiltered_ref['params']['raw_ref'] = {'path':'fixture/body.txt','sha256':'a'*64}
+        with self.assertRaises(ValidationError): Draft202012Validator(read('plugin-rpc.schema.json')).validate(unfiltered_ref)
+
+    def test_expired_decision_has_all_or_no_audit_fields(self):
+        base = copy.deepcopy(next(f for f in FIXTURES if f['path']=='/v1/decisions/{id}/answer')['response'])
+        base['state'] = 'expired'
+        validate({'$ref':'#/components/schemas/Decision'}, base)
+        empty = dict(base, answer=None, answered_by=None, answered_via=None)
+        validate({'$ref':'#/components/schemas/Decision'}, empty)
+        with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Decision'}, dict(base, answered_by=None))
+
 class StoreTests(unittest.TestCase):
     def setUp(self):
         self.db = database()
@@ -79,7 +157,7 @@ class StoreTests(unittest.TestCase):
     def test_restart_unknown_no_replay(self):
         for j, state in enumerate(('starting', 'idle', 'busy', 'ended')):
             self.db.execute('INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?)', (str(j),'worker',1,'fake',None,state,'human','fixture','fixture'))
-        self.db.execute("INSERT INTO runs VALUES('active','t','worker','fake','high','running',0,0,'fixture','pending')")
+        self.db.execute("INSERT INTO runs VALUES('active','t','worker','fake','high','running',0,0,'fixture','pending','worker-session',1,1)")
         self.db.execute("INSERT INTO messages VALUES('pending','th','worker','worker','notice','owner',0,'{}')")
         self.db.commit()
         self.db.executescript((ROOT / 'recover.sql').read_text())
@@ -91,27 +169,100 @@ class StoreTests(unittest.TestCase):
             self.db.execute("UPDATE sessions SET state='busy' WHERE id='0'")
 
     def test_stale_pass_does_not_cover_new_evidence(self):
-        self.db.execute("INSERT INTO reviews VALUES('r','t',1,'reviewer','pass','{}')")
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r','t',1,'reviewer','pass','{}')")
         self.db.execute("UPDATE tasks SET evidence='[{}]',revision=2 WHERE id='t'")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
             self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
 
     def test_any_executor_cannot_review(self):
-        self.db.execute("INSERT INTO runs VALUES('r','t','reviewer','fake','high','done',0,0,'fixture','pending')")
+        self.db.execute("INSERT INTO runs VALUES('r','t','reviewer','fake','high','running',0,0,'fixture','pending','reviewer-session',1,1)")
+        self.db.execute("UPDATE runs SET status='done' WHERE id='r'")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'FORBIDDEN'):
-            self.db.execute("INSERT INTO reviews VALUES('r','t',1,'reviewer','pass','{}')")
+            self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref,run_watermark) VALUES('r','t',1,'reviewer','pass','{}',1)")
 
     def test_review_then_executor_cannot_complete(self):
-        self.db.execute("INSERT INTO reviews VALUES('r','t',1,'reviewer','pass','{}')")
-        self.db.execute("INSERT INTO runs VALUES('r','t','reviewer','fake','high','done',0,0,'fixture','pending')")
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r','t',1,'reviewer','pass','{}')")
+        self.db.execute("INSERT INTO runs VALUES('r','t','reviewer','fake','high','running',0,0,'fixture','pending','reviewer-session',1,1)")
+        self.db.execute("UPDATE runs SET status='done' WHERE id='r'")
         with self.assertRaisesRegex(sqlite3.IntegrityError,'REVIEW_REQUIRED'):
             self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
 
     def test_latest_review_must_pass(self):
-        self.db.execute("INSERT INTO reviews VALUES('r','t',1,'reviewer','pass','{}')")
-        self.db.execute("INSERT INTO reviews VALUES('r2','t',1,'reviewer','fail','{}')")
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r','t',1,'reviewer','pass','{}')")
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r2','t',1,'reviewer','fail','{}')")
         with self.assertRaisesRegex(sqlite3.IntegrityError,'REVIEW_REQUIRED'):
             self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
+
+    def test_new_running_run_invalidates_prior_pass(self):
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r','t',1,'reviewer','pass','{}')")
+        self.db.execute("INSERT INTO runs VALUES('new-run','t','worker','fake','high','running',0,0,'fixture','pending','worker-session',1,1)")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
+            self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
+
+    def test_expiring_answer_preserves_audit(self):
+        self.db.execute("INSERT INTO decisions(id,context,options,recommend) VALUES('d','fixture','[\"yes\"]','yes')")
+        self.db.execute("INSERT INTO principals VALUES('human','human','mac_signed')")
+        self.db.execute("UPDATE decisions SET state='answered',answer='yes',answered_by='human',answered_via='mac_signed' WHERE id='d'")
+        self.db.execute("UPDATE decisions SET state='expired' WHERE id='d'")
+        self.assertEqual(self.db.execute("SELECT state,answer,answered_by,answered_via FROM decisions WHERE id='d'").fetchone(),
+                         ('expired', 'yes', 'human', 'mac_signed'))
+
+    def test_new_run_requires_fresh_review_after_completion(self):
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('old','t',1,'reviewer','pass','{}')")
+        self.db.execute("INSERT INTO runs VALUES('run','t','worker','fake','high','running',0,0,'fixture','pending','worker-session',1,1)")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
+            self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref,run_watermark) VALUES('early','t',1,'reviewer','pass','{}',1)")
+        self.db.execute("UPDATE runs SET status='done' WHERE id='run'")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
+            self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
+        self.db.execute("INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref,run_watermark) VALUES('fresh','t',1,'reviewer','pass','{}',1)")
+        self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
+        self.assertEqual(self.db.execute("SELECT state FROM tasks WHERE id='t'").fetchone()[0], 'done')
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE runs SET status='running' WHERE id='run'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("DELETE FROM runs WHERE id='run'")
+
+    def test_run_must_match_session_version_and_task_revision(self):
+        sql = "INSERT INTO runs VALUES(?, 't','worker','fake','high','queued',0,0,'fixture','pending',?,?,?)"
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(sql, ('wrong-bot', 'reviewer-session', 1, 1))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(sql, ('wrong-version', 'worker-session', 2, 1))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute(sql, ('stale-task', 'worker-session', 1, 2))
+        self.db.execute(sql, ('valid', 'worker-session', 1, 1))
+        self.assertEqual(self.db.execute("SELECT session_id,bot_version,task_revision FROM runs WHERE id='valid'").fetchone(), ('worker-session',1,1))
+
+    def test_unsettled_runs_block_completion_even_without_change(self):
+        self.db.execute("UPDATE tasks SET change=0,revision=2 WHERE id='t'")
+        self.db.execute("INSERT INTO runs VALUES('queued','t','worker','fake','high','queued',0,0,'fixture','pending','worker-session',1,2)")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
+            self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
+        self.db.execute("UPDATE runs SET status='unknown' WHERE id='queued'")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'REVIEW_REQUIRED'):
+            self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
+        self.db.execute("UPDATE runs SET status='failed' WHERE id='queued'")
+        self.db.execute("UPDATE tasks SET state='done' WHERE id='t'")
+
+    def test_expiration_without_answer_and_no_audit_erasure(self):
+        self.db.execute("INSERT INTO decisions(id,context,options,recommend) VALUES('empty','fixture','[\"yes\"]','yes')")
+        self.db.execute("INSERT INTO principals VALUES('human','human','mac_signed')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE decisions SET state='expired',answer='yes',answered_by='human',answered_via='mac_signed' WHERE id='empty'")
+        self.db.execute("UPDATE decisions SET state='expired' WHERE id='empty'")
+        self.assertEqual(self.db.execute("SELECT answer FROM decisions WHERE id='empty'").fetchone()[0], None)
+        self.db.execute("INSERT INTO decisions(id,context,options,recommend) VALUES('answered','fixture','[\"yes\"]','yes')")
+        self.db.execute("UPDATE decisions SET state='answered',answer='yes',answered_by='human',answered_via='mac_signed' WHERE id='answered'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE decisions SET state='expired',answer=NULL,answered_by=NULL,answered_via=NULL WHERE id='answered'")
+
+    def test_limit_dimensions_are_independent(self):
+        values = [('bot','worker','tokens','day','UTC','2026-11-09T00:00:00Z',100,10,0), ('bot','worker','runs','day','UTC','2026-11-09T00:00:00Z',5,1,0)]
+        self.db.executemany('INSERT INTO limits VALUES(?,?,?,?,?,?,?,?,?)', values)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM limits WHERE scope='bot' AND key='worker'").fetchone()[0], 2)
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO limits VALUES('source','dingtalk','tokens','day','UTC','2026-11-09T00:00:00Z',1,0,0)")
 
     def test_graph_state_owned(self):
         self.db.execute("UPDATE tasks SET graph_ref='{}' WHERE id='t'")
@@ -145,27 +296,50 @@ class HttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         Handler.cache = {}
-        cls.server = ThreadingHTTPServer(('127.0.0.1',0),Handler)
-        cls.thread = threading.Thread(target=cls.server.serve_forever,daemon=True)
-        cls.thread.start()
+        try:
+            cls.server = ThreadingHTTPServer(('127.0.0.1',0),Handler)
+        except PermissionError:
+            cls.server = None
+            print('HTTP fixture transport: Unix socketpair (loopback bind unavailable)', file=sys.stderr)
+        if cls.server:
+            cls.thread = threading.Thread(target=cls.server.serve_forever,daemon=True)
+            cls.thread.start()
 
     @classmethod
     def tearDownClass(cls):
-        cls.server.shutdown()
-        cls.server.server_close()
-        cls.thread.join()
+        if cls.server:
+            cls.server.shutdown()
+            cls.server.server_close()
+            cls.thread.join()
 
-    def request(self, path='/v1/status', method='GET', body=None, headers=None):
+    def setUp(self):
+        Handler.cache = {}
+        Handler.contents = {}
+        Handler.messages = []
+        Handler.test_proofs = {}
+        Handler.answered = set()
+
+    def request(self, path='/v1/status', method='GET', body=None, headers=None, include_headers=False):
         h = {'Authorization':'Bearer fixture-only','Idempotency-Key':'test-'+self.id()}
         h.update(headers or {})
-        req = Request('http://127.0.0.1:'+str(self.server.server_port)+path,
-                      data=json.dumps(body).encode() if body is not None else None,headers=h,method=method)
+        connection = http.client.HTTPConnection('127.0.0.1', self.server.server_port if self.server else 18761)
+        thread = peer = None
+        if not self.server:
+            # HTTP over a socketpair still exercises the real HTTP parser/handler, without a listening port.
+            connection.sock, peer = socket.socketpair()
+            server = type('FixtureServer', (), {'server_name':'127.0.0.1','server_port':18761})()
+            thread = threading.Thread(target=Handler, args=(peer, ('127.0.0.1', 0), server), daemon=True)
+            thread.start()
         try:
-            response = urlopen(req)
-        except HTTPError as e:
-            response = e
-        with response:
-            return response.status,json.loads(response.read())
+            connection.request(method, path, json.dumps(body).encode() if body is not None else None, h)
+            response = connection.getresponse()
+            result = (response.status, json.loads(response.read()))
+            return result + (response.headers,) if include_headers else result
+        finally:
+            connection.close()
+            if thread:
+                thread.join(timeout=5)
+                peer.close()
 
     def test_auth_and_origin(self):
         self.assertEqual(self.request(headers={'Authorization':'Bearer wrong'})[0],401)
@@ -173,14 +347,42 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request()[0],200)
 
     def test_browser_bootstrap_cookie(self):
-        req=Request('http://127.0.0.1:'+str(self.server.server_port)+'/v1/auth/browser',data=b'',method='POST',headers={'Authorization':'Bearer fixture-only','Idempotency-Key':self.id()})
-        with urlopen(req) as response:
-            self.assertIn('HttpOnly',response.headers['Set-Cookie'])
-            self.assertIn('SameSite=Strict',response.headers['Set-Cookie'])
+        _, _, headers = self.request('/v1/auth/browser', 'POST', include_headers=True)
+        self.assertIn('HttpOnly',headers['Set-Cookie'])
+        self.assertIn('SameSite=Strict',headers['Set-Cookie'])
         self.assertEqual(self.request(headers={'Authorization':'','Cookie':'anpai_browser=fixture-ws-only'})[0],401)
 
     def test_no_human_proof_in_mock(self):
-        self.assertEqual(self.request('/v1/decisions/d/answer','POST',{'answer':'yes','proof':'fake'})[0],403)
+        self.assertEqual(self.request('/v1/decisions/d/answer','POST',{'answer':'fixture','proof':'fake'})[0],403)
+
+    def test_content_upload_session_history_and_authorized_read(self):
+        status, ref = self.request('/v1/content', 'POST', {'text':'hello', 'media_type':'text/plain'})
+        self.assertEqual(status, 201)
+        self.assertEqual(ref['sha256'], hashlib.sha256(b'hello').hexdigest())
+        data = {'mid':'m1', 'thread':'fixture', 'to':'bot', 'kind':'notice', 'body_ref':ref}
+        status, message = self.request('/v1/sessions/fixture/messages', 'POST', data)
+        self.assertEqual(status, 201)
+        status, history = self.request('/v1/sessions/fixture/messages?after=0&limit=1')
+        self.assertEqual((status, history['items'][0]['message']), (200, message))
+        status, content = self.request('/v1/content/' + ref['sha256'])
+        self.assertEqual((status, content['text']), (200, 'hello'))
+        self.assertEqual(self.request('/v1/content/' + ref['sha256'], headers={'Authorization':'Bearer fixture-other'})[0], 403)
+        self.assertEqual(self.request('/v1/sessions/fixture/messages', headers={'Authorization':'Bearer fixture-other'})[0], 403)
+        forged = dict(data, mid='m2', body_ref=dict(ref, path='another/body.txt'))
+        self.assertEqual(self.request('/v1/sessions/fixture/messages', 'POST', forged, headers={'Idempotency-Key':'forged'})[0], 403)
+
+    def test_proof_bound_answer_replay_and_conflicts(self):
+        Handler.test_proofs['proof-fixture'] = ('owner', 'd', 'fixture')
+        path = '/v1/decisions/d/answer'
+        body = {'answer':'fixture','proof':'proof-fixture'}
+        self.assertEqual(self.request(path, 'POST', body, {'Authorization':'Bearer fixture-other', 'Idempotency-Key':'other'})[0], 403)
+        self.assertEqual(self.request('/v1/decisions/other/answer', 'POST', body, {'Idempotency-Key':'wrong-decision'})[0], 403)
+        self.assertEqual(self.request(path, 'POST', dict(body, answer='not-an-option'), {'Idempotency-Key':'invalid'})[0], 400)
+        first = self.request(path, 'POST', body, {'Idempotency-Key':'one'})
+        self.assertEqual(first[0], 201)
+        self.assertEqual(self.request(path, 'POST', body, {'Idempotency-Key':'one'}), first)
+        self.assertEqual(self.request(path, 'POST', dict(body, answer='no'), {'Idempotency-Key':'one'})[0], 409)
+        self.assertEqual(self.request(path, 'POST', body, {'Idempotency-Key':'different'})[0], 409)
 
     def test_trust_injection_rejected(self):
         f=next(f for f in FIXTURES if f['path']=='/v1/events' and f['method']=='post')
@@ -235,7 +437,7 @@ def schema_fixture(schema,value,good):
         else:
             with self.assertRaises(ValidationError):validator.validate(value)
     return test
-for schema,fixtures in [('ws.schema.json','ws.fixtures.json'),('message.schema.json','message.fixtures.json'),('plugin-rpc.schema.json','plugin.fixtures.json'),('plugin-manifest.schema.json','manifest.fixtures.json')]:
+for schema,fixtures in [('ws.schema.json','ws.fixtures.json'),('message.schema.json','message.fixtures.json'),('plugin-rpc.schema.json','plugin.fixtures.json'),('plugin-manifest.schema.json','manifest.fixtures.json'),('human-proof.schema.json','human-proof.fixtures.json')]:
     for group,values in read(fixtures).items():
         for idx,value in enumerate(values):
             setattr(SchemaTests,'test_'+schema.split('.')[0]+'_'+group+'_'+str(idx),schema_fixture(schema,value,group=='positive'))
