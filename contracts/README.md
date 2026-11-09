@@ -43,7 +43,7 @@ Memory POST 始终生成 Candidate，不能直接写共享记忆；接受候选�
 HTTP 使用 Authorization: Bearer；验证 Host 为配置的 loopback authority；浏览器 Origin 必须在精确白名单。
 WS 浏览器不能设 Authorization：使用同源安全 HttpOnly/SameSite=Strict cookie bootstrap（需 HTTP bearer 换取，短时有效，禁止 query token）；原生 WS 可用 bearer。
 WS upgrade 同样验证 Host/Origin 和权限；认证失败 HTTP 401/403 后拒绝升级，升级后过期以 4401 关闭。
-本草案未增加 bootstrap HTTP 路径，批准前由 owner/郑庆确定 cookie 换取方式；生产网页握手因此仍未冻结。
+POST /v1/auth/browser 用本机 bearer 换取仅供 WS 的短时 cookie；所有 HTTP 请求仍使用 bearer。真实身份后端待实现。
 ANPAI_SESSION 是服务生成的会话关联值；必须同时校验本机认证及注册会话，不能由它推断人身份。
 同 OS 用户不是强隔离安全边界；不得宣称能防恶意本机进程。
 
@@ -101,7 +101,7 @@ initialize 必须首个请求，protocol_version=1；完成后才允许其他方
 服务→插件 initialize/action.invoke/shutdown；插件→服务 event.emit/panel.update；禁止反向调用。
 全部方法使用 request/response（包括 emit/update，便于确认落盘），不允许 notification/batch。
 result/error 二选一；解析错误 id=null；未知方法 -32601，参数 -32602，未初始化 -32001，未授权 -32003。
-initialize result 为 capabilities 清单，action.invoke result 为结构化输出；result 的具体内容尚待人审，当前只约束 object。
+initialize result 为 {protocol_version,capabilities}，emit/update/shutdown 为 {accepted}，action.invoke 为 {output_ref}；按请求 method 和 id 关联。
 action.invoke 必须通过动作闸门；panel.update 只接受声明面板、6种 kind，不运行 HTML/JS。
 run 为 argv 数组，不经 shell；超时30秒，重启后未确认动作标 unknown，不重放。
 
@@ -120,7 +120,7 @@ SQL 约束不是认证系统，principals 表只能由真实身份适配器写�
 
 1. 全部字段、路径、错误码与7天窗口；新增 /reviews、POST /decisions、/stream/events 是否接受。
 2. 浏览器 token bootstrap、精确 Origin/端口与 Passkey 证明实现；未验证前答复关闭。
-3. RPC result 细化、capabilities 清单、panel.data 的6类结构与面板版本。
+3. action 参数扩展、capabilities 与面板的兼容版本策略。
 4. listen/inputs 规则 DSL、triage 分类词表、limits 的日切时区、knowledge 的人工落盘流程。
 5. 引用路径授权/哈希验证、WS snapshot 原子高水位、事件清理与备份恢复策略。
 
@@ -130,7 +130,7 @@ SQL 约束不是认证系统，principals 表只能由真实身份适配器写�
 
 HTTP `/v1/snapshot` 返回原子快照、epoch、high_watermark；客户端从该游标订阅 `/v1/stream?epoch=...&after=...`。
 `POST /v1/auth/browser` 以本机 bearer 换取 300 秒 HttpOnly/SameSite=Strict cookie；仅允许配置的同源窗口。
-网页无需把 bearer 长期存入 localStorage。cookie 只赋予窗口读取权限，不能当人类答复证明。
+网页无需把 bearer 长期存入 localStorage。cookie 仅用于 WS upgrade；HTTP GET 仍用本机 bearer。cookie 不能当人类答复证明。
 CLI 每次传 `X-Anpai-Session: <ANPAI_SESSION>`；服务查询注册表绑定 bot principal，过期或未知值403。
 无 session 的 bearer 只能走窗口读取/本机配置操作；带 session 的调用始终取 bot 权限，不能降级省略身份来答复。
 外部 session 只允许 status、有限事件读取、task/run 查询、提交结构化输出；拒绝 bots PUT/POST、distribution 写入、memory 读取与所有 Decision 答复。
@@ -140,6 +140,6 @@ Mac 证明句柄由代码签名身份适配器在本机验证用户答复后签�
 If-Match 格式为双引号包围的十进制 version/revision，如 `"3"`，必须等于读取时值。
 RPC result 现分为 initialize `{protocol_version,capabilities}`、emit/update/shutdown `{accepted}`、action `{output_ref}`；需按调用 method 关联验证。
 面板 data 现分六种具体结构；manifest.run 至少一个 argv；argv[0] 必须可执行，由插件安装适配器检查。
-HTTP 假服务实现补拉限页、排他游标与 epoch 失配；WS 使用同一 ws.fixtures 的确定性假传输，尚无真实 socket upgrade。
+HTTP 假服务实现补拉限页、排他游标与 epoch 失配；WS 使用同一 ws.fixtures 的确定性假传输；handshake.fixtures 验证 epoch/after 参数，尚无真实 socket upgrade。
 因此可独立开发列表、表单、面板、状态渲染和补拉客户端；真实 WS 握手、身份验证、动作副作用和连接器 E2E 不在 A2 验证范围。
-以上新路径与策略仍需 owner、郑庆批准。待定清单第2项改为“验证 bootstrap/Passkey”，第3项仅保留 action 参数和扩展 capabilities 版本策略。
+以上新路径与策略仍需 owner、郑庆批准。

@@ -36,6 +36,31 @@ class SchemaTests(unittest.TestCase):
         expected = {(m, p) for p, ops in API['paths'].items() for m in ops if p != '/v1/stream'}
         self.assertEqual(expected, {(f['method'], f['path']) for f in FIXTURES})
 
+    def test_fixture_semantics(self):
+        patch = next(f for f in FIXTURES if f['method']=='patch')
+        self.assertEqual(patch['request']['state'],patch['response']['state'])
+        rpc = read('plugin.fixtures.json')['positive']
+        requests = {v['id']:v['method'] for v in rpc if 'method' in v}
+        expected = {'initialize':{'protocol_version','capabilities'},'action.invoke':{'output_ref'},'event.emit':{'accepted'}}
+        for value in rpc:
+            if 'result' in value:
+                self.assertEqual(set(value['result']),expected[requests[value['id']]])
+        self.assertNotEqual({'accepted'},expected['initialize'])
+
+    def test_handshake_parameters(self):
+        params=API['paths']['/v1/stream']['get']['parameters']
+        schema={'type':'object','properties':{p['name']:p['schema'] for p in params},'required':[p['name'] for p in params if p.get('required')],'additionalProperties':False}
+        for value in read('handshake.fixtures.json')['positive']:
+            validate(schema,value)
+        for value in read('handshake.fixtures.json')['negative']:
+            with self.assertRaises(ValidationError):validate(schema,value)
+
+    def test_all_six_panels(self):
+        for value in read('panel.fixtures.json')['positive']:
+            validate({'$ref':'#/components/schemas/Panel'},value)
+        for value in read('panel.fixtures.json')['negative']:
+            with self.assertRaises(ValidationError):validate({'$ref':'#/components/schemas/Panel'},value)
+
     def test_error_codes(self):
         for op in [o for p,ops in API['paths'].items() if p != '/v1/stream' for o in ops.values()]:
             for status in ('400','401','403','404','409','410','422','429','501'):
@@ -146,6 +171,13 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request(headers={'Authorization':'Bearer wrong'})[0],401)
         self.assertEqual(self.request(headers={'Origin':'https://external.invalid'})[0],403)
         self.assertEqual(self.request()[0],200)
+
+    def test_browser_bootstrap_cookie(self):
+        req=Request('http://127.0.0.1:'+str(self.server.server_port)+'/v1/auth/browser',data=b'',method='POST',headers={'Authorization':'Bearer fixture-only','Idempotency-Key':self.id()})
+        with urlopen(req) as response:
+            self.assertIn('HttpOnly',response.headers['Set-Cookie'])
+            self.assertIn('SameSite=Strict',response.headers['Set-Cookie'])
+        self.assertEqual(self.request(headers={'Authorization':'','Cookie':'anpai_browser=fixture-ws-only'})[0],401)
 
     def test_no_human_proof_in_mock(self):
         self.assertEqual(self.request('/v1/decisions/d/answer','POST',{'answer':'yes','proof':'fake'})[0],403)

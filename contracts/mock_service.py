@@ -49,6 +49,8 @@ class Handler(BaseHTTPRequestHandler):
                 validate(operation['requestBody']['content']['application/json']['schema'], data)
         except Exception:
             return self.respond(400, error('INVALID_REQUEST'))
+        if fixture['path'] == '/v1/auth/browser':
+            return self.respond(200, {'expires_in':300}, {'Set-Cookie':'anpai_browser=fixture-ws-only; HttpOnly; SameSite=Strict; Path=/v1; Max-Age=300'})
         if fixture['path'] == '/v1/stream/events':
             query = parse_qs(url.query)
             epoch = query.get('epoch', ['fixture'])[0]
@@ -78,9 +80,11 @@ class Handler(BaseHTTPRequestHandler):
         a, b = template.split('/'), path.split('/')
         return len(a) == len(b) and all(x == y or x.startswith('{') and bool(y) for x, y in zip(a, b))
 
-    def respond(self, status, value):
+    def respond(self, status, value, headers=None):
         body = json.dumps(value).encode()
         self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header('Content-Type', 'application/json')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
