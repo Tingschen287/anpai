@@ -67,7 +67,7 @@ event.emit 的 source 必须匹配插件授予的来源，trust 由认证来源�
 |401|UNAUTHENTICATED|
 |403|FORBIDDEN、HUMAN_PROOF_REQUIRED|
 |404|NOT_FOUND|
-|409|CONFLICT、IDEMPOTENCY_CONFLICT、GRAPH_OWNED|
+|409|CONFLICT、IDEMPOTENCY_CONFLICT、GRAPH_OWNED、TURN_STOP_UNCONFIRMED|
 |410|CURSOR_EXPIRED|
 |422|REVIEW_REQUIRED|
 |429|RATE_LIMITED|
@@ -179,7 +179,7 @@ Run 必填 session_id、bot_version、task_revision，store 校验 session 绑�
 
 Review 创建时由服务在同一事务内读取该 Task 最大 Run rowid 作为 run_watermark（没有 Run 为 0）；禁止客户端指定或伪造。不可在有未结 Run 时写 Review。任务 done 前 store 必须确认没有未结 Run，且改动类 Task 最近 Review 是当前 revision、当前 watermark 的独立 pass；新 Run 或更新任务 revision 后须重新评审。store 不接受调用者自行指定 Run rowid。`GET /v1/tasks/{id}/runs` 与 `/reviews` 提供授权后的有序历史。
 
-Decision 可从 open 或 answered 变 expired。open→expired 没有答复；answered→expired 保留 answer、answered_by、answered_via，不得改写或删除审计。expired 只取消尚未执行动作的资格，不撤销已记录的人的答复，也不能转回 answered 或 executed。
+Decision 可从 open 或 answered 变 expired。open→expired 没有答复；answered→expired 保留 answer、answered_by、answered_via，不得改写或删除审计。动作由 queued 进入 running 的同一数据库事务必须重新核验关联决定仍为 answered 且答复是批准选项；已 expired 则拒绝启动，保留未执行账目。已经 running 的动作继续收尾并记录结果，不因决定过期中断；过期不撤销已记录的人的答复，也不能转回 answered 或 executed。
 
 **理由：**Run 水位以最小字段表达验收覆盖范围；保留过期答复可审计人的决定。
 
@@ -221,7 +221,9 @@ store 先持久保存原始观察，再独立事务应用最新观察；`GET /v1
 
 `GET /v1/actions` 发现核心动作，插件发现结果列出插件动作；描述各自有 id、参数与 effect。`POST /v1/actions` 的 target 为 `{kind:"core"}` 或 `{kind:"plugin",plugin_id}`，插件专用路径中的 id/action 必须与请求体一致。effect 由服务的受信动作登记和安全策略确定，客户端不能提交；插件清单声明 effect，但宿主不得把策略认定的对外动作降为本地。未知动作或无法判定 effect 一律拒绝。核心和插件动作均先经闸门，local allow 可以执行，例如 workspace 初始化、Graph 的本机重跑、核心知识候选批准落盘；返回状态、服务生成的输出引用，并在 `action_invocations` 持久化供 `GET /v1/actions/{id}` 按权限查询。路径引用仍须原子落盘、哈希校验与对象级授权。执行中断、超时或重启无法证明结果时记 unknown，保留调用和已知输出，不自动重放；人工核查后另建新调用。
 
-external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shadowed 草稿或输出引用；deny 为 denied；decision 为 awaiting_decision。服务不会在影子模式调用能产生对外副作用的插件动作。即使人的答案批准，服务也必须重新执行闸门并记录新的 `action_gate_checks`；新规则可再次拒绝或要求决定，不能复用旧 allow。Decision 有 action 时必须指定属于 options 的 `action_approve_option`；只有人签名答出的该选项才可触发重新评估，且动作目标、名称和规范化参数必须与原 Decision 绑定。拒绝或过期不等于批准。答复、调度记录和人类证明消费的原子性与 P1-2 不变；外部影子结果不能使 Decision 冒充已执行。action 身份、effect 和闸门记录不可篡改或删除。
+external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shadowed 草稿或输出引用；deny 为 denied；decision 为 awaiting_decision。服务不会在影子模式调用能产生对外副作用的插件动作。即使人的答案批准，服务也必须重新执行闸门并记录新的 `action_gate_checks`；新规则可再次拒绝或要求决定，不能复用旧 allow。Decision 有 action 时必须指定属于 options 的 `action_approve_option`；只有人签名答出的该选项才可触发允许路径的重新评估，且动作目标、名称和规范化参数必须与原 Decision 绑定。拒绝或过期不等于批准。答复、调度记录和人类证明消费的原子性与 P1-2 不变；外部影子结果不能使 Decision 冒充已执行。action 身份、effect 和闸门记录不可篡改或删除。
+
+人选非批准选项表示拒绝时，服务验证绑定该 Decision 和拒绝答案的 owner 身份证明，记录 `action_gate_checks.decision_proof=denial`、`outcome=deny`，并将动作记为 denied；不能要求批准证明，也不能用拒绝证明放行。批准证明记为 approval，即使重新评估的策略结果是 deny 也要保留其来源。`owner_principals` 只能由可信身份适配器写入已验证的人类 owner；客户端不得声明或修改该身份。证明签发、消费和答复落账仍遵守 P1-2 的绑定与同事务规则。
 
 ## 连接器、显式续接与输入租约（P1-10）
 
@@ -231,6 +233,10 @@ external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shad
 
 显式续接使用 `POST /v1/sessions/{id}/resume`，带当前 lease_id/generation、confirm=true、proof。原生 UI 用既有受信本机签名桥发 `issue_resume`，经用户确认取得一次性 proof；其绑定 principal、旧 session id、lease_id 和 generation，签发、失效、消费和重试规则与 Decision 证明相同。服务核验旧会话可续接、租约及 proof，并在同一事务消费 proof 和记录新 Session；按相同幂等键重试返回原响应。未知会话的旧 Session 和旧轮次保留 unknown；新的 Session 关联同一 native id，不自动重放原消息、工具或 Run，旧进程状态不明时不启动。两家 SIGKILL 后未见完成回执，恢复成功只证明能打开，不证明上一轮完成；正在运行的 Session、Turn 和 Run 失去结果时均记 unknown。
 
-每次发送返回 `SessionSendReceipt`，包含持久的 turn id；`GET /v1/sessions/{id}/turns/{turn_id}` 查询状态。打断一经服务接受即将该 turn 原子标为 interrupted；此后收到的正文、工具、usage、done 或 error 都保留原 turn_id、标 `late=true`，可审计但不得使 interrupted 变 succeeded，不能算到续接后的新 turn。下轮开始前须完成旧输入通道的停止或隔离。`session.output` 和 `session.turn_event` 均带 turn_id/late；客户端按服务给的身份归属，不按到达时间猜轮次。已结束或 unknown 轮次的迟到事件也标 late，不自动改判。Claude 的 message_stop/exit 0 不能单独证明成功，需最终非错误 result；Kimi end_turn 不证明工具成功，另看 tool 状态。Kimi 取消后的 usage_update 是上下文 used/size，不是本轮计费 token；未报告的输入和输出 token 用 null，不填 0。
+每次发送返回 `SessionSendReceipt`，包含持久的 turn id；`GET /v1/sessions/{id}/turns/{turn_id}` 查询状态。服务受理打断时将 turn 原子标为 `cancel_pending`，这只是请求已受理，不是停稳回执。可信连接器收到该执行的取消回执，或可信进程监管确认旧执行及其子进程已停止且不再能写原生会话、文件等资源时，保存 `turn_stop_evidence`，再转为 `interrupted`。单纯停止或隔离输入通道不能证明旧执行停止写入。
+
+同一 native resource 上，只要旧轮为 running、cancel_pending，或 unknown 尚未解决，就不得开始新一轮写入，连同一租约持有者和续接出的其他 Session 也不例外。发送时在消息入账、创建 turn 和占用资源的同一事务检查；实际发给 CLI 前再次检查。未满足时返回 `409/TURN_STOP_UNCONFIRMED`，不追加消息或创建 turn。取消请求后的正文、工具、usage、done 和 error 仍归原 turn，标 `late=true`，不能使该轮成功；回执后的迟到事件仍归原 turn 留证，不能算入新轮。`session.output` 和 `session.turn_event` 均带 turn_id/late；客户端按服务给的身份归属，不按到达时间猜轮次。
+
+连接器超时拿不到回执时将 turn 和相关 Session/Run 标为 unknown，禁止自动重派和新写入，不能凭超时解除门禁。旧轮保持 unknown；可信连接器或监管进程先保存回执或执行已停且不能再写的证据，再由受信原生 UI 验证 owner 身份并显式确认处理；服务按既有签名桥续接流程，在同一事务消费绑定证明、记录 `turn_unknown_resolutions` 并创建新 Session。只有输入通道隔离、lease 过期、重启或能重新打开会话均不算停稳证据；没有证据就持续阻止写入。重启时 cancel_pending 同样转 unknown。已结束或 unknown 轮次的迟到事件仍留在原轮，不自动改判。Claude 的 message_stop/exit 0 不能单独证明成功，需最终非错误 result；Kimi end_turn 不证明工具成功，另看 tool 状态。Kimi 取消后的 usage_update 是上下文 used/size，不是本轮计费 token；未报告的输入和输出 token 用 null，不填 0。
 
 **验证范围：**契约测试可验证形状、数据库约束、假宿主租约和恢复场景；无法用本仓契约证明真实 CLI 互斥、操作系统沙箱、签名桥或插件宿主实现。A3 原始版本的实测证据仅用于确定契约，产品连接器必须另做端到端复验。

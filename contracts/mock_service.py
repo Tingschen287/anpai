@@ -30,11 +30,21 @@ class Handler(BaseHTTPRequestHandler):
     lease = None
     lease_generation = 0
     lease_lock = threading.Lock()
+    turns = {}
     actions = {}
     resumptions = []
 
     def log_message(self, *_):
         pass
+
+    @classmethod
+    def fake_cancel_receipt(cls, turn_id):
+        """Simulate a trusted connector callback; never exposed as an HTTP endpoint."""
+        with cls.lease_lock:
+            turn = cls.turns[turn_id]
+            if turn['state'] != 'cancel_pending':
+                raise ValueError('turn is not awaiting a cancellation receipt')
+            turn['state'] = 'interrupted'
 
     def handle_request(self):
         from urllib.parse import urlsplit, parse_qs
@@ -124,6 +134,27 @@ class Handler(BaseHTTPRequestHandler):
             body = dict(fixture['response'], id='resumed-'+str(len(self.resumptions)), state='starting')
             return success(201, body)
 
+        if fixture['path'] == '/v1/sessions/{id}/interrupt':
+            session_id = url.path.split('/')[3]
+            if session_id != 'fixture':
+                return self.respond(404, error('NOT_FOUND'))
+            with self.lease_lock:
+                lease = Handler.lease
+                if lease is None or lease['_principal'] != principal or self.headers.get('X-Anpai-Lease') != lease['lease_id'] or self.headers.get('X-Anpai-Fence') != str(lease['generation']):
+                    return self.respond(409, error('CONFLICT'))
+                active = next((t for t in self.turns.values() if t['session_id'] == session_id and t['state'] == 'running'), None)
+                if active is None:
+                    return self.respond(409, error('CONFLICT'))
+                active['state'] = 'cancel_pending'
+                return success(201, dict(fixture['response'], state='busy'))
+
+        if fixture['path'] == '/v1/sessions/{id}/turns/{turn_id}':
+            session_id, turn_id = url.path.split('/')[3], url.path.split('/')[5]
+            turn = self.turns.get(turn_id)
+            if session_id != 'fixture' or turn is None or turn['session_id'] != session_id:
+                return self.respond(404, error('NOT_FOUND'))
+            return self.respond(200, turn)
+
         if fixture['path'] in ('/v1/actions', '/v1/plugins/{id}/actions/{action}') and method == 'post':
             if fixture['path'].startswith('/v1/plugins/'):
                 parts = url.path.split('/')
@@ -171,18 +202,22 @@ class Handler(BaseHTTPRequestHandler):
                 remaining = [item for item in self.messages if item['seq'] > after]
                 page = remaining[:limit]
                 return self.respond(200, {'items': page, 'next_after': page[-1]['seq'] if len(remaining) > limit else None})
-            lease = Handler.lease
-            if lease is None or lease['_principal'] != principal or self.headers.get('X-Anpai-Lease') != lease['lease_id'] or self.headers.get('X-Anpai-Fence') != str(lease['generation']):
-                return self.respond(409, error('CONFLICT'))
-            item = self.contents.get(data['body_ref']['sha256'])
-            if item is None or principal not in item['owners'] or item['body_ref'] != data['body_ref']:
-                return self.respond(403, error('FORBIDDEN'))
-            if any(entry['message']['mid'] == data['mid'] for entry in self.messages):
-                return self.respond(409, error('CONFLICT'))
-            message = dict(data, **{'from': 'fixture-human', 'trust': 'owner', 'hop': 0})
-            self.messages.append({'seq': len(self.messages)+1, 'session_id': session_id, 'created_at': '2026-11-09T00:00:00Z', 'message': message})
-            turn = {'id':'turn-'+str(len(self.messages)), 'session_id':session_id, 'state':'running', 'started_at':'2026-11-09T00:00:00Z'}
-            return success(201, {'message':message, 'turn':turn})
+            with self.lease_lock:
+                lease = Handler.lease
+                if lease is None or lease['_principal'] != principal or self.headers.get('X-Anpai-Lease') != lease['lease_id'] or self.headers.get('X-Anpai-Fence') != str(lease['generation']):
+                    return self.respond(409, error('CONFLICT'))
+                item = self.contents.get(data['body_ref']['sha256'])
+                if item is None or principal not in item['owners'] or item['body_ref'] != data['body_ref']:
+                    return self.respond(403, error('FORBIDDEN'))
+                if any(entry['message']['mid'] == data['mid'] for entry in self.messages):
+                    return self.respond(409, error('CONFLICT'))
+                if any(t['state'] in ('running', 'cancel_pending', 'unknown') for t in self.turns.values()):
+                    return self.respond(409, error('TURN_STOP_UNCONFIRMED'))
+                message = dict(data, **{'from': 'fixture-human', 'trust': 'owner', 'hop': 0})
+                self.messages.append({'seq': len(self.messages)+1, 'session_id': session_id, 'created_at': '2026-11-09T00:00:00Z', 'message': message})
+                turn = {'id':'turn-'+str(len(self.messages)), 'session_id':session_id, 'state':'running', 'started_at':'2026-11-09T00:00:00Z'}
+                self.turns[turn['id']] = turn
+                return success(201, {'message':message, 'turn':turn})
         if fixture['path'] == '/v1/auth/browser':
             return self.respond(200, {'expires_in':300}, {'Set-Cookie':'anpai_browser=fixture-ws-only; HttpOnly; SameSite=Strict; Path=/v1; Max-Age=300'})
         if fixture['path'] == '/v1/stream/events':

@@ -16,6 +16,7 @@ from openapi_spec_validator import validate_spec
 from contracts.mock_service import Handler, API, FIXTURES, validate
 
 ROOT = Path(__file__).parent
+STOP_REF = json.dumps({'path':'evidence/stop.json','sha256':'a'*64})
 
 def read(name):
     return json.loads((ROOT / name).read_text())
@@ -372,7 +373,7 @@ class StoreTests(unittest.TestCase):
         action = json.dumps({'target':{'kind':'plugin','plugin_id':'plugin'},'action':'send','arguments':{}},separators=(',',':'))
         self.db.execute("INSERT INTO decisions(id,context,options,recommend,action,action_approve_option) VALUES('d','ctx','[\"yes\",\"no\"]','yes',?,'yes')", (action,))
         self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,plugin_id,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at) VALUES('a','owner','plugin','plugin','send','{}','external','decision','awaiting_decision',1,0,'d','now')")
-        self.db.execute("INSERT INTO action_gate_checks VALUES('a',1,NULL,'decision',1)")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',1,NULL,'decision',1,NULL)")
         self.db.execute("INSERT INTO principals VALUES('human','human','mac_signed')")
         self.db.execute("UPDATE decisions SET state='answered',answer=?,answered_by='human',answered_via='mac_signed' WHERE id='d'", (answer,))
 
@@ -380,7 +381,7 @@ class StoreTests(unittest.TestCase):
         self._action_decision('yes')
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
             self.db.execute("UPDATE action_invocations SET status='shadowed',outcome='allow' WHERE id='a'")
-        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',1)")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',1,'approval')")
         self.db.execute("UPDATE action_invocations SET status='shadowed',outcome='allow' WHERE id='a'")
         self.assertEqual(self.db.execute("SELECT status,shadow,executed FROM action_invocations WHERE id='a'").fetchone(), ('shadowed',1,0))
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
@@ -393,20 +394,66 @@ class StoreTests(unittest.TestCase):
     def test_rejected_decision_cannot_authorize_action(self):
         self._action_decision('no')
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
-            self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',1)")
+            self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',1,'approval')")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
             self.db.execute("UPDATE action_invocations SET status='shadowed',outcome='allow' WHERE id='a'")
+
+    def test_owner_denial_is_recorded_with_denial_proof(self):
+        self._action_decision('no')
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
+            self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','deny',1,'denial')")
+        self.db.execute("INSERT INTO owner_principals VALUES('human')")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
+            self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','deny',1,'approval')")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
+            self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',1,'denial')")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','deny',1,'denial')")
+        self.db.execute("UPDATE action_invocations SET status='denied',outcome='deny' WHERE id='a'")
+        self.assertEqual(self.db.execute("SELECT status,executed FROM action_invocations WHERE id='a'").fetchone(), ('denied',0))
+        self.assertEqual(self.db.execute("SELECT decision_proof FROM action_gate_checks WHERE invocation_id='a' AND seq=2").fetchone()[0], 'denial')
+
+    def test_approved_action_can_be_denied_by_rechecked_policy(self):
+        self._action_decision('yes')
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','deny',1,'approval')")
+        self.db.execute("UPDATE action_invocations SET status='denied',outcome='deny' WHERE id='a'")
+        self.assertEqual(self.db.execute("SELECT status FROM action_invocations WHERE id='a'").fetchone()[0], 'denied')
+
+    def _queued_approved_local(self):
+        action = json.dumps({'target':{'kind':'core'},'action':'candidate.apply','arguments':{}},separators=(',',':'))
+        self.db.execute("INSERT INTO decisions(id,context,options,recommend,action,action_approve_option) VALUES('d','ctx','[\"yes\",\"no\"]','yes',?,'yes')", (action,))
+        self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at) VALUES('a','owner','core','candidate.apply','{}','local','decision','awaiting_decision',0,0,'d','now')")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',1,NULL,'decision',0,NULL)")
+        self.db.execute("INSERT INTO principals VALUES('human','human','mac_signed')")
+        self.db.execute("UPDATE decisions SET state='answered',answer='yes',answered_by='human',answered_via='mac_signed' WHERE id='d'")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',0,'approval')")
+        self.db.execute("UPDATE action_invocations SET status='queued',outcome='allow' WHERE id='a'")
+
+    def test_expired_decision_blocks_queued_action_start(self):
+        self._queued_approved_local()
+        self.db.execute("UPDATE decisions SET state='expired' WHERE id='d'")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
+            self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='a'")
+        self.assertEqual(self.db.execute("SELECT status,executed FROM action_invocations WHERE id='a'").fetchone(), ('queued',0))
+        self.assertEqual(self.db.execute("SELECT state,answer FROM decisions WHERE id='d'").fetchone(), ('expired','yes'))
+
+    def test_running_action_finishes_after_decision_expires(self):
+        self._queued_approved_local()
+        self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='a'")
+        self.db.execute("UPDATE decisions SET state='expired' WHERE id='d'")
+        self.db.execute("UPDATE action_invocations SET output_ref='{}' WHERE id='a'")
+        self.db.execute("UPDATE action_invocations SET status='succeeded' WHERE id='a'")
+        self.assertEqual(self.db.execute("SELECT status,executed,output_ref FROM action_invocations WHERE id='a'").fetchone(), ('succeeded',1,'{}'))
 
     def test_approved_local_action_executes_only_after_recheck(self):
         action = json.dumps({'target':{'kind':'core'},'action':'candidate.apply','arguments':{}},separators=(',',':'))
         self.db.execute("INSERT INTO decisions(id,context,options,recommend,action,action_approve_option) VALUES('d','ctx','[\"yes\",\"no\"]','yes',?,'yes')", (action,))
         self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at) VALUES('a','owner','core','candidate.apply','{}','local','decision','awaiting_decision',0,0,'d','now')")
-        self.db.execute("INSERT INTO action_gate_checks VALUES('a',1,NULL,'decision',0)")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',1,NULL,'decision',0,NULL)")
         self.db.execute("INSERT INTO principals VALUES('human','human','mac_signed')")
         self.db.execute("UPDATE decisions SET state='answered',answer='yes',answered_by='human',answered_via='mac_signed' WHERE id='d'")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
             self.db.execute("UPDATE decisions SET state='executed' WHERE id='d'")
-        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',0)")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('a',2,'d','allow',0,'approval')")
         self.db.execute("UPDATE action_invocations SET status='queued',outcome='allow' WHERE id='a'")
         self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='a'")
         self.db.execute("UPDATE action_invocations SET status='succeeded' WHERE id='a'")
@@ -417,13 +464,13 @@ class StoreTests(unittest.TestCase):
         self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,action,arguments,effect,outcome,status,shadow,executed,created_at) VALUES('local','owner','core','workspace.init','{}','local','allow','queued',0,0,'now')")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'GATE_REQUIRED'):
             self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='local'")
-        self.db.execute("INSERT INTO action_gate_checks VALUES('local',1,NULL,'allow',0)")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('local',1,NULL,'allow',0,NULL)")
         self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='local'")
         ref = json.dumps({'path':'workspace/result.txt','sha256':'a'*64})
         self.db.execute("UPDATE action_invocations SET status='succeeded',output_ref=? WHERE id='local'", (ref,))
         self.assertEqual(json.loads(self.db.execute("SELECT output_ref FROM action_invocations WHERE id='local'").fetchone()[0]), json.loads(ref))
         self.db.execute("INSERT INTO action_invocations(id,principal,target_kind,action,arguments,effect,outcome,status,shadow,executed,created_at) VALUES('uncertain','owner','core','workspace.init','{}','local','allow','queued',0,0,'now')")
-        self.db.execute("INSERT INTO action_gate_checks VALUES('uncertain',1,NULL,'allow',0)")
+        self.db.execute("INSERT INTO action_gate_checks VALUES('uncertain',1,NULL,'allow',0,NULL)")
         self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id='uncertain'")
         self.db.commit(); self.db.executescript((ROOT/'recover.sql').read_text())
         self.assertEqual(self.db.execute("SELECT status FROM action_invocations WHERE id='uncertain'").fetchone()[0], 'unknown')
@@ -442,10 +489,15 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT generation FROM input_leases").fetchone()[0], 2)
 
     def test_interrupt_late_events_and_kill_unknown_are_not_success(self):
+        self.db.execute("INSERT INTO input_resources VALUES('resource','claude','native-1',1)")
+        self.db.execute("INSERT INTO session_input_resources VALUES('worker-session','resource')")
         self.db.execute("INSERT INTO session_turns VALUES('turn-1','worker-session','running','now')")
         self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','text',0,'{}')")
+        self.db.execute("UPDATE session_turns SET state='cancel_pending' WHERE id='turn-1'")
+        self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','text',1,'{}')")
+        self.db.execute("INSERT INTO turn_stop_evidence VALUES('turn-1','cancel_receipt',?)", (STOP_REF,))
         self.db.execute("UPDATE session_turns SET state='interrupted' WHERE id='turn-1'")
-        for kind in ('text','usage','done'):
+        for kind in ('usage','done'):
             self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1',?,1,'{}')", (kind,))
         with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','usage',0,'{}')")
         with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE session_turns SET state='succeeded' WHERE id='turn-1'")
@@ -454,6 +506,49 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.db.execute("SELECT state FROM session_turns WHERE id='turn-2'").fetchone()[0], 'unknown')
         self.assertEqual(self.db.execute("SELECT turn_id,kind,late FROM turn_events ORDER BY seq DESC LIMIT 1").fetchone(), ('turn-1','done',1))
         with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE session_turns SET state='succeeded' WHERE id='turn-2'")
+
+    def test_cancel_pending_blocks_same_resource_across_resumes_until_stop(self):
+        self.db.execute("INSERT INTO input_resources VALUES('resource','claude','native-1',1)")
+        self.db.executemany("INSERT INTO session_input_resources VALUES(?,'resource')", [('worker-session',), ('reviewer-session',)])
+        self.db.execute("INSERT INTO session_turns VALUES('a','worker-session','running','now')")
+        self.db.execute("UPDATE session_turns SET state='cancel_pending' WHERE id='a'")
+        for session in ('worker-session', 'reviewer-session'):
+            with self.assertRaisesRegex(sqlite3.IntegrityError, 'TURN_STOP_UNCONFIRMED'):
+                self.db.execute("INSERT INTO session_turns VALUES('b',?,'running','now')", (session,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE session_turns SET state='interrupted' WHERE id='a'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE session_turns SET state='succeeded' WHERE id='a'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO turn_stop_evidence VALUES('a','execution_stopped','{}')")
+        self.db.execute("INSERT INTO turn_stop_evidence VALUES('a','execution_stopped',?)", (STOP_REF,))
+        self.db.execute("UPDATE session_turns SET state='interrupted' WHERE id='a'")
+        self.db.execute("INSERT INTO session_turns VALUES('b','reviewer-session','running','now')")
+        self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('a','usage',1,'{}')")
+        self.assertEqual(self.db.execute("SELECT turn_id,late FROM turn_events").fetchone(), ('a',1))
+
+    def test_cancel_timeout_requires_stop_evidence_and_owner_resolution(self):
+        self.db.execute("INSERT INTO input_resources VALUES('resource','claude','native-1',1)")
+        self.db.executemany("INSERT INTO session_input_resources VALUES(?,'resource')", [('worker-session',), ('reviewer-session',)])
+        self.db.execute("INSERT INTO session_turns VALUES('a','worker-session','running','now')")
+        self.db.execute("UPDATE session_turns SET state='cancel_pending' WHERE id='a'")
+        self.db.commit(); self.db.executescript((ROOT/'recover.sql').read_text())
+        self.assertEqual(self.db.execute("SELECT state FROM session_turns WHERE id='a'").fetchone()[0], 'unknown')
+        self.db.execute("INSERT INTO principals VALUES('owner-human','human','mac_signed')")
+        self.db.execute("INSERT INTO owner_principals VALUES('owner-human')")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
+            self.db.execute("INSERT INTO turn_unknown_resolutions VALUES('a','owner-human')")
+        self.db.execute("INSERT INTO turn_stop_evidence VALUES('a','execution_stopped',?)", (STOP_REF,))
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'TURN_STOP_UNCONFIRMED'):
+            self.db.execute("INSERT INTO session_turns VALUES('b','worker-session','running','now')")
+        self.db.execute("INSERT INTO principals VALUES('other-human','human','mac_signed')")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
+            self.db.execute("INSERT INTO turn_unknown_resolutions VALUES('a','other-human')")
+        self.db.execute("INSERT INTO turn_unknown_resolutions VALUES('a','owner-human')")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'TURN_STOP_UNCONFIRMED'):
+            self.db.execute("INSERT INTO session_turns VALUES('b','worker-session','running','now')")
+        self.db.execute("INSERT INTO session_turns VALUES('b','reviewer-session','running','now')")
+        self.assertEqual(self.db.execute("SELECT state FROM session_turns WHERE id='a'").fetchone()[0], 'unknown')
 
     def test_only_verified_human_answers(self):
         self.db.execute("INSERT INTO decisions(id,context,options,recommend) VALUES('d','fixture','[]','yes')")
@@ -507,6 +602,7 @@ class HttpTests(unittest.TestCase):
         Handler.answered = set()
         Handler.lease = None
         Handler.lease_generation = 0
+        Handler.turns = {}
         Handler.actions = {}
         Handler.resumptions = []
 
@@ -606,6 +702,31 @@ class HttpTests(unittest.TestCase):
         live = {'X-Anpai-Lease':second['lease_id'],'X-Anpai-Fence':str(second['generation'])}
         self.assertEqual(self.request('/v1/sessions/fixture/messages','POST',body,stale)[0],409)
         self.assertEqual(self.request('/v1/sessions/fixture/messages','POST',body,live)[0],201)
+
+    def test_interrupt_blocks_next_send_until_connector_receipt(self):
+        _, ref = self.request('/v1/content','POST',{'text':'hello','media_type':'text/plain'})
+        _, lease = self.request('/v1/sessions/fixture/lease/acquire','POST',{'holder':'window'})
+        headers = {'X-Anpai-Lease':lease['lease_id'],'X-Anpai-Fence':str(lease['generation'])}
+        path = '/v1/sessions/fixture/messages'
+        a = {'mid':'a','thread':'t','to':'bot','kind':'notice','body_ref':ref}
+        status, receipt = self.request(path,'POST',a,{**headers,'Idempotency-Key':'send-a'})
+        self.assertEqual(status,201)
+        turn_id = receipt['turn']['id']
+        self.assertEqual(self.request('/v1/sessions/fixture/interrupt','POST',headers={**headers,'Idempotency-Key':'interrupt'})[0],201)
+        turn_path = '/v1/sessions/fixture/turns/'+turn_id
+        pending = self.request(turn_path)[1]
+        self.assertEqual(pending['state'],'cancel_pending')
+        validate({'$ref':'#/components/schemas/SessionTurn'}, pending)
+        b = dict(a,mid='b')
+        blocked = self.request(path,'POST',b,{**headers,'Idempotency-Key':'send-b'})
+        self.assertEqual((blocked[0],blocked[1]['error']['code']),(409,'TURN_STOP_UNCONFIRMED'))
+        validate({'$ref':'#/components/schemas/Error'}, blocked[1])
+        self.assertEqual(len(Handler.messages),1)
+        Handler.fake_cancel_receipt(turn_id)
+        self.assertEqual(self.request(turn_path)[1]['state'],'interrupted')
+        status, next_receipt = self.request(path,'POST',b,{**headers,'Idempotency-Key':'send-b'})
+        self.assertEqual((status,next_receipt['turn']['state']),(201,'running'))
+        self.assertNotEqual(next_receipt['turn']['id'],turn_id)
 
     def test_concurrent_lease_acquisition_has_one_winner(self):
         barrier = threading.Barrier(2)
