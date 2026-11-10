@@ -1,0 +1,494 @@
+import hashlib
+import json
+import re
+import secrets
+import sqlite3
+import threading
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+
+class StoreError(Exception):
+    def __init__(self, code, message=None):
+        super().__init__(message or code)
+        self.code = code
+
+
+def _json(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _parse_time(value):
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _sql_error(error):
+    message = str(error)
+    codes = (
+        "IDEMPOTENCY_CONFLICT", "TURN_STOP_UNCONFIRMED", "HUMAN_PROOF_REQUIRED",
+        "REVIEW_REQUIRED", "GRAPH_OWNED", "GATE_REQUIRED", "FORBIDDEN", "CONFLICT",
+    )
+    code = next((item for item in codes if item in message), "CONFLICT")
+    return StoreError(code, message)
+
+
+class Store:
+    def __init__(self, path, *, epoch="local", schema_path=None):
+        if not epoch:
+            raise ValueError("epoch is required")
+        self.path = Path(path)
+        self.epoch = epoch
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.execute("PRAGMA busy_timeout=30000")
+        schema = Path(schema_path) if schema_path else Path(__file__).parents[2] / "contracts" / "store.sql"
+        try:
+            self._migrate(schema)
+        except Exception:
+            self._conn.close()
+            raise
+
+    def close(self):
+        with self._lock:
+            self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    @contextmanager
+    def _write(self):
+        with self._lock:
+            if self._conn.in_transaction:
+                yield
+                return
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                yield
+                self._conn.commit()
+            except sqlite3.Error as error:
+                self._conn.rollback()
+                raise _sql_error(error) from error
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    def _migrate(self, schema):
+        with self._lock:
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > 1:
+                raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 1")
+            if version == 0:
+                has_tables = self._conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
+                ).fetchone()
+                if has_tables:
+                    backup = sqlite3.connect(f"{self.path}.v0.backup")
+                    try:
+                        self._conn.backup(backup)
+                    finally:
+                        backup.close()
+                self._conn.executescript(schema.read_text(encoding="utf-8"))
+            row = self._conn.execute("SELECT version, checksum FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone()
+            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != 1 or row is None or row["version"] != 1 or row["checksum"] != "draft-1":
+                raise StoreError("CONFLICT", "schema migration metadata does not match v1")
+            violations = self._conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise StoreError("CONFLICT", "database has foreign key violations")
+
+    def execute_idempotent(self, principal, method, path, key, request, operation, *, created_at=None, expires_at=None):
+        request_hash = hashlib.sha256(_json(request).encode("utf-8")).hexdigest()
+        with self._write():
+            row = self._conn.execute(
+                "SELECT * FROM idempotency WHERE principal=? AND method=? AND path=? AND key=?",
+                (principal, method, path, key),
+            ).fetchone()
+            if row:
+                if row["request_hash"] != request_hash:
+                    raise StoreError("IDEMPOTENCY_CONFLICT")
+                return row["status_code"], json.loads(row["response"])
+            status_code, response = operation()
+            created = created_at or _now()
+            expires = expires_at or (_parse_time(created) + timedelta(days=7)).isoformat().replace("+00:00", "Z")
+            self._conn.execute(
+                "INSERT INTO idempotency VALUES(?,?,?,?,?,?,?,?,?)",
+                (principal, method, path, key, request_hash, status_code, created, expires, _json(response)),
+            )
+            return status_code, response
+
+    def create_bot(self, bot_id, name, definition, *, created_at=None):
+        content = _json(definition)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        with self._write():
+            self._conn.execute("INSERT INTO bots VALUES(?,?,?,?)", (bot_id, name, 1, content))
+            self._conn.execute("INSERT INTO bot_versions VALUES(?,?,?,?)", (bot_id, 1, digest, created_at or _now()))
+        return self.get_bot(bot_id)
+
+    def update_bot(self, bot_id, definition, expected_version, *, name=None, created_at=None):
+        content = _json(definition)
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        with self._write():
+            old = self._conn.execute("SELECT * FROM bots WHERE id=?", (bot_id,)).fetchone()
+            if not old:
+                raise StoreError("NOT_FOUND")
+            if old["version"] != expected_version:
+                raise StoreError("CONFLICT", "stale bot version")
+            version = expected_version + 1
+            self._conn.execute(
+                "INSERT INTO bot_versions VALUES(?,?,?,?)", (bot_id, version, digest, created_at or _now())
+            )
+            self._conn.execute(
+                "UPDATE bots SET name=?,version=?,definition=? WHERE id=? AND version=?",
+                (name if name is not None else old["name"], version, content, bot_id, expected_version),
+            )
+        return self.get_bot(bot_id)
+
+    def get_bot(self, bot_id, version=None):
+        with self._lock:
+            if version is None:
+                row = self._conn.execute(
+                    "SELECT b.*,v.content_hash,v.created_at FROM bots b JOIN bot_versions v ON v.bot_id=b.id AND v.version=b.version WHERE b.id=?",
+                    (bot_id,),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT b.id,b.name,v.version,b.definition,v.content_hash,v.created_at FROM bots b JOIN bot_versions v ON v.bot_id=b.id WHERE b.id=? AND v.version=?",
+                    (bot_id, version),
+                ).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        result = dict(row)
+        result["definition"] = json.loads(result["definition"])
+        return result
+
+    def create_session(self, session_id, bot_id, cli, origin, workdir, *, bot_version=None, cli_session_id=None, started_at=None):
+        with self._write():
+            if bot_version is None:
+                row = self._conn.execute("SELECT version FROM bots WHERE id=?", (bot_id,)).fetchone()
+                if not row:
+                    raise StoreError("NOT_FOUND")
+                bot_version = row["version"]
+            self._conn.execute(
+                "INSERT INTO sessions(id,bot_id,bot_version,cli,cli_session_id,state,origin,workdir,started_at) VALUES(?,?,?,?,?,'starting',?,?,?)",
+                (session_id, bot_id, bot_version, cli, cli_session_id, origin, workdir, started_at or _now()),
+            )
+        return self.get_session(session_id)
+
+    def get_session(self, session_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM sessions WHERE id=?", (session_id,)).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        return dict(row)
+
+    def transition_session(self, session_id, state):
+        with self._write():
+            self._conn.execute("UPDATE sessions SET state=? WHERE id=?", (state, session_id))
+            if not self._get_exists("sessions", session_id):
+                raise StoreError("NOT_FOUND")
+        return self.get_session(session_id)
+
+    def _get_exists(self, table, row_id):
+        return self._conn.execute(f"SELECT 1 FROM {table} WHERE id=?", (row_id,)).fetchone() is not None
+
+    def recover_interrupted(self):
+        with self._write():
+            sessions = self._conn.execute(
+                "UPDATE sessions SET state='unknown' WHERE state IN ('starting','idle','busy')"
+            ).rowcount
+            turns = self._conn.execute(
+                "UPDATE session_turns SET state='unknown' WHERE state IN ('running','cancel_pending')"
+            ).rowcount
+            runs = self._conn.execute(
+                "UPDATE runs SET status='unknown' WHERE status='running'"
+            ).rowcount
+            actions = self._conn.execute(
+                "UPDATE action_invocations SET status='unknown' WHERE status IN ('queued','running')"
+            ).rowcount
+            leases = self._conn.execute("SELECT resource_id FROM input_leases").fetchall()
+            for lease in leases:
+                self._conn.execute("UPDATE input_resources SET generation=generation+1 WHERE id=?", (lease["resource_id"],))
+            self._conn.execute("DELETE FROM input_leases")
+        return {"sessions": sessions, "turns": turns, "runs": runs, "actions": actions, "leases": len(leases)}
+
+    def create_turn(self, turn_id, session_id, *, started_at=None):
+        with self._write():
+            self._conn.execute(
+                "INSERT INTO session_turns VALUES(?,?,'running',?)", (turn_id, session_id, started_at or _now())
+            )
+        return self.get_turn(turn_id)
+
+    def get_turn(self, turn_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM session_turns WHERE id=?", (turn_id,)).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        return dict(row)
+
+    def transition_turn(self, turn_id, state):
+        with self._write():
+            self._conn.execute("UPDATE session_turns SET state=? WHERE id=?", (state, turn_id))
+            if not self._get_exists("session_turns", turn_id):
+                raise StoreError("NOT_FOUND")
+        return self.get_turn(turn_id)
+
+    def add_turn_stop_evidence(self, turn_id, kind, evidence_ref):
+        with self._write():
+            self._conn.execute("INSERT INTO turn_stop_evidence VALUES(?,?,?)", (turn_id, kind, _json(evidence_ref)))
+
+    def resolve_unknown_turn(self, turn_id, principal_id):
+        with self._write():
+            self._conn.execute("INSERT INTO turn_unknown_resolutions VALUES(?,?)", (turn_id, principal_id))
+
+    def append_turn_event(self, turn_id, kind, payload):
+        with self._write():
+            turn = self._conn.execute("SELECT state FROM session_turns WHERE id=?", (turn_id,)).fetchone()
+            if not turn:
+                raise StoreError("NOT_FOUND")
+            cursor = self._conn.execute(
+                "INSERT INTO turn_events(turn_id,kind,late,payload) VALUES(?,?,?,?)",
+                (turn_id, kind, int(turn["state"] != "running"), _json(payload)),
+            )
+            return {"seq": cursor.lastrowid, "turn_id": turn_id, "kind": kind, "late": bool(cursor.lastrowid and turn["state"] != "running"), "payload": payload}
+
+    def register_principal(self, principal_id, kind, via):
+        with self._write():
+            self._conn.execute("INSERT INTO principals VALUES(?,?,?)", (principal_id, kind, via))
+
+    def register_owner(self, principal_id):
+        with self._write():
+            self._conn.execute("INSERT INTO owner_principals VALUES(?)", (principal_id,))
+
+    def create_decision(self, decision_id, context, options, recommend, *, action=None, action_approve_option=None):
+        with self._write():
+            self._conn.execute(
+                "INSERT INTO decisions(id,context,options,recommend,action,action_approve_option,state) VALUES(?,?,?,?,?,?,'open')",
+                (decision_id, context, _json(options), recommend, _json(action) if action is not None else None, action_approve_option),
+            )
+        return self.get_decision(decision_id)
+
+    def get_decision(self, decision_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM decisions WHERE id=?", (decision_id,)).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        result = dict(row)
+        result["options"] = json.loads(result["options"])
+        if result["action"] is not None:
+            result["action"] = json.loads(result["action"])
+        return result
+
+    def list_decisions(self, state=None):
+        with self._lock:
+            if state is None:
+                ids = self._conn.execute("SELECT id FROM decisions ORDER BY rowid").fetchall()
+            else:
+                ids = self._conn.execute("SELECT id FROM decisions WHERE state=? ORDER BY rowid", (state,)).fetchall()
+        return [self.get_decision(row["id"]) for row in ids]
+
+    def answer_decision(self, decision_id, answer, principal_id, via):
+        with self._write():
+            row = self._conn.execute("SELECT options FROM decisions WHERE id=?", (decision_id,)).fetchone()
+            if not row:
+                raise StoreError("NOT_FOUND")
+            if answer not in json.loads(row["options"]):
+                raise StoreError("CONFLICT", "answer is not an option")
+            self._conn.execute(
+                "UPDATE decisions SET state='answered',answer=?,answered_by=?,answered_via=? WHERE id=?",
+                (answer, principal_id, via, decision_id),
+            )
+        return self.get_decision(decision_id)
+
+    def expire_decision(self, decision_id):
+        with self._write():
+            self._conn.execute("UPDATE decisions SET state='expired' WHERE id=?", (decision_id,))
+        return self.get_decision(decision_id)
+
+    def mark_decision_executed(self, decision_id):
+        with self._write():
+            self._conn.execute("UPDATE decisions SET state='executed' WHERE id=?", (decision_id,))
+        return self.get_decision(decision_id)
+
+    def put_content(self, sha256, path, created_by, *, principals=()):
+        if not re.fullmatch(r"[0-9a-f]{64}", sha256):
+            raise StoreError("INVALID_REQUEST", "invalid content hash")
+        with self._write():
+            old = self._conn.execute("SELECT path FROM content_objects WHERE sha256=?", (sha256,)).fetchone()
+            if old and old["path"] != path:
+                raise StoreError("CONFLICT", "content hash already has another path")
+            if not old:
+                self._conn.execute("INSERT INTO content_objects VALUES(?,?,?)", (sha256, path, created_by))
+            for principal in principals:
+                self.grant_content(sha256, principal)
+        return {"sha256": sha256, "path": path}
+
+    def grant_content(self, sha256, principal_id):
+        with self._write():
+            if not self._get_exists("principals", principal_id):
+                raise StoreError("CONFLICT", "unknown principal")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO content_grants SELECT ?,? WHERE EXISTS(SELECT 1 FROM content_objects WHERE sha256=?)",
+                (sha256, principal_id, sha256),
+            )
+            if not self._conn.execute("SELECT 1 FROM content_grants WHERE sha256=? AND principal=?", (sha256, principal_id)).fetchone():
+                raise StoreError("CONFLICT", "unknown content object")
+
+    def append_message(self, session_id, message, *, created_at=None):
+        body_ref = message["body_ref"]
+        with self._write():
+            content = self._conn.execute("SELECT path FROM content_objects WHERE sha256=?", (body_ref["sha256"],)).fetchone()
+            if not content or content["path"] != body_ref.get("path"):
+                raise StoreError("INVALID_REQUEST", "unknown content reference")
+            self._conn.execute(
+                "INSERT INTO messages VALUES(?,?,?,?,?,?,?,?)",
+                (message["mid"], message["thread"], message["from"], message["to"], message["kind"], message["trust"], message["hop"], _json(body_ref)),
+            )
+            cursor = self._conn.execute(
+                "INSERT INTO session_messages(session_id,mid,created_at) VALUES(?,?,?)",
+                (session_id, message["mid"], created_at or _now()),
+            )
+            return {"seq": cursor.lastrowid, **message}
+
+    def list_messages(self, session_id, *, after=0, limit=50):
+        if after < 0 or not 1 <= limit <= 100:
+            raise StoreError("INVALID_REQUEST")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sm.seq,sm.session_id,sm.created_at,m.* FROM session_messages sm JOIN messages m ON m.mid=sm.mid WHERE sm.session_id=? AND sm.seq>? ORDER BY sm.seq LIMIT ?",
+                (session_id, after, limit + 1),
+            ).fetchall()
+        items = []
+        for row in rows[:limit]:
+            item = dict(row)
+            item["body_ref"] = json.loads(item["body_ref"])
+            items.append(item)
+        return {"items": items, "next_after": items[-1]["seq"] if len(rows) > limit else None}
+
+    def record_event(self, event_id, source, sender_id, raw_ref, dedupe_key, trust, *, received_at=None):
+        values = (event_id, source, sender_id, _json(raw_ref), dedupe_key, trust, received_at or _now())
+        with self._write():
+            old = self._conn.execute("SELECT * FROM events WHERE source=? AND dedupe_key=?", (source, dedupe_key)).fetchone()
+            if old:
+                expected = (old["source"], old["sender_id"], old["raw_ref"], old["dedupe_key"], old["trust"])
+                if expected != values[1:6]:
+                    raise StoreError("CONFLICT", "event dedupe key has different content")
+                return self.get_event(old["id"])
+            self._conn.execute(
+                "INSERT INTO events(id,source,sender_id,raw_ref,dedupe_key,trust,received_at) VALUES(?,?,?,?,?,?,?)", values
+            )
+        return self.get_event(event_id)
+
+    def get_event(self, event_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        result = dict(row)
+        result["raw_ref"] = json.loads(result["raw_ref"])
+        result["triage"] = json.loads(result["triage"]) if result["triage"] else None
+        return result
+
+    def append_stream_event(self, event_type, data):
+        with self._write():
+            cursor = self._conn.execute(
+                "INSERT INTO stream_events(epoch,type,data) VALUES(?,?,?)", (self.epoch, event_type, _json(data))
+            )
+            return {"seq": cursor.lastrowid, "epoch": self.epoch, "type": event_type, "data": data}
+
+    def stream_events(self, *, after=0, limit=50, epoch=None):
+        if after < 0 or not 1 <= limit <= 100:
+            raise StoreError("INVALID_REQUEST")
+        epoch = epoch or self.epoch
+        if epoch != self.epoch:
+            raise StoreError("CURSOR_EXPIRED")
+        with self._lock:
+            maximum = self._conn.execute("SELECT COALESCE(max(seq),0) FROM stream_events WHERE epoch=?", (epoch,)).fetchone()[0]
+            if after > maximum:
+                raise StoreError("INVALID_REQUEST", "future cursor")
+            first = self._conn.execute("SELECT min(seq) FROM stream_events WHERE epoch=?", (epoch,)).fetchone()[0]
+            if first is not None and after and after < first - 1:
+                raise StoreError("CURSOR_EXPIRED")
+            rows = self._conn.execute(
+                "SELECT * FROM stream_events WHERE epoch=? AND seq>? ORDER BY seq LIMIT ?", (epoch, after, limit + 1)
+            ).fetchall()
+        items = [{"seq": row["seq"], "epoch": row["epoch"], "type": row["type"], "data": json.loads(row["data"])} for row in rows[:limit]]
+        return {"items": items, "next_after": items[-1]["seq"] if len(rows) > limit else None}
+
+    def register_input_resource(self, resource_id, connector_id, native_session_id=None):
+        with self._write():
+            self._conn.execute(
+                "INSERT INTO input_resources(id,connector_id,native_session_id) VALUES(?,?,?)",
+                (resource_id, connector_id, native_session_id),
+            )
+
+    def link_session_resource(self, session_id, resource_id):
+        with self._write():
+            self._conn.execute("INSERT INTO session_input_resources VALUES(?,?)", (session_id, resource_id))
+
+    def acquire_lease(self, resource_id, principal, holder, expires_at):
+        with self._write():
+            resource = self._conn.execute("SELECT generation FROM input_resources WHERE id=?", (resource_id,)).fetchone()
+            if not resource:
+                raise StoreError("NOT_FOUND")
+            if self._conn.execute("SELECT 1 FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone():
+                raise StoreError("CONFLICT", "resource already leased")
+            generation = resource["generation"] + 1
+            lease_id = secrets.token_hex(16)
+            self._conn.execute("UPDATE input_resources SET generation=? WHERE id=?", (generation, resource_id))
+            self._conn.execute(
+                "INSERT INTO input_leases VALUES(?,?,?,?,?,?)",
+                (resource_id, lease_id, generation, principal, holder, expires_at),
+            )
+        return {"resource_id": resource_id, "lease_id": lease_id, "generation": generation, "principal": principal, "holder": holder, "expires_at": expires_at}
+
+    def _lease(self, resource_id, lease_id, generation):
+        row = self._conn.execute("SELECT * FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone()
+        if not row or row["lease_id"] != lease_id or row["generation"] != generation:
+            raise StoreError("CONFLICT", "stale lease")
+        return row
+
+    def renew_lease(self, resource_id, lease_id, generation, expires_at, *, now=None):
+        with self._write():
+            lease = self._lease(resource_id, lease_id, generation)
+            if _parse_time(lease["expires_at"]) <= _parse_time(now or _now()):
+                raise StoreError("CONFLICT", "expired lease")
+            self._conn.execute(
+                "UPDATE input_leases SET expires_at=? WHERE resource_id=?", (expires_at, resource_id)
+            )
+        return {**dict(lease), "expires_at": expires_at}
+
+    def release_lease(self, resource_id, lease_id, generation):
+        with self._write():
+            self._lease(resource_id, lease_id, generation)
+            self._conn.execute("DELETE FROM input_leases WHERE resource_id=?", (resource_id,))
+
+    def lease_status(self, session_id, *, lease_id=None, generation=None, now=None):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT r.id resource_id,r.generation resource_generation,l.* FROM session_input_resources sr JOIN input_resources r ON r.id=sr.resource_id LEFT JOIN input_leases l ON l.resource_id=r.id WHERE sr.session_id=?",
+                (session_id,),
+            ).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        owned = row["lease_id"] is not None and row["lease_id"] == lease_id and row["generation"] == generation
+        current = _parse_time(now or _now())
+        return {
+            "resource_id": row["resource_id"],
+            "generation": row["resource_generation"],
+            "can_write": bool(owned and _parse_time(row["expires_at"]) > current),
+            "lease_id": row["lease_id"] if owned else None,
+            "holder": row["holder"] if owned else None,
+            "expires_at": row["expires_at"] if owned else None,
+        }
