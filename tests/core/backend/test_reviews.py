@@ -48,7 +48,7 @@ class ReviewTests(TaskFixture):
         for status in ('queued', 'running', 'unknown'):
             with self.subTest(status=status):
                 task = self.patch_task(self.task(owner), {'state': 'running'})
-                run = self.make_run(task, sessions[1][0])
+                run = self.store.create_run('run-' + status, self.run_input(task, sessions[1][0]), status='queued')
                 if status != 'queued':
                     self.store.transition_run(run['id'], status)
                 self.assertEqual(self.error('REVIEW_REQUIRED', 'post_reviews',
