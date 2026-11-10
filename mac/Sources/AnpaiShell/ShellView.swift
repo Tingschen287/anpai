@@ -22,6 +22,8 @@ public struct ShellView: View {
 
     /// The open card's height, measured once it is laid out, so it can be centered on its ring.
     @State private var cardHeight: CGFloat = 0
+    @State private var conversation = ConversationModel.local()
+    @State private var decisionsShown = false
 
     public var body: some View {
         GeometryReader { geometry in
@@ -43,10 +45,17 @@ public struct ShellView: View {
                                           onClose: { state.showsBoard = false }, headerHeight: Metrics.header)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
-                        ListColumn(store: store, preferences: preferences, state: state)
-                            .frame(width: layout.list)
+                        Group {
+                            if state.route.section == .conversation {
+                                ConversationList(store: store, preferences: preferences, state: state,
+                                                 model: conversation, decisionsShown: $decisionsShown)
+                            } else {
+                                ListColumn(store: store, preferences: preferences, state: state)
+                            }
+                        }.frame(width: layout.list)
                         MainColumn(store: store, state: state, showsContext: showsContext,
-                                   accent: colors.accent, ink: colors.ink) {
+                                   accent: colors.accent, ink: colors.ink,
+                                   conversation: conversation, decisionsShown: decisionsShown) {
                             preferences.contextVisible = !showsContext
                         }
                         .frame(width: layout.main)
@@ -96,6 +105,14 @@ public struct ShellView: View {
         }
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
+        .onChange(of: state.route.section) { _, _ in decisionsShown = false }
+        .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false } }
+        .task {
+            let env = ProcessInfo.processInfo.environment
+            if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
+                await conversation.run()
+            }
+        }
     }
 }
 

@@ -7,6 +7,8 @@ public struct MainColumn: View {
     let accent: Color
     let ink: Color
     let toggleContext: () -> Void
+    let conversation: ConversationModel
+    let decisionsShown: Bool
     @Environment(\.colorScheme) private var scheme
 
     public init(store: ProjectStore, state: ShellState, showsContext: Bool,
@@ -18,6 +20,15 @@ public struct MainColumn: View {
         self.accent = accent
         self.ink = ink
         self.toggleContext = toggleContext
+        self.conversation = .local()
+        self.decisionsShown = false
+    }
+
+    init(store: ProjectStore, state: ShellState, showsContext: Bool, accent: Color, ink: Color,
+         conversation: ConversationModel, decisionsShown: Bool, toggleContext: @escaping () -> Void) {
+        self.store = store; self.state = state; self.showsContext = showsContext
+        self.accent = accent; self.ink = ink; self.conversation = conversation
+        self.decisionsShown = decisionsShown; self.toggleContext = toggleContext
     }
 
     public var body: some View {
@@ -29,9 +40,13 @@ public struct MainColumn: View {
                         .foregroundStyle(ShellPalette.muted(dark))
                         .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                     Text("员工").font(.system(size: 15, weight: .semibold))
+                } else if decisionsShown {
+                    Image(systemName: "tray").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    Text("要你定").font(.system(size: 15, weight: .semibold))
                 } else {
                     BotAvatar(size: Metrics.rowIcon, color: accent, ink: ink)
-                    Text(store.snapshot?.project.displayName ?? "安排").font(.system(size: 15, weight: .semibold))
+                    Text(DisplayText.clean(conversation.selectedBot?.name ?? store.snapshot?.project.displayName ?? "安排"))
+                        .font(.system(size: 15, weight: .semibold))
                         .lineLimit(1)
                         .accessibilityIdentifier("main-title")
                     if let node = store.selectedNode {
@@ -52,7 +67,11 @@ public struct MainColumn: View {
             // Node detail belongs to the conversation page alone; the staff
             // page never shows a node even if one is still selected (R4).
             let node = state.route.section == .staff ? nil : store.selectedNode
-            if let error = store.errorCode {
+            if state.route.section == .conversation && decisionsShown {
+                DecisionsView(model: conversation)
+            } else if state.route.section == .conversation && node == nil {
+                ConversationView(model: conversation)
+            } else if let error = store.errorCode {
                 VStack(spacing: Space.s) {
                     Image(systemName: "exclamationmark.circle").font(.system(size: 24, weight: .light))
                     Text("读取服务不可用 · \(error)").font(.system(size: 13))

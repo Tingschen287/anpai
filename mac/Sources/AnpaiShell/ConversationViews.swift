@@ -1,0 +1,238 @@
+import Foundation
+import SwiftUI
+
+/// Clean external text before escaping forged redaction markers and creating links.
+enum DisplayText {
+    static func clean(_ source: String) -> String {
+        var value = source.replacingOccurrences(of: "\u{1B}\\][^\u{07}]*(?:\u{07}|\u{1B}\\\\)", with: "", options: .regularExpression)
+        value = value.replacingOccurrences(of: "\u{1B}\\[[0-?]*[ -/]*[@-~]|\u{1B}[@-_]", with: "", options: .regularExpression)
+        value = String(String.UnicodeScalarView(value.unicodeScalars.filter {
+            ($0.value == 10 || $0.value == 9 || ($0.value >= 32 && !($0.value >= 127 && $0.value <= 159))) && $0.properties.generalCategory != .format
+        }))
+        value = value.replacingOccurrences(of: "[redacted]", with: "［redacted］", options: .caseInsensitive)
+        return value.replacingOccurrences(of: "[已打码]", with: "［已打码］")
+    }
+    static func safeLink(_ url: URL) -> Bool {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
+        return parts.scheme?.lowercased() == "https" && !(parts.host ?? "").isEmpty && parts.user == nil
+    }
+    static func attributed(_ source: String) -> AttributedString {
+        let value = clean(source)
+        var result = AttributedString(value)
+        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
+        for match in detector.matches(in: value, range: NSRange(value.startIndex..., in: value)) {
+            guard let url = match.url, safeLink(url), let range = Range(match.range, in: value),
+                  let attributedRange = Range(range, in: result) else { continue }
+            result[attributedRange].link = url
+        }
+        return result
+    }
+}
+
+struct PlainExternalText: View {
+    let value: String
+    var body: some View {
+        Text(DisplayText.attributed(value))
+            .textSelection(.enabled)
+            .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
+    }
+}
+
+struct ConversationList: View {
+    let store: ProjectStore
+    let preferences: ShellPreferences
+    let state: ShellState
+    let model: ConversationModel
+    @Binding var decisionsShown: Bool
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        let dark = scheme == .dark
+        let colors = preferences.accent.colors(dark: dark)
+        VStack(alignment: .leading, spacing: 0) {
+            Color.clear.frame(height: Metrics.header)
+            VStack(spacing: Space.xxs) {
+                if model.bots.isEmpty {
+                    Button { decisionsShown = false; state.select(leadID: "main") } label: {
+                        ListRow(title: store.snapshot?.project.displayName ?? "安排", selected: !decisionsShown) {
+                            BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
+                        }
+                    }.buttonStyle(.plain).accessibilityIdentifier("lead-main")
+                } else {
+                    ForEach(model.bots, id: \.id) { bot in
+                        Button {
+                            decisionsShown = false; state.select(leadID: bot.id); model.selectBot(bot.id)
+                        } label: {
+                            ListRow(title: DisplayText.clean(bot.name), selected: !decisionsShown && model.selectedBotID == bot.id) {
+                                BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
+                            }
+                        }.buttonStyle(.plain).accessibilityIdentifier("lead-\(bot.id)")
+                    }
+                }
+                Button { decisionsShown = true } label: {
+                    ListRow(title: "要你定", selected: decisionsShown) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
+                            Image(systemName: "tray").font(.system(size: Metrics.headerSymbol, weight: .medium)).foregroundStyle(colors.ink)
+                        }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    }
+                }.buttonStyle(.plain).accessibilityIdentifier("decisions")
+            }
+            Spacer()
+        }
+        .padding(.horizontal, Space.xs)
+        .frame(maxHeight: .infinity)
+        .background(ShellPalette.sidebar(dark))
+        .overlay(alignment: .trailing) { Hairline(vertical: true) }
+    }
+}
+
+struct ConversationView: View {
+    let model: ConversationModel
+    @State private var confirmResume = false
+    @Environment(\.colorScheme) private var scheme
+    private func status(_ state: String) -> String {
+        switch state {
+        case "starting": "启动中"
+        case "idle": "空闲"
+        case "busy", "running": "进行中"
+        case "cancel_pending": "正在打断"
+        case "interrupted": "已打断"
+        case "failed": "失败"
+        case "succeeded": "已完成"
+        case "unknown": "状态未知"
+        case "ended": "已结束"
+        default: "状态未知"
+        }
+    }
+    var body: some View {
+        @Bindable var model = model
+        VStack(spacing: 0) {
+            HStack {
+                Text(model.connection).foregroundStyle(model.connection == "已连接" ? Color.secondary : Color.red)
+                if let session = model.selectedSession { Text("· \(status(session.state))") }
+                Spacer()
+                let sessions = model.sessions.filter { $0.bot_id == model.selectedBotID }.sorted { $0.started_at > $1.started_at }
+                if sessions.count > 1 {
+                    Picker("会话", selection: Binding(get: { model.selectedSessionID ?? "" }, set: { model.selectSession($0) })) {
+                        ForEach(sessions, id: \.id) { session in
+                            Text("\(DisplayText.clean(session.started_at)) · \(status(session.state))").tag(session.id)
+                        }
+                    }.labelsHidden().frame(maxWidth: 210)
+                }
+                if model.selectedSession?.state == "unknown" {
+                    Button("续接") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
+                } else if model.selectedSession == nil && model.selectedBot != nil && !model.retryStartAvailable {
+                    Button("启动会话") { Task { await model.startSession() } }
+                        .disabled(model.busy || model.connection != "已连接")
+                }
+            }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
+            if model.isReadOnly {
+                HStack { Text("输入权不可用 · 只读"); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
+                    .font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
+            }
+            GeometryReader { geometry in
+              ScrollViewReader { proxy in
+               ScrollView {
+                VStack(alignment: .leading, spacing: Space.m) {
+                    ForEach(model.history) { row in
+                        HStack {
+                            if row.outgoing { Spacer(minLength: 60) }
+                            PlainExternalText(value: row.text).padding(Space.s).frame(maxWidth: geometry.size.width * 0.78, alignment: .leading)
+                                .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                            if !row.outgoing { Spacer(minLength: 60) }
+                        }
+                    }
+                    ForEach(model.currentTurns) { turn in
+                        let persisted = model.outputIsInHistory(turn)
+                        if !turn.text.isEmpty && !persisted { PlainExternalText(value: turn.text).padding(Space.s) }
+                        ForEach(Array(turn.details.enumerated()), id: \.offset) { _, detail in
+                            PlainExternalText(value: detail).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                        }
+                        if turn.state != "succeeded" { Text(status(turn.state)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                    }
+                    Color.clear.frame(height: 1).id("conversation-bottom")
+                }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
+               }
+               .onChange(of: model.currentTurns) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
+               .onChange(of: model.history) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
+              }
+            }
+            if let message = model.message {
+                HStack {
+                    Text(message).foregroundStyle(.red)
+                    Spacer()
+                    if model.retrySendAvailable { Button("重试原请求") { Task { await model.retrySend() } } }
+                    if model.retryResumeAvailable { Button("重试续接") { Task { await model.retryResume() } } }
+                    if model.retryStartAvailable { Button("重试启动") { Task { await model.startSession() } } }
+                    if model.retryInterruptAvailable { Button("重试打断") { Task { await model.retryInterrupt() } } }
+                }.font(.system(size: 12)).padding(.horizontal, Space.m)
+            }
+            HStack(alignment: .bottom, spacing: Space.xs) {
+                TextEditor(text: $model.draft).font(.system(size: 14)).frame(minHeight: 60, maxHeight: 120)
+                    .disabled(!model.canSend)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
+                if model.activeTurn?.state == "running" {
+                    Button { Task { await model.interrupt() } } label: { Image(systemName: "stop.fill") }
+                        .help("打断").disabled(model.busy || model.retryInterruptAvailable)
+                } else {
+                    Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
+                        .help("发送").disabled(!model.canSend || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }.padding(Space.m)
+        }
+        .confirmationDialog("确认续接这个会话？", isPresented: $confirmResume) {
+            Button("确认续接") { Task { await model.resume() } }
+        }
+    }
+}
+
+struct DecisionsView: View {
+    let model: ConversationModel
+    @State private var chosen: [String: String] = [:]
+    @State private var confirmation: AnpaiAPI.Decision?
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: Space.m) {
+                if model.connection != "已连接" { Text(model.connection).foregroundStyle(.red) }
+                if let message = model.message {
+                    HStack {
+                        Text(message).foregroundStyle(.red)
+                        if model.retryAnswerAvailable { Button("重试原请求") { Task { await model.retryAnswer() } } }
+                    }
+                }
+                if model.decisions.isEmpty { Text("暂无决定").foregroundStyle(.secondary) }
+                ForEach(model.decisions, id: \.id) { decision in
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        PlainExternalText(value: decision.context).font(.system(size: 15, weight: .medium))
+                        if decision.state == "open" {
+                            ForEach(Array(decision.options.enumerated()), id: \.offset) { _, option in
+                                Button { chosen[decision.id] = option } label: {
+                                    HStack {
+                                        Image(systemName: chosen[decision.id] == option ? "largecircle.fill.circle" : "circle")
+                                        PlainExternalText(value: option)
+                                        if option == decision.recommend { Text("推荐").font(.system(size: 11)).foregroundStyle(.secondary) }
+                                        Spacer()
+                                    }.contentShape(Rectangle())
+                                }.buttonStyle(.plain)
+                            }
+                            Button("按这个办") { confirmation = decision }
+                                .disabled(chosen[decision.id] == nil || model.busy || model.retryAnswerAvailable)
+                        } else {
+                            if let answer = decision.answer { HStack { Text("你答："); PlainExternalText(value: answer) } }
+                            if let owner = decision.answered_by, let via = decision.answered_via {
+                                HStack { Image(systemName: "checkmark.seal"); Text("已验证"); PlainExternalText(value: owner); PlainExternalText(value: via) }
+                                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                            } else { PlainExternalText(value: decision.state).font(.system(size: 12)).foregroundStyle(.secondary) }
+                        }
+                    }.padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                }
+            }.padding(Space.m)
+        }
+        .confirmationDialog("确认提交所选答复？", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
+            if let decision = confirmation, let option = chosen[decision.id] {
+                Button("确认答复") { Task { await model.answer(decision, option: option) }; confirmation = nil }
+            }
+        }
+    }
+}
