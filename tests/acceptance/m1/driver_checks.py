@@ -104,6 +104,18 @@ class DriverChecks(unittest.TestCase):
                 run(config, ['--model', model, '--session-id', 'test'])
         self.assertEqual(self.driver.records(), [])
 
+    def test_ps_parses_process_under_chinese_locale(self):
+        # zh_CN lstart has four fields; without a fixed C locale birth swallows argv[0]
+        # and kill_connector's time.strptime raises (09-11 misreported in a Chinese shell).
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: child.poll() is None and (child.kill(), child.wait()))
+        with patch.dict(os.environ, {'LC_ALL': 'zh_CN.UTF-8', 'LANG': 'zh_CN.UTF-8'}):
+            info = ps(child.pid)
+        self.assertIsNotNone(info)
+        self.assertLess(abs(time.mktime(time.strptime(info['birth'])) - time.time()), 30)
+        self.assertEqual(info['command'], sys.executable + ' -c import time; time.sleep(30)')
+
     def test_sigkill_connector_process_group_with_synthetic_child(self):
         # Driver regression only: no product connector or real Claude invocation.
         cfg = self.cfg | {'claude': sys.executable, 'real_enabled': True}

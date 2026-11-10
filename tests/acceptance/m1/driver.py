@@ -54,8 +54,10 @@ def configure(root, point, calls):
 
 
 def ps(pid):
+    # lstart follows the locale: C prints five fields ("Tue Nov 10 14:24:08 2026"), zh_CN
+    # prints four ("二 11/10 14:24:08 2026"). Parsing below and time.strptime need C.
     p = subprocess.run(['ps', '-p', str(pid), '-o', 'ppid=,pgid=,stat=,lstart=,command='],
-                       capture_output=True, text=True, check=False)
+                       capture_output=True, text=True, check=False, env={**os.environ, 'LC_ALL': 'C'})
     fields = p.stdout.strip().split(None, 8)
     if p.returncode or len(fields) < 9 or fields[2].startswith('Z'):
         return None
