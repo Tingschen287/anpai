@@ -101,7 +101,8 @@ def now(seconds=0):
 
 
 def save_text(backend, text, owner):
-    """Write filtered text to a temp file, fsync, rename into place, then record the ref."""
+    """Write filtered text to a temp file, fsync, rename into place, fsync the
+    directory so the new name survives a crash too, then record the ref."""
     data = text.encode('utf-8')
     digest = hashlib.sha256(data).hexdigest()
     rel = f'content/{digest[:2]}/{digest}.txt'
@@ -114,8 +115,18 @@ def save_text(backend, text, owner):
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, path)
+        sync_dir(path.parent)
     backend.store.put_content(digest, rel, owner)
     return {'path': rel, 'sha256': digest}
+
+
+def sync_dir(directory):
+    """Make the directory entry itself durable; a file's fsync does not cover its name."""
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def load_text(backend, ref):

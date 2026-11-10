@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import re
 import secrets
 import sqlite3
@@ -8,10 +9,13 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from .backup import daily as copy_ledger
+
 
 _TURN_LINK = ("@anpai-turns", "INTERNAL", "/messages/turn")
 _FOREVER = "9999-12-31T23:59:59Z"
 _UNSET = object()
+_LOG = logging.getLogger(__name__)
 
 
 class StoreError(Exception):
@@ -43,11 +47,12 @@ def _sql_error(error):
 
 
 class Store:
-    def __init__(self, path, *, epoch="local", schema_path=None):
+    def __init__(self, path, *, epoch="local", schema_path=None, backup_keep=7):
         if not epoch:
             raise ValueError("epoch is required")
         self.path = Path(path)
         self.epoch = epoch
+        self.backup_keep = backup_keep
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -61,6 +66,22 @@ class Store:
         except Exception:
             self._conn.close()
             raise
+        self._backup_on_start()
+
+    def daily_backup(self, directory=None, *, keep=None, now=None):
+        """One ledger copy per day in directory (default <ledger dir>/backups);
+        None when today's copy already exists."""
+        with self._lock:
+            return copy_ledger(self._conn, directory or self.path.parent / "backups",
+                               keep=self.backup_keep if keep is None else keep, now=now)
+
+    def _backup_on_start(self):
+        """Startup keeps one copy per day; a backup that fails only logs, it never
+        keeps the service from starting on a ledger that is otherwise fine."""
+        try:
+            self.daily_backup()
+        except Exception:
+            _LOG.warning("daily backup of %s failed", self.path, exc_info=True)
 
     def close(self):
         with self._lock:
