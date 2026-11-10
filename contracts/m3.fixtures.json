@@ -1,0 +1,161 @@
+{
+  "Event": {
+    "positive": [
+      {
+        "processing": {
+          "stage": "received",
+          "status": "pending"
+        }
+      },
+      {
+        "processing": {
+          "stage": "triaged",
+          "status": "processing"
+        }
+      },
+      {
+        "processing": {
+          "stage": "routed",
+          "status": "failed",
+          "reason": "routing failed"
+        }
+      },
+      {
+        "processing": {
+          "stage": "routed",
+          "status": "limited",
+          "reason": "limit reached"
+        }
+      },
+      {
+        "processing": {
+          "stage": "routed",
+          "status": "recovered"
+        },
+        "links": [
+          {
+            "bot_id": "bot-1",
+            "session_id": "session-1",
+            "message_id": "message-1",
+            "action_id": "action-1",
+            "decision_id": "decision-1"
+          }
+        ]
+      }
+    ],
+    "negative": [
+      {
+        "processing": {
+          "stage": "missing",
+          "status": "processing"
+        }
+      },
+      {
+        "processing": {
+          "stage": "received",
+          "status": "invented"
+        }
+      },
+      {
+        "processing": {
+          "stage": "received"
+        }
+      },
+      {
+        "links": [
+          {}
+        ]
+      },
+      {
+        "links": [
+          {
+            "action_id": ""
+          }
+        ]
+      }
+    ]
+  },
+  "Plugin": {
+    "positive": [
+      {
+        "runtime": {
+          "state": "running",
+          "reason": "fixture"
+        }
+      },
+      {
+        "runtime": {
+          "state": "disconnected",
+          "reason": "fixture"
+        }
+      },
+      {
+        "runtime": {
+          "state": "crashed",
+          "reason": "fixture"
+        }
+      },
+      {
+        "runtime": {
+          "state": "timed_out",
+          "reason": "fixture"
+        }
+      },
+      {
+        "runtime": {
+          "state": "quarantined",
+          "reason": "fixture"
+        }
+      }
+    ],
+    "negative": [
+      {
+        "runtime": {
+          "state": "unknown"
+        }
+      },
+      {
+        "runtime": {
+          "state": "running",
+          "reason": ""
+        }
+      },
+      {
+        "runtime": {
+          "state": "running",
+          "extra": true
+        }
+      }
+    ]
+  },
+  "Action": {
+    "positive": [
+      {
+        "event_id": "evt-1"
+      }
+    ],
+    "negative": [
+      {
+        "event_id": ""
+      },
+      {
+        "event_id": null
+      }
+    ]
+  },
+  "Decision": {
+    "positive": [
+      {
+        "event_id": "evt-1"
+      }
+    ],
+    "negative": [
+      {
+        "event_id": ""
+      },
+      {
+        "event_id": null
+      }
+    ]
+  }
+}

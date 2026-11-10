@@ -61,7 +61,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_action_invocation(decision_id="d")["id"], "a")
 
     def test_schema_wal_foreign_keys_and_reopen(self):
-        self.assertEqual(self.store._conn.execute("PRAGMA user_version").fetchone()[0], 1)
+        self.assertEqual(self.store._conn.execute("PRAGMA user_version").fetchone()[0], 2)
         self.assertEqual(self.store._conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
         self.assertEqual(self.store._conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
         self.assertEqual(self.store._conn.execute("PRAGMA foreign_key_check").fetchall(), [])
@@ -69,7 +69,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.get_bot("lead")["definition"], {"model": "claude"})
 
     def test_newer_schema_is_refused(self):
-        self.store._conn.execute("PRAGMA user_version=2")
+        self.store._conn.execute("PRAGMA user_version=3")
         self.store.close()
         self.assert_code("UNSUPPORTED_VERSION", Store, self.db)
 
