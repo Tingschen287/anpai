@@ -28,7 +28,9 @@ ENV = 'ANPAI_TEST_MODE'
 FAKE = Path(__file__).with_name('fake_claude.py')
 EXIT = 86  # status of a process ended by an exit_at_<boundary> fault
 FOREIGN = 'test:foreign'
-BOUNDARY = re.compile(r'(pause|exit)_at_(message_saved|output_published|decision_saved)')
+BOUNDARY = re.compile(
+    r'(pause|exit)_at_(message_saved|output_published|decision_saved|run_finished|review_saved)')
+HOLD = ('queued', 'running', 'unknown')
 STEPS = {'text': {'split'}, 'stream': {'count', 'interval'}, 'tool_result': {'is_error'},
          'run': {'stdin', 'unreachable'}, 'sleep': set(), 'wait': set(), 'result': {'message'},
          'exit': set(), 'die': set()}
@@ -41,7 +43,12 @@ ASK = ['anpai', 'ask', '--context', 'fault: service unreachable', '--option', 'y
        '--recommend', 'yes']
 CANNED = {'claude_logged_out': [{'result': 'error', 'message': 'Invalid API key · Please run /login'}, {'exit': 1}],
           'model_unreachable': [{'result': 'error', 'message': 'API Error: Connection error.'}, {'exit': 1}],
-          'service_unreachable': [{'run': ASK, 'unreachable': True}, {'result': 'error'}]}
+          'service_unreachable': [{'run': ASK, 'unreachable': True}, {'result': 'error'}],
+          'still_writing': [{'stream': 'still {n}\n'}],
+          'missing_final_receipt': [{'text': 'partial\n'}, {'exit': 0}],
+          'hard_timeout': [{'sleep': 30}],
+          'side_effect_unbounded': [{'run': [sys.executable, '-c',
+                                             'open("side-effect.txt","w").write("held\\n")']}, {'exit': 0}]}
 LATE = [{'result': 'error'}, {'text': 'late after the receipt\n'}, {'result': 'success'}, {'exit': 0}]
 
 
@@ -87,24 +94,53 @@ def script(value, name):
             'on_interrupt': steps(value.get('on_interrupt', RECEIPT))}
 
 
+def usage_spec(value):
+    """missing/unknown report null tokens. sample reports the given counts; null stays null, never 0."""
+    if not isinstance(value, dict):
+        raise ValueError('usage_sample must be an object')
+    kind, counts = value.get('kind'), ('input_tokens', 'output_tokens')
+    if kind in ('missing', 'unknown'):
+        if any(value.get(name) is not None for name in counts):
+            raise ValueError('usage_sample missing has no counts')
+        return {'kind': kind, 'input_tokens': None, 'output_tokens': None}
+    if kind != 'sample' or any(name not in value for name in counts):
+        raise ValueError('usage_sample kind must be missing, unknown or sample')
+    spec = {'kind': 'sample'}
+    for name in counts:
+        number = value[name]
+        if number is not None and (type(number) is not int or number < 0):
+            raise ValueError('usage token is a nonnegative integer or null')
+        spec[name] = number
+    return spec
+
+
 def load(path):
     """The whole file is checked up front: a typo refuses to start instead of testing less."""
     config = json.loads(Path(path).read_text(encoding='utf-8'))
     fake = config.get('fake', {}) if isinstance(config, dict) else None
-    if (not isinstance(fake, dict) or set(config) - {'fake', 'recovery_interval', 'faults'}
+    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample'}
+    if (not isinstance(fake, dict) or set(config) - fields
             or set(fake) - {'scripts', 'default', 'turn_timeout', 'cancel_timeout'}):
         raise ValueError('test config: unknown field')
     scripts, faults = fake.get('scripts', []), config.get('faults', [])
     numbers = [config.get('recovery_interval', .5), fake.get('turn_timeout', 300), fake.get('cancel_timeout', 10)]
+    quota, hold = config.get('quota_exhausted', []), config.get('hold_run', None)
     if (not isinstance(scripts, list) or not all(isinstance(s, dict) and 'match' in s for s in scripts)
             or not all(type(n) in (int, float) and 0 < n <= 3600 for n in numbers)
             or not isinstance(faults, list)
             or not all(isinstance(f, str) and (f == 'claude_missing' or f in CANNED or BOUNDARY.fullmatch(f))
                        for f in faults)):
         raise ValueError('test config: invalid scripts, numbers or faults')
+    if not isinstance(quota, list) or not all(isinstance(item, str) and item for item in quota):
+        raise ValueError('invalid quota_exhausted')
+    if hold is not None and hold not in HOLD:
+        raise ValueError('invalid hold_run')
+    usage = config.get('usage_sample', None)
     return {'scripts': [script(s, f'scripts[{i}]') for i, s in enumerate(scripts)],
             'default': script(fake.get('default', DEFAULT), 'default'), 'faults': faults,
-            'recovery_interval': numbers[0], 'turn_timeout': numbers[1], 'cancel_timeout': numbers[2]}
+            'recovery_interval': numbers[0], 'turn_timeout': numbers[1], 'cancel_timeout': numbers[2],
+            'quota_exhausted': quota, 'hold_run': hold,
+            'usage_sample': None if usage is None else usage_spec(usage)}
 
 
 class Probe:
@@ -113,8 +149,12 @@ class Probe:
     in defer, connector reports in hold) while HTTP keeps answering, until clear()."""
 
     def __init__(self):
-        self.armed, self.hits, self.running = None, {}, threading.Event()
+        self.armed, self.hits, self.hold_status, self.running = None, {}, None, threading.Event()
         self.running.set()
+
+    def held_run(self):
+        """hold_run status, or None. dispatching leaves that run unstarted."""
+        return self.hold_status
 
     def reached(self, boundary):
         self.hits[boundary] = self.hits.get(boundary, 0) + 1
@@ -133,7 +173,7 @@ class Probe:
         return True
 
     def clear(self):
-        self.armed = None
+        self.armed, self.hold_status = None, None
         self.running.set()
 
 
@@ -177,8 +217,10 @@ class TestMode:
 
     def __init__(self, config):
         self.config, self.probe = config, Probe()
+        self.probe.hold_status = config['hold_run']
+        self.quota_exhausted, self.usage_sample = set(config['quota_exhausted']), config['usage_sample']
         self.backend = self.state = self.server = self.recovery = self.connector_fault = None
-        self.commands, self.fixtures = [], {}
+        self.commands, self.timeouts, self.fixtures = [], [], {}
 
     def connectors(self, store, workspace, data_dir):
         """`fake`: the product's Claude adapter driving fake_claude.py instead of a model."""
@@ -197,6 +239,13 @@ class TestMode:
         test mode is the control socket, not a field on GET /v1/status."""
         self.backend, backend.probe = backend, self.probe
         self.commands = [(c, c.claude.command) for c in backend.connectors.values() if isinstance(c, ClaudeCode)]
+        self.timeouts = [(c, c.claude.turn_timeout) for c, _command in self.commands]
+        for connector in backend.connectors.values():
+            if getattr(connector, '_anpai_test_wrapped', False):
+                continue
+            original = connector.send
+            connector.send = lambda turn, text, original=original: self._before_send(original, turn, text)
+            connector._anpai_test_wrapped = True
         for scenario in self.config['faults']:
             self.fault({'scenario': scenario})
         return self
@@ -227,20 +276,39 @@ class TestMode:
         armed = self.probe.armed
         return {'test_mode': True, 'state_dir': str(self.state), 'hits': dict(self.probe.hits),
                 'boundary': f'{armed[1]}_at_{armed[0]}' if armed else None, 'paused': not self.probe.running.is_set(),
-                'connector_fault': self.connector_fault, 'recovery_cycles': self.recovery.cycles if self.recovery else 0}
+                'connector_fault': self.connector_fault, 'recovery_cycles': self.recovery.cycles if self.recovery else 0,
+                'quota_exhausted': sorted(self.quota_exhausted), 'hold_run': self.probe.hold_status,
+                'usage_sample': self.usage_sample}
 
     def fault(self, request):
         scenario, sid = request.get('scenario'), request.get('session_id')
         boundary = BOUNDARY.fullmatch(str(scenario))
         if scenario == 'clear':
             self.probe.clear()
+            self.quota_exhausted.clear()
+            self.usage_sample = None
             self.set_connector_fault(None)
             for path in self.state.glob('inject-*.json'):
                 path.unlink(missing_ok=True)
         elif boundary:
             self.probe.armed = (boundary[2], boundary[1])
+        elif scenario == 'hard_timeout':
+            for connector, _timeout in self.timeouts:
+                connector.claude.turn_timeout = .3
+            self.set_connector_fault(scenario)
         elif scenario == 'claude_missing' or scenario in CANNED:
             self.set_connector_fault(scenario)
+        elif scenario == 'quota_exhausted':
+            bot_id = request.get('bot_id')
+            if not isinstance(bot_id, str) or not bot_id:
+                raise ValueError('quota_exhausted needs bot_id')
+            self.quota_exhausted.add(bot_id)
+        elif scenario == 'hold_run':
+            if request.get('status') not in HOLD:
+                raise ValueError('hold_run status must be queued, running or unknown')
+            self.probe.hold_status = request['status']
+        elif scenario == 'usage_sample':
+            self.usage_sample = usage_spec(request)
         elif scenario == 'lease_expiry_still_writing':
             return {**self.status(), 'lease': self.expire_lease(sid)}
         elif scenario == 'late_error_exit_zero':
@@ -256,9 +324,31 @@ class TestMode:
             raise ValueError(f'unknown scenario {scenario!r}')
         return self.status()
 
+    def _before_send(self, original, turn, text):
+        """Runs only in test mode, on the connector object this process registered."""
+        if turn.session['bot_id'] in self.quota_exhausted:
+            turn.finish('failed', {'code': 'QUOTA_EXHAUSTED'})
+            return None
+        spec = self.usage_sample
+        if spec is not None:
+            report = turn.event
+
+            def event(kind, payload, report=report, spec=spec):
+                if kind == 'usage':
+                    payload = {'input_tokens': spec['input_tokens'], 'output_tokens': spec['output_tokens'],
+                               'context_used': payload.get('context_used'), 'context_size': payload.get('context_size')}
+                return report(kind, payload)
+
+            turn.event = event
+        return original(turn, text)
+
     def set_connector_fault(self, scenario):
         """claude_missing: every Claude-adapter connector spawns a path that does not exist.
-        Canned faults: each new fake turn runs that script instead of its own."""
+        Canned faults: each new fake turn runs that script instead of its own.
+        hard_timeout keeps the shortened turn timeout; every other fault restores it."""
+        if scenario != 'hard_timeout':
+            for connector, timeout in self.timeouts:
+                connector.claude.turn_timeout = timeout
         self.connector_fault = scenario
         missing = (str(self.state / 'missing-claude'),)
         for connector, command in self.commands:
