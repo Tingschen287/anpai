@@ -1,0 +1,17 @@
+{
+  "id": "dingtalk",
+  "name": "DingTalk Synthetic Source",
+  "version": "0.1.0",
+  "run": ["python3", "plugin.py", "--adapter", "offline", "--input", "synthetic.ndjson"],
+  "activation": ["startup"],
+  "events": ["dingtalk"],
+  "panels": [],
+  "actions": [],
+  "permissions": ["events.emit"],
+  "subscriptions": [],
+  "capabilities_v1": {
+    "activation": [{"when": "startup"}],
+    "event_sources": ["dingtalk"],
+    "permissions": ["event.emit"]
+  }
+}
