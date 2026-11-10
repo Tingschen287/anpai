@@ -1,0 +1,86 @@
+"""Synthetic NDJSON CLI. No model, authentication or user configuration access."""
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+
+def emit(value, split=False):
+    data = (json.dumps(value, ensure_ascii=False) + "\n").encode()
+    if split:
+        for byte in data:
+            os.write(1, bytes([byte]))
+    else:
+        os.write(1, data)
+
+
+args = sys.argv[1:]
+request = json.loads(sys.stdin.read())
+mode = request.get("mode", "basic")
+native = args[args.index("--resume") + 1] if "--resume" in args else "synthetic-native"
+with open("fake-calls.jsonl", "a", encoding="utf-8") as log:
+    log.write(json.dumps(dict(args=args, session=os.environ.get("ANPAI_SESSION"))) + "\n")
+
+
+def text(value):
+    emit(dict(type="stream_event", event=dict(type="content_block_delta", index=0,
+                                              delta=dict(type="text_delta", text=value))), True)
+
+
+def result(error=False):
+    emit(dict(type="result", session_id=native, is_error=error,
+              subtype="error_during_execution" if error else "success",
+              usage=dict(input_tokens=7, output_tokens=3),
+              modelUsage={"haiku": {"inputTokens": 999999}},
+              permission_denials=[{"tool_name": "Bash"}]))
+
+
+def cancel(signum, frame):
+    text("回执前🙂")
+    if mode == "cancel_success":
+        result()
+    elif mode != "no_receipt":
+        result(True)
+        text("回执后")
+        result()  # Cannot promote an interrupted turn back to success.
+    sys.exit(0)
+
+
+signal.signal(signal.SIGINT, cancel)
+emit(dict(type="system", subtype="init", session_id=native))
+if mode == "die":
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "invalid":
+    os.write(1, b"{broken}\n")
+    sys.exit(0)
+if mode == "oversize":
+    os.write(1, b"x" * (1024 * 1024 + 1))
+    sys.exit(0)
+if mode == "stderr":
+    os.write(2, b"synthetic-private-diagnostic" * 10000)
+if mode == "mismatch":
+    emit(dict(type="system", session_id="different-native"))
+    sys.exit(0)
+if mode == "missing_result":
+    emit(dict(type="stream_event", event=dict(type="message_stop")))
+    sys.exit(0)
+text("就绪")
+if mode in ("cancel", "cancel_success", "no_receipt", "stall"):
+    while True:
+        time.sleep(.05)
+path = Path("fake-context.json")
+if request.get("remember"):
+    path.write_text(json.dumps(request["remember"]), encoding="utf-8")
+answer = json.loads(path.read_text()) if request.get("recall") else "中文\n第二行🙂"
+emit(dict(type="stream_event", event=dict(type="message_start")))
+if mode == "snapshot":
+    emit(dict(type="assistant", message=dict(content=[dict(type="text", text=answer)])))
+else:
+    text(answer)
+    emit(dict(type="assistant", message=dict(content=[dict(type="text", text=answer),
+        dict(type="tool_use", id="tool-1", name="Bash", input={"command": "synthetic"})])))
+emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="tool-1",
+                                                  content="<script>数据</script>", is_error=True)])))
+result(mode == "error")

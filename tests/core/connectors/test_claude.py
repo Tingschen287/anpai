@@ -1,0 +1,273 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+from core.connectors import ClaudeConnector, ConnectorError, LeaseGate, Session
+
+
+class LeaseStatus:
+    """Service lease double: window/terminal share one fenced input resource."""
+    def __init__(self):
+        self.handle, self.generation, self.valid = "window", 1, True
+
+    def __call__(self, session_id, *, lease_id, generation):
+        return dict(resource_id="resource", can_write=self.valid and
+                    lease_id == self.handle and generation == self.generation)
+
+
+class ClaudeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.authority = LeaseStatus()
+        self.gate = LeaseGate(self.authority)
+        self.cli = ClaudeConnector(self.gate, command=(sys.executable,
+            str(Path(__file__).with_name("fake_cli.py"))), turn_timeout=5, cancel_timeout=.5)
+        self.session = self.cli.start("s1", self.tmp.name, **self.lease())
+        self.turns = []
+        self.addCleanup(self.stop)
+
+    def lease(self):
+        return dict(lease_id=self.authority.handle, generation=self.authority.generation)
+
+    def stop(self):
+        for turn in self.turns:
+            if not turn.drained.is_set() and turn.process:
+                self.cli._kill(turn)
+                turn.wait(5)
+
+    def send(self, **request):
+        turn = self.cli.send(self.session, "t" + str(len(self.turns)),
+                             json.dumps(request), **self.lease())
+        self.turns.append(turn)
+        return turn
+
+    def output(self, turn):
+        turn.wait(5)
+        events = list(turn.read(timeout=1))
+        return events, [e["data"] for e in events if e["type"] == "session.output"]
+
+    def ready(self, turn):
+        event = turn.events.get(timeout=3)
+        self.assertEqual(event["type"], "session.output")
+        self.assertEqual(event["data"]["chunk"], "就绪")
+
+    def test_03_utf8_offsets_snapshot_dedup_and_contract_events(self):
+        turn = self.send()
+        events, outputs = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual(self.session.native_id, "synthetic-native")
+        self.assertEqual("".join(o["chunk"] for o in outputs), "就绪中文\n第二行🙂")
+        offset = 0
+        for out in outputs:
+            self.assertEqual(out["offset"], offset)
+            self.assertFalse(out["late"])
+            offset += len(out["chunk"].encode())
+        kinds = [e["data"]["kind"] for e in events if e["type"] == "session.turn_event"]
+        self.assertEqual(kinds, ["tool_call", "tool_result", "usage", "done"])
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual(usage, dict(input_tokens=7, output_tokens=3, context_used=None, context_size=None))
+        self.assertFalse(events[-1]["data"]["late"])
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            return  # Full schema check also runs with the contract-test PYTHONPATH.
+        schema = json.loads(Path("contracts/ws.schema.json").read_text())
+        for seq, event in enumerate(events, 1):
+            Draft202012Validator(schema).validate(dict(version=1, epoch="test", seq=seq, **event))
+
+    def test_03_two_turns_use_native_resume_and_stdin(self):
+        self.output(self.send(remember="marker-🙂"))
+        turn = self.send(recall=True)
+        _, output = self.output(turn)
+        self.assertIn("marker-🙂", "".join(e["chunk"] for e in output))
+        calls = [json.loads(line) for line in Path(self.tmp.name, "fake-calls.jsonl").read_text().splitlines()]
+        self.assertNotIn("--resume", calls[0]["args"])
+        self.assertIn("--resume", calls[1]["args"])
+        self.assertIn("synthetic-native", calls[1]["args"])
+        self.assertTrue(all(c["session"] == "s1" for c in calls))
+        self.assertNotIn("marker-🙂", str(calls))
+
+    def test_03_snapshot_fallback(self):
+        _, output = self.output(self.send(mode="snapshot"))
+        self.assertEqual("".join(e["chunk"] for e in output), "就绪中文\n第二行🙂")
+
+    def test_08_interrupt_error_receipt_exit_zero_and_late_events(self):
+        turn = self.send(mode="cancel")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        with self.assertRaises(ConnectorError):
+            self.send()
+        events, output = self.output(turn)
+        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertEqual([e["chunk"] for e in output], ["回执前🙂", "回执后"])
+        self.assertTrue(all(e["data"]["late"] for e in events))
+        self.assertTrue(all(e["data"]["turn_id"] == turn.id for e in events))
+        _, next_output = self.output(self.send())
+        self.assertNotIn("回执", "".join(e["chunk"] for e in next_output))
+
+    def test_08_success_result_is_not_cancel_receipt(self):
+        turn = self.send(mode="cancel_success")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_08_no_cancel_receipt_is_unknown(self):
+        turn = self.send(mode="no_receipt")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+
+    def test_09_exit_zero_message_stop_and_kill_without_result_are_unknown(self):
+        for mode in ("missing_result", "die"):
+            with self.subTest(mode=mode):
+                turn = self.send(mode=mode)
+                self.output(turn)
+                self.assertEqual(turn.state, "unknown")
+                self.assertEqual(self.session.state, "unknown")
+                with self.assertRaises(ConnectorError):
+                    self.send()
+                calls = Path(self.tmp.name, "fake-calls.jsonl").read_text().splitlines()
+                self.assertEqual(len(calls), len(self.turns))
+                self.session = self.cli.resume(self.session, "next-" + mode, confirmed=True, **self.lease())
+
+    def test_09_timeout_is_unknown_and_process_stopped(self):
+        self.cli.turn_timeout = .3
+        turn = self.send(mode="stall")
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertTrue(turn.stopped)
+
+    def test_10_explicit_resume_new_incarnation_preserves_unknown(self):
+        self.output(self.send(remember="secret-marker"))
+        old = self.send(mode="die")
+        self.output(old)
+        with self.assertRaises(ConnectorError):
+            self.cli.resume(self.session, "s2", **self.lease())
+        previous = self.session
+        self.session = self.cli.resume(previous, "s2", confirmed=True, **self.lease())
+        self.assertEqual(previous.state, "unknown")
+        self.assertEqual(old.state, "unknown")
+        _, output = self.output(self.send(recall=True))
+        self.assertIn("secret-marker", "".join(e["chunk"] for e in output))
+
+    def test_10_restart_requires_external_stop_evidence(self):
+        previous = Session("prior", self.tmp.name, "resource", "synthetic-native", "unknown")
+        with self.assertRaises(ConnectorError):
+            self.cli.resume(previous, "new", confirmed=True, **self.lease())
+        new = self.cli.resume(previous, "new", confirmed=True, stop_verified=True, **self.lease())
+        self.assertIsNone(new.turn)  # Resume never replays a prompt or spawns a process.
+        self.assertEqual(previous.state, "unknown")
+
+    def test_11_terminal_lease_stale_fence_expiry_and_concurrent_send(self):
+        stale = self.lease()
+        self.authority.handle, self.authority.generation = "terminal", 2
+        with self.assertRaises(ConnectorError):
+            self.cli.send(self.session, "stale", "{}", **stale)
+        self.authority.valid = False
+        with self.assertRaises(ConnectorError):
+            self.send()
+        self.authority.valid = True
+        def send(_):
+            try:
+                return self.cli.send(self.session, "race", '{"mode":"stall"}', **self.lease())
+            except ConnectorError:
+                return None
+        with ThreadPoolExecutor(2) as pool:
+            turns = [t for t in pool.map(send, range(2)) if t]
+        self.turns.extend(turns)
+        self.assertEqual(len(turns), 1)
+        # Lease turnover cannot remove the active turn's exclusion.
+        self.authority.generation += 1
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_11_other_connector_instance_cannot_bypass_resource_lock(self):
+        other = ClaudeConnector(self.gate, command=self.cli.command)
+        session = other.start("s2", self.tmp.name, **self.lease())
+        self.send(mode="stall")
+        with self.assertRaises(ConnectorError):
+            other.send(session, "other", "{}", **self.lease())
+        with self.assertRaises(ConnectorError):
+            other.resume(self.session, "s3", confirmed=True, **self.lease())
+
+    def test_error_result_exit_zero_is_failure_and_permission_denial_preserved(self):
+        turn = self.send(mode="error")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "failed")
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertEqual(events[-1]["data"]["kind"], "error")
+        self.assertEqual(events[-1]["data"]["payload"]["permission_denials"], [{"tool_name": "Bash"}])
+
+    def test_malformed_stream_and_native_id_mismatch_fail_closed(self):
+        for mode in ("invalid", "oversize", "mismatch"):
+            with self.subTest(mode=mode):
+                turn = self.send(mode=mode)
+                self.output(turn)
+                self.assertEqual(turn.state, "unknown")
+                self.session = self.cli.resume(self.session, "next-" + mode, confirmed=True, **self.lease())
+
+    def test_stderr_is_drained_without_exposing_diagnostics(self):
+        turn = self.send(mode="stderr")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertNotIn("synthetic-private-diagnostic", str(events))
+
+    def test_20_missing_cli_is_unknown_without_retry(self):
+        self.cli.command = (str(Path(self.tmp.name, "does-not-exist")),)
+        turn = self.send()
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertTrue(turn.stopped)
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_11_store_lease_adapter_rejects_other_holder_and_revoked_handle(self):
+        from core.store import Store
+        with Store(Path(self.tmp.name, "ledger.db")) as store:
+            store.create_bot("b", "Bot", {})
+            store.create_session("dbs", "b", "claude", "human", self.tmp.name)
+            store.register_input_resource("r", "claude", "synthetic-native")
+            store.link_session_resource("dbs", "r")
+            store.register_principal("owner", "human", "mac_signed")
+            gate = LeaseGate(store.lease_status)
+            cli = ClaudeConnector(gate, command=self.cli.command)
+            terminal = store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
+            with self.assertRaises(ConnectorError):
+                cli.start("dbs", self.tmp.name, lease_id="window", generation=1)
+            lease = {k: terminal[k] for k in ("lease_id", "generation")}
+            session = cli.start("dbs", self.tmp.name, **lease)
+            with gate.lock:
+                store.release_lease("r", **lease)
+            with self.assertRaises(ConnectorError):
+                cli.send(session, "revoked", "{}", **lease)
+
+
+@unittest.skipUnless(os.environ.get("ANPAI_REAL_CLAUDE") == "1", "opt in: ANPAI_REAL_CLAUDE=1 (haiku, 2 calls)")
+class RealClaudeTests(unittest.TestCase):
+    def test_20_real_stream_and_resume(self):
+        # Uses only the owner's existing login and HOME; never reads auth/config.
+        with tempfile.TemporaryDirectory() as workdir:
+            gate = LeaseGate(LeaseStatus())
+            cli = ClaudeConnector(gate, model="claude-haiku-4-5", turn_timeout=90)
+            lease = dict(lease_id="window", generation=1)
+            session = cli.start("real-test", workdir, **lease)
+            marker = "anpai-" + os.urandom(8).hex()
+            prompts = [f"Remember {marker}. Reply exactly: 中文🙂 {marker}. Do not use tools.",
+                       "What marker did I ask you to remember? Reply only the marker. Do not use tools."]
+            for index, prompt in enumerate(prompts):
+                turn = cli.send(session, f"real-{index}", prompt, **lease)
+                self.assertEqual(turn.wait(100), "succeeded")
+                events = list(turn.read(timeout=1))
+                text = "".join(e["data"]["chunk"] for e in events if e["type"] == "session.output")
+                self.assertIn(marker, text)
+                self.assertIsNotNone(session.native_id)
