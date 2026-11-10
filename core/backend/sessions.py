@@ -1,0 +1,480 @@
+"""Sessions, turns, messages, content and input leases; CLI drivers plug in via Connector."""
+import hashlib
+import json
+import os
+import re
+import tempfile
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+
+from core.api.events import APIError
+
+from .events import atomic, rows
+from .registry import API, SCHEMAS, caller, listing, page_args, validate
+
+LEASE_SECONDS = 30
+FIELDS = ('mid', 'thread', 'from', 'to', 'kind', 'trust', 'hop', 'body_ref')
+USAGE = ('input_tokens', 'output_tokens', 'context_used', 'context_size')
+CAPABILITIES = {'resume': None, 'stream_json': None, 'interrupt': None, 'json_schema': None,
+                'sandbox': 'unknown', 'native_resume_exclusive': None, 'plan_mode_read_only': None}
+SECRET = re.compile(r'(?i)\b(password|passwd|api[_-]?key|secret|token)(\s*[=:]\s*)[^\s;,&]+'
+                    r'|\b(bearer\s+)[\w.~+/-]+=*')
+BLOCKING = """SELECT t.id, t.state,
+  EXISTS(SELECT 1 FROM turn_stop_evidence e WHERE e.turn_id=t.id) AS stopped,
+  EXISTS(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) AS resolved
+FROM session_turns t JOIN session_input_resources l ON l.session_id=t.session_id
+WHERE l.resource_id=? AND t.state IN ('running','cancel_pending','unknown')"""
+
+
+class ConnectorError(Exception):
+    """A connector refuses to start or resume; the request fails with 409."""
+
+
+class Connector:
+    """Driver for one CLI, registered by executor cli: Backend(connectors={'claude-code': c}).
+
+    start/resume run inside the ledger transaction: return promptly, never call Turn there.
+    send/interrupt run after commit, must not block, and report through the Turn from any
+    thread; an exception they raise makes the turn unknown.
+    """
+    version = None
+    capabilities = {}
+
+    def start(self, session, executor):
+        """Prepare a new native session; return its native id, or None while unknown."""
+
+    def resume(self, old, new, executor):
+        """Prepare `new` to continue old['cli_session_id']; raise ConnectorError to refuse."""
+
+    def send(self, turn, text):
+        """Write only while turn.writable(); stream turn.output/event; end with turn.finish(...),
+        or turn.stopped(...) once an interrupt is confirmed."""
+        raise NotImplementedError
+
+    def interrupt(self, turn):
+        """Request cancellation; turn.stopped(...) on the receipt, finish('unknown') without one."""
+        raise NotImplementedError
+
+
+class UnconfiguredConnector(Connector):
+    """Any cli without a connector: nothing is ever started, so every turn fails visibly."""
+
+    def send(self, turn, text):
+        turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': turn.session['cli']})
+
+    def interrupt(self, turn):
+        turn.stopped('execution_stopped', {'code': 'CONNECTOR_NOT_CONFIGURED', 'started': False})
+
+
+UNCONFIGURED = UnconfiguredConnector()
+
+
+def connector(backend, cli):
+    return backend.connectors.get(cli) or UNCONFIGURED
+
+
+def live(backend):
+    """Turn handles held by connectors of this process, by turn id."""
+    return backend.__dict__.setdefault('_turns', {})
+
+
+def redact(text):
+    """Mask recognisable credential values before anything is stored or published."""
+    return SECRET.sub(lambda m: (m.group(1) + m.group(2) if m.group(1) else m.group(3)) + '[REDACTED]', text)
+
+
+def scrub(value):
+    if isinstance(value, dict):
+        return {key: scrub(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [scrub(item) for item in value]
+    return redact(value) if isinstance(value, str) else value
+
+
+def now(seconds=0):
+    return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat().replace('+00:00', 'Z')
+
+
+def save_text(backend, text, owner):
+    """Write filtered text to a temp file, fsync, rename into place, then record the ref."""
+    data = text.encode('utf-8')
+    digest = hashlib.sha256(data).hexdigest()
+    rel = f'content/{digest[:2]}/{digest}.txt'
+    path = backend.data_dir / rel
+    if not (path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == digest):
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
+        with os.fdopen(fd, 'wb') as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+    backend.store.put_content(digest, rel, owner)
+    return {'path': rel, 'sha256': digest}
+
+
+def load_text(backend, ref):
+    """Read a stored body inside data_dir/content, re-verifying its digest first."""
+    root, path = (backend.data_dir / 'content').resolve(), (backend.data_dir / ref['path']).resolve()
+    try:
+        data = path.read_bytes() if root in path.parents else None
+    except OSError:
+        data = None
+    if data is None or hashlib.sha256(data).hexdigest() != ref['sha256']:
+        raise APIError(409, 'CONFLICT')
+    return data.decode('utf-8')
+
+
+def content_ref(backend, sha256, principal):
+    """The stored ref if principal created it or it is in a session principal reads (the
+    window reads every session); a path or hash alone grants nothing."""
+    found = rows(backend.store, 'SELECT path, created_by FROM content_objects WHERE sha256=?', sha256)
+    if not found:
+        raise APIError(404, 'NOT_FOUND')
+    if found[0]['created_by'] != principal and not rows(
+            backend.store, "SELECT 1 FROM messages m JOIN session_messages s ON s.mid=m.mid"
+            " WHERE json_extract(m.body_ref,'$.sha256')=? LIMIT 1", sha256):
+        raise APIError(403, 'FORBIDDEN')
+    return {'path': found[0]['path'], 'sha256': sha256}
+
+
+def set_state(store, sid, state):
+    session = store.transition_session(sid, state)
+    store.append_stream_event('session.state', session)
+    return session
+
+
+def lease_handle(headers):
+    try:
+        return headers['X-Anpai-Lease'] or None, int(headers['X-Anpai-Fence'])
+    except (KeyError, TypeError, ValueError):
+        raise APIError(400, 'INVALID_REQUEST') from None
+
+
+def require_lease(store, sid, handle):
+    status = store.lease_status(sid, lease_id=handle[0], generation=handle[1])
+    if not status['can_write']:
+        raise APIError(409, 'CONFLICT')
+    return status
+
+
+class Turn:
+    """Connector-facing handle for one turn. Each report commits in one ledger transaction with
+    its stream event; late reports stay on this turn and can never make it succeed."""
+
+    def __init__(self, backend, session, turn_id, handle, message=None):
+        self.backend, self.session, self.id, self.handle, self.message = backend, session, turn_id, handle, message
+        self.trust = backend.store.get_bot(session['bot_id'])['definition'].get('trust', 'external')
+        self.offset, self.pending, self.reply, self.closed = 0, '', [], False
+        self.lock = threading.Lock()
+
+    def writable(self):
+        """Check right before writing to the CLI: still running under a valid lease."""
+        store = self.backend.store
+        return store.get_turn(self.id)['state'] == 'running' and store.lease_status(
+            self.session['id'], lease_id=self.handle[0], generation=self.handle[1])['can_write']
+
+    def output(self, chunk):
+        """CLI text; published per complete line so a secret is never split across events."""
+        with self.lock:
+            self.pending += chunk
+            cut = len(self.pending) if self.closed else self.pending.rfind('\n') + 1
+            if cut:
+                text, self.pending = self.pending[:cut], self.pending[cut:]
+                self._text(text)
+
+    def event(self, kind, payload):
+        """tool_call, tool_result or usage; unreported token counts stay null, never 0."""
+        if kind not in ('tool_call', 'tool_result', 'usage'):
+            raise ValueError(kind)
+        with self.lock:
+            self._flush()
+            self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else scrub(payload))
+
+    def finish(self, state, payload=None):
+        """succeeded only for a final non-error result; failed; unknown if it cannot be known."""
+        if state not in ('succeeded', 'failed', 'unknown'):
+            raise ValueError(state)
+        with self.lock, atomic(self.backend.store):
+            self._flush()
+            self._event('done' if state == 'succeeded' else 'error', scrub(payload or {}))
+            current = self.backend.store.get_turn(self.id)['state']
+            if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
+                self._close(state)
+
+    def stopped(self, kind, evidence):
+        """Cancel receipt or verified stop ('cancel_receipt'/'execution_stopped'): the only way
+        from cancel_pending to interrupted, and what makes an unknown turn resolvable."""
+        with self.lock, atomic(self.backend.store):
+            self._flush()
+            store = self.backend.store
+            current = store.get_turn(self.id)['state']
+            if current not in ('cancel_pending', 'unknown') or rows(
+                    store, 'SELECT 1 FROM turn_stop_evidence WHERE turn_id=?', self.id):
+                return False
+            text = json.dumps(scrub(evidence), ensure_ascii=False, sort_keys=True)
+            store.add_turn_stop_evidence(self.id, kind, save_text(self.backend, text, 'connector'))
+            if current == 'cancel_pending':
+                self._close('interrupted')
+            return True
+
+    def _flush(self):
+        if self.pending:
+            text, self.pending = self.pending, ''
+            self._text(text)
+
+    def _text(self, raw):
+        text, store = redact(raw), self.backend.store
+        with atomic(store):
+            late = store.append_turn_event(self.id, 'text', {'chunk': text, 'offset': self.offset})['late']
+            store.append_stream_event('session.output', {'session_id': self.session['id'], 'chunk': text,
+                                                         'offset': self.offset, 'turn_id': self.id, 'late': late})
+        if not late:
+            self.reply.append(text)
+        self.offset += len(text.encode('utf-8'))
+
+    def _event(self, kind, payload):
+        store = self.backend.store
+        with atomic(store):
+            late = store.append_turn_event(self.id, kind, payload)['late']
+            store.append_stream_event('session.turn_event', {'session_id': self.session['id'], 'turn_id': self.id,
+                                                             'kind': kind, 'late': late, 'payload': payload})
+
+    def _close(self, state):
+        store, sid = self.backend.store, self.session['id']
+        store.transition_turn(self.id, state)
+        if self.reply and self.message:
+            ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'])
+            store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],
+                                       'from': self.session['bot_id'], 'to': self.message['from'],
+                                       'kind': 'handoff', 'trust': self.trust, 'hop': 0, 'body_ref': ref})
+        if store.get_session(sid)['state'] == 'busy':
+            set_state(store, sid, 'unknown' if state == 'unknown' else 'idle')
+        self.closed, self.reply = True, []
+        live(self.backend).pop(self.id, None)
+
+
+def dispatch(backend, turn, method, *args):
+    """Hand a committed turn to its connector; a crashing connector leaves the turn unknown."""
+    try:
+        getattr(connector(backend, turn.session['cli']), method)(turn, *args)
+    except Exception:  # noqa: BLE001 - the outcome is unknowable, so it is never success
+        turn.finish('unknown', {'code': 'CONNECTOR_ERROR'})
+
+
+def post_content(backend, params, query, body, headers):
+    validate('ContentInput', body)
+    try:
+        if len(body['text'].encode('utf-8')) > 1024 * 1024:
+            raise ValueError('larger than 1 MiB')
+    except (UnicodeError, ValueError):
+        raise APIError(400, 'INVALID_REQUEST') from None
+    principal = caller(headers)
+    run = lambda: (201, save_text(backend, redact(body['text']), principal))  # noqa: E731
+    return backend.once('post_v1_content', params, headers, body, run)[:2]
+
+
+def get_content(backend, params, query, body, headers):
+    ref = content_ref(backend, params['sha256'], caller(headers))
+    return 200, {'body_ref': ref, 'text': load_text(backend, ref), 'media_type': 'text/plain'}
+
+
+def create_session(backend, params, query, body, headers):
+    validate('SessionInput', body)
+    if not re.search(SCHEMAS['Ref']['properties']['path']['pattern'], body['workdir']):
+        raise APIError(400, 'INVALID_REQUEST')
+    caller(headers)
+    store = backend.store
+
+    def run():
+        bot = store.get_bot(body['bot_id'])
+        executor, sid, resource = bot['definition']['executors'][0], uuid.uuid4().hex, uuid.uuid4().hex
+        spec = {'id': sid, 'bot_id': bot['id'], 'bot_version': bot['version'], 'cli': executor['cli'],
+                'workdir': body['workdir']}
+        try:
+            native = connector(backend, executor['cli']).start(spec, executor)
+        except ConnectorError:
+            raise APIError(409, 'CONFLICT') from None
+        store.create_session(sid, bot['id'], executor['cli'], 'human', body['workdir'],
+                             bot_version=bot['version'], cli_session_id=native)
+        store.register_input_resource(resource, executor['cli'], native)
+        store.link_session_resource(sid, resource)
+        return 201, set_state(store, sid, 'idle')
+    return backend.once('post_sessions', params, headers, body, run)[:2]
+
+
+def send(backend, params, query, body, headers):
+    """Message, turn and busy state commit together behind the lease and the stop gate."""
+    validate('MessageInput', body)
+    store, sid, handle, principal = backend.store, params['id'], lease_handle(headers), caller(headers)
+    accepted = {}
+
+    def run():
+        store.get_session(sid)
+        require_lease(store, sid, handle)
+        if content_ref(backend, body['body_ref']['sha256'], principal)['path'] != body['body_ref']['path']:
+            raise APIError(400, 'INVALID_REQUEST')
+        message = {**body, 'from': principal, 'trust': 'owner', 'hop': 0}
+        accepted['text'] = load_text(backend, body['body_ref'])
+        store.append_message(sid, message)
+        turn = store.create_turn(uuid.uuid4().hex, sid)
+        accepted['turn'] = live(backend)[turn['id']] = Turn(backend, set_state(store, sid, 'busy'), turn['id'],
+                                                            handle, message)
+        return 201, {'message': message, 'turn': turn}
+    status, result, fresh = backend.once('post_sessions_id_messages', params, headers, body, run)
+    if fresh:
+        dispatch(backend, accepted['turn'], 'send', accepted['text'])
+    return status, result
+
+
+def history(backend, params, query, body, headers):
+    caller(headers)
+    backend.store.get_session(params['id'])
+    after, limit = page_args(query)
+    page = backend.store.list_messages(params['id'], after=after, limit=limit)
+    return 200, {'items': [{'seq': r['seq'], 'session_id': r['session_id'], 'created_at': r['created_at'],
+                            'message': {key: r[key] for key in FIELDS}} for r in page['items']],
+                 'next_after': page['next_after']}
+
+
+def get_turn(backend, params, query, body, headers):
+    caller(headers)
+    turn = backend.store.get_turn(params['turn_id'])
+    if turn['session_id'] != params['id']:
+        raise APIError(404, 'NOT_FOUND')
+    return 200, turn
+
+
+def interrupt(backend, params, query, body, headers):
+    """Accepting marks the running turn cancel_pending; only a receipt makes it interrupted."""
+    store, sid, handle = backend.store, params['id'], lease_handle(headers)
+    caller(headers)
+    target = {}
+
+    def run():
+        session = store.get_session(sid)
+        require_lease(store, sid, handle)
+        active = rows(store, "SELECT id FROM session_turns WHERE session_id=? AND state='running'", sid)
+        if not active:
+            raise APIError(409, 'CONFLICT')
+        store.transition_turn(active[0]['id'], 'cancel_pending')
+        target['turn'] = live(backend).get(active[0]['id']) or Turn(backend, session, active[0]['id'], handle)
+        return 201, session
+    status, result, fresh = backend.once('post_sessions_id_interrupt', params, headers, {}, run)
+    if fresh:
+        dispatch(backend, target['turn'], 'interrupt')
+    return status, result
+
+
+def resume(backend, params, query, body, headers):
+    """Explicit owner resume: a new Session on the same native resource; old records stay."""
+    validate('ResumeInput', body)
+    if backend.proofs is None:
+        raise APIError(403, 'HUMAN_PROOF_REQUIRED')
+    store, old_id, principal = backend.store, params['id'], caller(headers)
+    handle = (body['lease_id'], body['generation'])
+
+    def run():
+        old = store.get_session(old_id)
+        if old['state'] not in ('unknown', 'ended') or not old['cli_session_id']:
+            raise APIError(409, 'CONFLICT')
+        resource = require_lease(store, old_id, handle)['resource_id']
+        turns = rows(store, BLOCKING, resource)
+        if any(t['state'] != 'unknown' or not t['stopped'] for t in turns):
+            raise APIError(409, 'TURN_STOP_UNCONFIRMED')
+        owner = backend.proofs.consume_resume(body['proof'], principal, old_id, *handle)
+        for t in turns:
+            if not t['resolved']:
+                store.resolve_unknown_turn(t['id'], owner)
+        executors = store.get_bot(old['bot_id'])['definition']['executors']
+        executor = next((e for e in executors if e['cli'] == old['cli']), {'cli': old['cli']})
+        sid = uuid.uuid4().hex
+        try:
+            connector(backend, old['cli']).resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
+        except ConnectorError:
+            raise APIError(409, 'CONFLICT') from None
+        store.create_session(sid, old['bot_id'], old['cli'], 'human', old['workdir'],
+                             bot_version=old['bot_version'], cli_session_id=old['cli_session_id'])
+        store.link_session_resource(sid, resource)
+        return 201, set_state(store, sid, 'idle')
+    return backend.once('post_session_resume', params, headers, body, run)[:2]
+
+
+def lease_view(store, sid, handle=(None, None)):
+    """Never leaks another holder's lease id; only the presented handle can read can_write."""
+    status = store.lease_status(sid, lease_id=handle[0], generation=handle[1])
+    held = rows(store, 'SELECT holder, expires_at FROM input_leases WHERE resource_id=?', status['resource_id'])
+    return {'session_id': sid, 'held': bool(held), 'holder': held[0]['holder'] if held else None,
+            'lease_id': status['lease_id'], 'generation': status['generation'],
+            'expires_at': held[0]['expires_at'] if held else None, 'can_write': status['can_write']}
+
+
+def get_lease(backend, params, query, body, headers):
+    caller(headers)
+    handle = lease_handle(headers) if headers.get('X-Anpai-Lease') else (None, None)
+    return 200, lease_view(backend.store, params['id'], handle)
+
+
+def lease_operation(op):
+    request = 'LeaseRequest' if op.endswith('acquire') else 'LeaseHandle'
+
+    def handler(backend, params, query, body, headers):
+        validate(request, body)
+        store, sid, principal = backend.store, params['id'], caller(headers)
+
+        def run():
+            resource = store.lease_status(sid)['resource_id']
+            if op.endswith('acquire'):
+                lease = store.acquire_lease(resource, principal, body['holder'], now(LEASE_SECONDS))
+                return 201, lease_view(store, sid, (lease['lease_id'], lease['generation']))
+            if op.endswith('release'):
+                store.release_lease(resource, body['lease_id'], body['generation'])
+                return 201, lease_view(store, sid)
+            store.renew_lease(resource, body['lease_id'], body['generation'], now(LEASE_SECONDS))
+            return 201, lease_view(store, sid, (body['lease_id'], body['generation']))
+        return backend.once(op, params, headers, body, run)[:2]
+    return handler
+
+
+def connectors_view(backend):
+    return [{'id': cli, 'version': item.version,
+             'capabilities': {**CAPABILITIES, **item.capabilities, 'service_lease_required': True}}
+            for cli, item in sorted(backend.connectors.items())]
+
+
+def sessions_index(backend, params, query, body, headers):
+    caller(headers)
+    return listing(backend.store, 'sessions', query, lambda store, sid: store.get_session(sid), 'bot_id')
+
+
+def startup(backend):
+    """Restart recovery: active sessions and turns become unknown; nothing is replayed."""
+    store = backend.store
+    with atomic(store):
+        active = rows(store, "SELECT id FROM sessions WHERE state IN ('starting','idle','busy') ORDER BY rowid")
+        store.recover_interrupted()
+        for row in active:
+            store.append_stream_event('session.state', store.get_session(row['id']))
+
+
+OPERATIONS = {
+    'get_status': lambda backend, *_: (200, {'service': 'anpai', 'contract_version': API['info']['version'],
+                                             'connectors': connectors_view(backend), 'plugins': [],
+                                             'tripped': False}),
+    'get_connectors': lambda backend, *_: (200, {'items': connectors_view(backend)}),
+    'post_v1_content': post_content,
+    'get_v1_content_sha256': get_content,
+    'post_sessions': create_session,
+    'get_sessions': sessions_index,
+    'post_sessions_id_messages': send,
+    'get_v1_sessions_id_messages': history,
+    'get_session_turn': get_turn,
+    'post_sessions_id_interrupt': interrupt,
+    'post_session_resume': resume,
+    'get_session_lease': get_lease,
+    **{op: lease_operation(op) for op in ('post_session_lease_acquire', 'post_session_lease_renew',
+                                           'post_session_lease_release')},
+}
+SNAPSHOT = {'sessions': lambda store: rows(
+    store, 'SELECT id,bot_id,bot_version,cli,cli_session_id,state,origin,workdir,started_at FROM sessions ORDER BY rowid')}

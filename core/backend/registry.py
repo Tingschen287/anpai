@@ -1,0 +1,164 @@
+"""Operation registry, dispatch and helpers shared by the backend's domain modules."""
+import importlib
+import json
+import pkgutil
+import re
+from pathlib import Path
+
+from core.api.events import APIError
+from core.api.service import SPEC
+from core.store import StoreError
+
+from .events import StoreEvents, rows
+
+API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
+SCHEMAS = API['components']['schemas']
+ROUTES = {op['operationId']: (method.upper(), path)
+          for path, methods in API['paths'].items() for method, op in methods.items()}
+STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
+          'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404, 'CONFLICT': 409,
+          'IDEMPOTENCY_CONFLICT': 409, 'GRAPH_OWNED': 409, 'TURN_STOP_UNCONFIRMED': 409,
+          'CURSOR_EXPIRED': 410, 'REVIEW_REQUIRED': 422, 'RATE_LIMITED': 429}
+HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume')
+# The loopback bearer holder (window). It is not a verified human and cannot answer.
+LOCAL = 'local'
+TYPES = {'object': dict, 'array': list, 'string': str, 'integer': int, 'number': (int, float),
+         'boolean': bool, 'null': type(None)}
+
+
+def discover():
+    """Import every public module of this package except the skeleton itself."""
+    package = importlib.import_module(__package__)
+    for info in sorted(pkgutil.iter_modules(package.__path__), key=lambda item: item.name):
+        if not info.name.startswith('_') and info.name not in ('registry', 'events'):
+            yield importlib.import_module(f'{__package__}.{info.name}')
+
+
+class Backend:
+    """Business backend injected into core.api.LocalService.
+
+    Each domain module in core/backend exports OPERATIONS = {operationId: handler}, where
+    handler(backend, path_params, query, body, headers) returns (status, JSON) and raises
+    APIError/StoreError. Optional exports: SNAPSHOT = {kind: loader(store) -> list} for
+    /v1/snapshot, and startup(backend), run by start() once the service holds its lock.
+    connectors maps an executor cli to a sessions.Connector. proofs verifies signed human
+    proofs: consume_resume(proof, principal, session_id, lease_id, generation) -> owner id,
+    called inside the ledger transaction; without it human-only operations stay closed.
+    """
+
+    def __init__(self, store, data_dir, connectors=None, proofs=None):
+        self.store, self.data_dir = store, Path(data_dir)
+        self.connectors, self.proofs = dict(connectors or {}), proofs
+        self.operations, self._startup = {}, []
+        loaders = {'decisions': lambda s: s.list_decisions()}
+        for module in discover():
+            for op, handler in getattr(module, 'OPERATIONS', {}).items():
+                if op in self.operations or op not in ROUTES:
+                    raise RuntimeError(f'operation {op} is unknown or registered twice')
+                self.operations[op] = handler
+            loaders.update(getattr(module, 'SNAPSHOT', {}))
+            if hasattr(module, 'startup'):
+                self._startup.append(module.startup)
+        self.events = StoreEvents(store, loaders)
+
+    def start(self):
+        for hook in self._startup:
+            hook(self)
+        return self
+
+    def handle(self, operation_id, params, query, body, headers):
+        handler = self.operations.get(operation_id)
+        if handler is None:
+            if operation_id in HUMAN_ONLY:
+                raise APIError(403, 'HUMAN_PROOF_REQUIRED')
+            raise APIError(501, 'NOT_IMPLEMENTED')
+        try:
+            return handler(self, params, query, body, headers)
+        except StoreError as exc:
+            code = exc.code if exc.code in STATUS else 'CONFLICT'
+            raise APIError(STATUS[code], code) from None
+
+    def once(self, operation_id, params, headers, request, operation):
+        """Run operation() in one ledger transaction keyed by principal, method, canonical path
+        and Idempotency-Key. Returns (status, body, fresh); replays return the stored response
+        with fresh=False, so side effects after commit happen exactly once."""
+        method, template = ROUTES[operation_id]
+        path = re.sub(r'\{([^}]+)\}', lambda m: params[m.group(1)], template)
+        ran = []
+
+        def run():
+            ran.append(True)
+            return operation()
+        status, body = self.store.execute_idempotent(
+            caller(headers), method, path, headers.get('Idempotency-Key'), request, run)
+        return status, body, bool(ran)
+
+
+def caller(headers):
+    """Bot sessions are not registered yet, so a session header must never inherit the
+    window's rights; core.api rejects it too."""
+    if headers.get('X-Anpai-Session'):
+        raise APIError(403, 'FORBIDDEN')
+    return LOCAL
+
+
+def if_match(headers):
+    match = re.fullmatch(r'"([1-9][0-9]{0,17})"', headers.get('If-Match') or '')
+    if not match:
+        raise APIError(400, 'INVALID_REQUEST')
+    return int(match.group(1))
+
+
+def page_args(query):
+    after, limit = int(query.get('after', 0)), int(query.get('limit', 50))
+    if after < 0 or not 1 <= limit <= 100:
+        raise APIError(400, 'INVALID_REQUEST')
+    return after, limit
+
+
+def listing(store, table, query, load, column='id'):
+    """Cursor page over a table's rowid; `bot` filters on column."""
+    after, limit = page_args(query)
+    where, args = (f' AND {column}=?', [query['bot']]) if query.get('bot') else ('', [])
+    found = rows(store, f'SELECT rowid AS n, id FROM {table} WHERE rowid>?{where} ORDER BY rowid LIMIT ?',
+                 after, *args, limit + 1)
+    return 200, {'items': [load(store, row['id']) for row in found[:limit]],
+                 'next_after': found[limit - 1]['n'] if len(found) > limit else None}
+
+
+def validate(name, value):
+    """Reject anything outside the OpenAPI component, unknown fields included."""
+    if not _valid(SCHEMAS[name], value):
+        raise APIError(400, 'INVALID_REQUEST')
+
+
+def _valid(schema, value):
+    if '$ref' in schema:
+        return _valid(SCHEMAS[schema['$ref'].rsplit('/', 1)[1]], value)
+    if 'type' in schema:
+        kinds = schema['type'] if isinstance(schema['type'], list) else [schema['type']]
+        if not any(isinstance(value, TYPES[k]) and not (k in ('integer', 'number') and isinstance(value, bool))
+                   for k in kinds):
+            return False
+    if 'const' in schema and (type(value) is not type(schema['const']) or value != schema['const']):
+        return False
+    if 'enum' in schema and not any(type(value) is type(e) and value == e for e in schema['enum']):
+        return False
+    if isinstance(value, str) and (not schema.get('minLength', 0) <= len(value) <= schema.get('maxLength', len(value))
+                                   or not re.search(schema.get('pattern', ''), value)):
+        return False
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and not (
+            schema.get('minimum', value) <= value <= schema.get('maximum', value)):
+        return False
+    if isinstance(value, list) and (len(value) < schema.get('minItems', 0)
+                                    or not all(_valid(schema.get('items', {}), v) for v in value)):
+        return False
+    if isinstance(value, dict):
+        props = schema.get('properties', {})
+        if (not set(schema.get('required', [])) <= value.keys() or len(value) < schema.get('minProperties', 0)
+                or schema.get('additionalProperties') is False and not value.keys() <= props.keys()
+                or not all(_valid(props.get(k, {}), v) for k, v in value.items())):
+            return False
+    return (all(_valid(s, value) for s in schema.get('allOf', []))
+            and ('anyOf' not in schema or any(_valid(s, value) for s in schema['anyOf']))
+            and ('oneOf' not in schema or sum(_valid(s, value) for s in schema['oneOf']) == 1))
