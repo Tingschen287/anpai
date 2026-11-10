@@ -97,6 +97,10 @@ class M2Acceptance(Case):
         self.assertEqual((old['bot_version'], new['bot_version']), (worker['version'], updated['version']))
         other, _ = self.bot('other', studio='m2/c')
         other_session = self.session(other, 'm2/c')
+        # Both legitimate runs must have settled before the baseline: their audit rows land
+        # asynchronously, and a late row would be blamed on the rejected dispatches below.
+        for run in (old, new):
+            self.assertEqual(self.wait_run(run)['status'], 'done')
         before = len(self.audit())
         crossed = self.run_body(task, worker, other_session)
         self.http('POST', '/v1/runs', crossed, (400, 409))
