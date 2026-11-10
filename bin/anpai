@@ -1,0 +1,12 @@
+#!/bin/sh
+# 薄入口。参数与 HTTP 调用在 core/cli。
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd) || exit 1
+export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
+if [ -n "${ANPAI_PYTHON:-}" ]; then
+  PY=$ANPAI_PYTHON
+elif [ -x "$HOME/.local/bin/python3.12" ]; then
+  PY=$HOME/.local/bin/python3.12
+else
+  PY=python3.12
+fi
+exec "$PY" -m core.cli "$@"
