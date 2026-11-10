@@ -181,6 +181,12 @@ HTTP 假服务实现补拉限页、排他游标与 epoch 失配；WS 使用同�
 
 Run 必填 session_id、bot_version、task_revision，store 校验 session 绑定同一 executor 和版本、task_revision 等于创建时任务 revision。新增 queued/running Run 即使之后失败，也使此前 Review 失效；Run 身份、插入顺序和已结束结果不可改、不可删除。结束意味着执行进程已退出或其写权限已撤销。queued/running/unknown 是未结状态；unknown 不自动重放，须查证并显式裁定 done/failed 后才可验收或完成。
 
+RunInput 可选 `override_reason`、`effort_reason`，沿用 dispatch 引擎的名称；旧请求仍合法，空串或全空白不算原因。理由：调用方附原因并留痕才能覆盖 owner 的 demote/disable 或调整思考程度；权限范围待 owner 确认。
+
+原因只解除 demote/disable，不解除租约、unknown、自验、模型/档位或额度门禁。服务将原因和命中规则的 id、owner 原话、发起 principal/bot 做凭据过滤后写入既有 `run.created` 账本事件；Run 的可选 `dispatch_context` 在单笔和历史查询中返回该记录，重启后仍可查。原因不进入执行提示或日志原文。
+
+Executor 可选 `reasoning: {default, min, max}` 复用 dispatch 的中文档位（低/中/高/更高/最高）；Run 的 effort 沿用连接器 low/medium/high/xhigh/max，逐项映射后验证范围与调整原因。未声明 reasoning 的旧配置不开放临时调整。调整时创建绑定本次档位的新会话；原会话的租约和 unknown 仍须通过检查。生产未接入可信 frontier 额度来源时视为未知并停下请 owner，不自动换人或降档。
+
 Review 创建时由服务在同一事务内读取该 Task 最大 Run rowid 作为 run_watermark（没有 Run 为 0）；禁止客户端指定或伪造。不可在有未结 Run 时写 Review。任务 done 前 store 必须确认没有未结 Run，且改动类 Task 最近 Review 是当前 revision、当前 watermark 的独立 pass；新 Run 或更新任务 revision 后须重新评审。store 不接受调用者自行指定 Run rowid。`GET /v1/tasks/{id}/runs` 与 `/reviews` 提供授权后的有序历史。
 
 Decision 可从 open 或 answered 变 expired。open→expired 没有答复；answered→expired 保留 answer、answered_by、answered_via，不得改写或删除审计。动作由 queued 进入 running 的同一数据库事务必须重新核验关联决定仍为 answered 且答复是批准选项；已 expired 则拒绝启动，保留未执行账目。已经 running 的动作继续收尾并记录结果，不因决定过期中断；过期不撤销已记录的人的答复，也不能转回 answered 或 executed。

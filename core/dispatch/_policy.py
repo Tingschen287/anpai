@@ -465,8 +465,9 @@ def explicit_executor_gate(names, rules, override_reason):
             if name in rule["demote"] or name in rule["disable"]:
                 action = "disable" if name in rule["disable"] else "demote"
                 if overridden:
-                    hits.append({"id": rule["id"], "executor": name, "action": action})
-                    break
+                    hits.append({"id": rule["id"], "executor": name, "action": action,
+                                 "owner_quote": rule["owner_quote"]})
+                    continue
                 raise SystemExit(
                     f"显式指定的执行者 {name} 命中 owner 派工规则 {rule['id']} 的 {action}。"
                     f"owner 原话：「{rule['owner_quote']}」确要强派，"

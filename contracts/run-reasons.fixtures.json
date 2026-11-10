@@ -1,0 +1,137 @@
+{
+  "RunInput": {
+    "positive": [
+      {
+        "override_reason": "owner 明确覆盖"
+      },
+      {
+        "effort_reason": "复杂任务"
+      },
+      {
+        "override_reason": "强派",
+        "effort_reason": "复杂任务"
+      }
+    ],
+    "negative": [
+      {
+        "override_reason": ""
+      },
+      {
+        "override_reason": " \t\n"
+      },
+      {
+        "override_reason": null
+      },
+      {
+        "override_reason": 1
+      },
+      {
+        "effort_reason": ""
+      },
+      {
+        "effort_reason": " \t\n"
+      },
+      {
+        "effort_reason": null
+      },
+      {
+        "effort_reason": 1
+      },
+      {
+        "principal": "forged"
+      },
+      {
+        "dispatch_context": {
+          "principal": "session:lead",
+          "bot_id": "lead",
+          "override_reason": "复杂任务",
+          "effort_reason": "需要高档",
+          "owner_rules": [
+            {
+              "id": "no-worker",
+              "executor": "worker",
+              "action": "disable",
+              "owner_quote": "少派这个执行者"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "Run": {
+    "positive": [
+      {
+        "dispatch_context": {
+          "principal": "session:lead",
+          "bot_id": "lead",
+          "override_reason": "复杂任务",
+          "effort_reason": "需要高档",
+          "owner_rules": [
+            {
+              "id": "no-worker",
+              "executor": "worker",
+              "action": "disable",
+              "owner_quote": "少派这个执行者"
+            }
+          ]
+        }
+      }
+    ],
+    "negative": [
+      {
+        "dispatch_context": {
+          "principal": null,
+          "bot_id": "lead",
+          "override_reason": "复杂任务",
+          "effort_reason": "需要高档",
+          "owner_rules": [
+            {
+              "id": "no-worker",
+              "executor": "worker",
+              "action": "disable",
+              "owner_quote": "少派这个执行者"
+            }
+          ]
+        }
+      },
+      {
+        "dispatch_context": {
+          "principal": "session:lead",
+          "bot_id": "lead",
+          "override_reason": "复杂任务",
+          "effort_reason": "需要高档",
+          "owner_rules": [
+            {
+              "id": "missing-quote"
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "Executor": {
+    "positive": [
+      {
+        "reasoning": {
+          "default": "中",
+          "min": "低",
+          "max": "高"
+        }
+      }
+    ],
+    "negative": [
+      {
+        "reasoning": {
+          "default": "unknown",
+          "min": "低",
+          "max": "高"
+        }
+      },
+      {
+        "reasoning": {
+          "default": "中"
+        }
+      }
+    ]
+  }
+}

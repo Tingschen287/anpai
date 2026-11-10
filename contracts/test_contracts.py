@@ -79,6 +79,19 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate({'$ref': '#/components/schemas/SessionMessage'}, legacy | {'turn_id': bad})
 
+    def test_run_reason_fixtures_preserve_legacy_requests_and_reject_spoofing(self):
+        fixtures = read('run-reasons.fixtures.json')
+        legacy = next(f for f in FIXTURES if f['method'] == 'post' and f['path'] == '/v1/runs')['request']
+        for schema, base in (('RunInput', legacy), ('Run', next(
+                f for f in FIXTURES if f['method'] == 'post' and f['path'] == '/v1/runs')['response']),
+                ('Executor', {'cli': 'codex', 'model': 'gpt-6.1-sol', 'effort': 'low'})):
+            validate({'$ref': '#/components/schemas/' + schema}, base)
+            for patch in fixtures[schema]['positive']:
+                validate({'$ref': '#/components/schemas/' + schema}, base | patch)
+            for patch in fixtures[schema]['negative']:
+                with self.subTest(schema=schema, patch=patch), self.assertRaises(ValidationError):
+                    validate({'$ref': '#/components/schemas/' + schema}, base | patch)
+
     def test_embedded_components_match_openapi(self):
         for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
             self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)

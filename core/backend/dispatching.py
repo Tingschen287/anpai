@@ -20,6 +20,16 @@ from .tasks import active, identity, once
 INTERNAL = '@anpai-dispatch'
 TERMINAL = {'succeeded': 'done', 'failed': 'failed', 'interrupted': 'failed', 'unknown': 'unknown'}
 QUOTA = {'QUOTA', 'QUOTA_EXHAUSTED', 'RATE_LIMIT', 'RATE_LIMITED', 'OVERLOADED', 'NETWORK', 'STUCK'}
+EFFORTS = dict(zip(('low', 'medium', 'high', 'xhigh', 'max'), ('低', '中', '高', '更高', '最高')))
+
+
+def _policy_spec(spec, probe):
+    spec = dict(spec)
+    family = {'claude-code': 'claude', 'codex': 'codex', 'codex-app-server': 'codex'}.get(spec['cli'])
+    if spec['cli'] == 'fake' and probe is not None:  # isolated E1 connector only
+        family = 'codex' if spec['model'].startswith('gpt-') else 'claude'
+    spec['kind'] = family or spec['cli']
+    return spec
 
 
 def _workspace(backend):
@@ -107,22 +117,35 @@ def _candidates(backend, task, requested):
         bot = backend.store.get_bot(name)
         specs = bot['definition'].get('executors') or []
         if specs:
-            executors[name] = dict(specs[0])
+            executors[name] = _policy_spec(specs[0], backend.probe)
     return names, executors
 
 
-def _selection(backend, task, requested, *, exhausted=(), explicit=True):
+def _selection(backend, task, requested, *, exhausted=(), explicit=True, body=None):
     candidates, executors = _candidates(backend, task, requested)
+    body = body or {}
+    if body and requested != task['owner_bot']:
+        current = backend.store.get_bot(requested)
+        if body['bot_version'] != current['version']:
+            session = backend.store.get_session(body['session_id'])
+            if (session['bot_id'], session['bot_version']) != (requested, body['bot_version']):
+                raise APIError(409, 'CONFLICT')
+            executors[requested] = _policy_spec(_old_spec(backend.store, current, session), backend.probe)
     settings = _rules(backend, task['owner_bot'], candidates, executors)
     bot = settings.bots[task['owner_bot']]
     names = [requested] if explicit and requested != task['owner_bot'] else None
     at = getattr(backend.probe, 'policy_at', None) or datetime.now(timezone.utc)
+    spec = executors.get(requested, {})
+    effort = EFFORTS.get(body.get('effort'), body.get('effort')) if spec.get('reasoning') else None
+    # Only the isolated E1 probe can supply a fixture quota. Production unknown stays closed.
+    quota = getattr(backend.probe, 'dispatch_quota', None)
     return settings, select(settings, bot, at=at, exhausted=exhausted,
-                            explicit=names)
+                            explicit=names, override_reason=body.get('override_reason'),
+                            effort=effort, effort_reason=body.get('effort_reason'), quota=quota)
 
 
-def _new_session(backend, bot):
-    executor = bot['definition']['executors'][0]
+def _new_session(backend, bot, executor=None):
+    executor = executor or bot['definition']['executors'][0]
     sid, resource = uuid.uuid4().hex, uuid.uuid4().hex
     spec = {'id': sid, 'bot_id': bot['id'], 'bot_version': bot['version'], 'cli': executor['cli'],
             'workdir': bot['definition']['studio']}
@@ -149,14 +172,35 @@ def _lease(backend, session, principal):
     return (lease['lease_id'], lease['generation']), True
 
 
+def _old_spec(store, bot, session):
+    """The bot write receipt preserves the original definition before later PUTs.
+
+    Direct Store clients may only have the existing Run snapshot available.
+    Never trust a caller's model/effort merely because its session is old.
+    """
+    snapshots = rows(store, "SELECT response FROM idempotency WHERE method IN ('POST','PUT') "
+                     "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
+                     bot['id'], session['bot_version'])
+    for snapshot in snapshots:
+        definition = json.loads(snapshot['response'])
+        specs = [spec for spec in definition.get('executors', []) if spec['cli'] == session['cli']]
+        if specs:
+            return specs[0]
+    prior = rows(store, 'SELECT model,effort FROM runs WHERE session_id=? ORDER BY rowid LIMIT 1', session['id'])
+    if not prior:
+        raise APIError(409, 'CONFLICT')
+    return {'cli': session['cli'], **prior[0]}
+
+
 def _commit(backend, who, body, selected=None, fresh_session=False):
     active(backend, who)
     store = backend.store
     task = store.get_task(body['task_id'])
-    if body['task_revision'] != task['revision']:
+    if body['task_revision'] != task['revision'] or task['state'] in ('done', 'dropped'):
         raise APIError(409, 'CONFLICT')
+    choice = None
     if selected is None:
-        _settings, choice = _selection(backend, task, body['executor'])
+        _settings, choice = _selection(backend, task, body['executor'], body=body)
         if not choice.candidates:
             raise APIError(409, 'CONFLICT')
         selected = choice.candidates[0]
@@ -168,11 +212,25 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
             raise APIError(409, 'CONFLICT')
         if body['bot_version'] == current['version']:
             specs = [e for e in current['definition']['executors'] if e['cli'] == session['cli']]
-            if not specs or body['model'] != specs[0]['model'] or body['effort'] != specs[0]['effort']:
+            if not specs or body['model'] != specs[0]['model']:
                 raise APIError(409, 'CONFLICT')
-            spec = specs[0]
+            spec = dict(specs[0])
+            if choice and choice.effort:
+                spec['effort'] = next(k for k, v in EFFORTS.items() if v == choice.effort['effort'])
+            if body['effort'] != spec['effort']:
+                raise APIError(409, 'CONFLICT')
         else:
-            spec = {'model': body['model'], 'effort': body['effort']}
+            spec = _old_spec(store, bot, session)
+            if (body['model'], body['effort']) != (spec['model'], spec['effort']):
+                raise APIError(409, 'CONFLICT')
+        if session['state'] in ('ended', 'unknown'):
+            raise APIError(409, 'CONFLICT')
+        if (body['bot_version'] == current['version'] and choice and choice.effort
+                and spec['effort'] != specs[0]['effort']):
+            resource = store.lease_status(session['id'])['resource_id']
+            if rows(store, 'SELECT lease_id FROM input_leases WHERE resource_id=?', resource):
+                raise APIError(409, 'CONFLICT')
+            session = _new_session(backend, bot, spec)
     else:
         bot = store.get_bot(selected)
         session = _new_session(backend, bot)
@@ -180,6 +238,11 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
     run_id = f'{time.time_ns():016x}{uuid.uuid4().hex[:16]}'
     data = {'task_id': task['id'], 'executor': selected, 'model': spec['model'], 'effort': spec['effort'],
             'session_id': session['id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
+    data['dispatch_context'] = {
+        'principal': who['principal'], 'bot_id': who['bot_id'],
+        'override_reason': redact(choice.owner_rule_override) if choice and choice.owner_rule_override else None,
+        'effort_reason': redact(choice.effort['reason']) if choice and choice.effort and choice.effort['reason'] else None,
+        'owner_rules': [{**hit, 'owner_quote': redact(hit['owner_quote'])} for hit in choice.override_hits] if choice else []}
     held = _held_run(backend)
     run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running')
     if held == 'unknown':
@@ -283,6 +346,11 @@ def _watch(backend, run_id, handle, acquired):
 
 
 def _fallback(backend, old):
+    # Reasoning runs never silently change executor or effort after a quota failure.
+    bot = backend.store.get_bot(old['executor'])
+    original = _old_spec(backend.store, bot, backend.store.get_session(old['session_id']))
+    if original.get('reasoning'):
+        return
     task = backend.store.get_task(old['task_id'])
     attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
     settings, choice = _selection(backend, task, old['executor'], exhausted=attempted, explicit=False)

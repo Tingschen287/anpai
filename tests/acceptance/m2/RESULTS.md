@@ -1,9 +1,17 @@
-# M2 N 收口验收记录
+# M2 验收记录
+
+2026-11-10 N2：基线 `6f0c4c1`（含 #54），分支 `feat/m2-n2-override-race`。
+当前 [DEFAULT-RESULTS.json](DEFAULT-RESULTS.json)：**13 PASS / 7 SKIP / 0 FAIL / 0 ERROR**。
+04 原拒绝断言全部保留，新增原因、留账和额度验证；09 增加 40 轮真实并发；14 增加另一 Task、另一执行 bot 的真实交回和正文核对。
+契约字段、断言前后对照、验证命令与边界见 [N2-RESULTS.md](N2-RESULTS.md)。
+未打开 App，未运行 swift test；原有七项 SKIP 不变。
+
+## N 单历史记录（#54）
 
 2026-11-10，基线 `f6be842`，分支 `feat/m2-n-acceptance-close`。
 本轮只改授权的 core、core 单测和 M2 验收目录。不改 contracts，不开 App，不跑 swift test。
 
-结果以 [DEFAULT-RESULTS.json](DEFAULT-RESULTS.json) 为准：**12 PASS / 1 FAIL / 7 SKIP / 0 ERROR**。
+当轮结果：**12 PASS / 1 FAIL / 7 SKIP / 0 ERROR**；当前结果见本文顶部。
 剩余 FAIL 是 04，未通过跳过、放宽状态码或私增 RunInput 字段掩盖。
 原有 05、06、13、16、18、19、20 七项 SKIP 保持原样。
 11、12 的 fake 自动部分单独计结果；真实连接器仍归 18，窗口交接仍归 20 和 OWNER-TRIAL.md，未宣称真实复验通过。
