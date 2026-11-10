@@ -11,4 +11,4 @@ app="$(CDPATH= cd -- "$(dirname "$app")" && pwd -P)/$(basename "$app")"
 cd "$root"
 exec env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
     ANPAI_PACKAGE_TEST_APP="$app" PYTHONDONTWRITEBYTECODE=1 \
-    "$HOME/.local/bin/python3.12" -m unittest discover -s tests/package -p test_app.py -v
+    "$HOME/.local/bin/python3.12" -m unittest discover -s tests/package -p 'test_*.py' -v
