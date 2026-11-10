@@ -764,6 +764,70 @@ class Store:
             self._remember_operation(event_id, "quota", charge_id, digest, result)
             return result
 
+    def record_event_usage(self, event_id, execution_id, charges):
+        """Record spent usage, including overage/unknowns; never authorize work.
+
+        execution_id identifies one final report globally, not a retry or a
+        cumulative usage sample. The caller binds it to its originating event.
+        """
+        fields = ("scope", "key", "metric", "period", "timezone", "window_start")
+        if not isinstance(execution_id, str) or not execution_id or not isinstance(charges, list) or not charges:
+            raise StoreError("INVALID_REQUEST")
+        seen = set()
+        for item in charges:
+            if (not isinstance(item, dict) or set(item) != set(fields) | {"maximum", "amount"}
+                    or any(not isinstance(item[key], str) or not item[key] for key in fields)
+                    or type(item["maximum"]) is not int or not 0 <= item["maximum"] <= 2**63 - 1
+                    or (item["amount"] is not None
+                        and (type(item["amount"]) is not int or not 0 <= item["amount"] <= 2**63 - 1))):
+                raise StoreError("INVALID_REQUEST", "invalid actual usage charge")
+            key = tuple(item[name] for name in fields)
+            if key in seen:
+                raise StoreError("INVALID_REQUEST", "duplicate usage bucket")
+            seen.add(key)
+        where = "scope=? AND key=? AND metric=? AND period=? AND timezone=? AND window_start=?"
+        with self._write():
+            self.get_event(event_id)
+            # A final execution cannot be charged again under a different event.
+            owner = self._conn.execute("SELECT event_id FROM event_operations WHERE kind='usage' AND operation_key=?",
+                                       (execution_id,)).fetchone()
+            if owner and owner["event_id"] != event_id:
+                raise StoreError("CONFLICT", "execution usage belongs to a different event")
+            digest, prior = self._operation(event_id, "usage", execution_id, charges)
+            if prior is not None:
+                return prior
+            limits = []
+            for item in charges:
+                key = tuple(item[name] for name in fields)
+                self._conn.execute("INSERT OR IGNORE INTO limits VALUES(?,?,?,?,?,?,?,?,?)", (*key, item["maximum"], 0, 0))
+                row = self._conn.execute("SELECT * FROM limits WHERE " + where, key).fetchone()
+                if row is None:
+                    raise StoreError("INVALID_REQUEST", "invalid usage bucket")
+                if row["maximum"] != item["maximum"]:
+                    raise StoreError("CONFLICT", "usage maximum differs from stored bucket")
+                used = row["used"] if item["amount"] is None else row["used"] + item["amount"]
+                if used > 2**63 - 1:
+                    raise StoreError("INVALID_REQUEST", "usage total exceeds SQLite integer range")
+                tripped = bool(row["tripped"] or used >= row["maximum"])
+                self._conn.execute("UPDATE limits SET used=?,tripped=? WHERE " + where, (used, tripped, *key))
+                limit = {**dict(row), "used": used, "tripped": tripped}
+                if tripped and not row["tripped"]:
+                    self.append_stream_event("limit.tripped", limit)
+                limits.append(limit)
+            result = {"execution_id": execution_id,
+                      "charges": [{**item, "unknown": item["amount"] is None} for item in charges],
+                      "limits": limits}
+            self._remember_operation(event_id, "usage", execution_id, digest, result)
+            return result
+
+    def list_event_usage(self, event_id):
+        """Read final reports, including explicit null amounts and unknown flags."""
+        with self._lock:
+            self.get_event(event_id)
+            rows = self._conn.execute("SELECT response FROM event_operations WHERE event_id=? AND kind='usage' ORDER BY rowid",
+                                      (event_id,)).fetchall()
+            return [json.loads(row["response"]) for row in rows]
+
     def list_limits(self):
         with self._lock:
             result = [dict(row) for row in self._conn.execute("SELECT * FROM limits ORDER BY scope,key,metric,window_start")]

@@ -1,0 +1,277 @@
+"""One durable receive path, injectable triage, fail-closed routing and turn queue."""
+import asyncio
+import copy
+import hashlib
+import json
+import secrets
+
+from core.store import StoreError
+
+from .content import ContentFiles
+
+FOREVER = '9999-12-31T23:59:59Z'
+
+
+def match_route(listen, event, text):
+    # 待 owner 确认：群/类型/优先级缺契约；只用现有字段与数组顺序。
+    for rule in listen['rules']:
+        match = rule['match']
+        if all(text.find(value) >= 0 if key == 'text_contains' else event[key] == value
+               for key, value in match.items()):
+            return rule['route']
+    return 'list'  # Explicit no-match default: visible, never wakes.
+
+
+def external_summary(event):
+    """Data envelope, never a prompt or a permission. Contains no raw text."""
+    return {'external': True, 'trust': 'external', 'event_id': event['id'],
+            'summary': event['triage']['summary'], 'raw_ref': dict(event['raw_ref'])}
+
+
+def _object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate field')
+        result[key] = value
+    return result
+
+
+class Intake:
+    """Use one instance on the service event loop; receive() is also thread-safe.
+
+    triage(external_data) and deliver(bot_id, external_summary) are async injected
+    callbacks. M3 supplies only fakes. deliver must create an isolated external
+    session and atomically associate its message via Channel.deliver_event.
+    quota(event, bot_id) is a trusted sync adapter returning (charge_id, charges),
+    or None to refuse. busy(bot_id) defaults True. No callback starts by default.
+    """
+    def __init__(self, store, directory, *, triage=None, quota=None, busy=None,
+                 deliver=None, timeout=1, configured_secrets=(), probe=None):
+        self.store = store
+        self.files = ContentFiles(directory, secrets=configured_secrets)
+        self.triage, self.quota, self.deliver = triage, quota, deliver
+        self.busy = busy or (lambda bot_id: True)
+        self.timeout, self.probe = timeout, probe
+        self._processing = asyncio.Lock()
+        self._delivery = asyncio.Lock()
+        self._active = set()
+
+    def _reached(self, name):
+        if self.probe is not None:
+            self.probe.reached(name)
+            if hasattr(self.probe, 'hold'):
+                self.probe.hold()
+
+    async def _checkpoint(self, name):
+        if self.probe is not None:
+            self.probe.reached(name)
+            if hasattr(self.probe, 'hold'):
+                await asyncio.to_thread(self.probe.hold)
+
+    def _outermost(self):
+        # Public Store methods join outer transactions. Never acknowledge one early.
+        # Store lacks a public transaction-state accessor; this read-only check is
+        # guarded by its lock. F must call receive outside HTTP's outer once().
+        if self.store._conn.in_transaction:
+            raise StoreError('CONFLICT')
+
+    def receive(self, *, source, sender_id, dedupe_key, raw_text, principal,
+                trust='external', transaction=None):
+        """Auth/source permissions belong to the caller. Return only after commit.
+
+        HTTP resolves and authorizes raw_ref first, then supplies its text here;
+        plugin event.emit supplies raw_text. Neither can bypass filtering.
+        """
+        if trust not in ('external', 'colleague', 'owner') or not principal:
+            raise StoreError('INVALID_REQUEST')
+        values = [source, sender_id, dedupe_key]
+        if any(not isinstance(v, str) or not v for v in values):
+            raise StoreError('INVALID_REQUEST')
+        # Identity must remain exact for source+key dedupe. Reject credential-bearing
+        # identifiers instead of collapsing distinct identities through redaction.
+        if any(self.files.filter(v) != v for v in values):
+            raise StoreError('INVALID_REQUEST')
+        self._reached('intake_raw_before')
+        ref = self.files.save(raw_text)
+        self._reached('intake_raw_saved')
+        key = hashlib.sha256(json.dumps([source, dedupe_key]).encode()).hexdigest()
+        request = {'sender_id': sender_id, 'trust': trust, 'sha256': ref['sha256']}
+
+        def commit():
+            self.store.put_content(ref['sha256'], ref['path'], principal, principals=[principal])
+            event = self.store.record_event('e-' + secrets.token_hex(16), source, sender_id,
+                                            ref, dedupe_key, trust)
+            return 201, event
+
+        self._reached('intake_event_before')
+        with self.store._lock:
+            self._outermost()
+            try:
+                if transaction is None:
+                    _, result = self.store.execute_idempotent(
+                        '@anpai-intake', 'INTERNAL', '/intake/receive', key, request, commit,
+                        expires_at=FOREVER)
+                else:
+                    # F injects its HTTP Idempotency-Key transaction. It invokes
+                    # commit() inside that transaction and commits before returning.
+                    _, result = transaction(commit)
+                self._outermost()
+            except StoreError as error:
+                if transaction is None and error.code == 'IDEMPOTENCY_CONFLICT':
+                    raise StoreError('CONFLICT') from None
+                raise
+        self._reached('intake_event_saved')
+        return result if transaction is not None else self.store.get_event(result['id'])
+
+    async def emit(self, plugin_id, params, authorization):
+        """C's emit callback, after host permission/manifest checks. No scheduling.
+
+        The service must register plugin:<id> as a non-human principal first.
+        Host errors map StoreError(CONFLICT) to RPC -32602 / CONFLICT in F.
+        """
+        if (not authorization.enabled or params.get('source') not in authorization.sources
+                or set(params) != {'source', 'sender_id', 'dedupe_key', 'raw_text'}):
+            raise StoreError('FORBIDDEN')
+        await asyncio.to_thread(self.receive, **params, principal='plugin:' + plugin_id,
+                                trust=authorization.trust)
+        return {'accepted': True}
+
+    def _state(self, event_id, stage, status, reason=None, **kwargs):
+        processing = {'stage': stage, 'status': status}
+        if reason:
+            processing['reason'] = reason
+        return self.store.set_event_processing(event_id, processing, **kwargs)
+
+    async def process(self, event_id, bot_id, *, retry=False):
+        """Explicit processing/retry; failures never schedule their own retry."""
+        async with self._processing:
+            event = self.store.get_event(event_id)
+            state = event.get('processing', {})
+            if event['route'] is not None or (state.get('status') in ('failed', 'limited') and not retry):
+                return event
+            bots = {link['bot_id'] for link in event.get('links', []) if 'bot_id' in link}
+            if bots and bots != {bot_id}:
+                raise StoreError('CONFLICT')
+            self.store.link_event(event_id, {'bot_id': bot_id}, link_key='intake-target')
+            try:
+                text = self.files.read(event['raw_ref'])
+                if event['triage'] is None:
+                    self._state(event_id, 'received', 'processing')
+                    if self.triage is None:
+                        return self._state(event_id, 'received', 'failed', 'TRIAGE_NOT_CONFIGURED')
+                    # 待 owner 确认：只注入 fake/测试分诊，失败停下，绝不自动重试。
+                    value = await asyncio.wait_for(self.triage({
+                        'external': True, 'trust': 'external', 'text': text,
+                        'event_id': event_id}), self.timeout)
+                    if isinstance(value, str):
+                        if len(value) > 1048576:
+                            raise ValueError('triage size')
+                        value = json.loads(value, object_pairs_hook=_object)
+                    if (not isinstance(value, dict) or set(value) != {'category', 'urgency', 'summary'}
+                            or any(not isinstance(v, str) or not v.strip() for v in value.values())
+                            or value['urgency'] not in ('low', 'normal', 'high')):
+                        raise ValueError('invalid triage')
+                    value = {k: self.files.filter(v) for k, v in value.items()}
+                    event = self._state(event_id, 'triaged', 'pending', triage=value)
+                    await self._checkpoint('intake_triage_saved')
+                listen = self.store.get_bot(bot_id)['definition']['listen']
+                route = match_route(listen, event, text)
+                if route == 'wake':
+                    # 待 owner 确认：额度/熔断恢复、来源→thread 映射由 E/F 注入，
+                    # 不发明额度或上下文。未配置拒绝唤醒，不借用 channel pair 额度。
+                    plan = self.quota(copy.deepcopy(event), bot_id) if self.quota else None
+                    if plan is None:
+                        return self._state(event_id, 'triaged', 'limited', 'ADMISSION_NOT_CONFIGURED')
+                    charge_id, charges = plan
+                    self.store.admit_event_route(event_id, charge_id, charges, 'wake',
+                        links=[{'bot_id': bot_id}], processing={
+                            'stage': 'routed', 'status': 'pending', 'reason': 'QUEUED'})
+                elif route == 'escalate':
+                    self._escalate(event)
+                else:
+                    self.store.route_event(event_id, route, links=[{'bot_id': bot_id}],
+                        processing={'stage': 'routed', 'status': 'recovered'})
+                await self._checkpoint('intake_route_saved')
+            except asyncio.CancelledError:
+                current = self.store.get_event(event_id)
+                self._state(event_id, current['processing']['stage'], 'failed', 'PROCESSING_INTERRUPTED')
+                raise
+            except Exception:
+                current = self.store.get_event(event_id)
+                # Never persist exceptions: model/provider errors may contain secrets.
+                return self._state(event_id, current['processing']['stage'], 'failed', 'PROCESSING_FAILED')
+        await self.drain(bot_id)
+        return self.store.get_event(event_id)
+
+    def _escalate(self, event):
+        def commit():
+            payload = external_summary(event)
+            decision = self.store.create_decision('d-' + secrets.token_hex(16),
+                '[外部数据] ' + json.dumps(payload, ensure_ascii=False), ['稍后处理'], '稍后处理')
+            self.store.append_stream_event('decision.created', decision)
+            self.store.route_event(event['id'], 'escalate', links=[{'decision_id': decision['id']}],
+                                   processing={'stage': 'routed', 'status': 'recovered'})
+            return 201, {'decision_id': decision['id']}
+        self.store.execute_idempotent('@anpai-intake', 'INTERNAL', '/intake/escalate',
+                                      event['id'], {}, commit, expires_at=FOREVER)
+
+    def _events(self, bot_id=None):
+        after = 0
+        while True:
+            page = self.store.list_events(after=after, limit=100, bot_id=bot_id)
+            yield from page['items']
+            if page['next_after'] is None:
+                break
+            after = page['next_after']
+
+    async def drain(self, bot_id):
+        """Deliver at most one queued event. No turn insertion while busy/active."""
+        async with self._delivery:
+            if self.deliver is None or bot_id in self._active or self.busy(bot_id):
+                return
+            for event in self._events(bot_id):
+                state = event.get('processing', {})
+                if event['route'] != 'wake' or state.get('reason') != 'QUEUED' or state['status'] != 'pending':
+                    continue
+                event_id = event['id']
+                self._state(event_id, 'routed', 'processing', 'DELIVERY_UNCONFIRMED')
+                await self._checkpoint('intake_delivery_before')
+                self._active.add(bot_id)
+                try:
+                    await self.deliver(bot_id, external_summary(event))
+                    current = self.store.get_event(event_id)
+                    if not any(link.get('message_id') for link in current.get('links', [])):
+                        raise ValueError('delivery must link a channel message')
+                    self._state(event_id, 'routed', 'recovered', 'DELIVERED')
+                    await self._checkpoint('intake_delivery_saved')
+                except asyncio.CancelledError:
+                    self._state(event_id, 'routed', 'failed', 'DELIVERY_UNCONFIRMED')
+                    raise
+                except Exception:
+                    self._state(event_id, 'routed', 'failed', 'DELIVERY_UNCONFIRMED')
+                    raise StoreError('CONFLICT') from None
+                return
+
+    async def turn_finished(self, bot_id):
+        """F calls after a confirmed terminal receipt, never before turn end."""
+        self._active.discard(bot_id)
+        await self.drain(bot_id)
+
+    def recover(self):
+        """No launch, replay or automatic retry. Return events needing attention.
+
+        F may explicitly process pending received/triaged IDs and drain confirmed
+        idle bots. Interrupted/uncertain delivery remains visible and is not replayed.
+        """
+        pending = []
+        for event in self._events():
+            state = event.get('processing', {})
+            if state.get('status') == 'processing':
+                linked = any(link.get('message_id') for link in event.get('links', []))
+                event = self._state(event['id'], state['stage'],
+                    'recovered' if linked else 'failed',
+                    'DELIVERED' if linked else 'RECOVERY_REQUIRED')
+            if event.get('processing', {}).get('status') != 'recovered':
+                pending.append(event)
+        return pending

@@ -24,12 +24,13 @@ public struct ShellView: View {
     @State private var cardHeight: CGFloat = 0
     @State private var conversation = ConversationModel.local()
     @State private var decisionsShown = false
+    @State private var eventsShown = false
 
     public var body: some View {
         GeometryReader { geometry in
             let dark = preferences.appearance.isDark
             let colors = preferences.accent.colors(dark: dark)
-            let showsContext = preferences.contextVisible ?? ColumnLayout.defaultsContext(width: geometry.size.width)
+            let showsContext = !eventsShown && (preferences.contextVisible ?? ColumnLayout.defaultsContext(width: geometry.size.width))
             let layout = ColumnLayout.make(width: geometry.size.width,
                                            showsContext: showsContext && !state.showsBoard,
                                            quotaNumbers: preferences.quotaNumbers)
@@ -50,13 +51,18 @@ public struct ShellView: View {
                                 WorkList(model: conversation.work)
                             } else if state.route.section == .conversation {
                                 ConversationList(store: store, preferences: preferences, state: state,
-                                                 model: conversation, decisionsShown: $decisionsShown)
+                                                 model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown)
                             } else {
                                 ListColumn(store: store, preferences: preferences, state: state)
                             }
                         }.frame(width: layout.list)
                         if state.showsWork {
                             WorkView(model: conversation.work).frame(width: layout.main)
+                        } else if eventsShown && state.route.section == .conversation {
+                            EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots) { id in
+                                conversation.focusedDecisionID = id
+                                eventsShown = false; decisionsShown = true
+                            }.frame(width: layout.main)
                         } else {
                         MainColumn(store: store, state: state, showsContext: showsContext,
                                    accent: colors.accent, ink: colors.ink,
@@ -111,8 +117,8 @@ public struct ShellView: View {
         }
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
-        .onChange(of: state.route.section) { _, _ in decisionsShown = false }
-        .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false } }
+        .onChange(of: state.route.section) { _, _ in decisionsShown = false; eventsShown = false }
+        .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false; eventsShown = false } }
         .task {
             let env = ProcessInfo.processInfo.environment
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {

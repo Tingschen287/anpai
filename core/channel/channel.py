@@ -128,6 +128,34 @@ class Channel:
         self._lock = threading.RLock()
 
     # -- delivery ---------------------------------------------------------------
+    def deliver_event(self, event_id, session_id, body_ref):
+        """Trusted intake adapter: summary-only body, external trust, atomic link.
+
+        Does not start a turn. Intake/E already admitted this event; the M2 pair
+        throttle is not a substitute for M3 quotas. Call only after the service
+        establishes an isolated external session. A crash after this commit never
+        requires appending the message again.
+        """
+        def commit():
+            event = self.store.get_event(event_id)
+            session = self.store.get_session(session_id)
+            if session['origin'] != 'event' or event['route'] != 'wake' or not any(
+                    link.get('bot_id') == session['bot_id'] for link in event.get('links', [])):
+                raise ChannelError('FORBIDDEN')
+            # 待 owner 确认：这是本地关联 ID，不推定来源对话或 thread 额度映射。
+            mid = 'event-' + event_id
+            message = {'mid': mid, 'thread': mid, 'kind': 'notice',
+                       'from': 'event:' + event_id, 'to': session['bot_id'],
+                       'trust': 'external', 'hop': 0, 'body_ref': body_ref}
+            stored = self.store.append_message(session_id, message)
+            self.store.link_event(event_id, {'bot_id': session['bot_id'],
+                'session_id': session_id, 'message_id': mid}, link_key='intake-delivery')
+            return 201, {'message': message, 'session_id': session_id, 'seq': stored['seq']}
+
+        return self.store.execute_idempotent(INTERNAL, 'INTERNAL', '/channel/event', event_id,
+            {'session_id': session_id, 'body_ref': body_ref}, commit,
+            expires_at='9999-12-31T23:59:59Z')[1]
+
     def deliver(self, body, *, actor, session_id=None, bot_id=None, auto_wake=False):
         """Put a message into exactly one target session.
 

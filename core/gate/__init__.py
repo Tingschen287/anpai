@@ -1,0 +1,198 @@
+"""Trusted action catalog and shadow-only decisions; no action executor lives here."""
+import copy
+import threading
+import uuid
+import weakref
+
+from core.plugin_host.schema import valid
+from core.store import StoreError
+
+
+_STATUS = {'allow': 'shadowed', 'decision': 'awaiting_decision', 'deny': 'denied'}
+_LOCK = threading.RLock()
+_GATES = weakref.WeakKeyDictionary()
+
+# The M1 signed-decision fixture already exposes this one core shadow action.
+# It has no executor. All other actions require an explicit trusted registration.
+_NOTIFY = {('core', None, 'notify'): {'effect': 'external', 'outcome': 'allow',
+    'parameters': {'type': 'object', 'properties': {'text': {'type': 'string'}},
+                   'required': ['text'], 'additionalProperties': False}}}
+
+
+def _key(target, action):
+    if not isinstance(target, dict) or not isinstance(action, str) or not action:
+        return None
+    if target == {'kind': 'core'}:
+        return ('core', None, action)
+    if (set(target) == {'kind', 'plugin_id'} and target['kind'] == 'plugin'
+            and isinstance(target['plugin_id'], str) and target['plugin_id']):
+        return ('plugin', target['plugin_id'], action)
+    return None
+
+
+class ActionGate:
+    """Catalog and policy come only from trusted startup configuration, never event text."""
+    def __init__(self, catalog=None, *, secrets=(), probe=None):
+        self._lock = threading.RLock()
+        self.catalog = copy.deepcopy(_NOTIFY if catalog is None else catalog)
+        self.secrets = tuple(s for s in secrets if isinstance(s, str) and s)
+        self.probe = probe
+        for key, item in self.catalog.items():
+            if (not isinstance(key, tuple) or len(key) != 3
+                    or _key({'kind': 'core'} if key[:2] == ('core', None) else
+                            {'kind': 'plugin', 'plugin_id': key[1]}, key[2]) != key
+                    or not isinstance(item, dict) or set(item) != {'effect', 'outcome', 'parameters'}
+                    or item['effect'] not in ('local', 'external')
+                    or item['outcome'] not in _STATUS or not isinstance(item['parameters'], dict)):
+                raise ValueError('invalid trusted action registration')
+
+    def set_outcome(self, key, outcome):
+        """Trusted service configuration only; clients and event content cannot call this."""
+        with self._lock:
+            if key not in self.catalog or outcome not in _STATUS:
+                raise ValueError('invalid trusted action rule')
+            self.catalog[key]['outcome'] = outcome
+
+    def evaluate(self, request, *, path=None, declared_effect=None):
+        """Return a shadow verdict. Optional path is the authenticated plugin/action pair."""
+        denied = {'effect': 'external', 'outcome': 'deny', 'status': 'denied',
+                  'shadow': True, 'executed': False}
+        if not isinstance(request, dict) or set(request) != {'target', 'action', 'arguments'}:
+            return denied
+        key = _key(request['target'], request['action'])
+        with self._lock:
+            item = self.catalog.get(key)
+            if (item is None or not isinstance(request['arguments'], dict)
+                    or (path is not None and (not isinstance(path, tuple) or key != ('plugin', *path)))
+                    or (declared_effect is not None and declared_effect != item['effect'])
+                    or not valid(item['parameters'], request['arguments'])):
+                return denied
+            outcome, effect = item['outcome'], item['effect']
+        return {'effect': effect, 'outcome': outcome, 'status': _STATUS[outcome],
+                'shadow': True, 'executed': False}
+
+    def plugin_gate(self, plugin_id, descriptor, params):
+        """PluginHost callback: M3 never invokes even a purportedly local plugin action."""
+        return False
+
+    def _filter(self, value):
+        if isinstance(value, str):
+            from core.backend.redact import redact
+            for secret in self.secrets:
+                value = value.replace(secret, '[REDACTED]')
+            return redact(value)
+        if isinstance(value, list):
+            return [self._filter(item) for item in value]
+        if isinstance(value, dict):
+            if any(not isinstance(key, str) or self._filter(key) != key for key in value):
+                raise ValueError('unsafe argument key')
+            return {key: self._filter(item) for key, item in value.items()}
+        return value
+
+    def record_action(self, store, principal, request, *, decision_id=None, path=None,
+                      declared_effect=None):
+        """Persist a registered action and its initial check, without executing it."""
+        if not isinstance(request, dict) or set(request) != {'target', 'action', 'arguments'}:
+            raise ValueError('invalid action')
+        request = copy.deepcopy(request)
+        request['arguments'] = self._filter(request['arguments'])
+        key = _key(request['target'], request['action'])
+        item = self.catalog.get(key)
+        if (item is None or not isinstance(request['arguments'], dict)
+                or not valid(item['parameters'], request['arguments'])
+                or (path is not None and (not isinstance(path, tuple) or key != ('plugin', *path)))
+                or (declared_effect is not None and declared_effect != item['effect'])):
+            raise ValueError('invalid action')
+        verdict = self.evaluate(request, path=path, declared_effect=declared_effect)
+        if verdict['outcome'] == 'decision':
+            if not decision_id:
+                raise ValueError('pending decision required')
+            decision = store.get_decision(decision_id)
+            if decision['state'] != 'open' or decision['action'] != request:
+                raise ValueError('decision binding mismatch')
+        elif decision_id is not None:
+            raise ValueError('unexpected decision')
+        return store.create_action_invocation(uuid.uuid4().hex, principal, request['target'],
+            request['action'], request['arguments'], effect=verdict['effect'],
+            outcome=verdict['outcome'], status=verdict['status'], shadow=True, decision_id=decision_id)
+
+    def save_draft(self, store, event_id, principal, request, text, save_content, *,
+                   draft_key='default', decision_id=None, path=None, declared_effect=None):
+        """Filter external text, save its content reference and atomically link the shadow draft.
+
+        save_content(filtered_text, principal) must fsync, register and return the content ref.
+        Authentication, content ownership and creation of a pending Decision belong to F.
+        """
+        if not isinstance(text, str) or not isinstance(request, dict):
+            raise ValueError('invalid draft')
+        if self.probe is not None and store._conn.in_transaction:
+            raise RuntimeError('fault probes require the outermost transaction')
+        request = copy.deepcopy(request)
+        if 'arguments' in request:
+            request['arguments'] = self._filter(request['arguments'])
+        verdict = self.evaluate(request, path=path, declared_effect=declared_effect)
+        key = _key(request.get('target'), request.get('action'))
+        # Invalid and unregistered requests must not be persisted as fabricated actions.
+        if key not in self.catalog or verdict['outcome'] == 'deny':
+            raise ValueError('draft denied')
+        if verdict['outcome'] == 'decision':
+            if not decision_id:
+                raise ValueError('pending decision required')
+            decision = store.get_decision(decision_id)
+            if decision['state'] != 'open' or decision['action'] != request:
+                raise ValueError('decision binding mismatch')
+        elif decision_id is not None:
+            raise ValueError('unexpected decision')
+        ref = save_content(self._filter(text), principal)
+        result = store.save_event_draft(event_id, uuid.uuid4().hex, principal, request['target'],
+            request['action'], request['arguments'], effect=verdict['effect'],
+            outcome=verdict['outcome'], status=verdict['status'], shadow=True,
+            output_ref=ref, decision_id=decision_id, draft_key=draft_key)
+        if self.probe is not None:
+            self.probe.reached('draft_committed')
+        return result
+
+    def record_decision(self, store, decision, kind):
+        """Called after signed proof consumption, inside the answer transaction."""
+        current = store.get_decision(decision['id'])
+        if (current != decision or current['state'] != 'answered' or kind not in ('approval', 'denial')
+                or (current['answer'] == current['action_approve_option']) != (kind == 'approval')):
+            raise StoreError('HUMAN_PROOF_REQUIRED')
+        action = current['action']
+        if not isinstance(action, dict):
+            raise StoreError('CONFLICT')
+        try:
+            filtered = self._filter(action.get('arguments'))
+        except ValueError:
+            raise StoreError('FORBIDDEN') from None
+        if filtered != action.get('arguments'):
+            raise StoreError('FORBIDDEN')
+        try:
+            invocation = store.get_action_invocation(decision_id=current['id'])
+        except StoreError as exc:
+            if exc.code != 'NOT_FOUND':
+                raise
+            # Legacy Decisions can precede an action invocation. The first check is pending.
+            invocation = store.create_action_invocation(uuid.uuid4().hex, current['answered_by'],
+                action['target'], action['action'], action['arguments'], effect='external',
+                outcome='decision', status='awaiting_decision', shadow=True, decision_id=current['id'])
+        with self._lock:
+            verdict = self.evaluate(action)
+            outcome = verdict['outcome'] if kind == 'approval' and verdict['effect'] == invocation['effect'] else 'deny'
+            return store.record_gate_check(invocation['id'], outcome, shadow=True,
+                decision_id=current['id'], decision_proof=kind, status=_STATUS[outcome])
+
+
+def bind_gate(store, gate):
+    """Bind a service-owned gate before accepting requests; no client can change this binding."""
+    if not isinstance(gate, ActionGate):
+        raise TypeError('expected ActionGate')
+    with _LOCK:
+        _GATES[store] = gate
+
+
+def gate_for(store):
+    with _LOCK:
+        if store not in _GATES:
+            _GATES[store] = ActionGate()
+        return _GATES[store]
