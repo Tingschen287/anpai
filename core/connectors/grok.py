@@ -1,0 +1,352 @@
+"""Grok headless adapter; no authentication/configuration file access.
+
+Grok's non-interactive mode is a single prompt per process. It does not read a prompt
+from piped stdin, so the prompt goes through a private ``--prompt-file`` (0600, removed
+after the process exits). Output is ``--output-format streaming-json``.
+
+The service still owns leases, persistence and human identity. This adapter only
+translates Grok's NDJSON events into the same events as ClaudeConnector.
+"""
+from dataclasses import dataclass
+import errno
+import json
+import os
+import selectors
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+from .claude import ConnectorError, LeaseGate, Session, Turn
+
+
+class GrokLeaseGate(LeaseGate):
+    """Same fencing as Claude's gate, with its own native-resource namespace."""
+
+    def bind(self, native_id, resource):
+        key = ("grok", native_id)
+        if self.native_resources.setdefault(key, resource) != resource:
+            raise ConnectorError("CONFLICT")
+
+
+@dataclass
+class _Prompt:
+    path: str
+
+
+class GrokConnector:
+    capabilities = dict(resume=True, stream_json=True, interrupt=True,
+                        json_schema=None, sandbox="unknown",
+                        native_resume_exclusive=None, plan_mode_read_only=None,
+                        service_lease_required=True)
+
+    # --permission-mode default is deliberately explicit: it stops a user config from
+    # silently turning on bypassPermissions. --always-approve/--yolo are never passed.
+    def __init__(self, gate, *, model=None, command=("grok",), effort=None,
+                 trust_folder=False, turn_timeout=300, cancel_timeout=10):
+        if not command or not isinstance(model, str) or not model or turn_timeout <= 0 \
+                or cancel_timeout <= 0:
+            raise ValueError("command, explicit model and positive timeouts required")
+        self.gate, self.command, self.model = gate, tuple(command), model
+        self.effort = effort
+        # ``--trust`` records the folder in ~/.grok/trusted_folders.toml. Only the owner
+        # may grant it; the service must not flip this for an unknown checkout.
+        self.trust_folder = bool(trust_folder)
+        self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+
+    def start(self, session_id, workdir, *, lease_id, generation):
+        with self.gate.hold(session_id, lease_id, generation) as resource:
+            if not session_id or not os.path.isdir(workdir):
+                raise ValueError("session id and existing workdir required")
+            return Session(session_id, str(Path(workdir).resolve()), resource)
+
+    def _check(self, session, resource):
+        if session.resource_id != resource:
+            raise ConnectorError("CONFLICT")
+        if session.native_id:
+            self.gate.bind(session.native_id, resource)
+
+    def _write_prompt(self, text):
+        """A 0600 file outside the workdir. Paths never contain the prompt itself."""
+        fd, path = tempfile.mkstemp(prefix="anpai-grok-", suffix=".prompt")
+        try:
+            os.fchmod(fd, 0o600)
+            data = text.encode("utf-8")
+            sent = 0
+            while sent < len(data):
+                sent += os.write(fd, data[sent:sent + 65536])
+        except BaseException:
+            os.close(fd)
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+            raise
+        os.close(fd)
+        return _Prompt(path)
+
+    def send(self, session, turn_id, text, *, lease_id, generation):
+        if not turn_id or not isinstance(text, str) or not text:
+            raise ValueError("turn id and nonempty text required")
+        prompt = None
+        with self.gate.hold(session.id, lease_id, generation) as resource:
+            self._check(session, resource)
+            old = self.gate.turns.get(resource)
+            if (session.state != "idle" or
+                    (old and (not old.drained.is_set() or old.state == "unknown"))):
+                raise ConnectorError("TURN_STOP_UNCONFIRMED")
+            if old and old.id == turn_id:
+                raise ConnectorError("CONFLICT")
+            turn = Turn(turn_id, session)
+            self.gate.turns[resource] = session.turn = turn
+            session.state = "busy"
+            try:
+                prompt = self._write_prompt(text)
+            except (OSError, UnicodeError):
+                self._unknown(turn, "prompt_failed")
+                turn.stopped = True
+                turn.drained.set()
+                turn.events.put(None)
+                return turn
+            # ``--prompt-file`` triggers headless mode just like -p, but keeps the prompt
+            # out of argv (visible in ps) and out of shell interpolation.
+            argv = [*self.command, "--output-format", "streaming-json",
+                    "--prompt-file", prompt.path,
+                    "--model", session.model or self.model,
+                    "--permission-mode", "default"]
+            effort = session.effort or self.effort
+            if effort:
+                argv += ["--reasoning-effort", effort]
+            if self.trust_folder:
+                argv.append("--trust")
+            if session.native_id:
+                argv += ["--session-id" if session.fresh else "--resume", session.native_id]
+            env = {**os.environ, **session.env}
+            try:
+                # Prompt is a file, never stdin or an argument. Stderr is drained only.
+                turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
+                                                stdin=subprocess.DEVNULL,
+                                                stdout=subprocess.PIPE,
+                                                stderr=subprocess.PIPE,
+                                                start_new_session=True)
+            except (OSError, ValueError):
+                self._discard(prompt)
+                self._unknown(turn, "spawn_failed")
+                turn.stopped = True
+                turn.drained.set()
+                turn.events.put(None)
+                return turn
+            threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
+            return turn
+
+    def interrupt(self, session, *, lease_id, generation):
+        with self.gate.hold(session.id, lease_id, generation) as resource:
+            self._check(session, resource)
+            turn = session.turn
+            if not turn or turn.state not in ("running", "cancel_pending"):
+                raise ConnectorError("CONFLICT")
+            if turn.cancel_at is None:
+                turn.cancel_at = time.monotonic()
+                turn.state = "cancel_pending"
+                try:
+                    os.killpg(turn.process.pid, signal.SIGINT)
+                except ProcessLookupError:
+                    pass  # EOF without a final end event remains unknown.
+            return turn
+
+    def resume(self, previous, session_id, *, lease_id, generation,
+               confirmed=False, stop_verified=False):
+        # confirmed is a trusted service decision AFTER consuming human proof.
+        with self.gate.hold(session_id, lease_id, generation) as resource:
+            self._check(previous, resource)
+            if (not confirmed or session_id == previous.id or not previous.native_id):
+                raise ConnectorError("CONFLICT")
+            old = self.gate.turns.get(resource)
+            if old:
+                if not old.drained.is_set() or not old.stopped:
+                    raise ConnectorError("TURN_STOP_UNCONFIRMED")
+            elif not stop_verified:
+                # Recovery after service restart requires external stop evidence.
+                raise ConnectorError("TURN_STOP_UNCONFIRMED")
+            self.gate.turns.pop(resource, None)
+            if previous.state != "unknown":
+                previous.state = "ended"
+            return Session(session_id, previous.workdir, resource, previous.native_id)
+
+    def _emit(self, turn, kind, payload):
+        late = turn.cancel_at is not None or turn.state not in ("running", "cancel_pending")
+        data = dict(session_id=turn.session.id, turn_id=turn.id, late=late)
+        if kind == "text":
+            if not payload:
+                return
+            data.update(chunk=payload, offset=turn.offset)
+            turn.offset += len(payload.encode("utf-8"))
+            event_type = "session.output"
+        else:
+            data.update(kind=kind, payload=payload)
+            event_type = "session.turn_event"
+        turn.events.put(dict(type=event_type, data=data))
+
+    def _unknown(self, turn, reason):
+        if turn.state != "unknown":
+            self._emit(turn, "error", dict(code=reason, state="unknown"))
+            turn.state = turn.session.state = "unknown"
+
+    @staticmethod
+    def _usage(raw):
+        usage = raw.get("usage") or {}
+        if not isinstance(usage, dict):
+            raise ValueError("invalid usage")
+        values = {}
+        for name in ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                     "cache_creation_input_tokens"):
+            value = usage.get(name)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError("invalid usage")
+            values[name] = value
+        return values
+
+    def _map(self, turn, raw):
+        if not isinstance(raw, dict):
+            raise ValueError("invalid record")
+        kind = raw.get("type")
+        if kind == "text":
+            data = raw.get("data")
+            if not isinstance(data, str):
+                raise ValueError("invalid text")
+            self._emit(turn, "text", data)
+        elif kind == "tool_call":
+            self._emit(turn, "tool_call", raw)
+        elif kind == "tool_call_update":
+            if raw.get("status") in ("completed", "failed", "cancelled"):
+                self._emit(turn, "tool_result", raw)
+        elif kind == "end":
+            native = raw.get("sessionId")
+            if not isinstance(native, str) or not native:
+                raise ValueError("end without native session id")
+            if turn.session.native_id and native != turn.session.native_id:
+                raise ValueError("native id changed")
+            self.gate.bind(native, turn.session.resource_id)
+            turn.session.native_id, turn.session.fresh = native, False
+            stop = raw.get("stopReason")
+            if not isinstance(stop, str) or not stop:
+                raise ValueError("end without stop reason")
+            usage = self._usage(raw)
+            # The receipt's input_tokens is uncached only. Cache buckets are reported
+            # separately in the terminal payload, never folded into input_tokens.
+            self._emit(turn, "usage", dict(input_tokens=usage["input_tokens"],
+                                           output_tokens=usage["output_tokens"],
+                                           context_used=None, context_size=None))
+            if turn.cancel_at:
+                state = "interrupted" if stop == "cancelled" else "unknown"
+            else:
+                state = "failed" if stop == "cancelled" else "succeeded"
+            terminal = not turn.result_seen or turn.state == "unknown"
+            payload = dict(state=state, stop_reason=stop,
+                           num_turns=raw.get("num_turns"),
+                           cache_read_input_tokens=usage["cache_read_input_tokens"],
+                           cache_creation_input_tokens=usage["cache_creation_input_tokens"],
+                           usage_is_incomplete=raw.get("usage_is_incomplete"))
+            if terminal:
+                self._emit(turn, "done" if state == "succeeded" else "error", payload)
+            if not turn.result_seen and turn.state != "unknown":
+                turn.state = state
+            turn.result_seen = True
+        elif kind == "error":
+            if turn.cancel_at:
+                # Not a cancel receipt: keep waiting for the end line. Without one the
+                # turn still ends unknown, and a late end.cancelled can still be the receipt.
+                self._emit(turn, "error", dict(state="unknown", code="grok_error"))
+            else:
+                state = "failed"
+                terminal = not turn.result_seen or turn.state == "unknown"
+                if not turn.result_seen and turn.state != "unknown":
+                    turn.state = state
+                if terminal:
+                    self._emit(turn, "error", dict(state=state, code="grok_error"))
+                turn.result_seen = True
+        # thought/plan/available_commands/usage/auto_compact_* are not body or receipt.
+
+    @staticmethod
+    def _discard(prompt):
+        try:
+            os.unlink(prompt.path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _kill(turn):
+        try:
+            os.killpg(turn.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    def _stopped(turn):
+        try:
+            os.killpg(turn.process.pid, 0)
+        except OSError as error:
+            return error.errno == errno.ESRCH
+        return False
+
+    def _run(self, turn, prompt):
+        proc, pending = turn.process, bytearray()
+        started = time.monotonic()
+        failure = None
+        try:
+            with selectors.DefaultSelector() as selector:
+                for stream in (proc.stdout, proc.stderr):
+                    os.set_blocking(stream.fileno(), False)
+                    selector.register(stream, selectors.EVENT_READ)
+                while selector.get_map() or proc.poll() is None:
+                    now = time.monotonic()
+                    if now - started > self.turn_timeout or (
+                            turn.cancel_at is not None and now - turn.cancel_at > self.cancel_timeout):
+                        failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
+                        break
+                    if not selector.get_map():
+                        time.sleep(.05)
+                        continue
+                    for key, _ in selector.select(.05):
+                        stream = key.fileobj
+                        chunk = os.read(stream.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(stream)
+                            continue
+                        if stream is proc.stderr:
+                            continue  # Drain but never log raw diagnostics/credentials.
+                        pending.extend(chunk)
+                        while b"\n" in pending:
+                            line, _, rest = pending.partition(b"\n")
+                            pending = bytearray(rest)
+                            if len(line) > 1024 * 1024:
+                                raise ValueError("oversize record")
+                            if line.strip():
+                                with self.gate.lock:
+                                    self._map(turn, json.loads(line))
+                        if len(pending) > 1024 * 1024:
+                            raise ValueError("oversize record")
+                if pending.strip() and not failure:
+                    with self.gate.lock:
+                        self._map(turn, json.loads(pending))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConnectorError):
+            failure = "invalid_stream"
+        finally:
+            # A receipt does not release the resource while the process can write.
+            self._kill(turn)
+            proc.wait()
+            for stream in (proc.stdout, proc.stderr):
+                stream.close()
+            self._discard(prompt)
+            with self.gate.lock:
+                turn.stopped = self._stopped(turn)
+                if failure or not turn.result_seen or not turn.stopped:
+                    self._unknown(turn, failure or "missing_receipt")
+                elif turn.state == "unknown":
+                    turn.session.state = "unknown"
+                else:
+                    turn.session.state = "idle"
+                turn.drained.set()
+                turn.events.put(None)

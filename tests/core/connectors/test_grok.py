@@ -1,0 +1,461 @@
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+import uuid
+
+from core.connectors import ConnectorError, Session
+from core.connectors.grok import GrokConnector, GrokLeaseGate
+
+
+# Synthetic Grok streaming-json. No model, authentication or user configuration access.
+FAKE = r'''import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+def emit(value, split=False):
+    data = (json.dumps(value, ensure_ascii=False) + "\n").encode()
+    if split:
+        for byte in data:
+            os.write(1, bytes([byte]))
+    else:
+        os.write(1, data)
+
+args = sys.argv[1:]
+assert "--output-format" in args
+assert args[args.index("--output-format") + 1] == "streaming-json"
+assert "--permission-mode" in args
+assert args[args.index("--permission-mode") + 1] == "default"
+assert "--always-approve" not in args and "--yolo" not in args
+assert "--model" in args and args[args.index("--model") + 1]
+assert "--prompt-file" in args
+prompt_path = args[args.index("--prompt-file") + 1]
+prompt = json.loads(Path(prompt_path).read_text(encoding="utf-8"))
+mode = prompt.get("mode", "basic")
+flag = next((f for f in ("--resume", "--session-id") if f in args), None)
+native = args[args.index(flag) + 1] if flag else "synthetic-native"
+with open("fake-calls.jsonl", "a", encoding="utf-8") as log:
+    log.write(json.dumps(dict(args=args, prompt_path=prompt_path,
+                              session=os.environ.get("ANPAI_SESSION"),
+                              env={k: v for k, v in os.environ.items()
+                                   if k.startswith("ANPAI_") or k == "PATH"})) + "\n")
+
+def text(value, split=False):
+    emit(dict(type="text", data=value), split)
+
+def per_response_usage():
+    # Not the receipt: must never be counted as this turn's spend.
+    emit(dict(type="usage", messageId="resp-1", stopReason="tool_use",
+              usage=dict(input_tokens=999999, output_tokens=999999,
+                         cache_read_input_tokens=999999,
+                         cache_creation_input_tokens=0)))
+
+DEFAULT_USAGE = dict(input_tokens=7, output_tokens=3,
+                     cache_read_input_tokens=11, cache_creation_input_tokens=2)
+
+def end(stop="end_turn", sid=native, usage=DEFAULT_USAGE):
+    record = dict(type="end", stopReason=stop, sessionId=sid, requestId="req-1",
+                  cwd=os.getcwd(), num_turns=2)
+    if usage is not None:
+        record["usage"] = usage
+    emit(record)
+
+def cancel(signum, frame):
+    text("回执前🙂")
+    if mode == "cancel_success":
+        end("end_turn")
+    elif mode == "cancel_error":
+        emit(dict(type="error", message="synthetic transient"))
+        end("cancelled")
+    elif mode != "no_receipt":
+        end("cancelled")
+        text("回执后")
+    sys.exit(0)
+
+signal.signal(signal.SIGINT, cancel)
+emit(dict(type="plan", entries=[]))
+emit(dict(type="available_commands", tools=["read_file"], commands=[]))
+if mode == "die":
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "invalid":
+    os.write(1, b"{broken}\n")
+    sys.exit(0)
+if mode == "oversize":
+    os.write(1, b"x" * (1024 * 1024 + 1))
+    sys.exit(0)
+if mode == "missing_end":
+    text("就绪")
+    sys.exit(0)
+if mode == "mismatch":
+    end("end_turn", sid="different-native")
+    sys.exit(0)
+if mode == "no_usage":
+    text("就绪")
+    end(usage=None)
+    sys.exit(0)
+if mode == "stderr":
+    os.write(2, b"synthetic-private-diagnostic" * 10000)
+text("就绪")
+if mode in ("cancel", "cancel_success", "cancel_error", "no_receipt", "stall"):
+    while True:
+        time.sleep(.05)
+if mode == "error":
+    emit(dict(type="error", message="synthetic failure"))
+    sys.exit(1)
+path = Path("fake-context.json")
+if prompt.get("remember"):
+    path.write_text(json.dumps(prompt["remember"]), encoding="utf-8")
+answer = json.loads(path.read_text()) if prompt.get("recall") else "中文\n第二行🙂"
+emit(dict(type="tool_call", toolCallId="call-1", toolName="read_file",
+          kind="read", status="in_progress", rawInput={"path": "synthetic"},
+          content=[], locations=[]))
+per_response_usage()
+text(answer, True)
+emit(dict(type="tool_call_update", toolCallId="call-1", status="completed",
+          rawOutput={"lines": 42}, content=[], locations=[]))
+end()
+'''
+
+
+class LeaseStatus:
+    """Service lease double: window/terminal share one fenced input resource."""
+    def __init__(self):
+        self.handle, self.generation, self.valid = "window", 1, True
+
+    def __call__(self, session_id, *, lease_id, generation):
+        return dict(resource_id="resource", can_write=self.valid and
+                    lease_id == self.handle and generation == self.generation)
+
+
+class GrokTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.bin = tempfile.TemporaryDirectory()
+        self.addCleanup(self.bin.cleanup)
+        fake = Path(self.bin.name, "fake_grok.py")
+        fake.write_text(FAKE, encoding="utf-8")
+        self.authority = LeaseStatus()
+        self.gate = GrokLeaseGate(self.authority)
+        self.cli = GrokConnector(self.gate, model="grok-test",
+                                command=(sys.executable, str(fake)),
+                                turn_timeout=5, cancel_timeout=.5)
+        self.session = self.cli.start("s1", self.tmp.name, **self.lease())
+        self.turns = []
+        self.addCleanup(self.stop)
+
+    def lease(self):
+        return dict(lease_id=self.authority.handle, generation=self.authority.generation)
+
+    def stop(self):
+        for turn in self.turns:
+            if not turn.drained.is_set() and turn.process:
+                self.cli._kill(turn)
+                turn.wait(5)
+
+    def send(self, **request):
+        turn = self.cli.send(self.session, "t" + str(len(self.turns)),
+                             json.dumps(request), **self.lease())
+        self.turns.append(turn)
+        return turn
+
+    def output(self, turn):
+        turn.wait(5)
+        events = list(turn.read(timeout=1))
+        return events, [e["data"] for e in events if e["type"] == "session.output"]
+
+    def ready(self, turn):
+        event = turn.events.get(timeout=3)
+        self.assertEqual(event["type"], "session.output")
+        self.assertEqual(event["data"]["chunk"], "就绪")
+
+    def calls(self):
+        path = Path(self.tmp.name, "fake-calls.jsonl")
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_03_stream_events_utf8_offsets_and_contract_events(self):
+        turn = self.send()
+        events, outputs = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual(self.session.native_id, "synthetic-native")
+        self.assertEqual("".join(o["chunk"] for o in outputs), "就绪中文\n第二行🙂")
+        offset = 0
+        for out in outputs:
+            self.assertEqual(out["offset"], offset)
+            self.assertFalse(out["late"])
+            offset += len(out["chunk"].encode())
+        kinds = [e["data"]["kind"] for e in events if e["type"] == "session.turn_event"]
+        self.assertEqual(kinds, ["tool_call", "tool_result", "usage", "done"])
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual(usage, dict(input_tokens=7, output_tokens=3,
+                                     context_used=None, context_size=None))
+        done = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "done")
+        self.assertEqual(done["cache_read_input_tokens"], 11)
+        self.assertEqual(done["cache_creation_input_tokens"], 2)
+        self.assertEqual(done["stop_reason"], "end_turn")
+        self.assertFalse(events[-1]["data"]["late"])
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            return  # Full schema check also runs with the contract-test PYTHONPATH.
+        schema = json.loads(Path("contracts/ws.schema.json").read_text())
+        for seq, event in enumerate(events, 1):
+            Draft202012Validator(schema).validate(dict(version=1, epoch="test", seq=seq, **event))
+
+    def test_03_prompt_is_a_private_file_not_an_argument_and_is_removed(self):
+        marker = "secret-prompt-marker-🙂"
+        turn = self.send(mode="basic", remember=marker)
+        self.output(turn)
+        calls = self.calls()
+        self.assertNotIn(marker, str(calls))
+        self.assertFalse(Path(calls[0]["prompt_path"]).exists())
+        self.assertEqual(calls[0]["args"][calls[0]["args"].index("--model") + 1], "grok-test")
+        self.assertNotIn("--always-approve", calls[0]["args"])
+        self.assertNotIn("--yolo", calls[0]["args"])
+        self.assertNotIn("bypassPermissions", calls[0]["args"])
+
+    def test_03_two_turns_use_native_resume_and_service_env(self):
+        native = str(uuid.uuid4())
+        self.session.native_id, self.session.fresh = native, True
+        self.session.env = {"ANPAI_SESSION": "service-issued"}
+        self.session.effort = "high"
+        self.output(self.send(remember="marker-🙂"))
+        _, output = self.output(self.send(recall=True))
+        self.assertIn("marker-🙂", "".join(e["chunk"] for e in output))
+        calls = self.calls()
+        self.assertIn("--session-id", calls[0]["args"])
+        self.assertEqual(calls[0]["args"][calls[0]["args"].index("--session-id") + 1], native)
+        self.assertIn("--resume", calls[1]["args"])
+        self.assertNotIn("--session-id", calls[1]["args"])
+        self.assertEqual(calls[1]["args"][calls[1]["args"].index("--resume") + 1], native)
+        self.assertTrue(all(c["session"] == "service-issued" for c in calls))
+        self.assertTrue(all(c["args"][c["args"].index("--reasoning-effort") + 1] == "high"
+                            for c in calls))
+
+    def test_03_second_turn_learns_cli_chosen_native_id(self):
+        self.output(self.send(remember="cli-native"))
+        self.assertEqual(self.session.native_id, "synthetic-native")
+        self.output(self.send(recall=True))
+        self.assertIn("--resume", self.calls()[1]["args"])
+        self.assertIn("synthetic-native", self.calls()[1]["args"])
+
+    def test_08_interrupt_receipt_late_events_and_next_write_blocked(self):
+        turn = self.send(mode="cancel")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        with self.assertRaises(ConnectorError):
+            self.send()
+        events, output = self.output(turn)
+        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertEqual([e["chunk"] for e in output], ["回执前🙂", "回执后"])
+        self.assertTrue(all(e["data"]["late"] for e in events))
+        self.assertTrue(all(e["data"]["turn_id"] == turn.id for e in events))
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (7, 3))
+        _, next_output = self.output(self.send())
+        self.assertNotIn("回执", "".join(e["chunk"] for e in next_output))
+
+    def test_08_success_end_is_not_cancel_receipt(self):
+        turn = self.send(mode="cancel_success")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_08_error_before_cancel_receipt_still_uses_receipt(self):
+        turn = self.send(mode="cancel_error")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "interrupted")
+        self.assertTrue(all(e["data"]["late"] for e in events))
+
+    def test_08_no_cancel_receipt_is_unknown(self):
+        turn = self.send(mode="no_receipt")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+
+    def test_09_exit_zero_without_end_is_unknown_and_blocks_next_write(self):
+        for mode in ("missing_end", "die"):
+            with self.subTest(mode=mode):
+                native = str(uuid.uuid4())
+                self.session.native_id, self.session.fresh = native, True
+                turn = self.send(mode=mode)
+                self.output(turn)
+                self.assertEqual(turn.state, "unknown")
+                self.assertEqual(self.session.state, "unknown")
+                self.assertTrue(turn.stopped)
+                with self.assertRaises(ConnectorError):
+                    self.send()
+                self.session = self.cli.resume(self.session, "next-" + mode,
+                                               confirmed=True, **self.lease())
+
+    def test_09_timeout_is_unknown_and_process_stopped(self):
+        self.cli.turn_timeout = .3
+        turn = self.send(mode="stall")
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertTrue(turn.stopped)
+
+    def test_10_resume_preserves_unknown_and_uses_native_resume(self):
+        self.output(self.send(remember="secret-marker"))
+        old = self.send(mode="die")
+        self.output(old)
+        with self.assertRaises(ConnectorError):
+            self.cli.resume(self.session, "s2", **self.lease())
+        previous = self.session
+        self.session = self.cli.resume(previous, "s2", confirmed=True, **self.lease())
+        self.assertEqual(previous.state, "unknown")
+        self.assertEqual(old.state, "unknown")
+        _, output = self.output(self.send(recall=True))
+        self.assertIn("secret-marker", "".join(e["chunk"] for e in output))
+        self.assertIn("--resume", self.calls()[-1]["args"])
+
+    def test_10_restart_requires_external_stop_evidence(self):
+        previous = Session("prior", self.tmp.name, "resource", "synthetic-native", "unknown")
+        with self.assertRaises(ConnectorError):
+            self.cli.resume(previous, "new", confirmed=True, **self.lease())
+        new = self.cli.resume(previous, "new", confirmed=True, stop_verified=True, **self.lease())
+        self.assertIsNone(new.turn)  # Resume never replays a prompt or spawns a process.
+        self.assertEqual(previous.state, "unknown")
+
+    def test_11_terminal_lease_stale_fence_expiry_and_concurrent_send(self):
+        stale = self.lease()
+        self.authority.handle, self.authority.generation = "terminal", 2
+        with self.assertRaises(ConnectorError):
+            self.cli.send(self.session, "stale", "{}", **stale)
+        self.authority.valid = False
+        with self.assertRaises(ConnectorError):
+            self.send()
+        self.authority.valid = True
+
+        def send(_):
+            try:
+                return self.cli.send(self.session, "race", '{"mode":"stall"}', **self.lease())
+            except ConnectorError:
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            turns = [t for t in pool.map(send, range(2)) if t]
+        self.turns.extend(turns)
+        self.assertEqual(len(turns), 1)
+        # Lease turnover cannot remove the active turn's exclusion.
+        self.authority.generation += 1
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_11_other_connector_instance_cannot_bypass_resource_lock(self):
+        other = GrokConnector(self.gate, model="grok-test", command=self.cli.command)
+        session = other.start("s2", self.tmp.name, **self.lease())
+        self.send(mode="stall")
+        with self.assertRaises(ConnectorError):
+            other.send(session, "other", "{}", **self.lease())
+        with self.assertRaises(ConnectorError):
+            other.resume(self.session, "s3", confirmed=True, **self.lease())
+
+    def test_error_event_exit_nonzero_is_failure_and_stderr_is_not_exposed(self):
+        turn = self.send(mode="error")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "failed")
+        self.assertEqual(turn.process.returncode, 1)
+        self.assertEqual(events[-1]["data"]["kind"], "error")
+        self.assertEqual(events[-1]["data"]["payload"]["state"], "failed")
+        turn = self.send(mode="stderr")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertNotIn("synthetic-private-diagnostic", str(events))
+
+    def test_malformed_stream_and_native_id_mismatch_fail_closed(self):
+        for mode in ("invalid", "oversize", "mismatch"):
+            with self.subTest(mode=mode):
+                native = str(uuid.uuid4())
+                self.session.native_id, self.session.fresh = native, True
+                turn = self.send(mode=mode)
+                self.output(turn)
+                self.assertEqual(turn.state, "unknown")
+                self.session = self.cli.resume(self.session, "next-" + mode,
+                                               confirmed=True, **self.lease())
+
+    def test_no_usage_receipt_reports_null_not_zero(self):
+        turn = self.send(mode="no_usage")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual(usage, dict(input_tokens=None, output_tokens=None,
+                                     context_used=None, context_size=None))
+        done = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "done")
+        self.assertIsNone(done["cache_read_input_tokens"])
+        self.assertIsNone(done["cache_creation_input_tokens"])
+
+    def test_trust_folder_is_explicit_opt_in(self):
+        self.output(self.send())
+        self.assertNotIn("--trust", self.calls()[0]["args"])
+        cli = GrokConnector(self.gate, model="grok-test", command=self.cli.command,
+                            trust_folder=True)
+        session = cli.start("trusted", self.tmp.name, **self.lease())
+        turn = cli.send(session, "trusted-1", json.dumps({}), **self.lease())
+        self.turns.append(turn)
+        self.output(turn)
+        self.assertIn("--trust", self.calls()[-1]["args"])
+
+    def test_explicit_model_required_and_session_override(self):
+        with self.assertRaises(ValueError):
+            GrokConnector(self.gate)
+        with self.assertRaises(ValueError):
+            GrokConnector(self.gate, model="")
+        self.session.model = "grok-override"
+        self.output(self.send())
+        self.assertEqual(self.calls()[0]["args"][self.calls()[0]["args"].index("--model") + 1],
+                         "grok-override")
+
+    def test_20_missing_cli_is_unknown_without_retry(self):
+        self.cli.command = (str(Path(self.tmp.name, "does-not-exist")),)
+        turn = self.send()
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertTrue(turn.stopped)
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+
+@unittest.skipUnless(os.environ.get("ANPAI_REAL_GROK") == "1",
+                     "opt in: ANPAI_REAL_GROK=1 (2 calls)")
+class RealGrokTests(unittest.TestCase):
+    def test_20_real_stream_and_resume(self):
+        # Uses only the owner's existing login and HOME; never reads auth/config.
+        # Grok waits for folder trust in an untrusted checkout, so the real run uses the
+        # already-trusted home directory instead of a temp dir (and never passes --trust).
+        workdir = os.environ.get("ANPAI_REAL_GROK_WORKDIR") or str(Path.home())
+        gate = GrokLeaseGate(LeaseStatus())
+        cli = GrokConnector(gate, model=os.environ.get("ANPAI_REAL_GROK_MODEL", "grok-4.7"),
+                            turn_timeout=90, cancel_timeout=15)
+        lease = dict(lease_id="window", generation=1)
+        session = cli.start("real-test", workdir, **lease)
+        native = str(uuid.uuid4())
+        session.native_id, session.fresh = native, True
+        marker = "anpai-" + os.urandom(8).hex()
+        prompts = [f"Remember {marker}. Reply exactly: 中文🙂 {marker}. Do not use tools.",
+                   "What marker did I ask you to remember? Reply only the marker. Do not use tools."]
+        for index, prompt in enumerate(prompts):
+            turn = cli.send(session, f"real-{index}", prompt, **lease)
+            self.assertEqual(turn.wait(100), "succeeded")
+            events = list(turn.read(timeout=1))
+            text = "".join(e["data"]["chunk"] for e in events if e["type"] == "session.output")
+            self.assertIn(marker, text)
+            self.assertEqual(session.native_id, native)
+            usage = [e["data"]["payload"] for e in events
+                     if e["data"].get("kind") == "usage"]
+            self.assertEqual(len(usage), 1)
+            self.assertIsInstance(usage[0]["input_tokens"], int)
+            self.assertIsInstance(usage[0]["output_tokens"], int)
