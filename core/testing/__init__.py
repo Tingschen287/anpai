@@ -268,6 +268,10 @@ class TestMode:
             connector._anpai_test_wrapped = True
         for scenario in self.config['faults']:
             self.fault({'scenario': scenario})
+        if (self.state / 'effects.enabled').exists():
+            from .effect_probe import Effects
+            self.m3.effects = Effects(self.m3)
+            self.m3.effect_selftest = self.m3.effects.selftest()
         return self
 
     def start(self):

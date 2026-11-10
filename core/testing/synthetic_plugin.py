@@ -60,15 +60,25 @@ class Peer:
 
     def reload(self):
         self.cfg = json.loads((self.home / 'cmd.json').read_text())
+        for key, fd in (('stdout_text', 1), ('stderr_text', 2)):
+            if key in self.cfg:
+                raw = self.cfg[key].encode()
+                for chunk in ([raw[:len(raw)//2], raw[len(raw)//2:]] if self.cfg.get('split') else [raw]):
+                    os.write(fd, chunk)
         if self.seq != self.cfg.get('emit_seq', 0):
             self.seq = self.cfg['emit_seq']
             for item in self.cfg.get('emits', []):
                 self.emit(item)
         mode = self.cfg.get('mode')
+        if mode == 'sticky':
+            self.write(b''.join((json.dumps(dict(jsonrpc='2.0', id=2500+i, method='event.emit', params=dict(
+                source='S', sender_id='U', dedupe_key='sticky'+str(i), raw_text='粘包')), ensure_ascii=False)+'\n').encode()
+                for i in range(2)))
         if mode == 'crash':
             sys.exit(17)
         if mode == 'noread':
             self.reading = False
+            self.audit('noread')
         if mode in ('flood_out', 'flood_err'):
             self.flood = 1 if mode == 'flood_out' else 2
         if mode == 'oversize':
@@ -104,7 +114,7 @@ class Peer:
             sys.exit(0)
         elif method:
             if self.cfg.get('on_request') != 'hang':
-                self.send(dict(jsonrpc='2.0', id=rid, result={}))
+                self.send(dict(jsonrpc='2.0', id=rid, result={'accepted': True}))
         else:
             error = msg.get('error', {})
             result = msg.get('result', {})

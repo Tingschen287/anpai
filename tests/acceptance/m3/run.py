@@ -26,8 +26,20 @@ def main():
             item = results.setdefault(point, {'status': status, 'reasons': []})
             if rank[status] > rank[item['status']]:
                 item['status'] = status
+            if status == 'PASS' and item['status'] == 'FAIL':
+                return
+            if status == 'FAIL':
+                item['reasons'] = [r for r in item['reasons'] if r != '该编号全部自动断言通过']
+                for label in ('产品缺陷: ', '未实现入口: '):
+                    if label in reason:
+                        reason = reason[reason.index(label):]
+                        break
+                if not reason.startswith(('产品缺陷: ', '未实现入口: ', '驱动异常: ')):
+                    reason = '产品缺陷: ' + reason
+                if hasattr(test, 'params'):
+                    reason += ' [' + str(dict(test.params)) + ']'
             if reason not in item['reasons']:
-                item['reasons'].append(reason[:800])
+                item['reasons'].append(reason[:1200])
 
         def addSuccess(self, test):
             super().addSuccess(test)
@@ -48,7 +60,9 @@ def main():
         def addSubTest(self, test, subtest, err):
             super().addSubTest(test, subtest, err)
             if err:
-                self.record(subtest, 'FAIL', str(err[1]).splitlines()[0])
+                reason = (str(err[1]).splitlines()[0] if issubclass(err[0], AssertionError) else
+                          '驱动异常: ' + err[0].__name__ + '；详见本次 stderr')
+                self.record(subtest, 'FAIL', reason)
 
     import test_m3
     names = unittest.defaultTestLoader.getTestCaseNames(test_m3.M3Acceptance)
@@ -58,17 +72,25 @@ def main():
     counts = {s: sum(x['status'] == s for x in results.values()) for s in rank}
     payload = {'tests_run': outcome.testsRun, 'counts': counts, 'results': dict(sorted(results.items())),
                'window_parts': {'12': {'status': 'SKIP', 'reason': '与 19/20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md'}}}
+    payload['quota_evidence'] = getattr(test_m3.M3Acceptance, 'quota_evidence', [])
+    payload['recovery_evidence'] = getattr(test_m3.M3Acceptance, 'recovery_evidence', [])
+    for point, item in sorted(results.items()):
+        print(point + ' ' + item['status'] + ' ' + '；'.join(item['reasons']))
+    print(f"M3: {counts['PASS']} PASS / {counts['FAIL']} FAIL / {counts['SKIP']} SKIP")
     args.output.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
     if args.markdown:
         lines = ['# M3 默认验收记录', '', f"{counts['PASS']} PASS / {counts['FAIL']} FAIL / {counts['SKIP']} SKIP。退出码 {0 if outcome.wasSuccessful() else 1}。",
                  '', '仅用隔离服务、fake 与合成离线输入。无窗口、无真实凭据、无外部网络；未运行 swift test。',
-                 'H 开头的未实现入口是本验收驱动未完成；其他失败分别记录实际产品或控制入口缺口。部分断言通过不算整条通过。',
+                 'FAIL 只记录已复现产品缺陷或经核对缺失的产品入口；驱动异常必须修复后重跑。部分断言通过不算整条通过。',
                  '', '| 编号 | 结果 | 理由 |', '|---|---|---|']
         for point, item in payload['results'].items():
             reason = '；'.join(item['reasons']).replace('|', '\\|').replace('\n', ' ')
             lines.append(f"| {point} | {item['status']} | {reason} |")
         lines += ['', '12 的窗口环节单独 SKIP；19、20 SKIP。见 [OWNER-TRIAL.md](OWNER-TRIAL.md)。', '',
-                  Path(__file__).with_name('SCOPE.md').read_text()]
+                  Path(__file__).with_name('SCOPE.md').read_text(),
+                  Path(__file__).with_name('REVIEW-R2.md').read_text(),
+                  Path(__file__).with_name('FINDINGS.md').read_text(),
+                  Path(__file__).with_name('VERIFICATION.md').read_text()]
         args.markdown.write_text('\n'.join(lines))
     return 0 if outcome.wasSuccessful() else 1
 
