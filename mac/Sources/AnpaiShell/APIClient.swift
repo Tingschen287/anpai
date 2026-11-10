@@ -1,0 +1,155 @@
+import Foundation
+import Darwin
+
+public enum APIClientError: Error, Equatable {
+    case invalidEndpoint, insecureToken, invalidResponse, invalidRequest
+    case remote(status: Int, code: String), streamAlreadyRunning
+}
+
+public protocol APIEventSocket: Sendable {
+    func receive() async throws -> Data
+    func close()
+}
+public protocol APITransport: Sendable {
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse)
+    func socket(for request: URLRequest) async throws -> any APIEventSocket
+}
+
+/// No shared cookie jar, cache, proxy or redirects. Credentials stay on loopback.
+public final class APILocalTransport: NSObject, APITransport, URLSessionTaskDelegate, Sendable {
+    private let session: URLSession
+    public override init() {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil; config.httpShouldSetCookies = false
+        config.urlCache = nil; config.connectionProxyDictionary = [:]
+        session = URLSession(configuration: config)
+        super.init()
+    }
+    public func urlSession(_ session: URLSession, task: URLSessionTask,
+                           willPerformHTTPRedirection response: HTTPURLResponse,
+                           newRequest request: URLRequest,
+                           completionHandler: @escaping @Sendable (URLRequest?) -> Void) { completionHandler(nil) }
+    public func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await session.data(for: request, delegate: self)
+        guard let http = response as? HTTPURLResponse else { throw APIClientError.invalidResponse }
+        return (data, http)
+    }
+    public func socket(for request: URLRequest) async throws -> any APIEventSocket {
+        let task = session.webSocketTask(with: request)
+        task.delegate = self
+        task.resume()
+        return LocalSocket(task: task)
+    }
+    private struct LocalSocket: APIEventSocket {
+        let task: URLSessionWebSocketTask
+        func receive() async throws -> Data {
+            switch try await task.receive() {
+            case .data(let data): return data
+            case .string(let text): return Data(text.utf8)
+            @unknown default: throw APIClientError.invalidResponse
+            }
+        }
+        func close() { task.cancel(with: .goingAway, reason: nil) }
+    }
+}
+
+public struct APIClient: Sendable {
+    public enum Method: String, Sendable { case post = "POST", put = "PUT", patch = "PATCH" }
+    public enum StreamAuthentication: Sendable { case bearer, cookie }
+    private let baseURL: URL
+    private let tokenFile: URL
+    private let transport: any APITransport
+    public init(baseURL: URL, tokenFile: URL, transport: any APITransport = APILocalTransport()) throws {
+        guard baseURL.scheme == "http", baseURL.host == "127.0.0.1", baseURL.port != nil,
+              baseURL.user == nil, baseURL.query == nil,
+              baseURL.fragment == nil, ["", "/"].contains(baseURL.path) else { throw APIClientError.invalidEndpoint }
+        self.baseURL = baseURL; self.tokenFile = tokenFile; self.transport = transport
+    }
+    /// Validate the opened inode, not a path checked before opening it.
+    static func readToken(_ url: URL) throws -> String {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw APIClientError.insecureToken }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o7777 == 0o600, info.st_uid == getuid(),
+              info.st_size > 0, info.st_size <= 4096 else { throw APIClientError.insecureToken }
+        var bytes = [UInt8](repeating: 0, count: 4097)
+        let count = read(fd, &bytes, bytes.count)
+        guard count > 0, count <= 4096, var token = String(bytes: bytes.prefix(count), encoding: .utf8) else {
+            throw APIClientError.insecureToken
+        }
+        if token.hasSuffix("\n") { token.removeLast() }
+        guard !token.isEmpty, token.utf8.allSatisfy({ $0 > 32 && $0 < 127 }) else { throw APIClientError.insecureToken }
+        return token
+    }
+    private func request(_ path: [String], query: [String: String] = [:]) throws -> URLRequest {
+        guard !path.isEmpty, path.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("/") }) else {
+            throw APIClientError.invalidRequest
+        }
+        var url = baseURL
+        for component in path { url.appendPathComponent(component) }
+        var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)!
+        parts.queryItems = query.isEmpty ? nil : query.sorted { $0.key < $1.key }.map { URLQueryItem(name: $0.key, value: $0.value) }
+        var request = URLRequest(url: parts.url!)
+        request.timeoutInterval = 15
+        request.httpShouldHandleCookies = false
+        request.setValue("Bearer \(try Self.readToken(tokenFile))", forHTTPHeaderField: "Authorization")
+        return request
+    }
+    private struct Failure: Decodable { struct Detail: Decodable { let code: String }; let error: Detail }
+    private func send<T: Decodable>(_ request: URLRequest, as: T.Type) async throws -> (T, HTTPURLResponse) {
+        let (data, response) = try await transport.data(for: request)
+        guard (200..<300).contains(response.statusCode) else {
+            let code = (try? JSONDecoder().decode(Failure.self, from: data).error.code) ?? "INVALID_RESPONSE"
+            // Do not expose remote error.message, request body, proof, or credentials.
+            throw APIClientError.remote(status: response.statusCode, code: code)
+        }
+        return (try JSONDecoder().decode(T.self, from: data), response)
+    }
+    public func get<T: Decodable & Sendable>(_ path: [String], query: [String: String] = [:], as: T.Type) async throws -> T {
+        try await send(request(path, query: query), as: T.self).0
+    }
+    /// Caller retains the same key and body when retrying an unknown write result.
+    public func write<B: Encodable & Sendable, T: Decodable & Sendable>(
+        _ path: [String], method: Method = .post, body: B, key: String,
+        version: Int? = nil, lease: AnpaiAPI.LeaseHandle? = nil, as: T.Type
+    ) async throws -> T {
+        guard !key.isEmpty, !key.contains("\r"), !key.contains("\n"),
+              method == .post || (version ?? 0) > 0 else { throw APIClientError.invalidRequest }
+        var r = try request(path); r.httpMethod = method.rawValue
+        r.httpBody = try JSONEncoder().encode(body)
+        r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        r.setValue(key, forHTTPHeaderField: "Idempotency-Key")
+        if let version { r.setValue("\"\(version)\"", forHTTPHeaderField: "If-Match") }
+        if let lease {
+            r.setValue(lease.lease_id, forHTTPHeaderField: "X-Anpai-Lease")
+            r.setValue(String(lease.generation), forHTTPHeaderField: "X-Anpai-Fence")
+        }
+        return try await send(r, as: T.self).0
+    }
+    public func status() async throws -> AnpaiAPI.Status { try await get(["v1", "status"], as: AnpaiAPI.Status.self) }
+    public func snapshot() async throws -> AnpaiAPI.Snapshot { try await get(["v1", "snapshot"], as: AnpaiAPI.Snapshot.self) }
+    public func events(after cursor: AnpaiAPI.Cursor, limit: Int = 50) async throws -> AnpaiAPI.Page<AnpaiAPI.StreamEvent> {
+        try await get(["v1", "stream", "events"], query: ["epoch": cursor.epoch, "after": String(cursor.seq), "limit": String(limit)], as: AnpaiAPI.Page<AnpaiAPI.StreamEvent>.self)
+    }
+    public func subscribe(after cursor: AnpaiAPI.Cursor, authentication: StreamAuthentication = .bearer) async throws -> any APIEventSocket {
+        var r = try request(["v1", "stream"], query: ["epoch": cursor.epoch, "after": String(cursor.seq)])
+        if case .cookie = authentication {
+            struct Bootstrap: Decodable { let expires_in: Int }
+            var auth = try request(["v1", "auth", "browser"]); auth.httpMethod = "POST"
+            auth.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+            let (_, response) = try await send(auth, as: Bootstrap.self)
+            let headers = response.allHeaderFields.reduce(into: [String: String]()) { $0[String(describing: $1.key)] = String(describing: $1.value) }
+            guard let cookie = HTTPCookie.cookies(withResponseHeaderFields: headers, for: baseURL).first(where: {
+                $0.name == "anpai_browser" && $0.isHTTPOnly && $0.path == "/v1" && ($0.expiresDate ?? .distantPast) > Date()
+            }) else { throw APIClientError.invalidResponse }
+            r.setValue(nil, forHTTPHeaderField: "Authorization")
+            r.setValue("\(cookie.name)=\(cookie.value)", forHTTPHeaderField: "Cookie")
+            r.setValue(baseURL.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/")), forHTTPHeaderField: "Origin")
+        }
+        var parts = URLComponents(url: r.url!, resolvingAgainstBaseURL: false)!
+        parts.scheme = "ws"; r.url = parts.url
+        return try await transport.socket(for: r)
+    }
+}

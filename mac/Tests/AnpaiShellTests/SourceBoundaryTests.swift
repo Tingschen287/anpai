@@ -2,7 +2,7 @@ import Foundation
 import Testing
 
 /// Source-level guards for the boundaries the node contract fixes:
-/// no network from the shell itself, no credential reads outside the embedded
+/// network only through the M1 contract adapter, no credential reads outside the embedded
 /// 量 module, no direct access to project fact files.
 struct SourceBoundaryTests {
     private var sources: URL {
@@ -26,6 +26,7 @@ struct SourceBoundaryTests {
         let banned = ["URLSession", "NWConnection", "CFNetwork", "WebSocket",
                       "WKWebView", "http://", "https://", "anthropic.com", "claude.ai"]
         for file in try swiftFiles() {
+            if file.lastPathComponent == "APIClient.swift" { continue } // M1 loopback transport boundary.
             let text = try String(contentsOf: file, encoding: .utf8)
             for token in banned {
                 #expect(!text.contains(token), "\(file.lastPathComponent) 出现 \(token)")

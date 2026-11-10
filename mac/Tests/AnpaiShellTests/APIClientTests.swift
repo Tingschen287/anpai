@@ -1,0 +1,203 @@
+import Foundation
+import Testing
+@testable import AnpaiShell
+
+private let contractRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+private func fixture(_ name: String) throws -> Data {
+    try Data(contentsOf: contractRoot.appendingPathComponent("contracts/\(name).json"))
+}
+private func eventFixtures() throws -> [AnpaiAPI.StreamEvent] {
+    struct Fixtures: Decodable { let positive: [AnpaiAPI.StreamEvent] }
+    return try JSONDecoder().decode(Fixtures.self, from: fixture("ws.fixtures")).positive
+}
+private func tokenFile() throws -> URL {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data("fixture-only\n".utf8).write(to: url)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    return url
+}
+private struct Stop: Error {}
+private final class Applied: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Int] = []
+    func add(_ n: Int) { lock.lock(); defer { lock.unlock() }; values.append(n) }
+    var all: [Int] { lock.lock(); defer { lock.unlock() }; return values }
+}
+private actor FakeSocket: APIEventSocket {
+    var frames: [AnpaiAPI.StreamEvent]
+    init(_ frames: [AnpaiAPI.StreamEvent]) { self.frames = frames }
+    func receive() async throws -> Data {
+        guard !frames.isEmpty else { throw URLError(.networkConnectionLost) }
+        return try JSONEncoder().encode(frames.removeFirst())
+    }
+    nonisolated func close() {}
+}
+private actor ReplayTransport: APITransport {
+    let events: [AnpaiAPI.StreamEvent]
+    var requests: [URLRequest] = []
+    var connects = 0
+    var expired = false
+    init() throws { events = try eventFixtures() }
+    func data(for r: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(r)
+        let parts = URLComponents(url: r.url!, resolvingAgainstBaseURL: false)!
+        let q = Dictionary(uniqueKeysWithValues: (parts.queryItems ?? []).map { ($0.name, $0.value!) })
+        var status = 200
+        var object: Any
+        if r.url!.path == "/v1/snapshot" {
+            object = ["epoch": "fixture", "high_watermark": 0,
+                      "objects": ["bots": [], "sessions": [], "tasks": [], "decisions": []]] as [String: Any]
+        } else if q["epoch"] != "fixture" {
+            expired = true; status = 410
+            object = ["error": ["code": "CURSOR_EXPIRED", "message": "CURSOR_EXPIRED", "request_id": "mock"]]
+        } else {
+            let after = Int(q["after"]!)!
+            let range: Range<Int>
+            let next: Int?
+            switch (connects, after) {
+            case (0, 0): range = 0..<2; next = 2
+            case (0, _): range = 0..<0; next = nil
+            case (1, 2): range = 2..<4; next = 4
+            case (1, 4): range = 4..<5; next = nil
+            case (1, 5): range = 5..<6; next = nil
+            default: range = 0..<0; next = nil
+            }
+            let encoded = try JSONEncoder().encode(Array(events[range]))
+            object = ["items": try JSONSerialization.jsonObject(with: encoded), "next_after": next as Any? ?? NSNull()]
+        }
+        return (try JSONSerialization.data(withJSONObject: object), HTTPURLResponse(url: r.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+    func socket(for r: URLRequest) async throws -> any APIEventSocket {
+        requests.append(r); connects += 1
+        return FakeSocket(connects == 1 ? [events[1], events[4]] : [events[5], events[6], events[7]])
+    }
+}
+
+struct APIClientTests {
+    @Test func tokenRequiresPrivateRegularOwnedFile() throws {
+        let url = try tokenFile(); defer { try? FileManager.default.removeItem(at: url) }
+        #expect(try APIClient.readToken(url) == "fixture-only")
+        for mode in [0o644, 0o400, 0o700] {
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: url.path)
+            #expect(throws: APIClientError.insecureToken) { try APIClient.readToken(url) }
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        let link = url.appendingPathExtension("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: url)
+        defer { try? FileManager.default.removeItem(at: link) }
+        #expect(throws: APIClientError.insecureToken) { try APIClient.readToken(link) }
+        for text in ["", "x\r\nInjected: y", String(repeating: "x", count: 4097)] {
+            try Data(text.utf8).write(to: url)
+            #expect(throws: APIClientError.insecureToken) { try APIClient.readToken(url) }
+        }
+        for endpoint in ["https://127.0.0.1:80", "http://example.com:80", "http://user:secret@127.0.0.1:80", "http://127.0.0.1:80/?token=x"] {
+            #expect(throws: APIClientError.invalidEndpoint) { try APIClient(baseURL: URL(string: endpoint)!, tokenFile: url) }
+        }
+    }
+    @Test func allStreamTypesRoundTripAndRejectInvalidEnvelope() throws {
+        let events = try eventFixtures()
+        #expect(events.count == 11)
+        for event in events {
+            #expect(try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONEncoder().encode(event)) == event)
+        }
+        let raw = try JSONSerialization.jsonObject(with: fixture("ws.fixtures")) as! [String: Any]
+        for item in raw["negative"] as! [[String: Any]] {
+            #expect(throws: (any Error).self) { try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONSerialization.data(withJSONObject: item)) }
+        }
+        if case .turn(let turn) = events.last!.payload {
+            let usage = try JSONDecoder().decode(AnpaiAPI.Usage.self, from: JSONEncoder().encode(turn.payload))
+            #expect(usage.input_tokens == nil && usage.context_used == 161)
+        } else { Issue.record("missing turn identity") }
+    }
+    @Test func requiredNullsAndPlainTextSurviveCodable() throws {
+        let objects = try JSONSerialization.jsonObject(with: fixture("http.fixtures")) as! [[String: Any]]
+        func roundTrip<T: Codable>(_ path: String, _ type: T.Type) throws {
+            let object = objects.first { $0["path"] as? String == path && $0["method"] as? String == "get" }!["response"]!
+            let decoded = try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: object))
+            let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded))
+            #expect(NSDictionary(dictionary: object as! [String: Any]).isEqual(to: encoded as! [String: Any]))
+        }
+        try roundTrip("/v1/status", AnpaiAPI.Status.self)
+        try roundTrip("/v1/snapshot", AnpaiAPI.Snapshot.self)
+        try roundTrip("/v1/sessions/{id}/lease", AnpaiAPI.LeaseView.self)
+        try roundTrip("/v1/bots", AnpaiAPI.Page<AnpaiAPI.Bot>.self)
+        try roundTrip("/v1/sessions", AnpaiAPI.Page<AnpaiAPI.Session>.self)
+        try roundTrip("/v1/decisions", AnpaiAPI.Page<AnpaiAPI.Decision>.self)
+    }
+    @Test func gapDuplicateDisconnectAndExpiredCursor() async throws {
+        for epoch in ["fixture", "old-backup"] {
+            let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+            let transport = try ReplayTransport()
+            let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+            let stream = APIStream(client: client, restoredCursor: .init(epoch: epoch, seq: 0))
+            let applied = Applied()
+            do {
+                try await stream.run(retryDelay: .zero) { update, cursor in
+                    if cursor.seq == 8 { throw Stop() }
+                    if case .event = update { applied.add(cursor.seq) }
+                }
+                Issue.record("stream should stop on application error")
+            } catch is Stop {}
+            #expect(applied.all == Array(1...7))
+            #expect(await stream.cursor == .init(epoch: "fixture", seq: 7))
+            #expect(await transport.connects == 2)
+            #expect(await transport.expired == (epoch != "fixture"))
+            let requests = await transport.requests
+            #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-only" })
+            #expect(requests.filter { $0.url!.scheme == "ws" }.last!.url!.query!.contains("after=6"))
+        }
+    }
+    @Test func mockHTTPModelsWritesCookieAndPlainText() async throws {
+        let process = Process(); let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [ProcessInfo.processInfo.environment["ANPAI_CONTRACT_PYTHON"] ?? "python3.12", "-u", "-c",
+            "from contracts.mock_service import Handler, ThreadingHTTPServer; s=ThreadingHTTPServer(('127.0.0.1',0),Handler); print(s.server_port,flush=True); s.serve_forever()"]
+        process.currentDirectoryURL = contractRoot; process.standardOutput = output
+        try process.run(); defer { process.terminate(); process.waitUntilExit() }
+        let portText = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let port = try #require(Int(portText))
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        let recorder = CookieRecorder()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:\(port)")!, tokenFile: token, transport: recorder)
+        #expect(try await client.status().contract_version == "1.0.0-draft.1")
+        #expect(try await client.snapshot().epoch == "fixture")
+        #expect(try await client.get(["v1", "bots"], as: AnpaiAPI.Page<AnpaiAPI.Bot>.self).items.count > 0)
+        #expect(try await client.get(["v1", "sessions"], as: AnpaiAPI.Page<AnpaiAPI.Session>.self).items.count > 0)
+        #expect(try await client.get(["v1", "decisions"], as: AnpaiAPI.Page<AnpaiAPI.Decision>.self).items.count > 0)
+        let page = try await client.events(after: .init(epoch: "fixture", seq: 0), limit: 2)
+        #expect(page.items.map(\.seq) == [1, 2] && page.next_after == 2)
+        let security = try JSONSerialization.jsonObject(with: fixture("security.fixtures"))
+        let text = "中文🙂\n<script>evil()</script><img src='https://invalid.test/a'>javascript:evil()\n\(security)"
+        let body = AnpaiAPI.ContentInput(text: text, media_type: "text/plain")
+        let ref = try await client.write(["v1", "content"], body: body, key: "upload", as: AnpaiAPI.Ref.self)
+        #expect(try await client.write(["v1", "content"], body: body, key: "upload", as: AnpaiAPI.Ref.self) == ref)
+        #expect(try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self).text == text)
+        let lease = try await client.write(["v1", "sessions", "fixture", "lease", "acquire"], body: AnpaiAPI.LeaseRequest(holder: "window"), key: "lease", as: AnpaiAPI.LeaseView.self)
+        let message = AnpaiAPI.MessageInput(mid: "swift-mid", thread: "swift-thread", to: "fixture", kind: "notice", body_ref: ref)
+        let receipt = try await client.write(["v1", "sessions", "fixture", "messages"], body: message, key: "send", lease: .init(lease_id: lease.lease_id!, generation: lease.generation), as: AnpaiAPI.SessionSendReceipt.self)
+        #expect(receipt.turn.state == "running")
+        #expect(try await client.get(["v1", "sessions", "fixture", "messages"], as: AnpaiAPI.Page<AnpaiAPI.SessionMessage>.self).items.count == 1)
+        do {
+            _ = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: "changed", media_type: "text/plain"), key: "upload", as: AnpaiAPI.Ref.self)
+            Issue.record("same key with changed content must conflict")
+        } catch let error as APIClientError { #expect(error == .remote(status: 409, code: "IDEMPOTENCY_CONFLICT")) }
+        _ = try await client.subscribe(after: .init(epoch: "fixture", seq: 2), authentication: .cookie)
+        let ws = try #require(await recorder.websocket)
+        #expect(ws.value(forHTTPHeaderField: "Authorization") == nil)
+        #expect(ws.value(forHTTPHeaderField: "Cookie") == "anpai_browser=fixture-ws-only")
+        #expect(ws.url!.scheme == "ws" && !ws.url!.absoluteString.contains("fixture-ws-only"))
+        #expect(try await client.status().service.isEmpty == false) // HTTP still uses bearer after cookie bootstrap.
+    }
+}
+private actor CookieRecorder: APITransport {
+    let real = APILocalTransport()
+    var websocket: URLRequest?
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await real.data(for: request)
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket {
+        websocket = request
+        return FakeSocket([])
+    }
+}
