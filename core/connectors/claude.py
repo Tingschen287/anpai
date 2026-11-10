@@ -1,0 +1,345 @@
+"""Claude print-mode adapter; no authentication/configuration file access."""
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import errno
+import json
+import os
+from pathlib import Path
+import queue
+import selectors
+import signal
+import subprocess
+import threading
+import time
+from typing import Protocol
+
+
+class ConnectorError(RuntimeError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class LeaseGate:
+    """One instance per service, shared with ALL managed terminal/CLI writers.
+
+    status(session_id, lease_id=..., generation=...) is Store.lease_status.
+    The service must hold lock for lease mutations as well as dispatch.
+    """
+    def __init__(self, status):
+        self.status = status
+        self.lock = threading.RLock()
+        self.turns = {}
+        self.native_resources = {}
+
+    @contextmanager
+    def hold(self, session_id, lease_id, generation):
+        with self.lock:
+            if not lease_id or type(generation) is not int or generation < 1:
+                raise ConnectorError("CONFLICT")
+            status = self.status(session_id, lease_id=lease_id, generation=generation)
+            if not status["can_write"]:
+                raise ConnectorError("CONFLICT")
+            yield status["resource_id"]
+
+    def bind(self, native_id, resource):
+        key = ("claude", native_id)
+        if self.native_resources.setdefault(key, resource) != resource:
+            raise ConnectorError("CONFLICT")
+
+
+@dataclass
+class Session:
+    id: str
+    workdir: str
+    resource_id: str
+    native_id: str | None = None
+    state: str = "idle"
+    turn: "Turn | None" = None
+
+
+@dataclass
+class Turn:
+    id: str
+    session: Session
+    state: str = "running"
+    process: subprocess.Popen | None = None
+    stopped: bool = False
+    offset: int = 0
+    cancel_at: float | None = None
+    result_seen: bool = False
+    drained: threading.Event = field(default_factory=threading.Event)
+    events: queue.Queue = field(default_factory=queue.Queue)
+
+    def read(self, timeout=None):
+        """One consumer; yields {type,data}. Service adds durable epoch/seq."""
+        while True:
+            event = self.events.get(timeout=timeout)
+            if event is None:
+                return
+            yield event
+
+    def wait(self, timeout=None):
+        if not self.drained.wait(timeout):
+            raise TimeoutError("turn still draining")
+        return self.state
+
+
+class Connector(Protocol):
+    def start(self, session_id, workdir, *, lease_id, generation) -> Session: ...
+    def send(self, session, turn_id, text, *, lease_id, generation) -> Turn: ...
+    def interrupt(self, session, *, lease_id, generation) -> Turn: ...
+    def resume(self, previous, session_id, *, lease_id, generation,
+               confirmed=False, stop_verified=False) -> Session: ...
+
+
+class ClaudeConnector:
+    capabilities = dict(resume=True, stream_json=True, interrupt=True,
+                        json_schema=None, sandbox="unknown",
+                        native_resume_exclusive=False, plan_mode_read_only=None,
+                        service_lease_required=True)
+
+    def __init__(self, gate, *, command=("claude",), model=None,
+                 turn_timeout=300, cancel_timeout=10):
+        if turn_timeout <= 0 or cancel_timeout <= 0 or not command:
+            raise ValueError("positive timeouts and command required")
+        self.gate, self.command, self.model = gate, tuple(command), model
+        self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+
+    def start(self, session_id, workdir, *, lease_id, generation):
+        with self.gate.hold(session_id, lease_id, generation) as resource:
+            if not session_id or not Path(workdir).is_dir():
+                raise ValueError("session id and existing workdir required")
+            return Session(session_id, str(Path(workdir).resolve()), resource)
+
+    def _check(self, session, resource):
+        if session.resource_id != resource:
+            raise ConnectorError("CONFLICT")
+        if session.native_id:
+            self.gate.bind(session.native_id, resource)
+
+    def send(self, session, turn_id, text, *, lease_id, generation):
+        if not turn_id or not isinstance(text, str) or not text:
+            raise ValueError("turn id and nonempty text required")
+        prompt = text.encode("utf-8")
+        with self.gate.hold(session.id, lease_id, generation) as resource:
+            self._check(session, resource)
+            old = self.gate.turns.get(resource)
+            if (session.state != "idle" or
+                    (old and (not old.drained.is_set() or old.state == "unknown"))):
+                raise ConnectorError("TURN_STOP_UNCONFIRMED")
+            if old and old.id == turn_id:
+                raise ConnectorError("CONFLICT")
+            turn = Turn(turn_id, session)
+            self.gate.turns[resource] = session.turn = turn
+            session.state = "busy"
+            argv = [*self.command, "-p", "--output-format", "stream-json",
+                    "--verbose", "--include-partial-messages"]
+            if self.model:
+                argv += ["--model", self.model]
+            if session.native_id:
+                argv += ["--resume", session.native_id]
+            env = os.environ.copy()
+            env["ANPAI_SESSION"] = session.id
+            # Prompts use stdin, never shell interpolation or process arguments.
+            try:
+                turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
+                                                stdin=subprocess.PIPE,
+                                                stdout=subprocess.PIPE,
+                                                stderr=subprocess.PIPE,
+                                                start_new_session=True)
+            except OSError:
+                self._unknown(turn, "spawn_failed")
+                turn.stopped = True
+                turn.drained.set()
+                turn.events.put(None)
+                return turn
+            threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
+            return turn
+
+    def interrupt(self, session, *, lease_id, generation):
+        with self.gate.hold(session.id, lease_id, generation) as resource:
+            self._check(session, resource)
+            turn = session.turn
+            if not turn or turn.state not in ("running", "cancel_pending"):
+                raise ConnectorError("CONFLICT")
+            if turn.cancel_at is None:
+                turn.cancel_at = time.monotonic()
+                turn.state = "cancel_pending"
+                try:
+                    os.killpg(turn.process.pid, signal.SIGINT)
+                except ProcessLookupError:
+                    pass  # EOF without a final error result becomes unknown.
+            return turn
+
+    def resume(self, previous, session_id, *, lease_id, generation,
+               confirmed=False, stop_verified=False):
+        # confirmed is a trusted service decision AFTER consuming human proof.
+        with self.gate.hold(session_id, lease_id, generation) as resource:
+            self._check(previous, resource)
+            if (not confirmed or session_id == previous.id or not previous.native_id):
+                raise ConnectorError("CONFLICT")
+            old = self.gate.turns.get(resource)
+            if old:
+                if not old.drained.is_set() or not old.stopped:
+                    raise ConnectorError("TURN_STOP_UNCONFIRMED")
+            elif not stop_verified:
+                # Recovery after service restart requires external stop evidence.
+                raise ConnectorError("TURN_STOP_UNCONFIRMED")
+            self.gate.turns.pop(resource, None)
+            if previous.state != "unknown":
+                previous.state = "ended"
+            return Session(session_id, previous.workdir, resource, previous.native_id)
+
+    def _emit(self, turn, kind, payload):
+        late = turn.cancel_at is not None or turn.state not in ("running", "cancel_pending")
+        data = dict(session_id=turn.session.id, turn_id=turn.id, late=late)
+        if kind == "text":
+            if not payload:
+                return
+            data.update(chunk=payload, offset=turn.offset)
+            turn.offset += len(payload.encode("utf-8"))
+            event_type = "session.output"
+        else:
+            data.update(kind=kind, payload=payload)
+            event_type = "session.turn_event"
+        turn.events.put(dict(type=event_type, data=data))
+
+    def _unknown(self, turn, reason):
+        if turn.state != "unknown":
+            self._emit(turn, "error", dict(code=reason, state="unknown"))
+            turn.state = turn.session.state = "unknown"
+
+    def _map(self, turn, raw, streamed):
+        native = raw.get("session_id")
+        if native:
+            if not isinstance(native, str):
+                raise ValueError("invalid native id")
+            if turn.session.native_id and native != turn.session.native_id:
+                raise ValueError("native id changed")
+            self.gate.bind(native, turn.session.resource_id)
+            turn.session.native_id = native
+        kind = raw.get("type")
+        if kind == "stream_event":
+            event = raw.get("event", {})
+            if event.get("type") == "message_start":
+                streamed.clear()
+            if event.get("type") == "content_block_delta":
+                delta = event.get("delta", {})
+                if delta.get("type") == "text_delta":
+                    streamed.add(event.get("index", 0))
+                    self._emit(turn, "text", delta["text"])
+        elif kind in ("assistant", "user"):
+            content = raw.get("message", {}).get("content", [])
+            for index, block in enumerate(content if isinstance(content, list) else []):
+                if block.get("type") == "text" and kind == "assistant" and index not in streamed:
+                    self._emit(turn, "text", block["text"])
+                elif block.get("type") in ("tool_use", "tool_result"):
+                    self._emit(turn, "tool_call" if block["type"] == "tool_use" else "tool_result", block)
+            if kind == "assistant":
+                streamed.clear()
+        elif kind == "result":
+            if not turn.session.native_id:
+                raise ValueError("result without native session id")
+            usage = raw.get("usage") or {}
+            for name in ("input_tokens", "output_tokens"):
+                value = usage.get(name)
+                if value is not None and (type(value) is not int or value < 0):
+                    raise ValueError("invalid usage")
+            self._emit(turn, "usage", dict(input_tokens=usage.get("input_tokens"),
+                                         output_tokens=usage.get("output_tokens"),
+                                         context_used=None, context_size=None))
+            error = raw.get("is_error")
+            if type(error) is not bool:
+                raise ValueError("result missing is_error")
+            state = ("interrupted" if error else "unknown") if turn.cancel_at else (
+                "failed" if error else "succeeded")
+            if turn.result_seen or turn.state == "unknown":
+                state = turn.state  # Late results cannot revise the first outcome.
+            self._emit(turn, "done" if state == "succeeded" else "error",
+                       dict(state=state, subtype=raw.get("subtype"),
+                            permission_denials=raw.get("permission_denials", [])))
+            if not turn.result_seen and turn.state != "unknown":
+                turn.state = state
+            turn.result_seen = True
+
+    @staticmethod
+    def _kill(turn):
+        try:
+            os.killpg(turn.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    @staticmethod
+    def _stopped(turn):
+        try:
+            os.killpg(turn.process.pid, 0)
+        except OSError as error:
+            return error.errno == errno.ESRCH
+        return False
+
+    def _run(self, turn, prompt):
+        proc, pending, streamed = turn.process, bytearray(), set()
+        started = time.monotonic()
+        failure = None
+        try:
+            with selectors.DefaultSelector() as selector:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    os.set_blocking(stream.fileno(), False)
+                    selector.register(stream, selectors.EVENT_WRITE if stream is proc.stdin else selectors.EVENT_READ)
+                sent = 0
+                while selector.get_map() or proc.poll() is None:
+                    now = time.monotonic()
+                    if now - started > self.turn_timeout or (
+                            turn.cancel_at is not None and now - turn.cancel_at > self.cancel_timeout):
+                        failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
+                        break
+                    for key, _ in selector.select(.05):
+                        stream = key.fileobj
+                        if stream is proc.stdin:
+                            try:
+                                sent += os.write(stream.fileno(), prompt[sent:sent + 65536])
+                            except BrokenPipeError:
+                                sent = len(prompt)
+                            if sent == len(prompt):
+                                selector.unregister(stream)
+                                stream.close()
+                            continue
+                        chunk = os.read(stream.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(stream)
+                            continue
+                        if stream is proc.stderr:
+                            continue  # Drain but never log raw diagnostics/credentials.
+                        pending.extend(chunk)
+                        while b"\n" in pending:
+                            line, _, rest = pending.partition(b"\n")
+                            pending = bytearray(rest)
+                            if len(line) > 1024 * 1024:
+                                raise ValueError("oversize record")
+                            if line.strip():
+                                with self.gate.lock:
+                                    self._map(turn, json.loads(line), streamed)
+                        if len(pending) > 1024 * 1024:
+                            raise ValueError("oversize record")
+                if pending.strip() and not failure:
+                    with self.gate.lock:
+                        self._map(turn, json.loads(pending), streamed)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConnectorError):
+            failure = "invalid_stream"
+        finally:
+            # A receipt does not release the resource while the process can write.
+            self._kill(turn)
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+            with self.gate.lock:
+                turn.stopped = self._stopped(turn)
+                if failure or not turn.result_seen or not turn.stopped:
+                    self._unknown(turn, failure or "missing_result")
+                elif turn.state == "unknown":
+                    turn.session.state = "unknown"
+                else:
+                    turn.session.state = "idle"
+                turn.drained.set()
+                turn.events.put(None)
