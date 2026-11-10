@@ -97,7 +97,7 @@ struct APIClientTests {
     }
     @Test func allStreamTypesRoundTripAndRejectInvalidEnvelope() throws {
         let events = try eventFixtures()
-        #expect(events.count == 11)
+        #expect(events.count == 12)
         for event in events {
             #expect(try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONEncoder().encode(event)) == event)
         }
@@ -105,7 +105,7 @@ struct APIClientTests {
         for item in raw["negative"] as! [[String: Any]] {
             #expect(throws: (any Error).self) { try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONSerialization.data(withJSONObject: item)) }
         }
-        if case .turn(let turn) = events.last!.payload {
+        if let item = events.first(where: { if case .turn = $0.payload { true } else { false } }), case .turn(let turn) = item.payload {
             let usage = try JSONDecoder().decode(AnpaiAPI.Usage.self, from: JSONEncoder().encode(turn.payload))
             #expect(usage.input_tokens == nil && usage.context_used == 161)
         } else { Issue.record("missing turn identity") }

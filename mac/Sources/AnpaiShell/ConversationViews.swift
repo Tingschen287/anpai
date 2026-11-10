@@ -65,6 +65,7 @@ struct ConversationList: View {
     let state: ShellState
     let model: ConversationModel
     @Binding var decisionsShown: Bool
+    @Binding var eventsShown: Bool
     @State private var adding = false
     @State private var search = ""
     @Environment(\.colorScheme) private var scheme
@@ -79,23 +80,23 @@ struct ConversationList: View {
             }.frame(height: Metrics.header).padding(.horizontal, Space.xs)
             ScrollView { VStack(spacing: Space.xxs) {
                 if model.bots.isEmpty {
-                    Button { decisionsShown = false; state.select(leadID: "main") } label: {
-                        ListRow(title: store.snapshot?.project.displayName ?? "安排", selected: !decisionsShown) {
+                    Button { decisionsShown = false; eventsShown = false; state.select(leadID: "main") } label: {
+                        ListRow(title: store.snapshot?.project.displayName ?? "安排", selected: !decisionsShown && !eventsShown) {
                             BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
                         }
                     }.buttonStyle(.plain).accessibilityIdentifier("lead-main")
                 } else {
                     ForEach(model.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }, id: \.id) { bot in
                         Button {
-                            decisionsShown = false; state.select(leadID: bot.id); model.selectBot(bot.id)
+                            decisionsShown = false; eventsShown = false; state.select(leadID: bot.id); model.selectBot(bot.id)
                         } label: {
-                            ListRow(title: DisplayText.clean(bot.name), selected: !decisionsShown && model.selectedBotID == bot.id) {
+                            ListRow(title: DisplayText.clean(bot.name), selected: !decisionsShown && !eventsShown && model.selectedBotID == bot.id) {
                                 BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
                             }
                         }.buttonStyle(.plain).accessibilityIdentifier("lead-\(bot.id)")
                     }
                 }
-                Button { decisionsShown = true } label: {
+                Button { decisionsShown = true; eventsShown = false; model.focusedDecisionID = nil } label: {
                     ListRow(title: "要你定", selected: decisionsShown) {
                         ZStack {
                             RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
@@ -103,6 +104,16 @@ struct ConversationList: View {
                         }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                     }
                 }.buttonStyle(.plain).accessibilityIdentifier("decisions")
+                Button {
+                    state.select(section: .conversation); decisionsShown = false; eventsShown = true
+                } label: {
+                    ListRow(title: "事件", selected: eventsShown) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
+                            Image(systemName: "tray.full").font(.system(size: Metrics.headerSymbol, weight: .medium)).foregroundStyle(colors.ink)
+                        }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    }
+                }.buttonStyle(.plain).accessibilityIdentifier("event-section")
             }}
             Spacer()
         }
@@ -245,6 +256,7 @@ struct DecisionsView: View {
     @State private var chosen: [String: String] = [:]
     @State private var confirmation: AnpaiAPI.Decision?
     var body: some View {
+        ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Space.m) {
                 if model.connection != "已连接" { Text(model.connection).foregroundStyle(.red) }
@@ -281,14 +293,20 @@ struct DecisionsView: View {
                         }
                     }.padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+                        .id(decision.id)
                 }
             }.padding(Space.m)
+        }
+        .onAppear { if let id = model.focusedDecisionID { proxy.scrollTo(id, anchor: .top) } }
+        .onChange(of: model.decisions) { _, _ in
+            if let id = model.focusedDecisionID { proxy.scrollTo(id, anchor: .top) }
         }
         .confirmationDialog("确认提交所选答复？", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
             if let decision = confirmation, let option = chosen[decision.id] {
                 Button("确认答复") { Task { await model.answer(decision, option: option) }; confirmation = nil }
                     .accessibilityIdentifier("decision-confirm")
             }
+        }
         }
     }
 }

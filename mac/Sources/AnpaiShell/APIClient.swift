@@ -137,6 +137,9 @@ public struct APIClient: Sendable {
     }
     public func status() async throws -> AnpaiAPI.Status { try await get(["v1", "status"], as: AnpaiAPI.Status.self) }
     public func snapshot() async throws -> AnpaiAPI.Snapshot { try await get(["v1", "snapshot"], as: AnpaiAPI.Snapshot.self) }
+    public func actionInvocations(eventID: String, after: Int = 0, limit: Int = 100) async throws -> AnpaiAPI.Page<AnpaiAPI.Action> {
+        try await get(["v1", "action-invocations"], query: ["event_id": eventID, "after": String(after), "limit": String(limit)], as: AnpaiAPI.Page<AnpaiAPI.Action>.self)
+    }
     public func events(after cursor: AnpaiAPI.Cursor, limit: Int = 50) async throws -> AnpaiAPI.Page<AnpaiAPI.StreamEvent> {
         try await get(["v1", "stream", "events"], query: ["epoch": cursor.epoch, "after": String(cursor.seq), "limit": String(limit)], as: AnpaiAPI.Page<AnpaiAPI.StreamEvent>.self)
     }

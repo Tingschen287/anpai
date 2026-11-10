@@ -62,6 +62,13 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | `work-task-<id>`、`work-card-<id>` | 活列表项、看板卡片 |
 | `work-handoff-<run id>-<sha256>`、`work-review-<review id>-notes`、`work-evidence-<sha256>` | 打开交回、验收记录和证据 |
 | `work-content-close` | 关闭内容窗口 |
+| `event-section`、`event-title`、`event-list`、`event-empty` | 进入事件、标题、列表及空状态 |
+| `event-<id>`、`event-<id>-source`、`event-<id>-sender`、`event-<id>-summary`、`event-<id>-time`、`event-<id>-status` | 事件行、来源、发送者、摘要、时间、处理状态 |
+| `event-detail-<id>`、`event-detail-<id>-origin`、`event-detail-<id>-destination` | 事件详情、来源与去向分组 |
+| `event-detail-<id>-source`、`event-detail-<id>-sender`、`event-detail-<id>-summary`、`event-detail-<id>-time`、`event-detail-<id>-status`、`event-detail-<id>-reason`、`event-detail-<id>-raw`、`event-detail-<id>-route` | 详情里的来源、发送者、摘要、时间、状态、原因、原文和去向 |
+| `event-<id>-link-<n>-bot`、`event-<id>-link-<n>-session`、`event-<id>-link-<n>-message` | 第 n 个关联的 bot、会话与消息 |
+| `event-action-<id>-name`、`event-action-<id>-target`、`event-action-<id>-status`、`event-action-<id>-draft`、`event-action-<id>-error` | 动作名称、目标、状态、只读草稿及读取失败 |
+| `event-decision-<id>`、`event-loading`、`event-raw-error`、`event-actions-error` | 进入对应决定、加载状态及读取失败 |
 
 ## 覆盖边界
 

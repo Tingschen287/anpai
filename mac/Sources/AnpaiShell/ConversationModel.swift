@@ -45,6 +45,7 @@ final class ConversationModel {
     }
     let client: APIClient
     let work: WorkModel
+    let events: EventModel
     private let proof: any HumanProofProviding
     private let mailbox = StreamMailbox()
     private struct HeldLease {
@@ -69,6 +70,7 @@ final class ConversationModel {
     var bots: [AnpaiAPI.Bot] = []
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
+    var focusedDecisionID: String?
     var selectedBotID: String?
     var selectedSessionID: String?
     var history: [History] = []
@@ -96,6 +98,7 @@ final class ConversationModel {
     }
     init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init) {
         self.client = client; self.proof = proof; self.now = now; self.work = WorkModel(client: client)
+        self.events = EventModel(client: client)
     }
     private func rejected(_ error: APIClientError) -> Bool {
         if case .remote(let status, _) = error { return (400..<500).contains(status) || status == 501 }
@@ -160,6 +163,7 @@ final class ConversationModel {
             work.bots = bots
             sessions = snapshot.objects.sessions
             decisions = snapshot.objects.decisions
+            events.replace(snapshot.objects.events ?? [])
             if !bots.contains(where: { $0.id == selectedBotID }) { selectedBotID = bots.first?.id }
             if !sessions.contains(where: { $0.id == selectedSessionID && $0.bot_id == selectedBotID }) {
                 selectBot(selectedBotID)
@@ -185,7 +189,9 @@ final class ConversationModel {
                 poll(event.session_id, event.turn_id)
             case .task(let task): work.update(task)
             case .run(let run): work.update(run)
-            case .decisionCreated(let decision), .decisionAnswered(let decision): upsert(decision)
+            case .event(let event): events.update(event)
+            case .decisionCreated(let decision), .decisionAnswered(let decision):
+                upsert(decision); events.decisionChanged(decision)
             default: break
             }
         }
