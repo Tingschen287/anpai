@@ -36,7 +36,8 @@ class Connector:
 
     start/resume run inside the ledger transaction: return promptly, never call Turn there.
     send/interrupt run after commit, must not block, and report through the Turn from any
-    thread; an exception they raise makes the turn unknown.
+    thread; an exception they raise makes the turn unknown. A CLI child gets
+    turn.environment(): service address, token file and the session's ANPAI_SESSION.
     """
     version = None
     capabilities = {}
@@ -169,6 +170,9 @@ class Turn:
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
         self.lock = threading.Lock()
 
+    def environment(self):
+        return self.backend.environment(self.session['id'])
+
     def writable(self):
         """Check right before writing to the CLI: still running under a valid lease."""
         store = self.backend.store
@@ -248,7 +252,8 @@ class Turn:
             ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'])
             store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],
                                        'from': self.session['bot_id'], 'to': self.message['from'],
-                                       'kind': 'handoff', 'trust': self.trust, 'hop': 0, 'body_ref': ref})
+                                       'kind': 'handoff', 'trust': self.trust, 'hop': 0, 'body_ref': ref},
+                                 turn_id=self.id)
         if store.get_session(sid)['state'] == 'busy':
             set_state(store, sid, 'unknown' if state == 'unknown' else 'idle')
         self.closed, self.reply = True, []
@@ -298,10 +303,17 @@ def create_session(backend, params, query, body, headers):
             raise APIError(409, 'CONFLICT') from None
         store.create_session(sid, bot['id'], executor['cli'], 'human', body['workdir'],
                              bot_version=bot['version'], cli_session_id=native)
+        issue_identity(backend, sid, bot)
         store.register_input_resource(resource, executor['cli'], native)
         store.link_session_resource(sid, resource)
         return 201, set_state(store, sid, 'idle')
     return backend.once('post_sessions', params, headers, body, run)[:2]
+
+
+def issue_identity(backend, sid, bot):
+    """The session's ANPAI_SESSION; its rights follow the bot version's trust. A rolled-back
+    session never authenticates: the value resolves only to sessions in the ledger."""
+    backend.identities.issue(sid, bot['id'], 'owner' if bot['definition'].get('trust') == 'owner' else 'external')
 
 
 def send(backend, params, query, body, headers):
@@ -317,8 +329,9 @@ def send(backend, params, query, body, headers):
             raise APIError(400, 'INVALID_REQUEST')
         message = {**body, 'from': principal, 'trust': 'owner', 'hop': 0}
         accepted['text'] = load_text(backend, body['body_ref'])
-        store.append_message(sid, message)
-        turn = store.create_turn(uuid.uuid4().hex, sid)
+        turn_id = uuid.uuid4().hex
+        store.append_message(sid, message, turn_id=turn_id)
+        turn = store.create_turn(turn_id, sid)
         accepted['turn'] = live(backend)[turn['id']] = Turn(backend, set_state(store, sid, 'busy'), turn['id'],
                                                             handle, message)
         return 201, {'message': message, 'turn': turn}
@@ -334,7 +347,8 @@ def history(backend, params, query, body, headers):
     after, limit = page_args(query)
     page = backend.store.list_messages(params['id'], after=after, limit=limit)
     return 200, {'items': [{'seq': r['seq'], 'session_id': r['session_id'], 'created_at': r['created_at'],
-                            'message': {key: r[key] for key in FIELDS}} for r in page['items']],
+                            'message': {key: r[key] for key in FIELDS},
+                            **({'turn_id': r['turn_id']} if r['turn_id'] else {})} for r in page['items']],
                  'next_after': page['next_after']}
 
 
@@ -396,6 +410,7 @@ def resume(backend, params, query, body, headers):
             raise APIError(409, 'CONFLICT') from None
         store.create_session(sid, old['bot_id'], old['cli'], 'human', old['workdir'],
                              bot_version=old['bot_version'], cli_session_id=old['cli_session_id'])
+        issue_identity(backend, sid, store.get_bot(old['bot_id']))
         store.link_session_resource(sid, resource)
         return 201, set_state(store, sid, 'idle')
     return backend.once('post_session_resume', params, headers, body, run)[:2]

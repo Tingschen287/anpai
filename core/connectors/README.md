@@ -1,6 +1,18 @@
-# Claude Code 连接器（M1 B3）
+# Claude Code 连接器（M1 B3，I1 接线）
 
-本分支尚无 B1 Connector 接口；`claude.Connector` 是待 B1 对齐的同步 Protocol。
+`service.ClaudeCode` 把下面的 `ClaudeConnector` 接到 `core.backend` 的 Connector 接口，
+`python3.12 -m core.api` 默认以 `claude-code` 注册。账本、轮次、租约和状态都归后端，
+适配层只翻译：连接器事件转 `Turn.output/event`，终态转 `Turn.finish/stopped`。
+
+- 会话 workdir 相对服务的 `--workspace`，必须是其中已有目录，否则建会话 409。
+- 建会话时服务先定 native id；第一轮用 `--session-id <id>` 让 Claude 建会话，之后 `--resume <id>`。
+  执行器的 model、effort（low…max）按会话传。
+- 子进程环境来自 `turn.environment()`：`ANPAI_SESSION`（服务签发）、`ANPAI_BASE_URL`、
+  `ANPAI_TOKEN_FILE`、`ANPAI_PYTHON`，`PATH` 前加仓库 `bin/`，所以主管能直接跑 `anpai`。
+  只多传一个 `--allowedTools "Bash(anpai:*)"`，允许跑 `anpai` 这一个命令；不改 Claude 全局配置。
+- `LeaseGate.lock` 用账本锁：租约写入都持有它，派发前的核验不会和接管交错。
+- 进程组确认消失时记 `execution_stopped` 证据，unknown 轮次才能经 owner 签名续接。
+
 Python 3.12 标准库，POSIX 进程后端。没有 Windows 原生后端。
 
 ## 接口
@@ -19,10 +31,11 @@ new = connector.resume(session, new_session_id, lease_id=lease_id,
 ```
 
 `start` 只建立句柄，不调用模型。每次 `send` 启动一个 print-mode 进程，
-使用 `claude -p --output-format stream-json --verbose --include-partial-messages`。
-提示经 stdin UTF-8 发送；第二轮起加 `--resume <native id>`。
-只注入服务签发的 `ANPAI_SESSION`，继承现有登录环境；不读、复制认证或改写 CLI 配置。
-默认不传 permission/sandbox/MCP 参数，不扩大现有权限。sandbox 能力声明 unknown。
+使用 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`。
+提示作为一条 stream-json 用户消息经 stdin 发送（纯文本 stdin 会被 Claude Code 当作管道材料，不算用户本人的话）；
+第二轮起加 `--resume <native id>`。
+只注入 `Session.env` 里服务签发的变量，继承现有登录环境；不读、复制认证或改写 CLI 配置。
+不传 sandbox/MCP 参数；权限只按 `allowed_tools` 放开（服务只放 `anpai`）。sandbox 能力声明 unknown。
 
 `Session` 提供 id/workdir/resource_id/native_id/state/turn。
 `Turn` 提供 id/state/process/stopped/drained、单消费者 `read(timeout)` 和 `wait(timeout)`。

@@ -1,6 +1,12 @@
 # 本机证明桥
 
-`HumanProofBridge` 只监听运行目录内的 `human-proof.sock`，目录权限 0700、socket 权限 0600。`MacSignedPeer` 从内核取得连接者 audit token，检查有效用户，并用 macOS Security.framework 验证运行中代码的签名要求。非 macOS、签名不符或验证失败均拒绝。签名 App 必须在用户确认选项之后才发送 `issue`；桥不接受调用方自报身份。`issue_resume` 尚未实现。
+`HumanProofBridge` 只监听运行目录内的 `human-proof.sock`，目录权限 0700、socket 权限 0600。`MacSignedPeer` 从内核取得连接者 audit token，检查有效用户，并用 macOS Security.framework 验证运行中代码的签名要求。非 macOS、签名不符或验证失败均拒绝。签名 App 必须在用户确认选项之后才发送 `issue`，续接前发送 `issue_resume`；桥不接受调用方自报身份。
+
+`issue_resume` 绑定 principal、旧会话 id、当前 lease_id 和 generation；只对 unknown/ended、有 native id 且租约仍有效的会话签发。签发、重试、60 秒时效和单次消费规则与答复证明相同，两种证明不能互换。续接 handler 在账本事务内调 `consume_resume`，新会话与证明消费一起提交。
+
+`SessionIdentities` 为本进程建立或续接的每个会话签发一个 `ANPAI_SESSION`，映射到 `{principal: "session:<id>", role, session_id, bot_id}`；role 取 bot 的 trust。值只在内存里，服务重启全部作废。
+
+`python3.12 -m core.api` 已按下列要求接好：登记 owner、构造 ProofAuthority、按签名配置起桥（不配时拒绝所有对端），后端提供 `local_principal`、`proof_authority`、`authenticate_session` 和 `record_decision_gate`。
 
 服务集成时，可信启动代码必须：
 
@@ -38,7 +44,7 @@ openssl x509 -in "$ANPAI_DEV_DIR/test-signing.crt" -noout -fingerprint -sha1
 
 证明是随机安装密钥与内核对端身份、随机 request ID 派生的不可预测句柄。运行目录中 `human-proof.key` 是独立生成的 0600 密钥，不能与测试签名私钥混用。store 的幂等账本只存证明摘要、绑定、时效和消费回执；消费、决定答复、事件及唯一待投递结果在同一 store 事务内完成。相同 HTTP 幂等请求重试先返回原结果。证明最多有效 60 秒；网页 Origin 和 bot 会话均不能答复。
 
-带 action 的决定在缺少 `record_decision_gate(store, decision, kind)` 事务钩子时拒绝答复。钩子只能通过 store 写入批准或拒绝的闸门记录，不得在事务中执行外部动作；当前 store 没有该写入接口，不能把测试替身当作已实现闸门。所有外部动作仍须保持关闭。
+带 action 的决定在缺少 `record_decision_gate(store, decision, kind)` 事务钩子时拒绝答复。后端的钩子是 `core/backend/gate.py`：经 store 的 `create_action_invocation`、`record_gate_check` 记下首判（decision）与绑定签名答复的复判。M1 没有登记任何动作，一律按对外动作处理：批准只得影子草稿（shadowed），拒绝得 denied，从不执行。
 
 测试中的可注入验证器只是替身，不应注入生产服务。真实签名 App、用户确认、另一系统用户和主管收到答案仍需集成验收；同一 OS 用户也不是恶意进程隔离边界。
 

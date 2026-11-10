@@ -49,19 +49,11 @@ class ProofAuthority:
             raise ProofError('FORBIDDEN') from None
 
     def issue(self, peer, request_id, decision_id, answer):
-        if (not isinstance(peer, bytes) or not peer or
-            not isinstance(request_id, str) or not re.fullmatch('[a-f0-9]{32}', request_id) or
-            not isinstance(decision_id, str) or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', decision_id) or
-            not isinstance(answer, str) or not answer):
+        if (not isinstance(decision_id, str) or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', decision_id) or
+                not isinstance(answer, str) or not answer):
             raise ProofError('INVALID_REQUEST')
-        peer_hash = hashlib.sha256(peer).hexdigest()
-        material = json.dumps([self.principal, peer_hash, request_id, decision_id, _digest(answer)],
-                              separators=(',', ':'), ensure_ascii=True).encode()
-        proof = hmac.new(self.key, material, hashlib.sha256).hexdigest()
-        proof_hash = _digest(proof)
-        binding = {'principal': self.principal, 'decision_id': decision_id, 'answer_hash': _digest(answer)}
 
-        def create():
+        def check():
             try:
                 decision = self.store.get_decision(decision_id)
             except StoreError:
@@ -70,6 +62,47 @@ class ProofAuthority:
                 raise ProofError('CONFLICT')
             if answer not in decision['options']:
                 raise ProofError('INVALID_REQUEST')
+        return self._issue(peer, request_id, [decision_id, _digest(answer)],
+                           self._decision_binding(self.principal, decision_id, answer), check)
+
+    def issue_resume(self, peer, request_id, session_id, lease_id, generation):
+        """Resume proof: bound to the old session and the lease handle the owner holds now."""
+        if (not isinstance(session_id, str) or not session_id or not isinstance(lease_id, str) or not lease_id or
+                type(generation) is not int or generation < 1):
+            raise ProofError('INVALID_REQUEST')
+
+        def check():
+            try:
+                session = self.store.get_session(session_id)
+                lease = self.store.lease_status(session_id, lease_id=lease_id, generation=generation)
+            except StoreError:
+                raise ProofError('FORBIDDEN') from None
+            if session['state'] not in ('unknown', 'ended') or not session['cli_session_id'] or not lease['can_write']:
+                raise ProofError('CONFLICT')
+        return self._issue(peer, request_id, ['resume', session_id, lease_id, generation],
+                           self._resume_binding(self.principal, session_id, lease_id, generation), check)
+
+    @staticmethod
+    def _decision_binding(principal, decision_id, answer):
+        return {'principal': principal, 'decision_id': decision_id, 'answer_hash': _digest(answer)}
+
+    @staticmethod
+    def _resume_binding(principal, session_id, lease_id, generation):
+        return {'principal': principal, 'resume_session_id': session_id, 'lease_id': lease_id, 'generation': generation}
+
+    def _issue(self, peer, request_id, subject, binding, check):
+        """Same retry, expiry and consumption rules for every proof kind."""
+        if (not isinstance(peer, bytes) or not peer or
+                not isinstance(request_id, str) or not re.fullmatch('[a-f0-9]{32}', request_id)):
+            raise ProofError('INVALID_REQUEST')
+        peer_hash = hashlib.sha256(peer).hexdigest()
+        material = json.dumps([self.principal, peer_hash, request_id, *subject],
+                              separators=(',', ':'), ensure_ascii=True).encode()
+        proof = hmac.new(self.key, material, hashlib.sha256).hexdigest()
+        proof_hash = _digest(proof)
+
+        def create():
+            check()
             now = self.clock()
             receipt = {'issued_at': now, 'expires_at': now + self.ttl}
             self._receipt('issued', proof_hash, binding, lambda: (201, receipt))
@@ -81,11 +114,7 @@ class ProofAuthority:
             raise ProofError('CONFLICT' if exc.code == 'IDEMPOTENCY_CONFLICT' else 'UNAVAILABLE') from None
         if not receipt['issued_at'] <= self.clock() < receipt['expires_at']:
             raise ProofError('CONFLICT')
-        try:
-            if self.store.get_decision(decision_id)['state'] != 'open':
-                raise ProofError('CONFLICT')
-        except StoreError:
-            raise ProofError('FORBIDDEN') from None
+        check()
         try:
             self._lookup('consumed', proof_hash, {})
         except ProofError:
@@ -97,10 +126,19 @@ class ProofAuthority:
 
     def consume(self, proof, principal, decision_id, answer, operation):
         """Run inside the answer's Store transaction; operation and consumption commit together."""
+        return self._consume(proof, principal, self._decision_binding(principal, decision_id, answer), operation)
+
+    def consume_resume(self, proof, principal, session_id, lease_id, generation):
+        """Called by the resume handler inside its ledger transaction; returns the owner id that
+        resolves the unknown turns. The new session commits with the consumption or not at all."""
+        self._consume(proof, principal, self._resume_binding(principal, session_id, lease_id, generation),
+                      lambda: (201, {}))
+        return self.principal
+
+    def _consume(self, proof, principal, binding, operation):
         if not isinstance(proof, str) or not re.fullmatch('[a-f0-9]{64}', proof):
             raise ProofError('FORBIDDEN')
         proof_hash = _digest(proof)
-        binding = {'principal': principal, 'decision_id': decision_id, 'answer_hash': _digest(answer)}
         if principal != self.principal:
             raise ProofError('FORBIDDEN')
         receipt = self._lookup('issued', proof_hash, binding)

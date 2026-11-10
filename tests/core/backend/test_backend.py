@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -259,6 +260,17 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.stream(snapshot['high_watermark'] - 1)[0]['data']['state'], 'unknown')
         self.assertFalse(self.call('get_session_lease', id=s['id'])[1]['held'])
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'x'), self.lease(s), id=s['id'])
+
+    def test_decisions_expire_inside_the_service(self):  # 14
+        backend = Backend(self.store, self.dir, decision_ttl=0.1).start()
+        self.addCleanup(backend.close)
+        d = backend.handle('post_decisions', {}, {}, {'context': 'c', 'options': ['y'], 'recommend': 'y'},
+                           {'Idempotency-Key': 'k'})[1]
+        for _ in range(200):
+            if self.store.get_decision(d['id'])['state'] == 'expired':
+                break
+            time.sleep(.01)
+        self.assertEqual(self.call('get_decisions')[1]['items'][0]['state'], 'expired')
 
     def test_snapshot_and_pages_share_one_cursor(self):  # 15
         s = self.session()

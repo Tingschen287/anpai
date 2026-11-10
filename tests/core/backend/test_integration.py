@@ -1,0 +1,184 @@
+"""I1 wiring over real loopback HTTP: Claude connector (synthetic CLI), ANPAI_SESSION, decisions
+answered with bridge proofs, the shadow gate, signed resume and history turn ids."""
+import http.client
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+from pathlib import Path
+
+from core.api import LocalService
+from core.backend import Backend, ledger
+from core.backend.decisions import expire_due
+from core.backend.registry import LOCAL
+from core.connectors.service import ClaudeCode
+from core.identity import ProofAuthority
+from core.identity.bridge import HumanProofBridge, load_key
+
+ROOT = Path(__file__).resolve().parents[3]
+BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident', 'studio': 'studio', 'brief': 'b.md',
+       'executors': [{'cli': 'claude-code', 'model': 'claude-haiku-4-5', 'effort': 'low'}],
+       'listen': {'version': 1, 'rules': []}, 'trust': 'owner'}
+ASK = {'context': 'pick', 'options': ['yes', 'no'], 'recommend': 'yes'}
+
+
+class IntegrationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / 'ws/studio').mkdir(parents=True)
+        self.service = LocalService(self.root / 'data', port=0).start()
+        self.addCleanup(self.service.close)
+        self.store = ledger(self.service.data_dir)
+        self.addCleanup(self.store.close)
+        self.store.register_principal(LOCAL, 'human', 'mac_signed')  # what core.api's startup does
+        self.store.register_owner(LOCAL)
+        run = self.service.data_dir / 'run'
+        authority = ProofAuthority(self.store, LOCAL, load_key(run))
+        claude = ClaudeCode(self.store, self.root / 'ws', allowed_tools=('Bash(anpai:*)',), turn_timeout=10,
+                            cancel_timeout=2, command=(sys.executable, str(ROOT / 'tests/core/connectors/fake_cli.py')))
+        self.backend = Backend(self.store, self.service.data_dir, {'claude-code': claude}, authority)
+        self.addCleanup(self.backend.close)
+        self.backend.callback = {'ANPAI_BASE_URL': 'http://%s:%d' % self.service.address,
+                                 'ANPAI_TOKEN_FILE': str(run / 'token'),
+                                 'PATH': os.pathsep.join([str(ROOT / 'bin'), os.environ['PATH']])}
+        self.service.backend, self.service.events = self.backend, self.backend.events
+        self.backend.start()
+        # Test-only peer check; the service uses MacSignedPeer (signed App, same OS user).
+        self.bridge = HumanProofBridge(run, authority, lambda connection: b'test-peer').start()
+        self.addCleanup(self.bridge.close)
+        self.token = (run / 'token').read_text().strip()
+
+    def http(self, method, path, body=None, expected=200, headers=None):
+        conn = http.client.HTTPConnection(*self.service.address, timeout=10)
+        h = {'Authorization': 'Bearer ' + self.token, **({} if method == 'GET' else {'Idempotency-Key': uuid.uuid4().hex})}
+        try:
+            conn.request(method, path, None if body is None else json.dumps(body).encode(), {**h, **(headers or {})})
+            response = conn.getresponse()
+            status, value = response.status, json.loads(response.read())
+        finally:
+            conn.close()
+        self.assertEqual(status, expected, value)
+        return value
+
+    def proof(self, **request):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(str(self.bridge.path))
+            client.sendall(json.dumps({'request_id': uuid.uuid4().hex, **request}).encode() + b'\n')
+            return json.loads(client.makefile('rb').readline())
+
+    def session(self, **bot):
+        s = self.http('POST', '/v1/sessions', {'bot_id': self.http('POST', '/v1/bots', BOT | bot, 201)['id'],
+                                               'workdir': 'studio'}, 201)
+        lease = self.http('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'}, 201)
+        return s, {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+
+    def send(self, s, fence, request):
+        ref = self.http('POST', '/v1/content', {'text': json.dumps(request), 'media_type': 'text/plain'}, 201)
+        return self.http('POST', f'/v1/sessions/{s["id"]}/messages', {'mid': uuid.uuid4().hex, 'thread': s['id'],
+                         'to': s['bot_id'], 'kind': 'question', 'body_ref': ref}, 201, fence)
+
+    def settle(self, s, receipt):
+        for _ in range(400):
+            state = self.http('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')['state']
+            if state not in ('running', 'cancel_pending'):
+                return state
+            time.sleep(.025)
+        self.fail('turn did not settle')
+
+    def calls(self):
+        return [json.loads(line) for line in (self.root / 'ws/studio/fake-calls.jsonl').read_text().splitlines()]
+
+    def test_turns_identity_cli_decisions_proofs_and_expiry(self):
+        s, fence = self.session()
+        self.assertEqual([c['id'] for c in self.http('GET', '/v1/status')['connectors']], ['claude-code'])
+        first, second = self.send(s, fence, {'remember': 'marker'}), None
+        self.assertEqual(self.settle(s, first), 'succeeded')
+        second = self.send(s, fence, {'recall': True})
+        self.assertEqual(self.settle(s, second), 'succeeded')
+        calls = self.calls()
+        self.assertEqual(calls[0]['args'][-2:], ['--session-id', s['cli_session_id']])
+        self.assertEqual(calls[1]['args'][-2:], ['--resume', s['cli_session_id']])
+        self.assertEqual(calls[0]['args'][calls[0]['args'].index('--allowedTools') + 1], 'Bash(anpai:*)')
+        history = self.http('GET', f'/v1/sessions/{s["id"]}/messages')['items']
+        self.assertEqual([h.get('turn_id') for h in history], [first['turn']['id']] * 2 + [second['turn']['id']] * 2)
+        env, token = calls[0]['env'], calls[0]['session']
+        self.assertEqual((calls[1]['session'], env['ANPAI_BASE_URL']), (token, 'http://%s:%d' % self.service.address))
+        self.assertEqual(shutil.which('anpai', path=env['PATH']), str(ROOT / 'bin/anpai'))
+        # What the supervisor's tool call runs: bin/anpai with only the injected variables.
+        child = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')} | env
+        run = subprocess.run(['anpai', 'ask', '--context', 'from-cli', '--option', 'a', '--option', 'b',
+                              '--recommend', 'a'], env=child, capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        asked, bot = json.loads(run.stdout), {'X-Anpai-Session': token}
+        d = self.http('POST', '/v1/decisions', ASK, 201, bot)
+        self.assertEqual(self.http('GET', '/v1/decisions', headers=bot)['items'], [asked, d])
+        for path in ('/v1/snapshot', '/v1/sessions', '/v1/stream/events'):
+            self.http('GET', path, expected=403, headers=bot)
+        self.http('GET', '/v1/status', expected=403, headers={'X-Anpai-Session': 'forged'})
+        other, _ = self.session()
+        self.assertEqual(self.http('GET', '/v1/decisions', headers={'X-Anpai-Session': self.backend.identities.token(
+            other['id'])})['items'], [])
+        answer = {'answer': 'yes', 'proof': self.proof(type='issue', decision_id=d['id'], answer='yes')['proof']}
+        self.http('POST', f'/v1/decisions/{d["id"]}/answer', answer, 403, bot)
+        self.http('POST', f'/v1/decisions/{d["id"]}/answer', answer | {'answer': 'no'}, 403)
+        done = self.http('POST', f'/v1/decisions/{d["id"]}/answer', answer, 201)
+        self.assertEqual((done['answer'], done['answered_by'], done['answered_via']), ('yes', LOCAL, 'mac_signed'))
+        self.http('POST', f'/v1/decisions/{d["id"]}/answer', answer, 409)
+        self.assertEqual(len(expire_due(self.backend, 3600)), 0)
+        self.assertEqual(len(expire_due(self.backend, 0)), 2)
+        states = {x['id']: x for x in self.http('GET', '/v1/decisions')['items']}
+        self.assertEqual((states[asked['id']]['state'], states[asked['id']]['answer']), ('expired', None))
+        self.assertEqual((states[d['id']]['state'], states[d['id']]['answer']), ('expired', 'yes'))
+        self.assertEqual(self.proof(type='issue', decision_id=asked['id'], answer='a')['code'], 'CONFLICT')
+
+    def test_action_answers_pass_the_shadow_gate(self):
+        action = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': '中文'}}
+        for answer, status, proof in (('yes', 'shadowed', 'approval'), ('no', 'denied', 'denial')):
+            d = self.http('POST', '/v1/decisions', ASK | {'action': action, 'action_approve_option': 'yes'}, 201)
+            issued = self.proof(type='issue', decision_id=d['id'], answer=answer)
+            self.http('POST', f'/v1/decisions/{d["id"]}/answer', {'answer': answer, 'proof': issued['proof']}, 201)
+            invocation = self.store.get_action_invocation(decision_id=d['id'])
+            self.assertEqual((invocation['status'], invocation['executed'], invocation['shadow']), (status, 0, 1))
+            self.assertEqual([(c['seq'], c['decision_proof']) for c in invocation['checks']], [(1, None), (2, proof)])
+
+    def test_interrupt_and_unknown_turn_resume_with_signed_proof(self):
+        s, fence = self.session()
+        stopped = self.send(s, fence, {'mode': 'cancel'})
+        native = self.backend.connectors['claude-code'].sessions[s['id']]
+        while not (native.turn and native.turn.offset):  # the CLI is up and streaming
+            time.sleep(.025)
+        self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+        self.assertEqual(self.settle(s, stopped), 'interrupted')
+        self.assertEqual(self.settle(s, self.send(s, fence, {'remember': 'kept'})), 'succeeded')
+        self.assertEqual(self.settle(s, self.send(s, fence, {'mode': 'die'})), 'unknown')
+        handle = {'lease_id': fence['X-Anpai-Lease'], 'generation': int(fence['X-Anpai-Fence'])}
+        body = handle | {'confirm': True, 'proof': 'f' * 64}
+        self.http('POST', f'/v1/sessions/{s["id"]}/resume', body, 403)
+        self.assertEqual(self.proof(type='issue_resume', session_id=s['id'], **handle | {'generation': 99})['code'],
+                         'CONFLICT')
+        body['proof'] = self.proof(type='issue_resume', session_id=s['id'], **handle)['proof']
+        resumed = self.http('POST', f'/v1/sessions/{s["id"]}/resume', body, 201)
+        self.http('POST', f'/v1/sessions/{s["id"]}/resume', body, 403)  # consumed
+        self.assertEqual((resumed['cli_session_id'], self.http('GET', '/v1/sessions')['items'][0]['state']),
+                         (s['cli_session_id'], 'unknown'))
+        recalled = self.send(resumed, fence, {'recall': True})
+        self.assertEqual(self.settle(resumed, recalled), 'succeeded')
+        last = self.calls()[-1]
+        self.assertEqual(last['args'][-2:], ['--resume', s['cli_session_id']])
+        self.assertNotEqual(last['session'], self.calls()[0]['session'])
+        reply = self.http('GET', f'/v1/sessions/{resumed["id"]}/messages')['items'][-1]
+        self.assertEqual(reply['turn_id'], recalled['turn']['id'])
+        self.assertIn('kept', self.http('GET', '/v1/content/' + reply['message']['body_ref']['sha256'])['text'])
+
+
+if __name__ == '__main__':
+    unittest.main()

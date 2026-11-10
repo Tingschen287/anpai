@@ -9,6 +9,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
+_TURN_LINK = ("@anpai-turns", "INTERNAL", "/messages/turn")
+_FOREVER = "9999-12-31T23:59:59Z"
+
+
 class StoreError(Exception):
     def __init__(self, code, message=None):
         super().__init__(message or code)
@@ -321,6 +325,57 @@ class Store:
             self._conn.execute("UPDATE decisions SET state='executed' WHERE id=?", (decision_id,))
         return self.get_decision(decision_id)
 
+    def create_action_invocation(self, invocation_id, principal, target, action, arguments, *, effect,
+                                 outcome, status, shadow, decision_id=None, created_at=None):
+        """The gate's first verdict is check 1 of the invocation, committed with it."""
+        with self._write():
+            self._conn.execute(
+                "INSERT INTO action_invocations(id,principal,target_kind,plugin_id,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)",
+                (invocation_id, principal, target["kind"], target.get("plugin_id"), action, _json(arguments), effect,
+                 outcome, status, int(shadow), decision_id, created_at or _now()),
+            )
+            self._conn.execute(
+                "INSERT INTO action_gate_checks(invocation_id,seq,outcome,shadow) VALUES(?,1,?,?)",
+                (invocation_id, outcome, int(shadow)),
+            )
+        return self.get_action_invocation(invocation_id)
+
+    def record_gate_check(self, invocation_id, outcome, *, shadow, decision_id=None, decision_proof=None, status=None):
+        """Append the next gate verdict; status moves the invocation to it in the same transaction.
+        The schema enforces order, the decision binding and that external work stays shadowed."""
+        with self._write():
+            seq = self._conn.execute(
+                "SELECT COALESCE(max(seq),0)+1 FROM action_gate_checks WHERE invocation_id=?", (invocation_id,)
+            ).fetchone()[0]
+            self._conn.execute(
+                "INSERT INTO action_gate_checks VALUES(?,?,?,?,?,?)",
+                (invocation_id, seq, decision_id, outcome, int(shadow), decision_proof),
+            )
+            if status is not None:
+                self._conn.execute(
+                    "UPDATE action_invocations SET status=?,outcome=?,shadow=? WHERE id=?",
+                    (status, outcome, int(shadow), invocation_id),
+                )
+        return self.get_action_invocation(invocation_id)
+
+    def get_action_invocation(self, invocation_id=None, *, decision_id=None):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM action_invocations WHERE id=? OR (? IS NOT NULL AND decision_id=?) ORDER BY rowid LIMIT 1",
+                (invocation_id, decision_id, decision_id),
+            ).fetchone()
+            checks = [] if not row else self._conn.execute(
+                "SELECT seq,decision_id,outcome,shadow,decision_proof FROM action_gate_checks WHERE invocation_id=? ORDER BY seq",
+                (row["id"],),
+            ).fetchall()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        result = dict(row)
+        result["arguments"] = json.loads(result["arguments"])
+        result["checks"] = [dict(check) for check in checks]
+        return result
+
     def put_content(self, sha256, path, created_by, *, principals=()):
         if not re.fullmatch(r"[0-9a-f]{64}", sha256):
             raise StoreError("INVALID_REQUEST", "invalid content hash")
@@ -345,8 +400,11 @@ class Store:
             if not self._conn.execute("SELECT 1 FROM content_grants WHERE sha256=? AND principal=?", (sha256, principal_id)).fetchone():
                 raise StoreError("CONFLICT", "unknown content object")
 
-    def append_message(self, session_id, message, *, created_at=None):
+    def append_message(self, session_id, message, *, created_at=None, turn_id=None):
+        """turn_id links the message to the turn it started or produced, in the same transaction.
+        v1 has no column for it, so the link is an internal row of the idempotency ledger."""
         body_ref = message["body_ref"]
+        created = created_at or _now()
         with self._write():
             content = self._conn.execute("SELECT path FROM content_objects WHERE sha256=?", (body_ref["sha256"],)).fetchone()
             if not content or content["path"] != body_ref.get("path"):
@@ -357,8 +415,14 @@ class Store:
             )
             cursor = self._conn.execute(
                 "INSERT INTO session_messages(session_id,mid,created_at) VALUES(?,?,?)",
-                (session_id, message["mid"], created_at or _now()),
+                (session_id, message["mid"], created),
             )
+            if turn_id is not None:
+                link = _json({"turn_id": turn_id})
+                self._conn.execute(
+                    "INSERT INTO idempotency VALUES(?,?,?,?,?,200,?,?,?)",
+                    (*_TURN_LINK, message["mid"], hashlib.sha256(link.encode("utf-8")).hexdigest(), created, _FOREVER, link),
+                )
             return {"seq": cursor.lastrowid, **message}
 
     def list_messages(self, session_id, *, after=0, limit=50):
@@ -366,8 +430,11 @@ class Store:
             raise StoreError("INVALID_REQUEST")
         with self._lock:
             rows = self._conn.execute(
-                "SELECT sm.seq,sm.session_id,sm.created_at,m.* FROM session_messages sm JOIN messages m ON m.mid=sm.mid WHERE sm.session_id=? AND sm.seq>? ORDER BY sm.seq LIMIT ?",
-                (session_id, after, limit + 1),
+                "SELECT sm.seq,sm.session_id,sm.created_at,m.*,json_extract(i.response,'$.turn_id') AS turn_id"
+                " FROM session_messages sm JOIN messages m ON m.mid=sm.mid LEFT JOIN idempotency i"
+                " ON i.principal=? AND i.method=? AND i.path=? AND i.key=sm.mid"
+                " WHERE sm.session_id=? AND sm.seq>? ORDER BY sm.seq LIMIT ?",
+                (*_TURN_LINK, session_id, after, limit + 1),
             ).fetchall()
         items = []
         for row in rows[:limit]:

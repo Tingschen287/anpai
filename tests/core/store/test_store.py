@@ -40,6 +40,25 @@ class StoreTests(unittest.TestCase):
             function(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
 
+    def test_message_turn_links_and_shadow_gate_entry(self):
+        self.store.append_message("s", self.message("m1"), turn_id="t1")
+        self.store.append_message("s", self.message("m2"))
+        self.reopen()
+        self.assertEqual([m["turn_id"] for m in self.store.list_messages("s")["items"]], ["t1", None])
+        action = {"target": {"kind": "core"}, "action": "notify", "arguments": {"text": "中文"}}
+        self.store.create_decision("d", "act?", ["yes", "no"], "yes", action=action, action_approve_option="yes")
+        self.store.answer_decision("d", "no", "owner", "mac_signed")
+        self.store.create_action_invocation("a", "owner", action["target"], "notify", action["arguments"], effect="external",
+                                            outcome="decision", status="awaiting_decision", shadow=True, decision_id="d")
+        gate = dict(decision_id="d", status="denied")
+        self.assert_code("HUMAN_PROOF_REQUIRED", self.store.record_gate_check, "a", "allow", shadow=True,
+                         decision_proof="approval", **gate)
+        self.assert_code("CONFLICT", self.store.record_gate_check, "a", "deny", shadow=False, decision_proof="denial", **gate)
+        done = self.store.record_gate_check("a", "deny", shadow=True, decision_proof="denial", **gate)
+        self.assertEqual((done["status"], done["executed"], [c["outcome"] for c in done["checks"]]),
+                         ("denied", 0, ["decision", "deny"]))
+        self.assertEqual(self.store.get_action_invocation(decision_id="d")["id"], "a")
+
     def test_schema_wal_foreign_keys_and_reopen(self):
         self.assertEqual(self.store._conn.execute("PRAGMA user_version").fetchone()[0], 1)
         self.assertEqual(self.store._conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
