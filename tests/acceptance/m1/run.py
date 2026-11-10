@@ -20,7 +20,7 @@ def main():
             parent = getattr(test, 'test_case', test)
             point = parent._testMethodName.split('_')[1]
             entry = results.setdefault(point, {'status': status, 'reasons': []})
-            if status != 'PASS':
+            if {'PASS': 0, 'SKIP': 1, 'FAIL': 2, 'ERROR': 3}[status] > {'PASS': 0, 'SKIP': 1, 'FAIL': 2, 'ERROR': 3}[entry['status']]:
                 entry['status'] = status
             if reason and reason not in entry['reasons']:
                 entry['reasons'].append(reason)

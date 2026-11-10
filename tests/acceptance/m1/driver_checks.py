@@ -50,19 +50,25 @@ class DriverChecks(unittest.TestCase):
         self.assertIn(d, self.driver.request('GET', '/v1/decisions')['items'])
         self.assertEqual(self.driver.sql('PRAGMA integrity_check;'), [{'integrity_check': 'ok'}])
 
-    def test_missing_fake_is_visible_without_real_calls(self):
+    def test_explicit_fake_and_control_without_real_calls(self):
         self.driver.launch()
         status = self.driver.request('GET', '/v1/status')
-        self.assertNotIn('fake', [c['id'] for c in status['connectors']])
+        self.assertTrue(status['test_mode'])
+        self.assertIn('fake', [c['id'] for c in status['connectors']])
+        self.assertTrue(self.driver.control('fault', scenario='pause_at_message_saved')['test_mode'])
+        self.assertEqual(self.driver.control('fault', scenario='clear')['paused'], False)
+        self.assertTrue(self.driver.control('wait_recovery_cycle')['reached'])
+        self.assertIn('body_ref', self.driver.control('foreign_content_ref'))
         self.assertEqual(self.driver.records(), [])
 
     def test_unsupported_fault_and_window_steps_fail_explicitly(self):
-        for operation, values in [('fault', {'scenario': 'pause_at_message_saved'}),
-                                  ('proof', {}), ('inspect_renderer', {}), ('wait_recovery_cycle', {})]:
+        for operation, values in [('proof', {}), ('inspect_renderer', {})]:
             with self.subTest(operation=operation):
-                with self.assertRaisesRegex(RuntimeError, '产品缺陷|环境'):
+                with self.assertRaisesRegex(RuntimeError, '待 owner 试用'):
                     self.driver.control(operation, **values)
-        self.assertEqual(self.driver.control('fault', scenario='clear'), {})
+        self.driver.launch()
+        with self.assertRaisesRegex(RuntimeError, '测试控制失败'):
+            self.driver.control('fault', scenario='unsupported')
 
     def test_connector_kill_checks_identity_and_group(self):
         record = {'pid': 123456, 'birth': 'test'}
