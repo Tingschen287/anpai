@@ -116,6 +116,8 @@ def post_decisions(ctx, path_params, query, body, headers):
     if not isinstance(key, str) or not key:
         raise _error('INVALID_REQUEST')
 
+    created = []
+
     def create():
         decision_id = 'd-' + secrets.token_hex(16)
         decision = ctx.store.create_decision(decision_id, body['context'], body['options'], body['recommend'],
@@ -123,9 +125,14 @@ def post_decisions(ctx, path_params, query, body, headers):
         origin = {k: caller.get(k) for k in ('principal', 'session_id', 'bot_id')}
         _internal(ctx, 'origin', decision_id, {}, lambda: (201, origin))
         ctx.store.append_stream_event('decision.created', decision)
+        created.append(decision_id)
         return 201, decision
 
-    return ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions', key, body, create)
+    result = ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions', key, body, create)
+    probe = getattr(ctx, 'probe', None)
+    if created and probe is not None:  # test mode only (core.testing)
+        probe.reached('decision_saved')
+    return result
 
 
 def _param(query, name, default):

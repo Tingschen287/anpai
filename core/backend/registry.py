@@ -52,6 +52,7 @@ class Backend:
     callback holds the variables a CLI child needs to reach this service (address, token file).
     """
     local_principal = LOCAL  # decisions.py: the bearer holder answers only with a signed proof
+    probe = None  # fault hooks at commit boundaries; set only by core.testing in test mode
 
     def __init__(self, store, data_dir, connectors=None, proofs=None, *, identities=None, decision_ttl=None):
         self.store, self.data_dir = store, Path(data_dir)

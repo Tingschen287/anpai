@@ -11,6 +11,7 @@
 | `--claude-command`（`ANPAI_CLAUDE_COMMAND`） | 启动 Claude 的命令，默认 `claude` |
 | `--decision-ttl` | 要你定自创建起多少秒过期，默认 7 天，0 不过期；过期不改已记的答复 |
 | `--signer-bundle-id`、`--signer-team-id` 或 `--signer-test-anchor`（`ANPAI_SIGNER_*`） | 签名桥认可的 App；不配时桥拒绝所有对端，答复和续接都关闭 |
+| `--test-config`（须同时 `ANPAI_TEST_MODE=1` 和显式 `--data-dir`） | 只给测试：假连接器、故障注入、恢复周期、夹具，见 `core/testing/README.md`；缺一拒绝启动，App 从不传 |
 
 HTTP 需要 bearer，Host 必须等于监听地址，Origin 如有提供必须精确匹配白名单。`POST /v1/auth/browser` 还需要同源 Origin 和 `Idempotency-Key`；签发的 cookie 只用于同源 WS，不能用于 HTTP 或证明人的身份。无认证的 query token 不生效。带 `X-Anpai-Session` 的请求只在后端 `authenticate_session` 认出本进程签发、账本里仍存在的会话时才转给后端，且快照、补拉、浏览器 cookie 和 WS 一律拒绝；不注入后端时全部拒绝。人的答复只认签名桥的证明。
 
