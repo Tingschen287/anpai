@@ -72,6 +72,9 @@ final class ConversationModel {
     var retryInterruptAvailable: Bool { pendingInterrupt != nil }
     var selectedSession: AnpaiAPI.Session? { sessions.first { $0.id == selectedSessionID } }
     var selectedBot: AnpaiAPI.Bot? { bots.first { $0.id == selectedBotID } }
+    var canStartNewSession: Bool {
+        selectedBot != nil && (selectedSession == nil || ["unknown", "ended"].contains(selectedSession!.state))
+    }
     var currentTurns: [Turn] { turns.filter { $0.sessionID == selectedSessionID } }
     var activeTurn: Turn? { currentTurns.last { ["running", "cancel_pending", "unknown"].contains($0.state) } }
     var canSend: Bool {
@@ -179,7 +182,7 @@ final class ConversationModel {
         guard !busy else { return }
         busy = true; defer { busy = false }
         if pendingStart == nil {
-            guard selectedSession == nil, let bot = selectedBot else { return }
+            guard canStartNewSession, let bot = selectedBot else { return }
             pendingStart = PendingStart(body: .init(bot_id: bot.id, workdir: bot.studio), key: UUID().uuidString)
         }
         guard let pending = pendingStart else { return }

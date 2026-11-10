@@ -7,6 +7,7 @@ import uuid
 from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
+from core.backend.sessions import record_process
 
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 
@@ -65,6 +66,7 @@ class ClaudeCode(Connector):
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0], generation=turn.handle[1])
             except (ConnectorError, ValueError) as exc:
                 return turn.finish('failed', {'code': getattr(exc, 'code', 'INVALID_REQUEST')})
+        record_process(turn.backend, turn.id, handle.process)
         threading.Thread(target=self._pump, args=(turn, handle), daemon=True).start()
 
     def interrupt(self, turn):

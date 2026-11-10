@@ -196,6 +196,17 @@ private actor ConversationTransport: APITransport {
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.sessions.first { $0.id == "s1" }?.state == "unknown" && model.selectedSessionID == "s2")
     }
+    @Test func unknownAndEndedSessionsKeepHistoryAndAllowANewSession() async throws {
+        for state in ["unknown", "ended"] {
+            let (model, transport, _, token) = try setup(state); defer { try? FileManager.default.removeItem(at: token) }
+            #expect(model.canStartNewSession && !model.canSend)
+            await model.startSession()
+            let writes = await transport.requests.filter { $0.url!.path == "/v1/sessions" && $0.httpMethod == "POST" }
+            #expect(writes.count == 1)
+            #expect(model.sessions.first { $0.id == "s1" }?.state == state)
+            #expect(model.selectedSessionID == "s2")
+        }
+    }
     @Test func startingAnEmptySessionRetriesTheOriginalKey() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.selectedSessionID = nil

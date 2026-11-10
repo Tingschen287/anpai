@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from core.api.events import APIError
 
 from .events import atomic, rows
+from .processes import observe as observe_process, running as process_running
 from .registry import API, SCHEMAS, caller, listing, page_args, validate
 
 LEASE_SECONDS = 30
@@ -25,6 +26,8 @@ BLOCKING = """SELECT t.id, t.state,
   EXISTS(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) AS resolved
 FROM session_turns t JOIN session_input_resources l ON l.session_id=t.session_id
 WHERE l.resource_id=? AND t.state IN ('running','cancel_pending','unknown')"""
+PROCESS_AUDIT = ('@anpai-process', 'INTERNAL', '/turns/process')
+FOREVER = '9999-12-31T23:59:59Z'
 
 
 class ConnectorError(Exception):
@@ -485,14 +488,51 @@ def sessions_index(backend, params, query, body, headers):
     return listing(backend.store, 'sessions', query, lambda store, sid: store.get_session(sid), 'bot_id')
 
 
+def record_process(backend, turn_id, process):
+    """Persist the child identity before its outcome can be lost with this service process."""
+    try:
+        identity = observe_process(getattr(process, 'pid', None))
+    except (OSError, ValueError):
+        return False
+    if identity is None:
+        return False
+    backend.store.execute_idempotent(
+        *PROCESS_AUDIT, turn_id, identity, lambda: (200, identity), expires_at=FOREVER,
+    )
+    return True
+
+
 def startup(backend):
-    """Restart recovery: active sessions and turns become unknown; nothing is replayed."""
+    """Recover unknown work without replay; only a verified dead child gets stop evidence."""
     store = backend.store
     with atomic(store):
         active = rows(store, "SELECT id FROM sessions WHERE state IN ('starting','idle','busy') ORDER BY rowid")
         store.recover_interrupted()
         for row in active:
             store.append_stream_event('session.state', store.get_session(row['id']))
+    audited = rows(store, """SELECT t.id,t.session_id,i.response AS identity
+        FROM session_turns t JOIN idempotency i ON i.principal=? AND i.method=? AND i.path=? AND i.key=t.id
+        WHERE t.state='unknown' ORDER BY t.rowid""", *PROCESS_AUDIT)
+    for row in audited:
+        identity = json.loads(row['identity'])
+        running = process_running(identity)
+        if running is None:
+            continue
+        with atomic(store):
+            if store.get_turn(row['id'])['state'] != 'unknown' or rows(
+                    store, 'SELECT 1 FROM turn_stop_evidence WHERE turn_id=?', row['id']):
+                continue
+            if running:
+                payload = {'code': 'PROCESS_STILL_RUNNING', **identity}
+                store.append_turn_event(row['id'], 'error', payload)
+                store.append_stream_event('session.turn_event', {
+                    'session_id': row['session_id'], 'turn_id': row['id'], 'kind': 'error',
+                    'late': True, 'payload': payload,
+                })
+                continue
+            evidence = {'source': 'process_exited', **identity}
+            ref = save_text(backend, json.dumps(evidence, sort_keys=True), 'connector')
+            store.add_turn_stop_evidence(row['id'], 'execution_stopped', ref)
 
 
 OPERATIONS = {

@@ -121,8 +121,9 @@ struct ConversationView: View {
                 }
                 if model.selectedSession?.state == "unknown" {
                     Button("续接") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
-                } else if model.selectedSession == nil && model.selectedBot != nil && !model.retryStartAvailable {
-                    Button("启动会话") { Task { await model.startSession() } }
+                }
+                if model.canStartNewSession && !model.retryStartAvailable {
+                    Button(model.selectedSession == nil ? "启动会话" : "新建会话") { Task { await model.startSession() } }
                         .disabled(model.busy || model.connection != "已连接")
                 }
             }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
