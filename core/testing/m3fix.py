@@ -94,7 +94,9 @@ class M3:
             obj = getattr(b, name, None)
             if obj is not None:
                 obj.probe = self.tm.probe
-        self.saved = {name: getattr(b.intake, name) for name in ('triage', 'timeout')}
+        self.saved = {name: getattr(b.intake, name) for name in ('triage', 'timeout', 'busy')}
+        self.delivery_paused = False
+        b.intake.busy = lambda bot: self.delivery_paused or self.saved['busy'](bot)
         spec = self.tm.config.get('m3') or {}
         if 'triage' in spec:
             self.f2({'action': 'triage', 'triage': spec['triage']})
@@ -129,6 +131,9 @@ class M3:
 
     def handle(self, r):
         cmd = r.get('cmd')
+        if cmd in ('wake', 'recovery'):
+            from importlib import import_module
+            return import_module('core.testing.' + cmd + '_fix').handle(self, r)
         if cmd == 'hooks':
             return {'boundaries': sorted(product_scan()['reached']),
                     'operations': sorted(self.tm.backend.operations)}
@@ -141,10 +146,10 @@ class M3:
         if cmd == 'f5':
             return self.f5(r)
         if cmd == 'f6':
-            observer = getattr(self.tm.backend, 'side_probe', None)
-            if observer is None or not callable(getattr(observer, 'observe', None)):
-                missing('F6 实际外部会话隔离/副作用观测（backend.side_probe.observe）')
-            return observer.observe()
+            if not getattr(self.tm.backend, 'm3', None):
+                missing('F6 实际外部会话启动观测')
+            from .wake_fix import handle
+            return handle(self, {'action': 'observe'})
         missing('M3 控制命令 ' + str(cmd))
 
     def directory(self, name):
@@ -154,6 +159,9 @@ class M3:
 
     def f1(self, r):
         action = r['action']
+        if action in ('request', 'observe', 'activate'):
+            from .protocol_fix import control
+            return control(self, r)
         if action == 'install':
             for s in r['plugins']:
                 home = self.directory(s.get('dir', s.get('id')))
@@ -164,6 +172,8 @@ class M3:
                         run=['/usr/bin/env', 'LC_ALL=C', sys.executable, '-I', '-B', str(PLUGIN), '--home', str(home)] + s.get('extra_args', []),
                         activation=['startup'], events=s.get('events', ['S', 'T', 'synthetic']),
                         panels=[], actions=[], subscriptions=[], permissions=s.get('permissions', ['events.emit']))
+                if 'raw' not in s:
+                    manifest.update(s.get('manifest', {}))
                 write_private(home / 'manifest.json', json.dumps(manifest))
                 write_private(home / 'cmd.json', json.dumps(s.get('behavior', {})))
             return {'installed': True}
@@ -196,6 +206,7 @@ class M3:
             return {'items': [json.loads(x) for x in path.read_text().splitlines()] if path.exists() else []}
         if action == 'kick':
             cfg = json.loads((home / 'cmd.json').read_text())
+            cfg.pop('emits', None)
             cfg.update(r['patch'])
             cfg['emit_seq'] = cfg.get('emit_seq', 0) + 1
             write_private(home / 'cmd.json', json.dumps(cfg))
@@ -209,6 +220,12 @@ class M3:
         if intake is None:
             missing('backend.intake 分诊注入')
         action = r['action']
+        if action == 'delivery':
+            self.delivery_paused = bool(r['paused'])
+            return {'paused': self.delivery_paused}
+        if action in ('process', 'drain'):
+            return {'result': self.submit(lambda: intake.process(r['event_id'], r['bot_id'], retry=r.get('retry', False))
+                    if action == 'process' else intake.drain(r['bot_id']))}
         if action == 'pause':
             (self.release.clear if r['paused'] else self.release.set)()
             return {'paused': not self.release.is_set()}
@@ -228,7 +245,9 @@ class M3:
             return {'retry': False}
         if action == 'record':
             event = self.tm.backend.store.get_event(r['event_id'])
-            return {**self.records.get(r['event_id'], {}), 'links': event.get('links', [])}
+            return {**self.records.get(r['event_id'], {}), 'links': event.get('links', []),
+                    'starts': sum(x.get('id') in {l.get('session_id') for l in event.get('links', [])}
+                                  for x in self.tm.backend.connectors['fake'].external_starts)}
         missing('F2 ' + str(action))
 
     def f4(self, r):
@@ -249,6 +268,9 @@ class M3:
         return {'retry': False}
 
     def f5(self, r):
+        if r['action'] == 'lose_ack':
+            from .recovery_fix import lose_ack
+            return lose_ack(self, r)
         rt = self.runtime()
         peer = rt.host.connections.get(r.get('id'))
         if peer is None:

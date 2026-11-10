@@ -13,4 +13,4 @@ LC_ALL=C .venv-dev/bin/python tests/acceptance/m3/driver_checks.py
 
 依赖与 M2 一样：Python 3.12 标准库、现有 M1 驱动、M2 HTTP/schema/WS 助手和 sqlite3 只读命令。所有子进程继承 LC_ALL=C；服务仅获 PATH、临时目录、隔离 HOME 等环境白名单。显式关闭真实 CLI 开关，不继承代理、云账号或真实模型凭据。数据和工作空间在独立短临时目录中。合成插件经真实宿主发现和 stdio 运行；钉钉只读合成离线上游。夹具输入文件只存测试生成的合成刺激，产品的持久化及日志另行核查。
 
-本单不运行 App、swift test、ANPAI_WINDOW_TESTS、包窗口检查或 tests/ui。F7 只写试用说明。完整覆盖边界、接线入口及当前契约对照见 [SCOPE.md](SCOPE.md)，当前默认结果见 [RESULTS.md](RESULTS.md)。默认结果包含 H 驱动未完成项，不能视为产品完整安全验收。
+本单不运行 App、swift test、ANPAI_WINDOW_TESTS、包窗口检查或 tests/ui。F7 只写试用说明。完整覆盖边界、接线入口及当前契约对照见 [SCOPE.md](SCOPE.md)，当前默认结果见 [RESULTS.md](RESULTS.md)。默认结果中的 FAIL 区分已复现产品缺陷与确实缺失的产品入口；不能视为产品完整安全验收。

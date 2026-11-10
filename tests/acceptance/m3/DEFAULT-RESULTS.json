@@ -1,9 +1,9 @@
 {
   "tests_run": 20,
   "counts": {
-    "PASS": 1,
+    "PASS": 14,
     "SKIP": 2,
-    "FAIL": 17
+    "FAIL": 4
   },
   "results": {
     "01": {
@@ -13,105 +13,107 @@
       ]
     },
     "02": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "RPC event.emit 在回执前停止，状态=quarantined"
+        "该编号全部自动断言通过"
       ]
     },
     "03": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H03 多插件+HTTP 并发屏障、有效路由次数及迟到事件审计"
+        "该编号全部自动断言通过"
       ]
     },
     "04": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H04 分诊/路由/额度/草稿提交崩溃及 unknown 不重放审计"
+        "该编号全部自动断言通过"
       ]
     },
     "05": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H05 完整 AND/首条/四路由、忙队列、非法字段/超时和显式恢复驱动"
+        "该编号全部自动断言通过"
       ]
     },
     "06": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H06 非法动作 schema/重复清单/activation 与 initialize 顺序矩阵"
+        "该编号全部自动断言通过"
       ]
     },
     "07": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H07 30 秒初始化/请求超时、不读 stdin、输出洪泛和资源有界观测"
+        "该编号全部自动断言通过"
       ]
     },
     "08": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H08 非 JSON/版本/notification/batch/重复或错 id/反向/生命周期/粘包/超限断开矩阵"
+        "该编号全部自动断言通过"
       ]
     },
     "09": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H09 旧连接撤权、伪来源/身份/面板与跨 principal 全矩阵及重启保留"
+        "该编号全部自动断言通过"
       ]
     },
     "10": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "m3: ValueError: 未实现入口: F5 持久化后丢确认控制"
+        "该编号全部自动断言通过"
       ]
     },
     "11": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "m3: ValueError: 未实现入口: F6 实际外部会话隔离/副作用观测（backend.side_probe.observe）"
+        "该编号全部自动断言通过"
       ]
     },
     "12": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: 事件派生草稿服务入口及 H12 丢响应/并发/重启驱动；窗口环节 SKIP: 待 owner 试用: 12 窗口环节、19、20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md"
+        "该编号全部自动断言通过"
       ]
     },
     "13": {
       "status": "FAIL",
       "reasons": [
-        "未实现入口: 自动唤醒→受信 thread 额度计划接线及 H13 八维额度/第九跳/人工请求驱动；待 owner 确认"
+        "未实现入口: 同一受信 thread 的事件续轮/第九跳入口；core/backend/_external.py:73,244 固定 event-<id> 且 hops=0 [{'scope': 'thread', 'metric': 'turns'}]",
+        "未实现入口: 同一受信 thread 的事件续轮/第九跳入口；core/backend/_external.py:73,244 固定 event-<id> 且 hops=0 [{'scope': 'thread', 'metric': 'hops'}]"
       ]
     },
     "14": {
       "status": "FAIL",
       "reasons": [
-        "未实现入口: H14 剩余 1 并发 20、重投/提交崩溃/跨午夜/夏令时/thread 不重置驱动"
+        "未实现入口: 同一 thread 跨日及第九跳无产品入口；core/backend/_external.py:73,244 仅生成逐事件 thread"
       ]
     },
     "15": {
       "status": "FAIL",
       "reasons": [
-        "m3: ValueError: 未实现入口: F6 实际外部会话隔离/副作用观测（backend.side_probe.observe）"
+        "未实现入口: 具备工具白名单/只读工作空间/无共享记忆的可执行产品外部后端；core/connectors/service.py:20,core/connectors/acp.py:41,core/connectors/codex.py:30,core/connectors/grok.py:44 均拒绝外部启动，测试fake策略检查不能证明隔离"
       ]
     },
     "16": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H16 security.fixtures、插件/摘要/stdout/stderr 分片秘密、WS/账本/WAL/日志及引用攻击完整驱动"
+        "该编号全部自动断言通过"
       ]
     },
     "17": {
       "status": "FAIL",
       "reasons": [
-        "未实现入口: 备份恢复换 epoch、慢消费者 4408 与 H17 断线分诊/路由/草稿/熔断投影驱动"
+        "产品缺陷: 慢消费者在4408关闭帧之前被截断/断开；core/api/websocket.py:125 [{'slow_consumer': '4408'}]",
+        "未实现入口: Store 无流留存裁剪操作，无法经产品入口制造同 epoch 过期游标；core/store/sqlite.py:1121"
       ]
     },
     "18": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: H18 带事件分页/引用权限及 WebSocket 拒绝升级完整矩阵"
+        "该编号全部自动断言通过"
       ]
     },
     "19": {

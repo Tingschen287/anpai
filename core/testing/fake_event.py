@@ -1,5 +1,6 @@
 """In-process event fake: no subprocess, tools, filesystem access or network."""
 import json
+import threading
 import uuid
 
 from core.backend import ConnectorError
@@ -13,6 +14,9 @@ class FakeCode(ClaudeCode):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.external_starts, self.external_inputs, self.external_environments = [], [], []
+        self.external_release = threading.Event()
+        self.external_release.set()
+        self.external_pending = []
 
     def start(self, session, executor):
         if session.get('origin') != 'event':
@@ -30,7 +34,13 @@ class FakeCode(ClaudeCode):
             return super().send(turn, text)
         self.external_inputs.append(json.loads(text))
         self.external_environments.append(turn.environment())
+        if not self.external_release.is_set():
+            self.external_pending.append(turn)
+            return
+        self.complete_external(turn)
+
+    def complete_external(self, turn):
         turn.event('usage', {'input_tokens': 2, 'output_tokens': 3})
-        turn.output(json.dumps({'draft': 'synthetic draft', 'action': {
-            'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': 'synthetic draft'}}}))
+        turn.output(json.dumps(getattr(self, 'external_result', {'draft': 'synthetic draft', 'action': {
+            'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': 'synthetic draft'}}})))
         turn.finish('succeeded')

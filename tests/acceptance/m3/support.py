@@ -44,9 +44,6 @@ class Case(m2.Case):
     def m3(self, cmd, **values):
         return self.control('m3', cmd=cmd, **values)
 
-    def unfinished(self, entry):
-        self.fail('未实现入口: ' + entry)
-
     def events(self):
         values, after = [], None
         while True:
