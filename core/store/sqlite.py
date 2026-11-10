@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import os
 import re
 import secrets
 import sqlite3
@@ -120,8 +121,9 @@ class Store:
     def _migrate(self, schema):
         with self._lock:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version > 1:
-                raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 1")
+            if version > 2:
+                raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 2")
+            existing_v1 = version == 1
             if version == 0:
                 has_tables = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
@@ -133,13 +135,50 @@ class Store:
                     finally:
                         backup.close()
                 self._conn.executescript(schema.read_text(encoding="utf-8"))
-            row = self._conn.execute("SELECT version, checksum FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone()
-            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version != 1 or row is None or row["version"] != 1 or row["checksum"] != "draft-1":
-                raise StoreError("CONFLICT", "schema migration metadata does not match v1")
-            violations = self._conn.execute("PRAGMA foreign_key_check").fetchall()
-            if violations:
-                raise StoreError("CONFLICT", "database has foreign key violations")
+            def validate(expected):
+                if expected not in (1, 2):
+                    raise StoreError("CONFLICT", "schema migration metadata does not match database version")
+                try:
+                    rows = self._conn.execute("SELECT version,checksum FROM schema_migrations ORDER BY version").fetchall()
+                except sqlite3.Error as error:
+                    raise StoreError("CONFLICT", "missing schema migration metadata") from error
+                required = [(1, "draft-1")] + ([(2, "m3-1")] if expected == 2 else [])
+                if [tuple(row) for row in rows] != required:
+                    raise StoreError("CONFLICT", "schema migration metadata does not match database version")
+            with self._write():
+                version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if version > 2:
+                    raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 2")
+                validate(version)
+                if self._conn.execute("PRAGMA foreign_key_check").fetchall():
+                    raise StoreError("CONFLICT", "database has foreign key violations")
+                if version == 1:
+                    if existing_v1:
+                        # Hold the write lock while a separate read connection backs up
+                        # the exact v1 ledger, including commits before this lock.
+                        backup_path = Path(f"{self.path}.v1-{secrets.token_hex(8)}.backup")
+                        fd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                        os.close(fd)
+                        try:
+                            source = sqlite3.connect(str(self.path))
+                            try:
+                                backup = sqlite3.connect(str(backup_path))
+                                try:
+                                    source.backup(backup)
+                                finally:
+                                    backup.close()
+                            finally:
+                                source.close()
+                        except Exception:
+                            backup_path.unlink(missing_ok=True)
+                            raise
+                    statements = Path(__file__).with_name("m3.sql").read_text(encoding="utf-8")
+                    for statement in statements.split(";\n"):
+                        if statement.strip():
+                            self._conn.execute(statement)
+                    self._conn.execute("INSERT INTO schema_migrations VALUES(2,'m3-1',?)", (_now(),))
+                    self._conn.execute("PRAGMA user_version=2")
+            validate(2)
 
     def execute_idempotent(self, principal, method, path, key, request, operation, *, created_at=None, expires_at=None):
         request_hash = hashlib.sha256(_json(request).encode("utf-8")).hexdigest()
@@ -356,14 +395,14 @@ class Store:
         return self.get_decision(decision_id)
 
     def create_action_invocation(self, invocation_id, principal, target, action, arguments, *, effect,
-                                 outcome, status, shadow, decision_id=None, created_at=None):
+                                 outcome, status, shadow, decision_id=None, created_at=None, output_ref=None):
         """The gate's first verdict is check 1 of the invocation, committed with it."""
         with self._write():
             self._conn.execute(
-                "INSERT INTO action_invocations(id,principal,target_kind,plugin_id,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at)"
-                " VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?)",
+                "INSERT INTO action_invocations(id,principal,target_kind,plugin_id,action,arguments,effect,outcome,status,shadow,executed,decision_id,created_at,output_ref)"
+                " VALUES(?,?,?,?,?,?,?,?,?,?,0,?,?,?)",
                 (invocation_id, principal, target["kind"], target.get("plugin_id"), action, _json(arguments), effect,
-                 outcome, status, int(shadow), decision_id, created_at or _now()),
+                 outcome, status, int(shadow), decision_id, created_at or _now(), _json(output_ref) if output_ref is not None else None),
             )
             self._conn.execute(
                 "INSERT INTO action_gate_checks(invocation_id,seq,outcome,shadow) VALUES(?,1,?,?)",
@@ -403,8 +442,31 @@ class Store:
             raise StoreError("NOT_FOUND")
         result = dict(row)
         result["arguments"] = json.loads(result["arguments"])
+        result["output_ref"] = json.loads(result["output_ref"]) if result["output_ref"] is not None else None
         result["checks"] = [dict(check) for check in checks]
         return result
+
+    def list_action_invocations(self, *, after=0, limit=50, event_id=None):
+        """Action history in insertion order; caller performs principal authorization."""
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise StoreError("INVALID_REQUEST")
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT rowid,* FROM action_invocations a WHERE rowid>? "
+                "AND (? IS NULL OR EXISTS(SELECT 1 FROM event_links l WHERE l.action_id=a.id AND l.event_id=?)) "
+                "ORDER BY rowid LIMIT ?", (after, event_id, event_id, limit + 1)).fetchall()
+        items = []
+        for row in rows[:limit]:
+            target = {"kind": row["target_kind"]}
+            if row["plugin_id"] is not None:
+                target["plugin_id"] = row["plugin_id"]
+            items.append({"id": row["id"], "target": target, "action": row["action"],
+                          "arguments": json.loads(row["arguments"]), "effect": row["effect"],
+                          "outcome": row["outcome"], "status": row["status"],
+                          "shadow": bool(row["shadow"]), "executed": bool(row["executed"]),
+                          "output_ref": json.loads(row["output_ref"]) if row["output_ref"] else None,
+                          "decision_id": row["decision_id"], "created_at": row["created_at"]})
+        return {"items": items, "next_after": rows[limit - 1]["rowid"] if len(rows) > limit else None}
 
     def put_content(self, sha256, path, created_by, *, principals=()):
         if not re.fullmatch(r"[0-9a-f]{64}", sha256):
@@ -474,28 +536,351 @@ class Store:
         return {"items": items, "next_after": items[-1]["seq"] if len(rows) > limit else None}
 
     def record_event(self, event_id, source, sender_id, raw_ref, dedupe_key, trust, *, received_at=None):
+        if not isinstance(raw_ref, dict) or set(raw_ref) != {"path", "sha256"}:
+            raise StoreError("INVALID_REQUEST", "invalid content reference")
         values = (event_id, source, sender_id, _json(raw_ref), dedupe_key, trust, received_at or _now())
         with self._write():
             old = self._conn.execute("SELECT * FROM events WHERE source=? AND dedupe_key=?", (source, dedupe_key)).fetchone()
             if old:
-                expected = (old["source"], old["sender_id"], old["raw_ref"], old["dedupe_key"], old["trust"])
-                if expected != values[1:6]:
+                if (old["sender_id"] != sender_id or old["trust"] != trust
+                        or json.loads(old["raw_ref"])["sha256"] != raw_ref.get("sha256")):
                     raise StoreError("CONFLICT", "event dedupe key has different content")
                 return self.get_event(old["id"])
+            self._check_content_ref(raw_ref)
             self._conn.execute(
-                "INSERT INTO events(id,source,sender_id,raw_ref,dedupe_key,trust,received_at) VALUES(?,?,?,?,?,?,?)", values
+                "INSERT INTO events(id,source,sender_id,raw_ref,dedupe_key,trust,received_at,processing) VALUES(?,?,?,?,?,?,?,?)",
+                (*values, _json({"stage": "received", "status": "pending"}))
             )
-        return self.get_event(event_id)
+            return self._emit_event(event_id)
 
     def get_event(self, event_id):
         with self._lock:
             row = self._conn.execute("SELECT * FROM events WHERE id=?", (event_id,)).fetchone()
-        if not row:
-            raise StoreError("NOT_FOUND")
-        result = dict(row)
-        result["raw_ref"] = json.loads(result["raw_ref"])
-        result["triage"] = json.loads(result["triage"]) if result["triage"] else None
+            if not row:
+                raise StoreError("NOT_FOUND")
+            links = self._conn.execute("SELECT bot_id,session_id,message_id,action_id,decision_id FROM event_links WHERE event_id=? ORDER BY rowid", (event_id,)).fetchall()
+            result = dict(row)
+            result["raw_ref"] = json.loads(result["raw_ref"])
+            result["triage"] = json.loads(result["triage"]) if result["triage"] else None
+            if result["processing"] is None:
+                del result["processing"]
+            else:
+                result["processing"] = json.loads(result["processing"])
+            if links:
+                result["links"] = [{k: v for k, v in dict(link).items() if v is not None} for link in links]
+            return result
+
+    def _check_content_ref(self, ref):
+        if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
+            raise StoreError("INVALID_REQUEST", "invalid content reference")
+        row = self._conn.execute("SELECT path FROM content_objects WHERE sha256=?", (ref["sha256"],)).fetchone()
+        if not row or row["path"] != ref["path"]:
+            raise StoreError("INVALID_REQUEST", "unknown content reference")
+
+    def _emit_event(self, event_id):
+        event = self.get_event(event_id)
+        self.append_stream_event("event.received", event)
+        return event
+
+    def _operation(self, event_id, kind, key, request):
+        digest = hashlib.sha256(_json(request).encode("utf-8")).hexdigest()
+        row = self._conn.execute("SELECT request_hash,response FROM event_operations WHERE event_id=? AND kind=? AND operation_key=?", (event_id, kind, key)).fetchone()
+        if row:
+            if row["request_hash"] != digest:
+                raise StoreError("CONFLICT", "event operation key has different content")
+            return digest, json.loads(row["response"])
+        return digest, None
+
+    def _remember_operation(self, event_id, kind, key, digest, result):
+        self._conn.execute("INSERT INTO event_operations VALUES(?,?,?,?,?)", (event_id, kind, key, digest, _json(result)))
+
+    def _add_event_link(self, event_id, link):
+        fields = ("bot_id", "session_id", "message_id", "action_id", "decision_id")
+        if not isinstance(link, dict) or not link or set(link) - set(fields) or any(not isinstance(v, str) or not v for v in link.values()):
+            raise StoreError("INVALID_REQUEST", "invalid event link")
+        if link.get("bot_id") and link.get("session_id"):
+            if not self._conn.execute("SELECT 1 FROM sessions WHERE id=? AND bot_id=?", (link["session_id"], link["bot_id"])).fetchone():
+                raise StoreError("CONFLICT", "session belongs to a different bot")
+        if link.get("session_id") and link.get("message_id"):
+            if not self._conn.execute("SELECT 1 FROM session_messages WHERE session_id=? AND mid=?", (link["session_id"], link["message_id"])).fetchone():
+                raise StoreError("CONFLICT", "message belongs to a different session")
+        digest = hashlib.sha256(_json(link).encode("utf-8")).hexdigest()
+        self._conn.execute("INSERT OR IGNORE INTO event_links VALUES(?,?,?,?,?,?,?)", (event_id, digest, *(link.get(key) for key in fields)))
+
+    def set_event_processing(self, event_id, processing, *, triage=_UNSET):
+        if (not isinstance(processing, dict) or set(processing) - {"stage", "status", "reason"}
+                or processing.get("stage") not in {"received", "triaged", "routed"}
+                or processing.get("status") not in {"pending", "processing", "failed", "limited", "recovered"}
+                or ("reason" in processing and (not isinstance(processing["reason"], str) or not processing["reason"]))):
+            raise StoreError("INVALID_REQUEST", "invalid event processing state")
+        if triage is not _UNSET and triage is not None:
+            if (not isinstance(triage, dict) or set(triage) != {"category", "urgency", "summary"}
+                    or triage["urgency"] not in {"low", "normal", "high"}
+                    or any(not isinstance(triage[k], str) or not triage[k] for k in ("category", "summary"))):
+                raise StoreError("INVALID_REQUEST", "invalid triage")
+        with self._write():
+            old = self.get_event(event_id)
+            value = old["triage"] if triage is _UNSET else triage
+            stages = {"received": 0, "triaged": 1, "routed": 2}
+            if old.get("processing") and stages[processing["stage"]] < stages[old["processing"]["stage"]]:
+                raise StoreError("CONFLICT", "event processing stage cannot move backwards")
+            if old["triage"] is not None and value is None:
+                raise StoreError("CONFLICT", "event triage cannot be erased")
+            if old.get("processing") == processing and old["triage"] == value:
+                return old
+            self._conn.execute("UPDATE events SET processing=?,triage=? WHERE id=?", (_json(processing), _json(value) if value is not None else None, event_id))
+            return self._emit_event(event_id)
+
+    def route_event(self, event_id, route, *, links=(), processing=None):
+        if route not in {"ignore", "list", "wake", "escalate"} or not isinstance(links, (list, tuple)):
+            raise StoreError("INVALID_REQUEST")
+        if processing is not None and (not isinstance(processing, dict) or processing.get("stage") != "routed"):
+            raise StoreError("INVALID_REQUEST", "routing requires routed processing stage")
+        if processing is None:
+            processing = {"stage": "routed", "status": "pending"}
+        request = {"route": route, "links": list(links), "processing": processing}
+        with self._write():
+            event = self.get_event(event_id)
+            digest, prior = self._operation(event_id, "route", "route", request)
+            if prior is not None:
+                return self.get_event(event_id)
+            if event["route"] is not None and event["route"] != route:
+                raise StoreError("CONFLICT", "event already routed")
+            for link in links:
+                self._add_event_link(event_id, link)
+            self._conn.execute("UPDATE events SET route=? WHERE id=?", (route, event_id))
+            # set_event_processing publishes the fully updated row, even if the
+            # processing value itself did not change.
+            self.set_event_processing(event_id, processing)
+            if event.get("processing") == processing:
+                self._emit_event(event_id)
+            result = self.get_event(event_id)
+            self._remember_operation(event_id, "route", "route", digest, result)
+            return result
+
+    def link_event(self, event_id, link, *, link_key):
+        """Add an independently produced association once, with its stream event."""
+        if not isinstance(link_key, str) or not link_key:
+            raise StoreError("INVALID_REQUEST")
+        with self._write():
+            self.get_event(event_id)
+            digest, prior = self._operation(event_id, "link", link_key, link)
+            if prior is not None:
+                return self.get_event(event_id)
+            self._add_event_link(event_id, link)
+            result = self._emit_event(event_id)
+            self._remember_operation(event_id, "link", link_key, digest, result)
+            return result
+
+    def list_events(self, *, after=0, limit=50, bot_id=None):
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
+            raise StoreError("INVALID_REQUEST")
+        with self._lock:
+            rows = self._conn.execute("SELECT rowid,id FROM events e WHERE rowid>? AND (? IS NULL OR EXISTS(SELECT 1 FROM event_links l WHERE l.event_id=e.id AND l.bot_id=?)) ORDER BY rowid LIMIT ?", (after, bot_id, bot_id, limit + 1)).fetchall()
+            return {"items": [self.get_event(row["id"]) for row in rows[:limit]], "next_after": rows[limit - 1]["rowid"] if len(rows) > limit else None}
+
+    def event_snapshot(self):
+        """Read all events and their stream watermark from one transaction."""
+        with self._write():
+            high = self._conn.execute("SELECT COALESCE(max(seq),0) FROM stream_events WHERE epoch=?", (self.epoch,)).fetchone()[0]
+            ids = self._conn.execute("SELECT id FROM events ORDER BY rowid").fetchall()
+            return {"epoch": self.epoch, "high_watermark": high, "events": [self.get_event(row["id"]) for row in ids]}
+
+    def save_event_draft(self, event_id, invocation_id, principal, target, action, arguments, *, effect,
+                         outcome, status, shadow, output_ref, decision_id=None, draft_key="default"):
+        """Commit a draft, its first gate check and event links as one operation."""
+        if not isinstance(draft_key, str) or not draft_key:
+            raise StoreError("INVALID_REQUEST")
+        request = {"principal": principal, "target": target, "action": action, "arguments": arguments,
+                   "effect": effect, "outcome": outcome, "status": status, "shadow": shadow,
+                   "output_ref": output_ref, "decision_id": decision_id}
+        with self._write():
+            self.get_event(event_id)
+            digest, prior = self._operation(event_id, "draft", draft_key, request)
+            if prior is not None:
+                return self.get_action_invocation(prior["id"])
+            self._check_content_ref(output_ref)
+            result = self.create_action_invocation(invocation_id, principal, target, action, arguments, effect=effect,
+                                                   outcome=outcome, status=status, shadow=shadow,
+                                                   decision_id=decision_id, output_ref=output_ref)
+            link = {"action_id": invocation_id}
+            if decision_id is not None:
+                link["decision_id"] = decision_id
+            self._add_event_link(event_id, link)
+            self._emit_event(event_id)
+            self._remember_operation(event_id, "draft", draft_key, digest, {"id": invocation_id})
+            return result
+
+    def commit_event_quota(self, event_id, charge_id, charges):
+        """Atomically admit all caller-resolved buckets or none; replay is stable."""
+        fields = ("scope", "key", "metric", "period", "timezone", "window_start")
+        if not isinstance(charge_id, str) or not charge_id or not isinstance(charges, list) or not charges:
+            raise StoreError("INVALID_REQUEST")
+        seen = set()
+        for item in charges:
+            if (not isinstance(item, dict) or set(item) != set(fields) | {"maximum", "amount"}
+                    or any(not isinstance(item[key], str) or not item[key] for key in fields)
+                    or type(item["maximum"]) is not int or item["maximum"] < 0
+                    or type(item["amount"]) is not int or item["amount"] <= 0):
+                raise StoreError("INVALID_REQUEST", "invalid quota charge")
+            key = tuple(item[name] for name in fields)
+            if key in seen:
+                raise StoreError("INVALID_REQUEST", "duplicate quota bucket")
+            seen.add(key)
+        where = "scope=? AND key=? AND metric=? AND period=? AND timezone=? AND window_start=?"
+        with self._write():
+            event = self.get_event(event_id)
+            digest, prior = self._operation(event_id, "quota", charge_id, charges)
+            if prior is not None:
+                return prior
+            buckets = []
+            for item in charges:
+                key = tuple(item[name] for name in fields)
+                self._conn.execute("INSERT OR IGNORE INTO limits VALUES(?,?,?,?,?,?,?,?,?)", (*key, item["maximum"], 0, 0))
+                row = self._conn.execute("SELECT * FROM limits WHERE " + where, key).fetchone()
+                if row is None:
+                    raise StoreError("INVALID_REQUEST", "invalid quota bucket")
+                if row["maximum"] != item["maximum"]:
+                    raise StoreError("CONFLICT", "quota maximum differs from stored bucket")
+                buckets.append((item, key, dict(row)))
+            rejected = any(row["tripped"] or row["used"] + item["amount"] > row["maximum"] for item, _, row in buckets)
+            for item, key, row in buckets:
+                if not rejected:
+                    self._conn.execute("UPDATE limits SET used=used+? WHERE " + where, (item["amount"], *key))
+                elif not row["tripped"] and row["used"] + item["amount"] > row["maximum"]:
+                    self._conn.execute("UPDATE limits SET tripped=1 WHERE " + where, key)
+                    tripped = {**row, "tripped": True}
+                    self.append_stream_event("limit.tripped", tripped)
+            if rejected:
+                processing = dict(event.get("processing", {"stage": "received"}))
+                processing.update(status="limited", reason="quota limit reached")
+                self.set_event_processing(event_id, processing)
+            limits = []
+            for _, key, _ in buckets:
+                row = dict(self._conn.execute("SELECT * FROM limits WHERE " + where, key).fetchone())
+                row["tripped"] = bool(row["tripped"])
+                limits.append(row)
+            result = {"accepted": not rejected, "limits": limits}
+            self._remember_operation(event_id, "quota", charge_id, digest, result)
+            return result
+
+    def list_limits(self):
+        with self._lock:
+            result = [dict(row) for row in self._conn.execute("SELECT * FROM limits ORDER BY scope,key,metric,window_start")]
+        for row in result:
+            row["tripped"] = bool(row["tripped"])
         return result
+
+    def admit_event_route(self, event_id, charge_id, charges, route, *, links=(), processing=None):
+        """Admit the quota and record the corresponding route atomically."""
+        with self._write():
+            event = self.get_event(event_id)
+            request = {"charges": charges, "route": route, "links": list(links), "processing": processing}
+            attempt_digest, attempt = self._operation(event_id, "admission_attempt", charge_id, request)
+            if attempt is not None:
+                return attempt
+            digest, prior = self._operation(event_id, "admission", "route", request)
+            if prior is not None:
+                return {"quota": prior["quota"], "event": self.get_event(event_id)}
+            if event["route"] is not None:
+                raise StoreError("CONFLICT", "event was already routed without this admission")
+            if self._conn.execute("SELECT 1 FROM event_operations WHERE event_id=? AND kind='quota' AND operation_key=?", (event_id, charge_id)).fetchone():
+                raise StoreError("CONFLICT", "quota was committed separately from routing")
+            result = self.commit_event_quota(event_id, charge_id, charges)
+            if result["accepted"]:
+                event = self.route_event(event_id, route, links=links, processing=processing)
+                self._remember_operation(event_id, "admission", "route", digest, {"quota": result})
+            else:
+                event = self.get_event(event_id)
+            response = {"quota": result, "event": event}
+            self._remember_operation(event_id, "admission_attempt", charge_id, attempt_digest, response)
+            return response
+
+    def set_plugin_runtime(self, plugin_id, state, *, reason=None):
+        if state not in {"running", "disconnected", "crashed", "timed_out", "quarantined"} or (reason is not None and (not isinstance(reason, str) or not reason)):
+            raise StoreError("INVALID_REQUEST")
+        with self._write():
+            self._conn.execute("INSERT INTO plugin_runtime VALUES(?,?,?) ON CONFLICT(plugin_id) DO UPDATE SET state=excluded.state,reason=excluded.reason", (plugin_id, state, reason))
+            return self.get_plugin_runtime(plugin_id)
+
+    @staticmethod
+    def _plugin_permissions(permissions):
+        if (not isinstance(permissions, (list, tuple))
+                or any(not isinstance(item, str) or not item for item in permissions)):
+            raise StoreError("INVALID_REQUEST", "invalid permissions")
+        return sorted(set(permissions))
+
+    def register_plugin(self, plugin_id, manifest_hash, *, enabled=True, declared_permissions=_UNSET):
+        """Bind verified declarations to the unchanged, host-validated manifest hash."""
+        if (not isinstance(plugin_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", plugin_id)
+                or not isinstance(manifest_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", manifest_hash)
+                or type(enabled) is not bool):
+            raise StoreError("INVALID_REQUEST")
+        declared = (_UNSET if declared_permissions is _UNSET
+                    else self._plugin_permissions(declared_permissions))
+        with self._write():
+            inserted = self._conn.execute("INSERT OR IGNORE INTO plugins VALUES(?,?,?)", (plugin_id, manifest_hash, int(enabled))).rowcount == 1
+            row = self._conn.execute("SELECT * FROM plugins WHERE id=?", (plugin_id,)).fetchone()
+            if row["manifest_hash"] != manifest_hash or bool(row["enabled"]) != enabled:
+                raise StoreError("CONFLICT", "plugin registration differs")
+            self._conn.execute("INSERT OR IGNORE INTO plugin_access VALUES(?,NULL,1)", (plugin_id,))
+            access = self.get_plugin_access(plugin_id)
+            if declared is not _UNSET:
+                if not set(access["grants"]).issubset(declared):
+                    raise StoreError("CONFLICT", "existing grants exceed declared permissions")
+                if access["declared_permissions"] is not None and access["declared_permissions"] != declared:
+                    raise StoreError("CONFLICT", "manifest declarations differ")
+                if access["declared_permissions"] is None:
+                    self._conn.execute("UPDATE plugin_access SET declared_permissions=?,revision=revision+? WHERE plugin_id=?",
+                                       (_json(declared), 0 if inserted else 1, plugin_id))
+            return self.get_plugin_access(plugin_id)
+
+    def get_plugin_access(self, plugin_id):
+        """Read manifest binding, enablement and grants from one SQLite snapshot."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT p.id,p.manifest_hash,p.enabled,a.declared_permissions,a.revision,g.permission "
+                "FROM plugins p LEFT JOIN plugin_access a ON a.plugin_id=p.id "
+                "LEFT JOIN grants g ON g.plugin_id=p.id WHERE p.id=? ORDER BY g.permission", (plugin_id,)).fetchall()
+        if not rows:
+            raise StoreError("NOT_FOUND")
+        row = rows[0]
+        return {"id": row["id"], "manifest_hash": row["manifest_hash"], "enabled": bool(row["enabled"]),
+                "declared_permissions": json.loads(row["declared_permissions"]) if row["declared_permissions"] is not None else None,
+                "grants": [item["permission"] for item in rows if item["permission"] is not None],
+                "revision": row["revision"] if row["revision"] is not None else 1}
+
+    def update_plugin_access(self, plugin_id, *, expected_revision, enabled=None, grants=None):
+        """Compare-and-swap enablement and verified grants in one transaction."""
+        if (type(expected_revision) is not int or expected_revision < 1
+                or (enabled is not None and type(enabled) is not bool)
+                or (enabled is None and grants is None)):
+            raise StoreError("INVALID_REQUEST")
+        requested = self._plugin_permissions(grants) if grants is not None else None
+        with self._write():
+            access = self.get_plugin_access(plugin_id)
+            if access["revision"] != expected_revision:
+                raise StoreError("CONFLICT", "plugin revision changed")
+            effective = access["grants"] if requested is None else requested
+            declared = access["declared_permissions"]
+            if ((requested is not None or enabled is True) and effective
+                    and (declared is None or not set(effective).issubset(declared))):
+                raise StoreError("CONFLICT", "grants exceed declared permissions")
+            self._conn.execute("INSERT OR IGNORE INTO plugin_access VALUES(?,NULL,1)", (plugin_id,))
+            if enabled is not None:
+                self._conn.execute("UPDATE plugins SET enabled=? WHERE id=?", (int(enabled), plugin_id))
+            if requested is not None:
+                self._conn.execute("DELETE FROM grants WHERE plugin_id=?", (plugin_id,))
+                self._conn.executemany("INSERT INTO grants VALUES(?,?)", ((plugin_id, item) for item in requested))
+            self._conn.execute("UPDATE plugin_access SET revision=revision+1 WHERE plugin_id=?", (plugin_id,))
+            return self.get_plugin_access(plugin_id)
+
+    def get_plugin_runtime(self, plugin_id):
+        with self._lock:
+            row = self._conn.execute("SELECT state,reason FROM plugin_runtime WHERE plugin_id=?", (plugin_id,)).fetchone()
+        if row is None:
+            raise StoreError("NOT_FOUND")
+        return {key: value for key, value in dict(row).items() if value is not None}
 
     def _task_lifecycle(self, kind, data):
         """Persist the event and its subscriber outbox inside the caller's transaction."""

@@ -79,6 +79,66 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate({'$ref': '#/components/schemas/SessionMessage'}, legacy | {'turn_id': bad})
 
+    def test_m3_extensions_preserve_legacy_and_validate_new_values(self):
+        bases = {
+            'Event': next(f for f in FIXTURES if f['path'] == '/v1/events' and f['method'] == 'post')['response'],
+            'Plugin': next(f for f in FIXTURES if f['path'] == '/v1/plugins' and f['method'] == 'get')['response']['items'][0],
+            'Action': next(f for f in FIXTURES if f['path'] == '/v1/actions' and f['method'] == 'post')['response'],
+            'Decision': next(f for f in FIXTURES if f['path'] == '/v1/decisions/{id}/answer')['response'],
+        }
+        for name, cases in read('m3.fixtures.json').items():
+            schema = {'$ref': '#/components/schemas/' + name}
+            validate(schema, bases[name])  # Previous response remains valid.
+            for patch in cases['positive']:
+                with self.subTest(name=name, patch=patch): validate(schema, bases[name] | patch)
+            for patch in cases['negative']:
+                with self.subTest(name=name, patch=patch), self.assertRaises(ValidationError):
+                    validate(schema, bases[name] | patch)
+
+    def test_event_snapshot_and_repeated_received_replace_by_identity(self):
+        fixture = next(f for f in FIXTURES if f['path'] == '/v1/snapshot')['response']
+        validate({'$ref': '#/components/schemas/Snapshot'}, fixture)
+        received = [e for e in read('ws.fixtures.json')['positive'] if e['type'] == 'event.received']
+        self.assertEqual(len(received), 2)
+        self.assertEqual(received[0]['data']['id'], received[1]['data']['id'])
+        self.assertLess(received[0]['seq'], received[1]['seq'])
+        projection = {event['data']['id']: event['data'] for event in received}
+        self.assertEqual(projection[received[0]['data']['id']]['processing']['status'], 'recovered')
+        snapshot = copy.deepcopy(fixture)
+        snapshot['objects']['events'] = list(projection.values())
+        validate({'$ref': '#/components/schemas/Snapshot'}, snapshot)
+        snapshot['objects']['events'][0]['processing']['stage'] = 'invented'
+        with self.assertRaises(ValidationError): validate({'$ref': '#/components/schemas/Snapshot'}, snapshot)
+
+    def test_action_history_and_event_dedupe_conflict_shape(self):
+        op = API['paths']['/v1/action-invocations']['get']
+        self.assertEqual(op['operationId'], 'get_action_invocations')
+        self.assertIn('event_id', [p['name'] for p in op['parameters']])
+        error = {'error': {'code': 'CONFLICT', 'message': 'CONFLICT', 'request_id': 'fixture'}}
+        validate({'$ref': '#/components/schemas/Error'}, error)
+        rpc = Draft202012Validator(read('plugin-rpc.schema.json'))
+        rpc.validate({'jsonrpc': '2.0', 'id': 2, 'error': {'code': -32602, 'message': 'CONFLICT'}})
+
+    def test_business_dedupe_examples_are_contract_valid(self):
+        cases = read('event-dedupe.fixtures.json')
+        self.assertEqual({x['name'] for x in cases}, {
+            'same_body', 'same_body_different_path', 'different_body', 'different_sender', 'different_trust'})
+        rpc = Draft202012Validator(read('plugin-rpc.schema.json'))
+        for case in cases:
+            with self.subTest(case=case['name']):
+                for event in (case['original'], case['candidate']):
+                    validate({'$ref': '#/components/schemas/Event'}, event)
+                rpc.validate(case['rpc'])
+                if case['status'] == 201:
+                    validate({'$ref': '#/components/schemas/Event'}, case['http'])
+                    self.assertEqual(case['http'], case['original'])
+                    self.assertTrue(case['rpc']['result']['accepted'])
+                else:
+                    self.assertEqual(case['status'], 409)
+                    validate({'$ref': '#/components/schemas/Error'}, case['http'])
+                    self.assertEqual(case['http']['error']['code'], 'CONFLICT')
+                    self.assertEqual(case['rpc']['error']['message'], 'CONFLICT')
+
     def test_run_reason_fixtures_preserve_legacy_requests_and_reject_spoofing(self):
         fixtures = read('run-reasons.fixtures.json')
         legacy = next(f for f in FIXTURES if f['method'] == 'post' and f['path'] == '/v1/runs')['request']

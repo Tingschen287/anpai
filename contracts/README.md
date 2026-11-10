@@ -250,3 +250,22 @@ external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shad
 连接器超时拿不到回执时将 turn 和相关 Session/Run 标为 unknown，禁止自动重派和新写入，不能凭超时解除门禁。旧轮保持 unknown；可信连接器或监管进程先保存回执或执行已停且不能再写的证据，再由受信原生 UI 验证 owner 身份并显式确认处理；服务按既有签名桥续接流程，在同一事务消费绑定证明、记录 `turn_unknown_resolutions` 并创建新 Session。只有输入通道隔离、lease 过期、重启或能重新打开会话均不算停稳证据；没有证据就持续阻止写入。重启时 cancel_pending 同样转 unknown。已结束或 unknown 轮次的迟到事件仍留在原轮，不自动改判。Claude 的 message_stop/exit 0 不能单独证明成功，需最终非错误 result；Kimi end_turn 不证明工具成功，另看 tool 状态。Kimi 取消后的 usage_update 是上下文 used/size，不是本轮计费 token；未报告的输入和输出 token 用 null，不填 0。
 
 **验证范围：**契约测试可验证形状、数据库约束、假宿主租约和恢复场景；无法用本仓契约证明真实 CLI 互斥、操作系统沙箱、签名桥或插件宿主实现。A3 原始版本的实测证据仅用于确定契约，产品连接器必须另做端到端复验。
+
+## M3 事件与插件（向后兼容补充）
+
+Event 可选 `processing`：`stage` 是 received、triaged、routed，`status` 是 pending、processing、failed、limited、recovered，`reason` 可选且须过滤秘密；阶段与处理状态分开记录，恢复不抹掉事件。可选 `links` 是关联数组，每项可以记录目标 `bot_id`、`session_id`、`message_id`、草稿 `action_id` 和 `decision_id`；Action 和 Decision 可选 `event_id` 提供反向关联。不存在关联时不编造 ID。理由：公开处理进度和去向，同时保留旧 Event 形状（设计 §7、§8）。
+
+`event.received` 除初次接收外，也在分诊、排队、路由、草稿和受限状态发生变化时发布完整 Event；对象和对应增量同事务提交。客户端按同一 epoch 的 seq 顺序，用 Event.id 替换投影，而不是把每条视作新消息。Snapshot.objects 可选 `events`，M3 服务快照应返回授权范围内该高水位的一致事件集；无此字段的旧快照依然合法。理由：复用已有类型，兼容严格枚举客户端并支持断线恢复（设计 §4.2、§7）。
+
+`GET /v1/action-invocations` 是动作调用历史，支持 `limit`、`after` 和可选 `event_id`，返回 `{items,next_after}`；每个 Action 仍按对象权限过滤，原 `GET /v1/actions` 仍是动作目录。理由：按事件找到已持久化的影子草稿和关联决定（设计 §7、§8）。
+
+同一 `source` 和 `dedupe_key` 的过滤后正文哈希、`sender_id` 与服务赋予的 `trust` 均相同，重复投递复用原事件，不再创建路由、草稿或扣费；不同合法 `raw_ref.path` 不影响复用，保留原引用。哈希或身份不同不覆盖原件，HTTP 返回已有的 `409 CONFLICT`，插件 RPC 返回已有 `-32602`、message 为 `CONFLICT`。过滤会使仅在被遮蔽秘密上有差异的原文不可区分，不持久化未过滤原文或其摘要来消除这一局限。这和 HTTP 幂等键冲突独立。`event.emit` 的 `{accepted:true}` 仅在过滤后的原文引用和事件持久化成功后返回；相同业务键的安全重投也可返回 true，失败或冲突不得回 true，来源收到 true 后才可推进对应游标。理由：去重不丢原件，也不把排队误当落盘（设计 §7）。
+
+Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected、crashed、timed_out 或 quarantined，原因须过滤秘密。插件清单及读取结果可选 `capabilities_v1`：activation 条件分 startup、event（带 event）、panel（带 panel_id）；event_sources 是来源名；permissions 只列既有契约的 `tasks.project` grant 和已有插件夹具中的 `event.emit` 示例。此字段只表达可识别的子集，原 `activation`、`events`、`permissions` 和 `grants` 仍保留；来源必须与认证插件已声明且获授的范围匹配。设计 §10 没有给完整权限名或 source 作用域的封闭词表，此字段不定义新的授权映射，不得根据缺席推定拒绝或授权。理由：展示运行状态及已知声明而不收紧旧插件（设计 §7、§10）。
+
+## M3 待 owner 确认
+
+- 额度配置和全局熔断恢复的操作缺失；设计 §8 要求额度及熔断，可选服务配置文件或受控 API。
+- 监听规则缺群、消息类型和显式优先级；设计 §7 提到这些条件，可选扩展现有规则或继续使用当前字段和数组顺序。
+- 按来源选择分诊模型的配置及失败重试约定缺失；设计 §7 要求使用者按来源选择模型，可选逐来源配置或统一配置并显式指定例外。
+- 群、对话、来源消息时间或序号及 thread 额度归属的映射缺失；设计 §7–§8 要求来源分诊和单条对话额度，可选来源适配器提供映射或由服务建立映射。
