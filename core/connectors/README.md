@@ -93,3 +93,57 @@ ANPAI_REAL_CLAUDE=1 python3.12 -m unittest discover -s tests/core/connectors -v
 验证中文流和 native resume 上下文；不创建新认证环境，不读取认证文件。
 连接器部分覆盖 M1 测试点 03、08、09、10、11、20。
 完整 App/API/签名证明及真实故障验收仍由 M1 集成执行，不能以这些单测代替。
+
+## Codex CLI 连接器
+
+`CodexConnector` 与上面的 `ClaudeConnector` 共用 `LeaseGate`、`Session`、`Turn`。
+服务仍是唯一写账本的人；连接器只翻译事件。原生线程 id 记在 `("codex", thread_id)` 下，
+不跟 Claude 的 native id 混用。`capabilities.service_lease_required` 为 true。
+sandbox 声明 unknown：不传 `-s`，也不传任何跳过确认的参数
+（`--dangerously-bypass-approvals-and-sandbox`、`--dangerously-bypass-hook-trust`、
+`--approve-for-me`、`--full-auto`）。不读、不复制认证，不改 `~/.codex`。
+子进程继承现有登录环境，只额外带上 `Session.env`。
+
+每次 `send` 起一个进程，提示从 stdin 送（参数是 `-`），不放进 argv。
+模型必须显式 `-m`，思考程度必须是 low / medium / high / xhigh / max 之一，
+用 `--config model_reasoning_effort="<值>"` 只覆盖这一次进程。
+缺模型或缺思考程度直接拒绝，不让 CLI 去读配置里的默认值。
+
+- 第一轮：`codex exec --json --color never --skip-git-repo-check -m <model> --config ... -C <workdir> -`
+  CLI 在 `thread.started` 里分配 `thread_id`，连接器不能预分配。
+- 之后：`codex exec resume --json --skip-git-repo-check -m <model> --config ... <thread_id> -`
+  （`codex exec resume` 没有 `-C` / `--color`，工作目录用子进程 cwd）。
+  `--skip-git-repo-check` 只允许非 git 工作区，不跳过命令确认。
+
+| Codex JSONL（0.165） | 契约事件 |
+| --- | --- |
+| `item.*` / `agent_message` 文本 | session.output；同一 item 只补新增后缀 |
+| `reasoning` | 不进正文 |
+| `command_execution`、`file_change`、`mcp_tool_call`、`web_search`、`collab_tool_call`、`todo_list` | tool_call，完成时再 tool_result；`declined` 记入终态 permission_denials |
+| `turn.completed` | usage，然后 done / succeeded |
+| `turn.failed` | usage（没有则为 null），然后 error / failed |
+| 取消之后的 `turn.completed` | 不是取消回执，结论 unknown |
+| 取消之后的 `turn.failed` | interrupted 回执 |
+
+用量按计费口径，事件里只有本轮四个契约字段：
+
+- `input_tokens` 含 `cached_input_tokens` 时，先减去缓存读。缓存读不进 input。
+- 只有裸整数或单独的 `total_tokens` 时，全部计入 input，output 记 0。
+- 缺了的分量记 null，不用 0 假装知道。`reasoning_output_tokens` 是 output 的子集，不另加。
+- CLI 给的是这条线程的累计快照。同一进程里按 native id 减上一笔，事件报本轮增量。
+  进程重启后没有基线，下一笔按全量报，宁高勿低。
+
+SIGINT 打到独立进程组，先标 cancel_pending。取消请求之后的事件 `late=true`，仍归这一轮。
+没有 `turn.completed` / `turn.failed`、协议损坏、启动失败、超时强杀，都是 unknown。
+收到终态也要等进程组消失。原 unknown 会话不因 `resume` 改判；`resume` 不调用 CLI。
+
+```sh
+python3.12 -m unittest discover -s tests/core/connectors -v
+ANPAI_REAL_CODEX=1 python3.12 -m unittest discover -s tests/core/connectors -v
+```
+
+真机测试默认跳过。打开后用现有登录，显式 `-m gpt-6-luna`（可用 `ANPAI_CODEX_MODEL` 覆盖）
+和思考程度 low，固定两次调用，验证中文流和 `exec resume` 上下文。
+覆盖 M2 测试点 11（用量口径）和 18（Codex 事件与续接；真机两次调用默认不跑），
+以及连接器侧与 M1 03、08、09、10、11、20 相同的流、回执、unknown、续接和租约。
+不代替服务接线后的整单验收。

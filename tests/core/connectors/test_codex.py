@@ -1,0 +1,477 @@
+"""Codex connector tests. ANPAI_CODEX_FAKE=1 runs the synthetic CLI and exits."""
+import json
+import os
+from pathlib import Path
+import signal
+import sys
+import time
+
+
+def fake_main():
+    """Synthetic `codex exec --json`. No model, auth, or ~/.codex access."""
+    args = sys.argv[1:]
+    try:
+        request = json.loads(sys.stdin.read() or "{}")
+    except json.JSONDecodeError as exc:
+        Path("fake-error.txt").write_text(repr(exc), encoding="utf-8")
+        raise
+    mode = request.get("mode", "basic")
+    native = args[-2] if "resume" in args and args[-1] == "-" else "synthetic-native"
+    with open("fake-calls.jsonl", "a", encoding="utf-8") as log:
+        log.write(json.dumps(dict(args=args, session=os.environ.get("ANPAI_SESSION"),
+                                  env={k: v for k, v in os.environ.items()
+                                       if k.startswith("ANPAI_") or k == "PATH"})) + "\n")
+
+    def emit(value):
+        os.write(1, (json.dumps(value, ensure_ascii=False) + "\n").encode())
+
+    def text(item_id, value, phase="item.completed"):
+        emit(dict(type=phase, item=dict(id=item_id, type="agent_message", text=value)))
+
+    def finish(failed=False, usage=request.get("usage", dict(
+            input_tokens=100, cached_input_tokens=40, output_tokens=10, reasoning_output_tokens=4))):
+        if failed:
+            body = dict(type="turn.failed", error=dict(message="interrupted" if mode.startswith("cancel") else "turn failed"))
+        else:
+            body = dict(type="turn.completed")
+        if usage is not None:
+            body["usage"] = usage
+        emit(body)
+
+    def cancel(signum, frame):
+        text("item_late", "回执前🙂")
+        if mode == "cancel_success":
+            finish()
+        elif mode != "no_receipt":
+            finish(True)
+            text("item_after", "回执后")
+            finish()
+        sys.exit(0)
+
+    signal.signal(signal.SIGINT, cancel)
+    if mode == "die":
+        os.kill(os.getpid(), signal.SIGKILL)
+    emit(dict(type="thread.started", thread_id=native))
+    emit(dict(type="turn.started"))
+    if mode == "invalid":
+        os.write(1, b"{broken}\n")
+        sys.exit(0)
+    if mode == "oversize":
+        os.write(1, b"x" * (1024 * 1024 + 1))
+        sys.exit(0)
+    if mode == "mismatch":
+        emit(dict(type="thread.started", thread_id="different-native"))
+        sys.exit(0)
+    if mode == "stderr":
+        os.write(2, b"synthetic-private-diagnostic" * 1000)
+    if mode not in ("snapshot", "blocks"):
+        text("item_ready", "就绪")
+    if mode in ("cancel", "cancel_success", "no_receipt", "stall"):
+        while True:
+            time.sleep(.05)
+    if mode == "missing_result":
+        sys.exit(0)
+    path = Path("fake-context.json")
+    if request.get("remember"):
+        path.write_text(json.dumps(request["remember"]), encoding="utf-8")
+    answer = json.loads(path.read_text()) if request.get("recall") else "中文\n第二行🙂"
+    if mode == "snapshot":
+        full = "就绪" + answer
+        text("item_snap", "就绪", "item.updated")
+        text("item_snap", full, "item.updated")
+        text("item_snap", full)
+    elif mode == "blocks":
+        emit(dict(type="item.completed", item=dict(id="item_think", type="reasoning", text="不应出现的思考")))
+        text("item_body", "就绪" + answer)
+    else:
+        text("item_body", answer)
+        emit(dict(type="item.started", item=dict(
+            id="item_cmd", type="command_execution", command="synthetic",
+            aggregated_output="", exit_code=None, status="in_progress")))
+        status = "declined" if mode == "declined" else "completed"
+        emit(dict(type="item.completed", item=dict(
+            id="item_cmd", type="command_execution", command="synthetic",
+            aggregated_output="<script>数据</script>", exit_code=0, status=status)))
+    if mode == "error":
+        finish(True)
+    else:
+        finish(False)
+    if mode == "hang":
+        while True:
+            time.sleep(.05)
+    sys.exit(0)
+
+
+if os.environ.get("ANPAI_CODEX_FAKE") == "1":
+    try:
+        fake_main()
+    except Exception as exc:  # noqa: BLE001 - leave a trace the parent test can read
+        Path("fake-error.txt").write_text(repr(exc), encoding="utf-8")
+        raise
+    raise SystemExit(0)
+
+
+from concurrent.futures import ThreadPoolExecutor
+import tempfile
+import unittest
+
+from core.connectors import ConnectorError, LeaseGate, Session
+from core.connectors.codex import BYPASS, CodexConnector
+
+
+class LeaseStatus:
+    def __init__(self):
+        self.handle, self.generation, self.valid = "window", 1, True
+
+    def __call__(self, session_id, *, lease_id, generation):
+        return dict(resource_id="resource", can_write=self.valid and
+                    lease_id == self.handle and generation == self.generation)
+
+
+class CodexTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.authority = LeaseStatus()
+        self.gate = LeaseGate(self.authority)
+        self.cli = CodexConnector(self.gate, command=(sys.executable, str(Path(__file__))),
+                                  model="gpt-6-luna", effort="low", turn_timeout=5, cancel_timeout=.5)
+        self.session = self.cli.start("s1", self.tmp.name, **self.lease())
+        self.session.env = {"ANPAI_CODEX_FAKE": "1"}
+        self.turns = []
+        self.addCleanup(self.stop)
+
+    def lease(self):
+        return dict(lease_id=self.authority.handle, generation=self.authority.generation)
+
+    def stop(self):
+        for turn in self.turns:
+            if not turn.drained.is_set() and turn.process:
+                self.cli._kill(turn)
+                turn.wait(5)
+
+    def send(self, **request):
+        self.session.env.setdefault("ANPAI_CODEX_FAKE", "1")
+        turn = self.cli.send(self.session, "t" + str(len(self.turns)),
+                             json.dumps(request), **self.lease())
+        self.turns.append(turn)
+        return turn
+
+    def output(self, turn):
+        turn.wait(5)
+        events = list(turn.read(timeout=1))
+        return events, [e["data"] for e in events if e["type"] == "session.output"]
+
+    def ready(self, turn):
+        event = turn.events.get(timeout=3)
+        self.assertEqual(event["type"], "session.output")
+        self.assertEqual(event["data"]["chunk"], "就绪")
+
+    def calls(self):
+        path = Path(self.tmp.name, "fake-calls.jsonl")
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_03_events_offsets_usage_and_no_bypass(self):
+        turn = self.send()
+        events, outputs = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual(self.session.native_id, "synthetic-native")
+        self.assertFalse(self.session.fresh)
+        self.assertEqual("".join(o["chunk"] for o in outputs), "就绪中文\n第二行🙂")
+        offset = 0
+        for out in outputs:
+            self.assertEqual(out["offset"], offset)
+            self.assertFalse(out["late"])
+            offset += len(out["chunk"].encode())
+        kinds = [e["data"]["kind"] for e in events if e["type"] == "session.turn_event"]
+        self.assertEqual(kinds, ["tool_call", "tool_result", "usage", "done"])
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual(usage, dict(input_tokens=60, output_tokens=10, context_used=None, context_size=None))
+        done = events[-1]["data"]["payload"]
+        self.assertEqual(done["permission_denials"], [])
+        self.assertNotIn("不应出现的思考", "".join(o["chunk"] for o in outputs))
+        call = self.calls()[0]
+        self.assertEqual(call["args"][-1], "-")
+        self.assertIn("exec", call["args"])
+        self.assertNotIn("resume", call["args"])
+        self.assertIn("gpt-6-luna", call["args"])
+        self.assertIn('model_reasoning_effort="low"', call["args"])
+        self.assertIn("--skip-git-repo-check", call["args"])
+        self.assertTrue(all(flag not in call["args"] for flag in BYPASS))
+        self.assertNotIn("中文", " ".join(call["args"]))
+        try:
+            from jsonschema import Draft202012Validator
+        except ImportError:
+            return
+        schema = json.loads(Path("contracts/ws.schema.json").read_text())
+        for seq, event in enumerate(events, 1):
+            Draft202012Validator(schema).validate(dict(version=1, epoch="test", seq=seq, **event))
+
+    def test_03_resume_stdin_snapshot_reasoning_and_declined(self):
+        self.session.env["ANPAI_SESSION"] = "service-issued"
+        self.output(self.send(remember="marker-🙂"))
+        turn = self.send(recall=True)
+        _, output = self.output(turn)
+        self.assertIn("marker-🙂", "".join(e["chunk"] for e in output))
+        calls = self.calls()
+        self.assertNotIn("resume", calls[0]["args"])
+        self.assertIn("resume", calls[1]["args"])
+        self.assertIn("synthetic-native", calls[1]["args"])
+        self.assertNotIn("-C", calls[1]["args"])
+        self.assertTrue(all(c["session"] == "service-issued" for c in calls))
+        self.assertNotIn("marker-🙂", str(calls))
+        for mode in ("snapshot", "blocks"):
+            _, out = self.output(self.send(mode=mode))
+            self.assertEqual("".join(e["chunk"] for e in out), "就绪中文\n第二行🙂", mode)
+            self.assertNotIn("不应出现的思考", "".join(e["chunk"] for e in out))
+        denied = self.send(mode="declined")
+        events, _ = self.output(denied)
+        self.assertEqual(denied.state, "succeeded")
+        self.assertEqual(events[-1]["data"]["payload"]["permission_denials"],
+                         [{"tool_name": "command", "command": "synthetic"}])
+        self.assertTrue(any(e["data"].get("kind") == "tool_result" and e["data"]["payload"].get("is_error")
+                            for e in events))
+
+    def _once(self, sid, **request):
+        cli = CodexConnector(self.gate, command=self.cli.command, model="gpt-6-luna", effort="low",
+                             turn_timeout=5, cancel_timeout=.5)
+        session = cli.start(sid, self.tmp.name, **self.lease())
+        session.env = {"ANPAI_CODEX_FAKE": "1"}
+        turn = cli.send(session, sid, json.dumps(request), **self.lease())
+        self.turns.append(turn)
+        return cli, session, turn
+
+    def test_11_bare_total_missing_usage_and_cumulative_delta(self):
+        _, _, bare = self._once("bare", usage={"total_tokens": 15})
+        events, _ = self.output(bare)
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (15, 0))
+        _, _, integer = self._once("integer", usage=21)
+        events, _ = self.output(integer)
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (21, 0))
+        _, _, missing = self._once("missing", usage=None)
+        events, _ = self.output(missing)
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual(usage, dict(input_tokens=None, output_tokens=None, context_used=None, context_size=None))
+        self.assertEqual(missing.state, "succeeded")
+        cli, session, first = self._once("cum", usage=dict(
+            input_tokens=100, cached_input_tokens=40, output_tokens=10))
+        events, _ = self.output(first)
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (60, 10))
+        second = cli.send(session, "cum-2", json.dumps(dict(
+            usage=dict(input_tokens=180, cached_input_tokens=70, output_tokens=25))), **self.lease())
+        self.turns.append(second)
+        events, _ = self.output(second)
+        usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (50, 15))
+
+    def test_11_decreased_cumulative_is_unknown(self):
+        self.output(self.send(usage=dict(input_tokens=100, cached_input_tokens=40, output_tokens=10)))
+        turn = self.send(usage=dict(input_tokens=10, cached_input_tokens=0, output_tokens=1))
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+
+    def test_explicit_model_and_effort_are_required(self):
+        self.session.model, self.session.effort = "gpt-6.1-sol", "high"
+        self.output(self.send())
+        call = self.calls()[-1]
+        self.assertIn("gpt-6.1-sol", call["args"])
+        self.assertIn('model_reasoning_effort="high"', call["args"])
+        self.session.effort = "minimal"
+        with self.assertRaises(ValueError):
+            self.send()
+        self.session.effort = "low"
+        bare = CodexConnector(self.gate, command=self.cli.command, turn_timeout=5, cancel_timeout=.5)
+        session = bare.start("s-bare", self.tmp.name, **self.lease())
+        with self.assertRaises(ValueError):
+            bare.send(session, "no-model", "{}", **self.lease())
+        self.assertEqual(len(self.calls()), 1)
+
+    def test_08_interrupt_receipt_exit_zero_and_late_events(self):
+        turn = self.send(mode="cancel")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        with self.assertRaises(ConnectorError):
+            self.send()
+        events, output = self.output(turn)
+        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertEqual([e["chunk"] for e in output], ["回执前🙂", "回执后"])
+        self.assertTrue(all(e["data"]["late"] for e in events))
+        self.assertTrue(all(e["data"]["turn_id"] == turn.id for e in events))
+        _, nxt = self.output(self.send())
+        self.assertNotIn("回执", "".join(e["chunk"] for e in nxt))
+
+    def test_08_success_result_is_not_cancel_receipt(self):
+        turn = self.send(mode="cancel_success")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_08_no_cancel_receipt_is_unknown(self):
+        turn = self.send(mode="no_receipt")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+
+    def test_09_missing_result_kill_and_hang_are_unknown(self):
+        for mode in ("missing_result", "die"):
+            with self.subTest(mode=mode):
+                turn = self.send(mode=mode)
+                self.output(turn)
+                self.assertEqual(turn.state, "unknown")
+                self.assertEqual(self.session.state, "unknown")
+                with self.assertRaises(ConnectorError):
+                    self.send()
+                self.assertEqual(len(self.calls()), len(self.turns))
+                self.session = self.cli.resume(self.session, "next-" + mode, confirmed=True, **self.lease())
+        self.cli.turn_timeout = .4
+        turn = self.send(mode="stall")
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertTrue(turn.stopped)
+        self.session = self.cli.resume(self.session, "next-stall", confirmed=True, **self.lease())
+        self.cli.turn_timeout = 1
+        hung = self.send(mode="hang")
+        self.output(hung)
+        self.assertEqual(hung.state, "unknown")
+        self.assertTrue(hung.stopped)
+
+    def test_10_explicit_resume_preserves_unknown(self):
+        self.output(self.send(remember="secret-marker"))
+        old = self.send(mode="die")
+        self.output(old)
+        with self.assertRaises(ConnectorError):
+            self.cli.resume(self.session, "s2", **self.lease())
+        previous = self.session
+        self.session = self.cli.resume(previous, "s2", confirmed=True, **self.lease())
+        self.assertEqual(previous.state, "unknown")
+        self.assertEqual(old.state, "unknown")
+        _, output = self.output(self.send(recall=True))
+        self.assertIn("secret-marker", "".join(e["chunk"] for e in output))
+
+    def test_10_restart_requires_external_stop_evidence(self):
+        previous = Session("prior", self.tmp.name, "resource", "synthetic-native", "unknown")
+        with self.assertRaises(ConnectorError):
+            self.cli.resume(previous, "new", confirmed=True, **self.lease())
+        new = self.cli.resume(previous, "new", confirmed=True, stop_verified=True, **self.lease())
+        self.assertIsNone(new.turn)
+        self.assertEqual(previous.state, "unknown")
+
+    def test_11_lease_fence_and_other_connector(self):
+        stale = self.lease()
+        self.authority.handle, self.authority.generation = "terminal", 2
+        with self.assertRaises(ConnectorError):
+            self.cli.send(self.session, "stale", "{}", **stale)
+        self.authority.valid = False
+        with self.assertRaises(ConnectorError):
+            self.send()
+        self.authority.valid = True
+
+        def once(_):
+            try:
+                return self.cli.send(self.session, "race", json.dumps(dict(mode="stall")), **self.lease())
+            except ConnectorError:
+                return None
+
+        with ThreadPoolExecutor(2) as pool:
+            turns = [t for t in pool.map(once, range(2)) if t]
+        self.turns.extend(turns)
+        self.assertEqual(len(turns), 1)
+        self.authority.generation += 1
+        with self.assertRaises(ConnectorError):
+            self.send()
+        other = CodexConnector(self.gate, command=self.cli.command, model="gpt-6-luna", effort="low")
+        session = other.start("s-other", self.tmp.name, **self.lease())
+        session.env = {"ANPAI_CODEX_FAKE": "1"}
+        with self.assertRaises(ConnectorError):
+            other.send(session, "other", "{}", **self.lease())
+        with self.assertRaises(ConnectorError):
+            other.resume(self.session, "s3", confirmed=True, **self.lease())
+
+    def test_error_result_exit_zero_is_failure(self):
+        turn = self.send(mode="error")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "failed")
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertEqual(events[-1]["data"]["kind"], "error")
+        self.assertEqual(events[-1]["data"]["payload"]["state"], "failed")
+
+    def test_malformed_stream_and_native_id_mismatch(self):
+        for mode in ("invalid", "oversize", "mismatch"):
+            with self.subTest(mode=mode):
+                turn = self.send(mode=mode)
+                self.output(turn)
+                self.assertEqual(turn.state, "unknown")
+                self.session = self.cli.resume(self.session, "next-" + mode, confirmed=True, **self.lease())
+
+    def test_stderr_is_drained(self):
+        turn = self.send(mode="stderr")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertNotIn("synthetic-private-diagnostic", str(events))
+
+    def test_20_missing_cli_is_unknown_without_retry(self):
+        self.cli.command = (str(Path(self.tmp.name, "does-not-exist")),)
+        turn = self.send()
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertTrue(turn.stopped)
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_11_store_lease_adapter(self):
+        from core.store import Store
+        with Store(Path(self.tmp.name, "ledger.db")) as store:
+            store.create_bot("b", "Bot", {})
+            store.create_session("dbs", "b", "codex", "human", self.tmp.name)
+            store.register_input_resource("r", "codex", None)
+            store.link_session_resource("dbs", "r")
+            store.register_principal("owner", "human", "mac_signed")
+            gate = LeaseGate(store.lease_status)
+            cli = CodexConnector(gate, command=self.cli.command, model="gpt-6-luna", effort="low")
+            terminal = store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
+            with self.assertRaises(ConnectorError):
+                cli.start("dbs", self.tmp.name, lease_id="window", generation=1)
+            lease = {k: terminal[k] for k in ("lease_id", "generation")}
+            session = cli.start("dbs", self.tmp.name, **lease)
+            with gate.lock:
+                store.release_lease("r", **lease)
+            with self.assertRaises(ConnectorError):
+                cli.send(session, "revoked", "{}", **lease)
+
+    def test_native_id_cannot_move_resource(self):
+        self.cli._bind("synthetic-native", "resource")
+        with self.assertRaises(ConnectorError):
+            self.cli._bind("synthetic-native", "other")
+
+
+@unittest.skipUnless(os.environ.get("ANPAI_REAL_CODEX") == "1", "opt in: ANPAI_REAL_CODEX=1 (2 calls)")
+class RealCodexTests(unittest.TestCase):
+    def test_18_real_stream_and_resume(self):
+        # Existing login and HOME only. Does not read auth or write ~/.codex.
+        with tempfile.TemporaryDirectory() as workdir:
+            gate = LeaseGate(LeaseStatus())
+            cli = CodexConnector(gate, model=os.environ.get("ANPAI_CODEX_MODEL", "gpt-6-luna"),
+                                 effort=os.environ.get("ANPAI_CODEX_EFFORT", "low"), turn_timeout=120)
+            lease = dict(lease_id="window", generation=1)
+            session = cli.start("real-test", workdir, **lease)
+            marker = "anpai-" + os.urandom(8).hex()
+            prompts = [f"Remember {marker}. Reply exactly: 中文🙂 {marker}. Do not use tools.",
+                       "What marker did I ask you to remember? Reply only the marker. Do not use tools."]
+            for index, prompt in enumerate(prompts):
+                turn = cli.send(session, f"real-{index}", prompt, **lease)
+                self.assertEqual(turn.wait(150), "succeeded")
+                events = list(turn.read(timeout=1))
+                text = "".join(e["data"]["chunk"] for e in events if e["type"] == "session.output")
+                self.assertIn(marker, text)
+                self.assertIsNotNone(session.native_id)
+                self.assertTrue(all(flag not in (turn.process.args or []) for flag in BYPASS))
