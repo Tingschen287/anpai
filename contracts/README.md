@@ -156,6 +156,8 @@ HTTP 假服务实现补拉限页、排他游标与 epoch 失配；WS 使用同�
 
 **I1 修订：**历史项可带服务填写的可选 `turn_id`（发起或产出该消息的那一轮），旧项没有该字段、形状不变；理由是窗口重开时据此认出已进历史的流式输出，不再重复显示。
 
+**M2 新增：**`GET /v1/tasks/{id}` 让丢响应后的客户端按真实 id 核对原任务，`POST /v1/messages/{mid}/forward` 让 bot 经统一通道转发并保留去重、信任上限和 hop 门禁；两者只增路由，不改旧形状。
+
 ## 本机人类证明桥与调用者权限（P1-2）
 
 本机服务启动时在私有运行目录创建 Unix domain socket：`$ANPAI_RUNTIME_DIR/human-proof.sock`；Mac 默认运行目录为 `~/Library/Application Support/Anpai/run`，`.app` 若覆盖则把同一个 `ANPAI_RUNTIME_DIR` 传给自身和服务。目录权限 0700，socket 0600。不监听 TCP/HTTP，拒绝符号链接替换；路径不从网络参数取得。桥每连接收发一行 UTF-8 JSON，最大 1 MiB，协议见 `human-proof.schema.json`：客户端发 `{type:"issue",request_id,decision_id,answer}`，成功返回 `{type:"issued",request_id,proof,expires_at}`。request_id 是 128 位随机值的小写十六进制；错误为固定 code，不回显 answer 或 proof。
