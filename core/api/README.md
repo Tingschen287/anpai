@@ -10,6 +10,7 @@
 | `--workspace`（`ANPAI_WORKSPACE`） | 会话 workdir 相对它解析，必须是其中已有目录；默认家目录 |
 | `--claude-command`（`ANPAI_CLAUDE_COMMAND`） | 启动 Claude 的命令，默认 `claude` |
 | `--decision-ttl` | 要你定自创建起多少秒过期，默认 7 天，0 不过期；过期不改已记的答复 |
+| `--stream-max-events`（`ANPAI_STREAM_MAX_EVENTS`） | 同一 epoch 最多保留的流事件数，默认 10000，必须大于 0；启动、提交事件及读取补拉时裁剪 |
 | `--signer-bundle-id`、`--signer-team-id` 或 `--signer-test-anchor`（`ANPAI_SIGNER_*`） | 签名桥认可的 App；不配时桥拒绝所有对端，答复和续接都关闭 |
 | `--test-config`（须同时 `ANPAI_TEST_MODE=1` 和显式 `--data-dir`） | 只给测试：假连接器、故障注入、恢复周期、夹具，见 `core/testing/README.md`；缺一拒绝启动，App 从不传 |
 
@@ -18,5 +19,9 @@ HTTP 需要 bearer，Host 必须等于监听地址，Origin 如有提供必须�
 `LocalService(data_dir, backend=..., events=..., port=...)` 支持依赖注入。业务后端提供 `handle(operation_id, path_params, query, body, headers)`，返回 `(status, JSON 对象)`；`APIError(status, code)` 表示契约错误。路由从 `contracts/openapi.json` 加载。内置 `/v1/status`、`/v1/snapshot`、`/v1/stream/events`、`/v1/auth/browser` 和 `/v1/stream`；其余路由在未注入时返回 501（需要人类证明的操作默认拒绝）。
 
 事件源提供 `snapshot()` 和 `page(after, limit, epoch)`。快照的对象、epoch 和高水位必须来自同一事务，事件也须与对象变更同事务提交。分页必须按 seq 升序、after 排他，并对过期游标抛 `APIError(410, 'CURSOR_EXPIRED')`、未来游标抛 400。服务持续从此来源读取，衔接补拉和实时流。`MemoryEvents` 只供联调和测试，重启会换 epoch，不持久化；带 `bot` 过滤的补拉交给业务后端，未注入时返回 501。
+
+流保留最多 7 天，达到数量上限时提前裁剪，故高事件量下不保证保留满 7 天。旧账本升级时没有历史时间戳，从升级时开始计算这批事件的保留期。被裁掉的游标（包括 0）返回 410，客户端须重取快照；关闭码 4408 后从最后一条完整应用的事件补拉，若游标已过期也须重取快照。面板当前值独立保存，不随流裁剪丢失。
+
+验收慢消费者时，可将订阅连接的 `SO_RCVBUF` 设为 1024、暂停读取，再持续产生大事件至服务发送阻塞超过 1 秒；恢复读取后应依次读到完整的帧和 4408。服务等待慢客户端读取完关闭帧；客户端一直不读时，服务关闭会中断等待。`tests/core/api/test_stream_transport.py` 用同步信号验证该过程。
 
 后续真实业务后端负责调用者授权、写入字段校验、人类证明、幂等及乐观并发，并在存储事务内提交对象和事件。fixture 后端仅在测试中使用，不代表人类身份或真实业务实现。打包时须包含 OpenAPI 文件，或显式传入 `spec_path`。

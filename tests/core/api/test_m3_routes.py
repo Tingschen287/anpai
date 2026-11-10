@@ -160,6 +160,15 @@ class ServiceM3(unittest.TestCase):
                                    headers={'Idempotency-Key': 'new-action'})[0], 403)
         self.assertEqual(self.call('GET', '/v1/limits')[1], {'items': [], 'next_after': None})
 
+    def test_panel_remains_available_after_its_stream_event_is_pruned(self):
+        panel = {'id': 'status', 'title': 'Status', 'slot': 'sidebar', 'kind': 'text', 'data': {}}
+        connection = self.backend.m3.host.connections['fixture']
+        connection.manifest = {**MANIFEST, 'panels': [panel]}
+        self.store.stream_max_events = 1
+        self.store.append_stream_event('panel.updated', {'plugin_id': 'fixture', 'panel': panel})
+        self.store.append_stream_event('session.output', {'chunk': 'next'})
+        self.assertEqual(self.call('GET', '/v1/plugins/fixture/panels/status'), (200, panel))
+
 
 if __name__ == '__main__':
     unittest.main()

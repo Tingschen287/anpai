@@ -92,13 +92,10 @@ def panel(backend, params, query, body, headers):
     plugin = _plugin(backend, params['id'])
     if not any(item['id'] == params['panel'] for item in plugin['panels']):
         raise APIError(404, 'NOT_FOUND')
-    found = rows(backend.store, "SELECT data FROM stream_events WHERE epoch=? AND type='panel.updated' "
-        "AND json_extract(data,'$.plugin_id')=? AND json_extract(data,'$.panel.id')=? ORDER BY seq DESC LIMIT 1",
-        backend.store.epoch, params['id'], params['panel'])
-    if not found:
+    value = backend.store.stream_panel(params['id'], params['panel'])
+    if value is None:
         raise APIError(404, 'NOT_FOUND')
-    import json
-    return 200, json.loads(found[0]['data'])['panel']
+    return 200, value
 
 
 def update_plugin(backend, params, query, body, headers):

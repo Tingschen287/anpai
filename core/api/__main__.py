@@ -29,6 +29,8 @@ parser.add_argument('--workspace', type=Path, default=os.environ.get('ANPAI_WORK
                     help='session workdirs are relative to it')
 parser.add_argument('--claude-command', default=os.environ.get('ANPAI_CLAUDE_COMMAND', 'claude'))
 parser.add_argument('--decision-ttl', type=float, default=7 * 86400, help='seconds; 0 never expires')
+parser.add_argument('--stream-max-events', type=int, default=os.environ.get('ANPAI_STREAM_MAX_EVENTS', '10000'),
+                    help='maximum retained stream events (default 10000)')
 parser.add_argument('--m3-config', type=Path, help='trusted startup limits and plugin sources (JSON)')
 # Fixed by the trusted App bundle; without them the bridge refuses every peer.
 parser.add_argument('--signer-bundle-id', default=os.environ.get('ANPAI_SIGNER_BUNDLE_ID'))
@@ -37,6 +39,8 @@ parser.add_argument('--signer-test-anchor', default=os.environ.get('ANPAI_SIGNER
 parser.add_argument('--test-config', type=Path,
                     help='tests only, together with ANPAI_TEST_MODE=1; the App never passes it (core/testing)')
 args = parser.parse_args()
+if args.stream_max_events < 1:
+    parser.error('--stream-max-events must be positive')
 m3_config = {}
 if args.m3_config:
     try:
@@ -82,7 +86,7 @@ signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 service = LocalService(args.data_dir or Path.home() / '.anpai', port=args.port).start()
 store = backend = bridge = None
 try:
-    store = ledger(service.data_dir)
+    store = ledger(service.data_dir, stream_max_events=args.stream_max_events)
     own(store, LOCAL)
     runtime = args.runtime_dir or (MAC_RUNTIME if args.data_dir is None and sys.platform == 'darwin'
                                    else service.data_dir / 'run')
