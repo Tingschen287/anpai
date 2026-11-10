@@ -42,6 +42,27 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 
 注意：现有 `mac/Tests/AnpaiShellTests/InteractionTests.swift` 会在 `swift test` 中显示合成 `NSWindow`，不属于无界面检查。开发期间不要反复运行它；也不要用其他测试绕过单窗口和冷却规则。
 
+## 控件标识
+
+`<id>` 是对应对象的服务端 ID，`<sha256>` 是引用内容的完整哈希；`<n>` 从 0 开始。执行者的序号随当前顺序变化。
+
+| 标识 | 控件 |
+|---|---|
+| `lead-main`、`lead-<id>`、`decisions` | 主管／bot 列表和要你定 |
+| `conversation-resume`、`conversation-confirm-resume`、`conversation-start` | 续接、确认续接和启动会话 |
+| `conversation-input`、`conversation-stop`、`conversation-send` | 输入、打断和发送 |
+| `decision-<id>-option-<n>`、`decision-<id>-submit`、`decision-confirm` | 选项、提交和确认答复 |
+| `bot-search`、`bot-add`、`bot-edit` | 搜索、新建和修改 bot |
+| `bot-name`、`bot-role`、`bot-studio`、`bot-brief` | bot 名称、类型、工作目录和说明 |
+| `bot-role-lead`、`bot-role-worker`、`bot-role-reviewer`、`bot-role-<type>` | 类型选项；最后一项用于其他已有类型 |
+| `bot-executor-<n>-cli`、`bot-executor-<n>-model`、`bot-executor-<n>-effort` | 执行者的 CLI、模型和思考程度 |
+| `bot-executor-<n>-up`、`bot-executor-<n>-down`、`bot-executor-<n>-remove`、`bot-executor-add` | 调整执行者顺序、移除和添加 |
+| `bot-cancel`、`bot-save` | 取消、保存或重试原请求 |
+| `work-section`、`work-refresh`、`work-view-toggle` | 进入活与看板、刷新、切换看板和详情 |
+| `work-task-<id>`、`work-card-<id>` | 活列表项、看板卡片 |
+| `work-handoff-<run id>-<sha256>`、`work-review-<review id>-notes`、`work-evidence-<sha256>` | 打开交回、验收记录和证据 |
+| `work-content-close` | 关闭内容窗口 |
+
 ## 覆盖边界
 
 | 内容 | 可自动检查 | 限制 |
@@ -53,7 +74,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | M1 试用 6 | 外来工具结果与正文作为文字显示，决定数不变 | 不证明外链未请求或页面脚本未运行。 |
 | M1 试用 7 | 假证明被拒、窗口签名答复、再次答复冲突 | 需要窗口辅助功能授权。 |
 | M1 试用 8 | 窗口不关闭，重启服务后续接；再触发新建会话 | 不能代替退出并重开 App；fake 不验证真实上下文。 |
-| M2 19 | 进入员工栏 | 当前分支无 bot 编辑器；新建、设置及重开持久化待对应界面交付。 |
-| M2 20 | 无 | 当前分支无派活与看板界面；真实 Claude 验收另做。 |
+| M2 19 | 进入员工栏 | 当前脚本尚未覆盖 bot 编辑器；新建、设置及重开持久化待验收。 |
+| M2 20 | 无 | 当前脚本尚未覆盖活与看板；真实 Claude 验收另做。 |
 
 本轮实际执行与截图情况见 [results/PREFLIGHT.md](results/PREFLIGHT.md)。

@@ -6,6 +6,7 @@ import Observation
 public final class ShellState {
     public var route: ShellRoute
     public var showsBoard = false
+    public var showsWork = false
     public var showsSettings = false
 
     private let preferences: ShellPreferences
