@@ -1,0 +1,81 @@
+{
+  "values": ["低", "中", "高", "更高", "最高"],
+  "families": {
+    "codex": {
+      "open": true,
+      "label": "Codex",
+      "argv": {
+        "低": ["--config", "model_reasoning_effort=low"],
+        "中": ["--config", "model_reasoning_effort=medium"],
+        "高": ["--config", "model_reasoning_effort=high"],
+        "更高": ["--config", "model_reasoning_effort=xhigh"],
+        "最高": ["--config", "model_reasoning_effort=max"]
+      }
+    },
+    "claude": {
+      "open": true,
+      "label": "Claude Code",
+      "argv": {
+        "低": ["--effort", "low"],
+        "中": ["--effort", "medium"],
+        "高": ["--effort", "high"],
+        "更高": ["--effort", "xhigh"],
+        "最高": ["--effort", "max"]
+      }
+    },
+    "grok": {
+      "open": false,
+      "label": "Grok",
+      "note": "隔离环境未证明 --effort 生效，不开放，只用默认"
+    },
+    "kimi": {
+      "open": false,
+      "label": "Kimi Code",
+      "note": "第一期不支持，只用默认"
+    },
+    "opencode": {
+      "open": false,
+      "label": "OpenCode",
+      "note": "第一期不支持（含 DeepSeek、GLM），只用默认"
+    },
+    "antigravity": {
+      "open": false,
+      "label": "Antigravity",
+      "note": "第一期不支持，只用默认"
+    }
+  },
+  "models": {
+    "sources": [
+      {
+        "family": "claude",
+        "version": "code.claude.com/docs/en/model-config.md 存档 2026-10-27，sha256 dc68a8ca89a4824b",
+        "ref": "4.eval/results/n070_dispatch_capability_design/research/raw/claude/model-config.md",
+        "rule": "Adjust effort level：表里没列出的模型不支持 effort。Opus 4.6 与 Sonnet 4.6 没有 xhigh（更高）。别名 opus/sonnet/haiku 不登记，因为会落到不支持的旧模型。"
+      },
+      {
+        "family": "codex",
+        "version": "codex-rs protocol ReasoningEffort，存档 codex_models.rs sha256 7191580ddd8a8e30；debug models 修剪档 0.164.0 没有 supported_reasoning_levels",
+        "ref": "4.eval/results/n070_dispatch_capability_design/research/raw/codex/codex_models.rs",
+        "rule": "只登记 model-routing 已分档、且第一期开放 low/medium/high/xhigh/max 的模型。没登记的模型拒绝。"
+      }
+    ],
+    "entries": {
+      "claude-fable-5-1": ["低", "中", "高", "更高", "最高"],
+      "claude-fable-5": ["低", "中", "高", "更高", "最高"],
+      "claude-opus-5-5": ["低", "中", "高", "更高", "最高"],
+      "claude-sonnet-5-5": ["低", "中", "高", "更高", "最高"],
+      "claude-haiku-5-5": ["低", "中", "高", "更高", "最高"],
+      "claude-opus-5": ["低", "中", "高", "更高", "最高"],
+      "claude-sonnet-5": ["低", "中", "高", "更高", "最高"],
+      "claude-opus-4-8": ["低", "中", "高", "更高", "最高"],
+      "claude-opus-4-7": ["低", "中", "高", "更高", "最高"],
+      "claude-opus-4-6": ["低", "中", "高", "最高"],
+      "claude-sonnet-4-6": ["低", "中", "高", "最高"],
+      "claude-haiku-4-5": [],
+      "gpt-6-astra": ["低", "中", "高", "更高", "最高"],
+      "gpt-6.1-sol": ["低", "中", "高", "更高", "最高"],
+      "gpt-6.1-terra": ["低", "中", "高", "更高", "最高"],
+      "gpt-6-luna": ["低", "中", "高", "更高", "最高"]
+    }
+  }
+}

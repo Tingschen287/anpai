@@ -1,0 +1,376 @@
+{
+  "_说明": "派活分工表，owner 2026-10-29 定。顺序原则：免费 → 套餐内 → 按量付费 → Claude 兜底。依据 AA Intelligence Index v5 与 Coding Agent Index（2026-10-28/29）。codex 只做审查和操控类活（operate：gpt-6.1-terra 最高思考，没额度给 Sonnet 高思考；要真正操控桌面 App 时 owner 自己去 GPT 桌面端做，不接桌面通道）；agy 只有 Gemini 3.8 Flash，不写代码；opencode 每天先用完免费 DeepSeek 再用 jwipc/GLM（jwipc 每周 500 元）。各执行者都不带跳过全部权限确认的参数。agy 在 headless 下不能弹确认，靠 --settings 里的 command(前缀) 白名单放开只读命令（agy-lookup-settings.json），白名单是前缀匹配。思考程度是可选对象 reasoning：{default,min,max}，取值只有低、中、高、更高、最高；不写则命令与现在一致。Codex、Claude Code 可写。Grok 未实测通过前，以及 Kimi、OpenCode（含 DeepSeek、GLM）、Antigravity，写了就报错，不静默降档。能力档写 tier（frontier/balanced/economy），不写就按模型登记。最高的有效消耗档按 frontier 计。没写 reasoning 的旧条目不走额度门、不占名额。模型支持表在 effort_catalog.json，带来源版本；未知模型或不支持的值直接拒绝，claude-haiku-4-5 不支持思考程度。启用 reasoning 时模板里不能再写思考参数。",
+  "quota_cooldown_hours": 6,
+  "overload_cooldown_minutes": 15,
+  "idle_timeout_seconds": 900,
+  "watchdog_poll_seconds": 1.0,
+  "roles": {
+    "code-hard": {
+      "_用途": "跨文件、要做设计取舍的代码活",
+      "strategy": "fallback",
+      "primary": [
+        "kimi-k3.1-pro"
+      ],
+      "overflow": [
+        "claude-sonnet"
+      ]
+    },
+    "code": {
+      "_用途": "边界清楚的常规代码活",
+      "strategy": "fallback",
+      "primary": [
+        "opencode-go-deepseek-flash",
+        "opencode-deepseek-free",
+        "grok-4.7",
+        "opencode-glm-5.3"
+      ],
+      "overflow": [
+        "kimi-k3.1-pro"
+      ]
+    },
+    "lookup": {
+      "_用途": "查找、批量读取、整理事实，不改文件",
+      "strategy": "fallback",
+      "primary": [
+        "agy-flash",
+        "opencode-deepseek-free",
+        "grok-4.7"
+      ],
+      "overflow": [
+        "claude-haiku-readonly"
+      ]
+    },
+    "review": {
+      "_用途": "独立评审，只读",
+      "strategy": "fallback",
+      "primary": [
+        "codex-review"
+      ],
+      "overflow": [
+        "claude-opus-review"
+      ]
+    },
+    "operate": {
+      "_用途": "操控浏览器：开页面、点按、填表、截图取证、读页面和 XHR。owner 2026-10-29 定：codex 有额度给 gpt-6.1-terra 最高思考，没额度给 Sonnet 高思考。命令行 codex 拿不到桌面端的浏览器控制，走 playwright；要操控桌面 App 的活不派，owner 自己去 GPT 桌面端做",
+      "strategy": "fallback",
+      "primary": [
+        "codex-operate"
+      ],
+      "overflow": [
+        "claude-sonnet-operate"
+      ]
+    }
+  },
+  "executors": {
+    "kimi-k3.1-pro": {
+      "model": "kimi-code/k3.1-pro",
+      "cooldown_hours": 5,
+      "argv": [
+        "kimi",
+        "-p",
+        "{prompt}",
+        "-m",
+        "kimi-code/k3.1-pro"
+      ]
+    },
+    "opencode-deepseek-free": {
+      "model": "opencode/deepseek-v4.1-flash-free",
+      "cooldown": "next_day",
+      "argv": [
+        "opencode",
+        "run",
+        "-m",
+        "opencode/deepseek-v4.1-flash-free",
+        "--format",
+        "json",
+        "{prompt}"
+      ]
+    },
+    "grok-4.7": {
+      "model": "grok-4.7",
+      "idle_timeout_seconds": 2700,
+      "argv": [
+        "grok",
+        "-p",
+        "{prompt}",
+        "-m",
+        "grok-4.7",
+        "--output-format",
+        "json"
+      ]
+    },
+    "opencode-glm-5.3": {
+      "model": "jwipc/glm-5.3",
+      "argv": [
+        "opencode",
+        "run",
+        "-m",
+        "jwipc/glm-5.3",
+        "--format",
+        "json",
+        "{prompt}"
+      ]
+    },
+    "agy-flash": {
+      "model": "gemini-3.8-flash",
+      "idle_timeout_seconds": 2700,
+      "prefix": "【读取方式】优先用你自带的读文件、列目录、搜索工具。必须跑命令时，只能用只读命令：ls cat head tail wc grep stat file，以及 git log/show/diff/status/ls-files/tag -l/branch --list。要在某个目录里跑命令，写成 `cd <目录> && <命令>`，不要用 `git -C`；不要写文件、不要用管道之外的重定向。\n\n【只读联网】（owner 2026-10-30 批准，全部只读，禁止任何写/发/改操作）\n- GitLab 只读（CI 日志、MR、流水线、项目/成员）：`python3 ${WORKSPACE_ROOT}/01.assets/scripts/ro/glab-get.py <api路径> [--jq 表达式|--raw] [--repo-dir <内网GitLab仓目录>]`，如 projects/it%2Fprofile、projects/42/jobs/7/trace。它内部调 glab api 且固定 GET，可写端点会被拒。\n- jwipc 网关（模型列表、状态、用量）：`python3 ${WORKSPACE_ROOT}/01.assets/scripts/ro/http-get.py /v1/models`、`/api/status`、`/api/usage/token/`、`/api/log/token`。HDSP 测试平台：加 `--hdsp`，如 `python3 .../http-get.py --hdsp /api/v2/tasks`。令牌由脚本自己读钥匙串，不会打印。\n- 钉钉只读（消息、AI 表、通讯录）：`dws chat message list`、`dws chat message list-by-sender`、`dws aitable record query`、`dws aitable table get`、`dws contact user search`。禁止 dws chat message send 等任何写命令。\n\n",
+      "argv": [
+        "agy",
+        "-p",
+        "{prompt}",
+        "--output-format",
+        "json",
+        "--sandbox",
+        "--settings",
+        "{skill_dir}/agy-lookup-settings.json",
+        "--effort",
+        "high"
+      ]
+    },
+    "claude-sonnet": {
+      "model": "claude-sonnet-5-5",
+      "argv": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "sonnet",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "acceptEdits"
+      ]
+    },
+    "claude-haiku-readonly": {
+      "model": "claude-haiku-5-5",
+      "argv": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "haiku",
+        "--output-format",
+        "json",
+        "--allowedTools",
+        "Read,Grep,Glob,WebFetch,WebSearch"
+      ]
+    },
+    "codex-review": {
+      "model": "gpt-6.1-sol",
+      "argv": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.1-sol",
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "-C",
+        "{cwd}",
+        "{prompt}"
+      ]
+    },
+    "codex-operate": {
+      "model": "gpt-6.1-terra",
+      "effort": "xhigh",
+      "argv": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.1-terra",
+        "-c",
+        "model_reasoning_effort=\"xhigh\"",
+        "--skip-git-repo-check",
+        "-s",
+        "workspace-write",
+        "-C",
+        "{cwd}",
+        "{prompt}"
+      ],
+      "_说明": "owner 2026-11-03 定 GPT/Claude 分工（依据 02.research/2026-11-03-gpt-models-for-coding）：操控浏览器用 Terra xhigh。"
+    },
+    "claude-sonnet-operate": {
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "argv": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "sonnet",
+        "--effort",
+        "high",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        "mcp__playwright,mcp__computer-use,Read,Glob,Grep"
+      ]
+    },
+    "claude-sonnet-operate-probe": {
+      "_说明": "owner 2026-10-30 选 C：本机实测（起 MOCK 栈、客户端登录）需要跑 uv/codex/claude/curl。只在显式 --executor 指定时使用，不进任何角色的自动顺序；cwd 应为 job 临时目录。",
+      "model": "claude-sonnet-5-5",
+      "effort": "high",
+      "argv": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "sonnet",
+        "--effort",
+        "high",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        "mcp__playwright,mcp__computer-use,Read,Glob,Grep,Write(/${CLAUDE_CONFIG_ROOT}/jobs/98f9a83a/tmp/n004-clients/**),Bash(uv:*),Bash(codex:*),Bash(claude:*),Bash(curl:*),Bash(ls:*),Bash(cat:*),Bash(sleep:*),Bash(kill:*),Bash(lsof:*),Bash(pgrep:*),Bash(nohup:*),Bash(python3 ${CLAUDE_CONFIG_ROOT}/jobs/98f9a83a/tmp/n004-clients/:*),Bash(CODEX_HOME=${CLAUDE_CONFIG_ROOT}/jobs/98f9a83a/tmp/n004-clients/codex-home codex:*),Bash(CLAUDE_CONFIG_DIR=${CLAUDE_CONFIG_ROOT}/jobs/98f9a83a/tmp/n004-clients/claude-config claude:*)"
+      ]
+    },
+    "claude-opus-review": {
+      "model": "claude-opus-5-5",
+      "argv": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "opus",
+        "--output-format",
+        "json",
+        "--allowedTools",
+        "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(git status:*)"
+      ]
+    },
+    "codex-terra-max": {
+      "_说明": "owner 2026-11-03 定 GPT/Claude 分工（依据 02.research/2026-11-03-gpt-models-for-coding）：一般编码主力，偏写代码、量大。",
+      "model": "gpt-6.1-terra",
+      "effort": "max",
+      "argv": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.1-terra",
+        "-c",
+        "model_reasoning_effort=\"max\"",
+        "--skip-git-repo-check",
+        "-s",
+        "workspace-write",
+        "-C",
+        "{cwd}",
+        "{prompt}"
+      ]
+    },
+    "codex-sol-high": {
+      "_说明": "owner 2026-11-03 定 GPT/Claude 分工（依据 02.research/2026-11-03-gpt-models-for-coding）：一般编码互补，偏推理、逻辑绕的小改动。",
+      "model": "gpt-6.1-sol",
+      "effort": "high",
+      "argv": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.1-sol",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "--skip-git-repo-check",
+        "-s",
+        "workspace-write",
+        "-C",
+        "{cwd}",
+        "{prompt}"
+      ]
+    },
+    "claude-opus-code": {
+      "_说明": "owner 2026-11-03 定 GPT/Claude 分工（依据 02.research/2026-11-03-gpt-models-for-coding）：高强度复杂代码（code-hard）。花 Claude 额度，只用于高风险、跨文件的硬活。",
+      "model": "claude-opus-5-5",
+      "effort": "max",
+      "argv": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "opus",
+        "--effort",
+        "max",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "auto",
+        "--add-dir",
+        "${WORKSPACE_ROOT}"
+      ],
+      "_权限": "2026-11-04：acceptEdits 下后台无法跑 ssh/swift/git/钥匙串（n079、代理订阅两单因此失败），改 auto 模式由安全分类器逐条把关，并放开 ~/ai 工作区目录"
+    },
+    "codex-sol-max-review": {
+      "_说明": "owner 2026-11-03 定 GPT/Claude 分工（依据 02.research/2026-11-03-gpt-models-for-coding）：评审（日常）。只评非 GPT 家族写的代码。",
+      "model": "gpt-6.1-sol",
+      "effort": "max",
+      "argv": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6.1-sol",
+        "-c",
+        "model_reasoning_effort=\"max\"",
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "-C",
+        "{cwd}",
+        "{prompt}"
+      ]
+    },
+    "codex-astra-high-review": {
+      "_说明": "owner 2026-11-03 定 GPT/Claude 分工（依据 02.research/2026-11-03-gpt-models-for-coding）：评审（高风险、终审）。只评非 GPT 家族写的代码。",
+      "model": "gpt-6-astra",
+      "effort": "high",
+      "argv": [
+        "codex",
+        "exec",
+        "-m",
+        "gpt-6-astra",
+        "-c",
+        "model_reasoning_effort=\"high\"",
+        "--skip-git-repo-check",
+        "-s",
+        "read-only",
+        "-C",
+        "{cwd}",
+        "{prompt}"
+      ]
+    },
+    "claude-sonnet-review": {
+      "_说明": "owner 2026-11-03 定 GPT/Claude 分工（依据 02.research/2026-11-03-gpt-models-for-coding）：评审 GPT 写的代码（日常）；高风险用 claude-opus-review。",
+      "model": "claude-sonnet-5-5",
+      "effort": "max",
+      "argv": [
+        "claude",
+        "-p",
+        "{prompt}",
+        "--model",
+        "sonnet",
+        "--effort",
+        "max",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "default",
+        "--allowedTools",
+        "Read,Glob,Grep,Bash(git log:*),Bash(git show:*),Bash(git diff:*)"
+      ]
+    },
+    "opencode-go-deepseek-flash": {
+      "model": "opencode-go/deepseek-v4.1-flash",
+      "argv": [
+        "opencode",
+        "run",
+        "-m",
+        "opencode-go/deepseek-v4.1-flash",
+        "--format",
+        "json",
+        "{prompt}"
+      ]
+    }
+  }
+}
