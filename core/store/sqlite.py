@@ -702,6 +702,11 @@ class Store:
                     raise StoreError("CONFLICT", "resource already leased")
                 if previous["holder"] == "terminal":
                     raise TerminalLeaseUnconfirmed()
+                if holder == "terminal" and self._conn.execute(
+                    "SELECT 1 FROM session_turns t JOIN session_input_resources s ON s.session_id=t.session_id "
+                    "WHERE s.resource_id=? AND t.state IN ('running','cancel_pending') LIMIT 1", (resource_id,)
+                ).fetchone():
+                    raise StoreError("CONFLICT", "terminal takeover requires the running turn to stop")
                 # Window writes are fenced by the same lock at every actual CLI write.
                 # Delete and advance the fence within this transaction; turn gates are unchanged.
                 self._conn.execute("DELETE FROM input_leases WHERE resource_id=?", (resource_id,))

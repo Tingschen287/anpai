@@ -460,6 +460,9 @@ class BackendTests(unittest.TestCase):
                     elif state == 'unknown':
                         turn.finish('unknown', {'code': 'NO_RECEIPT'})
                     clock[0] += timedelta(seconds=30)
+                    if state in ('running', 'cancel_pending'):
+                        self.fails(409, 'CONFLICT', 'post_session_lease_acquire',
+                                   {'holder': 'terminal'}, id=s['id'])
                     new = self.lease(s)
                     self.assertEqual(self.state(s, receipt), state)
                     self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages',
