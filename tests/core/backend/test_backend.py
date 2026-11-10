@@ -1,0 +1,327 @@
+"""Backend on a real SQLite ledger: handlers, connector reports, recovery and the service entry."""
+import hashlib
+import http.client
+import json
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+import uuid
+from pathlib import Path
+
+from core.api import APIError
+from core.backend import Backend, Connector, ledger
+
+ROOT = Path(__file__).resolve().parents[3]
+BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident',
+       'executors': [{'cli': 'script', 'model': 'fixture', 'effort': 'low'}], 'studio': 'm1',
+       'brief': 'm1/brief.md', 'listen': {'version': 1, 'rules': []}, 'trust': 'owner'}
+
+
+class Script(Connector):
+    """Test double: keeps each turn so the test itself drives the connector's reports."""
+    version, capabilities = 'test', {'interrupt': True}
+
+    def __init__(self):
+        self.sent, self.interrupted = [], []
+
+    def start(self, session, executor):
+        return 'native-' + session['id']
+
+    def send(self, turn, text):
+        self.sent.append((turn, text))
+        if text == 'crash':
+            raise RuntimeError('connector crashed after taking the turn')
+
+    def interrupt(self, turn):
+        self.interrupted.append(turn)
+
+
+class Proofs:
+    """Stand-in for the signed bridge: one fixed single-use proof bound to the owner."""
+    def __init__(self):
+        self.used = set()
+
+    def consume_resume(self, proof, principal, session_id, lease_id, generation):
+        if proof != 'p' * 32 or (proof, session_id) in self.used:
+            raise APIError(403, 'HUMAN_PROOF_REQUIRED')
+        self.used.add((proof, session_id))
+        return 'owner'
+
+
+class BackendTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir, self.script = Path(tmp.name), Script()
+        self.open()
+
+    def open(self):
+        self.store = ledger(self.dir)
+        self.addCleanup(self.store.close)
+        self.backend = Backend(self.store, self.dir, {'script': self.script}, Proofs()).start()
+
+    def call(self, op, body=None, headers=None, query=None, key=None, **params):
+        headers = {'Idempotency-Key': key or uuid.uuid4().hex, **(headers or {})}
+        return self.backend.handle(op, params, query or {}, body, headers)
+
+    def fails(self, status, code, *args, **kwargs):
+        with self.assertRaises(APIError) as caught:
+            self.call(*args, **kwargs)
+        self.assertEqual((caught.exception.status, caught.exception.code), (status, code))
+
+    def session(self, bot=None):
+        bot = bot or self.call('post_bots', BOT)[1]
+        return self.call('post_sessions', {'bot_id': bot['id'], 'workdir': 'm1'})[1]
+
+    def lease(self, s, holder='window'):
+        view = self.call('post_session_lease_acquire', {'holder': holder}, id=s['id'])[1]
+        return {'X-Anpai-Lease': view['lease_id'], 'X-Anpai-Fence': str(view['generation'])}
+
+    def message(self, s, text, mid=None):
+        ref = self.call('post_v1_content', {'text': text, 'media_type': 'text/plain'})[1]
+        return {'mid': mid or uuid.uuid4().hex, 'thread': s['id'], 'to': s['bot_id'], 'kind': 'question', 'body_ref': ref}
+
+    def send(self, s, fence, text='hi', key=None, mid=None):
+        return self.call('post_sessions_id_messages', self.message(s, text, mid), fence, key=key, id=s['id'])[1]
+
+    def state(self, s, receipt):
+        return self.call('get_session_turn', id=s['id'], turn_id=receipt['turn']['id'])[1]['state']
+
+    def history(self, s):
+        return self.call('get_v1_sessions_id_messages', id=s['id'])[1]['items']
+
+    def stream(self, after=0):
+        return self.backend.events.page(after, 100)['items']
+
+    def test_dispatch_status_and_closed_routes(self):
+        self.fails(501, 'NOT_IMPLEMENTED', 'no_such_operation')
+        self.assertIn('post_sessions_id_messages', self.backend.operations)
+        if 'post_decisions_id_answer' not in self.backend.operations:
+            self.fails(403, 'HUMAN_PROOF_REQUIRED', 'post_decisions_id_answer', {}, id='d')
+        unproven = Backend(self.store, self.dir)
+        with self.assertRaises(APIError) as caught:
+            unproven.handle('post_session_resume', {'id': 's'}, {}, {'lease_id': 'l', 'generation': 1,
+                            'confirm': True, 'proof': 'p' * 32}, {'Idempotency-Key': 'k'})
+        self.assertEqual(caught.exception.code, 'HUMAN_PROOF_REQUIRED')
+        status = self.call('get_status')[1]
+        self.assertEqual([c['id'] for c in status['connectors']], ['script'])
+        self.assertEqual(status['connectors'][0]['capabilities']['interrupt'], True)
+        self.assertTrue(status['connectors'][0]['capabilities']['service_lease_required'])
+        self.fails(403, 'FORBIDDEN', 'get_sessions', headers={'X-Anpai-Session': 'bot'})
+
+    def test_bot_versions_lock_sessions_and_reject_stale_writes(self):  # 02, 14
+        key = uuid.uuid4().hex
+        status, bot = self.call('post_bots', BOT, key=key)
+        self.assertEqual((status, bot['version'], bot['name']), (201, 1, 'lead'))
+        self.assertEqual(self.call('post_bots', BOT, key=key)[1], bot)
+        self.fails(409, 'IDEMPOTENCY_CONFLICT', 'post_bots', {**BOT, 'name': 'other'}, key=key)
+        self.fails(400, 'INVALID_REQUEST', 'post_bots', {**BOT, 'unexpected': True})
+        self.fails(400, 'INVALID_REQUEST', 'post_bots', {**BOT, 'listen': {'version': 1, 'rules': [{'match': {}, 'route': 'wake'}]}})
+        s1, changed = self.session(bot), {**BOT, 'name': 'lead-2'}
+        status, bot2 = self.call('put_bots_id', changed, {'If-Match': '"1"'}, id=bot['id'])
+        self.assertEqual((status, bot2['version'], bot2['name']), (200, 2, 'lead-2'))
+        self.fails(409, 'CONFLICT', 'put_bots_id', changed, {'If-Match': '"1"'}, id=bot['id'])
+        self.fails(400, 'INVALID_REQUEST', 'put_bots_id', changed, {'If-Match': '2'}, id=bot['id'])
+        self.fails(404, 'NOT_FOUND', 'put_bots_id', changed, {'If-Match': '"1"'}, id='missing')
+        s2 = self.session(bot2)
+        self.assertEqual((s1['bot_version'], s2['bot_version']), (1, 2))
+        self.assertEqual(self.call('get_bots_id', id=bot['id'])[1], bot2)
+        self.assertEqual(self.call('get_bots', query={'limit': '1'})[1], {'items': [bot2], 'next_after': None})
+        sessions = self.call('get_sessions', query={'limit': '1', 'bot': bot['id']})[1]
+        self.assertEqual((sessions['items'][0]['id'], sessions['next_after']), (s1['id'], 1))
+        objects = self.backend.events.snapshot()['objects']
+        self.assertEqual((objects['bots'], [s['bot_version'] for s in objects['sessions']]), ([bot2], [1, 2]))
+
+    def test_content_is_filtered_hashed_and_authorized(self):
+        fixture = json.loads((ROOT / 'contracts/security.fixtures.json').read_text())['external_text']
+        ref = self.call('post_v1_content', {'text': fixture['input'], 'media_type': 'text/plain'})[1]
+        self.assertEqual(ref['sha256'], hashlib.sha256(fixture['redacted'].encode()).hexdigest())
+        self.assertEqual(self.call('get_v1_content_sha256', sha256=ref['sha256'])[1],
+                         {'body_ref': ref, 'text': fixture['redacted'], 'media_type': 'text/plain'})
+        self.fails(404, 'NOT_FOUND', 'get_v1_content_sha256', sha256='0' * 64)
+        self.fails(400, 'INVALID_REQUEST', 'post_v1_content', {'text': '\ud800', 'media_type': 'text/plain'})
+        foreign = hashlib.sha256(b'foreign').hexdigest()
+        self.store.put_content(foreign, 'content/foreign.txt', 'another-principal')
+        self.fails(403, 'FORBIDDEN', 'get_v1_content_sha256', sha256=foreign)
+        (self.dir / ref['path']).write_text('tampered')
+        self.fails(409, 'CONFLICT', 'get_v1_content_sha256', sha256=ref['sha256'])
+
+    def test_send_without_connector_fails_visibly_and_delivers_once(self):  # 06, 14
+        s = self.session(self.call('post_bots', {**BOT, 'executors': [{'cli': 'fake', 'model': 'f', 'effort': 'low'}]})[1])
+        fence, key = self.lease(s), uuid.uuid4().hex
+        first = self.send(s, fence, 'hello', key=key, mid='m-1')
+        self.assertEqual((first['turn']['state'], first['message']['from'], first['message']['trust']), ('running', 'local', 'owner'))
+        self.assertEqual(self.state(s, first), 'failed')
+        self.assertEqual(self.send(s, fence, 'hello', key=key, mid='m-1'), first)
+        self.fails(409, 'IDEMPOTENCY_CONFLICT', 'post_sessions_id_messages', self.message(s, 'hello', 'm-2'), fence, key=key, id=s['id'])
+        self.fails(409, 'CONFLICT', 'post_sessions_id_messages', self.message(s, 'x', 'm-1'), fence, id=s['id'])
+        body = self.message(s, 'next')
+        self.fails(409, 'CONFLICT', 'post_sessions_id_messages', body, {'X-Anpai-Lease': 'stale', 'X-Anpai-Fence': '1'}, id=s['id'])
+        self.fails(400, 'INVALID_REQUEST', 'post_sessions_id_messages', body, id=s['id'])
+        foreign = hashlib.sha256(b'foreign').hexdigest()
+        self.store.put_content(foreign, 'content/foreign.txt', 'another-principal')
+        for ref, status in (({**body['body_ref'], 'path': 'content/other.txt'}, 400), ({**body['body_ref'], 'path': '../escape'}, 400),
+                            ({'path': 'content/foreign.txt', 'sha256': foreign}, 403), ({**body['body_ref'], 'sha256': '0' * 64}, 404)):
+            with self.subTest(ref=ref), self.assertRaises(APIError) as caught:
+                self.call('post_sessions_id_messages', {**body, 'body_ref': ref}, fence, id=s['id'])
+            self.assertEqual(caught.exception.status, status)
+        second = self.call('post_sessions_id_messages', body, fence, id=s['id'])[1]
+        self.assertEqual(self.state(s, second), 'failed')
+        self.assertEqual([m['message']['mid'] for m in self.history(s)], ['m-1', body['mid']])
+        errors = [e['data']['payload']['code'] for e in self.stream() if e['type'] == 'session.turn_event']
+        self.assertEqual(errors, ['CONNECTOR_NOT_CONFIGURED'] * 2)
+        states = [e['data']['state'] for e in self.stream() if e['type'] == 'session.state']
+        self.assertEqual(states, ['idle', 'busy', 'idle', 'busy', 'idle'])
+
+    def test_output_streams_by_line_then_becomes_the_reply(self):  # 03, 15
+        s = self.session()
+        self.assertEqual(s['cli_session_id'], 'native-' + s['id'])
+        receipt = self.send(s, self.lease(s), 'question')
+        turn, text = self.script.sent[-1]
+        self.assertEqual(text, 'question')
+        self.assertTrue(turn.writable())
+        mark = self.stream()[-1]['seq']
+        turn.output('中文\n第二')
+        turn.output('行🙂 password=abc')
+        turn.event('usage', {'input_tokens': 3})
+        turn.finish('succeeded', {'result': 'ok'})
+        events = self.stream(mark)
+        outputs = [(e['data']['chunk'], e['data']['offset'], e['data']['late']) for e in events if e['type'] == 'session.output']
+        self.assertEqual(outputs, [('中文\n', 0, False), ('第二行🙂 password=[REDACTED]', 7, False)])
+        turn_events = [e['data'] for e in events if e['type'] == 'session.turn_event']
+        self.assertEqual([(e['kind'], e['late']) for e in turn_events], [('usage', False), ('done', False)])
+        self.assertEqual(turn_events[0]['payload'], {'input_tokens': 3, 'output_tokens': None, 'context_used': None, 'context_size': None})
+        self.assertEqual((self.state(s, receipt), turn.writable()), ('succeeded', False))
+        reply = self.history(s)[-1]['message']
+        self.assertEqual((reply['from'], reply['to'], reply['kind'], reply['trust']), (s['bot_id'], 'local', 'handoff', 'owner'))
+        self.assertEqual(self.call('get_v1_content_sha256', sha256=reply['body_ref']['sha256'])[1]['text'],
+                         '中文\n第二行🙂 password=[REDACTED]')
+
+    def test_interrupt_needs_receipt_and_late_events_never_succeed(self):  # 08
+        s = self.session()
+        fence = self.lease(s)
+        receipt = self.send(s, fence, 'long')
+        turn = self.script.sent[-1][0]
+        turn.output('partial\n')
+        self.assertEqual(self.call('post_sessions_id_interrupt', None, fence, id=s['id'])[0], 201)
+        self.assertEqual((self.state(s, receipt), self.script.interrupted), ('cancel_pending', [turn]))
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'too early'), fence, id=s['id'])
+        turn.output('late\n')
+        turn.finish('succeeded')
+        self.assertEqual(self.state(s, receipt), 'cancel_pending')
+        self.assertTrue(turn.stopped('cancel_receipt', {'subtype': 'error_during_execution'}))
+        self.assertEqual(self.state(s, receipt), 'interrupted')
+        turn.output('after receipt')
+        mine = [(e['type'], e['data']['late']) for e in self.stream() if e['data'].get('turn_id') == receipt['turn']['id']]
+        self.assertEqual(mine, [('session.output', False), ('session.output', True), ('session.turn_event', True), ('session.output', True)])
+        self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, fence, id=s['id'])
+        following = self.send(s, fence, 'next')
+        self.assertNotEqual(following['turn']['id'], receipt['turn']['id'])
+        self.assertEqual(self.call('get_v1_content_sha256', sha256=self.history(s)[1]['message']['body_ref']['sha256'])[1]['text'], 'partial\n')
+
+    def test_unknown_blocks_until_stop_evidence_and_owner_resume(self):  # 07, 10
+        self.store.register_principal('owner', 'human', 'mac_signed')  # synthetic owner, tests only
+        self.store.register_owner('owner')
+        s = self.session()
+        fence = self.lease(s)
+        receipt = self.send(s, fence, 'crash')
+        turn = self.script.sent[-1][0]
+        self.assertEqual(self.state(s, receipt), 'unknown')
+        self.assertEqual(self.stream()[-2]['data']['payload'], {'code': 'CONNECTOR_ERROR'})
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'again'), fence, id=s['id'])
+        body = {'lease_id': fence['X-Anpai-Lease'], 'generation': int(fence['X-Anpai-Fence']), 'confirm': True, 'proof': 'p' * 32}
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+        self.assertTrue(turn.stopped('execution_stopped', {'process': 'exited'}))
+        self.fails(403, 'HUMAN_PROOF_REQUIRED', 'post_session_resume', {**body, 'proof': 'q' * 32}, id=s['id'])
+        self.fails(400, 'INVALID_REQUEST', 'post_session_resume', {**body, 'confirm': False}, id=s['id'])
+        key = uuid.uuid4().hex
+        status, resumed = self.call('post_session_resume', body, key=key, id=s['id'])
+        self.assertEqual(self.call('post_session_resume', body, key=key, id=s['id'])[1], resumed)
+        self.assertEqual((status, resumed['state'], resumed['cli_session_id']), (201, 'idle', s['cli_session_id']))
+        self.assertNotEqual(resumed['id'], s['id'])
+        states = {x['id']: x['state'] for x in self.call('get_sessions')[1]['items']}
+        self.assertEqual((states[s['id']], self.state(s, receipt)), ('unknown', 'unknown'))
+        self.send(resumed, fence, 'continue')
+        self.assertEqual(self.script.sent[-1][0].session['id'], resumed['id'])
+
+    def test_restart_marks_active_work_unknown_without_replay(self):  # 06, 07
+        s = self.session()
+        receipt = self.send(s, self.lease(s), 'persist me')
+        before, epoch, sent = self.history(s), self.backend.events.snapshot()['epoch'], len(self.script.sent)
+        self.store.close()
+        self.open()
+        self.assertEqual({stat.S_IMODE(p.stat().st_mode) for p in self.dir.glob('ledger.sqlite3*')}, {0o600})
+        self.assertEqual((self.history(s), self.state(s, receipt), len(self.script.sent)), (before, 'unknown', sent))
+        snapshot = self.backend.events.snapshot()
+        self.assertEqual((snapshot['epoch'], [x['state'] for x in snapshot['objects']['sessions']]), (epoch, ['unknown']))
+        self.assertEqual(self.stream(snapshot['high_watermark'] - 1)[0]['data']['state'], 'unknown')
+        self.assertFalse(self.call('get_session_lease', id=s['id'])[1]['held'])
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'x'), self.lease(s), id=s['id'])
+
+    def test_snapshot_and_pages_share_one_cursor(self):  # 15
+        s = self.session()
+        self.store.create_decision('d-1', 'ctx', ['yes', 'no'], 'yes')
+        snap = self.backend.events.snapshot()
+        self.assertEqual((snap['high_watermark'], snap['objects']['decisions'][0]['id']), (self.stream()[-1]['seq'], 'd-1'))
+        self.assertEqual(self.backend.events.page(snap['high_watermark'], 50, snap['epoch']), {'items': [], 'next_after': None})
+        self.send(s, self.lease(s), 'one')
+        self.script.sent[-1][0].finish('succeeded')
+        first = self.backend.events.page(snap['high_watermark'], 1, snap['epoch'])
+        self.assertEqual((len(first['items']), first['items'][0]['version'], first['next_after']),
+                         (1, 1, first['items'][0]['seq']))
+        for after, epoch, status in ((10 ** 6, None, 400), (0, 'stale-epoch', 410), (-1, None, 400)):
+            with self.subTest(after=after, epoch=epoch), self.assertRaises(APIError) as caught:
+                self.backend.events.page(after, 10, epoch)
+            self.assertEqual(caught.exception.status, status)
+        self.store.close()
+        for path in self.dir.glob('ledger.sqlite3*'):
+            path.unlink()
+        self.open()
+        with self.assertRaises(APIError) as caught:
+            self.backend.events.page(0, 10, snap['epoch'])
+        self.assertEqual(caught.exception.status, 410)
+
+    def test_python_m_core_api_serves_the_ledger(self):  # 02, 06 over real HTTP
+        data = self.dir / 'service'
+
+        def launch():
+            proc = subprocess.Popen([sys.executable, '-m', 'core.api', '--data-dir', str(data), '--port', '0'],
+                                    cwd=ROOT, stdout=subprocess.PIPE, text=True)
+            self.addCleanup(proc.stdout.close)
+            self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait()))
+            return proc, json.loads(proc.stdout.readline())
+
+        def request(method, path, body=None, **headers):
+            conn = http.client.HTTPConnection(address['host'], address['port'], timeout=10)
+            token = (data / 'run/token').read_text().strip()
+            try:
+                conn.request(method, path, json.dumps(body) if body is not None else None,
+                             {'Authorization': 'Bearer ' + token, 'Idempotency-Key': uuid.uuid4().hex, **headers})
+                response = conn.getresponse()
+                return response.status, json.loads(response.read())
+            finally:
+                conn.close()
+        proc, address = launch()
+        self.assertEqual(request('GET', '/v1/status')[1]['service'], 'anpai')
+        status, bot = request('POST', '/v1/bots', BOT)
+        status2, s = request('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'm1'})
+        self.assertEqual((status, status2, s['state']), (201, 201, 'idle'))
+        lease = request('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'})[1]
+        ref = request('POST', '/v1/content', {'text': 'hello', 'media_type': 'text/plain'})[1]
+        message = {'mid': 'm-1', 'thread': s['id'], 'to': bot['id'], 'kind': 'question', 'body_ref': ref}
+        status, receipt = request('POST', f'/v1/sessions/{s["id"]}/messages', message,
+                                  **{'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])})
+        self.assertEqual(status, 201)
+        self.assertEqual(request('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')[1]['state'], 'failed')
+        self.assertEqual(request('GET', '/v1/snapshot')[1]['objects']['bots'], [bot])
+        proc.terminate()
+        self.assertEqual(proc.wait(10), 0)
+        proc, address = launch()
+        self.assertEqual(request('GET', '/v1/sessions')[1]['items'][0]['state'], 'unknown')
+        self.assertEqual(request('GET', f'/v1/sessions/{s["id"]}/messages')[1]['items'][0]['message'], receipt['message'])
+
+
+if __name__ == '__main__':
+    unittest.main()
