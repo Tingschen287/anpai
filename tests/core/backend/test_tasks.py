@@ -18,6 +18,9 @@ class FakeConnector(Connector):
     def start(self, session, executor):
         return 'native-' + session['id']
 
+    def send(self, turn, text):
+        pass
+
 
 class TaskFixture(unittest.TestCase):
     def setUp(self):
@@ -61,9 +64,11 @@ class TaskFixture(unittest.TestCase):
                          **(headers or {})}, key=key, id=task['id'])[1]
 
     def run_input(self, task, session):
-        return {'task_id': task['id'], 'executor': session['bot_id'], 'model': 'm1', 'effort': 'low',
-                'session_id': session['id'], 'bot_version': session['bot_version'],
-                'task_revision': task['revision']}
+        bot = self.store.get_bot(session['bot_id'], session['bot_version'])
+        spec = next(item for item in bot['definition']['executors'] if item['cli'] == session['cli'])
+        return {'task_id': task['id'], 'executor': session['bot_id'], 'model': spec['model'],
+                'effort': spec['effort'], 'session_id': session['id'],
+                'bot_version': session['bot_version'], 'task_revision': task['revision']}
 
     def make_run(self, task, session, *, headers=None, key=None):
         return self.call('post_runs', self.run_input(task, session), headers=headers, key=key)[1]
@@ -71,7 +76,11 @@ class TaskFixture(unittest.TestCase):
     def settle(self, run, status='done'):
         if status == 'done':
             self.store.transition_run(run['id'], 'running')
-        return self.store.transition_run(run['id'], status)
+        result = self.store.transition_run(run['id'], status)
+        turn_state = {'done': 'succeeded', 'failed': 'failed', 'unknown': 'unknown'}[status]
+        self.store.transition_turn(run['id'], turn_state)
+        self.store.transition_session(run['session_id'], 'unknown' if status == 'unknown' else 'idle')
+        return result
 
     def review(self, task, headers, verdict='pass', key=None):
         body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': verdict,

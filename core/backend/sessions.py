@@ -190,9 +190,11 @@ class Turn:
     """Connector-facing handle for one turn. Each report commits in one ledger transaction with
     its stream event; late reports stay on this turn and can never make it succeed."""
 
-    def __init__(self, backend, session, turn_id, handle, message=None):
+    def __init__(self, backend, session, turn_id, handle, message=None, *, include_tool_results=False,
+                 artifact_callback=None):
         self.backend, self.session, self.id, self.handle, self.message = backend, session, turn_id, handle, message
         self.trust = backend.store.get_bot(session['bot_id'])['definition'].get('trust', 'external')
+        self.include_tool_results, self.artifact_callback = include_tool_results, artifact_callback
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
         self.lock = threading.Lock()
 
@@ -276,10 +278,19 @@ class Turn:
             late = store.append_turn_event(self.id, kind, payload)['late']
             store.append_stream_event('session.turn_event', {'session_id': self.session['id'], 'turn_id': self.id,
                                                              'kind': kind, 'late': late, 'payload': payload})
+        if not late and self.include_tool_results and kind == 'tool_result' and isinstance(payload.get('content'), str):
+            self.reply.append(payload['content'])
 
     def _close(self, state):
         store, sid = self.backend.store, self.session['id']
         store.transition_turn(self.id, state)
+        if self.artifact_callback is not None:
+            try:
+                artifacts = self.artifact_callback()
+            except Exception:
+                artifacts = ''
+            if artifacts:
+                self.reply.append(artifacts)
         if self.reply and self.message:
             ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'])
             store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],

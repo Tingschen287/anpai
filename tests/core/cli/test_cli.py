@@ -56,6 +56,10 @@ class FixtureBackend:
                 return self.create(body, headers, session)
             if operation_id == 'get_decisions':
                 return self.list_decisions(query, session)
+            if operation_id in ('post_tasks', 'post_runs', 'post_reviews'):
+                self.seen.append({'op': operation_id, 'session': session, 'key': headers.get('Idempotency-Key'),
+                                  'body': body})
+                return 201, {'id': operation_id + '-id', 'task_id': body.get('task_id')}
             return 501, error_payload('NOT_IMPLEMENTED', 'NOT_IMPLEMENTED', 'fixture')
 
     def create(self, body, headers, session):
@@ -328,6 +332,22 @@ class HappyPathTests(ServiceCase):
         self.assertNotEqual(one['id'], two['id'])
         self.assertNotEqual(self.backend.seen[0]['key'], self.backend.seen[1]['key'])
         self.assertTrue(self.backend.seen[0]['key'])
+
+    def test_task_run_dispatch_and_review_read_contract_json(self):
+        env = self.env(ANPAI_SESSION='bot-session')
+        cases = [
+            (['task', 'create'], {'title': 'work', 'owner_bot': 'a', 'change': True}, 'post_tasks'),
+            (['run'], {'task_id': 't', 'executor': 'b'}, 'post_runs'),
+            (['dispatch', 't'], {'executor': 'b'}, 'post_runs'),
+            (['review', 't'], {'revision': 1, 'verdict': 'pass'}, 'post_reviews'),
+        ]
+        for argv, body, operation in cases:
+            with self.subTest(operation=operation, argv=argv):
+                result = self.assert_ok(self.cli(argv, stdin=json.dumps(body), env=env))
+                self.assertEqual(result['id'], operation + '-id')
+                self.assertEqual(self.backend.seen[-1]['op'], operation)
+                if operation != 'post_tasks':
+                    self.assertEqual(self.backend.seen[-1]['body']['task_id'], 't')
 
     def test_server_omitted_id_is_not_invented(self):
         self.backend.mode = 'omit_id'

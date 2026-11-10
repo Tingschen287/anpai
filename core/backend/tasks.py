@@ -30,11 +30,17 @@ def identity(backend, headers, *, write=False, review=False):
     session = backend.store.get_session(who['session_id'])
     if session['bot_id'] != who['bot_id']:
         raise APIError(403, 'FORBIDDEN')
-    if session['state'] in ('ended', 'unknown'):
+    if not write and session['state'] in ('ended', 'unknown'):
         raise APIError(409, 'CONFLICT')
     if write and who['role'] != 'owner':
         raise APIError(403, 'FORBIDDEN')
     return who
+
+
+def active(backend, who):
+    if who['session_id'] is not None and backend.store.get_session(
+            who['session_id'])['state'] in ('ended', 'unknown'):
+        raise APIError(409, 'CONFLICT')
 
 
 def once(backend, who, operation, path, headers, request, callback):
@@ -70,17 +76,25 @@ def pagination(query, who):
 def create(backend, params, query, body, headers):
     validate('TaskInput', body)
     who = identity(backend, headers, write=True)
-    return once(backend, who, 'POST', '/v1/tasks', headers, body,
-                lambda: (201, backend.store.create_task(uuid.uuid4().hex, body, who['principal'])))
+
+    def commit():
+        active(backend, who)
+        return 201, backend.store.create_task(uuid.uuid4().hex, body, who['principal'])
+
+    return once(backend, who, 'POST', '/v1/tasks', headers, body, commit)
 
 
 def patch(backend, params, query, body, headers):
     validate('TaskPatch', body)
     who, revision = identity(backend, headers, write=True), if_match(headers)
     task_id = params['id']
+
+    def commit():
+        active(backend, who)
+        return 200, backend.store.update_task(task_id, body, revision)
+
     return once(backend, who, 'PATCH', '/v1/tasks/' + task_id, headers,
-                {'body': body, 'if_match': revision},
-                lambda: (200, backend.store.update_task(task_id, body, revision)))
+                {'body': body, 'if_match': revision}, commit)
 
 
 def index(backend, params, query, body, headers):
@@ -102,10 +116,8 @@ def index(backend, params, query, body, headers):
 
 
 def create_run(backend, params, query, body, headers):
-    validate('RunInput', body)
-    who = identity(backend, headers, write=True)
-    return once(backend, who, 'POST', '/v1/runs', headers, body,
-                lambda: (201, backend.store.create_run(uuid.uuid4().hex, body)))
+    from .dispatching import create
+    return create(backend, params, query, body, headers)
 
 
 def read_run(backend, params, query, body, headers):

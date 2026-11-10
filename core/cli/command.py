@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 ALLOWED_DECISION_FIELDS = {'context', 'options', 'recommend', 'action', 'action_approve_option'}
 ENV_HELP = """
 环境变量（令牌和会话不放进命令参数）：
-  ANPAI_SESSION          服务注入的会话值。ask 和 wait 必须有。
+  ANPAI_SESSION          服务注入的会话值。ask、wait 和写命令必须有。
                          命令把它放进请求头 X-Anpai-Session。
   ANPAI_BASE_URL         本机服务，默认 http://127.0.0.1:18761。
                          只接受 http://127.0.0.1 或 http://localhost，主机必须等于服务监听地址。
@@ -22,7 +22,7 @@ ENV_HELP = """
                          必须是当前用户的普通文件，权限正好 0600，不能是符号链接。
   ANPAI_DATA_DIR         数据目录。令牌在其中的 run/token。
   ANPAI_RUNTIME_DIR      运行目录。令牌在其中的 token。
-  ANPAI_IDEMPOTENCY_KEY  ask 的幂等键，优先级低于 --idempotency-key。
+  ANPAI_IDEMPOTENCY_KEY  写命令的幂等键，优先级低于 --idempotency-key。
   ANPAI_HTTP_TIMEOUT     单次 HTTP 超时秒数，默认 10，最大 120。失败不自动重试。
 
 成功：退出码 0，标准输出是服务返回的 JSON。
@@ -248,7 +248,7 @@ def session_value(required):
     if any(char in value for char in '\r\n\x00'):
         raise CliError('INVALID_REQUEST', 'ANPAI_SESSION 含非法字符')
     if required and not value:
-        raise CliError('INVALID_REQUEST', 'ask 和 wait 需要环境变量 ANPAI_SESSION，命令会把它放进 X-Anpai-Session')
+        raise CliError('INVALID_REQUEST', '这个命令需要环境变量 ANPAI_SESSION，命令会把它放进 X-Anpai-Session')
     return value
 
 
@@ -325,6 +325,15 @@ def build_parser():
     wait.add_argument('--timeout', default=None, type=float, help='等待秒数，默认 300。超时退出码非 0，不输出决定 id')
     commands.add_parser('status', parents=[common_parser()], help='本机服务状态', description=STATUS_HELP,
                         epilog=ENV_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for name, help_text in (('task', '从标准输入建 Task'), ('run', '从标准输入派 Run'),
+                            ('dispatch', '从标准输入派 Run'), ('review', '从标准输入提交 Review')):
+        command = commands.add_parser(name, parents=[common_parser()], help=help_text,
+                                      epilog=ENV_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+        command.add_argument('--idempotency-key', default=None, help='写操作幂等键；原样重试返回原结果')
+        if name == 'task':
+            command.add_argument('action', nargs='?', choices=['create'], help='可省略的 create')
+        elif name in ('dispatch', 'review'):
+            command.add_argument('task_id', help='Task id，会填入标准输入 JSON')
     return parser
 
 
@@ -384,6 +393,34 @@ def cmd_wait(args):
         time.sleep(min(0.2, remaining))
 
 
+def stdin_object(name):
+    if sys.stdin.isatty():
+        raise CliError('INVALID_REQUEST', name + ' 需要从标准输入读 JSON 对象')
+    try:
+        raw = sys.stdin.read(1024 * 1024 + 1)
+        if len(raw.encode('utf-8')) > 1024 * 1024:
+            raise ValueError('too large')
+        body = json.loads(raw)
+    except (UnicodeError, ValueError, json.JSONDecodeError) as exc:
+        raise CliError('INVALID_REQUEST', name + ' 标准输入必须是大小不超过 1MiB 的 JSON 对象') from exc
+    if not isinstance(body, dict):
+        raise CliError('INVALID_REQUEST', name + ' 标准输入必须是 JSON 对象')
+    return body
+
+
+def cmd_write(args):
+    body = stdin_object(args.command)
+    if args.command in ('dispatch', 'review'):
+        if body.setdefault('task_id', args.task_id) != args.task_id:
+            raise CliError('INVALID_REQUEST', '位置参数和标准输入里的 task_id 不一致')
+    paths = {'task': '/v1/tasks', 'run': '/v1/runs', 'dispatch': '/v1/runs', 'review': '/v1/reviews'}
+    session = session_value(True)
+    host, port, token, timeout = endpoint(args)
+    status, payload = exchange(host, port, 'POST', paths[args.command], token, session, timeout,
+                               body, idempotency_key(args.idempotency_key))
+    return finish(status, payload, True)
+
+
 def run(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == 'status':
@@ -392,6 +429,8 @@ def run(argv=None):
         return cmd_ask(args)
     if args.command == 'wait':
         return cmd_wait(args)
+    if args.command in ('task', 'run', 'dispatch', 'review'):
+        return cmd_write(args)
     raise CliError('INVALID_REQUEST', '未知命令')
 
 

@@ -57,7 +57,7 @@ class Backend:
     def __init__(self, store, data_dir, connectors=None, proofs=None, *, identities=None, decision_ttl=None):
         self.store, self.data_dir = store, Path(data_dir)
         self.connectors, self.proofs = dict(connectors or {}), proofs
-        self.identities = identities or SessionIdentities()
+        self.identities = identities or SessionIdentities(self.data_dir / 'run' / 'session-identities.json')
         self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
         self.operations, self._startup = {}, []
         loaders = {'decisions': lambda s: s.list_decisions()}
@@ -88,7 +88,7 @@ class Backend:
     record_decision_gate = staticmethod(gate.record_decision_gate)
 
     def authenticate_session(self, token):
-        """A registered, still existing session of this process, else None."""
+        """An issued identity whose session still exists in this ledger, else None."""
         identity = self.identities.authenticate(token)
         try:
             return identity if identity and self.store.get_session(identity['session_id']) else None

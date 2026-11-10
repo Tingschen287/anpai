@@ -2,7 +2,7 @@
 import uuid
 
 from .registry import validate
-from .tasks import history, identity, once
+from .tasks import active, history, identity, once
 
 
 def create(backend, params, query, body, headers):
@@ -11,6 +11,7 @@ def create(backend, params, query, body, headers):
     created = []
 
     def commit():
+        active(backend, who)
         review = backend.store.create_review(uuid.uuid4().hex, body, who['bot_id'])
         created.append(True)
         return 201, review
