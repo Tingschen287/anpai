@@ -1,0 +1,156 @@
+"""Automatic-work admission using the store's atomic quota and route transaction."""
+from datetime import datetime, time, timezone
+from zoneinfo import ZoneInfo
+
+
+_METRICS = {'bot': ('tokens', 'runs'), 'source': ('wakeups',),
+            'thread': ('turns', 'hops'), 'global': ('tokens', 'runs', 'wakeups')}
+_FOREVER = '9999-12-31T23:59:59Z'
+
+
+def _utc(value):
+    if not isinstance(value, datetime) or value.utcoffset() is None:
+        raise ValueError('timezone-aware datetime required')
+    return value.astimezone(timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+class Quota:
+    """Limits are trusted startup/test config; all omitted limits are zero.
+
+    待 owner 确认: configuration, recovery and source-to-thread mapping. The caller
+    supplies the verified thread ID and its creation time; no mapping is guessed.
+    Global trips stay latched, including across restart and local-midnight changes.
+    """
+    def __init__(self, store, limits=None, *, tz='UTC', clock=None, probe=None):
+        self.store, self.zone = store, ZoneInfo(tz)
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.probe = probe
+        supplied = limits or {}
+        if not isinstance(supplied, dict) or set(supplied) - _METRICS.keys():
+            raise ValueError('invalid limit configuration')
+        self.limits = {}
+        for scope, metrics in _METRICS.items():
+            config = supplied.get(scope, {})
+            if not isinstance(config, dict) or set(config) - set(metrics):
+                raise ValueError('invalid limit configuration')
+            for metric in metrics:
+                maximum = config.get(metric, 0)
+                if type(maximum) is not int or maximum < 0:
+                    raise ValueError('invalid limit configuration')
+                self.limits[scope, metric] = min(maximum, 8) if metric == 'hops' else maximum
+
+    def buckets(self, *, bot, source, thread, thread_started_at, amounts, at=None):
+        """Resolve all dimensions from authenticated service context and actual usage."""
+        if any(not isinstance(x, str) or not x for x in (bot, source, thread)):
+            raise ValueError('bot, source and verified thread are required')
+        if not isinstance(amounts, dict) or set(amounts) - {'tokens', 'runs', 'wakeups', 'turns', 'hops'}:
+            raise ValueError('invalid usage')
+        if any(type(n) is not int or n < 0 for n in amounts.values()):
+            raise ValueError('invalid usage')
+        now = at if at is not None else self.clock()
+        _utc(now)
+        day = datetime.combine(now.astimezone(self.zone).date(), time.min, tzinfo=self.zone)
+        starts = {'day': _utc(day), 'thread': _utc(thread_started_at)}
+        if thread_started_at > now:
+            raise ValueError('thread starts in the future')
+        keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
+        result = []
+        for scope, metrics in _METRICS.items():
+            for metric in metrics:
+                period = 'thread' if scope == 'thread' else 'day'
+                result.append({'scope': scope, 'key': keys[scope], 'metric': metric,
+                    'period': period, 'timezone': self.zone.key, 'window_start': starts[period],
+                    'maximum': self.limits[scope, metric], 'amount': amounts.get(metric, 0)})
+        return result
+
+    def _charges(self, buckets, *, replay=False):
+        """When a zero-usage dimension is exhausted, probe it without charging it."""
+        rows = self.store.list_limits()
+        identity = lambda row: tuple(row[k] for k in ('scope', 'key', 'metric', 'period', 'timezone', 'window_start'))
+        existing = {identity(row): row for row in rows}
+        charges = []
+        for item in buckets:
+            row = existing.get(identity(item))
+            used = row['used'] if row else 0
+            exhausted = row['tripped'] if row else False
+            if item['amount']:
+                charges.append(item)
+            elif not replay and (exhausted or used >= item['maximum']):
+                charges.append({**item, 'amount': 1})
+        # A historical global trip is a persistent circuit breaker, not a daily reset.
+        if not replay:
+            for row in rows:
+                if row['scope'] == 'global' and row['tripped'] and identity(row) not in {identity(c) for c in charges}:
+                    charges.append({k: row[k] for k in ('scope', 'key', 'metric', 'period', 'timezone', 'window_start', 'maximum')} | {'amount': 1})
+        if not charges:
+            raise ValueError('automatic work must include a positive usage amount')
+        return charges
+
+    def status(self):
+        rows = self.store.list_limits()
+        return {'tripped': any(row['scope'] == 'global' and row['tripped'] for row in rows), 'limits': rows}
+
+    def _boundary(self, name):
+        if self.probe is not None:
+            self.probe.reached(name)
+
+    def _once(self, event_id, charge_id, kind, request, operation):
+        """Keep the original admission response even after clocks or other trips change."""
+        if self.probe is not None and self.store._conn.in_transaction:
+            raise RuntimeError('fault probes require the outermost transaction')
+        fresh = False
+        def apply():
+            nonlocal fresh
+            result = operation()
+            fresh = True
+            self._boundary('quota_before_commit')
+            return 200, result
+        _, result = self.store.execute_idempotent('@anpai-quota', 'INTERNAL',
+            '/quota/' + kind + '/' + event_id, charge_id, request, apply, expires_at=_FOREVER)
+        if fresh:
+            self._boundary('quota_committed')
+        return result
+
+    def admit_event_route(self, event_id, charge_id, route, *, bot, thread, thread_started_at,
+                          amounts, links=(), processing=None, at=None, automatic=True):
+        """Atomically charge and route an event. Reuse charge_id, usage and at on retry."""
+        if not automatic:
+            event = self.store.route_event(event_id, route, links=links, processing=processing)
+            return {'quota': {'accepted': True, 'limits': []}, 'event': event}
+        if (route != 'wake' or not isinstance(amounts, dict)
+                or set(amounts) != {'tokens', 'runs', 'wakeups', 'turns', 'hops'}
+                or amounts.get('wakeups') != 1):
+            raise ValueError('automatic wake admission requires known usage and one wakeup')
+        request = {'route': route, 'bot': bot, 'thread': thread, 'thread_started_at': _utc(thread_started_at),
+                   'amounts': amounts, 'links': list(links), 'processing': processing,
+                   'at': _utc(at) if at is not None else None}
+        def apply():
+            event = self.store.get_event(event_id)
+            buckets = self.buckets(bot=bot, source=event['source'], thread=thread,
+                thread_started_at=thread_started_at, amounts=amounts, at=at)
+            charges = self._charges(buckets, replay=event['route'] is not None)
+            return self.store.admit_event_route(event_id, charge_id, charges, route,
+                                                links=request['links'], processing=processing)
+        # execute_idempotent holds the store transaction across breaker check and routing.
+        return self._once(event_id, charge_id, 'route', request, apply)
+
+    def commit_usage(self, event_id, charge_id, *, bot, source, thread, thread_started_at,
+                     amounts, at=None, automatic=True):
+        """Commit known actual usage under a stable charge ID; human usage bypasses quotas."""
+        if not automatic:
+            return {'accepted': True, 'limits': []}
+        request = {'bot': bot, 'source': source, 'thread': thread, 'thread_started_at': _utc(thread_started_at),
+                   'amounts': amounts, 'at': _utc(at) if at is not None else None}
+        def apply():
+            event = self.store.get_event(event_id)
+            if event['source'] != source:
+                raise ValueError('source mismatch')
+            buckets = self.buckets(bot=bot, source=source, thread=thread,
+                thread_started_at=thread_started_at, amounts=amounts, at=at)
+            # Actual usage already happened: unrelated exhausted buckets must not
+            # prevent its accounting. Admission alone applies the global breaker.
+            charges = [item for item in buckets if item['amount']]
+            if not charges:
+                raise ValueError('actual usage must contain a positive amount')
+            return self.store.commit_event_quota(event_id, charge_id, charges)
+        return self._once(event_id, charge_id, 'usage', request, apply)
