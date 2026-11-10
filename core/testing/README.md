@@ -32,12 +32,17 @@ bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适�
     "turn_timeout": 300, "cancel_timeout": 10
   },
   "recovery_interval": 0.5,
-  "faults": ["pause_at_message_saved"]
+  "faults": ["pause_at_message_saved"],
+  "quota_exhausted": ["<bot id>"],
+  "hold_run": "queued",
+  "usage_sample": {"kind": "missing"}
 }
 ```
 
 `scripts` 按顺序对消息正文（服务遮蔽后的）做 `re.search`，都不中用 `default`。`on_interrupt` 默认
-`[{"result": "error"}]`，即 Claude 的打断回执，随后 exit 0。全部字段可省。`faults` 只放全局故障（见下表前两行）。
+`[{"result": "error"}]`，即 Claude 的打断回执，随后 exit 0。全部字段可省。`faults` 只放全局故障
+（边界暂停/退出、连接器罐头，见下表）。`quota_exhausted`、`hold_run`、`usage_sample` 是可选字段，
+省略等于没布置；`clear` 会撤掉，包括配置里带来的，直到进程按配置重新启动。
 
 | 步骤 | 作用 |
 |---|---|
@@ -56,16 +61,23 @@ bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适�
 
 | 请求 | 回答 |
 |---|---|
-| `{"op": "status"}` | 可见标记：`test_mode: true`，以及 `boundary`、`paused`、`hits`、`connector_fault`、`recovery_cycles` |
+| `{"op": "status"}` | 可见标记：`test_mode: true`，以及 `boundary`、`paused`、`hits`、`connector_fault`、`recovery_cycles`、`quota_exhausted`、`hold_run`、`usage_sample` |
 | `{"op": "recovery", "wait": 2, "timeout": 30}` | 等再跑完 2 个完整恢复周期：`recovery_cycles`、`reached`、`orphans` |
 | `{"op": "fixture", "name": "foreign_content" 或 "symlink_content"}` | `body_ref` |
 | `{"op": "fault", "scenario": …}` | 见下表，回答带当前 status |
 
 | scenario | 参数 | 作用 |
 |---|---|---|
-| `pause_at_` / `exit_at_` + `message_saved`、`output_published`、`decision_saved` | | 该边界提交后：exit 立刻退出进程（退出码 86，不保证回 HTTP）；pause 从此冻结所有轮次（派发和连接器回报都等），HTTP 照常回答 |
+| `pause_at_` / `exit_at_` + `message_saved`、`output_published`、`decision_saved`、`run_finished`、`review_saved` | | 该边界提交后：exit 立刻退出进程（退出码 86，不保证回 HTTP）；pause 从此冻结所有轮次（派发和连接器回报都等），HTTP 照常回答。`run_finished` 在 Run 状态写入之后；`review_saved` 在 Review 行写入之后 |
 | `claude_missing` | | 每个 Claude 适配器（含 claude-code）下一次起进程用不存在的路径 → 真实启动失败 |
 | `claude_logged_out`、`model_unreachable`、`service_unreachable` | | 新的 fake 轮次改跑罐头脚本：未登录、模型连不上（result 报错、exit 1）；子进程 `anpai ask` 连不上服务后 result 报错 |
+| `still_writing` | | 新的 fake 轮次一直写、不交最终结果，轮次保持 running |
+| `missing_final_receipt` | | 有正文，没有最终回执就退出 → unknown，不自动换人 |
+| `hard_timeout` | | 轮次超时收成 0.3 秒，脚本睡住 → unknown。`clear` 或其他故障恢复原超时 |
+| `side_effect_unbounded` | | 先真起子进程写下 `side-effect.txt`，再无回执退出 → unknown，文件留在工作目录 |
+| `quota_exhausted` | `bot_id` | 该执行者此后每次起轮次前直接失败，错误码 `QUOTA_EXHAUSTED`，不起进程。产品自己的换人逻辑决定下一位。可多次调用，累加 bot；配置里写 id 数组 |
+| `hold_run` | `status`: `queued` / `running` / `unknown` | 此后新建的 Run 停在这个状态：不建轮次、不起连接器、不结束、不换人。`clear` 不补跑已经按住的 Run。配置字段同名，取值相同 |
+| `usage_sample` | `kind`: `missing` / `unknown` / `sample` | 连接器回报的用量改成指定值。`missing` 和 `unknown` 两边都是 null，不会记成 0。`sample` 再带 `input_tokens`、`output_tokens`，各是非负整数或 null。配置字段是同一个对象 |
 | `lease_expiry_still_writing` | `session_id` | 当前租约立刻到期（等于 30 s 没续）；在跑的旧进程继续写；回答带 `lease` |
 | `tool_result_text` / `split_secret_output` | `session_id`、`text` | 注入正在跑的 fake 进程：一条工具结果 / 按 3 字符分片输出 |
 | `late_error_exit_zero` | `session_id` | 注入新的打断处理：回执、迟到正文、迟到成功 result、exit 0。要在打断之前布置 |

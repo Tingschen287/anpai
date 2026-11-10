@@ -135,6 +135,31 @@ class Base(unittest.TestCase):
     def settle(self, s, receipt):
         return self.until(lambda: (state := self.state(s, receipt)) in SETTLED and state)
 
+    def make_bot(self, role):
+        return self.req('POST', '/v1/bots', {**BOT, 'name': role, 'type': role}, 201)
+
+    def make_task(self, owner):
+        return self.req('POST', '/v1/tasks', {'title': 't-' + uuid.uuid4().hex[:8], 'owner_bot': owner['id'],
+                        'change': True}, 201)
+
+    def open_session(self, bot):
+        """No window lease: a dispatch takes the internal lease itself."""
+        return self.req('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'm1'}, 201)
+
+    def dispatch(self, task, executor, session):
+        spec = executor['executors'][0]
+        body = {'task_id': task['id'], 'executor': executor['id'], 'model': spec['model'], 'effort': spec['effort'],
+                'session_id': session['id'], 'bot_version': executor['version'], 'task_revision': task['revision']}
+        return self.req('POST', '/v1/runs', body, 201)
+
+    def task_runs(self, task):
+        return self.req('GET', f'/v1/tasks/{task["id"]}/runs')['items']
+
+    def settled_runs(self, task, count):
+        terminal = ('done', 'failed', 'unknown')
+        return self.until(lambda: (items := self.task_runs(task)) and len(items) == count
+                          and all(item['status'] in terminal for item in items) and items)
+
     def events(self, receipt=None, kind=None):
         items, after = [], 0
         while after is not None:
@@ -159,7 +184,10 @@ class GateTests(Base):
         cases = (({'fake': {}}, None, 'needs ANPAI_TEST_MODE=1'), (None, '1', 'set without --test-config'),
                  ({'fake': {}}, '0', 'needs ANPAI_TEST_MODE=1'), ({'fake': {'scriptz': []}}, '1', 'unknown field'),
                  ({'fake': {'scripts': [{'match': 'x', 'steps': [{'shell': 'rm'}]}]}}, '1', 'invalid step'),
-                 ({'fake': {}}, '1', 'explicit --data-dir'))
+                 ({'fake': {}}, '1', 'explicit --data-dir'),
+                 ({'hold_run': 'done'}, '1', 'invalid hold_run'),
+                 ({'usage_sample': {'kind': 'nope'}}, '1', 'usage_sample kind'),
+                 ({'quota_exhausted': [1]}, '1', 'invalid quota_exhausted'))
         for index, (config, flag, message) in enumerate(cases):
             with self.subTest(config=config, flag=flag, message=message):
                 root = Path(tmp.name) / str(index)
@@ -332,6 +360,146 @@ class FakeConnectorTests(Base):
                     self.assertEqual(status, code, value)
                     self.assertNotIn('fixture', json.dumps(value))
 
+    def test_unknown_scenario_names_itself(self):
+        response = call(self.service.state / 'control.sock', {'op': 'fault', 'scenario': 'not_a_scenario'})
+        self.assertFalse(response['ok'])
+        self.assertIn('unknown scenario', response['error'])
+
+    def test_quota_exhausted_switches_once(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        self.service = Service(tmp.name, CONFIG)  # fresh ledger: rowid order is a, then b, then owner
+        self.addCleanup(self.service.stop)
+        first, second, owner = self.make_bot('a'), self.make_bot('b'), self.make_bot('owner')
+        session = self.open_session(first)
+        before = len(self.service.started())
+        self.service.control(op='fault', scenario='quota_exhausted', bot_id=first['id'])
+        task = self.make_task(owner)
+        self.dispatch(task, first, session)
+        runs = self.settled_runs(task, 2)
+        self.assertEqual([(run['executor'], run['status']) for run in runs],
+                         [(first['id'], 'failed'), (second['id'], 'done')])
+        self.assertEqual(len(self.service.started()), before + 1)  # the exhausted bot never spawns
+        cleared = self.service.control(op='fault', scenario='clear')
+        self.assertEqual(cleared['quota_exhausted'], [])
+
+    def test_hold_run_stays_unstarted(self):
+        owner, worker = self.make_bot('owner'), self.make_bot('worker')
+        for status in ('queued', 'running', 'unknown'):
+            with self.subTest(status=status):
+                self.service.control(op='fault', scenario='clear')
+                self.service.control(op='fault', scenario='hold_run', status=status)
+                session = self.open_session(worker)
+                before = len(self.service.started())
+                task = self.make_task(owner)
+                run = self.dispatch(task, worker, session)
+                self.assertEqual(run['status'], status)
+                time.sleep(.3)
+                self.assertEqual(self.req('GET', f'/v1/runs/{run["id"]}')['status'], status)
+                self.assertEqual(len(self.service.started()), before)
+                self.assertEqual(len(self.task_runs(task)), 1)
+                self.service.control(op='fault', scenario='clear')
+                time.sleep(.2)
+                self.assertEqual(self.req('GET', f'/v1/runs/{run["id"]}')['status'], status)
+
+    def test_usage_sample_can_be_null(self):
+        cases = ((None, (1, 1)), ({'kind': 'missing'}, (None, None)), ({'kind': 'unknown'}, (None, None)),
+                 ({'kind': 'sample', 'input_tokens': 4, 'output_tokens': 9}, (4, 9)),
+                 ({'kind': 'sample', 'input_tokens': 2, 'output_tokens': None}, (2, None)))
+        owner, worker = self.make_bot('owner'), self.make_bot('worker')
+        session = self.open_session(worker)
+        for spec, tokens in cases:
+            with self.subTest(spec=spec):
+                self.service.control(op='fault', scenario='clear')
+                if spec:
+                    self.service.control(op='fault', scenario='usage_sample', **spec)
+                task = self.make_task(owner)
+                self.dispatch(task, worker, session)
+                settled, = self.settled_runs(task, 1)
+                self.assertEqual((settled['tokens_in'], settled['tokens_out']), tokens)
+
+    def test_pause_at_run_and_review_boundaries(self):
+        owner, worker = self.make_bot('owner'), self.make_bot('worker')
+        session = self.open_session(worker)
+        before = len(self.service.started())
+        self.service.control(op='fault', scenario='pause_at_run_finished')
+        task = self.make_task(owner)
+        run = self.dispatch(task, worker, session)
+        status = self.until(lambda: (value := self.service.control(op='status'))['paused']
+                            and value['hits'].get('run_finished') and value)
+        self.assertGreaterEqual(status['hits']['run_finished'], 1)
+        self.assertEqual(self.req('GET', f'/v1/runs/{run["id"]}')['status'], 'done')
+        self.assertEqual(len(self.service.started()), before + 1)
+        lease = self.req('POST', f'/v1/sessions/{session["id"]}/lease/acquire', {'holder': 'window'}, 201)
+        receipt = self.send(session, lease, 'chunks')
+        time.sleep(.3)
+        self.assertEqual(len(self.service.started()), before + 1)  # paused: the next turn waits
+        self.service.control(op='fault', scenario='clear')
+        self.assertEqual(self.settle(session, receipt), 'succeeded')
+
+        reviewer, reviewer_lease = self.session()
+        self.assertEqual(self.settle(reviewer, self.send(reviewer, reviewer_lease, 'chunks')), 'succeeded')
+        token = json.loads((self.service.state / f'identity-{reviewer["cli_session_id"]}.json').read_text())
+        other = self.make_task(self.make_bot('other-owner'))
+        self.service.control(op='fault', scenario='pause_at_review_saved')
+        notes = self.req('POST', '/v1/content', {'text': 'notes\n', 'media_type': 'text/plain'}, 201)
+        review = self.req('POST', '/v1/reviews', {'task_id': other['id'], 'revision': other['revision'],
+                          'verdict': 'pass', 'notes_ref': notes}, 201, {'X-Anpai-Session': token['anpai_session']})
+        paused = self.until(lambda: (value := self.service.control(op='status'))['paused']
+                            and value['hits'].get('review_saved') and value)
+        self.assertGreaterEqual(paused['hits']['review_saved'], 1)
+        self.assertEqual(review['verdict'], 'pass')
+        self.service.control(op='fault', scenario='clear')
+
+    def test_unfinished_execution_does_not_start_a_successor(self):
+        session, lease = self.session()
+        before = len(self.service.started())
+        self.service.control(op='fault', scenario='still_writing')
+        receipt = self.send(session, lease, 'chunks')
+        self.until(lambda: self.outputs(receipt))
+        self.assertEqual(self.state(session, receipt), 'running')
+        self.assertEqual(len(self.service.started()), before + 1)
+        self.req('POST', f'/v1/sessions/{session["id"]}/interrupt', None, 201, fence(lease))
+        self.assertEqual(self.settle(session, receipt), 'interrupted')
+
+        owner, worker = self.make_bot('owner'), self.make_bot('worker')
+        marker = self.service.root / 'ws/m1/side-effect.txt'
+        for scenario in ('missing_final_receipt', 'hard_timeout', 'side_effect_unbounded'):
+            with self.subTest(scenario=scenario):
+                self.service.control(op='fault', scenario='clear')
+                if scenario == 'side_effect_unbounded':
+                    marker.unlink(missing_ok=True)
+                bound = self.open_session(worker)
+                before = len(self.service.started())
+                task = self.make_task(owner)
+                self.service.control(op='fault', scenario=scenario)
+                run = self.dispatch(task, worker, bound)
+                settled = self.until(lambda: (got := self.req('GET', f'/v1/runs/{run["id"]}'))['status']
+                                     in ('done', 'failed', 'unknown') and got)
+                self.assertEqual(settled['status'], 'unknown')
+                self.assertEqual(len(self.task_runs(task)), 1)
+                self.assertEqual(len(self.service.started()), before + 1)
+                if scenario == 'side_effect_unbounded':
+                    self.assertEqual(marker.read_text(), 'held\n')
+
+
+class ConfigArmTests(Base):
+    def test_config_arms_quota_hold_usage_and_run_boundary(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        spec = {'kind': 'sample', 'input_tokens': 5, 'output_tokens': None}
+        self.service = Service(tmp.name, {'quota_exhausted': ['bot-a'], 'hold_run': 'queued', 'usage_sample': spec,
+                                           'faults': ['pause_at_run_finished']})
+        self.addCleanup(self.service.stop)
+        status = self.service.control(op='status')
+        self.assertEqual(status['quota_exhausted'], ['bot-a'])
+        self.assertEqual(status['hold_run'], 'queued')
+        self.assertEqual(status['usage_sample'], {'kind': 'sample', 'input_tokens': 5, 'output_tokens': None})
+        self.assertEqual(status['boundary'], 'pause_at_run_finished')
+        cleared = self.service.control(op='fault', scenario='clear')
+        self.assertEqual((cleared['quota_exhausted'], cleared['hold_run'], cleared['usage_sample'],
+                          cleared['boundary']), ([], None, None, None))
+
 
 class ExitAtBoundaryTests(Base):
     def test_exit_right_after_the_commit_keeps_the_record(self):
@@ -360,6 +528,43 @@ class ExitAtBoundaryTests(Base):
                     self.assertNotIn(s['cli_session_id'], self.service.started())
                 else:
                     self.assertIn(marker, [d['context'] for d in self.req('GET', '/v1/decisions')['items']])
+
+    def test_exit_at_run_finished_keeps_the_run(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        config = {'faults': ['exit_at_run_finished'], 'fake': {'scripts': [
+            {'match': 'Task:', 'steps': [{'sleep': .4}, {'result': 'success'}]}]}}
+        self.service = Service(tmp.name, config)
+        self.addCleanup(self.service.stop)
+        owner, worker = self.make_bot('owner'), self.make_bot('worker')
+        task = self.make_task(owner)
+        run = self.dispatch(task, worker, self.open_session(worker))
+        self.assertEqual(self.service.proc.wait(timeout=20), 86)
+        self.assertEqual(self.service.stop()[0], 86)
+        self.service = Service(tmp.name, flag=None)
+        self.addCleanup(self.service.stop)
+        self.assertEqual(self.req('GET', f'/v1/runs/{run["id"]}')['status'], 'done')
+        self.assertEqual(len(self.task_runs(task)), 1)
+
+    def test_exit_at_review_saved_keeps_the_review(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        self.service = Service(tmp.name, {'faults': ['exit_at_review_saved']})
+        self.addCleanup(self.service.stop)
+        reviewer, lease = self.session()
+        self.assertEqual(self.settle(reviewer, self.send(reviewer, lease, 'chunks')), 'succeeded')
+        token = json.loads((self.service.state / f'identity-{reviewer["cli_session_id"]}.json').read_text())
+        task = self.make_task(self.make_bot('owner'))
+        notes = self.req('POST', '/v1/content', {'text': 'notes\n', 'media_type': 'text/plain'}, 201)
+        body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes}
+        with self.assertRaises((http.client.HTTPException, OSError)):
+            self.service.http('POST', '/v1/reviews', body, {'X-Anpai-Session': token['anpai_session']})
+        self.assertEqual(self.service.stop()[0], 86)
+        self.service = Service(tmp.name, flag=None)
+        self.addCleanup(self.service.stop)
+        items = self.req('GET', f'/v1/tasks/{task["id"]}/reviews')['items']
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['verdict'], 'pass')
 
 
 if __name__ == '__main__':
