@@ -46,19 +46,25 @@ public struct ShellView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         Group {
-                            if state.route.section == .conversation {
+                            if state.showsWork {
+                                WorkList(model: conversation.work)
+                            } else if state.route.section == .conversation {
                                 ConversationList(store: store, preferences: preferences, state: state,
                                                  model: conversation, decisionsShown: $decisionsShown)
                             } else {
                                 ListColumn(store: store, preferences: preferences, state: state)
                             }
                         }.frame(width: layout.list)
+                        if state.showsWork {
+                            WorkView(model: conversation.work).frame(width: layout.main)
+                        } else {
                         MainColumn(store: store, state: state, showsContext: showsContext,
                                    accent: colors.accent, ink: colors.ink,
                                    conversation: conversation, decisionsShown: decisionsShown) {
                             preferences.contextVisible = !showsContext
                         }
                         .frame(width: layout.main)
+                        }
                         if showsContext {
                             ContextColumn(store: store, state: state) {
                                 preferences.contextVisible = false

@@ -378,13 +378,13 @@ private actor ConversationTransport: APITransport {
         #expect(await transport.requests.allSatisfy { !$0.url!.path.hasSuffix("/interrupt") && !$0.url!.path.hasSuffix("/release") })
     }
     @Test func externalTextStaysInertAndOnlyExplicitHTTPSLinksAreEnabled() throws {
-        let input = "<script>alert(1)</script> <img src='https://example.test/x'> javascript:evil() [re\u{200B}dacted] \u{1B}[31m红\u{1B}[0m"
+        let input = "<script>alert(1)</script> <img src='https://example.test/x'> https://example.test/plain javascript:evil() [re\u{200B}dacted] \u{1B}[31m红\u{1B}[0m"
         let cleaned = DisplayText.clean(input)
         #expect(cleaned.contains("<script>alert(1)</script>"))
         #expect(cleaned.contains("［redacted］") && !cleaned.contains("\u{1B}"))
         let linked = DisplayText.attributed(input)
         let links = linked.runs.compactMap(\.link)
-        #expect(links.count == 1 && links[0].scheme == "https")
+        #expect(links.count == 1 && links[0].absoluteString == "https://example.test/plain")
         #expect(!DisplayText.safeLink(URL(string: "javascript:alert(1)")!))
         #expect(!DisplayText.safeLink(URL(string: "https://user@example.test/")!))
     }

@@ -34,6 +34,7 @@ def unpack(icns, destination):
 
 
 class IconAssetTests(unittest.TestCase):
+    @unittest.skipUnless(os.path.exists('/usr/bin/iconutil'), 'iconutil is macOS only; Linux CI skips the decode')
     def test_bundle_icon_file_is_a_real_iconset_with_1024(self):
         icns = RESOURCES / (ICON_NAME + '.icns')
         self.assertTrue(icns.is_file(), icns)

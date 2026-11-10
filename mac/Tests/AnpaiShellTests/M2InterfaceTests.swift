@@ -1,0 +1,172 @@
+import Foundation
+import Testing
+@testable import AnpaiShell
+
+private func decode<T: Decodable>(_ type: T.Type, _ object: Any) throws -> T {
+    try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: object))
+}
+private let reference: [String: String] = ["path": "content/note", "sha256": String(repeating: "a", count: 64)]
+private func botFixture() -> [String: Any] {
+    ["id": "b1", "name": "主管", "avatar": "circle", "type": "lead", "mode": "resident", "version": 3,
+     "executors": [["cli": "claude-code", "model": "sonnet", "effort": "high"]], "studio": "ai", "brief": "说明",
+     "listen": ["version": 1, "rules": []], "trust": "owner"]
+}
+private actor M2Transport: APITransport {
+    var requests: [URLRequest] = []
+    var loseFirstWrite = true
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let path = request.url!.path
+        var value: Any
+        if request.httpMethod == "POST" || request.httpMethod == "PUT" {
+            if loseFirstWrite { loseFirstWrite = false; throw URLError(.networkConnectionLost) }
+            var bot = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            bot["id"] = "b1"; bot["version"] = 4; value = bot
+        } else if path == "/v1/tasks" {
+            let task: [String: Any] = ["id": "t1", "title": "一件活", "owner_bot": "b1", "change": true,
+                "line_id": NSNull(), "graph_ref": NSNull(), "state": "waiting", "evidence": [reference],
+                "external_ref": NSNull(), "created_by": "owner", "revision": 1]
+            value = ["items": [task], "next_after": NSNull()]
+        } else if path == "/v1/tasks/t1/runs" {
+            let run: [String: Any] = ["id": "r1", "task_id": "t1", "executor": "b1", "model": "sonnet", "effort": "high",
+                "status": "done", "tokens_in": NSNull(), "tokens_out": NSNull(), "out_dir": "output", "verdict": "pending",
+                "session_id": "s1", "bot_version": 3, "task_revision": 1]
+            value = ["items": [run], "next_after": NSNull()]
+        } else if path == "/v1/tasks/t1/reviews" {
+            value = ["items": [["id": "v1", "task_id": "t1", "revision": 1, "verdict": "rework", "notes_ref": reference,
+                               "reviewer_bot": "b2", "run_watermark": 1]], "next_after": NSNull()]
+        } else if path == "/v1/sessions/s1/messages" {
+            let message: [String: Any] = ["mid": "m1", "thread": "t1", "to": "b1", "kind": "handoff", "body_ref": reference,
+                                           "from": "b1", "trust": "owner", "hop": 0]
+            value = ["items": [["seq": 1, "session_id": "s1", "created_at": "2026-11-10T10:31:00Z", "turn_id": "r1", "message": message]], "next_after": NSNull()]
+        } else if path == "/v1/stream/events" {
+            let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "after" })?.value
+            let isCall = after == "0"
+            let payload: [String: Any] = isCall ? ["id": "tool", "name": "Bash", "input": ["command": "anpai ask"]]
+                : ["tool_use_id": "tool", "content": "完成", "is_error": false]
+            let event: [String: Any] = ["version": 1, "epoch": "e", "seq": isCall ? 1 : 2, "type": "session.turn_event",
+                "data": ["session_id": "s1", "turn_id": "old", "kind": isCall ? "tool_call" : "tool_result", "late": false, "payload": payload]]
+            value = ["items": [event], "next_after": isCall ? 1 : NSNull()] as [String: Any]
+        } else if path.hasPrefix("/v1/content/") {
+            value = ["body_ref": reference, "text": "验收内容", "media_type": "text/plain"]
+        } else { throw URLError(.badServerResponse) }
+        return (try JSONSerialization.data(withJSONObject: value), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+private func client() throws -> (APIClient, M2Transport, URL) {
+    let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try Data("test-token".utf8).write(to: token)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+    let transport = M2Transport()
+    return (try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport), transport, token)
+}
+
+@MainActor struct M2InterfaceTests {
+    @Test func creatingRetriesTheSameRequestWithoutCreatingAnotherBot() async throws {
+        let (client, transport, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        let editor = BotEditorModel(client: client, bot: nil)
+        editor.name = "主管"; editor.brief = "负责安排"; editor.studio = "ai"
+        #expect(await editor.save() == nil && editor.retryAvailable)
+        let saved = try #require(await editor.save())
+        #expect(saved.name == "主管" && saved.studio == "ai" && saved.executors.first?.cli == "claude-code")
+        let requests = await transport.requests
+        #expect(requests.count == 2 && requests[0].httpMethod == "POST")
+        #expect(requests[0].httpBody == requests[1].httpBody)
+        #expect(requests[0].value(forHTTPHeaderField: "Idempotency-Key") == requests[1].value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+    @Test func editingPreservesFieldsAndRetriesIdenticalVersionedWrite() async throws {
+        let (client, transport, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        let editor = BotEditorModel(client: client, bot: try decode(AnpaiAPI.Bot.self, botFixture()))
+        editor.name = "改名"
+        #expect(await editor.save() == nil && editor.retryAvailable)
+        editor.name = "不可改变待重试请求"
+        let saved = try #require(await editor.save())
+        #expect(saved.name == "改名" && saved.studio == "ai" && saved.brief == "说明" && saved.version == 4)
+        let requests = await transport.requests
+        #expect(requests.count == 2 && requests[0].httpBody == requests[1].httpBody)
+        #expect(requests[0].value(forHTTPHeaderField: "If-Match") == "\"3\"")
+        #expect(requests[0].value(forHTTPHeaderField: "Idempotency-Key") == requests[1].value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+    @Test func workspacePathsRejectEscapeAndAllowRelative() {
+        let root = URL(fileURLWithPath: "/workspace", isDirectory: true)
+        #expect(WorkspacePath.relative("/workspace/ai", workspace: root) == "ai")
+        #expect(WorkspacePath.relative("ai/sub", workspace: root) == "ai/sub")
+        #expect(WorkspacePath.relative("../other", workspace: root) == nil)
+        #expect(WorkspacePath.relative("/other", workspace: root) == nil)
+    }
+    @Test func taskDetailReadsRunsReviewsHandoffsAndEvidence() async throws {
+        let (client, _, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh(); await model.select("t1")
+        #expect(model.selected?.state == "waiting")
+        #expect(model.runs.first?.status == "done" && model.runs.first?.verdict == "pending")
+        #expect(model.reviews.first?.reviewer_bot == "b2" && model.reviews.first?.verdict == "rework")
+        let handoff = try #require(model.handoffs["r1"]?.first)
+        #expect(handoff == model.selected?.evidence.first)
+        await model.open(handoff)
+        #expect(model.content?.text == "验收内容")
+        let failure = try decode(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "r1", "kind": "error", "late": false, "payload": ["code": "QUOTA_EXHAUSTED"]])
+        model.recordReason(failure)
+        #expect(model.reason("r1") == "额度用尽" && model.reason("missing") == "未提供")
+    }
+    @Test func graphProjectionCannotMisrepresentAnUnappliedOrMissingState() throws {
+        let (client, _, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        let task = try decode(AnpaiAPI.Task.self, ["id": "t", "title": "活", "owner_bot": "b", "change": true,
+            "line_id": NSNull(), "graph_ref": ["project": "p", "node": "n"], "state": "done", "evidence": [],
+            "external_ref": NSNull(), "created_by": "owner", "revision": 1])
+        #expect(model.state(task) == "unknown")
+        model.projections["t"] = try decode(WorkModel.Projection.self, ["source_state": "accepted", "applied": false, "blocked_reason": "REVIEW_REQUIRED"])
+        #expect(model.state(task) == "waiting")
+        model.projections["t"] = try decode(WorkModel.Projection.self, ["source_state": "rework", "applied": true, "blocked_reason": NSNull()])
+        #expect(model.state(task) == "waiting")
+    }
+    @Test func oldTurnStaysWithItsOwnMessageAndToolEventsArePaired() throws {
+        let (client, _, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        struct Proof: HumanProofProviding {
+            func answer(decisionID: String, answer: String) async throws -> String { "" }
+            func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String { "" }
+        }
+        let model = ConversationModel(client: client, proof: Proof())
+        model.selectedSessionID = "s1"
+        model.history = [.init(id: "m1", text: "先", outgoing: true, turnID: "old"),
+                         .init(id: "r1", text: "旧回复", outgoing: false, turnID: "old"),
+                         .init(id: "m2", text: "后", outgoing: true, turnID: "new")]
+        var old = ConversationModel.Turn(id: "old", sessionID: "s1")
+        let call = try decode(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "old", "kind": "tool_call", "late": false,
+                         "payload": ["id": "tool-1", "name": "Bash", "input": ["command": "anpai ask"]]])
+        let result = try decode(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "old", "kind": "tool_result", "late": true,
+                         "payload": ["tool_use_id": "tool-1", "content": "完成", "is_error": false]])
+        ToolActivity.record(call, in: &old.tools); ToolActivity.record(result, in: &old.tools)
+        model.turns = [ConversationModel.Turn(id: "new", sessionID: "s1"), old]
+        #expect(old.tools.count == 1 && old.tools[0].title == "运行 anpai ask" && old.tools[0].outcome == "完成")
+        #expect(model.timeline.map(\.id) == ["message-m1", "turn-old", "message-r1", "message-m2", "turn-new"])
+        #expect(model.outputIsInHistory(old))
+    }
+    @Test func reopeningRestoresRetainedToolsWithoutRepeatingThem() async throws {
+        let (client, _, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        struct Proof: HumanProofProviding {
+            func answer(decisionID: String, answer: String) async throws -> String { "" }
+            func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String { "" }
+        }
+        let model = ConversationModel(client: client, proof: Proof())
+        model.selectedSessionID = "s1"
+        model.history = [.init(id: "m1", text: "先", outgoing: true, turnID: "old"),
+                         .init(id: "m2", text: "后", outgoing: true, turnID: "new")]
+        let cursor = AnpaiAPI.Cursor(epoch: "e", seq: 2)
+        await model.restoreTools("s1", cursor: cursor)
+        await model.restoreTools("s1", cursor: cursor)
+        #expect(model.timeline.map(\.id) == ["message-m1", "turn-old", "message-m2"])
+        #expect(model.turns.first?.tools.count == 1 && model.turns.first?.tools.first?.outcome == "完成")
+        #expect(model.activeTurn == nil)
+    }
+    @Test func labelsAndLinksAreHumanReadableAndOnlyBareHTTPS() {
+        var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        let now = ISO8601DateFormatter().date(from: "2026-11-10T12:00:00Z")!
+        #expect(SessionDate.label("2026-11-10T10:31:00Z", now: now, calendar: calendar) == "今天 18:31")
+        let text = "<img src='https://a.test/x' alt=\"https://b.test/y\"> [x](https://c.test/) https://d.test/ http://e.test/"
+        let links = DisplayText.attributed(text).runs.compactMap(\.link)
+        #expect(links.map(\.absoluteString) == ["https://d.test/"])
+    }
+}

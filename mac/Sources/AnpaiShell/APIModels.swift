@@ -178,6 +178,7 @@ public enum AnpaiAPI {
         public var session_id: String
         public var created_at: String
         public var message: Message
+        public var turn_id: String?
     }
     public struct ListenMatch: Codable, Sendable, Equatable {
         public var source: String?
@@ -312,6 +313,15 @@ public enum AnpaiAPI {
         public var session_id: String
         public var bot_version: Int
         public var task_revision: Int
+    }
+    public struct Review: Codable, Sendable, Equatable {
+        public var task_id: String
+        public var revision: Int
+        public var verdict: String
+        public var notes_ref: Ref
+        public var id: String
+        public var reviewer_bot: String
+        public var run_watermark: Int
     }
     public struct Event: Codable, Sendable, Equatable {
         public var source: String
