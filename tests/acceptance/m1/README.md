@@ -1,70 +1,45 @@
-# M1 验收（01–20）
+# M1 无界面验收（01–20）
 
-`test_m1.py` 每个编号一个 unittest，共 20 个。契约以仓库 `contracts/`（基线 da2bc57）为准。只用 Python 3.12 标准库；不写产品代码、不直接写 SQLite、不伪造人类证明。`OWNER-TRIAL.md` 是人工部分，自动通过不能替代试用。
+只运行 Python 3.12 标准库客户端和 `python3.12 -m core.api`。**不运行 App 可执行文件、不执行 `open`、不打开窗口、不运行旧版 `tests/package/check-app.sh`。** 窗口、签名确认和交付包的验收见 [OWNER-TRIAL.md](OWNER-TRIAL.md)。自动通过只代表该编号已执行的服务端检查。
 
-从仓库根目录运行（`$PY312` 指向本机 Python 3.12）：
+从仓库根目录运行：
 
 ```sh
 export PY312="$HOME/.local/bin/python3.12"
-PYTHONDONTWRITEBYTECODE=1 "$PY312" -m unittest discover -s tests/acceptance/m1 -v
-ANPAI_M1_MOCK=1 PYTHONDONTWRITEBYTECODE=1 "$PY312" -m unittest discover -s tests/acceptance/m1 -v
-ANPAI_M1_CONFIG=/path/to/private-test-config.json PYTHONDONTWRITEBYTECODE=1 "$PY312" -m unittest discover -s tests/acceptance/m1 -v
-ANPAI_M1_REAL_CLAUDE=1 ANPAI_M1_CONFIG=/path/to/private-test-config.json PYTHONDONTWRITEBYTECODE=1 "$PY312" -m unittest discover -s tests/acceptance/m1 -v
+PYTHONDONTWRITEBYTECODE=1 "$PY312" tests/acceptance/m1/run.py --output /tmp/m1-default.json
+ANPAI_M1_REAL_CLAUDE=1 PYTHONDONTWRITEBYTECODE=1 "$PY312" tests/acceptance/m1/run.py --output /tmp/m1-real.json
+PYTHONDONTWRITEBYTECODE=1 "$PY312" tests/acceptance/m1/driver_checks.py
 ```
 
-第一条默认连 `http://127.0.0.1:18761`，未实现入口为 FAIL。第二条每个用例独立启动/终止 `python -m contracts.mock_service`，用临时 loopback 端口；需要系统允许本机监听。假服务自身依赖 `contracts/requirements-test.txt`，可在临时 venv 安装后以其 Python 3.12 跑，或通过 PYTHONPATH 提供依赖；验收客户端没有第三方依赖。不要把 mock 模式用于产品通过证明。
+需要跨重跑共用额度时，加 `--calls /tmp/m1-private-calls.jsonl`，以后沿用同一文件；用 `--point 03 --point 09` 可只复核指定编号。私有调用账不可提交，报告会导出脱敏版本。报告的 `prior_calls` 是沿用的历史调用数，`real_calls` 是累计数。
 
-03、04、05、08、09、10 默认 SKIP，说明会输出。开启真实 Claude 会消耗额度，需预先登录；其余测试默认请求测试连接器 `fake`，产品须在测试配置启用它，不得把它映射为真实模型。真模型模式默认 executor 为 claude-code / claude-haiku-4-5。06、07、11、14–17 的故障及自动对话先用测试连接器，里程碑通过仍须真实链路复验。缺少 App、签名驱动、CLI、数据库或测试适配器均 FAIL，不以 SKIP 掩盖。19 必须另在 Linux/Windows 测试进程跑，Mac 本机执行会 FAIL。
+也可用 `"$PY312" -m unittest discover -s tests/acceptance/m1 -v`，仍是 20 个编号；`driver_checks.py` 的驱动回归单独运行。沙箱必须允许 loopback 监听、读取进程和发信号。缺口是 FAIL，不用 SKIP 掩盖；六个真模型编号默认 SKIP。
 
-配置文件放私有测试目录，不提交真实路径、令牌或凭据。例如：
+每项自动创建一个权限 0700 的临时目录，内含 `workspace/m1/brief.md`、数据目录、私有 `config.json`、服务进程身份、日志及 `control_argv`。服务只监听临时 `127.0.0.1` 端口。生命周期操作沿用同一数据目录和端口；每次重启重读新令牌。测试后清理自己启动的服务和连接器进程组，删除临时数据。不会读取或修改用户的产品数据库、SSH 或终端配置。只读账本核对使用 `sqlite3 -readonly -json`。
 
-```json
-{
-  "isolated": true,
-  "base_url": "http://127.0.0.1:18761",
-  "token_file": "/path/to/test/run/token",
-  "db": "/path/to/test/ledger.sqlite3",
-  "timeout": 60,
-  "studio": "m1",
-  "brief": "m1/brief.md",
-  "test_executor": {"cli": "fake", "model": "fixture", "effort": "low"},
-  "executor": {"cli": "claude-code", "model": "claude-haiku-4-5", "effort": "low"},
-  "control_argv": ["/path/to/test-driver"],
-  "status_argv": ["anpai", "status"],
-  "ask_argv": ["/path/to/anpai-ask-test-adapter"],
-  "cli_env": {}
-}
-```
+`driver.py` 是验收夹具，不注册产品 HTTP 后门，不注入 Python 后端，不伪造 proof/principal，不写 SQLite。控制命令 stdin 为一个 JSON 对象，stdout 一个 JSON 对象；失败非零且给出具体缺口。并发控制用私有文件锁串行化。
 
-测试驱动约定是**验收夹具接口**，不是新增产品 HTTP API。产品尚未实现，驱动也尚未提供；不能靠返回固定成功值使验收变绿。驱动只控制独立测试账号/数据目录，通过产品公开入口造数。所有命令用 argv 执行，不经 shell。控制输入 stdin 为一行 JSON `{operation,...参数}`，stdout 一行 JSON，失败非零。普通操作回 `{}`，下列读取操作返回所列实测数据：
-
-| operation | 参数与实际职责 / 返回 |
+| operation | 行为 |
 |---|---|
-| launch_app / quit_app | 启动交付 .app / 完整正常退出；保持相同测试数据目录；等待服务就绪 |
-| inspect_service | 从操作系统检查：`writer_pids:[整数]`、`listeners:[绑定IP]`；不能用配置值充当观测 |
-| session_identity | session_id；从连接器启动测试适配器取得服务已签发关联值 `{anpai_session}`，不用可伪造标签；供 12 和 CLI 14 验证注册 bot |
-| observe | session_id；从连接器进程监管与投递审计读 `connector_starts`、`deliveries`（计数）、`tool_calls:[命令文本]`；不得返回凭据 |
-| wait_recovery_cycle | 真正跨过一个产品恢复周期；两个调用须跨过两个周期 |
-| crash_service / crash_connector | 后者带 session_id；只杀隔离测试进程，保留 App/服务的对应其他部分 |
-| fault | scenario；由**服务测试配置**启用/撤销下列故障，不向生产 API 加后门 |
-| proof | decision_id、answer；驱动签名 App 经真实用户确认向桥申请，回 `{proof}`；不能直接写 proof 表或用 synthetic principal |
-| resume_proof | session_id、lease_id、generation；签名 App 经用户确认申请，回 `{proof}` |
-| takeover_lease | session_id；确认旧进程及子进程停稳后，经公开 lease API 接管，返回 LeaseView；不改旧 unknown |
-| reject_untrusted_bridge_peers | decision_id；实际未授权签名进程、bot 子进程和另一 OS 用户尝试签名桥，任意成功即非零退出 |
-| expire_proof / expire_decision | proof / decision_id；测试时钟或 TTL 配置推进过期，不直接改数据库 |
-| restart_service | 脚本实际发送答复后主动关闭连接、不读响应，再查已落账；此操作重启服务且不删除审计或幂等记录 |
-| assert_old_turn_stopped / assert_terminal_proxy | session_id；核实进程树停稳 / 终端确实受服务代理且不能绕过租约；不满足则非零 |
-| foreign_content_ref | 用另一授权 principal 经正文接口创建素材，回 `{body_ref}`；同时准备 symlink/escape 逃逸场景 |
-| captured_logs | 回 `{text}`，只限测试服务/连接器 stdout、stderr 和日志 |
-| inspect_renderer | session_id；真实渲染观测 `script_executions:0`、`external_resource_requests:[]`、`unsafe_link_opens:[]` |
-| inspect_failure | 读实际失败展示及调度审计 `{state:"failed或unknown",automatic_retries:0}` |
+| `launch_service` / `launch_app` | 起无界面 `core.api`，等待真实 `/v1/snapshot`；重复调用复用自己的服务。旧 `launch_app` 仅为验收兼容名称 |
+| `quit_service` / `quit_app` | SIGTERM 并等待自己的服务退出；不会操作 App |
+| `restart_service` | 停服务再起，保留账本、审计和幂等记录 |
+| `crash_service` | SIGKILL 自己的服务，保留数据和连接器 |
+| `crash_connector` | 带 `session_id`，查真实 CLI native id 和启动审计；校验 PID、生日起时、命令及进程组后 SIGKILL |
+| `inspect_service` | 用 lsof 实测数据库写者和 TCP 监听地址 |
+| `observe` | 带 `session_id`，读取 guard 实际启动/投递次数及只读账本里的真实工具调用 |
+| `session_identity` | 仅返回连接器子进程实际收到的服务签发值，私有保存，不进入报告；没有启动过连接器则失败 |
+| `cleanup` | 清理本夹具的连接器和服务 |
+| `fault clear` | 当前没有安装故障时为空操作；不把未支持的注入返回成功 |
 
-fault scenario：`pause_at_message_saved`、`pause_at_output_published`、`pause_at_decision_saved`（在已确认保存/发布后暂停连接器）；`late_error_exit_zero`（附 session_id/turn_id，模拟 exit 0 但最终 error 且迟到）；`lease_expiry_still_writing`；`tool_result_text`（附 text）；`split_secret_output`（跨 chunk 分割合成密钥）；`claude_missing`、`claude_logged_out`、`model_unreachable`、`service_unreachable`；`clear` 清除。驱动只做注入，判定仍查产品 HTTP/WS/CLI/只读账本。故障清理注册为 unittest cleanup。
+PID 操作验证进程身份，拒绝复用的 PID 或无关进程。服务崩溃后连接器可能仍活着，因此单独记录并清理它的进程组。`captured_logs`、跨 principal 正文、时钟/边界暂停等缺少服务端测试配置的操作明确失败。签名 proof、resume proof、渲染/失败界面观测明确要求 owner 试用，不会自动开窗口。
 
-CLI 调用传入 stdin JSON（DecisionInput），环境 `ANPAI_BASE_URL`、`ANPAI_IDEMPOTENCY_KEY` 及 cli_env；stdout 必须是产品 JSON，成功 0，失败非零并有 error、无伪造 id。ask_argv 的薄适配器必须按交付 `anpai ask --help` 把 JSON/幂等键/已注册 ANPAI_SESSION 转成真实 CLI 参数，再原样转发输出与退出码；不能自己发 HTTP 替代 `anpai`。契约没有定 CLI 参数和服务测试配置格式，所以这里未臆造产品 flags。凭据通过文件和私有配置传递，不进命令参数或 Git。
+当前 `core.api` 没有测试配置开关，只注册 `claude-code`。配置请求的 `fake/fixture` **没有被启用**；服务会返回 `CONNECTOR_NOT_CONFIGURED`。不能把 fake 映射到真实模型或在驱动里伪造成功。本单只报告产品缺口；主会话需安排服务端测试配置入口，显式启用假连接器、故障边界、审计和测试时钟。`wait_recovery_cycle` 也失败：产品当前只在启动时恢复，没有可观测的周期恢复时钟，不能用 sleep 冒充两个周期。
 
-SQL 仅运行 `sqlite3 -readonly -json` 的 SELECT、integrity_check、foreign_key_check；无数据库时失败，不建替代库。WS 用 RFC6455 真握手、分片、ping/pong，校验响应/事件的契约形状；不把 ws fixtures 当实时订阅。历史、补拉有分页上限，坏游标会失败。
+03、04、05、08、09、10 开启真模型时固定请求 `claude-code / sonnet / low`；其余编号始终用 fake。`claude_guard.py` 原样转发真实 CLI 的 stdin/stdout/stderr 和退出码，只校验模型、记录 native session id/实际模型，并用 flock 原子预留预算。**一次全套最多启动真实 CLI 10 次**，第 11 次在启动前拒绝。报告 `calls` 逐次保留编号、call id、native session id、Sonnet 请求值、CLI init/message_start 实际模型和退出码；被 SIGKILL 的调用可能没有 exit 记录。失败不自动重试。模型内部工具及 API 请求不等于 CLI 提示调用次数，当前预算按 A3 的提示调用口径计数。重复整套会产生新预算，须先核对累计调用账，本轮不得超过 10。
 
-19 的 Linux/Windows 进程只配置 base_url/token_file，不配 db/control_argv，SSH 测试隧道终点保持服务只监听 127.0.0.1；owner 在 Mac 签名 App 中答复。该用例不读共享文件、不用 Mac SDK、不读库。timeout 留足人工答复时间。
+第 18 条实测：无 Origin 的 `POST /v1/auth/browser` 返回 403；合法同源 Origin 返回 200。WS cookie 无 Origin 返回 401，带同源 Origin 才可订阅；cookie 仍不能代替 HTTP bearer。HTTP、WS、OS 三个子场景都保留。
 
-当前结果见 [MOCK-RESULTS.md](MOCK-RESULTS.md)。所有编号在产品与人工条件满足前都不得勾“里程碑已通过”。
+连接现有隔离服务或 Linux/Windows 隧道客户端时，可用 `ANPAI_M1_CONFIG=/path/to/private-config.json` 覆盖自动夹具；文件不得提交。含 `isolated`、`base_url`、`token_file`、`db`、`timeout`、`studio`、`brief`、`test_executor`、`control_argv`、`status_argv`、`ask_argv`、`cli_env`。真实 CLI 已支持 stdin DecisionInput 和 `ANPAI_IDEMPOTENCY_KEY`，不另造 HTTP CLI。19 只配置地址/令牌，不配共享数据库或控制命令；由 Mac owner 配合签名答复。外接真模型配置也必须自行提供 Sonnet 和调用预算 guard。
+
+旧 `ANPAI_M1_MOCK=1` 仍可跑契约假服务（需开发依赖），仅用于客户端回归，不是产品通过证据。历史结果见 [MOCK-RESULTS.md](MOCK-RESULTS.md)，本轮结果见 [RESULTS.md](RESULTS.md)。
