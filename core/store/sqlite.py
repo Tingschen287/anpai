@@ -593,16 +593,34 @@ class Store:
             return review
 
     def get_task_projection(self, task_id):
-        self.get_task(task_id)
         with self._lock:
+            task = self.get_task(task_id)
             row = self._conn.execute(
                 "SELECT o.*,EXISTS(SELECT 1 FROM task_projection_applications a "
                 "WHERE a.task_id=o.task_id AND a.source_revision=o.source_revision) AS applied "
                 "FROM task_projection_observations o WHERE o.task_id=? ORDER BY o.source_revision DESC LIMIT 1",
                 (task_id,)).fetchone()
-        if not row:
-            raise StoreError("NOT_FOUND")
-        result = dict(row)
+            if not row:
+                raise StoreError("NOT_FOUND")
+            result = dict(row)
+            if not result["applied"]:
+                # The contract has no generic pending reason. Only report REVIEW_REQUIRED
+                # when the current completion gate actually fails; otherwise fail closed.
+                if result["state"] != "done" or task["state"] == "done":
+                    raise StoreError("CONFLICT")
+                target_revision = task["revision"] + int(task["state"] == "dropped")
+                watermark, unsettled = self._conn.execute(
+                    "SELECT COALESCE(max(rowid),0),COALESCE(max(status IN ('queued','running','unknown')),0) "
+                    "FROM runs WHERE task_id=?", (task_id,)).fetchone()
+                review = self._conn.execute(
+                    "SELECT * FROM reviews WHERE task_id=? AND revision=? ORDER BY rowid DESC LIMIT 1",
+                    (task_id, target_revision)).fetchone()
+                independent = review and review["reviewer_bot"] != task["owner_bot"] and not self._conn.execute(
+                    "SELECT 1 FROM runs WHERE task_id=? AND executor=? LIMIT 1",
+                    (task_id, review["reviewer_bot"])).fetchone()
+                valid = independent and review["verdict"] == "pass" and review["run_watermark"] == watermark
+                if not unsettled and (not task["change"] or valid):
+                    raise StoreError("CONFLICT")
         result["source_ref"] = json.loads(result["source_ref"])
         result["applied"] = bool(result["applied"])
         result["blocked_reason"] = None if result["applied"] else "REVIEW_REQUIRED"

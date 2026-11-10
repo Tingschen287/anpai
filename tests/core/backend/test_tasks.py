@@ -1,5 +1,6 @@
 """Task/run service tests against the real ledger and registered session identities."""
 import concurrent.futures
+import json
 import tempfile
 import threading
 import unittest
@@ -176,6 +177,34 @@ class TaskTests(TaskFixture):
         self.error('FORBIDDEN', 'post_runs', self.run_input(visible, session), headers=headers)
         self.error('FORBIDDEN', 'get_tasks', query={'bot': owner['id']}, headers=headers)
         self.error('NOT_FOUND', 'get_task_projection', id=visible['id'], headers=headers)
+
+    def test_projection_reports_only_real_review_blocks(self):
+        owner, reviewer = self.bot('owner'), self.bot('reviewer')
+        _, headers = self.session(reviewer)
+        ref = {'project': 'p', 'node': 'n'}
+        task = self.call('post_tasks', {'title': 'graph', 'owner_bot': owner['id'], 'change': True,
+                                        'graph_ref': ref})[1]
+        # There is no plugin host in this worktree; seed only its authenticated observation.
+        with self.store._write():
+            db = self.store._conn
+            db.execute('INSERT INTO plugins VALUES(?,?,1)', ('graph', 'a' * 64))
+            db.execute('INSERT INTO grants VALUES(?,?)', ('graph', 'tasks.project'))
+            db.execute('INSERT INTO projection_owners VALUES(?,?)', (task['id'], 'graph'))
+            db.execute('INSERT INTO task_projection_observations VALUES(?,?,?,?,?,?)',
+                       (task['id'], 'graph', json.dumps(ref), 1, 'running', 'running'))
+        self.error('CONFLICT', 'get_task_projection', id=task['id'])
+        with self.store._write():
+            db.execute('INSERT INTO task_projection_applications VALUES(?,?)', (task['id'], 1))
+            db.execute('INSERT INTO task_projection_observations VALUES(?,?,?,?,?,?)',
+                       (task['id'], 'graph', json.dumps(ref), 2, 'accepted', 'done'))
+        pending = self.call('get_task_projection', id=task['id'])[1]
+        self.assertEqual((pending['applied'], pending['blocked_reason']), (False, 'REVIEW_REQUIRED'))
+        self.review(task, headers)
+        self.error('CONFLICT', 'get_task_projection', id=task['id'])
+        with self.store._write():
+            db.execute('INSERT INTO task_projection_applications VALUES(?,?)', (task['id'], 2))
+        applied = self.call('get_task_projection', id=task['id'])[1]
+        self.assertEqual((applied['applied'], applied['blocked_reason'], applied['state']), (True, None, 'done'))
 
 
 if __name__ == '__main__':

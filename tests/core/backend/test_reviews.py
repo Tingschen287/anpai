@@ -229,16 +229,23 @@ backend.handle('post_reviews', {}, {}, body,
 
         status, snapshot = request('GET', '/v1/snapshot')
         self.assertEqual(status, 200)
-        sock = socket.create_connection(service.address, timeout=5)
-        self.addCleanup(sock.close)
-        sock.sendall((f'GET /v1/stream?epoch={snapshot["epoch"]}&after={snapshot["high_watermark"]} HTTP/1.1\r\n'
-                      f'Host: {service.authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
-                      'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n'
-                      f'Authorization: Bearer {service.token}\r\n\r\n').encode())
-        handshake = b''
-        while not handshake.endswith(b'\r\n\r\n'):
-            handshake += sock.recv(1)
-        self.assertIn(b' 101 ', handshake)
+        def subscribe(after):
+            client = socket.create_connection(service.address, timeout=5)
+            self.addCleanup(client.close)
+            client.sendall((f'GET /v1/stream?epoch={snapshot["epoch"]}&after={after} HTTP/1.1\r\n'
+                            f'Host: {service.authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                            'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n'
+                            f'Authorization: Bearer {service.token}\r\n\r\n').encode())
+            handshake = b''
+            while not handshake.endswith(b'\r\n\r\n'):
+                part = client.recv(1)
+                if not part:
+                    raise EOFError('websocket handshake closed')
+                handshake += part
+            self.assertIn(b' 101 ', handshake)
+            return client
+
+        sock = subscribe(snapshot['high_watermark'])
         status, task = request('POST', '/v1/tasks', {'title': 'http', 'owner_bot': owner['id'], 'change': True})
         self.assertEqual(status, 201)
         status, task = request('PATCH', '/v1/tasks/' + task['id'], {'state': 'running'},
@@ -263,17 +270,28 @@ backend.handle('post_reviews', {}, {}, body,
                 data += part
             return data
 
-        received = []
-        for _ in replay['items']:
+        def read_event():
             header = exact(2)
             size = header[1] & 127
             if size == 126:
                 size = struct.unpack('!H', exact(2))[0]
             elif size == 127:
                 size = struct.unpack('!Q', exact(8))[0]
-            received.append(json.loads(exact(size)))
+            return json.loads(exact(size))
+
+        received = [read_event() for _ in replay['items']]
         self.assertEqual(received, replay['items'])
         self.assertEqual(request('GET', '/v1/tasks/' + task['id'] + '/reviews')[1]['items'], [review])
         self.assertEqual(request('GET', '/v1/tasks/' + task['id'] + '/runs')[1]['items'][0]['status'], 'failed')
         self.assertEqual(request('GET', '/v1/tasks', headers={'Authorization': 'Bearer wrong'})[0], 401)
         self.assertEqual(request('GET', '/v1/tasks', headers={'Origin': 'https://example.invalid'})[0], 403)
+        sock.close()
+        last_seq = received[-1]['seq']
+        status, updated = request('PATCH', '/v1/tasks/' + task['id'], {'state': 'waiting'},
+                                  {'If-Match': f'"{task["revision"]}"', 'Idempotency-Key': 'after-disconnect'})
+        self.assertEqual((status, updated['state']), (200, 'waiting'))
+        status, missed = request('GET', f'/v1/stream/events?after={last_seq}')
+        self.assertEqual(status, 200)
+        self.assertEqual(len(missed['items']), 1)
+        sock = subscribe(last_seq)
+        self.assertEqual(read_event(), missed['items'][0])
