@@ -1,0 +1,208 @@
+"""M3 HTTP operations; persistence and policy live in their respective components."""
+import copy
+import uuid
+
+from core.api import APIError
+from core.gate import gate_for
+
+from .events import rows
+from .registry import caller, if_match, page_args, validate
+from .sessions import content_ref
+
+
+def _m3(backend):
+    m3 = getattr(backend, 'm3', None)
+    if m3 is None:
+        raise APIError(501, 'NOT_IMPLEMENTED')
+    return m3
+
+
+def events(backend, params, query, body, headers):
+    caller(headers)
+    after, limit = page_args(query)
+    return 200, backend.store.list_events(after=after, limit=limit, bot_id=query.get('bot'))
+
+
+def receive(backend, params, query, body, headers):
+    principal = caller(headers)
+    validate('EventInput', body)
+    ref = content_ref(backend, body['raw_ref']['sha256'], principal)
+    if ref != body['raw_ref']:
+        raise APIError(400, 'INVALID_REQUEST')
+    text = backend.intake.files.read(ref)
+    fresh = []
+
+    def transaction(operation):
+        def commit():
+            fresh.append(True)
+            return operation()
+        return backend.store.execute_idempotent(
+            principal, 'POST', '/v1/events', headers.get('Idempotency-Key'), body, commit)
+
+    m3 = _m3(backend)
+    event = backend.intake.receive(source=body['source'], sender_id=body['sender_id'],
+        dedupe_key=body['dedupe_key'], raw_text=text, principal=principal,
+        trust='external', transaction=transaction)
+    if fresh:
+        m3.schedule(event['id'])
+    return 201, event
+
+
+def _connections(backend):
+    m3 = getattr(backend, 'm3', None)
+    return m3.host.connections if m3 is not None else {}
+
+
+def _plugin(backend, plugin_id, *, runtime=True):
+    connections = _connections(backend)
+    if plugin_id not in connections:
+        raise APIError(404, 'NOT_FOUND')
+    manifest = connections[plugin_id].manifest
+    access = backend.store.get_plugin_access(plugin_id)
+    fields = ('id', 'name', 'version', 'activation', 'events', 'panels', 'actions',
+              'permissions', 'subscriptions', 'capabilities_v1')
+    result = {key: copy.deepcopy(manifest[key]) for key in fields if key in manifest}
+    result.update({key: access[key] for key in ('manifest_hash', 'enabled', 'grants', 'revision')})
+    if runtime:
+        status = backend.m3.host.status(plugin_id)
+        state = status['state']
+        state = state if state in ('running', 'crashed', 'timed_out', 'quarantined') else 'disconnected'
+        result['runtime'] = {'state': state}
+        if status.get('reason'):
+            result['runtime']['reason'] = status['reason']
+    return result
+
+
+def plugins(backend, params, query, body, headers):
+    caller(headers)
+    after, limit = page_args(query)
+    ids = sorted(_connections(backend))
+    selected = ids[after:after + limit + 1]
+    return 200, {'items': [_plugin(backend, pid) for pid in selected[:limit]],
+                 'next_after': after + limit if len(selected) > limit else None}
+
+
+def plugin(backend, params, query, body, headers):
+    caller(headers)
+    return 200, _plugin(backend, params['id'])
+
+
+def update_plugin(backend, params, query, body, headers):
+    caller(headers)
+    validate('PluginSettingsInput', body)
+    revision, plugin_id = if_match(headers), params['id']
+    _plugin(backend, plugin_id)
+
+    def update():
+        backend.store.update_plugin_access(plugin_id, expected_revision=revision,
+                                           enabled=body['enabled'], grants=body['grants'])
+        # The process transition happens after the transaction; its state is omitted
+        # here so an idempotent replay cannot report a stale process state.
+        return 200, _plugin(backend, plugin_id, runtime=False)
+
+    request = {'body': body, 'if_match': revision}
+    status, result, fresh = backend.once('patch_v1_plugins_id', params, headers, request, update)
+    if fresh:
+        _m3(backend).sync_plugin(plugin_id)
+    return status, result
+
+
+def _action_view(backend, value):
+    target = {'kind': value['target_kind']}
+    if value['plugin_id'] is not None:
+        target['plugin_id'] = value['plugin_id']
+    result = {key: value[key] for key in ('id', 'action', 'arguments', 'effect', 'outcome',
+              'status', 'output_ref', 'decision_id', 'created_at')}
+    result.update(target=target, shadow=bool(value['shadow']), executed=bool(value['executed']))
+    linked = rows(backend.store, 'SELECT event_id FROM event_links WHERE action_id=? ORDER BY rowid LIMIT 1',
+                  value['id'])
+    if linked:
+        result['event_id'] = linked[0]['event_id']
+    return result
+
+
+def _descriptor(backend, request, path):
+    target = request['target']
+    if path is not None and (target != {'kind': 'plugin', 'plugin_id': path[0]}
+                             or request['action'] != path[1]):
+        raise APIError(400, 'INVALID_REQUEST')
+    if target['kind'] == 'core':
+        return None
+    pid = target['plugin_id']
+    info = _plugin(backend, pid)
+    if not info['enabled']:
+        raise APIError(403, 'FORBIDDEN')
+    descriptor = next((item for item in info['actions'] if item['id'] == request['action']), None)
+    if descriptor is None:
+        raise APIError(404, 'NOT_FOUND')
+    return descriptor['effect']
+
+
+def action(backend, params, query, body, headers):
+    principal = caller(headers)
+    validate('ActionInput', body)
+    path = (params['id'], params['action']) if 'id' in params else None
+    gate = getattr(backend, 'action_gate', None) or gate_for(backend.store)
+
+    def record():
+        try:
+            effect = _descriptor(backend, body, path)
+            request = copy.deepcopy(body)
+            request['arguments'] = gate._filter(request['arguments'])
+            verdict = gate.evaluate(request, path=path, declared_effect=effect)
+            decision_id = None
+            if verdict['outcome'] == 'decision':
+                decision_id = 'd-' + uuid.uuid4().hex
+                decision = backend.store.create_decision(decision_id, '确认动作 ' + request['action'],
+                    ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准')
+                backend.store.append_stream_event('decision.created', decision)
+            saved = gate.record_action(backend.store, principal, request, decision_id=decision_id,
+                                       path=path, declared_effect=effect)
+        except ValueError:
+            raise APIError(400, 'INVALID_REQUEST') from None
+        return 201, _action_view(backend, saved)
+
+    op = 'post_plugins_id_actions_action' if path is not None else 'post_actions'
+    return backend.once(op, params, headers, body, record)[:2]
+
+
+def action_read(backend, params, query, body, headers):
+    caller(headers)
+    return 200, _action_view(backend, backend.store.get_action_invocation(params['id']))
+
+
+def action_history(backend, params, query, body, headers):
+    caller(headers)
+    after, limit = page_args(query)
+    page = backend.store.list_action_invocations(after=after, limit=limit, event_id=query.get('event_id'))
+    page['items'] = [_action_view(backend, backend.store.get_action_invocation(item['id']))
+                     for item in page['items']]
+    return 200, page
+
+
+def core_actions(backend, params, query, body, headers):
+    caller(headers)
+    gate = getattr(backend, 'action_gate', None) or gate_for(backend.store)
+    items = [{'id': action, 'title': action, 'parameters': copy.deepcopy(item['parameters']),
+              'effect': item['effect']} for (kind, _, action), item in gate.catalog.items() if kind == 'core']
+    return 200, {'items': items}
+
+
+def limits(backend, params, query, body, headers):
+    caller(headers)
+    after, limit = page_args(query)
+    items = backend.store.list_limits()
+    if 'bot' in query:
+        items = [item for item in items if item['scope'] == 'bot' and item['key'] == query['bot']]
+    selected = items[after:after + limit + 1]
+    return 200, {'items': selected[:limit],
+                 'next_after': after + limit if len(selected) > limit else None}
+
+
+OPERATIONS = {
+    'get_events': events, 'post_events': receive,
+    'get_plugins': plugins, 'get_v1_plugins_id': plugin, 'patch_v1_plugins_id': update_plugin,
+    'post_actions': action, 'post_plugins_id_actions_action': action,
+    'get_action_invocation': action_read, 'get_action_invocations': action_history,
+    'get_core_actions': core_actions, 'get_limits': limits,
+}

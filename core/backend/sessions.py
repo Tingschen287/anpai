@@ -126,14 +126,12 @@ def sync_dir(directory):
 
 def load_text(backend, ref):
     """Read a stored body inside data_dir/content, re-verifying its digest first."""
-    root, path = (backend.data_dir / 'content').resolve(), (backend.data_dir / ref['path']).resolve()
+    from core.intake.content import ContentFiles
+    from core.store import StoreError
     try:
-        data = path.read_bytes() if root in path.parents else None
-    except OSError:
-        data = None
-    if data is None or hashlib.sha256(data).hexdigest() != ref['sha256']:
-        raise APIError(409, 'CONFLICT')
-    return data.decode('utf-8')
+        return ContentFiles(backend.data_dir).read(ref)
+    except StoreError:
+        raise APIError(409, 'CONFLICT') from None
 
 
 def content_ref(backend, sha256, principal):
@@ -142,9 +140,11 @@ def content_ref(backend, sha256, principal):
     found = rows(backend.store, 'SELECT path, created_by FROM content_objects WHERE sha256=?', sha256)
     if not found:
         raise APIError(404, 'NOT_FOUND')
-    if found[0]['created_by'] != principal and not rows(
-            backend.store, "SELECT 1 FROM messages m JOIN session_messages s ON s.mid=m.mid"
-            " WHERE json_extract(m.body_ref,'$.sha256')=? LIMIT 1", sha256):
+    granted = rows(backend.store, 'SELECT 1 FROM content_grants WHERE sha256=? AND principal=?', sha256, principal)
+    visible = principal == 'local' and (rows(backend.store,
+        "SELECT 1 FROM messages m JOIN session_messages s ON s.mid=m.mid WHERE json_extract(m.body_ref,'$.sha256')=? LIMIT 1", sha256)
+        or rows(backend.store, "SELECT 1 FROM events WHERE json_extract(raw_ref,'$.sha256')=? LIMIT 1", sha256))
+    if found[0]['created_by'] != principal and not granted and not visible:
         raise APIError(403, 'FORBIDDEN')
     return {'path': found[0]['path'], 'sha256': sha256}
 
@@ -364,7 +364,10 @@ def post_content(backend, params, query, body, headers):
     except (UnicodeError, ValueError):
         raise APIError(400, 'INVALID_REQUEST') from None
     principal = caller(headers)
-    run = lambda: (201, save_text(backend, redact(body['text']), principal))  # noqa: E731
+    def run():
+        ref = backend.intake.files.save(body['text'])
+        backend.store.put_content(ref['sha256'], ref['path'], principal)
+        return 201, ref
     return backend.once('post_v1_content', params, headers, body, run)[:2]
 
 
@@ -401,7 +404,8 @@ def create_session(backend, params, query, body, headers):
 def issue_identity(backend, sid, bot):
     """The session's ANPAI_SESSION; its rights follow the bot version's trust. A rolled-back
     session never authenticates: the value resolves only to sessions in the ledger."""
-    backend.identities.issue(sid, bot['id'], 'owner' if bot['definition'].get('trust') == 'owner' else 'external')
+    is_owner = backend.store.get_session(sid)['origin'] != 'event' and bot['definition'].get('trust') == 'owner'
+    backend.identities.issue(sid, bot['id'], 'owner' if is_owner else 'external')
 
 
 def send(backend, params, query, body, headers):
@@ -608,8 +612,10 @@ def startup(backend):
 
 OPERATIONS = {
     'get_status': lambda backend, *_: (200, {'service': 'anpai', 'contract_version': API['info']['version'],
-                                             'connectors': connectors_view(backend), 'plugins': [],
-                                             'tripped': False}),
+                                             'connectors': connectors_view(backend),
+                                             'plugins': [pid for pid in backend.m3.host.connections
+                                                         if backend.m3.host.status(pid)['state'] == 'running'],
+                                             'tripped': backend.quota.status()['tripped']}),
     'get_connectors': lambda backend, *_: (200, {'items': connectors_view(backend)}),
     'post_v1_content': post_content,
     'get_v1_content_sha256': get_content,

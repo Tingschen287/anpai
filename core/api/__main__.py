@@ -29,6 +29,7 @@ parser.add_argument('--workspace', type=Path, default=os.environ.get('ANPAI_WORK
                     help='session workdirs are relative to it')
 parser.add_argument('--claude-command', default=os.environ.get('ANPAI_CLAUDE_COMMAND', 'claude'))
 parser.add_argument('--decision-ttl', type=float, default=7 * 86400, help='seconds; 0 never expires')
+parser.add_argument('--m3-config', type=Path, help='trusted startup limits and plugin sources (JSON)')
 # Fixed by the trusted App bundle; without them the bridge refuses every peer.
 parser.add_argument('--signer-bundle-id', default=os.environ.get('ANPAI_SIGNER_BUNDLE_ID'))
 parser.add_argument('--signer-team-id', default=os.environ.get('ANPAI_SIGNER_TEAM_ID'))
@@ -36,6 +37,21 @@ parser.add_argument('--signer-test-anchor', default=os.environ.get('ANPAI_SIGNER
 parser.add_argument('--test-config', type=Path,
                     help='tests only, together with ANPAI_TEST_MODE=1; the App never passes it (core/testing)')
 args = parser.parse_args()
+m3_config = {}
+if args.m3_config:
+    try:
+        m3_config = json.loads(args.m3_config.read_text(encoding='utf-8'))
+        if not isinstance(m3_config, dict) or set(m3_config) - {'limits', 'timezone', 'plugin_sources', 'secrets'}:
+            raise ValueError('invalid M3 configuration')
+        sources = m3_config.get('plugin_sources', {})
+        if not isinstance(sources, dict) or any(not isinstance(k, str) or not isinstance(v, list)
+                or any(not isinstance(item, str) or not item for item in v) for k, v in sources.items()):
+            raise ValueError('invalid plugin sources')
+        secrets = m3_config.get('secrets', [])
+        if not isinstance(secrets, list) or any(not isinstance(item, str) or not item for item in secrets):
+            raise ValueError('invalid secret filters')
+    except (OSError, ValueError):
+        parser.error('invalid M3 configuration')
 test = None
 if args.test_config is not None or os.environ.get('ANPAI_TEST_MODE'):
     from core.testing import activate  # a production start never imports test code
@@ -77,7 +93,7 @@ try:
     if test:
         connectors.update(test.connectors(store, args.workspace, service.data_dir))
     backend = Backend(store, service.data_dir, connectors, authority,
-                      decision_ttl=args.decision_ttl or None)
+                      decision_ttl=args.decision_ttl or None, m3_config=m3_config)
     # A supervisor's tool calls reach this service through bin/anpai with these variables.
     backend.callback = {'ANPAI_BASE_URL': 'http://%s:%d' % service.address,
                         'ANPAI_TOKEN_FILE': str(service.data_dir / 'run' / 'token'),

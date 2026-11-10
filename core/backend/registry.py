@@ -54,11 +54,15 @@ class Backend:
     local_principal = LOCAL  # decisions.py: the bearer holder answers only with a signed proof
     probe = None  # fault hooks at commit boundaries; set only by core.testing in test mode
 
-    def __init__(self, store, data_dir, connectors=None, proofs=None, *, identities=None, decision_ttl=None):
+    def __init__(self, store, data_dir, connectors=None, proofs=None, *, identities=None, decision_ttl=None,
+                 m3_config=None):
         self.store, self.data_dir = store, Path(data_dir)
         self.connectors, self.proofs = dict(connectors or {}), proofs
         self.identities = identities or SessionIdentities(self.data_dir / 'run' / 'session-identities.json')
         self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
+        from ._m3_runtime import M3Runtime
+        self.m3 = M3Runtime(self, m3_config or {})
+        self.intake, self.quota, self.action_gate = self.m3.intake, self.m3.quota, self.m3.action_gate
         self.operations, self._startup = {}, []
         loaders = {'decisions': lambda s: s.list_decisions()}
         for module in discover():
@@ -74,11 +78,13 @@ class Backend:
     def start(self):
         for hook in self._startup:
             hook(self)
+        self.m3.start()
         return self
 
     def close(self):
         """Stops background work started by startup hooks."""
         self.closing.set()
+        self.m3.close()
 
     # Context used by decisions.py: who the bearer is, how answers are proven and gated.
     @property

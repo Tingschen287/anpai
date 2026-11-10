@@ -6,7 +6,7 @@ from pathlib import Path
 from core.api.events import APIError
 from core.store import Store, StoreError
 
-KINDS = ('bots', 'sessions', 'tasks', 'decisions')
+KINDS = ('bots', 'sessions', 'tasks', 'decisions', 'events')
 
 
 def ledger(data_dir):
@@ -50,7 +50,8 @@ class StoreEvents:
         with atomic(self.store):
             high = rows(self.store, 'SELECT COALESCE(max(seq),0) AS n FROM stream_events WHERE epoch=?',
                         self.store.epoch)[0]['n']
-            objects = {kind: list(self.loaders[kind](self.store)) if kind in self.loaders else []
+            objects = {kind: (self.store.event_snapshot()['events'] if kind == 'events' else
+                              list(self.loaders[kind](self.store)) if kind in self.loaders else [])
                        for kind in KINDS}
         return {'epoch': self.store.epoch, 'high_watermark': high, 'objects': objects}
 

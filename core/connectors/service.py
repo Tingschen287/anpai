@@ -27,6 +27,10 @@ class ClaudeCode(Connector):
         self.sessions = {}  # backend session id -> ClaudeConnector Session
 
     def _session(self, spec, executor, native, fresh, resource=None):
+        # The regular CLI inherits the user's home, environment and tool settings.  It
+        # does not provide a verified sandbox for an external-event session.
+        if spec.get('origin') == 'event':
+            raise Refused('external event isolation unavailable')
         path = (self.workspace / spec['workdir']).resolve()
         if not path.is_relative_to(self.workspace) or not path.is_dir():
             raise Refused('workdir must be an existing directory inside the workspace')
@@ -41,8 +45,9 @@ class ClaudeCode(Connector):
         return self._session(session, executor, str(uuid.uuid4()), True)
 
     def resume(self, old, new, executor):
-        """The backend has checked the lease, stop evidence and the owner's proof; this side
-        refuses only while a process of this service may still write the native session."""
+        """Refuse unsafe event origins and sessions with a potentially active process."""
+        if old.get('origin') == 'event' or new.get('origin') == 'event':
+            raise Refused('external event isolation unavailable')
         prev = self.sessions.get(old['id'])
         with self.claude.gate.lock:
             if prev and prev.turn and not (prev.turn.drained.is_set() and prev.turn.stopped):
@@ -52,6 +57,10 @@ class ClaudeCode(Connector):
         self._session(new, executor, old['cli_session_id'], bool(prev and prev.fresh), prev and prev.resource_id)
 
     def send(self, turn, text):
+        # Check the durable origin again at the actual spawn boundary.  This also
+        # rejects sessions prepared without an origin or restored from the ledger.
+        if turn.session.get('origin') == 'event':
+            return turn.finish('failed', {'code': 'EXTERNAL_ISOLATION_UNAVAILABLE'})
         session = self.sessions.get(turn.session['id'])
         if session is None:  # neither started nor resumed by this process
             return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
