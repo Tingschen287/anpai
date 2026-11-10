@@ -1,0 +1,33 @@
+# 契约测试用的第三方库，版本钉死。产品代码仍只用 Python 3.12 标准库。
+# jsonschema、openapi-spec-validator 与 contracts/requirements-test.txt 相同。
+# 其余行是这两个包在 Python 3.12 上的传递依赖，不再使用 uv 缓存路径。
+#
+# 本机安装：
+#   ~/.local/bin/python3.12 -m venv .venv-dev
+#   .venv-dev/bin/python -m pip install -r requirements-dev.txt
+#
+# CI（.github/workflows/smoke.yml）用 Actions 的 Python 3.12 做同样两步：
+#   python -m venv .venv-dev
+#   .venv-dev/bin/python -m pip install -r requirements-dev.txt
+#
+# 然后：bash scripts/checks/smoke.sh
+
+attrs==26.1.0
+certifi==2026.10.23
+charset-normalizer==3.5.2
+idna==3.20
+jsonschema==4.25.1
+jsonschema-path==0.3.4
+jsonschema-specifications==2025.9.1
+lazy-object-proxy==1.13.0
+openapi-schema-validator==0.6.3
+openapi-spec-validator==0.7.2
+pathable==0.4.4
+PyYAML==6.0.3
+referencing==0.36.2
+requests==2.34.2
+rfc3339-validator==0.1.4
+rpds-py==2026.9.1
+six==1.17.0
+typing_extensions==4.16.0
+urllib3==2.8.0
