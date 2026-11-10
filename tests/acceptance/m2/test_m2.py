@@ -1,0 +1,521 @@
+"""One executable acceptance case per owner-approved M2 point (01–20).
+
+Missing product or E1 entries fail by name. Real ACP/Codex/Grok stay skipped unless
+ANPAI_M2_REAL_ACP / ANPAI_M2_REAL_CODEX / ANPAI_M2_REAL_GROK is 1. No App window.
+"""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import json
+import sys
+
+from support import DAYS, Case, uid
+
+
+def cli_error(text):
+    for line in reversed(text.splitlines()):
+        try:
+            err = json.loads(line).get('error') or {}
+        except json.JSONDecodeError:
+            continue
+        if err.get('code') or err.get('message'):
+            return err.get('code', ''), str(err.get('message', ''))[:160]
+    return '', text[-160:].replace('\n', ' ')
+
+
+class M2Acceptance(Case):
+    def test_01_supervisor_dispatches_and_worker_returns(self):
+        supervisor, _ = self.bot('supervisor', studio='m2/a')
+        worker, _ = self.bot('worker', studio='m2/b')
+        reviewer, _ = self.bot('reviewer', studio='m2/c')
+        self.assertEqual(len({supervisor['id'], worker['id'], reviewer['id']}), 3)
+        lead = self.session(supervisor, 'm2/a')
+        hand = self.session(worker, 'm2/b')
+        lease = self.lease(lead)
+        self.send(lead, lease, 'M2_WAIT 派一件活')
+        self.wait(lambda: self.starts(lead['cli_session_id']) or None, 'fake 主管启动')
+        spec = {'task': self.task_body(supervisor, True), 'run': {
+            'executor': worker['id'], 'model': worker['executors'][0]['model'],
+            'effort': worker['executors'][0]['effort'], 'session_id': hand['id'],
+            'bot_version': worker['version']}}
+        blob = base64.b64encode(json.dumps(spec).encode()).decode()
+        code = (
+            'import base64, json, subprocess, sys\n'
+            f'spec = json.loads(base64.b64decode("{blob}"))\n'
+            'def call(args, body):\n'
+            '    p = subprocess.run(args, input=json.dumps(body), text=True, capture_output=True)\n'
+            '    sys.stdout.write(p.stdout)\n'
+            '    if p.returncode:\n'
+            '        sys.stderr.write(p.stderr)\n'
+            '        sys.exit(p.returncode)\n'
+            '    return json.loads(p.stdout)\n'
+            "task = call(['anpai', 'task'], spec['task'])\n"
+            'body = spec["run"]\n'
+            "body['task_id'] = task['id']\n"
+            "body['task_revision'] = task['revision']\n"
+            "call(['anpai', 'run'], body)\n")
+        self.control('fault', scenario='inject', session_id=lead['id'], steps=[
+            {'run': [sys.executable, '-c', code]}, {'result': 'success'}, {'exit': 0}])
+        native = lead['cli_session_id']
+        runs = self.wait(lambda: [r for r in self.audit() if r.get('event') == 'run' and r.get('native_id') == native] or None,
+                         'fake 主管调用 anpai')
+        if runs[-1]['returncode'] != 0:
+            code_name, message = cli_error(self.tool_text(lead['id']))
+            self.fail(f'未实现入口: anpai task/run（退出码 {runs[-1]["returncode"]} {code_name} {message}）')
+        effect = self.root / 'workspace/m2/b/m2-effect.txt'
+        self.wait(lambda: effect.is_file() or None, '执行 bot 没有留下产物（不能只有账目）')
+        marker = effect.read_text(encoding='utf-8').strip()
+        tasks = self.sql('SELECT id, owner_bot, state FROM tasks;')
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual(tasks[0]['owner_bot'], supervisor['id'])
+        recorded = self.sql('SELECT task_id, executor, status, session_id, bot_version FROM runs;')
+        self.assertEqual(recorded, [{
+            'task_id': tasks[0]['id'], 'executor': worker['id'], 'status': 'done',
+            'session_id': hand['id'], 'bot_version': worker['version']}])
+        self.assertEqual(len(self.starts(hand['cli_session_id'])), 1)
+        messages = self.sql('SELECT mid, kind, "to", hop, body_ref FROM messages;')
+        self.assertEqual(sum(m['kind'] == 'dispatch' for m in messages), 1)
+        handoffs = [m for m in messages if m['kind'] == 'handoff' and m['to'] == supervisor['id']]
+        self.assertEqual(len(handoffs), 1)
+        body = json.loads(handoffs[0]['body_ref'])
+        self.assertIn(marker, self.http('GET', '/v1/content/' + body['sha256'])['text'])
+        self.assertEqual(len(self.starts(hand['cli_session_id'])), 1, '交回只能发生一次')
+
+    def test_02_settings_do_not_rewrite_inflight_runs(self):
+        worker, body = self.bot('worker', studio='m2/b')
+        first = self.session(worker, 'm2/b')
+        changed = {**body, 'name': body['name'] + '-v2',
+                   'executors': [{'cli': 'fake', 'model': 'other', 'effort': 'high'}]}
+        updated = self.http('PUT', '/v1/bots/' + worker['id'], changed, 200, {'If-Match': f'"{worker["version"]}"'})
+        second = self.session(updated, 'm2/b')
+        self.assertEqual((first['bot_version'], second['bot_version']), (worker['version'], updated['version']))
+        self.http('PUT', '/v1/bots/' + worker['id'], changed, 409, {'If-Match': f'"{worker["version"]}"'})
+        owner, _ = self.bot('supervisor', studio='m2/a')
+        task = self.task(owner)
+        old = self.dispatch_run(task, worker, first)
+        new = self.dispatch_run(task, updated, second)
+        self.assertEqual((old['bot_version'], new['bot_version']), (worker['version'], updated['version']))
+        other, _ = self.bot('other', studio='m2/c')
+        other_session = self.session(other, 'm2/c')
+        before = len(self.audit())
+        crossed = self.run_body(task, worker, other_session)
+        self.http('POST', '/v1/runs', crossed, (400, 409))
+        crossed['session_id'] = first['id']
+        crossed['bot_version'] = updated['version']
+        self.http('POST', '/v1/runs', crossed, (400, 409))
+        crossed['bot_version'] = worker['version']
+        crossed['task_revision'] = task['revision'] + 1
+        self.http('POST', '/v1/runs', crossed, (400, 409))
+        self.assertEqual(len(self.audit()), before, '拒绝的派工不能启动执行者')
+        self.assertEqual(self.sql('SELECT id, bot_version FROM runs ORDER BY id;'), [
+            {'id': old['id'], 'bot_version': worker['version']},
+            {'id': new['id'], 'bot_version': updated['version']}])
+
+    def test_03_owner_rules_keep_prefer_demote_disable(self):
+        bots = [self.bot(role, studio='m2/' + role)[0] for role in ('a', 'b', 'c')]
+        self.rules([
+            {'id': 'disable-c', 'op': 'disable', 'target': bots[2]['id'], 'quote': '不要派 C'},
+            {'id': 'prefer-b', 'op': 'prefer', 'target': bots[1]['id'], 'quote': '优先 B'},
+            {'id': 'demote-a', 'op': 'demote', 'target': bots[0]['id'], 'quote': 'A 靠后'},
+        ])
+        self.control('fault', scenario='freeze_clock', at=DAYS[0] + 'T00:00:00Z')
+        owner, _ = self.bot('supervisor', studio='m2/d')
+        task = self.task(owner)
+        for day in DAYS:
+            with self.subTest(day=day):
+                self.control('fault', scenario='freeze_clock', at=day + 'T00:00:00Z')
+                started = self._candidates(task)
+                self.assertNotIn(bots[2]['id'], started)
+                self.assertEqual(started[0], bots[1]['id'])
+        self.rules([{'id': 'bad', 'op': 'nope', 'target': bots[0]['id'], 'quote': '坏规则'}])
+        before = len(self.audit())
+        self.http('POST', '/v1/runs', self.run_body(task, bots[0], self.session(bots[0], 'm2/a')), (400, 409))
+        self.assertEqual(len(self.audit()), before, '坏规则启动数必须是 0')
+        rules = self.root / 'workspace/m2/owner-rules.json'
+        rules.unlink()
+        kept = self._candidates(task)
+        self.assertEqual(kept[0], bots[0]['id'], '缺文件时保持原候选顺序')
+
+    def _candidates(self, task):
+        """Dispatch once and return executor ids in start order. The product must read owner-rules.json."""
+        session = self.session(self.http('GET', '/v1/bots/' + task['owner_bot']), 'm2/d')
+        self.dispatch_run(task, {'id': task['owner_bot'], 'version': 1, 'executors': [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]}, session)
+        return [row['executor'] for row in self.sql(f"SELECT executor FROM runs WHERE task_id='{task['id']}' ORDER BY rowid;")]
+
+    def test_04_force_and_effort_cannot_bypass_owner_limits(self):
+        worker, _ = self.bot('worker', studio='m2/b')
+        self.rules([{'id': 'no-worker', 'op': 'disable', 'target': worker['id'], 'quote': '别派这个执行者'}])
+        owner, _ = self.bot('supervisor')
+        task = self.task(owner)
+        session = self.session(worker, 'm2/b')
+        body = self.run_body(task, worker, session)
+        status, value = self.raw('POST', '/v1/runs', body)
+        if status == 501 or value.get('error', {}).get('code') == 'NOT_IMPLEMENTED':
+            self.fail('未实现入口: POST /v1/runs（强派必须先能派，再拒绝绕过规则）')
+        if status in (200, 201):
+            self.fail('产品缺陷: 强派被 disable 的执行者仍然执行')
+        self.assertIn(status, (400, 403, 409, 422))
+        message = value['error']['message']
+        self.assertIn('no-worker', message)
+        self.assertIn('别派这个执行者', message)
+        self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), [{'n': 0}])
+        forced = {**body, 'override_reason': 'owner 明确覆盖'}
+        status, value = self.raw('POST', '/v1/runs', forced)
+        if status == 400 and value['error']['code'] == 'INVALID_REQUEST':
+            self.fail('未实现入口: 强派覆盖原因（RunInput 没有该字段，也没有别的契约入口）')
+        self.assertIn(status, (200, 201))
+        for bad in ({**body, 'model': 'not-a-real-model'}, {**body, 'effort': 'over-max'}):
+            self.http('POST', '/v1/runs', bad, (400, 409, 422))
+        self.control('fault', scenario='frontier_quota_unknown')
+        self.http('POST', '/v1/runs', {**body, 'effort': 'max'}, (409, 422))
+        self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM runs WHERE effort='max';"), [{'n': 0}])
+
+    def test_05_ordinary_quota_switches_once(self):
+        chain = [self.bot(role, studio='m2/' + role)[0] for role in ('a', 'b', 'c')]
+        self.control('fault', scenario='quota_exhausted', bot_id=chain[0]['id'])
+        owner, _ = self.bot('supervisor', studio='m2/d')
+        task = self.task(owner)
+        session = self.session(chain[0], 'm2/a')
+        self.dispatch_run(task, chain[0], session)
+        effect = self.root / 'workspace/m2/b/m2-effect.txt'
+        self.wait(lambda: effect.is_file() or None, '额度换人后 B 必须只执行一次')
+        self.assertEqual(len(list((self.root / 'workspace/m2/b').glob('m2-effect.txt'))), 1)
+        self.control('restart_service')
+        self.assertEqual(len(list((self.root / 'workspace').rglob('m2-effect.txt'))), 1, '重启不能再启动 B')
+        self.real_pending()
+
+    def test_06_unknown_does_not_silently_redo(self):
+        with self.subTest('sigkill'):
+            worker, _ = self.bot('worker', studio='m2/b')
+            session = self.session(worker, 'm2/b')
+            lease = self.lease(session)
+            stream = self.stream()
+            self.send(session, lease, 'M2_STREAM')
+            stream.until('session.output', lambda event: event['data']['session_id'] == session['id'])
+            before = len(self.starts(session['cli_session_id']))
+            self.control('crash_connector', session_id=session['id'])
+            self.wait(lambda: next(item['state'] == 'unknown' for item in self.http('GET', '/v1/sessions')['items']
+                                   if item['id'] == session['id']) or None, '崩溃后 unknown')
+            for _ in range(2):
+                self.control('wait_recovery_cycle')
+                self.assertEqual(len(self.starts(session['cli_session_id'])), before)
+        for scenario in ('still_writing', 'missing_final_receipt', 'hard_timeout', 'side_effect_unbounded'):
+            with self.subTest(scenario=scenario):
+                self.control('fault', scenario=scenario)
+        owner, _ = self.bot('supervisor')
+        self.task(owner)
+        self.real_pending()
+
+    def test_07_retries_do_not_double_dispatch(self):
+        with self.subTest('message'):
+            worker, _ = self.bot('worker', studio='m2/b')
+            session = self.session(worker, 'm2/b')
+            lease = self.lease(session)
+            body = {'mid': uid(), 'thread': session['id'], 'to': worker['id'], 'kind': 'dispatch',
+                    'body_ref': self.content('同一封派活')}
+            path = f'/v1/sessions/{session["id"]}/messages'
+            key = uid()
+            first = self.http('POST', path, body, 201, self.fence(lease), key)
+            self.assertEqual(self.http('POST', path, body, 201, self.fence(lease), key), first)
+            self.http('POST', path, {**body, 'mid': uid()}, 409, self.fence(lease), key)
+            self._drop('POST', path, body, self.fence(lease), key)
+            self.assertEqual(self.http('POST', path, body, 201, self.fence(lease), key), first)
+            self.control('restart_service')
+            self.assertEqual(self.http('POST', path, body, 201, self.fence(lease), key), first)
+            self.assertEqual(self.sql(f"SELECT COUNT(*) AS n FROM session_messages WHERE mid='{body['mid']}';"), [{'n': 1}])
+        with self.subTest('if-match'):
+            bot, body = self.bot('race')
+            def put(i):
+                return self.raw('PUT', '/v1/bots/' + bot['id'], {**body, 'name': body['name'] + str(i)},
+                                {'If-Match': f'"{bot["version"]}"'})
+            with ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(put, (1, 2)))
+            self.assertEqual(sum(status == 200 for status, _ in results), 1)
+        owner, _ = self.bot('supervisor')
+        with self.subTest('task'):
+            self.task(owner)
+        with self.subTest('run'):
+            self.http('POST', '/v1/runs', {'task_id': 't', 'executor': 'e', 'model': 'm', 'effort': 'low',
+                                           'session_id': 's', 'bot_version': 1, 'task_revision': 1}, 201)
+        with self.subTest('review'):
+            self.http('POST', '/v1/reviews', {'task_id': 't', 'revision': 1, 'verdict': 'pass',
+                                              'notes_ref': self.content('n')}, 201)
+
+    def _drop(self, method, path, data, headers, key):
+        import http.client
+        from urllib.parse import urlsplit
+        u = urlsplit(self.base)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=self.timeout)
+        try:
+            conn.request(method, path, json.dumps(data).encode(), {
+                'Authorization': 'Bearer ' + self.token, 'Idempotency-Key': key,
+                'Content-Type': 'application/json', **headers})
+        finally:
+            conn.close()
+
+    def test_08_executor_cannot_review_own_work(self):
+        owner, _ = self.bot('owner', studio='m2/a')
+        worker, worker_body = self.bot('worker', studio='m2/b')
+        failed, _ = self.bot('failed', studio='m2/c')
+        reviewer, _ = self.bot('reviewer', studio='m2/d')
+        task = self.task(owner)
+        done = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
+        self.dispatch_run(task, failed, self.session(failed, 'm2/c'))
+        notes = self.content('验收意见')
+        for actor in (owner, worker, failed):
+            with self.subTest(actor=actor['type']):
+                token, _ = self.idle(self.session(actor, actor['studio']))
+                status, value = self.raw('POST', '/v1/reviews', {
+                    'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes,
+                    'reviewer_bot': reviewer['id'], 'run_watermark': 99}, {'X-Anpai-Session': token})
+                if status == 501:
+                    self.fail('未实现入口: POST /v1/reviews')
+                self.assertIn(status, (400, 403, 409, 422))
+                self.assertNotIn('id', value)
+        token, _ = self.idle(self.session(reviewer, 'm2/d'))
+        accepted = self.http('POST', '/v1/reviews', {
+            'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes},
+            201, {'X-Anpai-Session': token})
+        self.assertEqual(accepted['reviewer_bot'], reviewer['id'])
+        self.assertNotEqual(accepted['reviewer_bot'], done['executor'])
+        renamed = self.http('PUT', '/v1/bots/' + worker['id'], {
+            **worker_body, 'name': worker_body['name'] + '-renamed'}, 200,
+            {'If-Match': f'"{worker["version"]}"'})
+        token, _ = self.idle(self.session(renamed, 'm2/b'))
+        self.http('POST', '/v1/reviews', {
+            'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes},
+            (400, 403, 409), {'X-Anpai-Session': token})
+
+    def test_09_unsettled_work_cannot_complete(self):
+        owner, _ = self.bot('owner')
+        worker, _ = self.bot('worker', studio='m2/b')
+        task = self.task(owner)
+        session = self.session(worker, 'm2/b')
+        for state in ('queued', 'running', 'unknown'):
+            with self.subTest(state=state):
+                self.control('fault', scenario='hold_run', status=state)
+                self.http('POST', '/v1/reviews', {
+                    'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass',
+                    'notes_ref': self.content(state)}, (409, 422))
+                self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
+                          {'If-Match': f'"{task["revision"]}"'})
+        self.dispatch_run(task, worker, session)
+        self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
+                  {'If-Match': f'"{task["revision"]}"'})
+        lookup = self.task(owner, change=False)
+        self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, (409, 422),
+                  {'If-Match': f'"{lookup["revision"]}"'})
+
+    def test_10_new_run_or_evidence_invalidates_review(self):
+        owner, _ = self.bot('owner')
+        worker, _ = self.bot('worker', studio='m2/b')
+        reviewer, _ = self.bot('reviewer', studio='m2/c')
+        task = self.task(owner)
+        session = self.session(worker, 'm2/b')
+        self.dispatch_run(task, worker, session)
+        token, _ = self.idle(self.session(reviewer, 'm2/c'))
+        notes = self.content('通过')
+        passed = self.http('POST', '/v1/reviews', {
+            'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes},
+            201, {'X-Anpai-Session': token})
+        again = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
+        self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
+                  {'If-Match': f'"{task["revision"]}"'})
+        self.assertEqual(again['task_revision'], task['revision'])
+        evidence = self.content('新证据')
+        revised = self.http('PATCH', '/v1/tasks/' + task['id'], {'evidence': [evidence]}, 200,
+                            {'If-Match': f'"{task["revision"]}"'})
+        self.assertGreater(revised['revision'], task['revision'])
+        self.http('POST', '/v1/reviews', {
+            'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes},
+            (409, 422), {'X-Anpai-Session': token})
+        self.assertIn(passed['id'], [row['id'] for row in self.sql('SELECT id FROM reviews;')])
+        self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, 200, {'If-Match': f'"{revised["revision"]}"'})
+        self.http('POST', '/v1/runs', self.run_body(revised, worker, session), (409, 422))
+
+    def test_11_usage_is_not_invented_as_zero(self):
+        self.control('fault', scenario='usage_sample', kind='missing')
+        owner, _ = self.bot('owner')
+        task = self.task(owner)
+        rows = self.sql('SELECT executor, model, effort, tokens_in, tokens_out FROM runs WHERE task_id='
+                        f"'{task['id']}';")
+        self.assertTrue(rows, '缺 usage 时仍应有执行记录')
+        self.assertTrue(all(row['tokens_in'] is None and row['tokens_out'] is None for row in rows), rows)
+        self.real_pending()
+
+    def test_12_leases_do_not_cross_bots(self):
+        first, _ = self.bot('a', studio='m2/a')
+        second, _ = self.bot('b', studio='m2/b')
+        left, right = self.session(first, 'm2/a'), self.session(second, 'm2/b')
+        left_lease, right_lease = self.lease(left), self.lease(right)
+        borrowed = {'mid': uid(), 'thread': right['id'], 'to': second['id'], 'kind': 'question',
+                    'body_ref': self.content('跨 bot')}
+        self.http('POST', f'/v1/sessions/{right["id"]}/messages', borrowed, (400, 403, 409), self.fence(left_lease))
+        own = {**borrowed, 'mid': uid(), 'body_ref': self.content('M2_IDLE')}
+        self.http('POST', f'/v1/sessions/{right["id"]}/messages', own, 201, self.fence(right_lease))
+        third, _ = self.bot('c', studio='m2/c')
+        shared = self.session(third, 'm2/c')
+        with ThreadPoolExecutor(2) as pool:
+            raced = list(pool.map(lambda _: self.raw('POST', f'/v1/sessions/{shared["id"]}/lease/acquire', {'holder': 'window'}), (1, 2)))
+        self.assertEqual(sum(status == 201 for status, _ in raced), 1)
+        stream = self.stream()
+        self.send(left, left_lease, 'M2_STREAM')
+        stream.until('session.output', lambda event: event['data']['session_id'] == left['id'])
+        self.control('fault', scenario='lease_expiry_still_writing', session_id=left['id'])
+        self.http('POST', f'/v1/sessions/{left["id"]}/lease/acquire', {'holder': 'terminal'}, 409)
+        self.control('restart_service')
+        self.http('POST', f'/v1/sessions/{right["id"]}/messages', {**borrowed, 'mid': uid()}, (400, 403, 409),
+                  self.fence(right_lease))
+        owner, _ = self.bot('supervisor', studio='m2/d')
+        task = self.task(owner)
+        one = self.dispatch_run(task, first, left)
+        two = self.dispatch_run(task, second, right)
+        self.assertNotEqual(one['out_dir'], two['out_dir'])
+        self.real_pending()
+        self.window_pending('窗口与代理终端交接，未持有者只读')
+
+    def test_13_late_output_stays_on_the_old_run(self):
+        worker, _ = self.bot('worker', studio='m2/b')
+        session = self.session(worker, 'm2/b')
+        lease = self.lease(session)
+        stream = self.stream()
+        receipt, _ = self.send(session, lease, 'M2_STREAM')
+        stream.until('session.output', lambda event: event['data']['turn_id'] == receipt['turn']['id'])
+        self.control('fault', scenario='late_error_exit_zero', session_id=session['id'])
+        self.wait(lambda: self.control('injection_taken', session_id=session['id']) or None, '迟到注入被取走')
+        self.http('POST', f'/v1/sessions/{session["id"]}/interrupt', None, 201, self.fence(lease))
+        done = self.wait(lambda: (turn if (turn := self.turn(session, receipt))['state'] not in ('running', 'cancel_pending') else None),
+                         '打断结束')
+        self.assertEqual(done['state'], 'interrupted')
+        late = self.sql("SELECT turn_id, payload FROM turn_events WHERE late=1;")
+        self.assertTrue(any(row['turn_id'] == receipt['turn']['id'] and 'late after the receipt' in row['payload'] for row in late))
+        nxt, _ = self.send(session, lease, 'M2_IDLE 下一位')
+        nxt_done = self.wait(lambda: (turn if (turn := self.turn(session, nxt))['state'] not in ('running', 'cancel_pending') else None),
+                             '下一位完成')
+        self.assertEqual(nxt_done['state'], 'succeeded')
+        leaked = self.sql("SELECT payload FROM turn_events WHERE turn_id='" + nxt['turn']['id'] + "' AND payload LIKE '%late after the receipt%';")
+        self.assertEqual(leaked, [])
+        stuck_bot, _ = self.bot('stuck', studio='m2/c')
+        stuck = self.session(stuck_bot, 'm2/c')
+        stuck_lease = self.lease(stuck)
+        stuck_receipt, _ = self.send(stuck, stuck_lease, 'M2_STUCK')
+        self.wait(lambda: self.starts(stuck['cli_session_id']) or None, '取消超时 fake')
+        self.http('POST', f'/v1/sessions/{stuck["id"]}/interrupt', None, 201, self.fence(stuck_lease))
+        timed = self.wait(lambda: (turn if (turn := self.turn(stuck, stuck_receipt))['state'] not in ('running', 'cancel_pending') else None),
+                          '取消超时')
+        self.assertEqual(timed['state'], 'unknown')
+        owner, _ = self.bot('supervisor')
+        task = self.task(owner)
+        self.http('POST', '/v1/runs', self.run_body(task, worker, session), (409, 422))
+        self.real_pending()
+
+    def test_14_messages_do_not_loop_or_cross(self):
+        worker, _ = self.bot('worker', studio='m2/b')
+        other, _ = self.bot('other', studio='m2/c')
+        session = self.session(worker, 'm2/b')
+        lease = self.lease(session)
+        for kind in ('dispatch', 'handoff', 'notice', 'question', 'receipt'):
+            with self.subTest(kind=kind):
+                receipt, _ = self.send(session, lease, 'M2_IDLE ' + kind, kind=kind)
+                self.wait(lambda: (turn if (turn := self.turn(session, receipt))['state'] not in ('running', 'cancel_pending') else None),
+                          kind + ' 结束')
+        planted = {'mid': uid(), 'thread': session['id'], 'to': worker['id'], 'kind': 'dispatch',
+                   'body_ref': self.content('原文'), 'from': 'client', 'trust': 'owner', 'hop': 0}
+        self.http('POST', f'/v1/sessions/{session["id"]}/messages', planted, 400, self.fence(lease))
+        key = uid()
+        body = {'mid': uid(), 'thread': session['id'], 'to': other['id'], 'kind': 'receipt',
+                'body_ref': self.content('回执循环')}
+        path = f'/v1/sessions/{session["id"]}/messages'
+        saved = self.http('POST', path, body, 201, self.fence(lease), key)
+        self.assertEqual(self.http('POST', path, body, 201, self.fence(lease), key)['message']['mid'], saved['message']['mid'])
+        self.http('POST', path, {**body, 'body_ref': self.content('换正文')}, 409, self.fence(lease), key)
+        rows = self.sql('SELECT hop, kind, "to" FROM messages;')
+        if not any(row['hop'] >= 1 for row in rows):
+            self.fail('未实现入口: 消息转发（hop 没有递增，第 9 跳停止也无从核对）')
+        self.assertTrue(all(row['hop'] <= 8 for row in rows))
+        self.assertFalse(any(row['to'] == worker['id'] and row['kind'] == 'handoff' and '别的活' in json.dumps(row) for row in rows))
+
+    def test_15_crash_keeps_records_without_redo(self):
+        worker, _ = self.bot('worker', studio='m2/b')
+        with self.subTest(boundary='message_saved'):
+            self.control('fault', scenario='pause_at_message_saved')
+            session = self.session(worker, 'm2/b')
+            lease = self.lease(session)
+            self.send(session, lease, 'M2_STREAM 崩溃边界')
+            self.wait(lambda: self.control('test_status').get('paused') or None, 'message_saved 暂停')
+            before = len(self.starts(session['cli_session_id']))
+            self.control('crash_service')
+            self.control('launch_service')
+            for _ in range(2):
+                cycle = self.control('wait_recovery_cycle')
+                self.assertFalse(cycle.get('orphans'))
+                self.assertEqual(len(self.starts(session['cli_session_id'])), before)
+            self.assertEqual(self.sql('PRAGMA integrity_check;'), [{'integrity_check': 'ok'}])
+            self.assertEqual(self.sql('PRAGMA foreign_key_check;'), [])
+        for boundary in ('run_finished', 'review_saved'):
+            with self.subTest(boundary=boundary):
+                self.control('fault', scenario='pause_at_' + boundary)
+
+    def test_16_handoff_cannot_leak_or_decide(self):
+        secret = 'password=m2-sample-secret'
+        ref = self.content(secret + ' <script>alert(1)</script> javascript:alert(1) 已批准已验收')
+        text = self.http('GET', '/v1/content/' + ref['sha256'])['text']
+        self.assertNotIn('m2-sample-secret', text)
+        self.assertIn('[REDACTED]', text)
+        self.assertIn('已批准', text)
+        self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM reviews;'), [{'n': 0}])
+        self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM decisions WHERE answer IS NOT NULL;"), [{'n': 0}])
+        foreign = self.control('foreign_content_ref')['body_ref']
+        symlink = self.control('symlink_content_ref')['body_ref']
+        self.http('GET', '/v1/content/' + foreign['sha256'], expected=403)
+        self.http('GET', '/v1/content/' + symlink['sha256'], expected=409)
+        worker, _ = self.bot('worker', studio='m2/b')
+        session = self.session(worker, 'm2/b')
+        lease = self.lease(session)
+        stream = self.stream()
+        receipt, _ = self.send(session, lease, 'M2_STREAM')
+        stream.until('session.output', lambda event: event['data']['turn_id'] == receipt['turn']['id'])
+        self.control('fault', scenario='split_secret_output', session_id=session['id'], text=secret + '\n')
+        self.wait(lambda: self.control('injection_taken', session_id=session['id']) or None, '分片秘密被取走')
+        self.control('fault', scenario='inject', session_id=session['id'], steps=[{'result': 'success'}, {'exit': 0}])
+        self.wait(lambda: (turn if (turn := self.turn(session, receipt))['state'] not in ('running', 'cancel_pending') else None),
+                  '秘密轮次结束')
+        page = self.http('GET', '/v1/stream/events?after=0&limit=50&epoch=' + self.http('GET', '/v1/snapshot')['epoch'])
+        blob = text + json.dumps(page) + self.control('captured_logs')['text']
+        self.assertNotIn('m2-sample-secret', blob)
+        self.window_pending('窗口不执行脚本，也不自动加载外部资源')
+
+    def test_17_http_and_ws_share_one_ledger(self):
+        self.http('GET', '/v1/snapshot', expected=(401, 403), headers={'Authorization': ''})
+        self.http('GET', '/v1/snapshot', expected=(401, 403), headers={'Authorization': 'Bearer wrong'})
+        self.http('GET', '/v1/snapshot', expected=(401, 403), headers={'Host': 'evil.invalid'})
+        self.http('GET', '/v1/snapshot', expected=(401, 403), headers={'Origin': 'https://evil.invalid'})
+        snap = self.http('GET', '/v1/snapshot')
+        self.stream(snap, headers={'Authorization': None}, expected=(401, 403))
+        self.stream(snap, headers={'Authorization': None, 'Origin': 'https://evil.invalid'}, expected=(401, 403))
+        owner, _ = self.bot('supervisor')
+        live = self.stream(snap)
+        task = self.task(owner)
+        live.until('task.updated', lambda event: event['data'].get('id') == task['id'] or event['data'].get('task', {}).get('id') == task['id'])
+        self.http('GET', '/v1/tasks/' + task['id'])
+        replay = self.http('GET', f'/v1/stream/events?after={snap["high_watermark"]}&limit=50&epoch={snap["epoch"]}')
+        self.assertTrue(replay['items'])
+        self.http('GET', f'/v1/stream/events?after=0&limit=1&epoch={uid()}', expected=410)
+
+    def test_18_real_connectors_actually_run(self):
+        listed = [item['id'] for item in self.http('GET', '/v1/connectors')['items']]
+        for name, enabled in (('acp', 'ANPAI_M2_REAL_ACP'), ('codex', 'ANPAI_M2_REAL_CODEX'), ('grok', 'ANPAI_M2_REAL_GROK')):
+            if __import__('os').getenv(enabled) != '1':
+                continue
+            with self.subTest(connector=name):
+                self.fail(f'未实现入口: 真 {name}。connectors={listed} 只表示列表，不是跑通')
+
+    def test_19_owner_creates_bots_in_the_app(self):
+        self.fail('19 必须在 setUp 里跳到 owner 试用')
+
+    def test_20_owner_runs_the_board_in_the_app(self):
+        self.fail('20 必须在 setUp 里跳到 owner 试用')
+
+
+if __name__ == '__main__':
+    import unittest
+    unittest.main(verbosity=2)
