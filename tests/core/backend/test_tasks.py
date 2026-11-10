@@ -113,6 +113,16 @@ class TaskTests(TaskFixture):
         self.error('INVALID_REQUEST', 'get_tasks', query={'after': '-1'})
         self.error('FORBIDDEN', 'get_tasks', headers={'X-Anpai-Session': 'invented'})
 
+    def test_read_single_task_with_session_authorization(self):
+        owner, external = self.bot('owner'), self.bot('external', 'external')
+        session, headers = self.session(external)
+        visible, hidden = self.task(owner), self.task(owner)
+        self.make_run(visible, session)
+        self.assertEqual(self.call('get_tasks_id', id=visible['id'])[1], visible)
+        self.assertEqual(self.call('get_tasks_id', id=visible['id'], headers=headers)[1], visible)
+        self.error('FORBIDDEN', 'get_tasks_id', id=hidden['id'], headers=headers)
+        self.error('NOT_FOUND', 'get_tasks_id', id='missing')
+
     def test_run_version_session_and_revision_binding(self):
         owner, worker, other = self.bot('owner'), self.bot('worker'), self.bot('other')
         first, _ = self.session(worker)

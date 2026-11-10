@@ -232,13 +232,42 @@ class M2Acceptance(Case):
             self.assertEqual(sum(status == 200 for status, _ in results), 1)
         owner, _ = self.bot('supervisor')
         with self.subTest('task'):
-            self.task(owner)
+            body, key = self.task_body(owner), uid()
+            self._drop('POST', '/v1/tasks', body, {}, key)
+            task = self.http('POST', '/v1/tasks', body, 201, key=key)
+            self.assertEqual(self.http('GET', '/v1/tasks/' + task['id']), task)
+            self.assertEqual(self.http('POST', '/v1/tasks', body, 201, key=key), task)
+            self.http('POST', '/v1/tasks', {**body, 'title': 'changed'}, 409, key=key)
+            self.control('restart_service')
+            self.assertEqual(self.http('POST', '/v1/tasks', body, 201, key=key), task)
+            self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM tasks;'), [{'n': 1}])
         with self.subTest('run'):
-            self.http('POST', '/v1/runs', {'task_id': 't', 'executor': 'e', 'model': 'm', 'effort': 'low',
-                                           'session_id': 's', 'bot_version': 1, 'task_revision': 1}, 201)
+            session = self.session(worker, 'm2/b')
+            body, key = self.run_body(task, worker, session), uid()
+            self._drop('POST', '/v1/runs', body, {}, key)
+            run = self.http('POST', '/v1/runs', body, 201, key=key)
+            self.assertEqual(self.http('POST', '/v1/runs', body, 201, key=key), run)
+            self.http('POST', '/v1/runs', {**body, 'model': 'changed'}, 409, key=key)
+            self.wait(lambda: (item if (item := self.http('GET', '/v1/runs/' + run['id']))['status'] == 'done' else None),
+                      '真实 Run 完成')
+            starts = len(self.starts(session['cli_session_id']))
+            self.control('restart_service')
+            self.assertEqual(self.http('POST', '/v1/runs', body, 201, key=key), run)
+            self.assertEqual(len(self.starts(session['cli_session_id'])), starts)
+            self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), [{'n': 1}])
         with self.subTest('review'):
-            self.http('POST', '/v1/reviews', {'task_id': 't', 'revision': 1, 'verdict': 'pass',
-                                              'notes_ref': self.content('n')}, 201)
+            reviewer, _ = self.bot('reviewer', studio='m2/c')
+            token, _ = self.idle(self.session(reviewer, 'm2/c'))
+            body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass',
+                    'notes_ref': self.content('真实验收')}
+            key, headers = uid(), {'X-Anpai-Session': token}
+            self._drop('POST', '/v1/reviews', body, headers, key)
+            review = self.http('POST', '/v1/reviews', body, 201, headers, key)
+            self.assertEqual(self.http('POST', '/v1/reviews', body, 201, headers, key), review)
+            self.http('POST', '/v1/reviews', {**body, 'verdict': 'fail'}, 409, headers, key)
+            self.control('restart_service')
+            self.assertEqual(self.http('POST', '/v1/reviews', body, 201, headers, key), review)
+            self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM reviews;'), [{'n': 1}])
 
     def _drop(self, method, path, data, headers, key):
         import http.client
@@ -321,14 +350,22 @@ class M2Acceptance(Case):
         self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
                   {'If-Match': f'"{task["revision"]}"'})
         self.assertEqual(again['task_revision'], task['revision'])
+        self.wait(lambda: (item if (item := self.http('GET', '/v1/runs/' + again['id']))['status'] == 'done' else None),
+                  '新 Run 完成')
         evidence = self.content('新证据')
-        revised = self.http('PATCH', '/v1/tasks/' + task['id'], {'evidence': [evidence]}, 200,
+        revised = self.http('PATCH', '/v1/tasks/' + task['id'], {'evidence': [evidence], 'state': 'running'}, 200,
                             {'If-Match': f'"{task["revision"]}"'})
         self.assertGreater(revised['revision'], task['revision'])
         self.http('POST', '/v1/reviews', {
             'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes},
             (409, 422), {'X-Anpai-Session': token})
-        self.assertIn(passed['id'], [row['id'] for row in self.sql('SELECT id FROM reviews;')])
+        fresh = self.http('POST', '/v1/reviews', {
+            'task_id': task['id'], 'revision': revised['revision'], 'verdict': 'pass',
+            'notes_ref': self.content('新证据通过')}, 201, {'X-Anpai-Session': token})
+        self.assertEqual(fresh['revision'], revised['revision'])
+        self.assertGreater(fresh['run_watermark'], passed['run_watermark'])
+        history = self.http('GET', '/v1/tasks/' + task['id'] + '/reviews')['items']
+        self.assertEqual([row['id'] for row in history], [passed['id'], fresh['id']])
         self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, 200, {'If-Match': f'"{revised["revision"]}"'})
         self.http('POST', '/v1/runs', self.run_body(revised, worker, session), (409, 422))
 

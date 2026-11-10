@@ -120,6 +120,14 @@ def create_run(backend, params, query, body, headers):
     return create(backend, params, query, body, headers)
 
 
+def read(backend, params, query, body, headers):
+    who = identity(backend, headers)
+    with atomic(backend.store):
+        task = backend.store.get_task(params['id'])
+        authorized(backend.store, task, who)
+    return 200, task
+
+
 def read_run(backend, params, query, body, headers):
     who = identity(backend, headers)
     with atomic(backend.store):
@@ -153,8 +161,8 @@ def projection(backend, params, query, body, headers):
     return 200, result
 
 
-OPERATIONS = {'post_tasks': create, 'get_tasks': index, 'patch_tasks_id': patch,
-              'post_runs': create_run, 'get_runs_id': read_run,
+OPERATIONS = {'post_tasks': create, 'get_tasks': index, 'get_tasks_id': read,
+              'patch_tasks_id': patch, 'post_runs': create_run, 'get_runs_id': read_run,
               'get_v1_tasks_id_runs': run_history, 'get_task_projection': projection}
 SNAPSHOT = {'tasks': lambda store: [store.get_task(row['id'])
                                     for row in rows(store, 'SELECT id FROM tasks ORDER BY rowid')]}

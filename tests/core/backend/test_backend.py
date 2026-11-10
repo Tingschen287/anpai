@@ -178,6 +178,34 @@ class BackendTests(unittest.TestCase):
         states = [e['data']['state'] for e in self.stream() if e['type'] == 'session.state']
         self.assertEqual(states, ['idle', 'busy', 'idle', 'busy', 'idle'])
 
+    def test_bot_forward_uses_channel_identity_hops_and_idempotency(self):  # 07, 14
+        sender = self.session()
+        source = self.session()
+        target = self.session()
+        sent = self.send(source, self.lease(source), 'forward me', mid='source-mid')
+        body = {'mid': 'forward-mid', 'thread': sent['message']['thread'], 'to': target['bot_id'],
+                'kind': 'receipt', 'body_ref': sent['message']['body_ref']}
+        headers = {'X-Anpai-Session': self.backend.identities.token(sender['id'])}
+        status, first = self.call('post_messages_mid_forward', body, headers,
+                                  key='forward-key', mid='source-mid')
+        self.assertEqual(status, 201)
+        self.assertEqual((first['message']['from'], first['message']['to'], first['message']['hop']),
+                         (sender['bot_id'], target['bot_id'], 1))
+        self.assertEqual((first['session_id'], first['fresh']), (target['id'], True))
+        self.assertEqual(self.call('post_messages_mid_forward', body, headers,
+                                   key='forward-key', mid='source-mid'), (201, first))
+        replay = self.call('post_messages_mid_forward', body, headers,
+                           key='another-key', mid='source-mid')[1]
+        self.assertFalse(replay['fresh'])
+        self.assertEqual([item['message']['mid'] for item in self.history(target)], ['forward-mid'])
+        self.fails(409, 'IDEMPOTENCY_CONFLICT', 'post_messages_mid_forward',
+                   {**body, 'kind': 'notice'}, headers, key='forward-key', mid='source-mid')
+        self.fails(400, 'INVALID_REQUEST', 'post_messages_mid_forward',
+                   {**body, 'from': 'forged'}, headers, mid='source-mid')
+        self.fails(403, 'FORBIDDEN', 'post_messages_mid_forward', body, mid='source-mid')
+        self.fails(404, 'NOT_FOUND', 'post_messages_mid_forward', body, headers,
+                   key='missing-source', mid='missing')
+
     def test_output_streams_by_line_then_becomes_the_reply(self):  # 03, 15
         s = self.session()
         self.assertEqual(s['cli_session_id'], 'native-' + s['id'])
