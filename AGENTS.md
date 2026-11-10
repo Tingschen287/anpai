@@ -32,4 +32,4 @@ ssh config, tests fixtures, or Git. Do not uninstall or rewrite Tabby.
 2. Put machine-specific behavior behind configuration or a platform-specific adapter.
 3. Do not claim Windows-native or macOS support until it has an installer and a tested input/launch backend.
 4. Preserve existing configuration during install and upgrade.
-5. Run `python3 -m unittest discover -s tests -v` and `bash -n scripts/*.sh` before committing.
+5. Run `python3 -m unittest discover -s tests -v` and `bash -n scripts/*.sh` before committing. Mac `swift test` 默认不显示窗口；`ANPAI_WINDOW_TESTS=1 swift test` 只在里程碑验收时手动跑，两次间隔至少 10 分钟。
