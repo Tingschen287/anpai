@@ -24,13 +24,15 @@ from core.store import StoreError
 
 from .control import ControlServer
 from .fake_claude import write_private
+from .m3fix import M3, M3_BOUNDARIES, TEXT, missing, parse_config, product_scan
 
 ENV = 'ANPAI_TEST_MODE'
 FAKE = Path(__file__).with_name('fake_claude.py')
 EXIT = 86  # status of a process ended by an exit_at_<boundary> fault
 FOREIGN = 'test:foreign'
 BOUNDARY = re.compile(
-    r'(pause|exit)_at_(message_saved|output_published|decision_saved|run_finished|review_saved)')
+    r'(pause|exit)_at_(message_saved|output_published|decision_saved|run_finished|review_saved|'
+    + '|'.join(M3_BOUNDARIES) + ')')
 HOLD = ('queued', 'running', 'unknown')
 STEPS = {'text': {'split'}, 'stream': {'count', 'interval'}, 'tool_result': {'is_error'},
          'run': {'stdin', 'unreachable'}, 'sleep': set(), 'wait': set(), 'result': {'message'},
@@ -119,7 +121,7 @@ def load(path):
     """The whole file is checked up front: a typo refuses to start instead of testing less."""
     config = json.loads(Path(path).read_text(encoding='utf-8'))
     fake = config.get('fake', {}) if isinstance(config, dict) else None
-    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample'}
+    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3'}
     if (not isinstance(fake, dict) or set(config) - fields
             or set(fake) - {'scripts', 'default', 'turn_timeout', 'cancel_timeout'}):
         raise ValueError('test config: unknown field')
@@ -137,11 +139,13 @@ def load(path):
     if hold is not None and hold not in HOLD:
         raise ValueError('invalid hold_run')
     usage = config.get('usage_sample', None)
+    m3 = config.get('m3', None)
     return {'scripts': [script(s, f'scripts[{i}]') for i, s in enumerate(scripts)],
             'default': script(fake.get('default', DEFAULT), 'default'), 'faults': faults,
             'recovery_interval': numbers[0], 'turn_timeout': numbers[1], 'cancel_timeout': numbers[2],
             'quota_exhausted': quota, 'hold_run': hold,
-            'usage_sample': None if usage is None else usage_spec(usage)}
+            'usage_sample': None if usage is None else usage_spec(usage),
+            'm3': None if m3 is None else parse_config(m3)}
 
 
 class Probe:
@@ -225,6 +229,7 @@ class TestMode:
         self.quota_exhausted, self.usage_sample = set(config['quota_exhausted']), config['usage_sample']
         self.backend = self.state = self.server = self.recovery = self.connector_fault = None
         self.commands, self.timeouts, self.fixtures = [], [], {}
+        self.m3 = M3(self)
 
     def connectors(self, store, workspace, data_dir):
         """`fake`: the product's Claude adapter driving fake_claude.py instead of a model."""
@@ -255,6 +260,7 @@ class TestMode:
         return self
 
     def start(self):
+        self.m3.bind()
         self.recovery = Recovery(self.backend, self.config['recovery_interval'])
         self.server = ControlServer(self.state / 'control.sock', self.handle).start()
         return self
@@ -273,6 +279,8 @@ class TestMode:
             return {'body_ref': self.fixture(request.get('name'))}
         if op == 'status':
             return self.status()
+        if op == 'm3':
+            return self.m3.handle(request)
         raise ValueError(f'unknown op {op!r}')
 
     def status(self):
@@ -294,10 +302,14 @@ class TestMode:
             self.quota_exhausted.clear()
             self.usage_sample = None
             self.set_connector_fault(None)
+            self.m3.reset()
             for path in self.state.glob('inject-*.json'):
                 path.unlink(missing_ok=True)
         elif boundary:
-            self.probe.armed = (boundary[2], boundary[1])
+            name = boundary[2]
+            if name in M3_BOUNDARIES and name not in product_scan()['reached']:
+                missing(TEXT['boundary:' + name])
+            self.probe.armed = (name, boundary[1])
         elif scenario == 'hard_timeout':
             for connector, _timeout in self.timeouts:
                 connector.claude.turn_timeout = .3
