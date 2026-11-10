@@ -3,7 +3,8 @@ content fixtures (README.md here).
 
 Loaded only by `python3.12 -m core.api --test-config <file>` together with ANPAI_TEST_MODE=1; half
 of that request refuses to start. The packaged App passes neither and a production start never
-imports this package. /v1/status says test_mode: true."""
+imports this package. The control socket `run/test/control.sock` existing means test mode; its
+status op returns test_mode true. Public routes, including GET /v1/status, stay on the contract."""
 import json
 import os
 import re
@@ -192,14 +193,9 @@ class TestMode:
         return {'fake': fake}
 
     def attach(self, backend):
-        """Before any request reaches the backend: /v1/status marker, hooks, initial faults."""
+        """Hooks and initial faults before any request. Public routes stay the contract;
+        test mode is the control socket, not a field on GET /v1/status."""
         self.backend, backend.probe = backend, self.probe
-        status = backend.operations['get_status']
-
-        def marked(*args):
-            code, body = status(*args)
-            return code, {**body, 'test_mode': True}
-        backend.operations['get_status'] = marked
         self.commands = [(c, c.claude.command) for c in backend.connectors.values() if isinstance(c, ClaudeCode)]
         for scenario in self.config['faults']:
             self.fault({'scenario': scenario})
@@ -227,6 +223,7 @@ class TestMode:
         raise ValueError(f'unknown op {op!r}')
 
     def status(self):
+        """Control-socket marker. `run/test/control.sock` existing means test mode."""
         armed = self.probe.armed
         return {'test_mode': True, 'state_dir': str(self.state), 'hits': dict(self.probe.hits),
                 'boundary': f'{armed[1]}_at_{armed[0]}' if armed else None, 'paused': not self.probe.running.is_set(),

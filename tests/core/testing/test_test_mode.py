@@ -14,6 +14,7 @@ import uuid
 from core.testing.control import call
 
 ROOT = Path(__file__).resolve().parents[3]
+API = json.loads((ROOT / 'contracts/openapi.json').read_text())
 EXTERNAL = json.loads((ROOT / 'contracts/security.fixtures.json').read_text())['external_text']
 LATE = [{'result': 'error'}, {'text': 'late\n'}, {'result': 'success'}, {'exit': 0}]
 CONFIG = {'recovery_interval': .1, 'fake': {'scripts': [
@@ -32,6 +33,12 @@ SETTLED = ('succeeded', 'failed', 'unknown', 'interrupted')
 
 def scratch():
     return tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)  # short socket paths
+
+
+def strict(value, schema):
+    """Draft 2020-12 check, extra properties included. Same shape as the contract mock."""
+    from jsonschema import Draft202012Validator, FormatChecker
+    Draft202012Validator({**schema, 'components': API['components']}, format_checker=FormatChecker()).validate(value)
 
 
 def fence(lease):
@@ -185,10 +192,22 @@ class FakeConnectorTests(Base):
     def tearDown(self):
         self.service.control(op='fault', scenario='clear')
 
-    def test_status_streamed_chunks_and_exit_zero_error_result(self):
+    def test_public_status_matches_the_contract(self):
+        from jsonschema import ValidationError
         status = self.req('GET', '/v1/status')
-        self.assertIs(status['test_mode'], True)
+        strict(status, {'$ref': '#/components/schemas/Status'})
+        with self.assertRaises(ValidationError):
+            strict({**status, 'test_mode': True}, {'$ref': '#/components/schemas/Status'})
+        self.assertNotIn('test_mode', status)
         self.assertIn(('fake', 'test-fake'), [(c['id'], c['version']) for c in status['connectors']])
+        listed = self.req('GET', '/v1/connectors')
+        body = API['paths']['/v1/connectors']['get']['responses']['200']['content']['application/json']['schema']
+        strict(listed, body)
+        sock = self.service.state / 'control.sock'
+        self.assertTrue(sock.is_socket())
+        self.assertIs(self.service.control(op='status')['test_mode'], True)
+
+    def test_status_streamed_chunks_and_exit_zero_error_result(self):
         s, lease = self.session()
         first = self.send(s, lease, 'chunks')
         self.assertEqual(self.settle(s, first), 'succeeded')
