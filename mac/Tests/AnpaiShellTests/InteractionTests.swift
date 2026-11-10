@@ -19,7 +19,7 @@ struct InteractionTests {
 
     /// O1: every rail control — the two sections, each ring, settings — is one
     /// 32-point square on one center line.
-    @Test func railControlsAreOneSizeOnOneLine() throws {
+    @Test(.windowTest) func railControlsAreOneSizeOnOneLine() throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         var frames: [String: NSRect] = [:]
@@ -37,7 +37,7 @@ struct InteractionTests {
     }
 
     /// O3: the rail's logo, main title and context title share one center line.
-    @Test func everyColumnHeaderSharesOneCenterLine() throws {
+    @Test(.windowTest) func everyColumnHeaderSharesOneCenterLine() throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         var centers: [String: CGFloat] = [:]
@@ -60,7 +60,7 @@ struct InteractionTests {
     }
 
     /// O3: the lead row and「要你定」start on one left edge with one height.
-    @Test func leadAndDecisionRowsShareALeftEdge() throws {
+    @Test(.windowTest) func leadAndDecisionRowsShareALeftEdge() throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         let lead = try #require(harness.host.axFrame("lead-main"), "\(harness.host.axIdentifiers())")
@@ -73,7 +73,7 @@ struct InteractionTests {
 
     /// O2: hovering a ring lights its own square and draws nothing else — the
     /// line of quota is the system tooltip — so nothing lands on the list.
-    @Test func hoveringARingDrawsNothingOverTheList() async throws {
+    @Test(.windowTest) func hoveringARingDrawsNothingOverTheList() async throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         let before = harness.host.axElements().filter { $0.frame.minX >= Metrics.rail - 0.5 }
@@ -88,7 +88,7 @@ struct InteractionTests {
     }
 
     /// Pressing a ring opens its card beside the rail, centered on that ring.
-    @Test func pressingARingOpensItsCardBesideIt() async throws {
+    @Test(.windowTest) func pressingARingOpensItsCardBesideIt() async throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         let ring = try #require(harness.host.axFrame("ring-claude"), "\(harness.host.axIdentifiers())")
@@ -103,7 +103,7 @@ struct InteractionTests {
 
     /// O5: the board's back button closes it, and in the narrowest window the
     /// back button, range tabs, data time and refresh neither overlap nor leave the window.
-    @Test func theBoardsBackButtonClosesItAndTheHeaderNeverOverlaps() async throws {
+    @Test(.windowTest) func theBoardsBackButtonClosesItAndTheHeaderNeverOverlaps() async throws {
         let harness = try ShellHarness(size: CGSize(width: 1100, height: 700))
         defer { harness.close() }
         harness.state.showsBoard = true
@@ -132,7 +132,7 @@ struct InteractionTests {
         #expect(!harness.state.showsBoard)
     }
 
-    @Test func clickingANodeThenRestartingRestoresIt() async throws {
+    @Test(.windowTest) func clickingANodeThenRestartingRestoresIt() async throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         let label = NodeSummary(id: "n079_gui_shell", shortName: "SwiftUI 外壳", status: "running").displayName
@@ -150,7 +150,7 @@ struct InteractionTests {
         #expect(store.selectedNode?.displayName == label)
     }
 
-    @Test func clickingStaffClearsTheNodeAndRestartStaysThere() async throws {
+    @Test(.windowTest) func clickingStaffClearsTheNodeAndRestartStaysThere() async throws {
         let harness = try ShellHarness()
         defer { harness.close() }
         harness.host.click(identifier: "node-n079_gui_shell", fallback: harness.host.topNodeRow())
@@ -167,7 +167,8 @@ struct InteractionTests {
         #expect(restarted.route.nodeID == nil)
     }
 
-    @Test func clickingUploadImportsALogo() async throws {
+    @Test(.windowTest) func clickingUploadImportsALogo() async throws {
+        try WindowTestGate.require()
         let suite = "AnpaiTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -192,7 +193,7 @@ struct InteractionTests {
         #expect(restarted.customLogoPath == saved)
     }
 
-    @Test func clickingTheCardSwitchesNumberMode() async throws {
+    @Test(.windowTest) func clickingTheCardSwitchesNumberMode() async throws {
         setenv("ANPAI_UITEST", "1", 1)
         defer { unsetenv("ANPAI_UITEST") }
         let harness = try ShellHarness()
@@ -224,6 +225,7 @@ private struct ShellHarness {
     private let suite: String
 
     init(size: CGSize = CGSize(width: 1440, height: 900)) throws {
+        try WindowTestGate.require()
         suite = "AnpaiTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         self.defaults = defaults
@@ -253,6 +255,37 @@ private struct ShellHarness {
     }
 }
 
+/// Real-window tests stay off unless `ANPAI_WINDOW_TESTS=1`.
+/// `require()` is the only gate: call it before `ViewHost.init`. It does not touch AppKit.
+/// This CLT has no XCTest, and Swift Testing counts a skip only from `.enabled(if:)`,
+/// so each window test also carries `.windowTest`. The throw is what stops a window
+/// if a body still reaches this gate.
+enum WindowTestGate {
+    static var isEnabled: Bool {
+        ProcessInfo.processInfo.environment["ANPAI_WINDOW_TESTS"] == "1"
+    }
+
+    static func require() throws {
+        guard isEnabled else {
+            throw XCTSkip("默认不显示窗口。里程碑验收手动跑 ANPAI_WINDOW_TESTS=1 swift test，两次间隔至少 10 分钟。")
+        }
+    }
+}
+
+/// Hard stop before `NSApplication.shared` and before any `NSWindow`.
+private struct XCTSkip: Error, CustomStringConvertible, Sendable {
+    var message: String
+    init(_ message: String) { self.message = message }
+    var description: String { message }
+}
+
+private extension Trait where Self == ConditionTrait {
+    static var windowTest: Self {
+        .enabled(if: WindowTestGate.isEnabled,
+                 "默认不显示窗口。里程碑验收手动跑 ANPAI_WINDOW_TESTS=1 swift test，两次间隔至少 10 分钟。")
+    }
+}
+
 /// A second NSWindow in this process dies with signal 11, so every test reuses one.
 @MainActor
 private enum AppWindow {
@@ -265,6 +298,7 @@ private final class ViewHost<V: View> {
     var lastHit = ""
 
     init(_ view: V, size: CGSize) throws {
+        try WindowTestGate.require()
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
         // SwiftUI builds its accessibility tree only for an assistive client;

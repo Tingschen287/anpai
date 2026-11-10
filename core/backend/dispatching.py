@@ -176,7 +176,12 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
     run_id = f'{time.time_ns():016x}{uuid.uuid4().hex[:16]}'
     data = {'task_id': task['id'], 'executor': selected, 'model': spec['model'], 'effort': spec['effort'],
             'session_id': session['id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
-    run = store.create_run(run_id, data, status='running')
+    held = _held_run(backend)
+    run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running')
+    if held == 'unknown':
+        run = store.transition_run(run_id, 'unknown')
+    if held:  # stuck on purpose: no turn, no connector, no successor
+        return {'run': run, 'held': True}
     handle, acquired = _lease(backend, session, who['principal'])
     text = (f"Task: {task['title']}\nTask-ID: {task['id']}\nRun-ID: {run_id}\n"
             f"Task-Revision: {task['revision']}\n请完成这件活并交回。\n")
@@ -194,6 +199,8 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
 
 
 def _activate(backend, pending):
+    if pending.get('held'):  # hold_run: the row stays, the connector is never started
+        return
     run_id = pending['run']['id']
 
     def watch():
@@ -229,6 +236,13 @@ def _quota_failure(store, run_id):
             return {'QUOTA_EXHAUSTED': 'quota', 'RATE_LIMIT': 'rate_limit', 'RATE_LIMITED': 'rate_limit'}.get(
                 reason, reason.lower())
     return None
+
+
+def _held_run(backend):
+    """Test mode only. A production start leaves probe unset, so this stays None."""
+    probe = getattr(backend, 'probe', None)
+    status = probe.held_run() if probe is not None and hasattr(probe, 'held_run') else None
+    return status if status in ('queued', 'running', 'unknown') else None
 
 
 def _release(backend, run_id, handle, acquired):
