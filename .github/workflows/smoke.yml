@@ -1,0 +1,30 @@
+# push 与 pull_request 跑 scripts/checks/smoke.sh。
+# Actions 会设置 GITHUB_ACTIONS=true，smoke.sh 因此跳过 Swift。
+name: smoke
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dev dependencies
+        run: |
+          python -m venv .venv-dev
+          .venv-dev/bin/python -m pip install --disable-pip-version-check -r requirements-dev.txt
+
+      - name: Smoke
+        run: bash scripts/checks/smoke.sh
