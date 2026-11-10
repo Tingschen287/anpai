@@ -10,9 +10,11 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, Connector, ledger
+from core.backend.sessions import record_process
 
 ROOT = Path(__file__).resolve().parents[3]
 BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident',
@@ -260,6 +262,48 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.stream(snapshot['high_watermark'] - 1)[0]['data']['state'], 'unknown')
         self.assertFalse(self.call('get_session_lease', id=s['id'])[1]['held'])
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'x'), self.lease(s), id=s['id'])
+
+    def restart_with_process(self, alive):
+        s = self.session()
+        receipt = self.send(s, self.lease(s), 'persist me')
+        identity = {'pid': 12345, 'pgid': 12345, 'started_at': 'Tue Nov 10 15:19:38 2026'}
+        process = type('Process', (), {'pid': identity['pid']})()
+        with patch('core.backend.sessions.observe_process', return_value=identity):
+            self.assertTrue(record_process(self.backend, receipt['turn']['id'], process))
+        sent = len(self.script.sent)
+        self.store.close()
+        with patch('core.backend.sessions.process_running', return_value=alive) as check:
+            self.open()
+        check.assert_called_once_with(identity)
+        self.assertEqual(len(self.script.sent), sent)
+        fence = self.lease(s)
+        body = {'lease_id': fence['X-Anpai-Lease'], 'generation': int(fence['X-Anpai-Fence']),
+                'confirm': True, 'proof': 'q' * 32}
+        return s, receipt, fence, body
+
+    def test_restart_with_exited_process_adds_stop_evidence_before_proof(self):  # 07, 10
+        s, receipt, fence, body = self.restart_with_process(False)
+        evidence = self.store._conn.execute(
+            'SELECT kind,evidence_ref FROM turn_stop_evidence WHERE turn_id=?', (receipt['turn']['id'],),
+        ).fetchone()
+        self.assertEqual(evidence['kind'], 'execution_stopped')
+        ref = json.loads(evidence['evidence_ref'])
+        saved = json.loads((self.dir / ref['path']).read_text())
+        self.assertEqual(saved['source'], 'process_exited')
+        self.fails(403, 'HUMAN_PROOF_REQUIRED', 'post_session_resume', body, id=s['id'])
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'not resolved'), fence, id=s['id'])
+        self.assertEqual(self.state(s, receipt), 'unknown')
+
+    def test_restart_with_live_process_stays_blocked_and_explains_status(self):  # 07, 10
+        s, receipt, _, body = self.restart_with_process(True)
+        self.assertEqual(self.store._conn.execute(
+            'SELECT count(*) FROM turn_stop_evidence WHERE turn_id=?', (receipt['turn']['id'],),
+        ).fetchone()[0], 0)
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+        events = [e for e in self.stream() if e['type'] == 'session.turn_event'
+                  and e['data']['turn_id'] == receipt['turn']['id']]
+        self.assertEqual(events[-1]['data']['payload']['code'], 'PROCESS_STILL_RUNNING')
+        self.assertEqual(self.state(s, receipt), 'unknown')
 
     def test_decisions_expire_inside_the_service(self):  # 14
         backend = Backend(self.store, self.dir, decision_ttl=0.1).start()
