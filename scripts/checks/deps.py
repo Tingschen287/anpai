@@ -2,7 +2,8 @@
 """静态检查依赖规矩。
 
 - ``core`` 下的文件不能 import ``plugins``。
-- 除 ``core/store.py`` 和 ``core/store/`` 外，不能 import ``sqlite3``。
+- ``plugins`` 下的文件不能 import ``core``。
+- 除 ``core/store.py`` 和 ``core/store/`` 外，不能 import ``sqlite3`` 或其底层扩展。
 
 只认 AST 里的 import，以及 ``__import__`` / ``importlib.import_module`` 的字符串常量。
 不扫描 ``contracts/``（契约测试要 import sqlite3 核对 store.sql）、``tests/``
@@ -18,6 +19,7 @@ from pathlib import Path
 
 SKIP_TOP = {"contracts", "tests"}
 PLUGINS = "core 不能 import plugins"
+PLUGIN_CORE = "plugins 不能 import core"
 SQLITE = "只有 core/store 可以 import sqlite3"
 
 
@@ -60,7 +62,9 @@ def _violations_in(path: Path, rel: Path) -> list[str]:
         where = f"{rel.as_posix()}:{lineno}"
         if rel.parts[0] == "core" and _matches(name, "plugins"):
             lines.append(f"{where}: {PLUGINS}")
-        if _matches(name, "sqlite3") and not _sqlite_allowed(rel):
+        if rel.parts[0] == "plugins" and _matches(name, "core"):
+            lines.append(f"{where}: {PLUGIN_CORE}")
+        if (_matches(name, "sqlite3") or _matches(name, "_sqlite3")) and not _sqlite_allowed(rel):
             lines.append(f"{where}: {SQLITE}")
     return lines
 
@@ -86,7 +90,7 @@ def check(root: Path) -> list[str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="检查 core 不引用 plugins，且只有 core/store 引用 sqlite3。")
+    parser = argparse.ArgumentParser(description="检查 core 与 plugins 依赖边界，且只有 core/store 引用 sqlite3。")
     parser.add_argument("root", nargs="?", type=Path)
     args = parser.parse_args(argv)
     root = (args.root or Path(__file__).resolve().parents[2]).resolve()
