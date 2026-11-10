@@ -7,7 +7,7 @@ import signal
 import sys
 from pathlib import Path
 
-from core.backend import Backend, ledger
+from core.backend import Backend, ledger, seed
 from core.backend.events import atomic, rows
 from core.backend.registry import LOCAL
 from core.connectors.service import ClaudeCode
@@ -87,6 +87,8 @@ try:
         test.attach(backend)  # fault hooks before any request; public /v1/status stays the contract
     service.backend, service.events = backend, backend.events
     backend.start()  # restart recovery runs before the address is announced
+    if test is None:
+        seed.ensure(store)  # a fresh ledger gets one supervisor; test fixtures bring their own bots
     if test:
         test.start()  # control socket and recovery cycles, after restart recovery
     bridge = HumanProofBridge(runtime, authority, verifier()).start()

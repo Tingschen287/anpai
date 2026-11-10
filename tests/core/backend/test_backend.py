@@ -327,10 +327,13 @@ class BackendTests(unittest.TestCase):
                                   **{'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])})
         self.assertEqual(status, 201)
         self.assertEqual(request('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')[1]['state'], 'failed')
-        self.assertEqual(request('GET', '/v1/snapshot')[1]['objects']['bots'], [bot])
+        # The default supervisor is seeded on first start and the hand-made bot follows it.
+        self.assertEqual([b['name'] for b in request('GET', '/v1/snapshot')[1]['objects']['bots']],
+                         ['主管', 'lead'])
         proc.terminate()
         self.assertEqual(proc.wait(10), 0)
         proc, address = launch()
+        self.assertEqual([b['name'] for b in request('GET', '/v1/bots')[1]['items']], ['主管', 'lead'])
         self.assertEqual(request('GET', '/v1/sessions')[1]['items'][0]['state'], 'unknown')
         self.assertEqual(request('GET', f'/v1/sessions/{s["id"]}/messages')[1]['items'][0]['message'], receipt['message'])
 
