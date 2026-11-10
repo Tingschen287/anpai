@@ -1,3 +1,3 @@
-from .sqlite import Store, StoreError
+from .sqlite import Store, StoreError, TerminalLeaseUnconfirmed
 
-__all__ = ["Store", "StoreError"]
+__all__ = ["Store", "StoreError", "TerminalLeaseUnconfirmed"]

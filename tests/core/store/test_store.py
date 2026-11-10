@@ -3,6 +3,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.store import Store, StoreError
 
@@ -225,6 +226,51 @@ class StoreTests(unittest.TestCase):
         for thread in threads:
             thread.join(timeout=5)
         self.assertEqual(sorted(results), ["CONFLICT", "won"])
+
+    def test_expired_window_reclaim_is_atomic_across_connections(self):
+        other = Store(self.db, epoch="test-epoch")
+        self.addCleanup(other.close)
+        clock = ["2030-01-01T00:00:00Z"]
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0]):
+            first = self.store.acquire_lease("r", "owner", "window", "2030-01-01T00:00:30Z")
+            self.assert_code("CONFLICT", other.acquire_lease, "r", "owner", "window", "2030-01-01T00:01:00Z")
+            clock[0] = "2030-01-01T00:00:30Z"
+            barrier, results = threading.Barrier(2), []
+
+            def acquire(store):
+                barrier.wait()
+                try:
+                    results.append(store.acquire_lease("r", "owner", "window", "2030-01-01T00:01:00Z"))
+                except StoreError as error:
+                    results.append(error.code)
+
+            threads = [threading.Thread(target=acquire, args=(store,)) for store in (self.store, other)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            winners = [result for result in results if isinstance(result, dict)]
+            self.assertEqual((len(winners), results.count("CONFLICT")), (1, 1))
+            self.assertEqual(winners[0]["generation"], first["generation"] + 1)
+            self.assertNotEqual(winners[0]["lease_id"], first["lease_id"])
+            self.assertFalse(self.store.lease_status("s", lease_id=first["lease_id"], generation=1,
+                                                     principal="owner")["can_write"])
+
+    def test_expired_window_can_be_reclaimed_by_same_or_different_principal(self):
+        self.store.register_principal('second-owner', 'human', 'mac_signed')
+        clock = ['2030-01-01T00:00:00Z']
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0]):
+            first = self.store.acquire_lease('r', 'owner', 'window', '2030-01-01T00:00:30Z')
+            clock[0] = '2030-01-01T00:00:30Z'
+            second = self.store.acquire_lease('r', 'owner', 'window', '2030-01-01T00:01:00Z')
+            clock[0] = '2030-01-01T00:01:00Z'
+            third = self.store.acquire_lease('r', 'second-owner', 'window', '2030-01-01T00:01:30Z')
+            self.assertEqual([first['generation'], second['generation'], third['generation']], [1, 2, 3])
+            self.assertFalse(self.store.lease_status('s', lease_id=second['lease_id'], generation=2,
+                                                     principal='owner')['can_write'])
+            self.assertTrue(self.store.lease_status('s', lease_id=third['lease_id'], generation=3,
+                                                    principal='second-owner')['can_write'])
 
     def test_idempotency_replay_after_restart_and_changed_body(self):
         calls = []

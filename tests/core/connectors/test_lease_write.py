@@ -1,0 +1,281 @@
+"""Known CLI input race: a lease can expire after spawn and before stdin is written."""
+import json
+from pathlib import Path
+import selectors
+import sys
+import tempfile
+import threading
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from core.connectors import ClaudeConnector, ConnectorError, LeaseGate, Turn
+from core.connectors.acp import ACPConnector
+from core.connectors.codex import CodexConnector
+from core.connectors.grok import GrokConnector
+
+
+PIPE_FAKE = r'''
+import sys
+from pathlib import Path
+if sys.stdin.read().strip():
+    Path('delivered').touch()
+'''
+
+ACP_FAKE = r'''
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get('method')
+    if method == 'initialize':
+        result = {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True}}
+    elif method == 'session/new':
+        result = {'sessionId': 'native', 'configOptions': [{'id': 'model', 'currentValue': 'test-model'}]}
+    elif method == 'session/set_mode':
+        result = {}
+    elif method == 'session/prompt':
+        Path('delivered').touch()
+        continue
+    elif method == 'session/cancel':
+        Path('cancelled').touch()
+        continue
+    else:
+        continue
+    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)
+'''
+
+GROK_FAKE = r'''
+import sys
+from pathlib import Path
+path = sys.argv[sys.argv.index('--prompt-file') + 1]
+if Path(path).read_text():
+    Path('delivered').touch()
+'''
+
+
+class LeaseWriteTests(unittest.TestCase):
+    def test_expiry_before_stdin_write_must_prevent_delivery(self):
+        selected, resume = threading.Event(), threading.Event()
+        real_selector = selectors.DefaultSelector
+        clock = [0]
+
+        class PausingSelector:
+            def __init__(self):
+                self.inner, self.paused = real_selector(), False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self.inner.__exit__(*args)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            def select(self, timeout):
+                ready = self.inner.select(timeout)
+                if not self.paused and any(mask & selectors.EVENT_WRITE for _, mask in ready):
+                    self.paused = True
+                    selected.set()
+                    if not resume.wait(5):
+                        raise TimeoutError('test did not release the stdin boundary')
+                return ready
+
+        def status(_sid, *, lease_id, generation, principal):
+            return {'resource_id': 'r', 'can_write': clock[0] < 30 and lease_id == 'window'
+                    and generation == 1 and principal == 'owner'}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = LeaseGate(status)
+            cli = ClaudeConnector(gate, command=(sys.executable, str(Path(__file__).with_name('fake_cli.py'))),
+                                  turn_timeout=3)
+            session = cli.start('s', tmp, lease_id='window', generation=1, principal='owner')
+            with patch('core.connectors.claude.selectors.DefaultSelector', PausingSelector):
+                turn = cli.send(session, 't', json.dumps({'remember': 'must not arrive'}),
+                                lease_id='window', generation=1, principal='owner')
+                try:
+                    self.assertTrue(selected.wait(5), 'stdin write boundary was not reached')
+                    clock[0] = 30
+                finally:
+                    resume.set()
+                try:
+                    turn.wait(5)
+                finally:
+                    if not turn.drained.is_set():
+                        cli._kill(turn)
+                        turn.wait(5)
+            self.assertFalse(Path(tmp, 'fake-calls.jsonl').exists(), 'expired input reached the CLI')
+
+    def test_every_connector_rechecks_at_actual_input_boundary(self):
+        """A fake clock or changed identity/fence cannot slip past a paused write."""
+        for name in ('claude', 'codex', 'acp', 'grok'):
+            for change in ('expiry', 'generation', 'principal', 'resource'):
+                with self.subTest(connector=name, change=change), tempfile.TemporaryDirectory() as tmp:
+                    authority = {'time': 0, 'generation': 1, 'principal': 'owner', 'resource': 'r'}
+
+                    def status(_sid, *, lease_id, generation, principal):
+                        return {'resource_id': authority['resource'], 'can_write': authority['time'] < 30
+                                and lease_id == 'window' and generation == authority['generation']
+                                and principal == authority['principal']}
+
+                    gate = LeaseGate(status)
+                    options = {'command': (sys.executable, '-u', '-c', PIPE_FAKE), 'turn_timeout': 4}
+                    if name == 'claude':
+                        cli = ClaudeConnector(gate, **options)
+                    elif name == 'codex':
+                        cli = CodexConnector(gate, model='test-model', effort='low', **options)
+                    elif name == 'acp':
+                        options['command'] = (sys.executable, '-u', '-c', ACP_FAKE)
+                        cli = ACPConnector(gate, model='test-model', **options)
+                    else:
+                        options['command'] = (sys.executable, '-u', '-c', GROK_FAKE)
+                        cli = GrokConnector(gate, model='test-model', **options)
+                    lease = dict(lease_id='window', generation=1, principal='owner')
+                    session = cli.start('s', tmp, **lease)
+                    selected, resume = threading.Event(), threading.Event()
+                    write = gate.write
+
+                    def pause(turn, fd, data, **kwargs):
+                        if kwargs.get('check_running') and not selected.is_set():
+                            selected.set()
+                            if not resume.wait(5):
+                                raise TimeoutError('input boundary was not released')
+                        return write(turn, fd, data, **kwargs)
+
+                    with patch.object(gate, 'write', side_effect=pause):
+                        turn = cli.send(session, 'turn', 'protected input', **lease)
+                        try:
+                            self.assertTrue(selected.wait(5), 'actual input boundary was not reached')
+                            with gate.lock:
+                                authority[{'expiry': 'time', 'generation': 'generation',
+                                           'principal': 'principal', 'resource': 'resource'}[change]] = {
+                                               'expiry': 30, 'generation': 2,
+                                               'principal': 'other', 'resource': 'other-resource'}[change]
+                        finally:
+                            resume.set()
+                        try:
+                            self.assertEqual(turn.wait(5), 'unknown')
+                        finally:
+                            if not turn.drained.is_set():
+                                cli._kill(turn)
+                                turn.wait(5)
+                    events = list(turn.read(timeout=1))
+                    errors = [event['data']['payload'].get('code') for event in events
+                              if event['data'].get('kind') == 'error']
+                    self.assertIn('LEASE_REVOKED', errors)
+                    self.assertFalse(Path(tmp, 'delivered').exists())
+
+    def test_acp_cancel_is_checked_when_the_cancel_frame_is_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = [0]
+
+            def status(_sid, *, lease_id, generation, principal):
+                return {'resource_id': 'r', 'can_write': clock[0] < 30 and lease_id == 'window'
+                        and generation == 1 and principal == 'owner'}
+
+            gate = LeaseGate(status)
+            cli = ACPConnector(gate, command=(sys.executable, '-u', '-c', ACP_FAKE),
+                               model='test-model', turn_timeout=5)
+            lease = dict(lease_id='window', generation=1, principal='owner')
+            session = cli.start('s', tmp, **lease)
+            selected, resume, ready = threading.Event(), threading.Event(), threading.Event()
+            write = gate.write
+
+            def pause(turn, fd, data, **kwargs):
+                if b'session/prompt' in data:
+                    result = write(turn, fd, data, **kwargs)
+                    ready.set()
+                    return result
+                if b'session/cancel' in data:
+                    selected.set()
+                    if not resume.wait(5):
+                        raise TimeoutError('cancel boundary was not released')
+                return write(turn, fd, data, **kwargs)
+
+            with patch.object(gate, 'write', side_effect=pause):
+                turn = cli.send(session, 'turn', 'input', **lease)
+                try:
+                    self.assertTrue(ready.wait(5))
+                    cli.interrupt(session, **lease)
+                    self.assertTrue(selected.wait(5))
+                    with gate.lock:
+                        clock[0] = 30
+                finally:
+                    resume.set()
+                self.assertEqual(turn.wait(5), 'unknown')
+            errors = [e['data']['payload'].get('code') for e in turn.read(timeout=1)
+                      if e['data'].get('kind') == 'error']
+            self.assertIn('LEASE_REVOKED', errors)
+            self.assertFalse(Path(tmp, 'cancelled').exists())
+
+    def test_partial_input_is_checked_again_before_the_next_chunk(self):
+        for name in ('claude', 'acp', 'grok'):
+            with self.subTest(connector=name), tempfile.TemporaryDirectory() as tmp:
+                clock, chunks = [0], [0]
+
+                def status(_sid, *, lease_id, generation, principal):
+                    return {'resource_id': 'r', 'can_write': clock[0] < 30 and lease_id == 'window'
+                            and generation == 1 and principal == 'owner'}
+
+                gate = LeaseGate(status)
+                command = (sys.executable, '-u', '-c', {'claude': PIPE_FAKE, 'acp': ACP_FAKE,
+                                                        'grok': GROK_FAKE}[name])
+                if name == 'claude':
+                    cli = ClaudeConnector(gate, command=command, turn_timeout=5)
+                elif name == 'acp':
+                    cli = ACPConnector(gate, command=command, model='test-model', turn_timeout=5)
+                else:
+                    cli = GrokConnector(gate, command=command, model='test-model', turn_timeout=5)
+                lease = dict(lease_id='window', generation=1, principal='owner')
+                session = cli.start('s', tmp, **lease)
+                selected, resume = threading.Event(), threading.Event()
+                write = gate.write
+
+                def partial(turn, fd, data, **kwargs):
+                    if kwargs.get('check_running'):
+                        chunks[0] += 1
+                        if chunks[0] == 1:
+                            return write(turn, fd, data[:5], **kwargs)
+                        selected.set()
+                        if not resume.wait(5):
+                            raise TimeoutError('partial input boundary was not released')
+                    return write(turn, fd, data, **kwargs)
+
+                with patch.object(gate, 'write', side_effect=partial):
+                    turn = cli.send(session, 'turn', 'input which must remain incomplete', **lease)
+                    try:
+                        self.assertTrue(selected.wait(5))
+                        with gate.lock:
+                            clock[0] = 30
+                    finally:
+                        resume.set()
+                    self.assertEqual(turn.wait(5), 'unknown')
+                errors = [e['data']['payload'].get('code') for e in turn.read(timeout=1)
+                          if e['data'].get('kind') == 'error']
+                self.assertIn('LEASE_REVOKED', errors)
+                self.assertFalse(Path(tmp, 'delivered').exists())
+
+    def test_signal_interrupt_rechecks_after_acceptance(self):
+        for name in ('claude', 'codex', 'grok'):
+            with self.subTest(connector=name), tempfile.TemporaryDirectory() as tmp:
+                checks = [0]
+
+                def status(_sid, *, lease_id, generation, principal):
+                    checks[0] += 1
+                    return {'resource_id': 'r', 'can_write': checks[0] <= 2}
+
+                gate = LeaseGate(status)
+                if name == 'claude':
+                    cli = ClaudeConnector(gate)
+                elif name == 'codex':
+                    cli = CodexConnector(gate, model='test-model', effort='low')
+                else:
+                    cli = GrokConnector(gate, model='test-model')
+                lease = dict(lease_id='window', generation=1, principal='owner')
+                session = cli.start('s', tmp, **lease)
+                session.turn = Turn('turn', session, process=SimpleNamespace(pid=12345))
+                with patch('os.killpg') as signal_process:
+                    with self.assertRaises(ConnectorError):
+                        cli.interrupt(session, **lease)
+                signal_process.assert_not_called()

@@ -9,6 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from core.api.events import APIError
+from core.store import TerminalLeaseUnconfirmed
 
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
@@ -161,8 +162,8 @@ def lease_handle(headers):
         raise APIError(400, 'INVALID_REQUEST') from None
 
 
-def require_lease(store, sid, handle):
-    status = store.lease_status(sid, lease_id=handle[0], generation=handle[1])
+def require_lease(store, sid, handle, principal):
+    status = store.lease_status(sid, lease_id=handle[0], generation=handle[1], principal=principal)
     if not status['can_write']:
         raise APIError(409, 'CONFLICT')
     return status
@@ -184,22 +185,31 @@ class Turn:
     """Connector-facing handle for one turn. Each report commits in one ledger transaction with
     its stream event; late reports stay on this turn and can never make it succeed."""
 
-    def __init__(self, backend, session, turn_id, handle, message=None, *, include_tool_results=False,
+    def __init__(self, backend, session, turn_id, handle, message=None, *, principal=None, include_tool_results=False,
                  artifact_callback=None):
         self.backend, self.session, self.id, self.handle, self.message = backend, session, turn_id, handle, message
+        if principal is None and message and message.get('kind') == 'dispatch':
+            # Internal dispatch acquired this handle in the same ledger transaction.
+            # Capture its holder now; never infer identity later from a replacement lease.
+            held = rows(backend.store, 'SELECT l.principal FROM session_input_resources s '
+                        'JOIN input_leases l ON l.resource_id=s.resource_id '
+                        'WHERE s.session_id=? AND l.lease_id=? AND l.generation=?',
+                        session['id'], handle[0], handle[1])
+            principal = held[0]['principal'] if held else None
+        self.principal = principal
         self.trust = backend.store.get_bot(session['bot_id'])['definition'].get('trust', 'external')
         self.include_tool_results, self.artifact_callback = include_tool_results, artifact_callback
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
 
     def environment(self):
         return self.backend.environment(self.session['id'])
 
     def writable(self):
-        """Check right before writing to the CLI: still running under a valid lease."""
+        """Check whether this running turn may be handed to its connector."""
         store = self.backend.store
-        return store.get_turn(self.id)['state'] == 'running' and store.lease_status(
-            self.session['id'], lease_id=self.handle[0], generation=self.handle[1])['can_write']
+        return bool(self.principal) and store.get_turn(self.id)['state'] == 'running' and store.lease_status(
+            self.session['id'], lease_id=self.handle[0], generation=self.handle[1], principal=self.principal)['can_write']
 
     def output(self, chunk):
         """CLI text. Publish only a prefix that cannot still grow a secret.
@@ -305,12 +315,42 @@ class Turn:
         live(self.backend).pop(self.id, None)
 
 
+class InterruptContext:
+    """Use the new holder's handle while preserving the running turn's reports and buffer."""
+
+    def __init__(self, turn, handle, principal):
+        self.turn, self.handle, self.principal = turn, handle, principal
+
+    def __getattr__(self, name):
+        return getattr(self.turn, name)
+
+
 def dispatch(backend, turn, method, *args):
     """Hand a committed turn to its connector; a crashing connector leaves the turn unknown."""
     probe = getattr(backend, 'probe', None)
     if probe is not None and probe.defer(dispatch, backend, turn, method, *args):
         return  # test mode: held until the pausing fault is cleared; the request still answers
     try:
+        if method == 'send':
+            # Recheck after any delay, under the same lock as lease mutation and connector spawn.
+            with turn.lock, backend.store._lock:
+                if turn.writable():
+                    connector(backend, turn.session['cli']).send(turn, *args)
+                    return
+            if not turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False}):
+                turn.finish('failed', {'code': 'NOT_STARTED'})
+            return
+        if method == 'interrupt':
+            with turn.lock, backend.store._lock:
+                status = backend.store.lease_status(turn.session['id'], lease_id=turn.handle[0],
+                                                    generation=turn.handle[1], principal=turn.principal)
+                pending = backend.store.get_turn(turn.id)['state'] == 'cancel_pending'
+                if pending and status['can_write']:
+                    connector(backend, turn.session['cli']).interrupt(turn, *args)
+                    return
+            if pending:
+                turn.finish('unknown', {'code': 'INTERRUPT_NOT_DISPATCHED'})
+            return
         getattr(connector(backend, turn.session['cli']), method)(turn, *args)
     except Exception:  # noqa: BLE001 - the outcome is unknowable, so it is never success
         turn.finish('unknown', {'code': 'CONNECTOR_ERROR'})
@@ -372,7 +412,7 @@ def send(backend, params, query, body, headers):
 
     def run():
         store.get_session(sid)
-        require_lease(store, sid, handle)
+        require_lease(store, sid, handle, principal)
         if content_ref(backend, body['body_ref']['sha256'], principal)['path'] != body['body_ref']['path']:
             raise APIError(400, 'INVALID_REQUEST')
         message = {**body, 'from': principal, 'trust': 'owner', 'hop': 0}
@@ -381,7 +421,7 @@ def send(backend, params, query, body, headers):
         store.append_message(sid, message, turn_id=turn_id)
         turn = store.create_turn(turn_id, sid)
         accepted['turn'] = live(backend)[turn['id']] = Turn(backend, set_state(store, sid, 'busy'), turn['id'],
-                                                            handle, message)
+                                                            handle, message, principal=principal)
         return 201, {'message': message, 'turn': turn}
     status, result, fresh = backend.once('post_sessions_id_messages', params, headers, body, run)
     if fresh:
@@ -412,17 +452,21 @@ def get_turn(backend, params, query, body, headers):
 def interrupt(backend, params, query, body, headers):
     """Accepting marks the running turn cancel_pending; only a receipt makes it interrupted."""
     store, sid, handle = backend.store, params['id'], lease_handle(headers)
-    caller(headers)
+    principal = caller(headers)
     target = {}
 
     def run():
         session = store.get_session(sid)
-        require_lease(store, sid, handle)
+        require_lease(store, sid, handle, principal)
         active = rows(store, "SELECT id FROM session_turns WHERE session_id=? AND state='running'", sid)
         if not active:
             raise APIError(409, 'CONFLICT')
         store.transition_turn(active[0]['id'], 'cancel_pending')
-        target['turn'] = live(backend).get(active[0]['id']) or Turn(backend, session, active[0]['id'], handle)
+        target['turn'] = live(backend).get(active[0]['id'])
+        if target['turn'] is None:
+            target['turn'] = Turn(backend, session, active[0]['id'], handle, principal=principal)
+        elif target['turn'].handle != handle:
+            target['turn'] = InterruptContext(target['turn'], handle, principal)
         return 201, session
     status, result, fresh = backend.once('post_sessions_id_interrupt', params, headers, {}, run)
     if fresh:
@@ -442,7 +486,7 @@ def resume(backend, params, query, body, headers):
         old = store.get_session(old_id)
         if old['state'] not in ('unknown', 'ended') or not old['cli_session_id']:
             raise APIError(409, 'CONFLICT')
-        resource = require_lease(store, old_id, handle)['resource_id']
+        resource = require_lease(store, old_id, handle, principal)['resource_id']
         turns = rows(store, BLOCKING, resource)
         if any(t['state'] != 'unknown' or not t['stopped'] for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
@@ -465,9 +509,9 @@ def resume(backend, params, query, body, headers):
     return backend.once('post_session_resume', params, headers, body, run)[:2]
 
 
-def lease_view(store, sid, handle=(None, None)):
+def lease_view(store, sid, handle=(None, None), principal=None):
     """Never leaks another holder's lease id; only the presented handle can read can_write."""
-    status = store.lease_status(sid, lease_id=handle[0], generation=handle[1])
+    status = store.lease_status(sid, lease_id=handle[0], generation=handle[1], principal=principal)
     held = rows(store, 'SELECT holder, expires_at FROM input_leases WHERE resource_id=?', status['resource_id'])
     return {'session_id': sid, 'held': bool(held), 'holder': held[0]['holder'] if held else None,
             'lease_id': status['lease_id'], 'generation': status['generation'],
@@ -475,9 +519,9 @@ def lease_view(store, sid, handle=(None, None)):
 
 
 def get_lease(backend, params, query, body, headers):
-    caller(headers)
+    principal = caller(headers)
     handle = lease_handle(headers) if headers.get('X-Anpai-Lease') else (None, None)
-    return 200, lease_view(backend.store, params['id'], handle)
+    return 200, lease_view(backend.store, params['id'], handle, principal)
 
 
 def lease_operation(op):
@@ -491,13 +535,16 @@ def lease_operation(op):
             resource = store.lease_status(sid)['resource_id']
             if op.endswith('acquire'):
                 lease = store.acquire_lease(resource, principal, body['holder'], now(LEASE_SECONDS))
-                return 201, lease_view(store, sid, (lease['lease_id'], lease['generation']))
+                return 201, lease_view(store, sid, (lease['lease_id'], lease['generation']), principal)
             if op.endswith('release'):
                 store.release_lease(resource, body['lease_id'], body['generation'])
                 return 201, lease_view(store, sid)
             store.renew_lease(resource, body['lease_id'], body['generation'], now(LEASE_SECONDS))
-            return 201, lease_view(store, sid, (body['lease_id'], body['generation']))
-        return backend.once(op, params, headers, body, run)[:2]
+            return 201, lease_view(store, sid, (body['lease_id'], body['generation']), principal)
+        try:
+            return backend.once(op, params, headers, body, run)[:2]
+        except TerminalLeaseUnconfirmed as exc:
+            return 409, {'error': {'code': exc.code, 'message': str(exc), 'request_id': uuid.uuid4().hex}}
     return handler
 
 

@@ -63,7 +63,8 @@ class ClaudeCode(Connector):
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
             try:
-                handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0], generation=turn.handle[1])
+                handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
+                                          generation=turn.handle[1], principal=turn.principal)
             except (ConnectorError, ValueError) as exc:
                 return turn.finish('failed', {'code': getattr(exc, 'code', 'INVALID_REQUEST')})
         record_process(turn.backend, turn.id, handle.process)
@@ -77,7 +78,11 @@ class ClaudeCode(Connector):
             # pump reports the outcome.
             if current is None or current.id != turn.id or current.drained.is_set():
                 return
-            self.claude.interrupt(session, lease_id=turn.handle[0], generation=turn.handle[1])
+            try:
+                self.claude.interrupt(session, lease_id=turn.handle[0], generation=turn.handle[1],
+                                      principal=turn.principal)
+            except ConnectorError as exc:
+                turn.finish('unknown', {'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': exc.code})
 
     @staticmethod
     def _never_started(turn):

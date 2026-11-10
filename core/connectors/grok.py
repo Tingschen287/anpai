@@ -1,8 +1,8 @@
 """Grok headless adapter; no authentication/configuration file access.
 
 Grok's non-interactive mode is a single prompt per process. It does not read a prompt
-from piped stdin, so the prompt goes through a private ``--prompt-file`` (0600, removed
-after the process exits). Output is ``--output-format streaming-json``.
+from piped stdin, so ``--prompt-file`` names a private FIFO. The service supplies
+the prompt only while the lease remains valid. Output is streaming-json.
 
 The service still owns leases, persistence and human identity. This adapter only
 translates Grok's NDJSON events into the same events as ClaudeConnector.
@@ -34,6 +34,10 @@ class GrokLeaseGate(LeaseGate):
 @dataclass
 class _Prompt:
     path: str
+    directory: str
+    data: bytes
+    fd: int | None = None
+    sent: int = 0
 
 
 class GrokConnector:
@@ -56,8 +60,8 @@ class GrokConnector:
         self.trust_folder = bool(trust_folder)
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
 
-    def start(self, session_id, workdir, *, lease_id, generation):
-        with self.gate.hold(session_id, lease_id, generation) as resource:
+    def start(self, session_id, workdir, *, lease_id, generation, principal):
+        with self.gate.hold(session_id, lease_id, generation, principal) as resource:
             if not session_id or not os.path.isdir(workdir):
                 raise ValueError("session id and existing workdir required")
             return Session(session_id, str(Path(workdir).resolve()), resource)
@@ -69,29 +73,22 @@ class GrokConnector:
             self.gate.bind(session.native_id, resource)
 
     def _write_prompt(self, text):
-        """A 0600 file outside the workdir. Paths never contain the prompt itself."""
-        fd, path = tempfile.mkstemp(prefix="anpai-grok-", suffix=".prompt")
+        """Create an empty 0600 FIFO inside a private directory, never a prefilled file."""
+        data = text.encode("utf-8")
+        directory = tempfile.mkdtemp(prefix="anpai-grok-")
+        path = os.path.join(directory, "prompt")
         try:
-            os.fchmod(fd, 0o600)
-            data = text.encode("utf-8")
-            sent = 0
-            while sent < len(data):
-                sent += os.write(fd, data[sent:sent + 65536])
+            os.mkfifo(path, 0o600)
         except BaseException:
-            os.close(fd)
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            os.rmdir(directory)
             raise
-        os.close(fd)
-        return _Prompt(path)
+        return _Prompt(path, directory, data)
 
-    def send(self, session, turn_id, text, *, lease_id, generation):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         prompt = None
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             old = self.gate.turns.get(resource)
             if (session.state != "idle" or
@@ -99,7 +96,7 @@ class GrokConnector:
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
-            turn = Turn(turn_id, session)
+            turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             try:
@@ -141,8 +138,8 @@ class GrokConnector:
             threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
             return turn
 
-    def interrupt(self, session, *, lease_id, generation):
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+    def interrupt(self, session, *, lease_id, generation, principal):
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             turn = session.turn
             if not turn or turn.state not in ("running", "cancel_pending"):
@@ -151,15 +148,15 @@ class GrokConnector:
                 turn.cancel_at = time.monotonic()
                 turn.state = "cancel_pending"
                 try:
-                    os.killpg(turn.process.pid, signal.SIGINT)
+                    self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
                 except ProcessLookupError:
                     pass  # EOF without a final end event remains unknown.
             return turn
 
-    def resume(self, previous, session_id, *, lease_id, generation,
+    def resume(self, previous, session_id, *, lease_id, generation, principal,
                confirmed=False, stop_verified=False):
         # confirmed is a trusted service decision AFTER consuming human proof.
-        with self.gate.hold(session_id, lease_id, generation) as resource:
+        with self.gate.hold(session_id, lease_id, generation, principal, previous.resource_id) as resource:
             self._check(previous, resource)
             if (not confirmed or session_id == previous.id or not previous.native_id):
                 raise ConnectorError("CONFLICT")
@@ -271,8 +268,11 @@ class GrokConnector:
 
     @staticmethod
     def _discard(prompt):
+        if prompt.fd is not None:
+            os.close(prompt.fd)
         try:
             os.unlink(prompt.path)
+            os.rmdir(prompt.directory)
         except OSError:
             pass
 
@@ -306,6 +306,22 @@ class GrokConnector:
                             turn.cancel_at is not None and now - turn.cancel_at > self.cancel_timeout):
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
+                    if prompt.sent < len(prompt.data):
+                        if prompt.fd is None:
+                            try:
+                                prompt.fd = os.open(prompt.path, os.O_WRONLY | os.O_NONBLOCK)
+                            except OSError as error:
+                                if error.errno != errno.ENXIO:  # CLI has not opened the FIFO yet
+                                    raise
+                        if prompt.fd is not None:
+                            try:
+                                prompt.sent += self.gate.write(turn, prompt.fd,
+                                    prompt.data[prompt.sent:prompt.sent + 65536], check_running=True)
+                            except BlockingIOError:
+                                pass
+                            if prompt.sent == len(prompt.data):
+                                os.close(prompt.fd)
+                                prompt.fd = None  # EOF lets the CLI finish reading
                     if not selector.get_map():
                         time.sleep(.05)
                         continue
@@ -331,7 +347,9 @@ class GrokConnector:
                 if pending.strip() and not failure:
                     with self.gate.lock:
                         self._map(turn, json.loads(pending))
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConnectorError):
+        except ConnectorError as error:
+            failure = error.code
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             failure = "invalid_stream"
         finally:
             # A receipt does not release the resource while the process can write.

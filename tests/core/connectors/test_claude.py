@@ -14,9 +14,9 @@ class LeaseStatus:
     def __init__(self):
         self.handle, self.generation, self.valid = "window", 1, True
 
-    def __call__(self, session_id, *, lease_id, generation):
+    def __call__(self, session_id, *, lease_id, generation, principal):
         return dict(resource_id="resource", can_write=self.valid and
-                    lease_id == self.handle and generation == self.generation)
+                    lease_id == self.handle and generation == self.generation and principal == "owner")
 
 
 class ClaudeTests(unittest.TestCase):
@@ -32,7 +32,7 @@ class ClaudeTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def lease(self):
-        return dict(lease_id=self.authority.handle, generation=self.authority.generation)
+        return dict(lease_id=self.authority.handle, generation=self.authority.generation, principal="owner")
 
     def stop(self):
         for turn in self.turns:
@@ -242,14 +242,15 @@ class ClaudeTests(unittest.TestCase):
             store.link_session_resource("dbs", "r")
             store.register_principal("owner", "human", "mac_signed")
             gate = LeaseGate(store.lease_status)
+            self.assertIs(gate.lock, store._lock)
             cli = ClaudeConnector(gate, command=self.cli.command)
             terminal = store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
             with self.assertRaises(ConnectorError):
-                cli.start("dbs", self.tmp.name, lease_id="window", generation=1)
-            lease = {k: terminal[k] for k in ("lease_id", "generation")}
+                cli.start("dbs", self.tmp.name, lease_id="window", generation=1, principal="owner")
+            lease = {k: terminal[k] for k in ("lease_id", "generation", "principal")}
             session = cli.start("dbs", self.tmp.name, **lease)
             with gate.lock:
-                store.release_lease("r", **lease)
+                store.release_lease("r", lease["lease_id"], lease["generation"])
             with self.assertRaises(ConnectorError):
                 cli.send(session, "revoked", "{}", **lease)
 
@@ -261,7 +262,7 @@ class RealClaudeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as workdir:
             gate = LeaseGate(LeaseStatus())
             cli = ClaudeConnector(gate, model="claude-haiku-4-5", turn_timeout=90)
-            lease = dict(lease_id="window", generation=1)
+            lease = dict(lease_id="window", generation=1, principal="owner")
             session = cli.start("real-test", workdir, **lease)
             marker = "anpai-" + os.urandom(8).hex()
             prompts = [f"Remember {marker}. Reply exactly: 中文🙂 {marker}. Do not use tools.",

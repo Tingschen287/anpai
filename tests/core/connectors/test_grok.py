@@ -128,9 +128,9 @@ class LeaseStatus:
     def __init__(self):
         self.handle, self.generation, self.valid = "window", 1, True
 
-    def __call__(self, session_id, *, lease_id, generation):
+    def __call__(self, session_id, *, lease_id, generation, principal):
         return dict(resource_id="resource", can_write=self.valid and
-                    lease_id == self.handle and generation == self.generation)
+                    lease_id == self.handle and generation == self.generation and principal == "owner")
 
 
 class GrokTests(unittest.TestCase):
@@ -151,7 +151,7 @@ class GrokTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def lease(self):
-        return dict(lease_id=self.authority.handle, generation=self.authority.generation)
+        return dict(lease_id=self.authority.handle, generation=self.authority.generation, principal="owner")
 
     def stop(self):
         for turn in self.turns:
@@ -208,7 +208,7 @@ class GrokTests(unittest.TestCase):
         for seq, event in enumerate(events, 1):
             Draft202012Validator(schema).validate(dict(version=1, epoch="test", seq=seq, **event))
 
-    def test_03_prompt_is_a_private_file_not_an_argument_and_is_removed(self):
+    def test_03_prompt_is_a_private_fifo_not_an_argument_and_is_removed(self):
         marker = "secret-prompt-marker-🙂"
         turn = self.send(mode="basic", remember=marker)
         self.output(turn)
@@ -440,7 +440,7 @@ class RealGrokTests(unittest.TestCase):
         gate = GrokLeaseGate(LeaseStatus())
         cli = GrokConnector(gate, model=os.environ.get("ANPAI_REAL_GROK_MODEL", "grok-4.7"),
                             turn_timeout=90, cancel_timeout=15)
-        lease = dict(lease_id="window", generation=1)
+        lease = dict(lease_id="window", generation=1, principal="owner")
         session = cli.start("real-test", workdir, **lease)
         native = str(uuid.uuid4())
         session.native_id, session.fresh = native, True

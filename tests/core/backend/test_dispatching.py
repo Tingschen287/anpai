@@ -13,12 +13,14 @@ class Worker(Connector):
 
     def __init__(self):
         self.sent, self.quota, self.unknown = [], set(), set()
+        self.principals = []
 
     def start(self, session, executor):
         return 'native-' + session['id']
 
     def send(self, turn, text):
         self.sent.append((turn.session['bot_id'], turn.id, text))
+        self.principals.append(turn.principal)
         if turn.session['bot_id'] in self.quota:
             turn.finish('failed', {'code': 'QUOTA_EXHAUSTED'})
         elif turn.session['bot_id'] in self.unknown:
@@ -60,6 +62,17 @@ class DispatchingTests(TaskFixture):
         self.assertEqual([(m['kind'], m['thread']) for m in messages], [('dispatch', task['id']), ('handoff', task['id'])])
         self.assertEqual(self.make_run(task, session, key='once'), run)
         self.assertEqual(len(self.worker.sent), 1)
+        self.assertEqual(self.worker.principals, ['local'])
+
+    def test_dispatch_captures_the_authenticated_bot_principal(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        _owner_session, headers = self.session(owner)
+        session, _ = self.session(worker)
+        task = self.task(owner, headers=headers)
+        self.make_run(task, session, headers=headers)
+        self.wait_for_runs(1)
+        identity = self.backend.authenticate_session(headers['X-Anpai-Session'])
+        self.assertEqual(self.worker.principals, [identity['principal']])
 
     def test_rule_rejection_keeps_quote_and_masks_credentials(self):
         owner, worker = self.bot('owner'), self.bot('worker')

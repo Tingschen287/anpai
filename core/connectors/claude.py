@@ -23,24 +23,43 @@ class ConnectorError(RuntimeError):
 class LeaseGate:
     """One instance per service, shared with ALL managed terminal/CLI writers.
 
-    status(session_id, lease_id=..., generation=...) is Store.lease_status.
-    The service must hold lock for lease mutations as well as dispatch.
+    status is Store.lease_status. The lock must also guard lease mutations.
     """
     def __init__(self, status):
         self.status = status
-        self.lock = threading.RLock()
+        # A bound Store.lease_status shares the exact lock used by lease mutation.
+        self.lock = getattr(getattr(status, '__self__', None), '_lock', None) or threading.RLock()
         self.turns = {}
         self.native_resources = {}
 
     @contextmanager
-    def hold(self, session_id, lease_id, generation):
+    def hold(self, session_id, lease_id, generation, principal, resource_id=None):
         with self.lock:
-            if not lease_id or type(generation) is not int or generation < 1:
+            if not principal or not lease_id or type(generation) is not int or generation < 1:
                 raise ConnectorError("CONFLICT")
-            status = self.status(session_id, lease_id=lease_id, generation=generation)
-            if not status["can_write"]:
+            try:
+                status = self.status(session_id, lease_id=lease_id, generation=generation, principal=principal)
+            except Exception as error:  # An unavailable authority must fail closed.
+                raise ConnectorError("LEASE_CHECK_FAILED") from error
+            if not status["can_write"] or (resource_id is not None and status["resource_id"] != resource_id):
                 raise ConnectorError("CONFLICT")
             yield status["resource_id"]
+
+    def write(self, turn, fd, data, *, handle=None, check_running=False):
+        """Validate and write under the lease lock, including every partial write."""
+        lease_id, generation, principal = handle or (turn.lease_id, turn.generation, turn.principal)
+        try:
+            with self.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id):
+                if check_running and turn.state != "running":
+                    raise ConnectorError("INPUT_CANCELLED")
+                return os.write(fd, data)
+        except ConnectorError as error:
+            raise ConnectorError("LEASE_REVOKED" if error.code == "CONFLICT" else error.code) from error
+
+    def signal(self, turn, handle, signum):
+        """Recheck the interrupting holder immediately before signalling the process."""
+        with self.hold(turn.session.id, *handle, resource_id=turn.session.resource_id):
+            os.killpg(turn.process.pid, signum)
 
     def bind(self, native_id, resource):
         key = ("claude", native_id)
@@ -66,6 +85,9 @@ class Session:
 class Turn:
     id: str
     session: Session
+    lease_id: str | None = None
+    generation: int | None = None
+    principal: str | None = None
     state: str = "running"
     process: subprocess.Popen | None = None
     stopped: bool = False
@@ -90,10 +112,10 @@ class Turn:
 
 
 class Connector(Protocol):
-    def start(self, session_id, workdir, *, lease_id, generation) -> Session: ...
-    def send(self, session, turn_id, text, *, lease_id, generation) -> Turn: ...
-    def interrupt(self, session, *, lease_id, generation) -> Turn: ...
-    def resume(self, previous, session_id, *, lease_id, generation,
+    def start(self, session_id, workdir, *, lease_id, generation, principal) -> Session: ...
+    def send(self, session, turn_id, text, *, lease_id, generation, principal) -> Turn: ...
+    def interrupt(self, session, *, lease_id, generation, principal) -> Turn: ...
+    def resume(self, previous, session_id, *, lease_id, generation, principal,
                confirmed=False, stop_verified=False) -> Session: ...
 
 
@@ -111,8 +133,8 @@ class ClaudeConnector:
         self.allowed_tools = tuple(allowed_tools)
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
 
-    def start(self, session_id, workdir, *, lease_id, generation):
-        with self.gate.hold(session_id, lease_id, generation) as resource:
+    def start(self, session_id, workdir, *, lease_id, generation, principal):
+        with self.gate.hold(session_id, lease_id, generation, principal) as resource:
             if not session_id or not Path(workdir).is_dir():
                 raise ValueError("session id and existing workdir required")
             return Session(session_id, str(Path(workdir).resolve()), resource)
@@ -123,7 +145,7 @@ class ClaudeConnector:
         if session.native_id:
             self.gate.bind(session.native_id, resource)
 
-    def send(self, session, turn_id, text, *, lease_id, generation):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         # One stream-json user message: as plain stdin, Claude Code 2.1.322 frames the text as
@@ -131,7 +153,7 @@ class ClaudeConnector:
         prompt = (json.dumps(dict(type="user", message=dict(role="user", content=text),
                                   parent_tool_use_id=None, session_id=session.native_id or "default"),
                              ensure_ascii=False) + "\n").encode("utf-8")
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             old = self.gate.turns.get(resource)
             if (session.state != "idle" or
@@ -139,7 +161,7 @@ class ClaudeConnector:
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
-            turn = Turn(turn_id, session)
+            turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             argv = [*self.command, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -169,8 +191,8 @@ class ClaudeConnector:
             threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
             return turn
 
-    def interrupt(self, session, *, lease_id, generation):
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+    def interrupt(self, session, *, lease_id, generation, principal):
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             turn = session.turn
             if not turn or turn.state not in ("running", "cancel_pending"):
@@ -179,15 +201,15 @@ class ClaudeConnector:
                 turn.cancel_at = time.monotonic()
                 turn.state = "cancel_pending"
                 try:
-                    os.killpg(turn.process.pid, signal.SIGINT)
+                    self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
                 except ProcessLookupError:
                     pass  # EOF without a final error result becomes unknown.
             return turn
 
-    def resume(self, previous, session_id, *, lease_id, generation,
+    def resume(self, previous, session_id, *, lease_id, generation, principal,
                confirmed=False, stop_verified=False):
         # confirmed is a trusted service decision AFTER consuming human proof.
-        with self.gate.hold(session_id, lease_id, generation) as resource:
+        with self.gate.hold(session_id, lease_id, generation, principal, previous.resource_id) as resource:
             self._check(previous, resource)
             if (not confirmed or session_id == previous.id or not previous.native_id):
                 raise ConnectorError("CONFLICT")
@@ -312,7 +334,8 @@ class ClaudeConnector:
                         stream = key.fileobj
                         if stream is proc.stdin:
                             try:
-                                sent += os.write(stream.fileno(), prompt[sent:sent + 65536])
+                                sent += self.gate.write(turn, stream.fileno(), prompt[sent:sent + 65536],
+                                                        check_running=True)
                             except BrokenPipeError:
                                 sent = len(prompt)
                             if sent == len(prompt):
@@ -339,7 +362,9 @@ class ClaudeConnector:
                 if pending.strip() and not failure:
                     with self.gate.lock:
                         self._map(turn, json.loads(pending), streamed)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConnectorError):
+        except ConnectorError as error:
+            failure = error.code
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             failure = "invalid_stream"
         finally:
             # A receipt does not release the resource while the process can write.
