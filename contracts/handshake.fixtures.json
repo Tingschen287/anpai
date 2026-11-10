@@ -1,0 +1,1 @@
+{"positive": [{"epoch": "fixture", "after": 0}, {"epoch": "fixture", "after": 10}], "negative": [{"epoch": "", "after": 0}, {"epoch": "fixture", "after": -1}, {"after": 1}, {"epoch": "fixture", "after": "1"}]}

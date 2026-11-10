@@ -1,0 +1,23 @@
+{
+  "setup": [
+    "INSERT INTO bots VALUES('worker','Worker',1,'{}')",
+    "INSERT INTO bots VALUES('reviewer','Reviewer',1,'{}')",
+    "INSERT INTO bot_versions VALUES('worker',1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','fixture')",
+    "INSERT INTO bot_versions VALUES('reviewer',1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','fixture')",
+    "INSERT INTO sessions VALUES('worker-session','worker',1,'fake',NULL,'ended','human','fixture','fixture')",
+    "INSERT INTO sessions VALUES('reviewer-session','reviewer',1,'fake',NULL,'ended','human','fixture','fixture')",
+    "INSERT INTO tasks(id,title,owner_bot,change,created_by) VALUES('t','Fixture','worker',1,'fixture')",
+    "UPDATE tasks SET state='running' WHERE id='t'"
+  ],
+  "positive": [
+    "INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('r','t',1,'reviewer','pass','{}')",
+    "UPDATE tasks SET state='done' WHERE id='t'"
+  ],
+  "negative": [
+    "UPDATE tasks SET state='done' WHERE id='t'",
+    "INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('self','t',1,'worker','pass','{}')",
+    "INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('stale','t',2,'reviewer','pass','{}')",
+    "INSERT INTO sessions VALUES('s','worker',2,'fake',NULL,'idle','human','fixture','fixture')",
+    "INSERT INTO messages VALUES('m','th','a','b','notice','owner',9,'{}')"
+  ]
+}

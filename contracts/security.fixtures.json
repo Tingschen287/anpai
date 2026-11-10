@@ -1,0 +1,15 @@
+{
+  "external_text": {
+    "input": "password=sample-secret; hello <script>alert(1)</script>",
+    "known_secrets": ["sample-secret"],
+    "redacted": "password=[REDACTED]; hello <script>alert(1)</script>"
+  },
+  "links": [
+    {"url": "https://example.invalid/docs", "allowed": true},
+    {"url": "http://example.invalid/docs", "allowed": true},
+    {"url": "javascript:alert(1)", "allowed": false},
+    {"url": "data:text/html,attack", "allowed": false},
+    {"url": "file:///etc/example", "allowed": false},
+    {"url": "//example.invalid/path", "allowed": false}
+  ]
+}

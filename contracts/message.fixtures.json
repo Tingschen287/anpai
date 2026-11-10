@@ -1,0 +1,4 @@
+{
+ "positive": [{"mid": "fixture", "thread": "fixture", "to": "fixture", "kind": "dispatch", "body_ref": {"path": "fixture/body.txt", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "from": "fixture", "trust": "owner", "hop": 0}],
+ "negative": [{"mid": "fixture", "thread": "fixture", "to": "fixture", "kind": "dispatch", "body_ref": {"path": "fixture/body.txt", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "from": "fixture", "trust": "owner", "hop": 9}, {"mid": "fixture", "thread": "fixture", "to": "fixture", "kind": "dispatch", "body_ref": {"path": "fixture/body.txt", "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, "from": "fixture", "trust": "admin", "hop": 0}]
+}
