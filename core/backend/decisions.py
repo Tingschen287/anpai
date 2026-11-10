@@ -1,0 +1,215 @@
+"""Decision handlers. The HTTP server authenticates bearer before dispatch."""
+import secrets
+from functools import wraps
+
+from core.api import APIError
+from core.identity import ProofError
+from core.store import StoreError
+
+
+_INTERNAL = '@anpai-decisions'
+_FOREVER = '9999-12-31T23:59:59Z'
+
+
+def _error(code):
+    return APIError({'INVALID_REQUEST': 400, 'FORBIDDEN': 403,
+                     'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404,
+                     'CONFLICT': 409, 'IDEMPOTENCY_CONFLICT': 409,
+                     'NOT_IMPLEMENTED': 501}.get(code, 500), code)
+
+
+def _handler(function):
+    @wraps(function)
+    def call(*args, **kwargs):
+        try:
+            return function(*args, **kwargs)
+        except ProofError as exc:
+            raise _error('HUMAN_PROOF_REQUIRED' if exc.code == 'FORBIDDEN' else exc.code) from None
+        except StoreError as exc:
+            raise _error(exc.code) from None
+    return call
+
+
+def _header(headers, name):
+    if hasattr(headers, 'get_all'):
+        values = headers.get_all(name, [])
+        if len(values) > 1:
+            raise _error('INVALID_REQUEST')
+        return values[0] if values else None
+    return next((value for key, value in headers.items() if key.lower() == name.lower()), None)
+
+
+def _caller(ctx, headers):
+    token = _header(headers, 'X-Anpai-Session')
+    if token is None:
+        if not getattr(ctx, 'local_principal', None):
+            raise _error('FORBIDDEN')
+        return {'principal': ctx.local_principal, 'session_id': None, 'bot_id': None}
+    resolver = getattr(ctx, 'authenticate_session', None)
+    identity = resolver(token) if resolver and token else None
+    if not isinstance(identity, dict) or identity.get('role') != 'owner' or not all(identity.get(k) for k in ('principal', 'session_id', 'bot_id')):
+        raise _error('FORBIDDEN')
+    session = ctx.store.get_session(identity['session_id'])
+    if session['bot_id'] != identity['bot_id']:
+        raise _error('FORBIDDEN')
+    if session['state'] in ('ended', 'unknown'):
+        raise _error('CONFLICT')
+    return identity
+
+
+def _internal(ctx, kind, key, request, operation):
+    return ctx.store.execute_idempotent(_INTERNAL, 'INTERNAL', '/decisions/' + kind,
+                                        key, request, operation, expires_at=_FOREVER)
+
+
+class _Missing(Exception):
+    pass
+
+
+def _read_internal(ctx, kind, key):
+    def absent():
+        raise _Missing()
+    try:
+        return _internal(ctx, kind, key, {}, absent)[1]
+    except _Missing:
+        return None
+
+
+def _input(body):
+    if not isinstance(body, dict) or not {'context', 'options', 'recommend'} <= body.keys() or body.keys() - {'context', 'options', 'recommend', 'action', 'action_approve_option'}:
+        raise _error('INVALID_REQUEST')
+    options = body['options']
+    if (not isinstance(body['context'], str) or not body['context'] or
+        not isinstance(options, list) or not options or
+        any(not isinstance(value, str) or not value for value in options) or
+        not isinstance(body['recommend'], str) or body['recommend'] not in options):
+        raise _error('INVALID_REQUEST')
+    action, approve = body.get('action'), body.get('action_approve_option')
+    if action is None:
+        if approve is not None:
+            raise _error('INVALID_REQUEST')
+    else:
+        if not isinstance(action, dict) or set(action) != {'target', 'action', 'arguments'}:
+            raise _error('INVALID_REQUEST')
+        target = action['target']
+        if (not isinstance(target, dict) or
+            not (target == {'kind': 'core'} or (set(target) == {'kind', 'plugin_id'} and target['kind'] == 'plugin' and isinstance(target['plugin_id'], str) and target['plugin_id'])) or
+            not isinstance(action['action'], str) or not action['action'] or
+            not isinstance(action['arguments'], dict) or approve not in options):
+            raise _error('INVALID_REQUEST')
+
+
+@_handler
+def post_decisions(ctx, path_params, query, body, headers):
+    caller = _caller(ctx, headers)
+    _input(body)
+    key = _header(headers, 'Idempotency-Key')
+    if not isinstance(key, str) or not key:
+        raise _error('INVALID_REQUEST')
+
+    def create():
+        decision_id = 'd-' + secrets.token_hex(16)
+        decision = ctx.store.create_decision(decision_id, body['context'], body['options'], body['recommend'],
+                                             action=body.get('action'), action_approve_option=body.get('action_approve_option'))
+        origin = {k: caller.get(k) for k in ('principal', 'session_id', 'bot_id')}
+        _internal(ctx, 'origin', decision_id, {}, lambda: (201, origin))
+        ctx.store.append_stream_event('decision.created', decision)
+        return 201, decision
+
+    return ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions', key, body, create)
+
+
+def _param(query, name, default):
+    value = query.get(name, default)
+    if isinstance(value, list):
+        if len(value) != 1:
+            raise _error('INVALID_REQUEST')
+        value = value[0]
+    return value
+
+
+@_handler
+def get_decisions(ctx, path_params, query, body, headers):
+    caller = _caller(ctx, headers)
+    try:
+        limit, after = int(_param(query, 'limit', 50)), int(_param(query, 'after', 0))
+    except (ValueError, TypeError):
+        raise _error('INVALID_REQUEST') from None
+    bot = _param(query, 'bot', None)
+    if not 1 <= limit <= 100 or after < 0 or (bot is not None and (not isinstance(bot, str) or not bot)):
+        raise _error('INVALID_REQUEST')
+    if caller['session_id'] and bot not in (None, caller['bot_id']):
+        raise _error('FORBIDDEN')
+    bot = caller['bot_id'] or bot
+    decisions = ctx.store.list_decisions()
+    selected = []
+    for index, item in enumerate(decisions, 1):
+        if index <= after:
+            continue
+        if bot:
+            origin = _read_internal(ctx, 'origin', item['id'])
+            if not origin or origin['bot_id'] != bot or (caller['session_id'] and origin['session_id'] != caller['session_id']):
+                continue
+        selected.append((index, item))
+        if len(selected) > limit:
+            break
+    return 200, {'items': [item for _, item in selected[:limit]],
+                 'next_after': selected[limit - 1][0] if len(selected) > limit else None}
+
+
+@_handler
+def post_decisions_id_answer(ctx, path_params, query, body, headers):
+    if _header(headers, 'X-Anpai-Session') is not None or _header(headers, 'Origin') is not None:
+        raise _error('HUMAN_PROOF_REQUIRED')
+    caller = _caller(ctx, headers)
+    if not isinstance(body, dict) or set(body) != {'answer', 'proof'} or any(not isinstance(body[k], str) or not body[k] for k in body):
+        raise _error('INVALID_REQUEST')
+    key, decision_id = _header(headers, 'Idempotency-Key'), path_params.get('id')
+    if not isinstance(key, str) or not key or not isinstance(decision_id, str) or not decision_id:
+        raise _error('INVALID_REQUEST')
+    authority = getattr(ctx, 'proof_authority', None)
+    if authority is None or caller['principal'] != authority.principal:
+        raise _error('HUMAN_PROOF_REQUIRED')
+
+    def answer():
+        decision = ctx.store.get_decision(decision_id)
+        if decision['state'] != 'open':
+            raise _error('CONFLICT')
+        if body['answer'] not in decision['options']:
+            raise _error('INVALID_REQUEST')
+
+        def apply():
+            updated = ctx.store.answer_decision(decision_id, body['answer'], authority.principal, 'mac_signed')
+            if decision['action'] is not None:
+                hook = getattr(ctx, 'record_decision_gate', None)
+                if not hook:
+                    raise _error('NOT_IMPLEMENTED')
+                kind = 'approval' if body['answer'] == decision['action_approve_option'] else 'denial'
+                hook(ctx.store, updated, kind)
+            origin = _read_internal(ctx, 'origin', decision_id)
+            if origin and origin['session_id']:
+                delivery = {'decision_id': decision_id, 'session_id': origin['session_id'], 'answer': body['answer']}
+                _internal(ctx, 'delivery', decision_id, {}, lambda: (201, delivery))
+            ctx.store.append_stream_event('decision.answered', updated)
+            return 201, updated
+
+        return authority.consume(body['proof'], caller['principal'], decision_id, body['answer'], apply)
+
+    return ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions/' + decision_id + '/answer', key, body, answer)
+
+
+@_handler
+def expire_decision(ctx, decision_id):
+    def expire():
+        return 200, ctx.store.expire_decision(decision_id)
+    return _internal(ctx, 'expire', decision_id, {}, expire)[1]
+
+
+def delivery_for_session(ctx, decision_id, session_id):
+    """Connector-facing lookup; no external side effects occur in the transaction."""
+    delivery = _read_internal(ctx, 'delivery', decision_id)
+    return delivery if delivery and delivery['session_id'] == session_id else None
+
+
+OPERATIONS = {'get_decisions': get_decisions, 'post_decisions': post_decisions,
+              'post_decisions_id_answer': post_decisions_id_answer}
