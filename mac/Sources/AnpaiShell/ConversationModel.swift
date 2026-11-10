@@ -17,11 +17,13 @@ final class ConversationModel {
     struct History: Identifiable, Equatable {
         let id: String, text: String
         let outgoing: Bool
+        var turnID: String? = nil
     }
     struct Turn: Identifiable, Equatable {
         let id: String, sessionID: String
         var chunks: [Int: String] = [:]
-        var details: [String] = []
+        var tools: [ToolActivity] = []
+        var toolEvents: [Int: AnpaiAPI.TurnEvent] = [:]
         var state = "running"
         var inputMID: String?
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
@@ -41,7 +43,8 @@ final class ConversationModel {
     private struct PendingInterrupt {
         let sessionID: String, turnID: String, lease: AnpaiAPI.LeaseHandle, key: String
     }
-    private let client: APIClient
+    let client: APIClient
+    let work: WorkModel
     private let proof: any HumanProofProviding
     private let mailbox = StreamMailbox()
     private var lease: AnpaiAPI.LeaseHandle?
@@ -52,6 +55,8 @@ final class ConversationModel {
     private var pendingInterrupt: PendingInterrupt?
     private var polling: Set<String> = []
     private var historyGeneration = 0
+    private var replayCursor: AnpaiAPI.Cursor?
+    private var replayedSessions: Set<String> = []
     var bots: [AnpaiAPI.Bot] = []
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
@@ -80,7 +85,9 @@ final class ConversationModel {
     var canSend: Bool {
         connection == "已连接" && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil && pendingSend == nil
     }
-    init(client: APIClient, proof: any HumanProofProviding) { self.client = client; self.proof = proof }
+    init(client: APIClient, proof: any HumanProofProviding) {
+        self.client = client; self.proof = proof; self.work = WorkModel(client: client)
+    }
     private func rejected(_ error: APIClientError) -> Bool {
         if case .remote(let status, _) = error { return (400..<500).contains(status) || status == 501 }
         return false
@@ -131,15 +138,22 @@ final class ConversationModel {
     func apply(_ update: APIStream.Update) {
         switch update {
         case .snapshot(let snapshot):
-            bots = snapshot.objects.bots.filter { $0.mode == "resident" }
+            if replayCursor?.epoch != snapshot.epoch {
+                for i in turns.indices { turns[i].tools = []; turns[i].toolEvents = [:] }
+            }
+            replayedSessions.removeAll()
+            replayCursor = .init(epoch: snapshot.epoch, seq: snapshot.high_watermark)
+            bots = snapshot.objects.bots
+            work.tasks = snapshot.objects.tasks
+            work.bots = bots
             sessions = snapshot.objects.sessions
             decisions = snapshot.objects.decisions
             if !bots.contains(where: { $0.id == selectedBotID }) { selectedBotID = bots.first?.id }
             if !sessions.contains(where: { $0.id == selectedSessionID && $0.bot_id == selectedBotID }) {
                 selectBot(selectedBotID)
             } else if let id = selectedSessionID { Task { await loadHistory(id) } }
-        case .event(let event):
-            switch event.payload {
+        case .event(let stream):
+            switch stream.payload {
             case .session(let session):
                 upsert(session)
                 if session.id == selectedSessionID, session.state == "unknown" { lease = nil }
@@ -153,11 +167,12 @@ final class ConversationModel {
                 poll(output.session_id, output.turn_id)
             case .turn(let event):
                 let i = turnIndex(event.turn_id, sessionID: event.session_id)
-                if event.kind == "tool_call" || event.kind == "tool_result",
-                   let data = try? JSONEncoder().encode(event.payload), let text = String(data: data, encoding: .utf8) {
-                    turns[i].details.append(text)
-                }
+                if event.kind == "tool_call" || event.kind == "tool_result" {
+                    recordTool(event, seq: stream.seq, index: i)
+                } else if event.kind == "error" { work.recordReason(event) }
                 poll(event.session_id, event.turn_id)
+            case .task(let task): work.update(task)
+            case .run(let run): work.update(run)
             case .decisionCreated(let decision), .decisionAnswered(let decision): upsert(decision)
             default: break
             }
@@ -166,6 +181,40 @@ final class ConversationModel {
     private func turnIndex(_ id: String, sessionID: String) -> Int {
         if let i = turns.firstIndex(where: { $0.id == id && $0.sessionID == sessionID }) { return i }
         turns.append(Turn(id: id, sessionID: sessionID)); return turns.count - 1
+    }
+    private func recordTool(_ event: AnpaiAPI.TurnEvent, seq: Int, index: Int) {
+        turns[index].toolEvents[seq] = event
+        var tools: [ToolActivity] = []
+        for key in turns[index].toolEvents.keys.sorted() {
+            if let item = turns[index].toolEvents[key] { ToolActivity.record(item, in: &tools) }
+        }
+        turns[index].tools = tools
+    }
+    func restoreTools(_ session: String, cursor high: AnpaiAPI.Cursor) async {
+        let key = high.epoch + ":" + session
+        guard replayedSessions.insert(key).inserted else { return }
+        do {
+            var cursor = AnpaiAPI.Cursor(epoch: high.epoch, seq: 0)
+            while cursor.seq < high.seq {
+                let page = try await client.events(after: cursor, limit: 100)
+                guard selectedSessionID == session, replayCursor == nil || replayCursor?.epoch == high.epoch else {
+                    replayedSessions.remove(key); return
+                }
+                guard !page.items.isEmpty else { break }
+                for item in page.items where item.seq <= high.seq {
+                    if case .turn(let event) = item.payload, event.session_id == session,
+                       ["tool_call", "tool_result"].contains(event.kind),
+                       history.contains(where: { $0.turnID == event.turn_id }) {
+                        let exists = turns.contains { $0.id == event.turn_id && $0.sessionID == session }
+                        let index = turnIndex(event.turn_id, sessionID: session)
+                        if !exists { turns[index].state = "history" }
+                        recordTool(event, seq: item.seq, index: index)
+                    }
+                    cursor.seq = item.seq
+                }
+                guard let next = page.next_after, next == cursor.seq else { break }
+            }
+        } catch { replayedSessions.remove(key) }
     }
     private func upsert(_ session: AnpaiAPI.Session) {
         if let i = sessions.firstIndex(where: { $0.id == session.id }) { sessions[i] = session } else { sessions.append(session) }
@@ -183,6 +232,7 @@ final class ConversationModel {
         if let id { Task { await loadHistory(id); await checkLease(id) } }
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
+        if history.contains(where: { !$0.outgoing && $0.turnID == turn.id }) { return true }
         guard !["running", "cancel_pending"].contains(turn.state), !turn.text.isEmpty,
               let mid = turn.inputMID, let start = history.firstIndex(where: { $0.id == mid }) else { return false }
         let replies = history.dropFirst(start + 1).prefix { !$0.outgoing }.map(\.text).joined()
@@ -221,10 +271,20 @@ final class ConversationModel {
             for record in records {
                 let content = try await client.get(["v1", "content", record.message.body_ref.sha256], as: AnpaiAPI.Content.self)
                 let bot = sessions.first { $0.id == id }?.bot_id
-                rows.append(History(id: record.message.mid, text: content.text, outgoing: record.message.to == bot))
+                rows.append(History(id: record.message.mid, text: content.text,
+                                    outgoing: record.message.to == bot, turnID: record.turn_id))
             }
-            if selectedSessionID == id && generation == historyGeneration { history = rows }
+            if selectedSessionID == id && generation == historyGeneration {
+                history = rows
+                if let cursor = replayCursor { await restoreTools(id, cursor: cursor) }
+            }
         } catch { if selectedSessionID == id && generation == historyGeneration { message = "对话历史读取失败" } }
+    }
+    func savedBot(_ bot: AnpaiAPI.Bot) {
+        if let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index] = bot }
+        else { bots.append(bot) }
+        work.bots = bots
+        selectBot(bot.id)
     }
     func checkLease(_ id: String) async {
         do {

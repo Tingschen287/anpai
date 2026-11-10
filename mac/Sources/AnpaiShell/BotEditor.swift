@@ -1,0 +1,150 @@
+import Foundation
+import Observation
+import SwiftUI
+
+enum WorkspacePath {
+    static func relative(_ text: String, workspace: URL = root()) -> String? {
+        let raw = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty, !raw.contains("\\") else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let expanded = raw == "~" ? home.path : (raw.hasPrefix("~/") ? home.appendingPathComponent(String(raw.dropFirst(2))).path : raw)
+        let root = workspace.standardizedFileURL.path
+        let path: String
+        if expanded.hasPrefix("/") {
+            let full = URL(fileURLWithPath: expanded).standardizedFileURL.path
+            guard full == root || full.hasPrefix(root + "/") else { return nil }
+            path = full == root ? "." : String(full.dropFirst(root.count + 1))
+        } else { path = expanded }
+        guard !path.split(separator: "/", omittingEmptySubsequences: false).contains("..") else { return nil }
+        return path
+    }
+    static func root() -> URL {
+        let value = ProcessInfo.processInfo.environment["ANPAI_WORKSPACE"]
+        return value.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+    }
+    static func display(_ path: String, workspace: URL = root()) -> String {
+        if path.hasPrefix("/") || path.hasPrefix("~") { return path }
+        let url = workspace.appendingPathComponent(path).standardizedFileURL
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        if url.path == home { return "~" }
+        if url.path.hasPrefix(home + "/") { return "~/" + url.path.dropFirst(home.count + 1) }
+        return url.path
+    }
+}
+
+@MainActor @Observable
+final class BotEditorModel {
+    struct ExecutorRow: Identifiable {
+        var id = UUID()
+        var cli: String
+        var model: String
+        var effort: String
+    }
+    private struct Pending {
+        let input: AnpaiAPI.BotInput, key: String, botID: String?, version: Int?
+    }
+    let client: APIClient
+    let original: AnpaiAPI.Bot?
+    var name: String
+    var role: String
+    var studio: String
+    var brief: String
+    var executors: [ExecutorRow]
+    var error: String?
+    var busy = false
+    private var pending: Pending?
+    var retryAvailable: Bool { pending != nil }
+
+    init(client: APIClient, bot: AnpaiAPI.Bot?) {
+        self.client = client; original = bot
+        name = bot?.name ?? ""; role = bot?.type ?? "lead"
+        studio = bot.map { WorkspacePath.display($0.studio) } ?? "~/ai"
+        brief = bot?.brief ?? ""
+        executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort) }
+            ?? [ExecutorRow(cli: "claude-code", model: "sonnet", effort: "high")]
+    }
+    func save() async -> AnpaiAPI.Bot? {
+        guard !busy else { return nil }
+        busy = true; defer { busy = false }
+        if pending == nil {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedBrief = brief.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let directory = WorkspacePath.relative(studio), !trimmedName.isEmpty, !trimmedBrief.isEmpty,
+                  !executors.isEmpty, executors.allSatisfy({ !$0.cli.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.effort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                error = "请填写名称、说明、工作目录和执行者；目录须在服务工作区内"; return nil
+            }
+            let values = executors.map { AnpaiAPI.Executor(cli: $0.cli.trimmingCharacters(in: .whitespacesAndNewlines), model: $0.model.trimmingCharacters(in: .whitespacesAndNewlines), effort: $0.effort.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let input = AnpaiAPI.BotInput(name: trimmedName, avatar: original?.avatar ?? "circle", type: role,
+                                         mode: original?.mode ?? (role == "lead" ? "resident" : "oneshot"), executors: values,
+                                         studio: directory, brief: trimmedBrief,
+                                         listen: original?.listen ?? .init(version: 1, rules: []), trust: original?.trust ?? "owner")
+            pending = Pending(input: input, key: UUID().uuidString, botID: original?.id, version: original?.version)
+        }
+        guard let request = pending else { return nil }
+        do {
+            let bot = try await client.write(request.botID.map { ["v1", "bots", $0] } ?? ["v1", "bots"],
+                method: request.botID == nil ? .post : .put, body: request.input, key: request.key,
+                version: request.version, as: AnpaiAPI.Bot.self)
+            pending = nil; error = nil; return bot
+        } catch let failure as APIClientError {
+            if case .remote(let status, let code) = failure, (400..<500).contains(status) || status == 501 {
+                pending = nil; error = status == 409 ? "版本冲突，请关闭后重新打开" : "保存失败 · \(DisplayText.clean(code))"
+            } else { error = "保存结果未知，请重试原请求" }
+        } catch { self.error = "保存结果未知，请重试原请求" }
+        return nil
+    }
+}
+
+struct BotEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var editor: BotEditorModel
+    let onSave: (AnpaiAPI.Bot) -> Void
+    init(client: APIClient, bot: AnpaiAPI.Bot?, onSave: @escaping (AnpaiAPI.Bot) -> Void) {
+        _editor = State(initialValue: BotEditorModel(client: client, bot: bot)); self.onSave = onSave
+    }
+    var body: some View {
+        @Bindable var editor = editor
+        VStack(alignment: .leading, spacing: Space.m) {
+            Text(editor.original == nil ? "新建 bot" : "修改 bot · v\(editor.original!.version)").font(.headline)
+            Form {
+                TextField("名称", text: $editor.name)
+                Picker("类型", selection: $editor.role) {
+                    Text("主管").tag("lead"); Text("执行").tag("worker"); Text("验收").tag("reviewer")
+                    if !["lead", "worker", "reviewer"].contains(editor.role) { Text(DisplayText.clean(editor.role)).tag(editor.role) }
+                }
+                TextField("工作目录", text: $editor.studio)
+                TextField("说明", text: $editor.brief, axis: .vertical).lineLimit(3...6)
+                Section("执行者顺序") {
+                    ForEach($editor.executors) { $row in
+                        HStack {
+                            TextField("执行者", text: $row.cli).frame(minWidth: 100)
+                            TextField("模型", text: $row.model).frame(minWidth: 100)
+                            TextField("思考程度", text: $row.effort).frame(width: 80)
+                            if let i = editor.executors.firstIndex(where: { $0.id == row.id }) {
+                                Button { editor.executors.swapAt(i, i - 1) } label: { Image(systemName: "arrow.up") }.disabled(i == 0)
+                                Button { editor.executors.swapAt(i, i + 1) } label: { Image(systemName: "arrow.down") }.disabled(i == editor.executors.count - 1)
+                                Button { editor.executors.remove(at: i) } label: { Image(systemName: "minus.circle") }.disabled(editor.executors.count == 1)
+                            }
+                        }
+                    }
+                    Button { editor.executors.append(.init(cli: "", model: "", effort: "high")) } label: { Label("添加执行者", systemImage: "plus") }
+                }
+            }.disabled(editor.busy || editor.retryAvailable)
+            if let error = editor.error { Text(error).foregroundStyle(.red).font(.caption) }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }.disabled(editor.busy || editor.retryAvailable)
+                Button(editor.retryAvailable ? "重试原请求" : "保存") {
+                    Task { if let bot = await editor.save() { onSave(bot); dismiss() } }
+                }.disabled(editor.busy).keyboardShortcut(.defaultAction)
+            }
+        }.padding(Space.l).frame(minWidth: 600, minHeight: 420)
+            .onChange(of: editor.role) { old, new in
+                guard editor.original == nil else { return }
+                if old == "lead" && editor.studio == "~/ai" { editor.studio = "" }
+                if new == "lead" && editor.studio.isEmpty { editor.studio = "~/ai" }
+            }
+            .interactiveDismissDisabled(editor.busy || editor.retryAvailable)
+    }
+}

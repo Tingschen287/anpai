@@ -31,16 +31,22 @@ public struct RailView: View {
                 .frame(height: Metrics.header)
             VStack(spacing: Space.xxs) {
                 RailIconButton("bubble.left.and.bubble.right", help: "对话",
-                               selected: state.route.section == .conversation && !state.showsBoard) {
+                               selected: state.route.section == .conversation && !state.showsBoard && !state.showsWork) {
                     state.select(section: .conversation)
                     state.showsBoard = false
+                    state.showsWork = false
                 }
                 .accessibilityIdentifier("section-conversation")
-                RailIconButton("person.2", help: "员工", selected: state.route.section == .staff && !state.showsBoard) {
+                RailIconButton("person.2", help: "员工", selected: state.route.section == .staff && !state.showsBoard && !state.showsWork) {
                     state.select(section: .staff)
                     state.showsBoard = false
+                    state.showsWork = false
                 }
                 .accessibilityIdentifier("section-staff")
+                RailIconButton("checklist", help: "活与看板", selected: state.showsWork && !state.showsBoard) {
+                    state.showsWork = true
+                    state.showsBoard = false
+                }
             }
             Spacer(minLength: Space.xs)
             VStack(spacing: Space.xxs) {

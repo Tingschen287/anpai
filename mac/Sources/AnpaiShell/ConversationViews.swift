@@ -22,10 +22,31 @@ enum DisplayText {
         guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
         for match in detector.matches(in: value, range: NSRange(value.startIndex..., in: value)) {
             guard let url = match.url, safeLink(url), let range = Range(match.range, in: value),
+                  value[range].lowercased().hasPrefix("https" + "://"), isBare(range, in: value),
                   let attributedRange = Range(range, in: result) else { continue }
             result[attributedRange].link = url
         }
         return result
+    }
+    private static func isBare(_ range: Range<String.Index>, in text: String) -> Bool {
+        var insideTag = false, quote: Character?
+        let prefix = text[..<range.lowerBound]
+        for index in prefix.indices {
+            let char = prefix[index]
+            if insideTag {
+                if char == quote { quote = nil }
+                else if quote == nil && (char == "\"" || char == "'") { quote = char }
+                else if quote == nil && char == ">" { insideTag = false }
+            } else if char == "<" {
+                let next = prefix.index(after: index)
+                if next < prefix.endIndex, prefix[next].isLetter || (next < prefix.endIndex && "/!?".contains(prefix[next])) {
+                    insideTag = true
+                }
+            }
+        }
+        if insideTag { return false }
+        if prefix.hasSuffix("](") || prefix.hasSuffix("=\"") || prefix.hasSuffix("='") { return false }
+        return true
     }
 }
 
@@ -44,13 +65,18 @@ struct ConversationList: View {
     let state: ShellState
     let model: ConversationModel
     @Binding var decisionsShown: Bool
+    @State private var adding = false
+    @State private var search = ""
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let dark = scheme == .dark
         let colors = preferences.accent.colors(dark: dark)
         VStack(alignment: .leading, spacing: 0) {
-            Color.clear.frame(height: Metrics.header)
-            VStack(spacing: Space.xxs) {
+            HStack {
+                TextField("搜索 bot", text: $search).textFieldStyle(.plain)
+                SmallIconButton("plus", help: "添加 bot") { adding = true }
+            }.frame(height: Metrics.header).padding(.horizontal, Space.xs)
+            ScrollView { VStack(spacing: Space.xxs) {
                 if model.bots.isEmpty {
                     Button { decisionsShown = false; state.select(leadID: "main") } label: {
                         ListRow(title: store.snapshot?.project.displayName ?? "安排", selected: !decisionsShown) {
@@ -58,7 +84,7 @@ struct ConversationList: View {
                         }
                     }.buttonStyle(.plain).accessibilityIdentifier("lead-main")
                 } else {
-                    ForEach(model.bots, id: \.id) { bot in
+                    ForEach(model.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }, id: \.id) { bot in
                         Button {
                             decisionsShown = false; state.select(leadID: bot.id); model.selectBot(bot.id)
                         } label: {
@@ -76,19 +102,21 @@ struct ConversationList: View {
                         }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                     }
                 }.buttonStyle(.plain).accessibilityIdentifier("decisions")
-            }
+            }}
             Spacer()
         }
         .padding(.horizontal, Space.xs)
         .frame(maxHeight: .infinity)
         .background(ShellPalette.sidebar(dark))
         .overlay(alignment: .trailing) { Hairline(vertical: true) }
+        .sheet(isPresented: $adding) { BotEditor(client: model.client, bot: nil) { model.savedBot($0); decisionsShown = false } }
     }
 }
 
 struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
+    @State private var editing = false
     @Environment(\.colorScheme) private var scheme
     private func status(_ state: String) -> String {
         switch state {
@@ -111,11 +139,14 @@ struct ConversationView: View {
                 Text(model.connection).foregroundStyle(model.connection == "已连接" ? Color.secondary : Color.red)
                 if let session = model.selectedSession { Text("· \(status(session.state))") }
                 Spacer()
+                if model.selectedBot != nil {
+                    SmallIconButton("slider.horizontal.3", help: "修改 bot") { editing = true }
+                }
                 let sessions = model.sessions.filter { $0.bot_id == model.selectedBotID }.sorted { $0.started_at > $1.started_at }
                 if sessions.count > 1 {
                     Picker("会话", selection: Binding(get: { model.selectedSessionID ?? "" }, set: { model.selectSession($0) })) {
                         ForEach(sessions, id: \.id) { session in
-                            Text("\(DisplayText.clean(session.started_at)) · \(status(session.state))").tag(session.id)
+                            Text("\(SessionDate.label(session.started_at)) · \(status(session.state))").tag(session.id)
                         }
                     }.labelsHidden().frame(maxWidth: 210)
                 }
@@ -135,21 +166,32 @@ struct ConversationView: View {
               ScrollViewReader { proxy in
                ScrollView {
                 VStack(alignment: .leading, spacing: Space.m) {
-                    ForEach(model.history) { row in
+                    ForEach(model.timeline) { item in
+                      switch item {
+                      case .message(let row):
                         HStack {
                             if row.outgoing { Spacer(minLength: 60) }
                             PlainExternalText(value: row.text).padding(Space.s).frame(maxWidth: geometry.size.width * 0.78, alignment: .leading)
                                 .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             if !row.outgoing { Spacer(minLength: 60) }
                         }
-                    }
-                    ForEach(model.currentTurns) { turn in
+                      case .turn(let turn):
                         let persisted = model.outputIsInHistory(turn)
                         if !turn.text.isEmpty && !persisted { PlainExternalText(value: turn.text).padding(Space.s) }
-                        ForEach(Array(turn.details.enumerated()), id: \.offset) { _, detail in
-                            PlainExternalText(value: detail).font(.system(size: 12, design: .monospaced)).foregroundStyle(.secondary)
+                        ForEach(turn.tools) { tool in
+                            DisclosureGroup {
+                                if !tool.call.isEmpty { PlainExternalText(value: tool.call) }
+                                if !tool.result.isEmpty { PlainExternalText(value: tool.result) }
+                            } label: {
+                                HStack {
+                                    Text(DisplayText.clean(tool.title)).lineLimit(1)
+                                    if tool.outcome == "完成" { Image(systemName: "checkmark") }
+                                    else if tool.outcome == "失败" { Image(systemName: "xmark") }
+                                }
+                            }.font(.system(size: 12)).foregroundStyle(.secondary)
                         }
-                        if turn.state != "succeeded" { Text(status(turn.state)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                        if turn.state != "succeeded" && turn.state != "history" { Text(status(turn.state)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                      }
                     }
                     Color.clear.frame(height: 1).id("conversation-bottom")
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
@@ -183,6 +225,9 @@ struct ConversationView: View {
         }
         .confirmationDialog("确认续接这个会话？", isPresented: $confirmResume) {
             Button("确认续接") { Task { await model.resume() } }
+        }
+        .sheet(isPresented: $editing) {
+            if let bot = model.selectedBot { BotEditor(client: model.client, bot: bot) { model.savedBot($0) } }
         }
     }
 }

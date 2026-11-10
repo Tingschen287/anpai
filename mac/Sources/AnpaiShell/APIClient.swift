@@ -118,7 +118,9 @@ public struct APIClient: Sendable {
         guard !key.isEmpty, !key.contains("\r"), !key.contains("\n"),
               method == .post || (version ?? 0) > 0 else { throw APIClientError.invalidRequest }
         var r = try request(path); r.httpMethod = method.rawValue
-        r.httpBody = try JSONEncoder().encode(body)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        r.httpBody = try encoder.encode(body)
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
         r.setValue(key, forHTTPHeaderField: "Idempotency-Key")
         if let version { r.setValue("\"\(version)\"", forHTTPHeaderField: "If-Match") }
