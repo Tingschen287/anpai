@@ -53,7 +53,8 @@ class DriverChecks(unittest.TestCase):
     def test_explicit_fake_and_control_without_real_calls(self):
         self.driver.launch()
         status = self.driver.request('GET', '/v1/status')
-        self.assertTrue(status['test_mode'])
+        self.assertNotIn('test_mode', status)  # public status stays on the contract
+        self.assertTrue(self.driver.control('test_status')['test_mode'])
         self.assertIn('fake', [c['id'] for c in status['connectors']])
         self.assertTrue(self.driver.control('fault', scenario='pause_at_message_saved')['test_mode'])
         self.assertEqual(self.driver.control('fault', scenario='clear')['paused'], False)
