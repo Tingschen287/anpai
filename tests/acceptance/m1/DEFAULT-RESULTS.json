@@ -1,0 +1,128 @@
+{
+  "real": false,
+  "tests_run": 20,
+  "results": {
+    "01": {
+      "status": "PASS",
+      "reasons": []
+    },
+    "02": {
+      "status": "PASS",
+      "reasons": []
+    },
+    "03": {
+      "status": "SKIP",
+      "reasons": [
+        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
+      ]
+    },
+    "04": {
+      "status": "SKIP",
+      "reasons": [
+        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
+      ]
+    },
+    "05": {
+      "status": "SKIP",
+      "reasons": [
+        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
+      ]
+    },
+    "06": {
+      "status": "FAIL",
+      "reasons": [
+        "'failed' != 'succeeded'\n- failed\n+ succeeded\n : 产品缺陷: 测试连接器 fake 未启用或未正常完成"
+      ]
+    },
+    "07": {
+      "status": "FAIL",
+      "reasons": [
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_message_saved",
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_output_published",
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_decision_saved"
+      ]
+    },
+    "08": {
+      "status": "SKIP",
+      "reasons": [
+        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
+      ]
+    },
+    "09": {
+      "status": "SKIP",
+      "reasons": [
+        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
+      ]
+    },
+    "10": {
+      "status": "SKIP",
+      "reasons": [
+        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
+      ]
+    },
+    "11": {
+      "status": "FAIL",
+      "reasons": [
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/lease_expiry_still_writing"
+      ]
+    },
+    "12": {
+      "status": "FAIL",
+      "reasons": [
+        "session_identity: 产品缺陷: 未启动连接器子进程，缺少导出已签发 ANPAI_SESSION 的测试适配器"
+      ]
+    },
+    "13": {
+      "status": "FAIL",
+      "reasons": [
+        "proof: 环境: 需要签名 App/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
+      ]
+    },
+    "14": {
+      "status": "FAIL",
+      "reasons": [
+        "session_identity: 产品缺陷: 未启动连接器子进程，缺少导出已签发 ANPAI_SESSION 的测试适配器"
+      ]
+    },
+    "15": {
+      "status": "FAIL",
+      "reasons": [
+        "'failed' != 'succeeded'\n- failed\n+ succeeded\n : 产品缺陷: fake 未正常完成"
+      ]
+    },
+    "16": {
+      "status": "FAIL",
+      "reasons": [
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/tool_result_text"
+      ]
+    },
+    "17": {
+      "status": "FAIL",
+      "reasons": [
+        "foreign_content_ref: 产品缺陷: 服务缺少测试配置/适配器: foreign_content_ref/"
+      ]
+    },
+    "18": {
+      "status": "PASS",
+      "reasons": []
+    },
+    "19": {
+      "status": "FAIL",
+      "reasons": [
+        "'darwin' not found in ('linux', 'win32') : 须在 Linux/Windows 经测试隧道跑；Mac 回环不算跨平台证据"
+      ]
+    },
+    "20": {
+      "status": "FAIL",
+      "reasons": [
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/claude_missing",
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/claude_logged_out",
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/model_unreachable",
+        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/service_unreachable"
+      ]
+    }
+  },
+  "prior_calls": 0,
+  "real_calls": 0,
+  "calls": []
+}

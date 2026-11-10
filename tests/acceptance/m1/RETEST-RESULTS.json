@@ -1,0 +1,207 @@
+{
+  "real": true,
+  "tests_run": 2,
+  "results": {
+    "03": {
+      "status": "FAIL",
+      "reasons": [
+        "'中文\\n第二行🙂' not found in '中文\\n🙂 fff98d64bf20459ea6dd283a879d4cb2'"
+      ]
+    },
+    "09": {
+      "status": "FAIL",
+      "reasons": [
+        "wait_recovery_cycle: 产品缺陷: 没有可观测的周期恢复时钟；当前仅启动时恢复，不能用 sleep 冒充两个周期"
+      ]
+    }
+  },
+  "prior_calls": 7,
+  "real_calls": 9,
+  "calls": [
+    {
+      "event": "start",
+      "call_id": "1794283251239815000",
+      "point": "03",
+      "session_id": "c763e8e7-8c34-40ee-97d1-73750f197fdc",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283251239815000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283251239815000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "exit",
+      "call_id": "1794283251239815000",
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call_id": "1794283259885706000",
+      "point": "04",
+      "session_id": "3993e0e8-cc57-4be4-bc04-8e4fe8889ad4",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283259885706000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283259885706000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283259885706000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283259885706000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "exit",
+      "call_id": "1794283259885706000",
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call_id": "1794283270971923000",
+      "point": "05",
+      "session_id": "6462caa1-6d27-48b5-be32-5438d297705b",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283270971923000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283270971923000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283270971923000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "start",
+      "call_id": "1794283281993630000",
+      "point": "08",
+      "session_id": "554a4501-4577-4114-868f-e8724ac2c3fa",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283281993630000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283281993630000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "exit",
+      "call_id": "1794283281993630000",
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call_id": "1794283294403854000",
+      "point": "09",
+      "session_id": "16734891-6969-46ab-aced-a8055a2cafcc",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283294403854000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283294403854000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "start",
+      "call_id": "1794283391176038000",
+      "point": "10",
+      "session_id": "7f4d497b-f1ee-47f6-827b-d2bfe73b418b",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283391176038000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283391176038000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "exit",
+      "call_id": "1794283391176038000",
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call_id": "1794283397883077000",
+      "point": "10",
+      "session_id": "7f4d497b-f1ee-47f6-827b-d2bfe73b418b",
+      "model": "sonnet"
+    },
+    {
+      "event": "start",
+      "call_id": "1794283526393478000",
+      "point": "03",
+      "session_id": "201d5c5e-5388-4858-babe-0ce1c39d83e6",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283526393478000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283526393478000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "exit",
+      "call_id": "1794283526393478000",
+      "returncode": 0,
+      "stream_sha256": "9a6713809a4c7e256861ce6e29589a851a16c7b0ddbf00a654edf95e046e1f42",
+      "snapshot_sha256": "9a6713809a4c7e256861ce6e29589a851a16c7b0ddbf00a654edf95e046e1f42"
+    },
+    {
+      "event": "start",
+      "call_id": "1794283536770955000",
+      "point": "09",
+      "session_id": "d62c70b3-8219-402c-9290-8cf54f4aacbf",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283536770955000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794283536770955000",
+      "observed_model": "claude-sonnet-5-5"
+    }
+  ]
+}

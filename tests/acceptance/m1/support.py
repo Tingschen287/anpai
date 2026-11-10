@@ -18,11 +18,14 @@ import unittest
 from urllib.parse import urlsplit
 import uuid
 
+from driver import configure, REAL_POINTS
+
 ROOT = Path(__file__).resolve().parents[3]
 API = json.loads((ROOT / 'contracts/openapi.json').read_text())
 WS_SCHEMA = json.loads((ROOT / 'contracts/ws.schema.json').read_text())
 REAL = os.getenv('ANPAI_M1_REAL_CLAUDE') == '1'
 MOCK = os.getenv('ANPAI_M1_MOCK') == '1'
+_call_tmp = tempfile.TemporaryDirectory(prefix='m1-call-budget-')
 
 
 def uid():
@@ -168,6 +171,7 @@ class Stream:
                 return value
 
     def until(self, kind, predicate=lambda e: True):
+        self.case.stage = 'WS 等待 ' + kind
         deadline = time.monotonic() + self.case.timeout
         events = []
         while time.monotonic() < deadline:
@@ -191,8 +195,17 @@ class Case(unittest.TestCase):
 
     def setUp(self):
         self.stage = '测试配置'
+        self.real_case = REAL and self._testMethodName.split('_')[1] in REAL_POINTS
         try:
             self.cfg = json.loads(Path(os.environ['ANPAI_M1_CONFIG']).read_text()) if os.getenv('ANPAI_M1_CONFIG') else {}
+            if not self.cfg and not MOCK:
+                tmp = tempfile.TemporaryDirectory(prefix='m1-', dir='/private/tmp' if sys.platform == 'darwin' else None)
+                self.addCleanup(tmp.cleanup)
+                self.cfg = configure(Path(tmp.name), self._testMethodName.split('_')[1],
+                                     os.getenv('ANPAI_M1_CALLS', str(Path(_call_tmp.name) / 'calls.jsonl')))
+                self.addCleanup(lambda: self.control('cleanup'))
+                self.timeout = self.cfg['timeout']
+                self.control('launch_service')
             self.timeout = float(self.cfg.get('timeout', 1 if MOCK else 60))
             self.base = self.cfg.get('base_url', 'http://127.0.0.1:18761')
             self.token = Path(self.cfg['token_file']).read_text().strip() if self.cfg.get('token_file') else 'fixture-only'
@@ -270,10 +283,13 @@ class Case(unittest.TestCase):
         command = self.cfg.get('control_argv')
         assert command, '缺少 control_argv：产品测试适配器尚未提供'
         p = subprocess.run(command, input=json.dumps({'operation': operation, **values}), text=True, capture_output=True, timeout=self.timeout)
-        assert p.returncode == 0, f'{operation}: 控制命令退出 {p.returncode}'
+        value = json.loads(p.stdout)
+        assert p.returncode == 0, f'{operation}: ' + value.get('error', f'控制命令退出 {p.returncode}')
+        if operation in ('launch_app', 'launch_service', 'restart_service') and self.cfg.get('token_file'):
+            self.token = Path(self.cfg['token_file']).read_text().strip()
         if operation == 'fault' and values.get('scenario') != 'clear':
             self.addCleanup(lambda: self.control('fault', scenario='clear'))
-        return json.loads(p.stdout)
+        return value
 
     def cli(self, verb, body=None, key=None, success=True):
         self.stage = 'anpai ' + verb
@@ -298,7 +314,8 @@ class Case(unittest.TestCase):
 
     def bot(self):
         data = {'name': 'm1-' + uid(), 'avatar': 'M1', 'type': 'acceptance', 'mode': 'resident',
-                'executors': [self.cfg.get('executor' if REAL else 'test_executor', {'cli': 'claude-code' if REAL else 'fake', 'model': 'claude-haiku-4-5' if REAL else 'fixture', 'effort': 'low'})],
+                'executors': [({'cli': 'claude-code', 'model': 'sonnet', 'effort': 'low'} if self.real_case else
+                               self.cfg.get('test_executor', {'cli': 'fake', 'model': 'fixture', 'effort': 'low'}))],
                 'studio': self.cfg.get('studio', 'm1'), 'brief': self.cfg.get('brief', 'm1/brief.md'),
                 'listen': {'version': 1, 'rules': []}, 'trust': 'owner'}
         return self.http('POST', '/v1/bots', data, 201), data

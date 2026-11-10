@@ -10,7 +10,7 @@ import unittest
 
 from support import Case, REAL, ROOT, acceptance, uid
 
-real = unittest.skipUnless(REAL, 'SKIP: 需要真实 Claude；设置 ANPAI_M1_REAL_CLAUDE=1（消耗额度），并配置签名 App/隔离测试驱动')
+real = unittest.skipUnless(REAL, 'SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner')
 
 
 class M1Acceptance(Case):
@@ -50,7 +50,9 @@ class M1Acceptance(Case):
         s = self.session()
         lease, marker = self.lease(s), uid()
         ws = self.stream()
-        receipt = self.send(s, lease, '记住标记 ' + marker + '。逐字回复：中文\n第二行🙂 ' + marker)
+        target = '中文\n第二行🙂 ' + marker
+        receipt = self.send(s, lease, '记住标记 ' + marker + '。严格逐字输出以下 JSON 字符串解码后的内容，不要解释：'
+                            + json.dumps(target, ensure_ascii=False))
         events = ws.until('session.turn_event', lambda e: e['data']['turn_id'] == receipt['turn']['id'] and e['data']['kind'] in ('done', 'error'))
         self.assertEqual(self.done(s, receipt)['state'], 'succeeded')
         outputs = [e['data'] for e in events if e['type'] == 'session.output' and e['data']['turn_id'] == receipt['turn']['id']]
@@ -111,7 +113,8 @@ class M1Acceptance(Case):
         s = self.session()
         lease = self.lease(s)
         for _ in range(2):
-            self.done(s, self.send(s, lease, '持久化 ' + uid()))
+            self.assertEqual(self.done(s, self.send(s, lease, '持久化 ' + uid()))['state'], 'succeeded',
+                             '产品缺陷: 测试连接器 fake 未启用或未正常完成')
         pending, answered = self.decision(), self.decision()
         answered, _ = self.answer(answered)
         before = self.history(s)
@@ -171,7 +174,7 @@ class M1Acceptance(Case):
     def test_09_connector_crash_is_unknown_without_replay(self):
         s = self.session()
         d, ws = self.decision(), self.stream()
-        self.send(s, self.lease(s), '持续输出，不要停止。')
+        self.send(s, self.lease(s), '持续逐行输出至少 10000 行中文和编号，不要提前停止，直到收到打断。')
         ws.until('session.output', lambda e: e['data']['session_id'] == s['id'])
         before, history = self.observe(s), self.history(s)
         self.control('crash_connector', session_id=s['id'])
@@ -315,7 +318,7 @@ class M1Acceptance(Case):
         d2 = self.decision()
         s = self.session()
         offline = self.send(s, self.lease(s), '补拉 ' + uid())
-        self.done(s, offline)
+        self.assertEqual(self.done(s, offline)['state'], 'succeeded', '产品缺陷: fake 未正常完成')
         after, events = seen[-1]['seq'], []
         for _ in range(500):
             page = self.http('GET', f'/v1/stream/events?epoch={snap["epoch"]}&after={after}&limit=1')
@@ -400,10 +403,12 @@ class M1Acceptance(Case):
                 with self.subTest(headers=list(headers)):
                     self.stream(snap, headers=headers, expected=(401, 403))
             self.stream(snap, headers={'Authorization': None}, query='&token=' + self.token, expected=(401, 403))
-            self.http('POST', '/v1/auth/browser', expected=200)
+            self.http('POST', '/v1/auth/browser', expected=403)
+            self.http('POST', '/v1/auth/browser', expected=200, headers={'Origin': self.base})
             cookie = self.response_headers['set-cookie'].split(';')[0]
             self.http('GET', '/v1/status', expected=401, headers={'Authorization': '', 'Cookie': cookie})
-            self.stream(snap, headers={'Authorization': None, 'Cookie': cookie})
+            self.stream(snap, headers={'Authorization': None, 'Cookie': cookie}, expected=401)
+            self.stream(snap, headers={'Authorization': None, 'Cookie': cookie, 'Origin': self.base})
             self.stream(snap)
         with self.subTest(surface='OS'):
             self.assertIn('token_file', self.cfg, '缺少实际服务的 token_file')
