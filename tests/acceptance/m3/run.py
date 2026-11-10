@@ -72,6 +72,7 @@ def main():
     counts = {s: sum(x['status'] == s for x in results.values()) for s in rank}
     payload = {'tests_run': outcome.testsRun, 'counts': counts, 'results': dict(sorted(results.items())),
                'window_parts': {'12': {'status': 'SKIP', 'reason': '与 19/20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md'}}}
+    payload['stream_evidence'] = getattr(test_m3.M3Acceptance, 'stream_evidence', {})
     payload['quota_evidence'] = getattr(test_m3.M3Acceptance, 'quota_evidence', [])
     payload['recovery_evidence'] = getattr(test_m3.M3Acceptance, 'recovery_evidence', [])
     for point, item in sorted(results.items()):

@@ -13,6 +13,7 @@ import signal
 import shutil
 import subprocess
 import sys
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 M1 = HERE.parent / 'm1'
@@ -66,7 +67,17 @@ class Driver(m1.Driver):
             for key in list(os.environ):
                 if key not in allowed:
                     os.environ.pop(key, None)
-            return super().launch()
+            popen = subprocess.Popen
+            def launch_process(argv, **kwargs):
+                if 'core.api' in argv:
+                    settings = json.loads((self.root / 'config.json').read_text())
+                    if 'stream_max_events' in settings:
+                        kwargs['env']['ANPAI_STREAM_MAX_EVENTS'] = str(settings['stream_max_events'])
+                return popen(argv, **kwargs)
+            # The M1 driver strips ambient ANPAI_* variables. Supply this one
+            # explicit fixture setting at the public service startup boundary.
+            with patch.object(subprocess, 'Popen', side_effect=launch_process):
+                return super().launch()
         finally:
             os.environ.clear()
             os.environ.update(saved)

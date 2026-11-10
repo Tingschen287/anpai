@@ -1,9 +1,9 @@
 {
   "tests_run": 20,
   "counts": {
-    "PASS": 14,
+    "PASS": 15,
     "SKIP": 2,
-    "FAIL": 4
+    "FAIL": 3
   },
   "results": {
     "01": {
@@ -104,10 +104,9 @@
       ]
     },
     "17": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "产品缺陷: 慢消费者在4408关闭帧之前被截断/断开；core/api/websocket.py:125 [{'slow_consumer': '4408'}]",
-        "未实现入口: Store 无流留存裁剪操作，无法经产品入口制造同 epoch 过期游标；core/store/sqlite.py:1121"
+        "该编号全部自动断言通过"
       ]
     },
     "18": {
@@ -133,6 +132,33 @@
     "12": {
       "status": "SKIP",
       "reason": "与 19/20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md"
+    }
+  },
+  "stream_evidence": {
+    "slow_consumer": {
+      "timeout": {
+        "port": 61579,
+        "elapsed": 1.0001546539715491,
+        "remaining": 8764,
+        "started": true
+      },
+      "frames": 46,
+      "payload_bytes": 706160,
+      "partial_message_bytes": 704512,
+      "last_complete": 25,
+      "close": 4408,
+      "replayed_through": 52,
+      "healthy_through": 47
+    },
+    "retention": {
+      "epoch_unchanged": true,
+      "expired_after": 52,
+      "retained_from": 60,
+      "snapshot_high": 67,
+      "replayed_through": 77,
+      "retained_count": 8,
+      "http_expired": "CURSOR_EXPIRED",
+      "ws_expired": 410
     }
   },
   "quota_evidence": [
@@ -207,7 +233,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-3f0c2abc9202ca4c5e94cf5b0de2c146",
+          "id": "e-bd01469d54a56c903181d1ab5854ea49",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -218,7 +244,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T17:32:54.598414Z",
+          "received_at": "2026-11-10T18:10:25.446646Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -233,7 +259,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-67128e74d0938dead9b14813a0ea5777",
+          "id": "e-fe371c56d2aa3d17219c56ad7c24d147",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -244,7 +270,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T17:32:59.002724Z",
+          "received_at": "2026-11-10T18:10:29.938461Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -259,7 +285,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-71811870fc4cb470020a9f6b33926e76",
+          "id": "e-706e2e7e7c43efc3656d33f7e9e686f4",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -270,7 +296,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T17:33:03.278806Z",
+          "received_at": "2026-11-10T18:10:34.429503Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -285,7 +311,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-5b2715abe4eb78afb39ce1175b76f435",
+          "id": "e-ed7cbb1a25963d3ce514d380ce85b106",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -296,7 +322,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T17:33:07.555730Z",
+          "received_at": "2026-11-10T18:10:38.974788Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -311,7 +337,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-c67d27269282e438b2d402f6f66d4217",
+          "id": "e-8d4e72870d57cbf81d58eec9bbe636e0",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -322,7 +348,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T17:33:11.665495Z",
+          "received_at": "2026-11-10T18:10:43.482070Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -337,7 +363,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-42b79c518f5fe1932bde0389ee484943",
+          "id": "e-7349b86116deef6926a234955ee05e65",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -348,7 +374,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T17:33:15.961770Z",
+          "received_at": "2026-11-10T18:10:48.283588Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -363,7 +389,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-1485ea495862ce2056073460c0118d40",
+          "id": "e-3b5c10e7052fa2cffe5c9656894c1417",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -374,7 +400,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T17:33:20.277035Z",
+          "received_at": "2026-11-10T18:10:52.646987Z",
           "processing": {
             "stage": "received",
             "status": "pending"

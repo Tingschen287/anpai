@@ -4,9 +4,6 @@ import http.client
 import hashlib
 import json
 import shutil
-import socket
-import struct
-import time
 from pathlib import Path
 from support import ROOT, Stream, uid
 
@@ -358,32 +355,22 @@ class RecoveryCases:
         self.assertTrue(any(e['type'] == 'limit.tripped' for e in packets), '产品缺陷: 熔断缺 WS 通知')
         self.control('restart_service')
         self.assertEqual(self.http('GET', '/v1/snapshot')['epoch'], snap['epoch'])
+        from stream_cases import Projection, assert_projection, slow_consumer, retention
+        recovered = Projection(self, snap)
+        for item in packets:
+            recovered.apply(item)
+        recovered.catchup()  # Normal restart can publish session state as well.
+        assert_projection(self, recovered)
+        self.__class__.stream_evidence = {}
         with self.subTest(slow_consumer='4408'):
             bot = self.http('GET', '/v1/bots')['items'][0]
             definition = {k: v for k,v in bot.items() if k not in ('id', 'version')}
             definition['listen']['rules'][0]['route'] = 'list'
             self.http('PUT', '/v1/bots/' + bot['id'], definition, 200, {'If-Match': '"%d"' % bot['version']})
-            slow = Stream(self, self.http('GET', '/v1/snapshot'))
-            slow.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
-            self.triage({'category': 'note', 'urgency': 'normal', 'summary': 'x' * 800000})
-            for n in range(3):
-                self.post_event('slow-' + str(n), 'slow')
-            self.wait(lambda: all(e['triage'] for e in self.events()), '大事件已持久化')
-            time.sleep(3)  # Do not read for longer than both transport deadlines.
-            slow.sock.settimeout(5)
-            try:
-                while True:
-                    _, size = slow.exact(2)
-                    size &= 127
-                    if size >= 126:
-                        size = struct.unpack('!H' if size == 126 else '!Q', slow.exact(2 if size == 126 else 8))[0]
-                    body = slow.exact(size)
-                    if len(body) == 2 and struct.unpack('!H', body)[0] == 4408:
-                        break
-            except (AssertionError, OSError):
-                self.fail('产品缺陷: 慢消费者在4408关闭帧之前被截断/断开；core/api/websocket.py:125')
-            finally:
-                slow.sock.close()
+            self.__class__.stream_evidence['slow_consumer'] = slow_consumer(self)
+        with self.subTest(retention='same_epoch'):
+            evidence = retention(self)
+            self.__class__.stream_evidence['retention'] = evidence
         backup = Path(self.m3('recovery', action='backup')['path'])
         self.control('quit_service')
         shutil.copyfile(backup, self.cfg['db'])
@@ -391,10 +378,11 @@ class RecoveryCases:
         self.control('launch_service')
         restored = self.http('GET', '/v1/snapshot')
         self.assertNotEqual(restored['epoch'], snap['epoch'], '产品缺陷: 恢复备份仍接受旧 epoch')
-        self.http('GET', f'/v1/stream/events?after=0&epoch={snap["epoch"]}', expected=410)
+        expired = self.http('GET', f'/v1/stream/events?after=0&epoch={snap["epoch"]}', expected=410)
+        self.assertEqual(expired['error']['code'], 'CURSOR_EXPIRED')
         self.assertEqual(restored['objects']['events'], self.events())
         self.check_references()
-        self.fail('未实现入口: Store 无流留存裁剪操作，无法经产品入口制造同 epoch 过期游标；core/store/sqlite.py:1121')
+        assert_projection(self, Projection(self, restored))
 
     def test_18_independent_client(self):
         self.bot()
