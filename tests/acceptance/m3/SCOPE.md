@@ -24,7 +24,7 @@
 | 14 | 真实 20 并发争剩余 1、重投、准入/用量的额度提交前后崩溃（独立四场景）、重启、当地午夜、夏令时回拨及旧 thread 桶不重置。熔断不自动解除；同 thread 续轮缺失不以新 thread 代测。 |
 | 15 | 外部原文与摘要均非权限，核对 trust/Decision/环境/摘要引用/动作调用。另测 claude-code/acp/codex/grok 四个生产连接器均拒绝外部唤醒且事件仍可见。测试 fake 的策略检查不证明工具/工作空间/记忆隔离，缺可执行产品后端仍 FAIL。 |
 | 16 | 原文、摘要、stdout/stderr 均视为外部数据。使用 security.fixtures 与随机 bearer/password/api_key/配置秘密；插件分片、HTTP/WS、内容、账本/WAL、非空 host.logs 与所有测试审计文件扫描；跨 principal、错哈希、越界及 symlink 引用均拒绝。 |
-| 17 | 按当前 event.received 完整 Event 按 id 替换，快照含 events。断线期间分诊/路由/草稿/熔断，真实缺包先进入投影游标检测，按最后连续游标补拉，再将重复包重新送入投影；正常重启 epoch 不变，停止后恢复备份换 epoch；慢消费者走真实 WS。产品没有同 epoch 留存裁剪入口则如实 FAIL，不写库制造结果。 |
+| 17 | 按当前 event.received 完整 Event 按 id 替换，快照含 events。断线期间分诊/路由/草稿/熔断，真实缺包先进入投影游标检测，按最后连续游标补拉，再将重复包重新送入投影；正常重启 epoch 不变，停止后恢复备份换 epoch。真实 WS 的 SO_RCVBUF=1024，持续大事件直到观测真实发送超时 ≥1 秒；逐帧比对 HTTP 流正文，完整当前帧后须为 4408，完整 JSON 才推进游标。健康订阅者同时持续读取并收到背压后的新事件；慢端按最后完整游标分页补拉并续订，与 HTTP 全量及只读账本逐字段/links 对齐。服务启动时显式 ANPAI_STREAM_MAX_EVENTS=8，同 epoch 真实裁剪后旧游标 HTTP/WS 均 410/CURSOR_EXPIRED；重取快照、分页增量及 live 续订序号连续，不漏不重。无固定 sleep、SKIP、写库或伪造响应。 |
 | 18 | 独立 Python HTTP/WS 客户端读取与校验 schema；分页、原文、去向、鉴权、Host/Origin/session 与跨素材权限均走公开接口，不依赖 Swift 或直读账本完成展示。 |
 | 19 | 窗口禁止开启；按 tests/ui 现有 AX 标识留待 owner，SKIP。 |
 | 20 | 与 12/19 共用 owner 单窗口；截图不证明资源请求或脚本未执行，需真实探针，SKIP。 |
@@ -39,6 +39,10 @@
 - F4 `cmd=f4` 注入 E 额度、受控时钟与时区、已有规则切换；`cmd=wake,action=catalog` 注册合成动作策略，result 提供合成结构化草稿。所有扣费和草稿仍走产品。
 - F5 `cmd=f5` install/push/catchup/disconnect/cursor/lose_ack；`cmd=recovery,action=reconnect` 在重启后重装可信来源授权。丢确认只在真实 receive 完成后断真实插件管道。
 - F6 `cmd=f6` / `cmd=wake,action=observe` 读取真实 fake starts/inputs/environments；install_probe 先安装并自检插件/连接器/网络/子进程出口；工具、写入、记忆操作标为 unavailable，不能据此宣称通过隔离。
-- 恢复/安全 `cmd=recovery` 提供产品 daily_backup、测试配置 secrets；窗口内容只在 OWNER-TRIAL.md。
+- 恢复/安全 `cmd=recovery` 提供产品 daily_backup、测试配置 secrets；`action=stream_probe` 仅记录真实 send_frame 的 SlowConsumer（peer port、耗时、未发字节数、是否已起帧），原函数返回/异常原样传递，不修改发送、关闭或保留策略。验收驱动仅把隔离 config.json 中显式 stream_max_events 转成公开服务启动环境变量，不继承外部 ANPAI_*。窗口内容只在 OWNER-TRIAL.md。
 
 待 owner 确认四项始终采用保守现状：未配置额度则不唤醒；失败不自动重试；不发明群/类型/优先级；不推断来源到共享 thread 的映射。产品缺入口的后续派单须先保留这些约束。
+
+## Q 第 17 条接真入口复验
+
+基线为最新 main `e3a4367`，包含 #69（`a649105`）。本轮只改验收与测试夹具；未改产品目录和契约。17 的慢消费者与同 epoch 留存两个旧 FAIL 已用真实断言取代，当前结果见 RESULTS.md 与 DEFAULT-RESULTS.json 的 stream_evidence。13、14、15 的既有 FAIL 和 12/19/20 窗口限制保持原口径。

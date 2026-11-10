@@ -1,6 +1,7 @@
 """Offline fault controls; product operations still own every ledger write."""
 import asyncio
 import json
+import time
 from .fake_claude import write_private
 
 
@@ -23,6 +24,24 @@ def lose_ack(m3, request):
 
 def handle(m3, request):
     action, backend = request['action'], m3.tm.backend
+    if action == 'stream_probe':
+        from core.api import websocket
+        if not hasattr(m3, 'stream_timeouts'):
+            m3.stream_timeouts = []
+            original = websocket.send_frame
+            def observe(sock, *args, **kwargs):
+                started = time.monotonic()
+                try:
+                    return original(sock, *args, **kwargs)
+                except websocket.SlowConsumer as error:
+                    m3.stream_timeouts.append({'port': sock.getpeername()[1],
+                        'elapsed': time.monotonic() - started,
+                        'remaining': len(error.remaining), 'started': error.started})
+                    raise
+            # Observe the real timeout only; do not alter socket settings, frames,
+            # exception propagation, retention, or the product's close path.
+            websocket.send_frame = observe
+        return {'timeouts': list(m3.stream_timeouts)}
     if action == 'reconnect':
         pid = request['id']
         host = m3.runtime().host
