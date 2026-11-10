@@ -7,6 +7,7 @@ import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
+import threading
 
 from support import DAYS, Case, uid
 
@@ -169,11 +170,49 @@ class M2Acceptance(Case):
         if status == 400 and value['error']['code'] == 'INVALID_REQUEST':
             self.fail('未实现入口: 强派覆盖原因（RunInput 没有该字段，也没有别的契约入口）')
         self.assertIn(status, (200, 201))
+        forced_run = value
+        self.assertEqual(self.wait_run(forced_run)['status'], 'done')
+        context = self.http('GET', '/v1/runs/' + forced_run['id'])['dispatch_context']
+        self.assertEqual(context['override_reason'], forced['override_reason'])
+        self.assertEqual(context['principal'], 'local')
+        self.assertIsNone(context['bot_id'])
+        self.assertEqual([(hit['id'], hit['owner_quote']) for hit in context['owner_rules']],
+                         [('no-worker', '别派这个执行者')])
         for bad in ({**body, 'model': 'not-a-real-model'}, {**body, 'effort': 'over-max'}):
             self.http('POST', '/v1/runs', bad, (400, 409, 422))
+        for reason in ('', ' \t\n'):
+            self.http('POST', '/v1/runs', {**body, 'override_reason': reason}, (400, 409, 422))
+        # Exercise model/effort checks after the owner-rule gate has actually opened.
+        for bad in ({'model': 'not-a-real-model'}, {'effort': 'over-max'}, {'effort': 'high'}):
+            self.http('POST', '/v1/runs', {**forced, **bad}, (400, 409, 422))
         self.control('fault', scenario='frontier_quota_unknown')
         self.http('POST', '/v1/runs', {**body, 'effort': 'max'}, (409, 422))
         self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM runs WHERE effort='max';"), [{'n': 0}])
+        # Optional reasoning uses the existing dispatch policy range; CLI effort stays English.
+        spec = {'cli': 'fake', 'model': 'gpt-6.1-sol', 'effort': 'low',
+                'reasoning': {'default': '低', 'min': '低', 'max': '最高'}}
+        thinker, _ = self.bot('thinker', executors=[spec], studio='m2/c')
+        thinking = self.run_body(task, thinker, self.session(thinker, 'm2/c'))
+        self.control('fault', scenario='frontier_quota_ok')
+        before = self.sql('SELECT COUNT(*) AS n FROM runs;')
+        for reason in (None, '', ' \t\n'):
+            bad = {**thinking, 'effort': 'high'}
+            if reason is not None:
+                bad['effort_reason'] = reason
+            self.http('POST', '/v1/runs', bad, (400, 409, 422))
+        for state in ('unknown', 'exhausted'):
+            self.control('fault', scenario='frontier_quota_' + state)
+            refused = self.http('POST', '/v1/runs', {**thinking, 'effort': 'max',
+                                'override_reason': '不能解除额度', 'effort_reason': '复杂任务'}, (409, 422))
+            self.assertIn('owner', refused['error']['message'])
+            self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), before)
+        self.control('fault', scenario='frontier_quota_ok')
+        adjusted = self.http('POST', '/v1/runs', {**thinking, 'effort': 'high',
+                             'effort_reason': '复杂任务 password=m2-synthetic'}, 201)
+        self.assertEqual(self.wait_run(adjusted)['status'], 'done')
+        self.assertEqual(adjusted['effort'], 'high')
+        self.assertEqual(adjusted['dispatch_context']['effort_reason'], '复杂任务 password=[REDACTED]')
+        self.assertNotIn('m2-synthetic', json.dumps(self.sql('SELECT data FROM lifecycle_events;')))
 
     def test_05_ordinary_quota_switches_once(self):
         chain = [self.bot(role, studio='m2/' + role)[0] for role in ('a', 'b', 'c')]
@@ -365,6 +404,34 @@ class M2Acceptance(Case):
         self.wait_run(self.dispatch_run(lookup, worker, self.session(worker, 'm2/b')))
         self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, 200,
                   {'If-Match': f'"{lookup["revision"]}"'})
+        self.control('fault', scenario='hold_run', status='queued')
+        for round_no in range(40):
+            with self.subTest(concurrent_round=round_no):
+                task = running_task(change=round_no % 2 == 0)
+                if task['change']:
+                    self.http('POST', '/v1/reviews', {**review, 'task_id': task['id'],
+                              'revision': task['revision']}, 201, headers)
+                body = self.run_body(task, worker, self.session(worker, 'm2/b'))
+                barrier = threading.Barrier(2)
+                def request(which):
+                    barrier.wait(timeout=10)
+                    if which == 'run':
+                        return self.raw('POST', '/v1/runs', body)
+                    return self.raw('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'},
+                                    {'If-Match': f'"{task["revision"]}"'})
+                order = ('run', 'done') if round_no % 2 else ('done', 'run')
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    responses = dict(zip(order, pool.map(request, order)))
+                self.assertIn((responses['run'][0], responses['done'][0]), ((201, 409), (201, 422), (409, 200)))
+                tid = task['id']
+                self.assertEqual(self.sql(
+                    f"SELECT r.id FROM runs r JOIN tasks t ON t.id=r.task_id WHERE t.id='{tid}' "
+                    "AND t.state='done' AND r.status IN ('queued','running','unknown');"), [])
+                self.assertEqual(self.sql(
+                    "SELECT r.seq FROM lifecycle_events r JOIN lifecycle_events d "
+                    "ON json_extract(r.data,'$.task_id')=json_extract(d.data,'$.id') "
+                    f"WHERE r.kind='run.created' AND d.kind='task.updated' AND json_extract(d.data,'$.id')='{tid}' "
+                    "AND json_extract(d.data,'$.state')='done' AND r.seq>d.seq;"), [])
 
     def test_10_new_run_or_evidence_invalidates_review(self):
         owner, _ = self.bot('owner')
@@ -549,7 +616,41 @@ class M2Acceptance(Case):
         self.assertEqual(refused['error']['code'], 'RATE_LIMITED')
         self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM messages;'), before)
         self.assertEqual(len(self.http('GET', '/v1/decisions')['items']), 1)
-        rows = self.sql('SELECT hop, kind, "to" FROM messages;')
+        # Two real dispatches produce different task handoffs, including other-bot material.
+        own_task = self.task(worker)
+        foreign_task = self.http('POST', '/v1/tasks', {**self.task_body(third), 'title': 'M2_WAIT 别的活'}, 201)
+        own_session = self.session(other, 'm2/c')
+        own_run = self.dispatch_run(own_task, other, own_session)
+        self.wait_run(own_run)
+        foreign_worker, _ = self.bot('foreign-worker', studio='m2/d')
+        foreign_session = self.session(foreign_worker, 'm2/d')
+        marker = '别的活-' + uid()
+        foreign_run = self.dispatch_run(foreign_task, foreign_worker, foreign_session)
+        self.wait(lambda: self.starts(foreign_session['cli_session_id']) or None, '另一件活启动')
+        self.control('fault', scenario='inject', session_id=foreign_session['id'],
+                     steps=[{'text': marker}, {'result': 'success'}])
+        self.wait_run(foreign_run)
+        handoffs = self.sql("SELECT m.*, sm.session_id, json_extract(i.response,'$.turn_id') AS turn_id "
+                            "FROM messages m JOIN session_messages sm ON sm.mid=m.mid JOIN idempotency i "
+                            "ON i.principal='@anpai-turns' AND i.method='INTERNAL' "
+                            "AND i.path='/messages/turn' AND i.key=m.mid WHERE m.kind='handoff';")
+        foreign = [row for row in handoffs if row['turn_id'] == foreign_run['id']]
+        own = [row for row in handoffs if row['turn_id'] == own_run['id']]
+        self.assertEqual(len(foreign), 1)
+        self.assertEqual(len(own), 1)
+        self.assertEqual((foreign[0]['thread'], foreign[0]['to'], foreign[0]['from']),
+                         (foreign_task['id'], third['id'], foreign_worker['id']))
+        self.assertEqual((own[0]['thread'], own[0]['to']), (own_task['id'], worker['id']))
+        for row in handoffs:
+            ref = json.loads(row['body_ref'])
+            row['body'] = self.http('GET', '/v1/content/' + ref['sha256'])['text']
+        self.assertIn(marker, foreign[0]['body'])
+        self.assertNotIn(marker, own[0]['body'])
+        self.assertFalse(any(marker in row['body'] and row['thread'] == own_task['id'] for row in handoffs))
+        rows = self.sql('SELECT hop, kind, "to", thread, body_ref FROM messages;')
+        for row in rows:
+            ref = json.loads(row['body_ref'])
+            row['body'] = self.http('GET', '/v1/content/' + ref['sha256'])['text']
         self.assertTrue(any(row['hop'] >= 1 for row in rows))
         self.assertTrue(all(row['hop'] <= 8 for row in rows))
         self.assertFalse(any(row['to'] == worker['id'] and row['kind'] == 'handoff' and '别的活' in json.dumps(row) for row in rows))

@@ -542,9 +542,15 @@ class Store:
     def get_run(self, run_id):
         with self._lock:
             row = self._conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
-        if not row:
-            raise StoreError("NOT_FOUND")
-        return dict(row)
+            if not row:
+                raise StoreError("NOT_FOUND")
+            result = dict(row)
+            event = self._conn.execute(
+                "SELECT data FROM lifecycle_events WHERE kind='run.created' AND json_extract(data,'$.id')=? "
+                "ORDER BY seq LIMIT 1", (run_id,)).fetchone()
+            if event and 'dispatch_context' in (data := json.loads(event['data'])):
+                result['dispatch_context'] = data['dispatch_context']
+            return result
 
     def create_run(self, run_id, data, *, status="queued"):
         with self._write():
@@ -559,6 +565,8 @@ class Store:
                 (run_id, data["task_id"], data["executor"], data["model"], data["effort"], status,
                  "runs/" + run_id, data["session_id"], data["bot_version"], data["task_revision"]))
             run = self.get_run(run_id)
+            if 'dispatch_context' in data:
+                run['dispatch_context'] = data['dispatch_context']
             self._task_lifecycle("run.created", run)
             if status == "running":
                 self._task_lifecycle("run.started", run)

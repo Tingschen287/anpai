@@ -4,9 +4,9 @@
   "real_grok": false,
   "tests_run": 20,
   "counts": {
-    "PASS": 12,
+    "PASS": 13,
     "SKIP": 7,
-    "FAIL": 1,
+    "FAIL": 0,
     "ERROR": 0
   },
   "results": {
@@ -23,10 +23,8 @@
       "reasons": []
     },
     "04": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: 强派覆盖原因（RunInput 没有该字段，也没有别的契约入口）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "05": {
       "status": "SKIP",

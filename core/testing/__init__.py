@@ -152,6 +152,7 @@ class Probe:
     def __init__(self):
         self.armed, self.hits, self.hold_status, self.running = None, {}, None, threading.Event()
         self.policy_at = None
+        self.dispatch_quota = None
         self.running.set()
 
     def held_run(self):
@@ -289,6 +290,7 @@ class TestMode:
         boundary = BOUNDARY.fullmatch(str(scenario))
         if scenario == 'clear':
             self.probe.clear()
+            self.probe.dispatch_quota = None
             self.quota_exhausted.clear()
             self.usage_sample = None
             self.set_connector_fault(None)
@@ -313,6 +315,8 @@ class TestMode:
             self.probe.hold_status = request['status']
         elif scenario == 'usage_sample':
             self.usage_sample = usage_spec(request)
+        elif scenario in ('frontier_quota_unknown', 'frontier_quota_exhausted', 'frontier_quota_ok'):
+            self.probe.dispatch_quota = {'tiers': {'frontier': scenario.removeprefix('frontier_quota_')}}
         elif scenario == 'freeze_clock':
             at = datetime.fromisoformat(request['at'])
             if at.tzinfo is None:
