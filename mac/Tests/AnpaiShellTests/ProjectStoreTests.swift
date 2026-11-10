@@ -47,6 +47,12 @@ struct ProjectStoreTests {
         await store.refresh()
         #expect(store.snapshot == nil)
         #expect(store.errorCode == "service_unavailable")
+        let refused = ProjectStore(client: FixtureReader(failure: .remote("socket_owner_mismatch")))
+        await refused.refresh()
+        #expect(refused.errorCode == "socket_owner_mismatch")
+        let linked = ProjectStore(client: FixtureReader(failure: .remote("socket_symlink")))
+        await linked.refresh()
+        #expect(linked.errorCode == "socket_symlink")
     }
 
     @Test func remoteErrorCodeSurvivesWithoutRawResponseText() async {

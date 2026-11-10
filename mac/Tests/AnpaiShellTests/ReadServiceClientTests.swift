@@ -68,6 +68,55 @@ struct ReadServiceClientTests {
                                nodeCounts: [:]).displayName == "安排 · infra-visible-agent-orchestration")
     }
 
+    /// D14: a symlink is refused before connect. The reason is the error code
+    /// the project column and the main column already render.
+    @Test func refusesASymlinkBeforeConnect() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("anpai-sock-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let target = root.appendingPathComponent("real")
+        FileManager.default.createFile(atPath: target.path, contents: Data("not-a-socket".utf8))
+        let link = root.appendingPathComponent("link.sock")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        let seen = ReadServiceClient.inspectSocketFile(link.path)
+        #expect(seen.isSymlink)
+        #expect(seen.ownerUID == getuid())
+        let owned = ReadServiceClient.inspectSocketFile(target.path)
+        #expect(owned.exists && !owned.isSymlink && owned.ownerUID == getuid())
+        let client = ReadServiceClient(socketPath: link.path, projectRoot: "/proj")
+        await #expect(throws: ReadServiceError.remote("socket_symlink")) {
+            try await client.readProject()
+        }
+    }
+
+    /// D14: another user's socket is refused. chown needs root, so the check is injected.
+    @Test func refusesASocketOwnedBySomeoneElse() async {
+        let other: uid_t = getuid() == 1 ? 2 : 1
+        let client = ReadServiceClient(socketPath: "/tmp/anpai-read-foreign.sock", projectRoot: "/proj") { _ in
+            SocketFileCheck(isSymlink: false, ownerUID: other, exists: true)
+        }
+        await #expect(throws: ReadServiceError.remote("socket_owner_mismatch")) {
+            try await client.readProject()
+        }
+    }
+
+    @Test func symlinkWinsOverAForeignOwner() async {
+        let client = ReadServiceClient(socketPath: "/tmp/anpai-read-both.sock", projectRoot: "/proj") { _ in
+            SocketFileCheck(isSymlink: true, ownerUID: 1, exists: true)
+        }
+        await #expect(throws: ReadServiceError.remote("socket_symlink")) {
+            try await client.readProject()
+        }
+    }
+
+    @Test func missingSocketStaysUnavailable() async {
+        let path = "/tmp/anpai-missing-\(UUID().uuidString.prefix(8)).sock"
+        let client = ReadServiceClient(socketPath: path, projectRoot: "/proj")
+        await #expect(throws: ReadServiceError.unavailable) {
+            try await client.readProject()
+        }
+    }
+
     // MARK: - the scripted socket
 
     private let project = """
