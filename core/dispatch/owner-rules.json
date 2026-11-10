@@ -1,0 +1,216 @@
+{
+  "_说明": "owner 手动定的派工规则。dispatch 每次派工都先读这份文件，再按 routing.json 的分工表挑人；派工结果里写明命中了哪些规则。owner 要调整派工，只改这里（不写进任何会话的记忆）。字段：roles 适用的角色；prefer 提到最前（按列出顺序）；demote 挪到最后，只在别人都不行时才用；disable 本角色完全不用。显式 --executor 指定了 demote/disable 里的人会被拒绝，除非带 --override-owner-rule <原因>。until 写日期则到期自动失效，null 表示一直有效，删掉整条即取消。",
+  "rules": [
+    {
+      "id": "grok-to-glm-1103",
+      "since": "2026-11-03",
+      "until": "2026-11-08",
+      "owner_quote": "现在grok在干的活干完之后，开始少派点grok，换GLM去干。",
+      "roles": [
+        "code",
+        "code-hard",
+        "lookup"
+      ],
+      "prefer": [
+        "opencode-glm-5.3"
+      ],
+      "demote": [
+        "grok-4.7"
+      ],
+      "disable": []
+    },
+    {
+      "id": "gpt-code-1103",
+      "since": "2026-11-03",
+      "until": null,
+      "owner_quote": "现在的GPT是高级席位了，没有五小时了只有周限额了。然后后面我打算多给编码给GPT了；编码少了6.1sol high，和terra做互补吧",
+      "roles": [
+        "code"
+      ],
+      "prefer": [
+        "codex-terra-max",
+        "codex-sol-high"
+      ],
+      "demote": [],
+      "disable": []
+    },
+    {
+      "id": "opus-hard-code-1103",
+      "since": "2026-11-03",
+      "until": null,
+      "owner_quote": "高强度复杂代码给opus5.5",
+      "roles": [
+        "code-hard"
+      ],
+      "prefer": [
+        "claude-opus-code"
+      ],
+      "demote": [],
+      "disable": []
+    },
+    {
+      "id": "glm-pause-1104",
+      "since": "2026-11-04",
+      "until": "2026-11-04",
+      "owner_quote": "现在kimi可以派工写代码了，GLM额度快没了线暂停到明天。",
+      "roles": [
+        "code",
+        "code-hard",
+        "lookup"
+      ],
+      "prefer": [],
+      "demote": [],
+      "disable": [
+        "opencode-glm-5.3"
+      ]
+    },
+    {
+      "since": "2026-11-04",
+      "until": "2026-11-09",
+      "owner_quote": "怎么又是派opus今天怎么这么多派opus的，少派点，要没额度了多让Claude以外的干活 / code-hard也可以给sol6.1high啊",
+      "disable": [],
+      "id": "less-claude-hard-1104",
+      "roles": [
+        "code-hard"
+      ],
+      "prefer": [
+        "codex-terra-max",
+        "codex-sol-high",
+        "kimi-k3.1-pro"
+      ],
+      "demote": [
+        "claude-opus-code",
+        "claude-sonnet"
+      ]
+    },
+    {
+      "since": "2026-11-04",
+      "until": "2026-11-09",
+      "owner_quote": "怎么又是派opus今天怎么这么多派opus的，少派点，要没额度了多让Claude以外的干活",
+      "disable": [],
+      "id": "less-claude-review-1104",
+      "roles": [
+        "review"
+      ],
+      "prefer": [
+        "codex-sol-max-review",
+        "codex-astra-high-review"
+      ],
+      "demote": [
+        "claude-opus-review"
+      ]
+    },
+    {
+      "since": "2026-11-04",
+      "until": "2026-11-09",
+      "owner_quote": "怎么又是派opus今天怎么这么多派opus的，少派点，要没额度了多让Claude以外的干活",
+      "disable": [],
+      "id": "less-claude-lookup-1104",
+      "roles": [
+        "lookup"
+      ],
+      "prefer": [],
+      "demote": [
+        "claude-haiku-readonly"
+      ]
+    },
+    {
+      "id": "go-deepseek-code-1106",
+      "since": "2026-11-06",
+      "until": null,
+      "owner_quote": "要！特别是里面的deepseekV4.1flash，目的就是来试试这个模型怎么样。主要做编码的活。以后多派，看看效果",
+      "roles": [
+        "code"
+      ],
+      "prefer": [
+        "opencode-go-deepseek-flash"
+      ],
+      "demote": [],
+      "disable": []
+    },
+    {
+      "id": "grok-burn-1107",
+      "since": "2026-11-07",
+      "until": "2026-11-09",
+      "owner_quote": "今天的活如果有时候grok干的记得安排哈，因为周一要更新了明天我又不上班，别浪费了剩下的20%周额度",
+      "roles": [
+        "code",
+        "lookup"
+      ],
+      "prefer": [
+        "grok-4.7"
+      ],
+      "demote": [],
+      "disable": []
+    },
+    {
+      "since": "2026-11-10",
+      "until": null,
+      "owner_quote": "怎么又是派opus今天怎么这么多派opus的，少派点，要没额度了多让Claude以外的干活 / code-hard也可以给sol6.1high啊 / 2026-11-10：「OK现在Claude可以稍微少派点了，到今天之后」",
+      "disable": [],
+      "id": "less-claude-hard-resume-1112",
+      "roles": [
+        "code-hard"
+      ],
+      "prefer": [
+        "codex-terra-max",
+        "codex-sol-high",
+        "kimi-k3.1-pro"
+      ],
+      "demote": [
+        "claude-opus-code",
+        "claude-sonnet"
+      ]
+    },
+    {
+      "since": "2026-11-10",
+      "until": null,
+      "owner_quote": "怎么又是派opus今天怎么这么多派opus的，少派点，要没额度了多让Claude以外的干活 / 2026-11-10：「OK现在Claude可以稍微少派点了，到今天之后」",
+      "disable": [],
+      "id": "less-claude-review-resume-1112",
+      "roles": [
+        "review"
+      ],
+      "prefer": [
+        "codex-sol-max-review",
+        "codex-astra-high-review"
+      ],
+      "demote": [
+        "claude-opus-review"
+      ]
+    },
+    {
+      "since": "2026-11-10",
+      "until": null,
+      "owner_quote": "怎么又是派opus今天怎么这么多派opus的，少派点，要没额度了多让Claude以外的干活 / 2026-11-10：「OK现在Claude可以稍微少派点了，到今天之后」",
+      "disable": [],
+      "id": "less-claude-lookup-resume-1112",
+      "roles": [
+        "lookup"
+      ],
+      "prefer": [],
+      "demote": [
+        "claude-haiku-readonly"
+      ]
+    },
+    {
+      "id": "cheap-four-1110",
+      "since": "2026-11-10",
+      "until": "2026-11-10",
+      "owner_quote": "今天的写代码可以多派grok ／ 今天下午六点之前可以多派grok、kimi、deekseep、GLM",
+      "roles": [
+        "code",
+        "code-hard",
+        "lookup"
+      ],
+      "prefer": [
+        "grok-4.7",
+        "kimi-k3.1-pro",
+        "opencode-go-deepseek-flash",
+        "opencode-glm-5.3"
+      ],
+      "demote": [],
+      "disable": []
+    }
+  ]
+}
