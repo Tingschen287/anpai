@@ -188,6 +188,14 @@ class Turn:
     def __init__(self, backend, session, turn_id, handle, message=None, *, principal=None, include_tool_results=False,
                  artifact_callback=None):
         self.backend, self.session, self.id, self.handle, self.message = backend, session, turn_id, handle, message
+        if principal is None and message and message.get('kind') == 'dispatch':
+            # Internal dispatch acquired this handle in the same ledger transaction.
+            # Capture its holder now; never infer identity later from a replacement lease.
+            held = rows(backend.store, 'SELECT l.principal FROM session_input_resources s '
+                        'JOIN input_leases l ON l.resource_id=s.resource_id '
+                        'WHERE s.session_id=? AND l.lease_id=? AND l.generation=?',
+                        session['id'], handle[0], handle[1])
+            principal = held[0]['principal'] if held else None
         self.principal = principal
         self.trust = backend.store.get_bot(session['bot_id'])['definition'].get('trust', 'external')
         self.include_tool_results, self.artifact_callback = include_tool_results, artifact_callback
@@ -200,7 +208,7 @@ class Turn:
     def writable(self):
         """Check whether this running turn may be handed to its connector."""
         store = self.backend.store
-        return store.get_turn(self.id)['state'] == 'running' and store.lease_status(
+        return bool(self.principal) and store.get_turn(self.id)['state'] == 'running' and store.lease_status(
             self.session['id'], lease_id=self.handle[0], generation=self.handle[1], principal=self.principal)['can_write']
 
     def output(self, chunk):
