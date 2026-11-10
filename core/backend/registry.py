@@ -3,12 +3,15 @@ import importlib
 import json
 import pkgutil
 import re
+import threading
 from pathlib import Path
 
 from core.api.events import APIError
 from core.api.service import SPEC
+from core.identity import ProofError, SessionIdentities
 from core.store import StoreError
 
+from . import gate
 from .events import StoreEvents, rows
 
 API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
@@ -20,7 +23,8 @@ STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
           'IDEMPOTENCY_CONFLICT': 409, 'GRAPH_OWNED': 409, 'TURN_STOP_UNCONFIRMED': 409,
           'CURSOR_EXPIRED': 410, 'REVIEW_REQUIRED': 422, 'RATE_LIMITED': 429}
 HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume')
-# The loopback bearer holder (window). It is not a verified human and cannot answer.
+# The loopback bearer holder (window). The bearer alone never proves a human: answers and
+# resumes also need a signed proof bound to this principal, the registered owner.
 LOCAL = 'local'
 TYPES = {'object': dict, 'array': list, 'string': str, 'integer': int, 'number': (int, float),
          'boolean': bool, 'null': type(None)}
@@ -30,7 +34,7 @@ def discover():
     """Import every public module of this package except the skeleton itself."""
     package = importlib.import_module(__package__)
     for info in sorted(pkgutil.iter_modules(package.__path__), key=lambda item: item.name):
-        if not info.name.startswith('_') and info.name not in ('registry', 'events'):
+        if not info.name.startswith('_') and info.name not in ('registry', 'events', 'gate'):
             yield importlib.import_module(f'{__package__}.{info.name}')
 
 
@@ -41,14 +45,19 @@ class Backend:
     handler(backend, path_params, query, body, headers) returns (status, JSON) and raises
     APIError/StoreError. Optional exports: SNAPSHOT = {kind: loader(store) -> list} for
     /v1/snapshot, and startup(backend), run by start() once the service holds its lock.
-    connectors maps an executor cli to a sessions.Connector. proofs verifies signed human
-    proofs: consume_resume(proof, principal, session_id, lease_id, generation) -> owner id,
-    called inside the ledger transaction; without it human-only operations stay closed.
+    connectors maps an executor cli to a sessions.Connector. proofs is the ProofAuthority:
+    consume(...) for answers and consume_resume(proof, principal, session_id, lease_id,
+    generation) -> owner id for resume, both inside the ledger transaction; without it
+    human-only operations stay closed. identities issues ANPAI_SESSION per started session;
+    callback holds the variables a CLI child needs to reach this service (address, token file).
     """
+    local_principal = LOCAL  # decisions.py: the bearer holder answers only with a signed proof
 
-    def __init__(self, store, data_dir, connectors=None, proofs=None):
+    def __init__(self, store, data_dir, connectors=None, proofs=None, *, identities=None, decision_ttl=None):
         self.store, self.data_dir = store, Path(data_dir)
         self.connectors, self.proofs = dict(connectors or {}), proofs
+        self.identities = identities or SessionIdentities()
+        self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
         self.operations, self._startup = {}, []
         loaders = {'decisions': lambda s: s.list_decisions()}
         for module in discover():
@@ -66,6 +75,30 @@ class Backend:
             hook(self)
         return self
 
+    def close(self):
+        """Stops background work started by startup hooks."""
+        self.closing.set()
+
+    # Context used by decisions.py: who the bearer is, how answers are proven and gated.
+    @property
+    def proof_authority(self):
+        return self.proofs
+
+    record_decision_gate = staticmethod(gate.record_decision_gate)
+
+    def authenticate_session(self, token):
+        """A registered, still existing session of this process, else None."""
+        identity = self.identities.authenticate(token)
+        try:
+            return identity if identity and self.store.get_session(identity['session_id']) else None
+        except StoreError:
+            return None
+
+    def environment(self, session_id):
+        """Variables for a CLI child of this session: callback plus its ANPAI_SESSION."""
+        token = self.identities.token(session_id)
+        return {**self.callback, **({'ANPAI_SESSION': token} if token else {})}
+
     def handle(self, operation_id, params, query, body, headers):
         handler = self.operations.get(operation_id)
         if handler is None:
@@ -77,6 +110,8 @@ class Backend:
         except StoreError as exc:
             code = exc.code if exc.code in STATUS else 'CONFLICT'
             raise APIError(STATUS[code], code) from None
+        except ProofError:
+            raise APIError(403, 'HUMAN_PROOF_REQUIRED') from None
 
     def once(self, operation_id, params, headers, request, operation):
         """Run operation() in one ledger transaction keyed by principal, method, canonical path
@@ -95,8 +130,8 @@ class Backend:
 
 
 def caller(headers):
-    """Bot sessions are not registered yet, so a session header must never inherit the
-    window's rights; core.api rejects it too."""
+    """Window-only operations. A bot session (X-Anpai-Session) never inherits the window's
+    rights; decisions.py is the one module that accepts registered sessions."""
     if headers.get('X-Anpai-Session'):
         raise APIError(403, 'FORBIDDEN')
     return LOCAL

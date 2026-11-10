@@ -283,9 +283,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise APIError(400, 'INVALID_REQUEST')
             is_ws = self.command == 'GET' and target.path == '/v1/stream'
             expires = svc.authorize(self, is_ws)
-            if self.headers.get_all('X-Anpai-Session', []):
-                # Session registration/authorization is not implemented yet.
-                raise APIError(403, 'FORBIDDEN')
+            sessions = self.headers.get_all('X-Anpai-Session', [])
+            if sessions:
+                # Only a value the backend issued to a live session; it never adds window rights.
+                check = getattr(svc.backend, 'authenticate_session', None)
+                if is_ws or len(sessions) != 1 or check is None or check(sessions[0]) is None:
+                    raise APIError(403, 'FORBIDDEN')
             operation, params = svc.route(self.command.lower(), target.path)
             query = parse_qs(target.query, keep_blank_values=True)
             self.parameters(operation, query)
@@ -294,6 +297,8 @@ class Handler(BaseHTTPRequestHandler):
             if operation.get('requestBody', {}).get('required') and body is None:
                 raise APIError(400, 'INVALID_REQUEST')
             op = operation['operationId']
+            if sessions and op in ('post_BrowserAuth', 'get_stream_events', 'get_Snapshot'):
+                raise APIError(403, 'FORBIDDEN')  # whole-ledger reads stay with the window
             if op == 'post_BrowserAuth':
                 if self.headers.get_all('Origin', []) != [svc.origin]:
                     raise APIError(403, 'FORBIDDEN')

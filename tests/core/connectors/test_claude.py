@@ -81,6 +81,7 @@ class ClaudeTests(unittest.TestCase):
             Draft202012Validator(schema).validate(dict(version=1, epoch="test", seq=seq, **event))
 
     def test_03_two_turns_use_native_resume_and_stdin(self):
+        self.session.env = {"ANPAI_SESSION": "service-issued"}
         self.output(self.send(remember="marker-🙂"))
         turn = self.send(recall=True)
         _, output = self.output(turn)
@@ -89,12 +90,13 @@ class ClaudeTests(unittest.TestCase):
         self.assertNotIn("--resume", calls[0]["args"])
         self.assertIn("--resume", calls[1]["args"])
         self.assertIn("synthetic-native", calls[1]["args"])
-        self.assertTrue(all(c["session"] == "s1" for c in calls))
+        self.assertTrue(all(c["session"] == "service-issued" for c in calls))
         self.assertNotIn("marker-🙂", str(calls))
 
     def test_03_snapshot_fallback(self):
-        _, output = self.output(self.send(mode="snapshot"))
-        self.assertEqual("".join(e["chunk"] for e in output), "就绪中文\n第二行🙂")
+        for mode in ("snapshot", "blocks"):
+            _, output = self.output(self.send(mode=mode))
+            self.assertEqual("".join(e["chunk"] for e in output), "就绪中文\n第二行🙂", mode)
 
     def test_08_interrupt_error_receipt_exit_zero_and_late_events(self):
         turn = self.send(mode="cancel")

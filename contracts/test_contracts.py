@@ -71,6 +71,14 @@ class SchemaTests(unittest.TestCase):
             for status in ('400','401','403','404','409','410','422','429','501'):
                 self.assertEqual(op['responses'][status]['content']['application/json']['schema']['$ref'], '#/components/schemas/Error')
 
+    def test_session_message_turn_id_is_optional(self):
+        legacy = next(f for f in FIXTURES if f['method'] == 'get' and f['path'] == '/v1/sessions/{id}/messages')['response']['items'][0]
+        for value in (legacy, legacy | {'turn_id': 'turn-1'}):
+            validate({'$ref': '#/components/schemas/SessionMessage'}, value)
+        for bad in ('', 1, None):
+            with self.assertRaises(ValidationError):
+                validate({'$ref': '#/components/schemas/SessionMessage'}, legacy | {'turn_id': bad})
+
     def test_embedded_components_match_openapi(self):
         for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
             self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)

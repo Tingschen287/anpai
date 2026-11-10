@@ -52,10 +52,14 @@ class LeaseGate:
 class Session:
     id: str
     workdir: str
-    resource_id: str
+    resource_id: str | None
     native_id: str | None = None
     state: str = "idle"
     turn: "Turn | None" = None
+    fresh: bool = False  # native_id chosen by the service; the CLI has not created it yet
+    model: str | None = None
+    effort: str | None = None
+    env: dict = field(default_factory=dict)  # service-issued variables for the CLI child
 
 
 @dataclass
@@ -99,11 +103,12 @@ class ClaudeConnector:
                         native_resume_exclusive=False, plan_mode_read_only=None,
                         service_lease_required=True)
 
-    def __init__(self, gate, *, command=("claude",), model=None,
+    def __init__(self, gate, *, command=("claude",), model=None, allowed_tools=(),
                  turn_timeout=300, cancel_timeout=10):
         if turn_timeout <= 0 or cancel_timeout <= 0 or not command:
             raise ValueError("positive timeouts and command required")
         self.gate, self.command, self.model = gate, tuple(command), model
+        self.allowed_tools = tuple(allowed_tools)
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
 
     def start(self, session_id, workdir, *, lease_id, generation):
@@ -121,7 +126,11 @@ class ClaudeConnector:
     def send(self, session, turn_id, text, *, lease_id, generation):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
-        prompt = text.encode("utf-8")
+        # One stream-json user message: as plain stdin, Claude Code 2.1.322 frames the text as
+        # piped context, not as the user's own words.
+        prompt = (json.dumps(dict(type="user", message=dict(role="user", content=text),
+                                  parent_tool_use_id=None, session_id=session.native_id or "default"),
+                             ensure_ascii=False) + "\n").encode("utf-8")
         with self.gate.hold(session.id, lease_id, generation) as resource:
             self._check(session, resource)
             old = self.gate.turns.get(resource)
@@ -133,14 +142,17 @@ class ClaudeConnector:
             turn = Turn(turn_id, session)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
-            argv = [*self.command, "-p", "--output-format", "stream-json",
+            argv = [*self.command, "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                     "--verbose", "--include-partial-messages"]
-            if self.model:
-                argv += ["--model", self.model]
+            if session.model or self.model:
+                argv += ["--model", session.model or self.model]
+            if session.effort:
+                argv += ["--effort", session.effort]
+            if self.allowed_tools:
+                argv += ["--allowedTools", ",".join(self.allowed_tools)]
             if session.native_id:
-                argv += ["--resume", session.native_id]
-            env = os.environ.copy()
-            env["ANPAI_SESSION"] = session.id
+                argv += ["--session-id" if session.fresh else "--resume", session.native_id]
+            env = {**os.environ, **session.env}
             # Prompts use stdin, never shell interpolation or process arguments.
             try:
                 turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
@@ -218,7 +230,7 @@ class ClaudeConnector:
             if turn.session.native_id and native != turn.session.native_id:
                 raise ValueError("native id changed")
             self.gate.bind(native, turn.session.resource_id)
-            turn.session.native_id = native
+            turn.session.native_id, turn.session.fresh = native, False
         kind = raw.get("type")
         if kind == "stream_event":
             event = raw.get("event", {})
@@ -232,7 +244,9 @@ class ClaudeConnector:
         elif kind in ("assistant", "user"):
             content = raw.get("message", {}).get("content", [])
             for index, block in enumerate(content if isinstance(content, list) else []):
-                if block.get("type") == "text" and kind == "assistant" and index not in streamed:
+                # Claude Code snapshots each block in its own message (list index 0), after
+                # that block's deltas; any text streamed since the last snapshot is this text.
+                if block.get("type") == "text" and kind == "assistant" and not streamed:
                     self._emit(turn, "text", block["text"])
                 elif block.get("type") in ("tool_use", "tool_result"):
                     self._emit(turn, "tool_call" if block["type"] == "tool_use" else "tool_result", block)

@@ -17,11 +17,15 @@ def emit(value, split=False):
 
 
 args = sys.argv[1:]
-request = json.loads(sys.stdin.read())
+message = json.loads(sys.stdin.readline())  # --input-format stream-json: one user message
+assert "--input-format" in args and message["type"] == "user" and message["message"]["role"] == "user"
+request = json.loads(message["message"]["content"])
 mode = request.get("mode", "basic")
-native = args[args.index("--resume") + 1] if "--resume" in args else "synthetic-native"
+flag = next((f for f in ("--resume", "--session-id") if f in args), None)
+native = args[args.index(flag) + 1] if flag else "synthetic-native"
 with open("fake-calls.jsonl", "a", encoding="utf-8") as log:
-    log.write(json.dumps(dict(args=args, session=os.environ.get("ANPAI_SESSION"))) + "\n")
+    log.write(json.dumps(dict(args=args, session=os.environ.get("ANPAI_SESSION"),
+                              env={k: v for k, v in os.environ.items() if k.startswith("ANPAI_") or k == "PATH"})) + "\n")
 
 
 def text(value):
@@ -76,6 +80,11 @@ if request.get("remember"):
 answer = json.loads(path.read_text()) if request.get("recall") else "中文\n第二行🙂"
 emit(dict(type="stream_event", event=dict(type="message_start")))
 if mode == "snapshot":
+    emit(dict(type="assistant", message=dict(content=[dict(type="text", text=answer)])))
+elif mode == "blocks":  # real Claude Code: thinking is stream block 0, one snapshot per block
+    emit(dict(type="assistant", message=dict(content=[dict(type="thinking", thinking="")])))
+    emit(dict(type="stream_event", event=dict(type="content_block_delta", index=1,
+                                              delta=dict(type="text_delta", text=answer))))
     emit(dict(type="assistant", message=dict(content=[dict(type="text", text=answer)])))
 else:
     text(answer)

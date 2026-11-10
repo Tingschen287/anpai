@@ -1,10 +1,19 @@
-"""Decision handlers. The HTTP server authenticates bearer before dispatch."""
+"""Decision handlers. The HTTP server authenticates bearer before dispatch.
+
+ctx is the registry.Backend: store, local_principal, authenticate_session(token),
+proof_authority and record_decision_gate(store, decision, kind); decision_ttl and closing
+drive expiry."""
 import secrets
+import threading
+from datetime import datetime, timedelta, timezone
 from functools import wraps
 
 from core.api import APIError
 from core.identity import ProofError
 from core.store import StoreError
+
+from .events import rows
+from .registry import STATUS
 
 
 _INTERNAL = '@anpai-decisions'
@@ -12,10 +21,10 @@ _FOREVER = '9999-12-31T23:59:59Z'
 
 
 def _error(code):
-    return APIError({'INVALID_REQUEST': 400, 'FORBIDDEN': 403,
-                     'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404,
-                     'CONFLICT': 409, 'IDEMPOTENCY_CONFLICT': 409,
-                     'NOT_IMPLEMENTED': 501}.get(code, 500), code)
+    if code == 'NOT_IMPLEMENTED':
+        return APIError(501, code)
+    code = code if code in STATUS else 'CONFLICT'  # same fallback as Backend.handle
+    return APIError(STATUS[code], code)
 
 
 def _handler(function):
@@ -203,6 +212,32 @@ def expire_decision(ctx, decision_id):
     def expire():
         return 200, ctx.store.expire_decision(decision_id)
     return _internal(ctx, 'expire', decision_id, {}, expire)[1]
+
+
+def expire_due(ctx, ttl, now=None):
+    """Expire open or answered decisions created more than ttl seconds ago. An answer stays
+    as audit; expiry never revokes or replays it."""
+    cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=ttl)
+    due = rows(ctx.store, "SELECT d.id, i.created_at FROM decisions d JOIN idempotency i ON i.principal=?"
+               " AND i.method='INTERNAL' AND i.path='/decisions/origin' AND i.key=d.id"
+               " WHERE d.state IN ('open','answered') ORDER BY d.rowid", _INTERNAL)
+    return [expire_decision(ctx, row['id']) for row in due
+            if datetime.fromisoformat(row['created_at'].replace('Z', '+00:00')) <= cutoff]
+
+
+def startup(backend):
+    """Expiry runs in the service, at most every 30 s, until backend.close()."""
+    ttl = backend.decision_ttl
+    if not ttl:
+        return
+
+    def sweep():
+        while not backend.closing.wait(min(ttl / 2, 30)):
+            try:
+                expire_due(backend, ttl)
+            except Exception:  # noqa: BLE001 - a failed sweep is retried next cycle
+                pass
+    threading.Thread(target=sweep, name='decision-expiry', daemon=True).start()
 
 
 def delivery_for_session(ctx, decision_id, session_id):

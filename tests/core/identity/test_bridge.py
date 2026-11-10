@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from core.backend.decisions import post_decisions_id_answer
-from core.identity import ProofAuthority
+from core.identity import ProofAuthority, ProofError
 from core.identity.bridge import HumanProofBridge, load_key, runtime_directory
 from core.identity.mac_peer import MacSignedPeer
 from core.store import Store
@@ -54,6 +54,28 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.send(request), issued)
         self.assertEqual(self.send(request | {'answer': 'no'})['code'], 'CONFLICT')
         self.assertNotEqual(self.send(request | {'request_id': 'b' * 32})['proof'], issued['proof'])
+
+    def test_resume_proof_binds_session_and_lease_handle(self):
+        self.store.create_bot('b', 'Bot', {})
+        self.store.create_session('s', 'b', 'claude', 'human', '/w', cli_session_id='native')
+        self.store.register_input_resource('r', 'claude', 'native')
+        self.store.link_session_resource('s', 'r')
+        lease = self.store.acquire_lease('r', 'owner', 'window', '2099-01-01T00:00:00Z')
+        self.start(lambda connection: b'verified-peer')
+        request = {'type': 'issue_resume', 'request_id': 'c' * 32, 'session_id': 's',
+                   'lease_id': lease['lease_id'], 'generation': lease['generation']}
+        self.assertEqual(self.send(request)['code'], 'CONFLICT')  # a live session needs no resume
+        self.assertEqual(self.send(request | {'generation': True})['code'], 'INVALID_REQUEST')
+        self.store.transition_session('s', 'unknown')
+        proof = self.send(request | {'request_id': 'd' * 32})['proof']
+        args = ('owner', 's', lease['lease_id'], lease['generation'])
+        decision = self.authority.issue(b'verified-peer', 'e' * 32, 'd', 'yes')['proof']
+        for bad, values in ((proof, args[:3] + (9,)), (proof, ('other',) + args[1:]), (decision, args)):
+            with self.assertRaises(ProofError):
+                self.authority.consume_resume(bad, *values)
+        self.assertEqual(self.authority.consume_resume(proof, *args), 'owner')
+        with self.assertRaises(ProofError):
+            self.authority.consume_resume(proof, *args)
 
     def test_unauthorized_peer_and_client_supplied_identity_are_denied(self):
         self.start(lambda connection: None)

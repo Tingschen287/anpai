@@ -155,9 +155,14 @@ class HumanProofBridge:
                 request = json.loads(line.decode('utf-8'), object_pairs_hook=_object)
                 if isinstance(request, dict) and isinstance(request.get('request_id'), str) and re.fullmatch('[a-f0-9]{32}', request['request_id']):
                     request_id = request['request_id']
-                if not isinstance(request, dict) or set(request) != {'type', 'request_id', 'decision_id', 'answer'} or request['type'] != 'issue':
+                kind = request.get('type') if isinstance(request, dict) else None
+                if kind == 'issue' and set(request) == {'type', 'request_id', 'decision_id', 'answer'}:
+                    response = self.authority.issue(peer, request['request_id'], request['decision_id'], request['answer'])
+                elif kind == 'issue_resume' and set(request) == {'type', 'request_id', 'session_id', 'lease_id', 'generation'}:
+                    response = self.authority.issue_resume(peer, request['request_id'], request['session_id'],
+                                                           request['lease_id'], request['generation'])
+                else:
                     raise ProofError('INVALID_REQUEST')
-                response = self.authority.issue(peer, request['request_id'], request['decision_id'], request['answer'])
             except ProofError as exc:
                 response = {'type': 'error', 'request_id': request_id, 'code': exc.code}
             except (ValueError, UnicodeError, OSError):
