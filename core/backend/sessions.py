@@ -12,6 +12,7 @@ from core.api.events import APIError
 
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
+from .redact import redact, split_stream
 from .registry import API, SCHEMAS, caller, listing, page_args, validate
 
 LEASE_SECONDS = 30
@@ -19,8 +20,6 @@ FIELDS = ('mid', 'thread', 'from', 'to', 'kind', 'trust', 'hop', 'body_ref')
 USAGE = ('input_tokens', 'output_tokens', 'context_used', 'context_size')
 CAPABILITIES = {'resume': None, 'stream_json': None, 'interrupt': None, 'json_schema': None,
                 'sandbox': 'unknown', 'native_resume_exclusive': None, 'plan_mode_read_only': None}
-SECRET = re.compile(r'(?i)\b(password|passwd|api[_-]?key|secret|token)(\s*[=:]\s*)[^\s;,&]+'
-                    r'|\b(bearer\s+)[\w.~+/-]+=*')
 BLOCKING = """SELECT t.id, t.state,
   EXISTS(SELECT 1 FROM turn_stop_evidence e WHERE e.turn_id=t.id) AS stopped,
   EXISTS(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) AS resolved
@@ -81,11 +80,6 @@ def connector(backend, cli):
 def live(backend):
     """Turn handles held by connectors of this process, by turn id."""
     return backend.__dict__.setdefault('_turns', {})
-
-
-def redact(text):
-    """Mask recognisable credential values before anything is stored or published."""
-    return SECRET.sub(lambda m: (m.group(1) + m.group(2) if m.group(1) else m.group(3)) + '[REDACTED]', text)
 
 
 def scrub(value):
@@ -208,15 +202,23 @@ class Turn:
             self.session['id'], lease_id=self.handle[0], generation=self.handle[1])['can_write']
 
     def output(self, chunk):
-        """CLI text; published per complete line so a secret is never split across events."""
+        """CLI text. Publish only a prefix that cannot still grow a secret.
+
+        The unfinished line stays buffered, so a value split across chunks is
+        masked whole. An open private-key block stays buffered across lines
+        until its END line, or until the turn flushes.
+        """
         hold(self.backend)
+        text = ''
         with self.lock:
             self.pending += chunk
-            cut = len(self.pending) if self.closed else self.pending.rfind('\n') + 1
-            if cut:
-                text, self.pending = self.pending[:cut], self.pending[cut:]
+            if self.closed:
+                text, self.pending = self.pending, ''
+            else:
+                text, self.pending = split_stream(self.pending)
+            if text:
                 self._text(text)
-        if cut:
+        if text:
             reached(self.backend, 'output_published')
 
     def event(self, kind, payload):

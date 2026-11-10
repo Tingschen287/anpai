@@ -202,6 +202,35 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.call('get_v1_content_sha256', sha256=reply['body_ref']['sha256'])[1]['text'],
                          '中文\n第二行🙂 password=[REDACTED]')
 
+    def test_output_hides_secrets_split_across_chunks_and_lines(self):  # D9
+        s = self.session()
+        self.send(s, self.lease(s), 'question')
+        turn = self.script.sent[-1][0]
+        key = 'sk-' + 'a' * 24
+        ant = 'sk-ant-' + 'b' * 24
+        body = 'MIIEPRIVATEDATAaaaa'
+        pem = '-----BEGIN RSA PRIVATE KEY-----\n' + body + '\n-----END RSA PRIVATE KEY-----\n'
+        blob = 'ask-for notes.txt\nnote ' + key + ' ' + ant + '\n' + pem + 'done\n'
+        mark = self.stream()[-1]['seq']
+
+        def published():
+            return ''.join(e['data']['chunk'] for e in self.stream(mark) if e['type'] == 'session.output')
+
+        for index in range(0, len(blob), 4):
+            turn.output(blob[index:index + 4])
+            self.assertNotIn(key, published())
+            self.assertNotIn(ant, published())
+            self.assertNotIn(body, published())
+        turn.output('tail-without-newline ' + key)
+        turn.finish('succeeded', {'result': 'ok'})
+        text = self.call('get_v1_content_sha256', sha256=self.history(s)[-1]['message']['body_ref']['sha256'])[1]['text']
+        surface = published() + text
+        for secret in (key, ant, body):
+            self.assertNotIn(secret, surface)
+        self.assertIn('ask-for notes.txt', text)
+        self.assertIn('done', text)
+        self.assertIn('[REDACTED]', text)
+
     def test_interrupt_needs_receipt_and_late_events_never_succeed(self):  # 08
         s = self.session()
         fence = self.lease(s)

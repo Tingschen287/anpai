@@ -1,12 +1,34 @@
 import Foundation
 
+struct SocketFileCheck: Equatable, Sendable {
+    var isSymlink: Bool
+    var ownerUID: uid_t?
+    var exists: Bool
+}
+
 public struct ReadServiceClient: ProjectReading, Sendable {
     public var socketPath: String
     public var projectRoot: String
+    var inspect: @Sendable (String) -> SocketFileCheck
 
     public init(socketPath: String, projectRoot: String) {
+        self.init(socketPath: socketPath, projectRoot: projectRoot, inspect: Self.inspectSocketFile)
+    }
+
+    init(socketPath: String, projectRoot: String, inspect: @escaping @Sendable (String) -> SocketFileCheck) {
         self.socketPath = socketPath
         self.projectRoot = projectRoot
+        self.inspect = inspect
+    }
+
+    /// `lstat` so a symlink is seen as a symlink. A missing path is not a refusal;
+    /// connecting then fails as service unavailable.
+    static func inspectSocketFile(_ path: String) -> SocketFileCheck {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            return SocketFileCheck(isSymlink: false, ownerUID: nil, exists: false)
+        }
+        return SocketFileCheck(isSymlink: info.st_mode & S_IFMT == S_IFLNK, ownerUID: info.st_uid, exists: true)
     }
 
     public static func local(environment: [String: String] = ProcessInfo.processInfo.environment) -> ReadServiceClient {
@@ -89,14 +111,20 @@ public struct ReadServiceClient: ProjectReading, Sendable {
 
     private func request(_ object: [String: Any]) async throws -> Data {
         let socketPath = socketPath
+        let inspect = inspect
         var outgoing = try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys])
         outgoing.append(0x0A)
         return try await Task.detached(priority: .userInitiated) {
-            try Self.roundTrip(socketPath: socketPath, request: outgoing)
+            try Self.roundTrip(socketPath: socketPath, request: outgoing, inspect: inspect)
         }.value
     }
 
-    private static func roundTrip(socketPath: String, request outgoing: Data) throws -> Data {
+    private static func roundTrip(socketPath: String, request outgoing: Data,
+                                  inspect: @Sendable (String) -> SocketFileCheck) throws -> Data {
+        let file = inspect(socketPath)
+        // Shown as ReadServiceError.code: 「读取失败 · …」and「读取服务不可用 · …」.
+        if file.isSymlink { throw ReadServiceError.remote("socket_symlink") }
+        if let owner = file.ownerUID, owner != getuid() { throw ReadServiceError.remote("socket_owner_mismatch") }
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw ReadServiceError.unavailable }
         defer { close(descriptor) }
