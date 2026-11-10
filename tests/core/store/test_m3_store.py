@@ -69,7 +69,7 @@ class M3StoreTests(unittest.TestCase):
                 upgraded.register_plugin("old-plugin", "b" * 64, declared_permissions=["tasks.project"])
             self.assertEqual(upgraded.get_plugin_access("old-plugin"), access)
             upgraded.register_plugin("old-plugin", "b" * 64, declared_permissions=["event.emit"])
-            self.assertEqual(upgraded._conn.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(upgraded._conn.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(upgraded._conn.execute("PRAGMA foreign_key_check").fetchall(), [])
         with Store(old_path, epoch="test") as upgraded_again:
             self.assertEqual(upgraded_again.get_event("old-event")["source"], "old-source")

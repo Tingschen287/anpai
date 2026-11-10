@@ -6,7 +6,7 @@ import re
 import secrets
 import sqlite3
 import threading
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -17,6 +17,7 @@ _TURN_LINK = ("@anpai-turns", "INTERNAL", "/messages/turn")
 _FOREVER = "9999-12-31T23:59:59Z"
 _UNSET = object()
 _LOG = logging.getLogger(__name__)
+DEFAULT_STREAM_MAX_EVENTS = 10000
 
 
 class StoreError(Exception):
@@ -55,12 +56,16 @@ def _sql_error(error):
 
 
 class Store:
-    def __init__(self, path, *, epoch="local", schema_path=None, backup_keep=7):
+    def __init__(self, path, *, epoch="local", schema_path=None, backup_keep=7,
+                 stream_max_events=DEFAULT_STREAM_MAX_EVENTS):
         if not epoch:
             raise ValueError("epoch is required")
+        if type(stream_max_events) is not int or stream_max_events < 1:
+            raise ValueError("stream_max_events must be a positive integer")
         self.path = Path(path)
         self.epoch = epoch
         self.backup_keep = backup_keep
+        self.stream_max_events = stream_max_events
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -75,6 +80,7 @@ class Store:
             self._conn.close()
             raise
         self._backup_on_start()
+        self.prune_stream_events()
 
     def daily_backup(self, directory=None, *, keep=None, now=None):
         """One ledger copy per day in directory (default <ledger dir>/backups);
@@ -121,9 +127,10 @@ class Store:
     def _migrate(self, schema):
         with self._lock:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version > 2:
-                raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 2")
+            if version > 3:
+                raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 3")
             existing_v1 = version == 1
+            existing_v2 = version == 2
             if version == 0:
                 has_tables = self._conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' LIMIT 1"
@@ -136,19 +143,20 @@ class Store:
                         backup.close()
                 self._conn.executescript(schema.read_text(encoding="utf-8"))
             def validate(expected):
-                if expected not in (1, 2):
+                if expected not in (1, 2, 3):
                     raise StoreError("CONFLICT", "schema migration metadata does not match database version")
                 try:
                     rows = self._conn.execute("SELECT version,checksum FROM schema_migrations ORDER BY version").fetchall()
                 except sqlite3.Error as error:
                     raise StoreError("CONFLICT", "missing schema migration metadata") from error
-                required = [(1, "draft-1")] + ([(2, "m3-1")] if expected == 2 else [])
+                required = [(1, "draft-1")] + ([(2, "m3-1")] if expected >= 2 else [])
+                required += [(3, "stream-retention-1")] if expected >= 3 else []
                 if [tuple(row) for row in rows] != required:
                     raise StoreError("CONFLICT", "schema migration metadata does not match database version")
             with self._write():
                 version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-                if version > 2:
-                    raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 2")
+                if version > 3:
+                    raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 3")
                 validate(version)
                 if self._conn.execute("PRAGMA foreign_key_check").fetchall():
                     raise StoreError("CONFLICT", "database has foreign key violations")
@@ -178,7 +186,37 @@ class Store:
                             self._conn.execute(statement)
                     self._conn.execute("INSERT INTO schema_migrations VALUES(2,'m3-1',?)", (_now(),))
                     self._conn.execute("PRAGMA user_version=2")
-            validate(2)
+                if version in (1, 2):
+                    if existing_v2:
+                        self._migration_backup(2)
+                    self._conn.execute("CREATE TABLE stream_retention(epoch TEXT PRIMARY KEY, floor INTEGER NOT NULL CHECK(floor>=0), high INTEGER NOT NULL CHECK(high>=floor))")
+                    self._conn.execute("INSERT INTO stream_retention SELECT epoch,0,max(seq) FROM stream_events GROUP BY epoch")
+                    self._conn.execute("CREATE INDEX stream_events_epoch_seq ON stream_events(epoch,seq)")
+                    # Older versions had no timestamp. Start their seven-day window
+                    # at upgrade rather than discarding potentially recent events.
+                    self._conn.execute("ALTER TABLE stream_events ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
+                    self._conn.execute("UPDATE stream_events SET created_at=?", (_now(),))
+                    self._conn.execute("CREATE TABLE stream_panels(epoch TEXT NOT NULL, plugin_id TEXT NOT NULL, panel_id TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)), PRIMARY KEY(epoch,plugin_id,panel_id))")
+                    self._conn.execute("""INSERT OR REPLACE INTO stream_panels
+                        SELECT epoch,json_extract(data,'$.plugin_id'),json_extract(data,'$.panel.id'),data
+                        FROM stream_events WHERE type='panel.updated'
+                        AND json_type(data,'$.plugin_id')='text' AND json_type(data,'$.panel.id')='text'
+                        ORDER BY seq""")
+                    self._conn.execute("INSERT INTO schema_migrations VALUES(3,'stream-retention-1',?)", (_now(),))
+                    self._conn.execute("PRAGMA user_version=3")
+            validate(3)
+
+    def _migration_backup(self, version):
+        """Back up the pre-migration database while the writer lock is held."""
+        backup_path = Path(f"{self.path}.v{version}-{secrets.token_hex(8)}.backup")
+        fd = os.open(backup_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.close(fd)
+        try:
+            with closing(sqlite3.connect(str(self.path))) as source, closing(sqlite3.connect(str(backup_path))) as backup:
+                source.backup(backup)
+        except Exception:
+            backup_path.unlink(missing_ok=True)
+            raise
 
     def execute_idempotent(self, principal, method, path, key, request, operation, *, created_at=None, expires_at=None):
         request_hash = hashlib.sha256(_json(request).encode("utf-8")).hexdigest()
@@ -682,7 +720,7 @@ class Store:
     def event_snapshot(self):
         """Read all events and their stream watermark from one transaction."""
         with self._write():
-            high = self._conn.execute("SELECT COALESCE(max(seq),0) FROM stream_events WHERE epoch=?", (self.epoch,)).fetchone()[0]
+            high = self.stream_high_watermark()
             ids = self._conn.execute("SELECT id FROM events ORDER BY rowid").fetchall()
             return {"epoch": self.epoch, "high_watermark": high, "events": [self.get_event(row["id"]) for row in ids]}
 
@@ -1114,26 +1152,87 @@ class Store:
     def append_stream_event(self, event_type, data):
         with self._write():
             cursor = self._conn.execute(
-                "INSERT INTO stream_events(epoch,type,data) VALUES(?,?,?)", (self.epoch, event_type, _json(data))
+                "INSERT INTO stream_events(epoch,type,data,created_at) VALUES(?,?,?,?)", (self.epoch, event_type, _json(data), _now())
             )
+            self._conn.execute(
+                "INSERT INTO stream_retention VALUES(?,0,?) ON CONFLICT(epoch) DO UPDATE SET high=excluded.high",
+                (self.epoch, cursor.lastrowid),
+            )
+            if event_type == "panel.updated" and isinstance(data, dict) and isinstance(data.get("plugin_id"), str) and isinstance(data.get("panel"), dict) and isinstance(data["panel"].get("id"), str):
+                self._conn.execute("INSERT OR REPLACE INTO stream_panels VALUES(?,?,?,?)",
+                                   (self.epoch, data["plugin_id"], data["panel"]["id"], _json(data)))
+            self.prune_stream_events()
             return {"seq": cursor.lastrowid, "epoch": self.epoch, "type": event_type, "data": data}
 
+    def prune_stream_events(self):
+        """Keep at most the configured count and seven days, recording the floor."""
+        with self._write():
+            cutoff = self._conn.execute(
+                "SELECT seq FROM stream_events WHERE epoch=? ORDER BY seq DESC LIMIT 1 OFFSET ?",
+                (self.epoch, self.stream_max_events - 1),
+            ).fetchone()
+            count_floor = self._conn.execute(
+                "SELECT max(seq) FROM stream_events WHERE epoch=? AND seq<?", (self.epoch, cutoff[0])
+            ).fetchone()[0] if cutoff else None
+            expiry = (_parse_time(_now()) - timedelta(days=7)).isoformat().replace('+00:00', 'Z')
+            first_fresh = self._conn.execute(
+                "SELECT seq FROM stream_events WHERE epoch=? AND julianday(created_at)>=julianday(?) ORDER BY seq LIMIT 1",
+                (self.epoch, expiry),
+            ).fetchone()
+            if first_fresh:
+                age_floor = self._conn.execute(
+                    "SELECT max(seq) FROM stream_events WHERE epoch=? AND seq<?", (self.epoch, first_fresh[0])
+                ).fetchone()[0]
+            else:
+                age_floor = self._conn.execute(
+                    "SELECT max(seq) FROM stream_events WHERE epoch=?", (self.epoch,)
+                ).fetchone()[0]
+            last = max(count_floor or 0, age_floor or 0)
+            if not last:
+                return 0
+            deleted = self._conn.execute(
+                "DELETE FROM stream_events WHERE epoch=? AND seq<=?", (self.epoch, last)
+            ).rowcount
+            self._conn.execute(
+                "UPDATE stream_retention SET floor=max(floor,?) WHERE epoch=?", (last, self.epoch),
+            )
+            return deleted
+
+    def stream_high_watermark(self):
+        with self._lock:
+            row = self._conn.execute("SELECT high FROM stream_retention WHERE epoch=?", (self.epoch,)).fetchone()
+            return row[0] if row else 0
+
+    def stream_panel(self, plugin_id, panel_id):
+        with self._lock:
+            row = self._conn.execute("SELECT data FROM stream_panels WHERE epoch=? AND plugin_id=? AND panel_id=?",
+                                     (self.epoch, plugin_id, panel_id)).fetchone()
+            return json.loads(row[0])["panel"] if row else None
+
     def stream_events(self, *, after=0, limit=50, epoch=None):
-        if after < 0 or not 1 <= limit <= 100:
+        if type(after) is not int or after < 0 or type(limit) is not int or not 1 <= limit <= 100:
             raise StoreError("INVALID_REQUEST")
         epoch = epoch or self.epoch
         if epoch != self.epoch:
             raise StoreError("CURSOR_EXPIRED")
-        with self._lock:
-            maximum = self._conn.execute("SELECT COALESCE(max(seq),0) FROM stream_events WHERE epoch=?", (epoch,)).fetchone()[0]
+        error = None
+        rows = []
+        with self._write():
+            self.prune_stream_events()
+            maximum = self.stream_high_watermark()
             if after > maximum:
-                raise StoreError("INVALID_REQUEST", "future cursor")
-            first = self._conn.execute("SELECT min(seq) FROM stream_events WHERE epoch=?", (epoch,)).fetchone()[0]
-            if first is not None and after and after < first - 1:
-                raise StoreError("CURSOR_EXPIRED")
-            rows = self._conn.execute(
-                "SELECT * FROM stream_events WHERE epoch=? AND seq>? ORDER BY seq LIMIT ?", (epoch, after, limit + 1)
-            ).fetchall()
+                error = StoreError("INVALID_REQUEST", "future cursor")
+            else:
+                floor = self._conn.execute("SELECT floor FROM stream_retention WHERE epoch=?", (epoch,)).fetchone()
+                if floor is not None and after < floor[0]:
+                    error = StoreError("CURSOR_EXPIRED")
+                else:
+                    rows = self._conn.execute(
+                        "SELECT * FROM stream_events WHERE epoch=? AND seq>? ORDER BY seq LIMIT ?", (epoch, after, limit + 1)
+                    ).fetchall()
+        # A failed read must not roll back time-based cleanup performed above.
+        if error is not None:
+            raise error
         items = [{"seq": row["seq"], "epoch": row["epoch"], "type": row["type"], "data": json.loads(row["data"])} for row in rows[:limit]]
         return {"items": items, "next_after": items[-1]["seq"] if len(rows) > limit else None}
 

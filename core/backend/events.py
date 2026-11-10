@@ -9,7 +9,7 @@ from core.store import Store, StoreError
 KINDS = ('bots', 'sessions', 'tasks', 'decisions', 'events')
 
 
-def ledger(data_dir):
+def ledger(data_dir, *, stream_max_events=None):
     """Open data_dir/ledger.sqlite3. A new database gets a new epoch; restarts keep it."""
     data_dir = Path(data_dir)
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -23,7 +23,8 @@ def ledger(data_dir):
         os.replace(tmp, marker)
     if not db.exists():  # SQLite gives -wal/-shm the mode of the database file
         os.close(os.open(db, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    return Store(db, epoch=epoch)
+    options = {} if stream_max_events is None else {'stream_max_events': stream_max_events}
+    return Store(db, epoch=epoch, **options)
 
 
 def atomic(store):
@@ -48,8 +49,7 @@ class StoreEvents:
 
     def snapshot(self):
         with atomic(self.store):
-            high = rows(self.store, 'SELECT COALESCE(max(seq),0) AS n FROM stream_events WHERE epoch=?',
-                        self.store.epoch)[0]['n']
+            high = self.store.stream_high_watermark()
             objects = {kind: (self.store.event_snapshot()['events'] if kind == 'events' else
                               list(self.loaders[kind](self.store)) if kind in self.loaders else [])
                        for kind in KINDS}
