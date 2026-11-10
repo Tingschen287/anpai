@@ -1,5 +1,18 @@
 import Foundation
 
+private struct ContractKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { return nil }
+}
+private func requireKeys(_ decoder: any Decoder, _ allowed: Set<String>) throws {
+    let container = try decoder.container(keyedBy: ContractKey.self)
+    if let extra = container.allKeys.first(where: { !allowed.contains($0.stringValue) }) {
+        throw DecodingError.dataCorruptedError(forKey: extra, in: container, debugDescription: "Unknown contract field")
+    }
+}
+
 /// Contract field names are preserved. All strings are plain, untrusted data.
 public enum AnpaiAPI {
     public struct Ref: Codable, Sendable, Equatable {
@@ -129,6 +142,7 @@ public enum AnpaiAPI {
         @Null public var answered_by: String?
         @Null public var answered_via: String?
         @Null public var action_approve_option: String?
+        @OptionalID public var event_id: String?
     }
     public struct AnswerInput: Codable, Sendable, Equatable {
         public var answer: String
@@ -280,6 +294,7 @@ public enum AnpaiAPI {
             public var sessions: [Session]
             public var tasks: [Task]
             public var decisions: [Decision]
+            public var events: [Event]?
         }
     }
     public struct Task: Codable, Sendable, Equatable {
@@ -333,11 +348,123 @@ public enum AnpaiAPI {
         @Null public var triage: Triage?
         @Null public var route: String?
         public var received_at: String
+        public var processing: Processing?
+        public var links: [Link]?
         public struct Triage: Codable, Sendable, Equatable {
             public var category: String
             public var urgency: String
             public var summary: String
         }
+        public struct Processing: Codable, Sendable, Equatable {
+            public var stage: String
+            public var status: String
+            public var reason: String?
+            enum CodingKeys: String, CodingKey { case stage, status, reason }
+            public init(from decoder: any Decoder) throws {
+                try requireKeys(decoder, ["stage", "status", "reason"])
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                stage = try c.decode(String.self, forKey: .stage)
+                status = try c.decode(String.self, forKey: .status)
+                reason = c.contains(.reason) ? try c.decode(String.self, forKey: .reason) : nil
+                guard ["received", "triaged", "routed"].contains(stage),
+                      ["pending", "processing", "failed", "limited", "recovered"].contains(status),
+                      reason.map({ !$0.isEmpty }) ?? true else {
+                    throw DecodingError.dataCorruptedError(forKey: .status, in: c, debugDescription: "Invalid event processing")
+                }
+            }
+        }
+        public struct Link: Codable, Sendable, Equatable {
+            public var bot_id: String?
+            public var session_id: String?
+            public var message_id: String?
+            public var action_id: String?
+            public var decision_id: String?
+            enum CodingKeys: String, CodingKey { case bot_id, session_id, message_id, action_id, decision_id }
+            public init(from decoder: any Decoder) throws {
+                try requireKeys(decoder, ["bot_id", "session_id", "message_id", "action_id", "decision_id"])
+                let c = try decoder.container(keyedBy: CodingKeys.self)
+                func value(_ key: CodingKeys) throws -> String? {
+                    guard c.contains(key) else { return nil }
+                    let value = try c.decode(String.self, forKey: key)
+                    guard !value.isEmpty else { throw DecodingError.dataCorruptedError(forKey: key, in: c, debugDescription: "Empty link") }
+                    return value
+                }
+                bot_id = try value(.bot_id); session_id = try value(.session_id); message_id = try value(.message_id)
+                action_id = try value(.action_id); decision_id = try value(.decision_id)
+                guard [bot_id, session_id, message_id, action_id, decision_id].contains(where: { $0 != nil }) else {
+                    throw DecodingError.dataCorruptedError(forKey: .bot_id, in: c, debugDescription: "Empty link")
+                }
+            }
+        }
+    }
+    public struct Action: Codable, Sendable, Equatable {
+        public var id: String
+        public var target: ActionTarget
+        public var action: String
+        public var arguments: [String: JSONValue]
+        public var effect: String
+        public var outcome: String
+        public var status: String
+        public var shadow: Bool
+        public var executed: Bool
+        @Null public var output_ref: Ref?
+        @Null public var decision_id: String?
+        public var created_at: String
+        @OptionalID public var event_id: String?
+    }
+    public struct Plugin: Codable, Sendable, Equatable {
+        public var id: String
+        public var name: String
+        public var version: String
+        public var manifest_hash: String
+        public var enabled: Bool
+        public var revision: Int
+        public var activation: [String]
+        public var events: [String]
+        public var panels: [PanelDescriptor]
+        public var actions: [PluginActionDescriptor]
+        public var permissions: [String]
+        public var grants: [String]
+        public var subscriptions: [String]
+        public var runtime: PluginRuntime?
+        public var capabilities_v1: PluginCapabilities?
+    }
+    public struct PluginRuntime: Codable, Sendable, Equatable {
+        public var state: String
+        public var reason: String?
+        enum CodingKeys: String, CodingKey { case state, reason }
+        public init(from decoder: any Decoder) throws {
+            try requireKeys(decoder, ["state", "reason"])
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            state = try c.decode(String.self, forKey: .state)
+            reason = c.contains(.reason) ? try c.decode(String.self, forKey: .reason) : nil
+            guard ["running", "disconnected", "crashed", "timed_out", "quarantined"].contains(state),
+                  reason.map({ !$0.isEmpty }) ?? true else {
+                throw DecodingError.dataCorruptedError(forKey: .state, in: c, debugDescription: "Invalid plugin runtime")
+            }
+        }
+    }
+    public struct PluginCapabilities: Codable, Sendable, Equatable {
+        public struct Activation: Codable, Sendable, Equatable {
+            public var when: String
+            public var event: String?
+            public var panel_id: String?
+        }
+        public var activation: [Activation]?
+        public var event_sources: [String]?
+        public var permissions: [String]?
+    }
+    public struct PanelDescriptor: Codable, Sendable, Equatable {
+        public var id: String
+        public var title: String
+        public var slot: String
+        public var kind: String
+    }
+    public struct PluginActionDescriptor: Codable, Sendable, Equatable {
+        public var id: String
+        public var title: String
+        public var parameters: [String: JSONValue]
+        public var effect: String
     }
     public struct ActionInput: Codable, Sendable, Equatable {
         public var target: ActionTarget

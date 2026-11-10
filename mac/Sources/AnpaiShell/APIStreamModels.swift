@@ -12,6 +12,24 @@ extension AnpaiAPI {
             var c = encoder.singleValueContainer(); try c.encode(wrappedValue)
         }
     }
+    /// Optional IDs may be omitted, but the contract does not permit null or an empty string.
+    @propertyWrapper public struct OptionalID: Codable, Sendable, Equatable {
+        public var wrappedValue: String?
+        public init(wrappedValue: String? = nil) { self.wrappedValue = wrappedValue }
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            let value = try c.decode(String.self)
+            guard !value.isEmpty else { throw DecodingError.dataCorruptedError(in: c, debugDescription: "Empty ID") }
+            wrappedValue = value
+        }
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.singleValueContainer()
+            guard let value = wrappedValue, !value.isEmpty else {
+                throw EncodingError.invalidValue(wrappedValue as Any, .init(codingPath: encoder.codingPath, debugDescription: "Empty ID"))
+            }
+            try c.encode(value)
+        }
+    }
     /// Generic tool/panel JSON stays inert; never turn strings into HTML or instructions.
     public indirect enum JSONValue: Codable, Sendable, Equatable {
         case null, bool(Bool), integer(Int), number(Double), string(String)
@@ -100,5 +118,18 @@ extension AnpaiAPI {
             case .turn(let v): try put("session.turn_event", v)
             }
         }
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decode(_ type: AnpaiAPI.OptionalID.Type, forKey key: Key) throws -> AnpaiAPI.OptionalID {
+        guard contains(key) else { return .init() }
+        return try .init(from: superDecoder(forKey: key))
+    }
+}
+extension KeyedEncodingContainer {
+    mutating func encode(_ value: AnpaiAPI.OptionalID, forKey key: Key) throws {
+        guard value.wrappedValue != nil else { return }
+        try value.encode(to: superEncoder(forKey: key))
     }
 }

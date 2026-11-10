@@ -2,6 +2,13 @@
 
 macOS 15 原生 SwiftUI 外壳。项目与节点只经 n075 的 Unix socket 读取服务取得；界面偏好只存本机。
 
+## M3 事件界面接线
+
+- `ConversationModel` 使用现有 `APIStream`：快照的 `objects.events` 是该水位的完整授权事件集；`event.received` 按事件 ID 整条替换。M3 服务须在快照中提供 events；旧快照不含该字段时仍能解码。
+- `APIClient.actionInvocations(eventID:after:limit:)` 读取 `/v1/action-invocations` 的分页历史；`EventModel` 对仅有正向关联的旧动作回退读取 `/v1/actions/{id}`。原文和草稿通过 `/v1/content/{sha256}` 读取，须返回相同引用和 `text/plain`，并由服务先完成过滤与对象授权。
+- 去向只显示 Event.route 和 links 中现有的 bot、会话、消息、动作及决定；决定也可通过 `event_id` 反查。外部动作只有 `shadow=true, executed=false` 时才作为只读草稿显示，界面不提供直接发送。
+- 待 owner 确认：额度配置及熔断恢复、监听规则的群/类型/优先级、分诊模型与失败重试、来源上下文与 thread 额度映射。界面不推断这些值，也不自动重试失败的分诊。
+
 ## M1 App 打包
 
 在仓库根目录执行（量仓须为下文规定的固定提交）：
