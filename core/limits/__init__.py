@@ -39,13 +39,14 @@ class Quota:
                     raise ValueError('invalid limit configuration')
                 self.limits[scope, metric] = min(maximum, 8) if metric == 'hops' else maximum
 
-    def buckets(self, *, bot, source, thread, thread_started_at, amounts, at=None):
+    def buckets(self, *, bot, source, thread, thread_started_at, amounts, at=None, allow_unknown=False):
         """Resolve all dimensions from authenticated service context and actual usage."""
         if any(not isinstance(x, str) or not x for x in (bot, source, thread)):
             raise ValueError('bot, source and verified thread are required')
         if not isinstance(amounts, dict) or set(amounts) - {'tokens', 'runs', 'wakeups', 'turns', 'hops'}:
             raise ValueError('invalid usage')
-        if any(type(n) is not int or n < 0 for n in amounts.values()):
+        if any((n is not None or not allow_unknown) and (type(n) is not int or n < 0)
+               for n in amounts.values()):
             raise ValueError('invalid usage')
         now = at if at is not None else self.clock()
         _utc(now)
@@ -60,7 +61,8 @@ class Quota:
                 period = 'thread' if scope == 'thread' else 'day'
                 result.append({'scope': scope, 'key': keys[scope], 'metric': metric,
                     'period': period, 'timezone': self.zone.key, 'window_start': starts[period],
-                    'maximum': self.limits[scope, metric], 'amount': amounts.get(metric, 0)})
+                    'maximum': self.limits[scope, metric],
+                    'amount': amounts.get(metric, None if allow_unknown else 0)})
         return result
 
     def _charges(self, buckets, *, replay=False):
@@ -136,7 +138,7 @@ class Quota:
 
     def commit_usage(self, event_id, charge_id, *, bot, source, thread, thread_started_at,
                      amounts, at=None, automatic=True):
-        """Commit known actual usage under a stable charge ID; human usage bypasses quotas."""
+        """Record actual usage even after overage; unknown dimensions remain null."""
         if not automatic:
             return {'accepted': True, 'limits': []}
         request = {'bot': bot, 'source': source, 'thread': thread, 'thread_started_at': _utc(thread_started_at),
@@ -146,11 +148,6 @@ class Quota:
             if event['source'] != source:
                 raise ValueError('source mismatch')
             buckets = self.buckets(bot=bot, source=source, thread=thread,
-                thread_started_at=thread_started_at, amounts=amounts, at=at)
-            # Actual usage already happened: unrelated exhausted buckets must not
-            # prevent its accounting. Admission alone applies the global breaker.
-            charges = [item for item in buckets if item['amount']]
-            if not charges:
-                raise ValueError('actual usage must contain a positive amount')
-            return self.store.commit_event_quota(event_id, charge_id, charges)
+                thread_started_at=thread_started_at, amounts=amounts, at=at, allow_unknown=True)
+            return self.store.record_event_usage(event_id, charge_id, buckets)
         return self._once(event_id, charge_id, 'usage', request, apply)

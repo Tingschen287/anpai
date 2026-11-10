@@ -87,6 +87,20 @@ def plugin(backend, params, query, body, headers):
     return 200, _plugin(backend, params['id'])
 
 
+def panel(backend, params, query, body, headers):
+    caller(headers)
+    plugin = _plugin(backend, params['id'])
+    if not any(item['id'] == params['panel'] for item in plugin['panels']):
+        raise APIError(404, 'NOT_FOUND')
+    found = rows(backend.store, "SELECT data FROM stream_events WHERE epoch=? AND type='panel.updated' "
+        "AND json_extract(data,'$.plugin_id')=? AND json_extract(data,'$.panel.id')=? ORDER BY seq DESC LIMIT 1",
+        backend.store.epoch, params['id'], params['panel'])
+    if not found:
+        raise APIError(404, 'NOT_FOUND')
+    import json
+    return 200, json.loads(found[0]['data'])['panel']
+
+
 def update_plugin(backend, params, query, body, headers):
     caller(headers)
     validate('PluginSettingsInput', body)
@@ -202,6 +216,7 @@ def limits(backend, params, query, body, headers):
 OPERATIONS = {
     'get_events': events, 'post_events': receive,
     'get_plugins': plugins, 'get_v1_plugins_id': plugin, 'patch_v1_plugins_id': update_plugin,
+    'get_plugins_id_panels_panel': panel,
     'post_actions': action, 'post_plugins_id_actions_action': action,
     'get_action_invocation': action_read, 'get_action_invocations': action_history,
     'get_core_actions': core_actions, 'get_limits': limits,

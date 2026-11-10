@@ -21,13 +21,11 @@ including its quota, route, links and notifications. Only a successful response
 after the outer transaction commits permits the caller to start work.
 
 `commit_usage(event_id, charge_id, bot=..., source=..., thread=...,
-thread_started_at=..., amounts=..., at=None)` charges additional known actual
-usage once via `commit_event_quota`. Do not charge the same usage both here and
-at admission. The store rejects an amount exceeding remaining capacity or a
-charge against an already tripped bucket; it does not record that actual usage.
-A caller that learns token use only after execution needs a separate actual-usage
-ledger/reconciliation before it can claim exact accounting. No estimate or
-invented zero fixes this store limitation.
+thread_started_at=..., amounts=..., at=None)` records additional actual usage once
+via `record_event_usage`, even after overage or a circuit-breaker trip. The result
+is an execution report, not admission. Unknown or omitted metrics are `None`;
+known zero must be explicit. Do not charge the same usage here and at admission.
+Use the execution's original quota window and a globally unique execution ID.
 
 Set `automatic=False` only for requests authenticated as human initiated. Such
 requests bypass automatic quotas; this package does not establish identity.

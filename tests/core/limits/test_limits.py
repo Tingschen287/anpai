@@ -153,10 +153,11 @@ class QuotaTests(unittest.TestCase):
         args = {'bot': 'bot', 'source': 'synthetic', 'thread': 'thread',
                 'thread_started_at': NOW - timedelta(days=1), 'amounts': {'tokens': 3}}
         first = quota.commit_usage('event', 'actual', **args)
-        self.assertTrue(first['accepted'])
+        self.assertEqual(first['execution_id'], 'actual')
         self.now += timedelta(days=1)
         self.assertEqual(quota.commit_usage('event', 'actual', **args), first)
-        self.assertEqual({r['used'] for r in self.store.list_limits()}, {3})
+        self.assertEqual({r['used'] for r in self.store.list_limits() if r['metric'] == 'tokens'}, {3})
+        self.assertTrue(all(c['amount'] is None for c in first['charges'] if c['metric'] != 'tokens'))
 
     def test_actual_tokens_are_recorded_after_a_turn_reaches_its_cap(self):
         self.event('event')
@@ -166,7 +167,7 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(self.admit(quota, 'event', usage=USAGE | {'tokens': 0})['quota']['accepted'])
         result = quota.commit_usage('event', 'actual', bot='bot', source='synthetic', thread='thread',
             thread_started_at=NOW - timedelta(days=1), amounts={'tokens': 3})
-        self.assertTrue(result['accepted'])
+        self.assertEqual(result['execution_id'], 'actual')
         tokens = [r for r in quota.status()['limits'] if r['metric'] == 'tokens']
         self.assertEqual({r['used'] for r in tokens}, {3})
 

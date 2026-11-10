@@ -207,6 +207,8 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
                 delivery = {'decision_id': decision_id, 'session_id': origin['session_id'], 'answer': body['answer']}
                 _internal(ctx, 'delivery', decision_id, {}, lambda: (201, delivery))
             ctx.store.append_stream_event('decision.answered', updated)
+            from .gate import notify_decision_events
+            notify_decision_events(ctx.store, decision_id)
             return 201, updated
 
         return authority.consume(body['proof'], caller['principal'], decision_id, body['answer'], apply)
@@ -217,7 +219,10 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
 @_handler
 def expire_decision(ctx, decision_id):
     def expire():
-        return 200, ctx.store.expire_decision(decision_id)
+        result = ctx.store.expire_decision(decision_id)
+        from .gate import notify_decision_events
+        notify_decision_events(ctx.store, decision_id)
+        return 200, result
     return _internal(ctx, 'expire', decision_id, {}, expire)[1]
 
 

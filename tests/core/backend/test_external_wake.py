@@ -1,0 +1,283 @@
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from core.api import APIError
+from core.backend import Backend, ledger, seed
+from core.backend.events import rows
+from core.backend.sessions import Turn, dispatch, now, set_state
+from core.connectors.acp import ACPConnector
+from core.connectors.claude import ClaudeConnector
+from core.connectors.codex import CodexConnector
+from core.connectors.grok import GrokConnector
+from core.connectors.service import ClaudeCode
+from core.limits import Quota
+from core.testing import activate
+
+LIMITS = {'bot': {'tokens': 100, 'runs': 20}, 'source': {'wakeups': 20},
+          'thread': {'turns': 20, 'hops': 8}, 'global': {'tokens': 100, 'runs': 20, 'wakeups': 20}}
+
+
+class ExternalWakeTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        config = self.root / 'test.json'
+        config.write_text('{}')
+        self.test = activate(config, {'ANPAI_TEST_MODE': '1'}, self.root)
+        self.store = ledger(self.root)
+        self.addCleanup(self.store.close)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_owner('local')
+        self.connectors = self.test.connectors(self.store, self.root, self.root)
+
+        async def triage(data):
+            return {'category': 'notice', 'urgency': 'normal', 'summary': 'filtered summary'}
+
+        self.backend = Backend(self.store, self.root, self.connectors,
+                               m3_config={'triage': triage, 'limits': LIMITS})
+        self.addCleanup(self.backend.close)
+        self.test.attach(self.backend)
+        definition = dict(seed.DEFAULT)
+        definition['executors'] = [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]
+        definition['listen'] = {'version': 1, 'rules': [{'match': {'source': 'synthetic'}, 'route': 'wake'}]}
+        self.store.create_bot('bot', 'Bot', definition)
+        self.backend.start()
+
+    def event(self, key):
+        event = self.backend.intake.receive(source='synthetic', sender_id='sender', dedupe_key=key,
+            raw_text='original private text ' + key, principal='local', trust='external')
+        self.backend.m3.schedule(event['id'])
+        return event['id']
+
+    def wait_for(self, function):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            value = function()
+            if value:
+                return value
+            time.sleep(.01)
+        self.fail('timed out waiting for external work')
+
+    def test_fake_wake_summary_policy_draft_and_actual_usage(self):
+        event_id = self.event('one')
+        action = self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])
+        fake = self.connectors['fake']
+        self.assertEqual(len(fake.external_starts), 1)
+        policy = fake.external_starts[0]['external_policy']
+        self.assertEqual((policy['tools'], policy['read_only'], policy['shared_memory'], policy['environment']),
+                         ([], True, False, {}))
+        self.assertEqual(fake.external_environments, [{}])
+        envelope = fake.external_inputs[0]
+        self.assertEqual((envelope['external'], envelope['trust'], envelope['summary']),
+                         (True, 'external', 'filtered summary'))
+        self.assertNotIn('original private text', json.dumps(envelope))
+        self.assertEqual(envelope['raw_ref'], self.store.get_event(event_id)['raw_ref'])
+        stored = self.store.get_action_invocation(action[0]['id'])
+        self.assertEqual((stored['shadow'], stored['executed']), (True, False))
+        usage = self.store.list_event_usage(event_id)[0]
+        self.assertEqual({c['amount'] for c in usage['charges'] if c['metric'] == 'tokens'}, {5})
+        self.assertEqual({c['amount'] for c in usage['charges'] if c['metric'] == 'wakeups'}, {0})
+        stream = self.store.stream_events(limit=100)['items']
+        self.assertTrue(any(e['type'] == 'event.received' and any(l.get('action_id') == stored['id']
+            for l in e['data'].get('links', [])) for e in stream))
+        self.assertTrue({'intake_raw_before', 'intake_raw_saved', 'intake_event_before', 'intake_event_saved',
+                         'intake_triage_saved', 'intake_route_saved', 'intake_delivery_before',
+                         'intake_delivery_saved', 'quota_before_commit', 'quota_committed', 'draft_committed'}
+                        <= self.test.probe.hits.keys())
+
+    def test_busy_queue_drains_once_after_human_turn(self):
+        self.store.create_session('human', 'bot', 'fake', 'human', '.')
+        self.store.register_input_resource('resource', 'fake')
+        self.store.link_session_resource('human', 'resource')
+        lease = self.store.acquire_lease('resource', 'local', 'window', now(3600))
+        set_state(self.store, 'human', 'idle')
+        self.store.create_turn('human-turn', 'human')
+        session = set_state(self.store, 'human', 'busy')
+        turn = Turn(self.backend, session, 'human-turn', (lease['lease_id'], lease['generation']), principal='local')
+        first, second = self.event('first'), self.event('second')
+        self.wait_for(lambda: all(self.store.get_event(e)['processing'].get('reason') == 'QUEUED'
+                                  for e in (first, second)))
+        self.assertEqual(self.connectors['fake'].external_starts, [])
+        turn.finish('succeeded')
+        self.wait_for(lambda: all(self.store.list_action_invocations(event_id=e)['items'] for e in (first, second)))
+        self.assertEqual(len(self.connectors['fake'].external_starts), 2)
+        self.assertEqual([len(self.store.list_event_usage(e)) for e in (first, second)], [1, 1])
+
+    def test_missing_triage_is_visible_list_not_failure(self):
+        self.backend.intake.triage = None
+        event_id = self.event('no-triage')
+        event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['route'] else None))
+        self.assertEqual((event['route'], event['processing']['status'], event['processing']['reason']),
+                         ('list', 'limited', '未配置分诊，已放入列表'))
+        self.assertEqual(self.connectors['fake'].external_starts, [])
+
+    def test_unverified_connector_has_visible_restriction(self):
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root, command=('claude',))
+        event_id = self.event('unverified')
+        event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['route'] else None))
+        self.assertEqual((event['route'], event['processing']['status'], event['processing']['reason']),
+                         ('list', 'limited', '外部会话隔离未就绪，已放入列表'))
+        self.assertEqual(rows(self.store, "SELECT id FROM sessions WHERE origin='event'"), [])
+
+    def test_event_session_cannot_be_reused_as_a_human_turn_or_resume(self):
+        event_id = self.event('no-downgrade')
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])
+        session_id = next(link['session_id'] for link in self.store.get_event(event_id)['links']
+                          if link.get('session_id'))
+        held = rows(self.store, 'SELECT l.* FROM input_leases l JOIN session_input_resources r '
+                    'ON r.resource_id=l.resource_id WHERE r.session_id=?', session_id)[0]
+        headers = {'Idempotency-Key': 'inject', 'X-Anpai-Lease': held['lease_id'],
+                   'X-Anpai-Fence': str(held['generation'])}
+        message = {'mid': 'injected', 'thread': 'injected', 'to': 'bot', 'kind': 'question',
+                   'body_ref': self.store.get_event(event_id)['raw_ref']}
+        with self.assertRaises(APIError) as error:
+            self.backend.handle('post_sessions_id_messages', {'id': session_id}, {}, message, headers)
+        self.assertEqual(error.exception.code, 'FORBIDDEN')
+        self.backend.proofs = object()
+        with self.assertRaises(APIError) as error:
+            self.backend.handle('post_session_resume', {'id': session_id}, {},
+                {'lease_id': held['lease_id'], 'generation': held['generation'],
+                 'confirm': True, 'proof': 'p' * 32}, {'Idempotency-Key': 'resume'})
+        self.assertEqual(error.exception.code, 'CONFLICT')
+        self.assertIsNone(self.backend.identities.token(session_id))
+        token = self.backend.identities.issue(session_id, 'bot', 'external')
+        self.store.create_decision('proof-decision', 'owner only', ['yes', 'no'], 'no')
+        with self.assertRaises(APIError) as error:
+            self.backend.handle('post_decisions_id_answer', {'id': 'proof-decision'}, {},
+                {'answer': 'yes', 'proof': 'p' * 32},
+                {'Idempotency-Key': 'forged-answer', 'X-Anpai-Session': token})
+        self.assertEqual(error.exception.code, 'HUMAN_PROOF_REQUIRED')
+        self.assertEqual(self.store.get_decision('proof-decision')['state'], 'open')
+        self.store.create_turn('bad-turn', session_id)
+        session = set_state(self.store, session_id, 'busy')
+        turn = Turn(self.backend, session, 'bad-turn', (held['lease_id'], held['generation']), principal='local')
+        self.assertEqual(turn.environment(), {})
+        dispatch(self.backend, turn, 'send', 'must not be sent')
+        self.assertEqual(self.store.get_turn('bad-turn')['state'], 'failed')
+        self.assertEqual(len(self.connectors['fake'].external_inputs), 1)
+
+    def test_zero_default_and_actual_overage_trip(self):
+        self.backend.m3.quota = Quota(self.store)
+        blocked = self.event('zero')
+        self.wait_for(lambda: self.store.get_event(blocked)['processing'].get('status') == 'limited')
+        self.assertEqual(self.connectors['fake'].external_starts, [])
+
+        # A new ledger avoids the global breaker intentionally latched by the default limits.
+        with tempfile.TemporaryDirectory() as directory:
+            with ledger(directory) as store:
+                ref = {'path': 'content/x', 'sha256': 'a' * 64}
+                store.put_content(ref['sha256'], ref['path'], 'local')
+                store.record_event('e', 'synthetic', 'u', ref, 'k', 'external')
+                limits = {scope: dict(values) for scope, values in LIMITS.items()}
+                limits['global']['tokens'] = 2
+                quota = Quota(store, limits)
+                from datetime import datetime, timezone
+                start = datetime.now(timezone.utc)
+                result = quota.commit_usage('e', 'run', bot='bot', source='synthetic', thread='event-e',
+                    thread_started_at=start, amounts={'tokens': 5, 'runs': 1, 'turns': 1,
+                                                      'wakeups': 0, 'hops': None})
+                self.assertEqual(next(c['amount'] for c in result['charges']
+                                      if c['scope'] == 'global' and c['metric'] == 'tokens'), 5)
+                self.assertTrue(next(c['unknown'] for c in result['charges'] if c['metric'] == 'hops'))
+                self.assertTrue(quota.status()['tripped'])
+                self.assertIn('limit.tripped', [item['type'] for item in store.stream_events()['items']])
+
+    def test_recover_queued_event_without_duplicate_start(self):
+        self.backend.intake.busy = lambda _: True
+        event_id = self.event('recover')
+        self.wait_for(lambda: self.store.get_event(event_id)['processing'].get('reason') == 'QUEUED')
+        triage = self.backend.intake.triage
+        self.backend.close()
+        self.backend = Backend(self.store, self.root, self.connectors, m3_config={'triage': triage, 'limits': LIMITS})
+        self.addCleanup(self.backend.close)
+        self.backend.start()
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+        self.assertEqual(len(self.store.list_event_usage(event_id)), 1)
+
+    def test_recover_finished_turn_accounts_and_saves_draft_once(self):
+        self.backend.m3.work.completed = lambda *_: None  # crash after turn commit, before accounting
+        event_id = self.event('finish-recovery')
+        self.wait_for(lambda: rows(self.store, "SELECT id FROM session_turns WHERE state='succeeded'"))
+        self.assertEqual(self.store.list_event_usage(event_id), [])
+        triage = self.backend.intake.triage
+        self.backend.close()
+        self.backend = Backend(self.store, self.root, self.connectors, m3_config={'triage': triage, 'limits': LIMITS})
+        self.addCleanup(self.backend.close)
+        self.backend.start()
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])
+        self.assertEqual(len(self.store.list_event_usage(event_id)), 1)
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+
+    def test_busy_rechecked_at_turn_creation(self):
+        self.store.create_session('human', 'bot', 'fake', 'human', '.')
+        self.store.register_input_resource('resource', 'fake')
+        self.store.link_session_resource('human', 'resource')
+        lease = self.store.acquire_lease('resource', 'local', 'window', now(3600))
+        set_state(self.store, 'human', 'idle')
+        self.store.create_turn('human-turn', 'human')
+        session = set_state(self.store, 'human', 'busy')
+        turn = Turn(self.backend, session, 'human-turn', (lease['lease_id'], lease['generation']), principal='local')
+        self.backend.intake.busy = lambda _: False  # simulates a human turn starting after the first check
+        event_id = self.event('race')
+        self.wait_for(lambda: self.store.get_event(event_id)['processing'].get('reason') == 'QUEUED')
+        self.assertEqual(self.connectors['fake'].external_starts, [])
+        turn.finish('succeeded')
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+
+    def test_unknown_usage_is_null_and_invalid_result_never_creates_a_draft(self):
+        def missing_usage(turn, _text):
+            turn.output('not structured')
+            turn.finish('succeeded')
+        self.connectors['fake'].send = missing_usage
+        event_id = self.event('unknown-usage')
+        usage = self.wait_for(lambda: self.store.list_event_usage(event_id))
+        self.assertTrue(all(c['amount'] is None for c in usage[0]['charges'] if c['metric'] == 'tokens'))
+        self.wait_for(lambda: self.store.get_event(event_id)['processing'].get('reason')
+                      == 'STRUCTURED_RESULT_OR_DRAFT_INVALID')
+        self.assertEqual(self.store.list_action_invocations(event_id=event_id)['items'], [])
+
+    def test_signed_decision_republishes_linked_event_without_executing(self):
+        class Proof:
+            principal = 'local'
+            def consume(self, _proof, _principal, _decision, _answer, apply):
+                return apply()
+        self.backend.proofs = Proof()
+        self.backend.action_gate.set_outcome(('core', None, 'notify'), 'decision')
+        event_id = self.event('decision')
+        actions = self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])
+        action = self.store.get_action_invocation(actions[0]['id'])
+        self.assertEqual(action['status'], 'awaiting_decision')
+        decision_id = action['decision_id']
+        before = self.store.stream_events(limit=100)['items'][-1]['seq']
+        status, _ = self.backend.handle('post_decisions_id_answer', {'id': decision_id}, {},
+            {'answer': '批准', 'proof': 'signed-fixture'}, {'Idempotency-Key': 'answer'})
+        self.assertEqual(status, 201)
+        updates = self.store.stream_events(after=before, limit=100)['items']
+        self.assertTrue(any(item['type'] == 'event.received' and item['data'] == self.store.get_event(event_id)
+                            for item in updates))
+        self.assertFalse(self.store.get_action_invocation(action['id'])['executed'])
+
+    def test_production_isolation_cannot_be_enabled_by_config_or_environment(self):
+        for cls in (ClaudeCode, ClaudeConnector, ACPConnector, CodexConnector, GrokConnector):
+            self.assertIs(cls.external_isolation_verified, False)
+        path = self.root / 'production.json'
+        path.write_text(json.dumps({'external_isolation_verified': True}))
+        env = dict(os.environ, ANPAI_EXTERNAL_ISOLATION_VERIFIED='1')
+        result = subprocess.run([sys.executable, '-m', 'core.api', '--data-dir', str(self.root / 'prod'),
+                                 '--m3-config', str(path)], env=env, capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid M3 configuration', result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()
