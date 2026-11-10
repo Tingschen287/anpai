@@ -21,13 +21,11 @@ including its quota, route, links and notifications. Only a successful response
 after the outer transaction commits permits the caller to start work.
 
 `commit_usage(event_id, charge_id, bot=..., source=..., thread=...,
-thread_started_at=..., amounts=..., at=None)` charges additional known actual
-usage once via `commit_event_quota`. Do not charge the same usage both here and
-at admission. The store rejects an amount exceeding remaining capacity or a
-charge against an already tripped bucket; it does not record that actual usage.
-A caller that learns token use only after execution needs a separate actual-usage
-ledger/reconciliation before it can claim exact accounting. No estimate or
-invented zero fixes this store limitation.
+thread_started_at=..., amounts=..., at=None)` records additional actual usage once
+via `record_event_usage`, even after overage or a circuit-breaker trip. The result
+is an execution report, not admission. Unknown or omitted metrics are `None`;
+known zero must be explicit. Do not charge the same usage here and at admission.
+Use the execution's original quota window and a globally unique execution ID.
 
 Set `automatic=False` only for requests authenticated as human initiated. Such
 requests bypass automatic quotas; this package does not establish identity.
@@ -38,6 +36,12 @@ local midnight including DST. Thread windows use their supplied creation instant
 
 待 owner 确认：额度配置及熔断恢复入口、来源与 thread 归属。No public config
 or recovery API is added, and this package never guesses a thread mapping.
+事件轮次结果为 unknown 后，同一 bot 的排队事件保持可见且不重派；出口待 owner 确认。
+
+已执行轮次按启动时持久化的完整额度桶快照补账。缺少快照或入账失败时，
+所有自动事件停止；事件显示 `USAGE_UNRECORDED`，`GET /v1/limits` 返回带原因的冲突。
+事后入账的桶上限即使与已存上限不同也照实计入，已有桶继续使用其已存上限；
+这不改变 Store 的新工作准入规则。无快照的旧轮次不能猜测上限，须保持停机待处理。
 
 Fault probes are `quota_before_commit` (inside the outer transaction after quota
 and route changes, so a fault rolls all back) and `quota_committed` (after that

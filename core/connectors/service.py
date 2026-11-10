@@ -17,6 +17,8 @@ EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 class ClaudeCode(Connector):
     """Session workdirs are relative to workspace and must already exist inside it."""
 
+    external_isolation_verified = False
+
     def __init__(self, store, workspace, **options):
         gate = LeaseGate(store.lease_status)
         # Lease writes hold the store lock, so the check before a spawn cannot race a takeover.
@@ -29,7 +31,7 @@ class ClaudeCode(Connector):
     def _session(self, spec, executor, native, fresh, resource=None):
         # The regular CLI inherits the user's home, environment and tool settings.  It
         # does not provide a verified sandbox for an external-event session.
-        if spec.get('origin') == 'event':
+        if spec.get('origin') == 'event' and not type(self).external_isolation_verified:
             raise Refused('external event isolation unavailable')
         path = (self.workspace / spec['workdir']).resolve()
         if not path.is_relative_to(self.workspace) or not path.is_dir():
@@ -46,7 +48,7 @@ class ClaudeCode(Connector):
 
     def resume(self, old, new, executor):
         """Refuse unsafe event origins and sessions with a potentially active process."""
-        if old.get('origin') == 'event' or new.get('origin') == 'event':
+        if (old.get('origin') == 'event' or new.get('origin') == 'event') and not type(self).external_isolation_verified:
             raise Refused('external event isolation unavailable')
         prev = self.sessions.get(old['id'])
         with self.claude.gate.lock:
@@ -59,7 +61,7 @@ class ClaudeCode(Connector):
     def send(self, turn, text):
         # Check the durable origin again at the actual spawn boundary.  This also
         # rejects sessions prepared without an origin or restored from the ledger.
-        if turn.session.get('origin') == 'event':
+        if turn.session.get('origin') == 'event' and not type(self).external_isolation_verified:
             return turn.finish('failed', {'code': 'EXTERNAL_ISOLATION_UNAVAILABLE'})
         session = self.sessions.get(turn.session['id'])
         if session is None:  # neither started nor resumed by this process

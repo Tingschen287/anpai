@@ -44,6 +44,7 @@ class Connector:
     """
     version = None
     capabilities = {}
+    external_isolation_verified = False
 
     def start(self, session, executor):
         """Prepare a new native session; return its native id, or None while unknown."""
@@ -203,6 +204,8 @@ class Turn:
         self.lock = threading.RLock()
 
     def environment(self):
+        if self.session.get('origin') == 'event':
+            return {}
         return self.backend.environment(self.session['id'])
 
     def writable(self):
@@ -245,17 +248,23 @@ class Turn:
         if state not in ('succeeded', 'failed', 'unknown'):
             raise ValueError(state)
         hold(self.backend)
+        finished = False
         with self.lock, atomic(self.backend.store):
             self._flush()
             self._event('done' if state == 'succeeded' else 'error', scrub(payload or {}))
             current = self.backend.store.get_turn(self.id)['state']
             if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
                 self._close(state)
+                finished = True
+        if finished and state != 'unknown' and self.session['origin'] != 'event':
+            self.backend.m3.turn_finished(self.session['bot_id'])
+        return finished
 
     def stopped(self, kind, evidence):
         """Cancel receipt or verified stop ('cancel_receipt'/'execution_stopped'): the only way
         from cancel_pending to interrupted, and what makes an unknown turn resolvable."""
         hold(self.backend)
+        finished = False
         with self.lock, atomic(self.backend.store):
             self._flush()
             store = self.backend.store
@@ -267,7 +276,10 @@ class Turn:
             store.add_turn_stop_evidence(self.id, kind, save_text(self.backend, text, 'connector'))
             if current == 'cancel_pending':
                 self._close('interrupted')
-            return True
+                finished = True
+        if finished and self.session['origin'] != 'event':
+            self.backend.m3.turn_finished(self.session['bot_id'])
+        return True
 
     def _flush(self):
         if self.pending:
@@ -327,6 +339,11 @@ class InterruptContext:
 
 def dispatch(backend, turn, method, *args):
     """Hand a committed turn to its connector; a crashing connector leaves the turn unknown."""
+    if method == 'send' and turn.session.get('origin') == 'event':
+        from ._external import ExternalTurn
+        if type(turn) is not ExternalTurn:
+            turn.finish('failed', {'code': 'EXTERNAL_ISOLATION_UNAVAILABLE'})
+            return
     probe = getattr(backend, 'probe', None)
     if probe is not None and probe.defer(dispatch, backend, turn, method, *args):
         return  # test mode: held until the pausing fault is cleared; the request still answers
@@ -415,7 +432,8 @@ def send(backend, params, query, body, headers):
     accepted = {}
 
     def run():
-        store.get_session(sid)
+        if store.get_session(sid)['origin'] == 'event':
+            raise APIError(403, 'FORBIDDEN')
         require_lease(store, sid, handle, principal)
         if content_ref(backend, body['body_ref']['sha256'], principal)['path'] != body['body_ref']['path']:
             raise APIError(400, 'INVALID_REQUEST')
@@ -488,6 +506,8 @@ def resume(backend, params, query, body, headers):
 
     def run():
         old = store.get_session(old_id)
+        if old['origin'] == 'event':
+            raise APIError(409, 'CONFLICT')
         if old['state'] not in ('unknown', 'ended') or not old['cli_session_id']:
             raise APIError(409, 'CONFLICT')
         resource = require_lease(store, old_id, handle, principal)['resource_id']

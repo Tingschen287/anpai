@@ -44,7 +44,7 @@ class ServiceM3(unittest.TestCase):
         self.backend.intake = Intake(self.store, self.dir)
         self.scheduled, self.synced = [], []
         self.backend.m3 = SimpleNamespace(host=Host(), schedule=self.scheduled.append,
-                                          sync_plugin=self.synced.append)
+                                          sync_plugin=self.synced.append, work=self.backend.m3.work)
         catalog = {('plugin', 'fixture', 'send'): {'effect': 'external', 'outcome': 'decision',
                                                     'parameters': PARAMETERS}}
         self.backend.action_gate = ActionGate(catalog)
@@ -115,6 +115,17 @@ class ServiceM3(unittest.TestCase):
                          (snapshot['epoch'], snapshot['high_watermark']))[1]
         self.assertEqual(page['items'], [stream])
         self.assertEqual(self.call('GET', '/v1/stream/events?epoch=old&after=0')[0], 410)
+
+    def test_limits_exposes_unrecorded_usage_as_contract_error(self):
+        event = self.send_event(self.upload('one', 'usage-content'))[1]
+        self.store.set_event_processing(event['id'],
+            {'stage': 'routed', 'status': 'failed', 'reason': 'USAGE_UNRECORDED'})
+        status, body = self.call('GET', '/v1/limits')
+        self.assertEqual((status, body['error']['code']), (409, 'CONFLICT'))
+        self.assertIn('USAGE_UNRECORDED', body['error']['message'])
+        validate({'$ref': '#/components/schemas/Error'}, body)
+        self.store.set_event_processing(event['id'], {'stage': 'routed', 'status': 'recovered'})
+        self.assertEqual(self.call('GET', '/v1/limits')[0], 200)
 
     def test_plugin_access_and_shadow_action(self):
         code, plugin = self.call('GET', '/v1/plugins/fixture')

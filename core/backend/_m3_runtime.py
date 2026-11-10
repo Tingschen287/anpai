@@ -7,12 +7,24 @@ import threading
 from pathlib import Path
 
 from core.gate import ActionGate, bind_gate
-from core.intake import Intake
 from core.limits import Quota
-from core.plugin_host import Authorization, PluginError, PluginHost
+from core.plugin_host import Authorization, PluginError
+from core.plugin_host.schema import valid
 from core.store import StoreError
 
 from .events import rows
+from ._external import EventStore, ExternalWork, ServiceIntake
+from ._plugin_host import ServicePluginHost
+from .registry import SCHEMAS
+
+
+class _SyncProbe:
+    def __init__(self, probe):
+        self.probe = probe
+
+    def reached(self, name):
+        self.probe.reached(name)
+        self.probe.hold()
 
 
 class M3Runtime:
@@ -21,9 +33,13 @@ class M3Runtime:
         self.quota = Quota(backend.store, config.get('limits'), tz=config.get('timezone', 'UTC'))
         self.action_gate = ActionGate(config.get('catalog'), secrets=config.get('secrets', ()))
         bind_gate(backend.store, self.action_gate)
-        self.intake = Intake(backend.store, backend.data_dir, triage=config.get('triage'),
-                             configured_secrets=config.get('secrets', ()))
-        self.host = PluginHost(authorize=self.authorize, emit=self.emit, gate=self.action_gate.plugin_gate)
+        self.work = ExternalWork(self)
+        self.intake = ServiceIntake(EventStore(self), backend.data_dir, triage=config.get('triage'),
+                                    quota=self.work.plan, busy=self.work.busy, deliver=self.work.deliver,
+                                    configured_secrets=config.get('secrets', ()))
+        self.intake.work = self.work
+        self.host = ServicePluginHost(authorize=self.authorize, emit=self.emit, panel=self.panel,
+                                      project=self.project, gate=self.action_gate.plugin_gate)
         self.loop = self.thread = None
         self._loop_lock = threading.Lock()
         self.started = False
@@ -73,13 +89,19 @@ class M3Runtime:
                 connection.load_error = True
         pending = self.intake.recover()
         self.started = True
+        self.work.recover()
         if any('startup' in c.manifest['activation'] and self.authorize(pid).enabled
                for pid, c in self.host.connections.items()):
             self._ensure_loop()
             asyncio.run_coroutine_threadsafe(self.host.activate('startup'), self.loop)
         for event in pending:
             if event.get('processing', {}).get('status') == 'pending':
-                self.schedule(event['id'])
+                if event.get('route') == 'wake':
+                    for link in event.get('links', []):
+                        if link.get('bot_id'):
+                            self.turn_finished(link['bot_id'])
+                else:
+                    self.schedule(event['id'])
 
     def _ensure_loop(self):
         with self._loop_lock:
@@ -96,6 +118,21 @@ class M3Runtime:
                                         principal='plugin:' + plugin_id, trust=authorization.trust)
         self.schedule(event['id'])
         return {'accepted': True}
+
+    async def panel(self, plugin_id, params, authorization):
+        if not authorization.enabled or 'panels.update' not in authorization.grants:
+            raise StoreError('FORBIDDEN')
+        panel = self.action_gate._filter(params)
+        if not valid(SCHEMAS['Panel'], panel):
+            raise StoreError('INVALID_REQUEST')
+        await asyncio.to_thread(self.backend.store.append_stream_event, 'panel.updated',
+                                {'plugin_id': plugin_id, 'panel': panel})
+        return {'accepted': True}
+
+    async def project(self, plugin_id, params, authorization):
+        # Store exposes only get_task_projection; no public writer can bind/record
+        # a projection while preserving its ownership and revision constraints.
+        raise StoreError('NOT_IMPLEMENTED')
 
     def schedule(self, event_id):
         if self.started and not self.backend.closing.is_set():
@@ -118,10 +155,31 @@ class M3Runtime:
                     matched.append(bot['id'])
                     break
         if len(matched) == 1:
+            bot_id = matched[0]
+            from core.intake import match_route
+            bot = store.get_bot(bot_id)
+            route = match_route(bot['definition']['listen'], event, text)
+            if self.intake.triage is None:
+                store.route_event(event_id, 'list', links=[{'bot_id': bot_id}], processing={
+                    'stage': 'routed', 'status': 'limited', 'reason': '未配置分诊，已放入列表'})
+                return
+            if route == 'wake' and not self.work.verified(bot):
+                store.route_event(event_id, 'list', links=[{'bot_id': bot_id}], processing={
+                    'stage': 'routed', 'status': 'limited', 'reason': '外部会话隔离未就绪，已放入列表'})
+                return
             await self.intake.process(event_id, matched[0])
         else:
             reason = 'MULTIPLE_BOTS_OWNER_CONFIRMATION' if matched else 'NO_LISTENER'
             store.route_event(event_id, 'list', processing={'stage': 'routed', 'status': 'recovered', 'reason': reason})
+
+    def turn_finished(self, bot_id):
+        if self.started and not self.backend.closing.is_set():
+            self._ensure_loop()
+            asyncio.run_coroutine_threadsafe(self.intake.turn_finished(bot_id), self.loop)
+
+    def set_probe(self, probe):
+        self.intake.probe = probe
+        self.quota.probe = self.action_gate.probe = _SyncProbe(probe) if probe is not None else None
 
     def sync_plugin(self, plugin_id):
         if not self.started:

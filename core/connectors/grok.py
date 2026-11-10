@@ -41,6 +41,7 @@ class _Prompt:
 
 
 class GrokConnector:
+    external_isolation_verified = False
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
                         native_resume_exclusive=None, plan_mode_read_only=None,

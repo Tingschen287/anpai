@@ -121,7 +121,7 @@ def load(path):
     """The whole file is checked up front: a typo refuses to start instead of testing less."""
     config = json.loads(Path(path).read_text(encoding='utf-8'))
     fake = config.get('fake', {}) if isinstance(config, dict) else None
-    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3'}
+    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3', 'm3_triage'}
     if (not isinstance(fake, dict) or set(config) - fields
             or set(fake) - {'scripts', 'default', 'turn_timeout', 'cancel_timeout'}):
         raise ValueError('test config: unknown field')
@@ -140,12 +140,17 @@ def load(path):
         raise ValueError('invalid hold_run')
     usage = config.get('usage_sample', None)
     m3 = config.get('m3', None)
+    triage = config.get('m3_triage')
+    if triage is not None and (not isinstance(triage, dict) or set(triage) != {'category', 'urgency', 'summary'}
+            or any(not isinstance(value, str) or not value for value in triage.values())
+            or triage['urgency'] not in ('low', 'normal', 'high')):
+        raise ValueError('invalid m3_triage')
     return {'scripts': [script(s, f'scripts[{i}]') for i, s in enumerate(scripts)],
             'default': script(fake.get('default', DEFAULT), 'default'), 'faults': faults,
             'recovery_interval': numbers[0], 'turn_timeout': numbers[1], 'cancel_timeout': numbers[2],
             'quota_exhausted': quota, 'hold_run': hold,
             'usage_sample': None if usage is None else usage_spec(usage),
-            'm3': None if m3 is None else parse_config(m3)}
+            'm3': None if m3 is None else parse_config(m3), 'm3_triage': triage}
 
 
 class Probe:
@@ -237,7 +242,8 @@ class TestMode:
         for stale in [self.state / 'faults.json', *self.state.glob('inject-*.json')]:  # faults die with a process
             stale.unlink(missing_ok=True)
         write_private(self.state / 'fake.json', json.dumps({k: self.config[k] for k in ('scripts', 'default')}))
-        fake = ClaudeCode(store, workspace, command=(sys.executable, '-I', '-B', str(FAKE), '--state', str(self.state)),
+        from .fake_event import FakeCode
+        fake = FakeCode(store, workspace, command=(sys.executable, '-I', '-B', str(FAKE), '--state', str(self.state)),
                           allowed_tools=('Bash(anpai:*)',), turn_timeout=self.config['turn_timeout'],
                           cancel_timeout=self.config['cancel_timeout'])
         fake.version = 'test-fake'
@@ -247,6 +253,11 @@ class TestMode:
         """Hooks and initial faults before any request. Public routes stay the contract;
         test mode is the control socket, not a field on GET /v1/status."""
         self.backend, backend.probe = backend, self.probe
+        backend.m3.set_probe(self.probe)
+        if self.config['m3_triage'] is not None:
+            async def triage(_data):
+                return dict(self.config['m3_triage'])
+            backend.intake.triage = triage
         self.commands = [(c, c.claude.command) for c in backend.connectors.values() if isinstance(c, ClaudeCode)]
         self.timeouts = [(c, c.claude.turn_timeout) for c, _command in self.commands]
         for connector in backend.connectors.values():
@@ -261,6 +272,7 @@ class TestMode:
 
     def start(self):
         self.m3.bind()
+        self.backend.m3.set_probe(self.probe)
         self.recovery = Recovery(self.backend, self.config['recovery_interval'])
         self.server = ControlServer(self.state / 'control.sock', self.handle).start()
         return self
@@ -286,7 +298,11 @@ class TestMode:
     def status(self):
         """Control-socket marker. `run/test/control.sock` existing means test mode."""
         armed = self.probe.armed
+        fake = self.backend.connectors.get('fake')
         return {'test_mode': True, 'state_dir': str(self.state), 'hits': dict(self.probe.hits),
+                'external_starts': list(getattr(fake, 'external_starts', [])),
+                'external_inputs': list(getattr(fake, 'external_inputs', [])),
+                'external_environments': list(getattr(fake, 'external_environments', [])),
                 'boundary': f'{armed[1]}_at_{armed[0]}' if armed else None, 'paused': not self.probe.running.is_set(),
                 'connector_fault': self.connector_fault, 'recovery_cycles': self.recovery.cycles if self.recovery else 0,
                 'quota_exhausted': sorted(self.quota_exhausted), 'hold_run': self.probe.hold_status,

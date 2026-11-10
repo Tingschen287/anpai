@@ -49,7 +49,7 @@ class Service:
     """One core.api process; config None means no --test-config, flag None no ANPAI_TEST_MODE.
     HOME is the scratch root, so even a broken guard never reaches the real ~/.anpai."""
 
-    def __init__(self, root, config=None, flag='1', data_dir=True):
+    def __init__(self, root, config=None, flag='1', data_dir=True, m3=None):
         self.root, self.data = Path(root), Path(root) / 'data'
         (self.root / 'ws/m1').mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')}
@@ -61,6 +61,9 @@ class Service:
         if config is not None:
             (self.root / 'test.json').write_text(json.dumps(config))
             argv += ['--test-config', str(self.root / 'test.json')]
+        if m3 is not None:
+            (self.root / 'm3.json').write_text(json.dumps(m3))
+            argv += ['--m3-config', str(self.root / 'm3.json')]
         self.log = (self.root / 'service.log').open('a+')
         self.proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=self.log,
                                      start_new_session=True)
@@ -175,6 +178,51 @@ class Base(unittest.TestCase):
         items = self.req('GET', f'/v1/sessions/{s["id"]}/messages')['items']
         return ''.join(self.req('GET', '/v1/content/' + m['message']['body_ref']['sha256'])['text']
                        for m in items if m['message']['from'] == s['bot_id'])
+
+
+class EventWakeHTTPTests(Base):
+    def test_real_service_http_to_fake_shadow_draft(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        directory = tmp.name
+        limits = {'bot': {'tokens': 100, 'runs': 10}, 'source': {'wakeups': 10},
+                  'thread': {'turns': 10, 'hops': 8}, 'global': {'tokens': 100, 'runs': 10, 'wakeups': 10}}
+        config = {'m3_triage': {'category': 'notice', 'urgency': 'normal', 'summary': 'summary only'}}
+        self.service = Service(directory, config, m3={'limits': limits})
+        self.addCleanup(self.service.stop)
+        bot = {**BOT, 'listen': {'version': 1, 'rules': [
+            {'match': {'source': 'synthetic'}, 'route': 'wake'}]}}
+        self.req('POST', '/v1/bots', bot, 201)
+        ref = self.req('POST', '/v1/content', {'text': 'raw private source', 'media_type': 'text/plain'}, 201)
+        event = self.req('POST', '/v1/events', {'source': 'synthetic', 'sender_id': 'u',
+                         'dedupe_key': 'one', 'raw_ref': ref}, 201)
+        actions = self.until(lambda: self.req('GET', '/v1/action-invocations?event_id=' + event['id'])['items'])
+        self.assertEqual((actions[0]['event_id'], actions[0]['shadow'], actions[0]['executed']),
+                         (event['id'], True, False))
+        status = self.service.control(op='status')
+        self.assertEqual(status['external_inputs'][0]['summary'], 'summary only')
+        self.assertNotIn('raw private source', json.dumps(status['external_inputs']))
+        self.assertEqual(status['external_environments'], [{}])
+        self.assertTrue({'quota_committed', 'draft_committed'} <= status['hits'].keys())
+
+    def test_production_start_keeps_external_event_visible_without_starting_session(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        self.service = Service(tmp.name, config=None, flag=None)
+        self.addCleanup(self.service.stop)
+        bot = {**BOT, 'executors': [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}],
+               'listen': {'version': 1, 'rules': [{'match': {'source': 'synthetic'}, 'route': 'wake'}]}}
+        self.req('POST', '/v1/bots', bot, 201)
+        ref = self.req('POST', '/v1/content', {'text': 'external source', 'media_type': 'text/plain'}, 201)
+        event = self.req('POST', '/v1/events', {'source': 'synthetic', 'sender_id': 'u',
+                         'dedupe_key': 'one', 'raw_ref': ref}, 201)
+        def listed():
+            items = self.req('GET', '/v1/events')['items']
+            return next((item for item in items if item['id'] == event['id'] and item['route']), None)
+        current = self.until(listed)
+        self.assertEqual((current['route'], current['processing']['status']), ('list', 'limited'))
+        self.assertEqual(self.req('GET', '/v1/sessions')['items'], [])
+        self.assertFalse(self.service.state.exists())
 
 
 class GateTests(Base):
