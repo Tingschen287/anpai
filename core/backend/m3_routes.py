@@ -204,6 +204,8 @@ def core_actions(backend, params, query, body, headers):
 
 def limits(backend, params, query, body, headers):
     caller(headers)
+    if backend.m3.work.unrecorded():
+        raise APIError(409, 'CONFLICT', 'USAGE_UNRECORDED：存在未结清用量，自动事件已暂停')
     after, limit = page_args(query)
     items = backend.store.list_limits()
     if 'bot' in query:

@@ -803,8 +803,8 @@ class Store:
                 row = self._conn.execute("SELECT * FROM limits WHERE " + where, key).fetchone()
                 if row is None:
                     raise StoreError("INVALID_REQUEST", "invalid usage bucket")
-                if row["maximum"] != item["maximum"]:
-                    raise StoreError("CONFLICT", "usage maximum differs from stored bucket")
+                # Usage already happened. A changed bucket maximum must not
+                # prevent accounting; retain the stored maximum and trip rule.
                 used = row["used"] if item["amount"] is None else row["used"] + item["amount"]
                 if used > 2**63 - 1:
                     raise StoreError("INVALID_REQUEST", "usage total exceeds SQLite integer range")

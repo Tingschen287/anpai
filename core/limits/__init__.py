@@ -131,23 +131,66 @@ class Quota:
             buckets = self.buckets(bot=bot, source=event['source'], thread=thread,
                 thread_started_at=thread_started_at, amounts=amounts, at=at)
             charges = self._charges(buckets, replay=event['route'] is not None)
-            return self.store.admit_event_route(event_id, charge_id, charges, route,
-                                                links=request['links'], processing=processing)
+            result = self.store.admit_event_route(event_id, charge_id, charges, route,
+                                                  links=request['links'], processing=processing)
+            # Persist every bucket, not just the positive admission charges. The
+            # outer idempotency transaction commits this with the route.
+            result['usage_buckets'] = buckets
+            return result
         # execute_idempotent holds the store transaction across breaker check and routing.
         return self._once(event_id, charge_id, 'route', request, apply)
 
     def commit_usage(self, event_id, charge_id, *, bot, source, thread, thread_started_at,
-                     amounts, at=None, automatic=True):
+                     amounts, at=None, automatic=True, snapshot=None):
         """Record actual usage even after overage; unknown dimensions remain null."""
         if not automatic:
             return {'accepted': True, 'limits': []}
         request = {'bot': bot, 'source': source, 'thread': thread, 'thread_started_at': _utc(thread_started_at),
                    'amounts': amounts, 'at': _utc(at) if at is not None else None}
+        if snapshot is not None:
+            request['snapshot'] = snapshot
         def apply():
             event = self.store.get_event(event_id)
             if event['source'] != source:
                 raise ValueError('source mismatch')
-            buckets = self.buckets(bot=bot, source=source, thread=thread,
-                thread_started_at=thread_started_at, amounts=amounts, at=at, allow_unknown=True)
+            if snapshot is None:
+                buckets = self.buckets(bot=bot, source=source, thread=thread,
+                    thread_started_at=thread_started_at, amounts=amounts, at=at, allow_unknown=True)
+            else:
+                keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
+                expected = {(scope, metric) for scope, metrics in _METRICS.items() for metric in metrics}
+                if (not isinstance(snapshot, list) or len(snapshot) != len(expected)
+                        or {(b['scope'], b['metric']) for b in snapshot} != expected
+                        or any(b['key'] != keys[b['scope']] for b in snapshot)
+                        or not isinstance(amounts, dict) or set(amounts) - {'tokens', 'runs', 'wakeups', 'turns', 'hops'}
+                        or any(v is not None and (type(v) is not int or v < 0) for v in amounts.values())):
+                    raise ValueError('invalid usage snapshot')
+                buckets = [{**b, 'amount': amounts.get(b['metric'])} for b in snapshot]
             return self.store.record_event_usage(event_id, charge_id, buckets)
         return self._once(event_id, charge_id, 'usage', request, apply)
+
+    def queued_snapshot(self, event, bot, admission):
+        """Recheck an already charged wake against current limits before starting it.
+
+        The original charge cannot be silently moved into another quota window.
+        Call while holding the store transaction that creates the event turn.
+        """
+        start = datetime.fromisoformat(event['received_at'].replace('Z', '+00:00'))
+        amounts = {'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 0, 'hops': 0}
+        current = self.buckets(bot=bot, source=event['source'], thread='event-' + event['id'],
+                               thread_started_at=start, amounts=amounts)
+        original = admission.get('usage_buckets')
+        fields = ('scope', 'key', 'metric', 'period', 'timezone', 'window_start')
+        identity = lambda b: tuple(b[k] for k in fields)
+        if not isinstance(original, list) or {identity(b) for b in original} != {identity(b) for b in current}:
+            return None
+        rows = self.store.list_limits()
+        if any(b['scope'] == 'global' and b['tripped'] for b in rows):
+            return None
+        existing = {identity(b): b for b in rows}
+        for bucket in current:
+            row = existing.get(identity(bucket))
+            used = row['used'] if row else 0
+            if (row and row['tripped']) or (used > bucket['maximum'] if bucket['amount'] else used >= bucket['maximum']):
+                return None
+        return current

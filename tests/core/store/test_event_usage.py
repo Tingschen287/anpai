@@ -165,16 +165,21 @@ class EventUsageTests(unittest.TestCase):
         self.assertEqual(self.trips(), [])
         self.assertEqual(self.store.list_event_usage("e"), [])
 
-    def test_later_bucket_conflict_rolls_back_earlier_increment(self):
+    def test_changed_maximum_still_records_usage_without_changing_admission(self):
         self.report("before", 2)
         charges = self.charges(6)
         charges[1]["maximum"] = 10
-        with self.assertRaises(StoreError) as caught:
-            self.store.record_event_usage("e", "conflict", charges)
-        self.assertEqual(caught.exception.code, "CONFLICT")
-        self.assertEqual([row["used"] for row in self.store.list_limits()], [2, 2])
-        self.assertEqual(self.trips(), [])
-        self.assertEqual(len(self.store.list_event_usage("e")), 1)
+        report = self.store.record_event_usage("e", "changed-maximum", charges)
+        self.assertEqual([row["maximum"] for row in report["limits"]], [5, 5])
+        self.assertEqual([row["used"] for row in report["limits"]], [8, 8])
+        self.assertTrue(all(row["tripped"] for row in report["limits"]))
+        self.assertEqual(report["charges"][1]["maximum"], 10)
+        self.reopen()
+        self.assertEqual(self.store.record_event_usage("e", "changed-maximum", charges), report)
+        self.event("next")
+        self.assertFalse(self.store.admit_event_route("next", "wake", self.charges(1), "wake")["quota"]["accepted"])
+        with self.assertRaises(StoreError):
+            self.store.admit_event_route("next", "new-config", self.charges(1, 10), "wake")
 
     def test_invalid_reports_do_not_write(self):
         bad = [[], self.charges(-1), self.charges(True), self.charges(1.5), self.charges("unknown"),

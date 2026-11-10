@@ -18,15 +18,43 @@ def timestamp(value):
 
 
 class ServiceIntake(Intake):
+    WAIT_USAGE = '等待未结清用量入账'
+    WAIT_UNKNOWN = '等待处理结果不明的上一轮'
+    WAIT_LIMIT = '等待额度熔断处理'
+    QUEUE_REASONS = ('QUEUED', WAIT_USAGE, WAIT_UNKNOWN, WAIT_LIMIT)
+
+    def mark_queue(self, bot_id, reason):
+        for event in self._events(bot_id):
+            state = event.get('processing', {})
+            if (event['route'] == 'wake' and state.get('status') == 'pending'
+                    and state.get('reason') in self.QUEUE_REASONS and state['reason'] != reason):
+                self._state(event['id'], 'routed', 'pending', reason)
+
     async def drain(self, bot_id):
+        if self.work.unrecorded():
+            self.mark_queue(bot_id, self.WAIT_USAGE)
+            return
+        if self.work.unknown(bot_id):
+            self.mark_queue(bot_id, self.WAIT_UNKNOWN)
+            return
+        if self.work.runtime.quota.status()['tripped']:
+            self.mark_queue(bot_id, self.WAIT_LIMIT)
+            return
+        self.mark_queue(bot_id, 'QUEUED')
         try:
             return await super().drain(bot_id)
         except StoreError:
-            event_id = self.work.deferred.pop(bot_id, None)
-            if event_id is None:
+            deferred = self.work.deferred.pop(bot_id, None)
+            if deferred is None:
                 raise
+            event_id, reason = deferred
             self._active.discard(bot_id)
-            self._state(event_id, 'routed', 'pending', 'QUEUED')
+            if reason:
+                self._state(event_id, 'routed', 'limited', reason)
+            else:
+                wait = (self.WAIT_USAGE if self.work.unrecorded() else self.WAIT_UNKNOWN if self.work.unknown(bot_id)
+                        else self.WAIT_LIMIT if self.work.runtime.quota.status()['tripped'] else 'QUEUED')
+                self._state(event_id, 'routed', 'pending', wait)
 
 
 class EventStore:
@@ -120,8 +148,22 @@ class ExternalWork:
     def plan(self, event, bot_id):
         return 'wake', {'event_id': event['id'], 'bot': bot_id}
 
+    def unrecorded(self):
+        return bool(rows(self.backend.store,
+            "SELECT e.id FROM events e WHERE json_extract(e.processing,'$.reason')='USAGE_UNRECORDED' "
+            "OR EXISTS (SELECT 1 FROM event_links l JOIN sessions s ON s.id=l.session_id "
+            "JOIN session_turns t ON t.session_id=s.id WHERE l.event_id=e.id AND l.message_id IS NOT NULL "
+            "AND s.origin='event' AND t.state IN ('succeeded','failed','interrupted','unknown') "
+            "AND NOT EXISTS (SELECT 1 FROM event_operations o WHERE o.event_id=e.id "
+            "AND o.kind='usage' AND o.operation_key=t.id)) LIMIT 1"))
+
+    def unknown(self, bot_id):
+        return bool(rows(self.backend.store, "SELECT t.id FROM session_turns t JOIN sessions s ON s.id=t.session_id "
+            "WHERE s.bot_id=? AND t.state='unknown' AND NOT EXISTS "
+            "(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) LIMIT 1", bot_id))
+
     def busy(self, bot_id):
-        if self.runtime.quota.status()['tripped']:
+        if self.unrecorded() or self.runtime.quota.status()['tripped']:
             return True
         return bool(rows(self.backend.store, "SELECT t.id FROM session_turns t JOIN sessions s ON s.id=t.session_id "
             "WHERE s.bot_id=? AND t.state IN ('running','cancel_pending','unknown') AND NOT EXISTS "
@@ -146,8 +188,22 @@ class ExternalWork:
             # The supervisor can become busy after intake's initial check. Recheck
             # under the same lock used to create every ordinary human turn.
             if self.busy(bot_id):
-                self.deferred[bot_id] = envelope['event_id']
+                self.deferred[bot_id] = (envelope['event_id'], None)
                 raise StoreError('CONFLICT')
+            event_id = envelope['event_id']
+            admission = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-quota' "
+                "AND method='INTERNAL' AND path=? AND key='wake'", '/quota/route/' + event_id)
+            if not admission:
+                self.deferred[bot_id] = (event_id, '缺少原始额度准入记录')
+                raise StoreError('CONFLICT')
+            snapshot = self.runtime.quota.queued_snapshot(store.get_event(event_id), bot_id,
+                                                          json.loads(admission[0]['response']))
+            if snapshot is None:
+                self.deferred[bot_id] = (event_id, '当前额度不足或准入窗口已变化')
+                raise StoreError('CONFLICT')
+            store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/start/' + event_id, 'start',
+                {'event_id': event_id, 'bot': bot_id}, lambda: (200, {'snapshot': snapshot}),
+                expires_at='9999-12-31T23:59:59Z')
             native = driver.start(spec, executor)
             store.create_session(sid, bot_id, executor['cli'], 'event', spec['workdir'],
                                  bot_version=bot['version'], cli_session_id=native)
@@ -172,24 +228,27 @@ class ExternalWork:
         store = self.backend.store
         event, turn = store.get_event(event_id), store.get_turn(turn_id)
         try:
-            admission = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-quota' "
-                "AND method='INTERNAL' AND path=? AND key='wake'", '/quota/route/' + event_id)[0]
-            limits = json.loads(admission['response'])['quota']['limits']
-            day = next(timestamp(item['window_start']) for item in limits if item['scope'] == 'source')
-            started = timestamp(event['received_at'])
-            usage = rows(store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='usage' "
-                         "AND late=0 ORDER BY seq DESC LIMIT 1", turn_id)
-            counts = json.loads(usage[0]['payload']) if usage else {}
-            tokens = [counts.get('input_tokens'), counts.get('output_tokens')]
-            total = sum(tokens) if turn['state'] != 'unknown' and all(type(n) is int and n >= 0 for n in tokens) else None
-            completed = None if turn['state'] == 'unknown' else 1
-            self.runtime.quota.commit_usage(event_id, turn_id, bot=bot_id, source=event['source'],
-                thread='event-' + event_id, thread_started_at=started, at=max(day, started),
-                amounts={'tokens': total, 'runs': completed, 'wakeups': 0, 'turns': completed, 'hops': 0})
+            if not any(report['execution_id'] == turn_id for report in store.list_event_usage(event_id)):
+                saved = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-quota' "
+                    "AND method='INTERNAL' AND path=? AND key='start'", '/quota/start/' + event_id)
+                if not saved:
+                    raise ValueError('missing admission snapshot')
+                snapshot = json.loads(saved[0]['response'])['snapshot']
+                usage = rows(store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='usage' "
+                             "AND late=0 ORDER BY seq DESC LIMIT 1", turn_id)
+                counts = json.loads(usage[0]['payload']) if usage else {}
+                tokens = [counts.get('input_tokens'), counts.get('output_tokens')]
+                total = sum(tokens) if turn['state'] != 'unknown' and all(type(n) is int and n >= 0 for n in tokens) else None
+                completed = None if turn['state'] == 'unknown' else 1
+                self.runtime.quota.commit_usage(event_id, turn_id, bot=bot_id, source=event['source'],
+                    thread='event-' + event_id, thread_started_at=timestamp(event['received_at']), snapshot=snapshot,
+                    amounts={'tokens': total, 'runs': completed, 'wakeups': 0, 'turns': completed, 'hops': 0})
         except Exception:
             store.set_event_processing(event_id, {'stage': 'routed', 'status': 'failed', 'reason': 'USAGE_UNRECORDED'})
             return  # do not start further automatic work with an unaccounted turn
-        if turn['state'] == 'succeeded':
+        if event.get('processing', {}).get('reason') == 'USAGE_UNRECORDED':
+            store.set_event_processing(event_id, {'stage': 'routed', 'status': 'recovered', 'reason': 'DELIVERED'})
+        if turn['state'] == 'succeeded' and not store.list_action_invocations(event_id=event_id)['items']:
             try:
                 output = rows(store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='text' "
                               "AND late=0 ORDER BY seq", turn_id)
@@ -217,8 +276,15 @@ class ExternalWork:
             except (APIError, ValueError, TypeError, KeyError, StoreError):
                 store.set_event_processing(event_id, {'stage': 'routed', 'status': 'failed',
                                                       'reason': 'STRUCTURED_RESULT_OR_DRAFT_INVALID'})
-        if drain and turn['state'] != 'unknown':
+        if drain:
             await self.runtime.intake.turn_finished(bot_id)
+            # A failed report blocks all bots, so releasing it must wake every
+            # eligible queue, not just the bot that produced the report.
+            for event in self.runtime.intake._events():
+                if event['route'] == 'wake' and event.get('processing', {}).get('status') == 'pending':
+                    for link in event.get('links', []):
+                        if link.get('bot_id') and link['bot_id'] != bot_id:
+                            await self.runtime.intake.drain(link['bot_id'])
 
     def recover(self):
         store = self.backend.store
@@ -230,7 +296,8 @@ class ExternalWork:
             reports = store.list_event_usage(item['event_id'])
             has_usage = any(report['execution_id'] == item['id'] for report in reports)
             has_draft = bool(store.list_action_invocations(event_id=item['event_id'])['items'])
-            if not has_usage or (item['state'] == 'succeeded' and not has_draft):
+            failed_usage = store.get_event(item['event_id']).get('processing', {}).get('reason') == 'USAGE_UNRECORDED'
+            if not has_usage or failed_usage or (item['state'] == 'succeeded' and not has_draft):
                 self.runtime._ensure_loop()
                 asyncio.run_coroutine_threadsafe(self.finish(item['event_id'], item['bot_id'],
                     item['id'], drain=False), self.runtime.loop).result(timeout=30)

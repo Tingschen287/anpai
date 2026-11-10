@@ -18,6 +18,7 @@ from core.connectors.codex import CodexConnector
 from core.connectors.grok import GrokConnector
 from core.connectors.service import ClaudeCode
 from core.limits import Quota
+from core.store import StoreError
 from core.testing import activate
 
 LIMITS = {'bot': {'tokens': 100, 'runs': 20}, 'source': {'wakeups': 20},
@@ -245,6 +246,87 @@ class ExternalWakeTests(unittest.TestCase):
         self.wait_for(lambda: self.store.get_event(event_id)['processing'].get('reason')
                       == 'STRUCTURED_RESULT_OR_DRAFT_INVALID')
         self.assertEqual(self.store.list_action_invocations(event_id=event_id)['items'], [])
+
+    def test_unknown_turn_keeps_same_bot_queue_visible_across_restart(self):
+        held = []
+        self.connectors['fake'].send = lambda turn, text: held.append(turn)
+        first = self.event('unknown-turn')
+        self.wait_for(lambda: held)
+        second = self.event('unknown-queued')
+        self.wait_for(lambda: self.store.get_event(second)['processing'].get('reason') == 'QUEUED')
+        held[0].finish('unknown')
+        self.wait_for(lambda: self.store.get_event(second)['processing'].get('reason')
+                      == '等待处理结果不明的上一轮')
+        usage = self.wait_for(lambda: self.store.list_event_usage(first))[0]
+        self.assertTrue(all(c['amount'] is None for c in usage['charges'] if c['metric'] in ('tokens', 'runs')))
+        triage = self.backend.intake.triage
+        self.backend.close()
+        self.backend = Backend(self.store, self.root, self.connectors, m3_config={'triage': triage, 'limits': LIMITS})
+        self.addCleanup(self.backend.close)
+        self.backend.start()
+        self.wait_for(lambda: self.store.get_event(second)['processing'].get('reason')
+                      == '等待处理结果不明的上一轮')
+        asyncio.run_coroutine_threadsafe(self.backend.intake.turn_finished('bot'), self.backend.m3.loop).result(timeout=5)
+        asyncio.run_coroutine_threadsafe(self.backend.intake.drain('bot'), self.backend.m3.loop).result(timeout=5)
+        self.assertEqual(self.store.get_event(second)['processing']['status'], 'pending')
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+
+    def test_unrecorded_usage_blocks_other_bots_and_resumes_them_after_repair(self):
+        definition = dict(seed.DEFAULT)
+        definition['executors'] = [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]
+        definition['listen'] = {'version': 1, 'rules': [{'match': {'source': 'other'}, 'route': 'wake'}]}
+        self.store.create_bot('other', 'Other', definition)
+        held = []
+        send = self.connectors['fake'].send
+        self.connectors['fake'].send = lambda turn, text: held.append(turn) if not held else send(turn, text)
+        first = self.event('unrecorded')
+        self.wait_for(lambda: held)
+        original = self.store.record_event_usage
+        def fail(*args, **kwargs):
+            raise StoreError('CONFLICT')
+        self.store.record_event_usage = fail
+        try:
+            held[0].finish('failed')
+            self.wait_for(lambda: self.store.get_event(first)['processing'].get('reason') == 'USAGE_UNRECORDED')
+            event = self.backend.intake.receive(source='other', sender_id='sender', dedupe_key='other',
+                raw_text='other bot', principal='local', trust='external')
+            self.backend.m3.schedule(event['id'])
+            self.wait_for(lambda: self.store.get_event(event['id'])['processing'].get('reason')
+                          == '等待未结清用量入账')
+            asyncio.run_coroutine_threadsafe(self.backend.intake.turn_finished('other'), self.backend.m3.loop).result(timeout=5)
+            self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+            self.store.record_event_usage = original
+            asyncio.run_coroutine_threadsafe(self.backend.m3.work.finish(first, 'bot', held[0].id),
+                                            self.backend.m3.loop).result(timeout=5)
+            self.wait_for(lambda: self.store.list_action_invocations(event_id=event['id'])['items'])
+            self.assertEqual(len(self.connectors['fake'].external_starts), 2)
+        finally:
+            self.store.record_event_usage = original
+
+    def test_terminal_turn_without_report_blocks_even_before_failure_is_marked(self):
+        definition = dict(seed.DEFAULT)
+        definition['executors'] = [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]
+        definition['listen'] = {'version': 1, 'rules': [{'match': {'source': 'other'}, 'route': 'wake'}]}
+        self.store.create_bot('other', 'Other', definition)
+        completed = self.backend.m3.work.completed
+        self.backend.m3.work.completed = lambda *_: None
+        first = self.event('pending-accounting')
+        turn = self.wait_for(lambda: rows(self.store, "SELECT id FROM session_turns WHERE state='succeeded'"))[0]['id']
+        event = self.backend.intake.receive(source='other', sender_id='sender', dedupe_key='other-pending',
+            raw_text='other bot', principal='local', trust='external')
+        self.backend.m3.schedule(event['id'])
+        self.wait_for(lambda: self.store.get_event(event['id'])['processing'].get('reason')
+                      == '等待未结清用量入账')
+        self.assertNotEqual(self.store.get_event(first)['processing'].get('reason'), 'USAGE_UNRECORDED')
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+        with self.assertRaises(APIError) as error:
+            self.backend.handle('get_limits', {}, {}, None, {})
+        self.assertIn('USAGE_UNRECORDED', error.exception.message)
+        self.backend.m3.work.completed = completed
+        asyncio.run_coroutine_threadsafe(self.backend.m3.work.finish(first, 'bot', turn),
+                                        self.backend.m3.loop).result(timeout=5)
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=event['id'])['items'])
+        self.assertEqual(len(self.connectors['fake'].external_starts), 2)
 
     def test_signed_decision_republishes_linked_event_without_executing(self):
         class Proof:
