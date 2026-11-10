@@ -6,7 +6,9 @@ ANPAI_TEST_MODE=1 python3.12 -m core.api --data-dir D --test-config CFG.json [�
 
 三样缺一就拒绝启动（退出码 2，不取锁、不写令牌、不监听）：`--test-config`、`ANPAI_TEST_MODE=1`、显式 `--data-dir`。
 只设环境变量、只给参数、环境变量不是 `1`、配置有未知字段或坏步骤，都拒绝。App 只传 `--data-dir --port`，
-正式启动不导入本目录。测试模式下 `/v1/status` 多 `test_mode: true`，`connectors` 多 `fake`（version `test-fake`）。
+正式启动不导入本目录。公开接口与契约一字不差：`/v1/status` 不加 `test_mode`。
+`fake`（version `test-fake`）符合契约 Connector（`id` 为非空字符串），留在 `/v1/status` 的 `connectors` 和 `GET /v1/connectors`。
+控制口 `run/test/control.sock` 存在即测试模式。
 
 状态目录 `D/run/test/`（0700）：`control.sock`、`fake.json`、`audit.jsonl`、`identity-<native>.json`，
 以及运行中的 `faults.json`、`inject-<native>.json`。故障随进程消失：重启时清掉，按配置的 `faults` 重新布置。
@@ -54,7 +56,7 @@ bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适�
 
 | 请求 | 回答 |
 |---|---|
-| `{"op": "status"}` | `test_mode`、`boundary`、`paused`、`hits`、`connector_fault`、`recovery_cycles` |
+| `{"op": "status"}` | 可见标记：`test_mode: true`，以及 `boundary`、`paused`、`hits`、`connector_fault`、`recovery_cycles` |
 | `{"op": "recovery", "wait": 2, "timeout": 30}` | 等再跑完 2 个完整恢复周期：`recovery_cycles`、`reached`、`orphans` |
 | `{"op": "fixture", "name": "foreign_content" 或 "symlink_content"}` | `body_ref` |
 | `{"op": "fault", "scenario": …}` | 见下表，回答带当前 status |

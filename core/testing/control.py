@@ -1,5 +1,6 @@
 """Test-mode control socket: one JSON request line in, one JSON response line out. Same OS user
-only (0600 socket in the 0700 data/run/test directory); there is no HTTP route for it."""
+only (0600 socket in the 0700 data/run/test directory); there is no HTTP route for it.
+`run/test/control.sock` existing means test mode. The status op returns test_mode true."""
 import json
 import os
 import socket

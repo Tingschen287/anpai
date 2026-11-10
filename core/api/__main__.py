@@ -84,7 +84,7 @@ try:
                         'ANPAI_PYTHON': sys.executable,
                         'PATH': os.pathsep.join([str(ROOT / 'bin'), os.environ.get('PATH', os.defpath)])}
     if test:
-        test.attach(backend)  # /v1/status says test_mode and fault hooks exist before any request
+        test.attach(backend)  # fault hooks before any request; public /v1/status stays the contract
     service.backend, service.events = backend, backend.events
     backend.start()  # restart recovery runs before the address is announced
     if test:
