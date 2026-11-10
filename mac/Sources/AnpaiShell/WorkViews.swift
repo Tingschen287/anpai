@@ -22,7 +22,11 @@ struct WorkList: View {
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HStack { Text("活").font(.headline); Spacer(); SmallIconButton("arrow.clockwise", help: "刷新") { Task { await model.refresh() } } }
+            HStack {
+                Text("活").font(.headline); Spacer()
+                SmallIconButton("arrow.clockwise", help: "刷新") { Task { await model.refresh() } }
+                    .accessibilityIdentifier("work-refresh")
+            }
                 .padding(.horizontal, Space.m).frame(height: Metrics.header)
             ScrollView {
                 LazyVStack(spacing: Space.xxs) {
@@ -31,7 +35,7 @@ struct WorkList: View {
                             ListRow(title: DisplayText.clean(task.title), selected: task.id == model.selectedID) {
                                 Image(systemName: "checklist").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                             }
-                        }.buttonStyle(.plain)
+                        }.buttonStyle(.plain).accessibilityIdentifier("work-task-\(task.id)")
                     }
                 }.padding(.horizontal, Space.xs)
             }
@@ -53,6 +57,7 @@ struct WorkView: View {
                 Spacer()
                 Button { board.toggle() } label: { Image(systemName: board ? "list.bullet" : "rectangle.split.3x1") }
                     .help(board ? "查看详情" : "看板")
+                    .accessibilityIdentifier("work-view-toggle")
             }.padding(.horizontal, Space.m).frame(height: Metrics.header).overlay(alignment: .bottom) { Hairline() }
             if let error = model.error { Text(error).foregroundStyle(.red).padding(Space.s) }
             if board {
@@ -68,7 +73,7 @@ struct WorkView: View {
                                             Text(DisplayText.clean(model.name(task.owner_bot))).font(.caption).foregroundStyle(.secondary)
                                         }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.s)
                                             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                                    }.buttonStyle(.plain)
+                                    }.buttonStyle(.plain).accessibilityIdentifier("work-card-\(task.id)")
                                 }
                                 Spacer()
                             }.frame(width: 180, alignment: .topLeading)
@@ -106,6 +111,7 @@ struct WorkView: View {
                                 if model.handoffFailures.contains(run.id) { Text("交回读取失败").foregroundStyle(.red) }
                                 ForEach(model.handoffs[run.id] ?? [], id: \.sha256) { ref in
                                     reference("交回", ref)
+                                        .accessibilityIdentifier("work-handoff-\(run.id)-\(ref.sha256)")
                                 }
                             }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                         }
@@ -117,11 +123,14 @@ struct WorkView: View {
                                 Text(taskStatus(review.verdict))
                                 Text("v\(review.revision)").foregroundStyle(.secondary)
                                 Spacer(); reference("查看", review.notes_ref)
+                                    .accessibilityIdentifier("work-review-\(review.id)-notes")
                             }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                         }
                         if !task.evidence.isEmpty {
                             Text("证据").font(.headline)
-                            ForEach(task.evidence, id: \.sha256) { ref in reference(ref.path, ref) }
+                            ForEach(task.evidence, id: \.sha256) { ref in
+                                reference(ref.path, ref).accessibilityIdentifier("work-evidence-\(ref.sha256)")
+                            }
                         }
                     }.font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
                 }
@@ -139,7 +148,7 @@ struct WorkView: View {
                     ScrollView { PlainExternalText(value: content.text).frame(maxWidth: .infinity, alignment: .leading) }
                 } else if let error = model.contentError { Text(error).foregroundStyle(.red) }
                 else { ProgressView() }
-                HStack { Spacer(); Button("关闭") { showingContent = false } }
+                HStack { Spacer(); Button("关闭") { showingContent = false }.accessibilityIdentifier("work-content-close") }
             }.padding(Space.l).frame(minWidth: 500, minHeight: 350)
         }
     }

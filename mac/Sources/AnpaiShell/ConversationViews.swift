@@ -73,8 +73,9 @@ struct ConversationList: View {
         let colors = preferences.accent.colors(dark: dark)
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                TextField("搜索 bot", text: $search).textFieldStyle(.plain)
+                TextField("搜索 bot", text: $search).textFieldStyle(.plain).accessibilityIdentifier("bot-search")
                 SmallIconButton("plus", help: "添加 bot") { adding = true }
+                    .accessibilityIdentifier("bot-add")
             }.frame(height: Metrics.header).padding(.horizontal, Space.xs)
             ScrollView { VStack(spacing: Space.xxs) {
                 if model.bots.isEmpty {
@@ -141,6 +142,7 @@ struct ConversationView: View {
                 Spacer()
                 if model.selectedBot != nil {
                     SmallIconButton("slider.horizontal.3", help: "修改 bot") { editing = true }
+                        .accessibilityIdentifier("bot-edit")
                 }
                 let sessions = model.sessions.filter { $0.bot_id == model.selectedBotID }.sorted { $0.started_at > $1.started_at }
                 if sessions.count > 1 {
@@ -152,14 +154,16 @@ struct ConversationView: View {
                 }
                 if model.selectedSession?.state == "unknown" {
                     Button("续接") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
+                        .accessibilityIdentifier("conversation-resume")
                 }
                 if model.canStartNewSession && !model.retryStartAvailable {
                     Button(model.selectedSession == nil ? "启动会话" : "新建会话") { Task { await model.startSession() } }
                         .disabled(model.busy || model.connection != "已连接")
+                        .accessibilityIdentifier("conversation-start")
                 }
             }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
-            if model.isReadOnly {
-                HStack { Text("输入权不可用 · 只读"); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
+            if let status = model.leaseStatus {
+                HStack { Text(status); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
                     .font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
             }
             GeometryReader { geometry in
@@ -213,18 +217,22 @@ struct ConversationView: View {
             HStack(alignment: .bottom, spacing: Space.xs) {
                 TextEditor(text: $model.draft).font(.system(size: 14)).frame(minHeight: 60, maxHeight: 120)
                     .disabled(!model.canSend)
+                    .accessibilityIdentifier("conversation-input")
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
                 if model.activeTurn?.state == "running" {
                     Button { Task { await model.interrupt() } } label: { Image(systemName: "stop.fill") }
                         .help("打断").disabled(model.busy || model.retryInterruptAvailable)
+                        .accessibilityIdentifier("conversation-stop")
                 } else {
                     Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
                         .help("发送").disabled(!model.canSend || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityIdentifier("conversation-send")
                 }
             }.padding(Space.m)
         }
         .confirmationDialog("确认续接这个会话？", isPresented: $confirmResume) {
             Button("确认续接") { Task { await model.resume() } }
+                .accessibilityIdentifier("conversation-confirm-resume")
         }
         .sheet(isPresented: $editing) {
             if let bot = model.selectedBot { BotEditor(client: model.client, bot: bot) { model.savedBot($0) } }
@@ -251,7 +259,7 @@ struct DecisionsView: View {
                     VStack(alignment: .leading, spacing: Space.s) {
                         PlainExternalText(value: decision.context).font(.system(size: 15, weight: .medium))
                         if decision.state == "open" {
-                            ForEach(Array(decision.options.enumerated()), id: \.offset) { _, option in
+                            ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
                                 Button { chosen[decision.id] = option } label: {
                                     HStack {
                                         Image(systemName: chosen[decision.id] == option ? "largecircle.fill.circle" : "circle")
@@ -259,10 +267,11 @@ struct DecisionsView: View {
                                         if option == decision.recommend { Text("推荐").font(.system(size: 11)).foregroundStyle(.secondary) }
                                         Spacer()
                                     }.contentShape(Rectangle())
-                                }.buttonStyle(.plain)
+                                }.buttonStyle(.plain).accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
                             }
                             Button("按这个办") { confirmation = decision }
                                 .disabled(chosen[decision.id] == nil || model.busy || model.retryAnswerAvailable)
+                                .accessibilityIdentifier("decision-\(decision.id)-submit")
                         } else {
                             if let answer = decision.answer { HStack { Text("你答："); PlainExternalText(value: answer) } }
                             if let owner = decision.answered_by, let via = decision.answered_via {
@@ -278,6 +287,7 @@ struct DecisionsView: View {
         .confirmationDialog("确认提交所选答复？", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
             if let decision = confirmation, let option = chosen[decision.id] {
                 Button("确认答复") { Task { await model.answer(decision, option: option) }; confirmation = nil }
+                    .accessibilityIdentifier("decision-confirm")
             }
         }
     }

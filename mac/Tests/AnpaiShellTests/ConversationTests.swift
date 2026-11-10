@@ -39,6 +39,10 @@ private actor ProofStub: HumanProofProviding {
         return String(repeating: "r", count: 32)
     }
 }
+@MainActor private final class LeaseClock {
+    var date = Date(timeIntervalSince1970: 1_800_000_000)
+    func advance(_ seconds: TimeInterval) { date.addTimeInterval(seconds) }
+}
 private actor ConversationTransport: APITransport {
     var requests: [URLRequest] = []
     var dropAnswer = false
@@ -47,6 +51,43 @@ private actor ConversationTransport: APITransport {
     var dropInterrupt = false
     var turnState = "succeeded"
     var ownLease = false
+    var leaseTime: Date?
+    var expires = Date.distantPast
+    var generation = 0
+    var holder: String?
+    var renewalFailure = false
+    var retainExpired = false
+    func configureLease(at date: Date, holder: String? = nil, retainExpired: Bool = false) {
+        leaseTime = date; self.holder = holder; expires = date.addingTimeInterval(30)
+        self.retainExpired = retainExpired
+    }
+    func advanceLease(to date: Date) { leaseTime = date }
+    func failRenewal() { renewalFailure = true }
+    private func leaseReply(_ request: URLRequest) throws -> (Data, HTTPURLResponse)? {
+        guard let date = leaseTime, request.url!.path.contains("/lease") else { return nil }
+        let path = request.url!.path
+        var code = 200
+        if path.hasSuffix("/acquire") {
+            // This fixture models a service that has confirmed the old channel is closed.
+            if holder != nil && (expires > date || retainExpired) { code = 409 }
+            else { generation += 1; holder = "window"; expires = date.addingTimeInterval(30) }
+        } else if path.hasSuffix("/renew") {
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            guard body["lease_id"] as? String == "lease-\(generation)", body["generation"] as? Int == generation else {
+                throw APIClientError.remote(status: 409, code: "CONFLICT")
+            }
+            if renewalFailure { renewalFailure = false; throw URLError(.networkConnectionLost) }
+            if expires <= date { code = 409 } else { expires = date.addingTimeInterval(30) }
+        }
+        let authenticated = request.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-\(generation)"
+            && request.value(forHTTPHeaderField: "X-Anpai-Fence") == String(generation)
+        let writable = holder == "window" && expires > date && (authenticated || path.hasSuffix("/acquire") || path.hasSuffix("/renew"))
+        let object: [String: Any] = code == 409 ? ["error": ["code": "CONFLICT"]] : [
+            "session_id": "s1", "held": holder != nil, "holder": holder as Any? ?? NSNull(),
+            "lease_id": writable ? "lease-\(generation)" as Any : NSNull(), "generation": generation,
+            "expires_at": holder != nil ? ISO8601DateFormatter().string(from: expires) as Any : NSNull(), "can_write": writable]
+        return (try JSONSerialization.data(withJSONObject: object), HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
+    }
     func loseAnswer() { dropAnswer = true }
     func loseResume() { dropResume = true }
     func loseStart() { dropStart = true }
@@ -55,8 +96,16 @@ private actor ConversationTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
+        if let reply = try leaseReply(request) { return reply }
         let path = request.url!.path
         let post = request.httpMethod == "POST"
+        if let date = leaseTime, post, path.hasSuffix("/interrupt") || path.hasSuffix("/messages") {
+            guard holder == "window", expires > date,
+                  request.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-\(generation)",
+                  request.value(forHTTPHeaderField: "X-Anpai-Fence") == String(generation) else {
+                throw APIClientError.remote(status: 409, code: "CONFLICT")
+            }
+        }
         var object: Any
         let lease: [String: Any] = ["session_id": "s1", "held": true, "holder": "window", "lease_id": "lease-1",
                                     "generation": 1, "expires_at": "2099-01-01T00:00:00Z", "can_write": true]
@@ -93,13 +142,13 @@ private actor ConversationTransport: APITransport {
         return (try JSONSerialization.data(withJSONObject: object), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
 }
-@MainActor private func setup(_ state: String = "idle", proof: ProofStub = ProofStub()) throws -> (ConversationModel, ConversationTransport, ProofStub, URL) {
+@MainActor private func setup(_ state: String = "idle", proof: ProofStub = ProofStub(), clock: LeaseClock? = nil) throws -> (ConversationModel, ConversationTransport, ProofStub, URL) {
     let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data("fixture-only".utf8).write(to: token)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
     let transport = ConversationTransport()
     let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
-    let model = ConversationModel(client: client, proof: proof)
+    let model = ConversationModel(client: client, proof: proof, now: { clock?.date ?? Date() })
     model.bots = [try decoded(AnpaiAPI.Bot.self, bot())]
     model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: state))]
     model.decisions = [try decoded(AnpaiAPI.Decision.self, decision()), try decoded(AnpaiAPI.Decision.self, decision("d2"))]
@@ -240,6 +289,93 @@ private actor ConversationTransport: APITransport {
         try #require(writes.count == 2)
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.turns.first?.state == "cancel_pending")
+    }
+    @Test func renewsAtHalfTTLThenReacquiresExpiredFenceBeforeInterrupt() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date)
+        await transport.loseInterrupt() // Keep connector running until an explicit stop receipt.
+        model.draft = "工作"
+        await model.send()
+        clock.advance(9); await transport.advanceLease(to: clock.date)
+        await model.maintainLease()
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/renew") }.isEmpty)
+        clock.advance(1); await transport.advanceLease(to: clock.date)
+        await model.maintainLease()
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/renew") }.count == 1)
+        await model.checkLease("s1") // Must present the owned fence, not erase it.
+        #expect(!model.isReadOnly && model.leaseStatus == nil)
+        clock.advance(31); await transport.advanceLease(to: clock.date)
+        await model.maintainLease()
+        #expect(model.leaseStatus?.contains("已过期") == true)
+        await model.interrupt() // Lost response is retried using the same idempotency key.
+        await model.retryInterrupt()
+        let requests = await transport.requests
+        let writes = requests.filter { $0.url!.path.hasSuffix("/interrupt") }
+        try #require(writes.count == 2)
+        #expect(writes.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "2" })
+        #expect(requests.filter { $0.url!.path.hasSuffix("/acquire") }.count == 2)
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+        #expect(!model.canSend)
+        model.applyTurnState(session: "s1", turn: "t1", state: "interrupted")
+        #expect(model.currentTurns.first?.state == "interrupted")
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session())]
+        #expect(model.canSend)
+    }
+    @Test func switchingAwayKeepsRenewingTheOwnedSession() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date)
+        model.draft = "工作"; await model.send()
+        model.selectSession(nil)
+        clock.advance(10); await transport.advanceLease(to: clock.date)
+        await model.maintainLease()
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/renew") }.count == 1)
+        model.selectedSessionID = "s1"
+        await model.checkLease("s1")
+        #expect(model.leaseStatus == nil && !model.isReadOnly)
+        let read = await transport.requests.last { $0.url!.path.hasSuffix("/lease") }
+        #expect(read?.value(forHTTPHeaderField: "X-Anpai-Fence") == "1")
+    }
+    @Test func failedRenewalRechecksOwnedFenceBeforeSending() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date)
+        model.draft = "第一轮"; await model.send()
+        clock.advance(10); await transport.advanceLease(to: clock.date)
+        await transport.failRenewal(); await model.maintainLease()
+        #expect(model.leaseStatus?.contains("续期失败") == true)
+        model.turns = []; model.draft = "第二轮"
+        await model.send()
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/acquire") }.count == 1)
+        #expect(model.leaseStatus == nil)
+    }
+    @Test func terminalHolderRejectsInterruptWithSpecificReason() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date, holder: "terminal")
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await model.interrupt()
+        #expect(model.message?.contains("终端") == true && model.isReadOnly)
+        #expect(await transport.requests.allSatisfy { !$0.url!.path.hasSuffix("/interrupt") })
+        #expect(model.currentTurns.first?.state == "running")
+    }
+    @Test func expiredUnreleasedChannelStaysBlockedWithReason() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date, holder: "window", retainExpired: true)
+        clock.advance(31); await transport.advanceLease(to: clock.date)
+        await model.checkLease("s1")
+        #expect(model.leaseStatus?.contains("过期") == true && !model.isReadOnly)
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await model.interrupt()
+        #expect(model.message?.contains("旧输入通道尚未释放") == true)
+        #expect(await transport.requests.allSatisfy { !$0.url!.path.hasSuffix("/interrupt") && !$0.url!.path.hasSuffix("/release") })
     }
     @Test func externalTextStaysInertAndOnlyExplicitHTTPSLinksAreEnabled() throws {
         let input = "<script>alert(1)</script> <img src='https://example.test/x'> https://example.test/plain javascript:evil() [re\u{200B}dacted] \u{1B}[31m红\u{1B}[0m"

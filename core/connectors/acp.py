@@ -1,0 +1,356 @@
+"""Kimi Code ACP (NDJSON JSON-RPC over stdio), using existing CLI login.
+
+No credential/config file access. One process per turn: initialize, new/load,
+manual mode, prompt, receipt, drain and stop. Later turns load the native id.
+The service supplies a shared LeaseGate and owns identity, redaction and storage.
+"""
+from dataclasses import dataclass, field
+import json
+import os
+import selectors
+import signal
+import subprocess
+import threading
+import time
+
+from .claude import ClaudeConnector, ConnectorError, Turn
+
+
+LIMIT = 1024 * 1024
+
+
+@dataclass
+class _Turn(Turn):
+    outgoing: bytearray = field(default_factory=bytearray)
+    expected: tuple | None = None
+    prompted: bool = False
+    cancel_sent: bool = False
+    agent: dict = field(default_factory=dict)
+    actual_model: str | None = None
+    actual_effort: str | None = None
+    context: tuple = (None, None)
+    tokens: tuple = (None, None)
+    receipt_payload: dict = field(default_factory=dict)
+    permission_denials: list = field(default_factory=list)
+    failed_tools: list = field(default_factory=list)
+
+
+class ACPConnector(ClaudeConnector):
+    """Same Session/Turn interface as Claude, with fail-closed ACP permissions.
+
+    Plan mode is NOT a read-only boundary (A3); native load exclusivity is only
+    an additional Kimi safeguard. All writers still need the service lease.
+    start/resume/emit and process-group stop checks share the Claude implementation.
+    """
+    capabilities = dict(resume=True, stream_json=True, interrupt=True,
+                        json_schema=None, sandbox="unknown",
+                        native_resume_exclusive=True, plan_mode_read_only=False,
+                        service_lease_required=True)
+
+    def __init__(self, gate, *, command=("kimi",), model=None,
+                 turn_timeout=300, cancel_timeout=10):
+        if (not command or not isinstance(model, str) or not model or
+                model.startswith("-") or any(c.isspace() for c in model) or
+                turn_timeout <= 0 or cancel_timeout <= 0):
+            raise ValueError("command, explicit model and positive timeouts required")
+        self.gate, self.command, self.model = gate, tuple(command), model
+        self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+
+    def _bind(self, native_id, resource):
+        if self.gate.native_resources.setdefault(("kimi", native_id), resource) != resource:
+            raise ConnectorError("CONFLICT")
+
+    def _check(self, session, resource):
+        if session.resource_id != resource:
+            raise ConnectorError("CONFLICT")
+        if session.native_id:
+            self._bind(session.native_id, resource)
+
+    def send(self, session, turn_id, text, *, lease_id, generation):
+        if not turn_id or not isinstance(text, str) or not text:
+            raise ValueError("turn id and nonempty text required")
+        model = session.model or self.model
+        if (not isinstance(model, str) or not model or model.startswith("-") or
+                any(c.isspace() for c in model)):
+            raise ValueError("explicit model required")
+        if session.effort is not None:
+            # Never silently claim to have applied a reasoning override.
+            raise ValueError("ACP reasoning override is unavailable")
+        with self.gate.hold(session.id, lease_id, generation) as resource:
+            self._check(session, resource)
+            old = self.gate.turns.get(resource)
+            if (session.state != "idle" or
+                    (old and (not old.drained.is_set() or old.state == "unknown"))):
+                raise ConnectorError("TURN_STOP_UNCONFIRMED")
+            if old and old.id == turn_id:
+                raise ConnectorError("CONFLICT")
+            turn = _Turn(turn_id, session)
+            self.gate.turns[resource] = session.turn = turn
+            session.state = "busy"
+            try:
+                turn.process = subprocess.Popen(
+                    [*self.command, "--model", model, "acp"], cwd=session.workdir,
+                    env={**os.environ, **session.env}, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+            except (OSError, ValueError):
+                self._usage(turn)
+                self._unknown(turn, "spawn_failed")
+                turn.stopped = True
+                turn.drained.set()
+                turn.events.put(None)
+                return turn
+            threading.Thread(target=self._run, args=(turn, text, model, lease_id, generation),
+                             daemon=True).start()
+            return turn
+
+    def interrupt(self, session, *, lease_id, generation):
+        with self.gate.hold(session.id, lease_id, generation) as resource:
+            self._check(session, resource)
+            turn = session.turn
+            if not turn or turn.state not in ("running", "cancel_pending"):
+                raise ConnectorError("CONFLICT")
+            if turn.cancel_at is None:
+                turn.cancel_at = time.monotonic()
+                turn.state = "cancel_pending"
+            # Only the I/O thread writes stdin, including cancellation.
+            return turn
+
+    @staticmethod
+    def _queue(turn, message):
+        turn.outgoing.extend((json.dumps(dict(jsonrpc="2.0", **message),
+                                         ensure_ascii=False) + "\n").encode())
+
+    def _request(self, turn, ident, method, params):
+        turn.expected = (ident, method)
+        self._queue(turn, dict(id=ident, method=method, params=params))
+
+    @staticmethod
+    def _number(value):
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError("invalid usage")
+        return value
+
+    def _usage(self, turn):
+        # One billable event per turn, after draining late context notifications.
+        self._emit(turn, "usage", dict(
+            input_tokens=turn.tokens[0], output_tokens=turn.tokens[1],
+            context_used=turn.context[0], context_size=turn.context[1]))
+
+    def _receipt(self, turn, result=None, error=None):
+        result = result or {}
+        usage = result.get("usage") or {}
+        if not isinstance(usage, dict):
+            raise ValueError("invalid usage")
+        turn.tokens = (self._number(usage.get("inputTokens")),
+                       self._number(usage.get("outputTokens")))
+        stop = result.get("stopReason")
+        if error is not None:
+            state = "unknown" if turn.cancel_at is not None else "failed"
+        elif turn.cancel_at is not None:
+            state = "interrupted" if stop == "cancelled" else "unknown"
+        else:
+            state = "succeeded" if stop == "end_turn" else "failed"
+            if stop not in ("end_turn", "cancelled", "max_tokens", "max_turn_requests",
+                            "refusal"):
+                state = "unknown"
+        payload = dict(state=state, stop_reason=stop, model=turn.actual_model,
+                       effort=turn.actual_effort, agent=turn.agent,
+                       permission_denials=turn.permission_denials,
+                       failed_tool_calls=turn.failed_tools)
+        if error is not None:
+            # Never expose arbitrary diagnostics, authMethods, or credential text.
+            code = error.get("code")
+            payload.update(code="rpc_error", rpc_code=code if type(code) is int else None)
+        turn.receipt_payload = payload
+        turn.state, turn.result_seen = state, True
+
+    def _notification(self, turn, raw):
+        method, params = raw["method"], raw.get("params", {})
+        if not isinstance(params, dict):
+            raise ValueError("invalid params")
+        if method in ("session/update", "session/request_permission"):
+            if params.get("sessionId") != turn.session.native_id:
+                raise ValueError("foreign session update")
+        if method == "session/request_permission" and "id" in raw:
+            # No permission approval path in this adapter. A future gate-backed
+            # path must verify approval before ever selecting an allow option.
+            reject = next((o for o in params.get("options", [])
+                           if o.get("kind") == "reject_once" and o.get("optionId")), None)
+            outcome = dict(outcome="selected", optionId=reject["optionId"]) if reject else dict(
+                outcome="cancelled")
+            self._queue(turn, dict(id=raw["id"], result=dict(outcome=outcome)))
+            if turn.prompted:
+                turn.permission_denials.append(dict(toolCallId=params.get("toolCall", {}).get("toolCallId")))
+        elif "id" in raw:
+            # Client filesystem/terminal/auth requests are not implemented.
+            self._queue(turn, dict(id=raw["id"], error=dict(code=-32601, message="Unavailable")))
+        elif method == "session/update" and turn.prompted:
+            update = params["update"]
+            kind = update["sessionUpdate"]
+            if kind == "agent_message_chunk":
+                content = update["content"]
+                if content.get("type") == "text":
+                    if not isinstance(content.get("text"), str):
+                        raise ValueError("invalid text")
+                    self._emit(turn, "text", content["text"])
+            elif kind in ("tool_call", "tool_call_update"):
+                if kind == "tool_call" or update.get("status") not in ("completed", "failed", "cancelled"):
+                    self._emit(turn, "tool_call", update)
+                if update.get("status") in ("completed", "failed", "cancelled"):
+                    if update["status"] != "completed":
+                        turn.failed_tools.append(update.get("toolCallId"))
+                    self._emit(turn, "tool_result", update)
+            elif kind == "usage_update":
+                turn.context = (self._number(update.get("used")), self._number(update.get("size")))
+            # Replay before prompt, thoughts, plans and user chunks are not body.
+
+    def _map(self, turn, raw, text, model, lease_id, generation):
+        if not isinstance(raw, dict) or raw.get("jsonrpc") != "2.0":
+            raise ValueError("invalid JSON-RPC")
+        if "method" in raw:
+            self._notification(turn, raw)
+            return
+        ident = raw.get("id")
+        if turn.result_seen and ident == 4:
+            return  # Duplicate receipts cannot revise the first outcome or usage.
+        if not turn.expected or type(ident) is not int or ident != turn.expected[0]:
+            raise ValueError("unmatched RPC response")
+        if ("result" in raw) == ("error" in raw):
+            raise ValueError("invalid RPC response")
+        if "error" in raw:
+            if not isinstance(raw["error"], dict):
+                raise ValueError("invalid RPC error")
+            self._receipt(turn, error=raw["error"])
+            return
+        result = raw["result"]
+        if not isinstance(result, dict):
+            raise ValueError("invalid RPC result")
+        if ident == 1:
+            if result.get("protocolVersion") != 1:
+                raise ValueError("unsupported ACP version")
+            turn.agent = {k: result.get("agentInfo", {}).get(k) for k in ("name", "version")}
+            if turn.session.native_id and not result.get("agentCapabilities", {}).get("loadSession"):
+                self._receipt(turn, error=dict(code=-32601))
+                return
+            params = dict(cwd=turn.session.workdir, mcpServers=[])
+            if turn.session.native_id:
+                params["sessionId"] = turn.session.native_id
+            self._request(turn, 2, "session/load" if turn.session.native_id else "session/new", params)
+        elif ident == 2:
+            native = result.get("sessionId", turn.session.native_id)
+            if not isinstance(native, str) or not native or (
+                    turn.session.native_id and native != turn.session.native_id):
+                raise ValueError("invalid native session id")
+            self._bind(native, turn.session.resource_id)
+            turn.session.native_id, turn.session.fresh = native, False
+            options = result.get("configOptions", [])
+            turn.actual_model = next((o.get("currentValue") for o in options
+                                      if o.get("category") == "model" or o.get("id") == "model"), None)
+            turn.actual_effort = next((o.get("currentValue") for o in options
+                                       if o.get("category") == "thought_level"), None)
+            if turn.actual_model != model:
+                raise ValueError("requested model not confirmed")
+            self._request(turn, 3, "session/set_mode", dict(sessionId=native, modeId="default"))
+        elif ident == 3:
+            # Recheck the fence after handshake, at actual prompt dispatch.
+            with self.gate.hold(turn.session.id, lease_id, generation) as resource:
+                self._check(turn.session, resource)
+                if turn.cancel_at is not None:
+                    raise ValueError("cancelled before prompt")
+                self._request(turn, 4, "session/prompt", dict(sessionId=turn.session.native_id,
+                              prompt=[dict(type="text", text=text)]))
+                turn.prompted = True
+        elif ident == 4:
+            self._receipt(turn, result)
+
+    def _run(self, turn, text, model, lease_id, generation):
+        proc, pending, failure = turn.process, bytearray(), None
+        started, receipt_at, terminated = time.monotonic(), None, False
+        self._request(turn, 1, "initialize", dict(protocolVersion=1, clientCapabilities={},
+                      clientInfo=dict(name="anpai", version="1")))
+        try:
+            with selectors.DefaultSelector() as selector:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    os.set_blocking(stream.fileno(), False)
+                for stream in (proc.stdout, proc.stderr):
+                    selector.register(stream, selectors.EVENT_READ)
+                while selector.get_map() or proc.poll() is None:
+                    now = time.monotonic()
+                    with self.gate.lock:
+                        if turn.cancel_at is not None and turn.prompted and not turn.cancel_sent and not turn.result_seen:
+                            self._queue(turn, dict(method="session/cancel", params=dict(sessionId=turn.session.native_id)))
+                            turn.cancel_sent = True
+                        if turn.result_seen and receipt_at is None:
+                            receipt_at = now
+                        if (now - started > self.turn_timeout or
+                                (not turn.result_seen and turn.cancel_at is not None and
+                                 now - turn.cancel_at > self.cancel_timeout)):
+                            failure = "receipt_timeout"
+                            break
+                        if receipt_at is not None and now - receipt_at > 1:
+                            failure = "drain_timeout"
+                            break
+                        if not proc.stdin.closed:
+                            registered = proc.stdin in selector.get_map()
+                            if turn.outgoing and not registered:
+                                selector.register(proc.stdin, selectors.EVENT_WRITE)
+                            elif not turn.outgoing:
+                                if registered:
+                                    selector.unregister(proc.stdin)
+                                if receipt_at is not None:
+                                    proc.stdin.close()
+                    if receipt_at is not None and now - receipt_at > .2 and not terminated:
+                        try:
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        terminated = True
+                    for key, _ in selector.select(.02):
+                        stream = key.fileobj
+                        if stream is proc.stdin:
+                            with self.gate.lock:
+                                sent = os.write(stream.fileno(), turn.outgoing[:65536])
+                                del turn.outgoing[:sent]
+                            continue
+                        chunk = os.read(stream.fileno(), 65536)
+                        if not chunk:
+                            selector.unregister(stream)
+                            continue
+                        if stream is proc.stderr:
+                            continue  # Drain diagnostics without recording credentials.
+                        pending.extend(chunk)
+                        while b"\n" in pending:
+                            line, _, rest = pending.partition(b"\n")
+                            pending = bytearray(rest)
+                            if len(line) > LIMIT:
+                                raise ValueError("oversize record")
+                            if line.strip():
+                                with self.gate.lock:
+                                    self._map(turn, json.loads(line), text, model, lease_id, generation)
+                        if len(pending) > LIMIT:
+                            raise ValueError("oversize record")
+                if pending.strip():
+                    raise ValueError("truncated JSON-RPC record")
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConnectorError):
+            failure = "invalid_stream"
+        finally:
+            self._kill(turn)
+            proc.wait()
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                stream.close()
+            with self.gate.lock:
+                turn.stopped = self._stopped(turn)
+                self._usage(turn)
+                if proc.returncode == -signal.SIGKILL:
+                    failure = failure or "process_killed"
+                if failure or not turn.result_seen or not turn.stopped:
+                    self._emit(turn, "error", dict(code=failure or "missing_receipt", state="unknown"))
+                    turn.state = turn.session.state = "unknown"
+                else:
+                    turn.session.state = "unknown" if turn.state == "unknown" else "idle"
+                    self._emit(turn, "done" if turn.state == "succeeded" else "error", turn.receipt_payload)
+                turn.drained.set()
+                turn.events.put(None)
+
+
+KimiConnector = ACPConnector

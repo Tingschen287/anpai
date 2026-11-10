@@ -47,6 +47,7 @@ public struct RailView: View {
                     state.showsWork = true
                     state.showsBoard = false
                 }
+                .accessibilityIdentifier("work-section")
             }
             Spacer(minLength: Space.xs)
             VStack(spacing: Space.xxs) {

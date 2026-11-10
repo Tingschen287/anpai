@@ -29,7 +29,7 @@ final class ConversationModel {
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
     }
     private struct PendingSend {
-        let sessionID: String, input: AnpaiAPI.MessageInput, lease: AnpaiAPI.LeaseHandle, key: String
+        let sessionID: String, input: AnpaiAPI.MessageInput, key: String
     }
     private struct PendingAnswer {
         let decisionID: String, body: AnpaiAPI.AnswerInput
@@ -41,13 +41,22 @@ final class ConversationModel {
         let body: AnpaiAPI.SessionInput, key: String
     }
     private struct PendingInterrupt {
-        let sessionID: String, turnID: String, lease: AnpaiAPI.LeaseHandle, key: String
+        let sessionID: String, turnID: String, key: String
     }
     let client: APIClient
     let work: WorkModel
     private let proof: any HumanProofProviding
     private let mailbox = StreamMailbox()
-    private var lease: AnpaiAPI.LeaseHandle?
+    private struct HeldLease {
+        var handle: AnpaiAPI.LeaseHandle
+        var expires: Date
+        var renewAt: Date
+        var uncertain = false
+    }
+    private var leases: [String: HeldLease] = [:]
+    private let now: () -> Date
+    private var leaseChecking = false
+    var leaseStatus: String?
     private var pendingSend: PendingSend?
     private var pendingAnswer: PendingAnswer?
     private var pendingResume: PendingResume?
@@ -85,8 +94,8 @@ final class ConversationModel {
     var canSend: Bool {
         connection == "已连接" && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil && pendingSend == nil
     }
-    init(client: APIClient, proof: any HumanProofProviding) {
-        self.client = client; self.proof = proof; self.work = WorkModel(client: client)
+    init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init) {
+        self.client = client; self.proof = proof; self.now = now; self.work = WorkModel(client: client)
     }
     private func rejected(_ error: APIClientError) -> Bool {
         if case .remote(let status, _) = error { return (400..<500).contains(status) || status == 501 }
@@ -124,13 +133,16 @@ final class ConversationModel {
                 catch { message = "实时连接失败"; try? await Task.sleep(for: .seconds(3)) }
             }
         }
-        defer { streamTask.cancel() }
-        var ticks = 0
+        let leaseTask = Task {
+            while !Task.isCancelled {
+                await maintainLease()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        defer { streamTask.cancel(); leaseTask.cancel() }
         while !Task.isCancelled {
             do { _ = try await client.status(); connection = "已连接" }
-            catch { connection = "服务不可用"; lease = nil }
-            if ticks % 2 == 0, let id = selectedSessionID, lease != nil { await renewLease(id) }
-            ticks += 1
+            catch { connection = "服务不可用" }
             try? await Task.sleep(for: .seconds(5))
         }
     }
@@ -156,7 +168,7 @@ final class ConversationModel {
             switch stream.payload {
             case .session(let session):
                 upsert(session)
-                if session.id == selectedSessionID, session.state == "unknown" { lease = nil }
+                if session.state == "unknown" { leases[session.id]?.uncertain = true }
                 if session.id == selectedSessionID, ["idle", "ended", "unknown"].contains(session.state) {
                     Task { await loadHistory(session.id) }
                 }
@@ -228,7 +240,8 @@ final class ConversationModel {
         selectSession(latest?.id)
     }
     func selectSession(_ id: String?) {
-        selectedSessionID = id; history = []; lease = nil; isReadOnly = false; leaseHolder = nil
+        guard selectedSessionID != id else { return }
+        selectedSessionID = id; history = []; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
         if let id { Task { await loadHistory(id); await checkLease(id) } }
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
@@ -286,39 +299,96 @@ final class ConversationModel {
         work.bots = bots
         selectBot(bot.id)
     }
-    func checkLease(_ id: String) async {
-        do {
-            let view = try await client.get(["v1", "sessions", id, "lease"], as: AnpaiAPI.LeaseView.self)
+    private func expiry(_ view: AnpaiAPI.LeaseView) -> Date {
+        guard let value = view.expires_at else { return .distantPast }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value) ?? .distantPast
+    }
+    private func acceptLease(_ view: AnpaiAPI.LeaseView, for id: String) {
+        let expires = expiry(view)
+        if view.can_write, view.holder == "window", let value = view.lease_id, view.generation > 0, expires > now() {
+            // Use the server's remaining TTL, capped at the contract's recommended 10 s.
+            let renewAt = now().addingTimeInterval(min(10, expires.timeIntervalSince(now()) / 2))
+            leases[id] = HeldLease(handle: .init(lease_id: value, generation: view.generation), expires: expires, renewAt: renewAt)
+            if selectedSessionID == id { isReadOnly = false; leaseStatus = nil; leaseHolder = view.holder }
+        } else {
+            // Retain our handle for authenticated status reads, but never use it to write.
+            leases[id]?.uncertain = true
             guard selectedSessionID == id else { return }
             leaseHolder = view.holder
-            isReadOnly = view.held && !view.can_write
-            if view.can_write, view.holder == "window", let leaseID = view.lease_id, view.generation > 0 {
-                lease = .init(lease_id: leaseID, generation: view.generation)
-            } else { lease = nil }
-        } catch { if selectedSessionID == id { isReadOnly = true; message = "输入权状态不可用" } }
+            isReadOnly = view.held && expires > now()
+            if isReadOnly {
+                leaseStatus = "输入权由" + (view.holder == "terminal" ? "终端" : "其他窗口") + "占用 · 只读"
+            } else { leaseStatus = view.held ? "输入权已过期 · 操作前重新申请" : nil }
+        }
+    }
+    func checkLease(_ id: String) async {
+        let handle = leases[id]?.handle
+        do {
+            let view = try await client.get(["v1", "sessions", id, "lease"], lease: handle, as: AnpaiAPI.LeaseView.self)
+            guard leases[id]?.handle == handle else { return }
+            acceptLease(view, for: id)
+        } catch {
+            if selectedSessionID == id {
+                leases[id]?.uncertain = true; isReadOnly = false
+                leaseStatus = "输入权查询失败 · 操作前重新申请"
+            }
+        }
     }
     private func acquire(_ id: String) async throws -> AnpaiAPI.LeaseHandle {
-        if let lease { return lease }
-        let view = try await client.write(["v1", "sessions", id, "lease", "acquire"], body: AnpaiAPI.LeaseRequest(holder: "window"), key: UUID().uuidString, as: AnpaiAPI.LeaseView.self)
-        guard view.can_write, let value = view.lease_id, view.generation > 0 else { throw APIClientError.invalidResponse }
-        let handle = AnpaiAPI.LeaseHandle(lease_id: value, generation: view.generation)
-        if selectedSessionID == id { lease = handle; isReadOnly = false; leaseHolder = "window" }
-        return handle
+        if let held = leases[id], !held.uncertain, held.expires > now() { return held.handle }
+        if selectedSessionID == id { leaseStatus = "输入权已失效 · 正在重新申请" }
+        // A failed renewal may only have lost its response. Check our fence before acquiring.
+        if leases[id] != nil { await checkLease(id) }
+        if let held = leases[id], !held.uncertain, held.expires > now() { return held.handle }
+        do {
+            let view = try await client.write(["v1", "sessions", id, "lease", "acquire"], body: AnpaiAPI.LeaseRequest(holder: "window"), key: UUID().uuidString, as: AnpaiAPI.LeaseView.self)
+            guard view.can_write, let value = view.lease_id, view.generation > 0, expiry(view) > now() else { throw APIClientError.invalidResponse }
+            acceptLease(view, for: id)
+            return .init(lease_id: value, generation: view.generation)
+        } catch {
+            await checkLease(id)
+            if selectedSessionID == id, !isReadOnly {
+                leaseStatus = "输入权重取失败 · 旧输入通道尚未释放或服务不可达"
+            }
+            throw error
+        }
     }
-    private func renewLease(_ id: String) async {
-        guard let lease else { return }
-        do { _ = try await client.write(["v1", "sessions", id, "lease", "renew"], body: lease, key: UUID().uuidString, as: AnpaiAPI.LeaseView.self) }
-        catch { self.lease = nil; isReadOnly = true; message = "输入权续期失败" }
+    /// Separate from the service status probe so a slow status request cannot starve renewal.
+    func maintainLease() async {
+        guard !leaseChecking else { return }
+        leaseChecking = true; defer { leaseChecking = false }
+        for (id, held) in leases where !held.uncertain && now() >= held.renewAt {
+            if held.expires <= now() {
+                leases[id]?.uncertain = true
+                if selectedSessionID == id {
+                    isReadOnly = false; leaseStatus = "输入权已过期 · 操作前重新申请"
+                }
+                continue
+            }
+            do {
+                let view = try await client.write(["v1", "sessions", id, "lease", "renew"], body: held.handle, key: UUID().uuidString, as: AnpaiAPI.LeaseView.self)
+                guard leases[id]?.handle == held.handle else { continue }
+                acceptLease(view, for: id)
+            } catch {
+                guard leases[id]?.handle == held.handle else { continue }
+                leases[id]?.uncertain = true
+                if selectedSessionID == id {
+                    isReadOnly = false; leaseStatus = "输入权续期失败 · 操作前重新申请"
+                }
+            }
+        }
     }
     func send() async {
         guard canSend, let session = selectedSession, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         busy = true; defer { busy = false }
         do {
-            let handle = try await acquire(session.id)
+            _ = try await acquire(session.id)
             let ref = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: draft, media_type: "text/plain"), key: UUID().uuidString, as: AnpaiAPI.Ref.self)
-            pendingSend = PendingSend(sessionID: session.id, input: .init(mid: UUID().uuidString, thread: session.id, to: session.bot_id, kind: "question", body_ref: ref), lease: handle, key: UUID().uuidString)
+            pendingSend = PendingSend(sessionID: session.id, input: .init(mid: UUID().uuidString, thread: session.id, to: session.bot_id, kind: "question", body_ref: ref), key: UUID().uuidString)
             await performSend()
-        } catch { message = "发送失败 · 请检查输入权和服务"; await checkLease(session.id) }
+        } catch { message = "发送失败 · " + (leaseStatus ?? "服务不可达") }
     }
     func retrySend() async {
         guard !busy else { return }
@@ -327,26 +397,33 @@ final class ConversationModel {
     }
     private func performSend() async {
         guard let pending = pendingSend else { return }
+        let handle: AnpaiAPI.LeaseHandle
+        do { handle = try await acquire(pending.sessionID) }
+        catch { message = "发送失败 · " + (leaseStatus ?? "输入权重取失败"); return }
         do {
-            let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: pending.input, key: pending.key, lease: pending.lease, as: AnpaiAPI.SessionSendReceipt.self)
+            let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: pending.input, key: pending.key, lease: handle, as: AnpaiAPI.SessionSendReceipt.self)
             pendingSend = nil; draft = ""; message = nil
             let i = turnIndex(receipt.turn.id, sessionID: pending.sessionID)
             turns[i].state = receipt.turn.state; turns[i].inputMID = receipt.message.mid
             await loadHistory(pending.sessionID); poll(pending.sessionID, receipt.turn.id)
         } catch let error as APIClientError {
-            if rejected(error) { pendingSend = nil; message = "发送失败 · 服务拒绝请求" }
+            if rejected(error) {
+                pendingSend = nil
+                await checkLease(pending.sessionID)
+                message = "发送失败 · " + (leaseStatus ?? "服务拒绝请求")
+            }
             else { message = "发送结果未知 · 可重试原请求" }
         } catch { message = "发送结果未知 · 可重试原请求" }
     }
     func interrupt() async {
-        guard let id = selectedSessionID, let turn = activeTurn, turn.state == "running", pendingInterrupt == nil else { return }
+        guard let id = selectedSessionID, let turn = activeTurn, turn.state == "running", !busy, pendingInterrupt == nil else { return }
         busy = true; defer { busy = false }
         do {
-            let handle = try await acquire(id)
-            pendingInterrupt = PendingInterrupt(sessionID: id, turnID: turn.id, lease: handle, key: UUID().uuidString)
+            _ = try await acquire(id)
+            pendingInterrupt = PendingInterrupt(sessionID: id, turnID: turn.id, key: UUID().uuidString)
             applyTurnState(session: id, turn: turn.id, state: "cancel_pending")
             await performInterrupt()
-        } catch { message = "打断失败 · 输入权不可用" }
+        } catch { message = "打断失败 · " + (leaseStatus ?? "服务不可达") }
     }
     func retryInterrupt() async {
         guard !busy else { return }
@@ -355,15 +432,20 @@ final class ConversationModel {
     }
     private func performInterrupt() async {
         guard let pending = pendingInterrupt else { return }
+        let handle: AnpaiAPI.LeaseHandle
+        do { handle = try await acquire(pending.sessionID) }
+        catch { message = "打断失败 · " + (leaseStatus ?? "输入权重取失败"); return }
         do {
-            let session = try await client.write(["v1", "sessions", pending.sessionID, "interrupt"], body: EmptyBody(), key: pending.key, lease: pending.lease, as: AnpaiAPI.Session.self)
+            let session = try await client.write(["v1", "sessions", pending.sessionID, "interrupt"], body: EmptyBody(), key: pending.key, lease: handle, as: AnpaiAPI.Session.self)
             upsert(session)
             pendingInterrupt = nil
             applyTurnState(session: pending.sessionID, turn: pending.turnID, state: "cancel_pending")
             message = nil; poll(pending.sessionID, pending.turnID)
         } catch let error as APIClientError {
             if rejected(error) {
-                pendingInterrupt = nil; message = "打断失败 · 服务拒绝请求"
+                pendingInterrupt = nil
+                await checkLease(pending.sessionID)
+                message = "打断失败 · " + (leaseStatus ?? "服务拒绝请求")
                 let i = turnIndex(pending.turnID, sessionID: pending.sessionID)
                 if turns[i].state == "cancel_pending" { turns[i].state = "running" }
             }

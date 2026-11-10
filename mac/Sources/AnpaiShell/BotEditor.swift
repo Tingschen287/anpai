@@ -109,35 +109,53 @@ struct BotEditor: View {
             Text(editor.original == nil ? "新建 bot" : "修改 bot · v\(editor.original!.version)").font(.headline)
             Form {
                 TextField("名称", text: $editor.name)
+                    .accessibilityIdentifier("bot-name")
                 Picker("类型", selection: $editor.role) {
-                    Text("主管").tag("lead"); Text("执行").tag("worker"); Text("验收").tag("reviewer")
-                    if !["lead", "worker", "reviewer"].contains(editor.role) { Text(DisplayText.clean(editor.role)).tag(editor.role) }
+                    Text("主管").tag("lead").accessibilityIdentifier("bot-role-lead")
+                    Text("执行").tag("worker").accessibilityIdentifier("bot-role-worker")
+                    Text("验收").tag("reviewer").accessibilityIdentifier("bot-role-reviewer")
+                    if !["lead", "worker", "reviewer"].contains(editor.role) {
+                        Text(DisplayText.clean(editor.role)).tag(editor.role).accessibilityIdentifier("bot-role-\(editor.role)")
+                    }
                 }
+                .accessibilityIdentifier("bot-role")
                 TextField("工作目录", text: $editor.studio)
+                    .accessibilityIdentifier("bot-studio")
                 TextField("说明", text: $editor.brief, axis: .vertical).lineLimit(3...6)
+                    .accessibilityIdentifier("bot-brief")
                 Section("执行者顺序") {
                     ForEach($editor.executors) { $row in
+                        let index = editor.executors.firstIndex(where: { $0.id == row.id }) ?? 0
                         HStack {
                             TextField("执行者", text: $row.cli).frame(minWidth: 100)
+                                .accessibilityIdentifier("bot-executor-\(index)-cli")
                             TextField("模型", text: $row.model).frame(minWidth: 100)
+                                .accessibilityIdentifier("bot-executor-\(index)-model")
                             TextField("思考程度", text: $row.effort).frame(width: 80)
+                                .accessibilityIdentifier("bot-executor-\(index)-effort")
                             if let i = editor.executors.firstIndex(where: { $0.id == row.id }) {
                                 Button { editor.executors.swapAt(i, i - 1) } label: { Image(systemName: "arrow.up") }.disabled(i == 0)
+                                    .accessibilityIdentifier("bot-executor-\(i)-up")
                                 Button { editor.executors.swapAt(i, i + 1) } label: { Image(systemName: "arrow.down") }.disabled(i == editor.executors.count - 1)
+                                    .accessibilityIdentifier("bot-executor-\(i)-down")
                                 Button { editor.executors.remove(at: i) } label: { Image(systemName: "minus.circle") }.disabled(editor.executors.count == 1)
+                                    .accessibilityIdentifier("bot-executor-\(i)-remove")
                             }
                         }
                     }
                     Button { editor.executors.append(.init(cli: "", model: "", effort: "high")) } label: { Label("添加执行者", systemImage: "plus") }
+                        .accessibilityIdentifier("bot-executor-add")
                 }
             }.disabled(editor.busy || editor.retryAvailable)
             if let error = editor.error { Text(error).foregroundStyle(.red).font(.caption) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.disabled(editor.busy || editor.retryAvailable)
+                    .accessibilityIdentifier("bot-cancel")
                 Button(editor.retryAvailable ? "重试原请求" : "保存") {
                     Task { if let bot = await editor.save() { onSave(bot); dismiss() } }
                 }.disabled(editor.busy).keyboardShortcut(.defaultAction)
+                    .accessibilityIdentifier("bot-save")
             }
         }.padding(Space.l).frame(minWidth: 600, minHeight: 420)
             .onChange(of: editor.role) { old, new in

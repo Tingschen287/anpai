@@ -107,8 +107,13 @@ public struct APIClient: Sendable {
         }
         return (try JSONDecoder().decode(T.self, from: data), response)
     }
-    public func get<T: Decodable & Sendable>(_ path: [String], query: [String: String] = [:], as: T.Type) async throws -> T {
-        try await send(request(path, query: query), as: T.self).0
+    public func get<T: Decodable & Sendable>(_ path: [String], query: [String: String] = [:], lease: AnpaiAPI.LeaseHandle? = nil, as: T.Type) async throws -> T {
+        var r = try request(path, query: query)
+        if let lease {
+            r.setValue(lease.lease_id, forHTTPHeaderField: "X-Anpai-Lease")
+            r.setValue(String(lease.generation), forHTTPHeaderField: "X-Anpai-Fence")
+        }
+        return try await send(r, as: T.self).0
     }
     /// Caller retains the same key and body when retrying an unknown write result.
     public func write<B: Encodable & Sendable, T: Decodable & Sendable>(
