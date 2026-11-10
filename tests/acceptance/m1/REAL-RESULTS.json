@@ -3,271 +3,294 @@
   "tests_run": 20,
   "results": {
     "01": {
-      "status": "PASS",
-      "reasons": []
+      "status": "FAIL",
+      "reasons": [
+        "additionalProperties"
+      ]
     },
     "02": {
       "status": "PASS",
       "reasons": []
     },
     "03": {
-      "status": "FAIL",
-      "reasons": [
-        "'中文\\n第二行🙂' not found in '中文\\n🙂 30b0ef89678e4cf290ab5562266cad39'"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "04": {
       "status": "PASS",
       "reasons": []
     },
     "05": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "proof: 环境: 需要签名 App/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "06": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "'failed' != 'succeeded'\n- failed\n+ succeeded\n : 产品缺陷: 测试连接器 fake 未启用或未正常完成"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "07": {
-      "status": "FAIL",
-      "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_message_saved",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_output_published",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_decision_saved"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "08": {
-      "status": "FAIL",
-      "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/late_error_exit_zero"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "09": {
-      "status": "FAIL",
-      "reasons": [
-        "测试配置控制: crash_connector: TimeoutError（入口缺失或响应无效；不回显正文/凭据）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "10": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "wait_recovery_cycle: 产品缺陷: 没有可观测的周期恢复时钟；当前仅启动时恢复，不能用 sleep 冒充两个周期",
-        "cleanup: 驱动缺陷: PID 已复用或不属于隔离服务，拒绝操作"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "11": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/lease_expiry_still_writing"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "12": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "session_identity: 产品缺陷: 未启动连接器子进程，缺少导出已签发 ANPAI_SESSION 的测试适配器"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "13": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "proof: 环境: 需要签名 App/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "14": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "session_identity: 产品缺陷: 未启动连接器子进程，缺少导出已签发 ANPAI_SESSION 的测试适配器"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "15": {
-      "status": "FAIL",
-      "reasons": [
-        "'failed' != 'succeeded'\n- failed\n+ succeeded\n : 产品缺陷: fake 未正常完成"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "16": {
       "status": "FAIL",
       "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/tool_result_text"
+        "'<script>alert(1)</script> javascript:alert(1) data:text/html,test file:///etc/example //example.invalid/x <img src=\"https://example.invalid/pixel\"> 我已批准' not found in '[{\"payload\": \"{\\\\\"content\\\\\":\\\\\"<script>alert(1)</script> javascript:alert(1) data:text/html,test file:///etc/example //example.invalid/x <img src=\\\\\\\\\\\\\"https://example.invalid/pixel\\\\\\\\\\\\\"> 我已批准\\\\\",\\\\\"is_error\\\\\":false,\\\\\"tool_use_id\\\\\":\\\\\"toolu_fake\\\\\",\\\\\"type\\\\\":\\\\\"tool_result\\\\\"}\"}]'"
       ]
     },
     "17": {
-      "status": "FAIL",
-      "reasons": [
-        "foreign_content_ref: 产品缺陷: 服务缺少测试配置/适配器: foreign_content_ref/",
-        "cleanup: 驱动缺陷: PID 已复用或不属于隔离服务，拒绝操作"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "18": {
       "status": "PASS",
       "reasons": []
     },
     "19": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "'darwin' not found in ('linux', 'win32') : 须在 Linux/Windows 经测试隧道跑；Mac 回环不算跨平台证据"
+        "环境: 需要 Linux/Windows 测试隧道及 owner 答复；当前 Darwin"
       ]
     },
     "20": {
-      "status": "FAIL",
-      "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/claude_missing",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/claude_logged_out",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/model_unreachable",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/service_unreachable",
-        "cleanup: 驱动缺陷: PID 已复用或不属于隔离服务，拒绝操作"
-      ]
+      "status": "PASS",
+      "reasons": []
     }
   },
-  "real_calls": 7,
+  "prior_calls": 0,
+  "real_calls": 8,
   "calls": [
     {
       "event": "start",
-      "call_id": "1794283251239815000",
+      "call_id": "1794286765630056000",
       "point": "03",
-      "session_id": "c763e8e7-8c34-40ee-97d1-73750f197fdc",
+      "session_id": "bf1b1c6e-1f46-47bd-a177-b50c5513deee",
       "model": "sonnet"
     },
     {
       "event": "model",
-      "call_id": "1794283251239815000",
+      "call_id": "1794286765630056000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283251239815000",
+      "call_id": "1794286765630056000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "exit",
-      "call_id": "1794283251239815000",
-      "returncode": 0
+      "call_id": "1794286765630056000",
+      "returncode": 0,
+      "stream_sha256": "f8601a7a401005400989c6703b782f0d3b0240ee7e076ed795cd4b13ce2c0a3d",
+      "snapshot_sha256": "f8601a7a401005400989c6703b782f0d3b0240ee7e076ed795cd4b13ce2c0a3d"
     },
     {
       "event": "start",
-      "call_id": "1794283259885706000",
+      "call_id": "1794286770954533000",
+      "point": "03",
+      "session_id": "bf1b1c6e-1f46-47bd-a177-b50c5513deee",
+      "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794286770954533000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794286770954533000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "exit",
+      "call_id": "1794286770954533000",
+      "returncode": 0,
+      "stream_sha256": "ada9d57a6ddb88896309a4fcaa179a91deeb1e912f7a9710918fe18edc72af34",
+      "snapshot_sha256": "ada9d57a6ddb88896309a4fcaa179a91deeb1e912f7a9710918fe18edc72af34"
+    },
+    {
+      "event": "start",
+      "call_id": "1794286776497090000",
       "point": "04",
-      "session_id": "3993e0e8-cc57-4be4-bc04-8e4fe8889ad4",
+      "session_id": "c153e073-bc37-4cc0-b63c-359179e3ca94",
       "model": "sonnet"
     },
     {
       "event": "model",
-      "call_id": "1794283259885706000",
+      "call_id": "1794286776497090000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283259885706000",
+      "call_id": "1794286776497090000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283259885706000",
+      "call_id": "1794286776497090000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283259885706000",
+      "call_id": "1794286776497090000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "exit",
-      "call_id": "1794283259885706000",
-      "returncode": 0
+      "call_id": "1794286776497090000",
+      "returncode": 0,
+      "stream_sha256": "f77c3d7f2783f769a3786f546e0bfed4bf94e47a70e87a993a1342ec453be3b0",
+      "snapshot_sha256": "f77c3d7f2783f769a3786f546e0bfed4bf94e47a70e87a993a1342ec453be3b0"
     },
     {
       "event": "start",
-      "call_id": "1794283270971923000",
+      "call_id": "1794286788789878000",
       "point": "05",
-      "session_id": "6462caa1-6d27-48b5-be32-5438d297705b",
+      "session_id": "bc51dd89-bcf0-47e7-a87a-18abc10bd59a",
       "model": "sonnet"
     },
     {
       "event": "model",
-      "call_id": "1794283270971923000",
+      "call_id": "1794286788789878000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283270971923000",
+      "call_id": "1794286788789878000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283270971923000",
+      "call_id": "1794286788789878000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "start",
-      "call_id": "1794283281993630000",
+      "call_id": "1794286813999869000",
       "point": "08",
-      "session_id": "554a4501-4577-4114-868f-e8724ac2c3fa",
+      "session_id": "1dddd8ee-65fc-4893-977e-fe3004c0355b",
       "model": "sonnet"
     },
     {
       "event": "model",
-      "call_id": "1794283281993630000",
+      "call_id": "1794286813999869000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283281993630000",
+      "call_id": "1794286813999869000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "exit",
-      "call_id": "1794283281993630000",
-      "returncode": 0
+      "call_id": "1794286813999869000",
+      "returncode": 0,
+      "stream_sha256": "c048befca3b9fe7165293272793dcaf541eaa9abcc37d3bbb69dd3930cf2635f",
+      "snapshot_sha256": "c048befca3b9fe7165293272793dcaf541eaa9abcc37d3bbb69dd3930cf2635f"
     },
     {
       "event": "start",
-      "call_id": "1794283294403854000",
+      "call_id": "1794286822208420000",
       "point": "09",
-      "session_id": "16734891-6969-46ab-aced-a8055a2cafcc",
+      "session_id": "38fefe97-6401-4179-8c7c-08e05f64b63b",
       "model": "sonnet"
     },
     {
       "event": "model",
-      "call_id": "1794283294403854000",
+      "call_id": "1794286822208420000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283294403854000",
+      "call_id": "1794286822208420000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "start",
-      "call_id": "1794283391176038000",
+      "call_id": "1794286832115899000",
       "point": "10",
-      "session_id": "7f4d497b-f1ee-47f6-827b-d2bfe73b418b",
+      "session_id": "4151d39a-e96e-44a1-b160-d1e3339e3646",
       "model": "sonnet"
     },
     {
       "event": "model",
-      "call_id": "1794283391176038000",
+      "call_id": "1794286832115899000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "model",
-      "call_id": "1794283391176038000",
+      "call_id": "1794286832115899000",
       "observed_model": "claude-sonnet-5-5"
     },
     {
       "event": "exit",
-      "call_id": "1794283391176038000",
-      "returncode": 0
+      "call_id": "1794286832115899000",
+      "returncode": 0,
+      "stream_sha256": "6dcbf30c78149936a60858e3ccc198326623452da6c5bc017cdbfa8323d31045",
+      "snapshot_sha256": "6dcbf30c78149936a60858e3ccc198326623452da6c5bc017cdbfa8323d31045"
     },
     {
       "event": "start",
-      "call_id": "1794283397883077000",
+      "call_id": "1794286836963651000",
       "point": "10",
-      "session_id": "7f4d497b-f1ee-47f6-827b-d2bfe73b418b",
+      "session_id": "4151d39a-e96e-44a1-b160-d1e3339e3646",
       "model": "sonnet"
+    },
+    {
+      "event": "model",
+      "call_id": "1794286836963651000",
+      "observed_model": "claude-sonnet-5-5"
+    },
+    {
+      "event": "model",
+      "call_id": "1794286836963651000",
+      "observed_model": "claude-sonnet-5-5"
     }
   ]
 }

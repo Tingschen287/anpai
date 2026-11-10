@@ -45,8 +45,10 @@ def configure(root, point, calls):
            'status_argv': [sys.executable, '-B', '-m', 'core.cli', 'status'],
            'ask_argv': [sys.executable, '-B', '-m', 'core.cli', 'ask'],
            'cli_env': {'ANPAI_TOKEN_FILE': str(root / 'data/run/token')}}
-    # core.api has no server test-config/fake-connector flag. Do not invent one or
-    # replace claude-code with a fake. GET /v1/status exposes the missing registration.
+    dump(root / 'test-config.json', {'fake': {'scripts': [
+        {'match': '持续|M1_WAIT', 'steps': [{'stream': 'M1 old {n}\n', 'interval': .05}]}],
+        'default': {'steps': [{'text': 'fake reply\n', 'split': 3}, {'result': 'success'}]}},
+        'recovery_interval': .1})
     dump(root / 'config.json', cfg)
     return cfg
 
@@ -108,11 +110,12 @@ class Driver:
         u = urlsplit(cfg['base_url'])
         argv = [sys.executable, '-B', '-m', 'core.api', '--data-dir', str(self.root / 'data'),
                 '--runtime-dir', str(self.root / 'data/run'), '--workspace', str(self.root / 'workspace'),
-                '--port', str(u.port), '--claude-command',
+                '--port', str(u.port), '--test-config', str(self.root / 'test-config.json'), '--claude-command',
                 shlex.join([sys.executable, '-B', str(HERE / 'claude_guard.py'), str(self.root / 'config.json')])]
         # Ambient ANPAI_* signer/workspace/config values must not cross into this fixture.
         env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')}
         env['PYTHONDONTWRITEBYTECODE'] = '1'
+        env['ANPAI_TEST_MODE'] = '1'
         with (self.root / 'service.log').open('ab') as log:
             proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=log, start_new_session=True)
@@ -128,6 +131,7 @@ class Driver:
             try:
                 # Snapshot is ledger-backed: this also waits until backend wiring is complete.
                 self.request('GET', '/v1/snapshot')
+                self.control('test_status')
                 return {}
             except (OSError, ValueError, RuntimeError):
                 time.sleep(.05)
@@ -165,13 +169,28 @@ class Driver:
         native = None
         if sid:
             native = next(s['cli_session_id'] for s in self.request('GET', '/v1/sessions')['items'] if s['id'] == sid)
-        return [r for r in self.records() if r['event'] == 'start'
+        real = [r for r in self.records() if r['event'] == 'start'
                 and r.get('fixture') == str(self.root) and (not sid or r['session_id'] == native)]
+        path = self.root / 'data/run/test/audit.jsonl'
+        fake = [r | {'session_id': r['native_id'], 'fake': True} for r in
+                (map(json.loads, path.read_text().splitlines()) if path.exists() else [])
+                if r['event'] == 'start' and (not sid or r['native_id'] == native)]
+        return real + fake
 
     def kill_connector(self, record):
         info = ps(record['pid'])
         if not info:
             return False
+        if record.get('fake'):
+            if (info['pgid'] != record['pgid'] or info['pgid'] != record['pid']
+                    or 'core/testing/fake_claude.py' not in info['command']
+                    or str(self.root / 'data/run/test') not in info['command']):
+                raise RuntimeError('驱动缺陷: fake 进程身份不匹配，拒绝杀进程')
+            # Audit time must match the observed process birth (ps has second precision).
+            if abs(time.mktime(time.strptime(info['birth'])) - record['time']) > 2:
+                raise RuntimeError('驱动缺陷: fake PID 已复用')
+            os.killpg(record['pgid'], signal.SIGKILL)
+            return True
         # The guard is the CLI process group's leader; children share that group.
         if (info['birth'] != record['birth'] or info['pgid'] != record['pid']
                 or str(HERE / 'claude_guard.py') not in info['command']
@@ -239,16 +258,40 @@ class Driver:
         if operation == 'session_identity':
             records = self.connectors(values['session_id'])
             if records:
-                path = self.root / ('identity-' + records[-1]['session_id'] + '.json')
+                directory = self.root / 'data/run/test' if records[-1].get('fake') else self.root
+                path = directory / ('identity-' + records[-1]['session_id'] + '.json')
                 if path.is_file():
                     return json.loads(path.read_text())
             raise RuntimeError('产品缺陷: 未启动连接器子进程，缺少导出已签发 ANPAI_SESSION 的测试适配器')
-        if operation == 'fault' and values.get('scenario') == 'clear':
-            return {}  # no fault was installed: unsupported scenarios fail before mutation
-        if operation in ('proof', 'resume_proof', 'inspect_renderer', 'inspect_failure'):
-            raise RuntimeError('环境: 需要签名 App/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口')
+        if operation == 'captured_logs':
+            return {'text': (self.root / 'service.log').read_text(errors='replace')}
+        if operation in ('injection_taken', 'fake_runs'):
+            native = next(s['cli_session_id'] for s in self.request('GET', '/v1/sessions')['items'] if s['id'] == values['session_id'])
+            if operation == 'injection_taken':
+                return not (self.root / 'data/run/test' / f'inject-{native}.json').exists()
+            path = self.root / 'data/run/test/audit.jsonl'
+            return {'runs': [r for r in map(json.loads, path.read_text().splitlines())
+                             if r['event'] == 'run' and r['native_id'] == native]}
+        request = None
+        if operation == 'fault':
+            request = {'op': 'fault', **{k: v for k, v in values.items() if k != 'turn_id'}}
         if operation == 'wait_recovery_cycle':
-            raise RuntimeError('产品缺陷: 没有可观测的周期恢复时钟；当前仅启动时恢复，不能用 sleep 冒充两个周期')
+            request = {'op': 'recovery', 'wait': 1}
+        if operation == 'test_status':
+            request = {'op': 'status'}
+        if operation in ('foreign_content_ref', 'symlink_content_ref'):
+            request = {'op': 'fixture', 'name': operation.removesuffix('_ref')}
+        if request:
+            sys.path.insert(0, str(ROOT))
+            from core.testing.control import call
+            response = call(self.root / 'data/run/test/control.sock', request)
+            if not response.get('ok'):
+                raise RuntimeError('测试控制失败: ' + response.get('error', 'unknown'))
+            if operation == 'wait_recovery_cycle' and (not response['reached'] or response['orphans']):
+                raise RuntimeError('产品缺陷: 恢复周期未完成或存在孤儿轮次')
+            return response
+        if operation in ('proof', 'resume_proof', 'inspect_renderer', 'reject_untrusted_bridge_peers', 'assert_terminal_proxy'):
+            raise RuntimeError('待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口')
         raise RuntimeError('产品缺陷: 服务缺少测试配置/适配器: ' + operation + '/' + str(values.get('scenario', '')))
 
 

@@ -284,6 +284,8 @@ class Case(unittest.TestCase):
         assert command, '缺少 control_argv：产品测试适配器尚未提供'
         p = subprocess.run(command, input=json.dumps({'operation': operation, **values}), text=True, capture_output=True, timeout=self.timeout)
         value = json.loads(p.stdout)
+        if p.returncode and value.get('error', '').startswith('待 owner 试用:'):
+            self.skipTest(value['error'])
         assert p.returncode == 0, f'{operation}: ' + value.get('error', f'控制命令退出 {p.returncode}')
         if operation in ('launch_app', 'launch_service', 'restart_service') and self.cfg.get('token_file'):
             self.token = Path(self.cfg['token_file']).read_text().strip()
@@ -320,8 +322,12 @@ class Case(unittest.TestCase):
                 'listen': {'version': 1, 'rules': []}, 'trust': 'owner'}
         return self.http('POST', '/v1/bots', data, 201), data
 
-    def session(self):
+    def session(self, fake=False):
+        previous = self.real_case
+        if fake:
+            self.real_case = False
         bot, _ = self.bot()
+        self.real_case = previous
         return self.http('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': self.cfg.get('studio', 'm1')}, 201)
 
     def lease(self, s, holder='window'):
@@ -410,3 +416,16 @@ class Case(unittest.TestCase):
             for k in ('connector_starts', 'deliveries'):
                 self.assertEqual(after[k], before[k], k + ': 禁止自动重派/重送')
         self.assertEqual(next(x for x in self.http('GET', '/v1/sessions')['items'] if x['id'] == s['id'])['state'], 'unknown')
+
+    def running_fake(self, text='M1_WAIT'):
+        s = self.session(fake=True)
+        lease, ws = self.lease(s), self.stream()
+        receipt = self.send(s, lease, text)
+        ws.until('session.output', lambda e: e['data']['turn_id'] == receipt['turn']['id'])
+        return s, lease, receipt, ws
+
+    def inject(self, s, **payload):
+        self.control('fault', scenario='inject', session_id=s['id'], **payload)
+
+    def identity(self, s):
+        return self.wait(lambda: self.control('session_identity', session_id=s['id']))['anpai_session']

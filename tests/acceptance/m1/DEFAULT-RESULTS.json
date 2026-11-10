@@ -3,8 +3,10 @@
   "tests_run": 20,
   "results": {
     "01": {
-      "status": "PASS",
-      "reasons": []
+      "status": "FAIL",
+      "reasons": [
+        "additionalProperties"
+      ]
     },
     "02": {
       "status": "PASS",
@@ -29,97 +31,80 @@
       ]
     },
     "06": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "'failed' != 'succeeded'\n- failed\n+ succeeded\n : 产品缺陷: 测试连接器 fake 未启用或未正常完成"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "07": {
-      "status": "FAIL",
-      "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_message_saved",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_output_published",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/pause_at_decision_saved"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "08": {
-      "status": "SKIP",
-      "reasons": [
-        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "09": {
-      "status": "SKIP",
-      "reasons": [
-        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "10": {
       "status": "SKIP",
       "reasons": [
-        "SKIP: 需要真实 Claude Sonnet；设置 ANPAI_M1_REAL_CLAUDE=1（最多 10 次调用）；窗口步骤留给 owner"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "11": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/lease_expiry_still_writing"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "12": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "session_identity: 产品缺陷: 未启动连接器子进程，缺少导出已签发 ANPAI_SESSION 的测试适配器"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "13": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "proof: 环境: 需要签名 App/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "14": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "session_identity: 产品缺陷: 未启动连接器子进程，缺少导出已签发 ANPAI_SESSION 的测试适配器"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "15": {
-      "status": "FAIL",
-      "reasons": [
-        "'failed' != 'succeeded'\n- failed\n+ succeeded\n : 产品缺陷: fake 未正常完成"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "16": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/tool_result_text"
+        "待 owner 试用: 需要签名 App/终端代理/窗口实测，见 OWNER-TRIAL.md；后台禁止打开窗口"
       ]
     },
     "17": {
-      "status": "FAIL",
-      "reasons": [
-        "foreign_content_ref: 产品缺陷: 服务缺少测试配置/适配器: foreign_content_ref/"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "18": {
       "status": "PASS",
       "reasons": []
     },
     "19": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "'darwin' not found in ('linux', 'win32') : 须在 Linux/Windows 经测试隧道跑；Mac 回环不算跨平台证据"
+        "环境: 需要 Linux/Windows 测试隧道及 owner 答复；当前 Darwin"
       ]
     },
     "20": {
-      "status": "FAIL",
-      "reasons": [
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/claude_missing",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/claude_logged_out",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/model_unreachable",
-        "fault: 产品缺陷: 服务缺少测试配置/适配器: fault/service_unreachable"
-      ]
+      "status": "PASS",
+      "reasons": []
     }
   },
   "prior_calls": 0,

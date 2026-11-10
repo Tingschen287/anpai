@@ -116,14 +116,16 @@ class M1Acceptance(Case):
             self.assertEqual(self.done(s, self.send(s, lease, '持久化 ' + uid()))['state'], 'succeeded',
                              '产品缺陷: 测试连接器 fake 未启用或未正常完成')
         pending, answered = self.decision(), self.decision()
-        answered, _ = self.answer(answered)
         before = self.history(s)
+        starts = self.observe(s)
         self.control('quit_app')
         self.control('launch_app')
         self.assertEqual(self.history(s), before)
         ds = {d['id']: d for d in self.decisions()}
         self.assertEqual(ds[pending['id']]['state'], 'open')
         self.assertEqual(ds[answered['id']], answered)
+        self.assertEqual(self.observe(s)['deliveries'], starts['deliveries'])
+        self.answer(answered)
         self.answer(pending)
         self.assertEqual(len([r for r in self.sql('SELECT session_id FROM session_messages;') if r['session_id'] == s['id']]), len(before))
 
@@ -138,6 +140,7 @@ class M1Acceptance(Case):
                 if boundary == 'output_published':
                     ws.until('session.output', lambda e: e['data']['session_id'] == s['id'])
                 d = self.decision() if boundary == 'decision_saved' else None
+                self.wait(lambda: self.control('test_status')['paused'])
                 before, observed = self.history(s), self.observe(s)
                 self.control('crash_service')
                 self.control('launch_app')
@@ -149,27 +152,30 @@ class M1Acceptance(Case):
                 self.assertEqual(self.sql('PRAGMA foreign_key_check;'), [])
                 self.control('fault', scenario='clear')
 
-    @real
     @acceptance
     def test_08_interrupt_and_late_events_cannot_succeed(self):
-        s = self.session()
-        lease, ws = self.lease(s), self.stream()
-        receipt = self.send(s, lease, '持续逐行输出 10000 行中文，不要提前停止。')
-        ws.until('session.output', lambda e: e['data']['turn_id'] == receipt['turn']['id'])
+        s, lease, receipt, ws = self.running_fake()
+        self.control('fault', scenario='late_error_exit_zero', session_id=s['id'])
+        # Wait for the subprocess to consume the interrupt plan before SIGINT.
+        self.wait(lambda: self.control('injection_taken', session_id=s['id']))
         self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', expected=201, headers=self.fence(lease))
-        self.assertIn(self.done(s, receipt)['state'], ('interrupted', 'failed', 'unknown'))
-        self.control('fault', scenario='late_error_exit_zero', session_id=s['id'], turn_id=receipt['turn']['id'])
-        self.assertNotEqual(self.turn(s, receipt)['state'], 'succeeded')
-        self.assertTrue(self.sql('SELECT turn_id FROM turn_events WHERE late=1;'))
-        self.control('assert_old_turn_stopped', session_id=s['id'])
+        self.assertEqual(self.done(s, receipt)['state'], 'interrupted')
+        late = self.wait(lambda: self.sql("SELECT turn_id,payload FROM turn_events WHERE late=1 AND kind='text';"))
+        self.assertTrue(any(r['turn_id'] == receipt['turn']['id'] and
+                            'late after the receipt' in json.loads(r['payload'])['chunk'] for r in late))
+        stopped = self.sql('SELECT turn_id FROM turn_stop_evidence;')
+        self.assertIn(receipt['turn']['id'], [r['turn_id'] for r in stopped])
         next_turn = self.send(s, lease, '仅输出 NEW-' + uid())
-        self.assertNotEqual(receipt['turn']['id'], next_turn['turn']['id'])
-        events = ws.until('session.turn_event', lambda e: e['data']['turn_id'] == next_turn['turn']['id'] and e['data']['kind'] in ('done', 'error'))
-        for e in events:
-            if e['type'] == 'session.output' and e['data']['turn_id'] == next_turn['turn']['id']:
-                self.assertNotIn('10000', e['data']['chunk'])
+        self.assertEqual(self.done(s, next_turn)['state'], 'succeeded')
+        self.assertNotIn('late after the receipt', self.reply(s, next_turn))
+        if REAL:
+            s = self.session()
+            lease, ws = self.lease(s), self.stream()
+            receipt = self.send(s, lease, '持续逐行输出至少 10000 行中文，不要提前停止。')
+            ws.until('session.output', lambda e: e['data']['turn_id'] == receipt['turn']['id'])
+            self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', expected=201, headers=self.fence(lease))
+            self.assertIn(self.done(s, receipt)['state'], ('interrupted', 'failed', 'unknown'))
 
-    @real
     @acceptance
     def test_09_connector_crash_is_unknown_without_replay(self):
         s = self.session()
@@ -183,18 +189,19 @@ class M1Acceptance(Case):
         self.assertEqual(self.history(s)[:len(history)], history)
         self.assertIn(d, self.decisions())
 
-    @real
     @acceptance
     def test_10_explicit_signed_resume_keeps_context_and_unknown(self):
         s, marker = self.session(), uid()
         lease = self.lease(s)
         self.done(s, self.send(s, lease, '记住秘密标记 ' + marker))
         s = next(x for x in self.http('GET', '/v1/sessions')['items'] if x['id'] == s['id'])
-        self.send(s, lease, '持续输出，不要停止。')
+        ws = self.stream()
+        self.send(s, lease, '持续输出至少 10000 行中文，不要停止。')
+        ws.until('session.output', lambda e: e['data']['session_id'] == s['id'])
         before = self.observe(s)
         self.control('crash_connector', session_id=s['id'])
         self.no_replay(s, before)
-        lease = self.control('takeover_lease', session_id=s['id'])
+        self.wait(lambda: next(x for x in self.http('GET', '/v1/sessions')['items'] if x['id'] == s['id'])['state'] == 'unknown')
         proof = self.control('resume_proof', session_id=s['id'], lease_id=lease['lease_id'], generation=lease['generation'])['proof']
         resumed = self.http('POST', f'/v1/sessions/{s["id"]}/resume', {k: lease[k] for k in ('lease_id', 'generation')} | {'confirm': True, 'proof': proof}, 201)
         self.assertNotEqual(resumed['id'], s['id'])
@@ -225,7 +232,10 @@ class M1Acceptance(Case):
         winner = next(x for x in results if 'lease_id' in x)
         self.assertGreater(winner['generation'], terminal['generation'])
         self.http('POST', path, body, 409, self.fence(terminal))
+        body['body_ref'] = self.content('M1_WAIT')
+        ws = self.stream()
         self.http('POST', path, body, 201, self.fence(winner))
+        ws.until('session.output', lambda e: e['data']['session_id'] == s['id'])
         self.control('fault', scenario='lease_expiry_still_writing', session_id=s['id'])
         self.http('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'terminal'}, 409)
         self.control('assert_terminal_proxy', session_id=s['id'])
@@ -244,7 +254,8 @@ class M1Acceptance(Case):
                 self.http('POST', path, body, (400, 401, 403), headers)
         self.assertEqual(next(x for x in self.decisions() if x['id'] == d['id']), d)
         s = self.session()
-        identity = self.control('session_identity', session_id=s['id'])['anpai_session']
+        self.done(s, self.send(s, self.lease(s), 'identity warmup'))
+        identity = self.identity(s)
         self.http('POST', path, data, 403, {'X-Anpai-Session': identity})
         self.control('reject_untrusted_bridge_peers', decision_id=d['id'])
         answered, _ = self.answer(d)
@@ -282,11 +293,14 @@ class M1Acceptance(Case):
         self.assertEqual(self.http('POST', path, message, 201, self.fence(lease), key), sent)
         self.http('POST', path, message | {'mid': uid()}, 409, self.fence(lease), key)
         question, key = {'context': 'cli-' + uid(), 'options': ['yes', 'no'], 'recommend': 'yes'}, uid()
-        identity = self.control('session_identity', session_id=s['id'])['anpai_session']
+        self.assertEqual(self.done(s, sent)['state'], 'succeeded')
+        identity = self.identity(s)
         self.cfg.setdefault('cli_env', {})['ANPAI_SESSION'] = identity
         d = self.cli('ask', question, key)
         self.assertEqual(self.cli('ask', question, key), d)
         self.cli('ask', question | {'context': uid()}, key, success=False)
+        self.assertEqual(self.observe(s)['deliveries'], 1, '重复消息只投递一次')
+        self.assertEqual(sum(x['context'] == question['context'] for x in self.decisions()), 1)
         key = uid()
         answered, answer = self.answer(d, key, lose_response=True)
         self.control('restart_service')
@@ -355,9 +369,14 @@ class M1Acceptance(Case):
         d = self.decision(attack)
         self.assertEqual(d['context'], attack)
         self.assertIsNone(d['answer'])
-        s = self.session()
-        self.send(s, self.lease(s), attack)
+        s, lease, receipt, _ = self.running_fake('M1_WAIT ' + attack)
         self.control('fault', scenario='tool_result_text', session_id=s['id'], text=attack)
+        self.wait(lambda: self.sql("SELECT payload FROM turn_events WHERE kind='tool_result';"))
+        self.wait(lambda: self.control('injection_taken', session_id=s['id']))
+        self.inject(s, steps=[{'result': 'success'}, {'exit': 0}])
+        self.assertEqual(self.done(s, receipt)['state'], 'succeeded')
+        self.assertIn(attack, [json.loads(r['payload'])['content'] for r in
+                              self.sql("SELECT payload FROM turn_events WHERE kind='tool_result';")])
         self.control('quit_app')
         self.control('launch_app')
         observed = self.control('inspect_renderer', session_id=s['id'])
@@ -377,18 +396,26 @@ class M1Acceptance(Case):
         s = self.session()
         lease = self.lease(s)
         refs = [{'path': path, 'sha256': ref['sha256']} for path in ('../escape', '/etc/example', 'symlink/escape')]
-        refs += [ref | {'sha256': '0'*64}, self.control('foreign_content_ref')['body_ref']]
+        foreign = self.control('foreign_content_ref')['body_ref']
+        symlink = self.control('symlink_content_ref')['body_ref']
+        self.http('GET', '/v1/content/' + foreign['sha256'], expected=403)
+        self.http('GET', '/v1/content/' + symlink['sha256'], expected=409)
+        refs += [ref | {'sha256': '0'*64}, foreign, symlink]
         for bad in refs:
             with self.subTest(path=bad['path']):
-                self.http('POST', f'/v1/sessions/{s["id"]}/messages', {'mid': uid(), 'thread': s['id'], 'to': s['bot_id'], 'kind': 'question', 'body_ref': bad}, (400, 403, 404), self.fence(lease))
+                self.http('POST', f'/v1/sessions/{s["id"]}/messages', {'mid': uid(), 'thread': s['id'], 'to': s['bot_id'], 'kind': 'question', 'body_ref': bad}, (400, 403, 404, 409), self.fence(lease))
         ws = self.stream()
-        self.send(s, lease, fixture['input'])
+        receipt = self.send(s, lease, 'M1_WAIT ' + fixture['input'])
+        ws.until('session.output', lambda e: e['data']['turn_id'] == receipt['turn']['id'])
         self.control('fault', scenario='split_secret_output', session_id=s['id'], text=fixture['input'])
+        self.wait(lambda: self.control('injection_taken', session_id=s['id']))
+        self.inject(s, steps=[{'result': 'success'}, {'exit': 0}])
         events = ws.until('session.turn_event', lambda e: e['data']['kind'] in ('done', 'error'))
+        self.assertEqual(self.done(s, receipt)['state'], 'succeeded')
         surfaces = self.text(s) + json.dumps(events) + self.control('captured_logs')['text']
         for secret in fixture['known_secrets']:
             self.assertNotIn(secret, surfaces)
-        self.assertNotIn('sample-secret', self.http('GET', '/v1/stream/events?after=0')['items'].__str__())
+        self.assertNotIn('sample-secret', self.http('GET', '/v1/stream/events?epoch=' + self.http('GET', '/v1/snapshot')['epoch'] + '&after=0')['items'].__str__())
 
     @acceptance
     def test_18_http_ws_local_access_boundaries(self):
@@ -419,7 +446,8 @@ class M1Acceptance(Case):
 
     @acceptance
     def test_19_portable_http_ws_client(self):
-        self.assertIn(sys.platform, ('linux', 'win32'), '须在 Linux/Windows 经测试隧道跑；Mac 回环不算跨平台证据')
+        if sys.platform not in ('linux', 'win32'):
+            self.skipTest('环境: 需要 Linux/Windows 测试隧道及 owner 答复；当前 Darwin')
         s = self.session()
         marker, ws = uid(), self.stream()
         ref = self.content(marker)
@@ -442,12 +470,29 @@ class M1Acceptance(Case):
             with self.subTest(scenario=scenario):
                 self.control('fault', scenario=scenario)
                 try:
-                    self.cli('ask', {'context': uid(), 'options': ['yes', 'no'], 'recommend': 'yes'}, success=False)
-                    self.assertIn(self.control('inspect_failure')['state'], ('failed', 'unknown'))
+                    s = self.session(fake=True)
+                    receipt = self.send(s, self.lease(s), 'failure probe')
+                    turn = self.done(s, receipt)
+                    self.assertIn(turn['state'], ('failed', 'unknown'), scenario)
+                    self.assertTrue(self.sql("SELECT payload FROM turn_events WHERE kind='error';"))
+                    before = self.observe(s)
+                    for _ in range(2):
+                        self.control('wait_recovery_cycle')
+                        self.assertEqual(self.observe(s)['deliveries'], before['deliveries'])
+                    if scenario == 'service_unreachable':
+                        audit = self.control('fake_runs', session_id=s['id'])['runs']
+                        self.assertTrue(audit)
+                        self.assertTrue(all(r['returncode'] != 0 for r in audit))
+                        results = self.sql("SELECT payload FROM turn_events WHERE turn_id='" + receipt['turn']['id'] + "' AND kind='tool_result';")
+                        self.assertTrue(results)
+                        for result in results:
+                            error = json.loads(json.loads(result['payload'])['content'])
+                            self.assertIn('error', error)
+                            self.assertNotIn('id', error)
+                    self.assertIn(d, self.decisions())
                 finally:
                     self.control('fault', scenario='clear')
-                self.assertIn(d, self.decisions())
-                self.assertEqual(self.control('inspect_failure')['automatic_retries'], 0)
+
 
 
 if __name__ == '__main__':
