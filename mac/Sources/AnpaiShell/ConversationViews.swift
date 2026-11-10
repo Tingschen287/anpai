@@ -127,8 +127,8 @@ struct ConversationView: View {
                         .disabled(model.busy || model.connection != "已连接")
                 }
             }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
-            if model.isReadOnly {
-                HStack { Text("输入权不可用 · 只读"); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
+            if let status = model.leaseStatus {
+                HStack { Text(status); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
                     .font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
             }
             GeometryReader { geometry in
