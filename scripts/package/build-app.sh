@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Build a self-contained application bundle apart from the local Python 3.12 runtime.
+set -euo pipefail
+root="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd -P)"
+output="${1:-$root/mac/.build/Anpai.app}"
+case "$output" in */Anpai.app) ;; *) echo "输出路径必须以 /Anpai.app 结尾" >&2; exit 2 ;; esac
+mkdir -p "$(dirname "$output")"
+output="$(CDPATH= cd -- "$(dirname "$output")" && pwd -P)/Anpai.app"
+staging="$(mktemp -d "$(dirname "$output")/.anpai-build.XXXXXXXX")"
+trap 'rm -rf "$staging"' EXIT
+
+(cd "$root/mac" && scripts/check-liang.sh && \
+    swift build -c release --disable-automatic-resolution --disable-keychain --disable-netrc)
+bin_dir="$(cd "$root/mac" && swift build -c release --disable-automatic-resolution --disable-keychain --disable-netrc --show-bin-path)"
+app="$staging/Anpai.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/contracts" "$app/Contents/Resources/bin" "$app/Contents/Resources/libexec"
+cp "$root/mac/Resources/Info.plist" "$app/Contents/Info.plist"
+cp "$bin_dir/Anpai" "$app/Contents/MacOS/Anpai"
+rsync -a --exclude='__pycache__' --exclude='*.pyc' "$root/core/" "$app/Contents/Resources/core/"
+cp "$root/contracts/openapi.json" "$root/contracts/store.sql" "$app/Contents/Resources/contracts/"
+cp "$root/bin/anpai" "$app/Contents/Resources/libexec/anpai"
+cp "$root/mac/Resources/anpai" "$app/Contents/Resources/bin/anpai"
+# SwiftPM resource bundles, if any, are looked up from the app Resources directory.
+for bundle in "$bin_dir"/*.bundle; do
+    if [ -d "$bundle" ]; then ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"; fi
+done
+codesign --force --sign - "$app"
+codesign --verify --deep --strict "$app"
+rm -rf "$output"
+mv "$app" "$output"
+echo "已生成 $output"

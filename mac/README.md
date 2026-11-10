@@ -2,6 +2,41 @@
 
 macOS 15 原生 SwiftUI 外壳。项目与节点只经 n075 的 Unix socket 读取服务取得；界面偏好只存本机。
 
+## M1 App 打包
+
+在仓库根目录执行（量仓须为下文规定的固定提交）：
+
+```bash
+export ANPAI_LIANG_PATH=/path/to/liang
+scripts/package/build-app.sh
+open mac/.build/Anpai.app
+# 无开发环境变量的端到端检查，使用独立临时数据目录和端口
+tests/package/check-app.sh
+```
+
+脚本先构建 Swift release，打包窗口、`core/`、运行所需契约、账本 schema 和
+`bin/anpai`，再用 `codesign -s -` 做临时签名。也可向构建脚本传入以
+`/Anpai.app` 结尾的输出路径。交付包内的命令位于
+`Anpai.app/Contents/Resources/bin/anpai`。验收脚本隔离旧项目和配额来源，
+避免访问测试账户以外的数据，服务与账本仍为真实进程和文件。
+
+App 自动启动本机服务；数据默认放在 `~/Library/Application Support/Anpai`，
+HTTP 和 WebSocket 只监听 `127.0.0.1:18761`。再次打开时复用持有同一数据目录锁、
+且能通过该目录令牌认证的服务；退出时只停止本 App 拉起的进程。`ANPAI_DATA_DIR`、
+`ANPAI_API_PORT` 可供隔离测试，运行目录默认是数据目录下的 `run/`。从终端直接使用
+打包命令默认使用同一数据目录；非默认数据目录设置 `ANPAI_DATA_DIR`，
+非默认端口设置 `ANPAI_BASE_URL`。
+
+已知限制：M1 不内嵌 Python。运行账户必须有 `~/.local/bin/python3.12`；应用的
+`Info.plist` 记录这个位置，找不到时窗口显示错误。打包只使用本机架构的 Swift
+release 产物。项目、节点栏仍使用旧读取服务；M1 API 的对话栏使用本机 API。
+
+当前 `core.api` 启动入口尚未接入本机人类证明桥，开发签名只保证 App 能以 ad-hoc
+签名运行，不能用作已接通或已验证的桥身份。后续接入桥时开发模式按 owner 要求校验
+同一系统用户；正式版使用固定 Bundle ID 和 Apple Developer Team ID 校验对端签名，
+用 Developer ID Application 证书替换临时签名，并在分发前完成公证和验签。不要把
+证书私钥或个人机器路径提交到仓库。
+
 ## 构建与运行
 
 依赖量仓的本机 clone（详见下文「依赖量仓与离线构建」，提交由

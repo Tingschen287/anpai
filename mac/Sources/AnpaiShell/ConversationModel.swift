@@ -85,12 +85,9 @@ final class ConversationModel {
 
     static func local() -> ConversationModel {
         let env = ProcessInfo.processInfo.environment
-        var endpoint = URLComponents(); endpoint.scheme = "http"; endpoint.host = "127.0.0.1"
-        let port = Int(env["ANPAI_API_PORT"] ?? "18761") ?? 18761
-        endpoint.port = (1...65535).contains(port) ? port : 18761
-        let data = env["ANPAI_DATA_DIR"] ?? NSHomeDirectory().appending("/.anpai")
-        let runtime = env["ANPAI_RUNTIME_DIR"] ?? NSHomeDirectory().appending("/Library/Application Support/Anpai/run")
-        let client = try! APIClient(baseURL: endpoint.url!, tokenFile: URL(fileURLWithPath: data).appendingPathComponent("run/token"))
+        let configuration = LocalServiceConfiguration(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL)
+        let runtime = env["ANPAI_RUNTIME_DIR"] ?? configuration.dataDirectory.appendingPathComponent("run").path
+        let client = try! APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile)
         return ConversationModel(client: client, proof: HumanProofBridge(socketPath: runtime + "/human-proof.sock"))
     }
     func run() async {
