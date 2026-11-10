@@ -11,6 +11,7 @@ from pathlib import Path
 
 _TURN_LINK = ("@anpai-turns", "INTERNAL", "/messages/turn")
 _FOREVER = "9999-12-31T23:59:59Z"
+_UNSET = object()
 
 
 class StoreError(Exception):
@@ -215,9 +216,10 @@ class Store:
             turns = self._conn.execute(
                 "UPDATE session_turns SET state='unknown' WHERE state IN ('running','cancel_pending')"
             ).rowcount
-            runs = self._conn.execute(
-                "UPDATE runs SET status='unknown' WHERE status='running'"
-            ).rowcount
+            active_runs = self._conn.execute("SELECT id FROM runs WHERE status='running'").fetchall()
+            for run in active_runs:
+                self.transition_run(run["id"], "unknown")
+            runs = len(active_runs)
             actions = self._conn.execute(
                 "UPDATE action_invocations SET status='unknown' WHERE status IN ('queued','running')"
             ).rowcount
@@ -465,6 +467,163 @@ class Store:
         result = dict(row)
         result["raw_ref"] = json.loads(result["raw_ref"])
         result["triage"] = json.loads(result["triage"]) if result["triage"] else None
+        return result
+
+    def _task_lifecycle(self, kind, data):
+        """Persist the event and its subscriber outbox inside the caller's transaction."""
+        event_id = secrets.token_hex(16)
+        self._conn.execute("INSERT INTO lifecycle_events(event_id,kind,cause_id,data) VALUES(?,?,NULL,?)",
+                           (event_id, kind, _json(data)))
+        self._conn.execute(
+            "INSERT INTO lifecycle_deliveries(plugin_id,event_id,status) "
+            "SELECT plugin_id,?,'pending' FROM lifecycle_subscriptions WHERE kind=?", (event_id, kind))
+
+    def get_task(self, task_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        result = dict(row)
+        result["change"] = bool(result["change"])
+        result["graph_ref"] = json.loads(result["graph_ref"]) if result["graph_ref"] else None
+        result["evidence"] = json.loads(result["evidence"])
+        return result
+
+    def create_task(self, task_id, data, created_by):
+        with self._write():
+            self.get_bot(data["owner_bot"])
+            self._conn.execute(
+                "INSERT INTO tasks(id,title,owner_bot,change,line_id,graph_ref,created_by) VALUES(?,?,?,?,?,?,?)",
+                (task_id, data["title"], data["owner_bot"], int(data["change"]), data.get("line_id"),
+                 _json(data["graph_ref"]) if data.get("graph_ref") is not None else None, created_by))
+            task = self.get_task(task_id)
+            self._task_lifecycle("task.created", task)
+            self.append_stream_event("task.updated", task)
+            return task
+
+    def update_task(self, task_id, patch, expected_revision):
+        with self._write():
+            old = self.get_task(task_id)
+            if old["revision"] != expected_revision:
+                raise StoreError("CONFLICT")
+            evidence = patch.get("evidence", old["evidence"])
+            state = patch.get("state", old["state"])
+            # A successful non-terminal update advances the concurrency token. Completion
+            # keeps it only if the reviewed evidence is unchanged, so its pass remains valid.
+            bump = state != "done" or evidence != old["evidence"]
+            self._conn.execute("UPDATE tasks SET state=?,evidence=?,revision=? WHERE id=?",
+                               (state, _json(evidence), old["revision"] + int(bump), task_id))
+            task = self.get_task(task_id)
+            self._task_lifecycle("task.updated", task)
+            self.append_stream_event("task.updated", task)
+            return task
+
+    def get_run(self, run_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        return dict(row)
+
+    def create_run(self, run_id, data, *, status="queued"):
+        with self._write():
+            task = self.get_task(data["task_id"])
+            session = self.get_session(data["session_id"])
+            if (session["bot_id"] != data["executor"] or session["bot_version"] != data["bot_version"]
+                    or session["state"] in ("ended", "unknown") or task["revision"] != data["task_revision"]):
+                raise StoreError("CONFLICT")
+            self._conn.execute(
+                "INSERT INTO runs(id,task_id,executor,model,effort,status,tokens_in,tokens_out,out_dir,verdict,"
+                "session_id,bot_version,task_revision) VALUES(?,?,?,?,?,?,NULL,NULL,?,'pending',?,?,?)",
+                (run_id, data["task_id"], data["executor"], data["model"], data["effort"], status,
+                 "runs/" + run_id, data["session_id"], data["bot_version"], data["task_revision"]))
+            run = self.get_run(run_id)
+            self._task_lifecycle("run.created", run)
+            if status == "running":
+                self._task_lifecycle("run.started", run)
+            self.append_stream_event("task.updated", task)
+            return run
+
+    def transition_run(self, run_id, status, *, tokens_in=_UNSET, tokens_out=_UNSET, out_dir=None, verdict=None):
+        """Record a verified execution transition. Unknown is never automatically retried."""
+        with self._write():
+            old = self.get_run(run_id)
+            if old["status"] in ("done", "failed") and status == old["status"] and all((
+                    tokens_in is _UNSET or tokens_in == old["tokens_in"],
+                    tokens_out is _UNSET or tokens_out == old["tokens_out"],
+                    out_dir is None or out_dir == old["out_dir"],
+                    verdict is None or verdict == old["verdict"])):
+                return old
+            self._conn.execute("UPDATE runs SET status=?,tokens_in=?,tokens_out=?,out_dir=?,verdict=? WHERE id=?",
+                               (status, old["tokens_in"] if tokens_in is _UNSET else tokens_in,
+                                old["tokens_out"] if tokens_out is _UNSET else tokens_out,
+                                out_dir if out_dir is not None else old["out_dir"],
+                                verdict if verdict is not None else old["verdict"], run_id))
+            run = self.get_run(run_id)
+            if status != old["status"]:
+                if status == "running":
+                    self._task_lifecycle("run.started", run)
+                elif status in ("done", "failed", "unknown"):
+                    self._task_lifecycle("run.finished", run)
+                    self.append_stream_event("run.finished", run)
+            return run
+
+    def get_review(self, review_id):
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM reviews WHERE id=?", (review_id,)).fetchone()
+        if not row:
+            raise StoreError("NOT_FOUND")
+        result = dict(row)
+        result["notes_ref"] = json.loads(result["notes_ref"])
+        return result
+
+    def create_review(self, review_id, data, reviewer_bot):
+        with self._write():
+            task = self.get_task(data["task_id"])
+            if task["state"] in ("done", "dropped"):
+                raise StoreError("CONFLICT")
+            watermark = self._conn.execute("SELECT COALESCE(max(rowid),0) FROM runs WHERE task_id=?",
+                                           (data["task_id"],)).fetchone()[0]
+            self._conn.execute("INSERT INTO reviews VALUES(?,?,?,?,?,?,?)",
+                               (review_id, data["task_id"], data["revision"], reviewer_bot,
+                                data["verdict"], _json(data["notes_ref"]), watermark))
+            review = self.get_review(review_id)
+            # The frozen stream schema has no review event; this invalidates task views.
+            self.append_stream_event("task.updated", task)
+            return review
+
+    def get_task_projection(self, task_id):
+        with self._lock:
+            task = self.get_task(task_id)
+            row = self._conn.execute(
+                "SELECT o.*,EXISTS(SELECT 1 FROM task_projection_applications a "
+                "WHERE a.task_id=o.task_id AND a.source_revision=o.source_revision) AS applied "
+                "FROM task_projection_observations o WHERE o.task_id=? ORDER BY o.source_revision DESC LIMIT 1",
+                (task_id,)).fetchone()
+            if not row:
+                raise StoreError("NOT_FOUND")
+            result = dict(row)
+            if not result["applied"]:
+                # The contract has no generic pending reason. Only report REVIEW_REQUIRED
+                # when the current completion gate actually fails; otherwise fail closed.
+                if result["state"] != "done" or task["state"] == "done":
+                    raise StoreError("CONFLICT")
+                target_revision = task["revision"] + int(task["state"] == "dropped")
+                watermark, unsettled = self._conn.execute(
+                    "SELECT COALESCE(max(rowid),0),COALESCE(max(status IN ('queued','running','unknown')),0) "
+                    "FROM runs WHERE task_id=?", (task_id,)).fetchone()
+                review = self._conn.execute(
+                    "SELECT * FROM reviews WHERE task_id=? AND revision=? ORDER BY rowid DESC LIMIT 1",
+                    (task_id, target_revision)).fetchone()
+                independent = review and review["reviewer_bot"] != task["owner_bot"] and not self._conn.execute(
+                    "SELECT 1 FROM runs WHERE task_id=? AND executor=? LIMIT 1",
+                    (task_id, review["reviewer_bot"])).fetchone()
+                valid = independent and review["verdict"] == "pass" and review["run_watermark"] == watermark
+                if not unsettled and (not task["change"] or valid):
+                    raise StoreError("CONFLICT")
+        result["source_ref"] = json.loads(result["source_ref"])
+        result["applied"] = bool(result["applied"])
+        result["blocked_reason"] = None if result["applied"] else "REVIEW_REQUIRED"
         return result
 
     def append_stream_event(self, event_type, data):
