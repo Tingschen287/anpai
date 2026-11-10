@@ -164,9 +164,7 @@ def _new_session(backend, bot, executor=None):
 def _lease(backend, session, principal):
     store, sid = backend.store, session['id']
     resource = store.lease_status(sid)['resource_id']
-    held = rows(store, 'SELECT lease_id FROM input_leases WHERE resource_id=?', resource)
-    if held:
-        raise APIError(409, 'CONFLICT')
+    # The store checks expiry and stop gates atomically when acquiring or reclaiming.
     from .sessions import now
     lease = store.acquire_lease(resource, principal, 'terminal', now(30))
     return (lease['lease_id'], lease['generation']), True
