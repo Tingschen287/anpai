@@ -1,4 +1,6 @@
 """Bot-to-bot forwarding through the unified message channel."""
+import secrets
+
 from core.api import APIError
 from core.channel import Actor, Channel, ChannelError
 
@@ -23,6 +25,12 @@ def forward(backend, params, query, body, headers):
             receipt = Channel(backend.store).forward(
                 params['mid'], body, actor=actor, bot_id=body['to'])
         except ChannelError as exc:
+            if exc.code == 'RATE_LIMITED':
+                # The channel may have saved the wake-limit decision. Commit that
+                # audit and the refused response together; raising here rolls both
+                # back through the enclosing idempotency transaction.
+                return 429, {'error': {'code': exc.code, 'message': exc.code,
+                                       'request_id': secrets.token_hex(16)}}
             raise APIError(STATUS.get(exc.code, 409), exc.code) from None
         return 201, receipt
 

@@ -15,7 +15,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import urlencode
 
-from core.api import LocalService, MemoryEvents
+from core.api import APIError, LocalService, MemoryEvents
 
 ROOT = Path(__file__).resolve().parents[3]
 API = json.loads((ROOT / 'contracts/openapi.json').read_text())
@@ -126,6 +126,16 @@ class ServiceCase(unittest.TestCase):
     @property
     def origin(self):
         return 'http://%s:%s' % self.service.address
+
+    def test_backend_error_keeps_code_and_readable_message(self):
+        class Backend:
+            def handle(self, *args):
+                raise APIError(409, 'CONFLICT', 'owner 规则 no-worker：别派这个执行者')
+        self.service.backend = Backend()
+        status, body, _ = request(self.service)
+        self.assertEqual(status, 409)
+        self.assertEqual(body['error']['code'], 'CONFLICT')
+        self.assertEqual(body['error']['message'], 'owner 规则 no-worker：别派这个执行者')
 
     def test_single_instance_and_token_file(self):
         service = self.service

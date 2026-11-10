@@ -122,7 +122,8 @@ class M2Acceptance(Case):
         task = self.task(owner)
         for day in DAYS:
             with self.subTest(day=day):
-                self.control('fault', scenario='freeze_clock', at=day + 'T00:00:00Z')
+                frozen = self.control('fault', scenario='freeze_clock', at=day + 'T00:00:00Z')
+                self.assertEqual(frozen['policy_at'], day + 'T00:00:00+00:00')
                 started = self._candidates(task)
                 self.assertNotIn(bots[2]['id'], started)
                 self.assertEqual(started[0], bots[1]['id'])
@@ -137,9 +138,14 @@ class M2Acceptance(Case):
 
     def _candidates(self, task):
         """Dispatch once and return executor ids in start order. The product must read owner-rules.json."""
+        previous = {row['id'] for row in self.http('GET', '/v1/tasks/' + task['id'] + '/runs')['items']}
         session = self.session(self.http('GET', '/v1/bots/' + task['owner_bot']), 'm2/d')
         self.dispatch_run(task, {'id': task['owner_bot'], 'version': 1, 'executors': [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]}, session)
-        return [row['executor'] for row in self.sql(f"SELECT executor FROM runs WHERE task_id='{task['id']}' ORDER BY rowid;")]
+        current = [row for row in self.http('GET', '/v1/tasks/' + task['id'] + '/runs')['items']
+                   if row['id'] not in previous]
+        for run in current:
+            self.assertEqual(self.wait_run(run)['status'], 'done')
+        return [row['executor'] for row in current]
 
     def test_04_force_and_effort_cannot_bypass_owner_limits(self):
         worker, _ = self.bot('worker', studio='m2/b')
@@ -317,21 +323,47 @@ class M2Acceptance(Case):
     def test_09_unsettled_work_cannot_complete(self):
         owner, _ = self.bot('owner')
         worker, _ = self.bot('worker', studio='m2/b')
-        task = self.task(owner)
-        session = self.session(worker, 'm2/b')
+        reviewer, _ = self.bot('reviewer', studio='m2/c')
+        token, _ = self.idle(self.session(reviewer, 'm2/c'))
+        headers = {'X-Anpai-Session': token}
+        def running_task(change=True):
+            task = self.task(owner, change=change)
+            return self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'running'}, 200,
+                             {'If-Match': f'"{task["revision"]}"'})
         for state in ('queued', 'running', 'unknown'):
             with self.subTest(state=state):
+                task = running_task()
                 self.control('fault', scenario='hold_run', status=state)
+                run = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
+                self.assertEqual(self.http('GET', '/v1/runs/' + run['id'])['status'], state)
                 self.http('POST', '/v1/reviews', {
                     'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass',
-                    'notes_ref': self.content(state)}, (409, 422))
+                    'notes_ref': self.content(state)}, (409, 422), headers)
                 self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
                           {'If-Match': f'"{task["revision"]}"'})
-        self.dispatch_run(task, worker, session)
+                lookup = running_task(change=False)
+                held = self.dispatch_run(lookup, worker, self.session(worker, 'm2/b'))
+                self.assertEqual(held['status'], state)
+                self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, (409, 422),
+                          {'If-Match': f'"{lookup["revision"]}"'})
+        self.control('fault', scenario='clear')
+        task = running_task()
+        self.wait_run(self.dispatch_run(task, worker, self.session(worker, 'm2/b')))
         self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
                   {'If-Match': f'"{task["revision"]}"'})
-        lookup = self.task(owner, change=False)
-        self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, (409, 422),
+        review = {'task_id': task['id'], 'revision': task['revision'],
+                  'verdict': 'pass', 'notes_ref': self.content('独立验收')}
+        for verdict in ('rework', 'fail'):
+            self.http('POST', '/v1/reviews', review, 201, headers)
+            self.http('POST', '/v1/reviews', {**review, 'verdict': verdict}, 201, headers)
+            self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
+                      {'If-Match': f'"{task["revision"]}"'})
+        self.http('POST', '/v1/reviews', review, 201, headers)
+        self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, 200,
+                  {'If-Match': f'"{task["revision"]}"'})
+        lookup = running_task(change=False)
+        self.wait_run(self.dispatch_run(lookup, worker, self.session(worker, 'm2/b')))
+        self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, 200,
                   {'If-Match': f'"{lookup["revision"]}"'})
 
     def test_10_new_run_or_evidence_invalidates_review(self):
@@ -373,11 +405,23 @@ class M2Acceptance(Case):
         self.control('fault', scenario='usage_sample', kind='missing')
         owner, _ = self.bot('owner')
         task = self.task(owner)
+        worker, _ = self.bot('worker', studio='m2/b')
+        run = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
+        self.assertEqual(self.wait_run(run)['status'], 'done')
         rows = self.sql('SELECT executor, model, effort, tokens_in, tokens_out FROM runs WHERE task_id='
                         f"'{task['id']}';")
         self.assertTrue(rows, '缺 usage 时仍应有执行记录')
         self.assertTrue(all(row['tokens_in'] is None and row['tokens_out'] is None for row in rows), rows)
-        self.real_pending()
+        self.assertEqual([(row['executor'], row['model'], row['effort']) for row in rows],
+                         [(worker['id'], 'fixture', 'low')])
+        for sample, expected in (({'kind': 'unknown'}, (None, None)),
+                                 ({'kind': 'sample', 'input_tokens': 17, 'output_tokens': 9}, (17, 9))):
+            with self.subTest(usage=sample['kind']):
+                self.control('fault', scenario='usage_sample', **sample)
+                completed = self.wait_run(self.dispatch_run(task, worker, self.session(worker, 'm2/b')))
+                self.assertEqual(completed['status'], 'done')
+                self.assertEqual((completed['tokens_in'], completed['tokens_out']), expected)
+                self.assertEqual((completed['executor'], completed['bot_version']), (worker['id'], worker['version']))
 
     def test_12_leases_do_not_cross_bots(self):
         first, _ = self.bot('a', studio='m2/a')
@@ -404,11 +448,14 @@ class M2Acceptance(Case):
                   self.fence(right_lease))
         owner, _ = self.bot('supervisor', studio='m2/d')
         task = self.task(owner)
+        self.http('POST', '/v1/runs', self.run_body(task, first, left), 409)
+        self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), [{'n': 0}])
+        left, right = self.session(first, 'm2/a'), self.session(second, 'm2/b')
         one = self.dispatch_run(task, first, left)
         two = self.dispatch_run(task, second, right)
         self.assertNotEqual(one['out_dir'], two['out_dir'])
-        self.real_pending()
-        self.window_pending('窗口与代理终端交接，未持有者只读')
+        self.assertEqual(self.wait_run(one)['status'], 'done')
+        self.assertEqual(self.wait_run(two)['status'], 'done')
 
     def test_13_late_output_stays_on_the_old_run(self):
         worker, _ = self.bot('worker', studio='m2/b')
@@ -465,9 +512,45 @@ class M2Acceptance(Case):
         saved = self.http('POST', path, body, 201, self.fence(lease), key)
         self.assertEqual(self.http('POST', path, body, 201, self.fence(lease), key)['message']['mid'], saved['message']['mid'])
         self.http('POST', path, {**body, 'body_ref': self.content('换正文')}, 409, self.fence(lease), key)
+        third, _ = self.bot('third', studio='m2/d')
+        participants = [worker, other, third]
+        tokens = [self.idle(self.session(bot, bot['studio']))[0] for bot in participants]
+        source = saved['message']
+        for hop in range(1, 9):
+            actor, target = hop % 3, (hop + 1) % 3
+            body = {'mid': uid(), 'thread': source['thread'], 'to': participants[target]['id'],
+                    'kind': 'receipt', 'body_ref': source['body_ref']}
+            path = '/v1/messages/' + source['mid'] + '/forward'
+            headers, key = {'X-Anpai-Session': tokens[actor]}, uid()
+            forwarded = self.http('POST', path, body, 201, headers, key)
+            self.assertEqual(self.http('POST', path, body, 201, headers, key), forwarded)
+            source = forwarded['message']
+            self.assertEqual(source['hop'], hop)
+            self.assertEqual(source['trust'], saved['message']['trust'])
+            self.assertEqual(source['from'], participants[actor]['id'])
+        before = self.sql('SELECT COUNT(*) AS n FROM messages;')
+        refused = self.http('POST', '/v1/messages/' + source['mid'] + '/forward',
+                           {**body, 'mid': uid()}, 429, headers)
+        self.assertEqual(refused['error']['code'], 'RATE_LIMITED')
+        self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM messages;'), before)
+        # This pair already forwarded twice. Three more fill its five-wake window;
+        # the fourth is refused at hop 4, independently of the hop-9 boundary.
+        source = saved['message']
+        for step in range(3):
+            actor, target = (1, 0) if step % 2 == 0 else (0, 1)
+            body = {'mid': uid(), 'thread': source['thread'], 'to': participants[target]['id'],
+                    'kind': 'receipt', 'body_ref': source['body_ref']}
+            source = self.http('POST', '/v1/messages/' + source['mid'] + '/forward', body, 201,
+                               {'X-Anpai-Session': tokens[actor]})['message']
+        before = self.sql('SELECT COUNT(*) AS n FROM messages;')
+        refused = self.http('POST', '/v1/messages/' + source['mid'] + '/forward',
+                           {**body, 'mid': uid(), 'to': other['id']}, 429,
+                           {'X-Anpai-Session': tokens[0]})
+        self.assertEqual(refused['error']['code'], 'RATE_LIMITED')
+        self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM messages;'), before)
+        self.assertEqual(len(self.http('GET', '/v1/decisions')['items']), 1)
         rows = self.sql('SELECT hop, kind, "to" FROM messages;')
-        if not any(row['hop'] >= 1 for row in rows):
-            self.fail('未实现入口: 消息转发（hop 没有递增，第 9 跳停止也无从核对）')
+        self.assertTrue(any(row['hop'] >= 1 for row in rows))
         self.assertTrue(all(row['hop'] <= 8 for row in rows))
         self.assertFalse(any(row['to'] == worker['id'] and row['kind'] == 'handoff' and '别的活' in json.dumps(row) for row in rows))
 

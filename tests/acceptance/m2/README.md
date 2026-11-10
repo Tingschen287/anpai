@@ -25,8 +25,8 @@ ANPAI_M2_REAL_CODEX=1
 ANPAI_M2_REAL_GROK=1
 ```
 
-三个都没开时，18 整条跳过。05、06、11、12、13 的自动部分先跑；自动部分过了才跳过真连接器。列表里出现某个连接器不算 18 通过。
+三个都没开时，18 整条跳过。05、06、13 的自动部分先跑；自动部分过了才跳过真连接器。11、12 记录无界面 fake 部分的结果，真实连接器统一留在 18、窗口交接留在 20 和 OWNER-TRIAL.md，不能据此宣称实测通过。原有七项跳过保持不变，不因接通 11、12 新增跳过。列表里出现某个连接器不算 18 通过。
 
-01 让 fake 主管在自己的会话环境里执行真实 `anpai task` / `anpai run`（标准输入是契约 `TaskInput` / `RunInput` JSON）。03、04 把 owner 规则写在夹具 `workspace/m2/owner-rules.json`（`version`、`rules[]` 的 `id` / `op=disable|prefer|demote` / `target` / `quote`）。派工必须读这份文件。契约里还没有规则字段；产品若用别的入口，改验收去调那个入口，不要改规则含义。
+01 让 fake 主管在自己的会话环境里执行真实 `anpai task` / `anpai run`（标准输入是契约 `TaskInput` / `RunInput` JSON）。03、04 把 owner 规则写在夹具 `workspace/m2/owner-rules.json`（`version`、`rules[]` 的 `id` / `op=disable|prefer|demote` / `target` / `quote`，可选 `since` / `until` 为 YYYY-MM-DD）。派工必须读这份文件。契约里还没有规则字段；产品若用别的入口，改验收去调那个入口，不要改规则含义。
 
 19、20 只在 OWNER-TRIAL.md。后台跳过，不开窗口。

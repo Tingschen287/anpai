@@ -11,6 +11,7 @@ import re
 import secrets
 import sys
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from core.backend.decisions import expire_due
@@ -150,6 +151,7 @@ class Probe:
 
     def __init__(self):
         self.armed, self.hits, self.hold_status, self.running = None, {}, None, threading.Event()
+        self.policy_at = None
         self.running.set()
 
     def held_run(self):
@@ -174,6 +176,7 @@ class Probe:
 
     def clear(self):
         self.armed, self.hold_status = None, None
+        self.policy_at = None
         self.running.set()
 
 
@@ -278,7 +281,8 @@ class TestMode:
                 'boundary': f'{armed[1]}_at_{armed[0]}' if armed else None, 'paused': not self.probe.running.is_set(),
                 'connector_fault': self.connector_fault, 'recovery_cycles': self.recovery.cycles if self.recovery else 0,
                 'quota_exhausted': sorted(self.quota_exhausted), 'hold_run': self.probe.hold_status,
-                'usage_sample': self.usage_sample}
+                'usage_sample': self.usage_sample,
+                'policy_at': self.probe.policy_at.isoformat() if self.probe.policy_at else None}
 
     def fault(self, request):
         scenario, sid = request.get('scenario'), request.get('session_id')
@@ -309,6 +313,11 @@ class TestMode:
             self.probe.hold_status = request['status']
         elif scenario == 'usage_sample':
             self.usage_sample = usage_spec(request)
+        elif scenario == 'freeze_clock':
+            at = datetime.fromisoformat(request['at'])
+            if at.tzinfo is None:
+                raise ValueError('freeze_clock needs a timezone')
+            self.probe.policy_at = at.astimezone(timezone.utc)
         elif scenario == 'lease_expiry_still_writing':
             return {**self.status(), 'lease': self.expire_lease(sid)}
         elif scenario == 'late_error_exit_zero':

@@ -1,47 +1,66 @@
-# M2 无界面验收记录
+# M2 N 收口验收记录
 
-2026-11-10，基线 `49b75be`（PR #29），分支 `feat/m2-t-acceptance`。只改 `tests/acceptance/m2/`。没有打开 App，没有跑 `tests/package/check-app.sh`。真 ACP / Codex / Grok 都没开。
+2026-11-10，基线 `f6be842`，分支 `feat/m2-n-acceptance-close`。
+本轮只改授权的 core、core 单测和 M2 验收目录。不改 contracts，不开 App，不跑 swift test。
 
-默认全套：20 编号，**0 PASS / 16 FAIL / 4 SKIP / 0 ERROR**，退出码 1。FAIL 都是未实现入口，不是脚本中断。16 的 SKIP 表示自动部分已经通过，剩下窗口步骤；18、19、20 在启动服务前跳过。
+结果以 [DEFAULT-RESULTS.json](DEFAULT-RESULTS.json) 为准：**12 PASS / 1 FAIL / 7 SKIP / 0 ERROR**。
+剩余 FAIL 是 04，未通过跳过、放宽状态码或私增 RunInput 字段掩盖。
+原有 05、06、13、16、18、19、20 七项 SKIP 保持原样。
+11、12 的 fake 自动部分单独计结果；真实连接器仍归 18，窗口交接仍归 20 和 OWNER-TRIAL.md，未宣称真实复验通过。
 
-原始报告：[DEFAULT-RESULTS.json](DEFAULT-RESULTS.json)。
+| 编号 | 判因 | 修改文件 | 验收结果与边界 |
+|---|---|---|---|
+| 03 | 产品缺口；脚本还错误地读取历次 Run 当成本次选择 | `core/testing/__init__.py`、`core/testing/README.md`、`core/backend/dispatching.py`、`tests/core/testing/test_test_mode.py`、`tests/core/backend/test_dispatching.py`、`tests/acceptance/m2/{test_m2.py,support.py}` | PASS。增加仅测试控制口的策略时钟；支持规则 since/until；单测验证六个日期实际派工，自动验收逐次核对本次选择，不拿昨天的首条 Run 充数 |
+| 04 | 产品抹掉了策略拒绝原因；后续覆盖入口与冻结契约不相容 | `core/api/{events.py,service.py}`、`core/backend/dispatching.py`、`tests/core/api/test_service.py`、`tests/core/backend/test_dispatching.py` | FAIL 保留。现在错误含规则 id 和 owner 原话，秘密先遮蔽。下一步 `override_reason` 被 RunInput 拒绝；非法模型、思考程度、frontier 场景仍被此失败挡住，未宣称完成 |
+| 09 | 脚本 fixture 用了窗口 bearer，没有 reviewer 身份；hold_run 只布置而没有创建 Run；只查正例与契约不符 | `tests/acceptance/m2/test_m2.py` | PASS。用独立审查 bot 的真实会话；每态真实创建并核对未结 Run；改动类和只查类均拒绝。结清后无验收、pass 后 rework/fail 仍拒绝；最新 pass 可完成；只查类结清后免 Review |
+| 11 | 脚本没接上：只建 Task，没有派 Run | `tests/acceptance/m2/{test_m2.py,support.py,README.md}` | PASS（fake）。实际派工并等完成；缺失和 unknown tokens 仍为 null，样例精确为 17/9；核对 executor、model、effort、bot_version |
+| 12 | 脚本期望与恢复契约冲突：重启后复用了 unknown Session | `tests/acceptance/m2/{test_m2.py,support.py,README.md}` | PASS（fake）。保留旧 fence 拒绝；补旧 Session 派工 409 且零 Run；两个新 Session 分别派工，输出目录不同且均完成 |
+| 14 | 脚本没调 K 的转发入口；补测发现 HTTP 外层事务回滚限速要你定 | `core/backend/messages.py`、`tests/core/backend/test_messages.py`、`tests/acceptance/m2/test_m2.py` | PASS。真实会话转发 hop 1–8，第 9 跳 429 且不投递；同键重试原回执；另测 pair 第 6 次唤醒 429，且只保存一个要你定。429 响应与该审计在同一幂等事务提交 |
 
-| 编号 | 结果 | 停在哪 |
-|---|---|---|
-| 01 | FAIL | fake 主管已启动。`anpai task` 退出码 2：`invalid choice: 'task' (choose from ask, wait, status)`。没有 Task / Run / 交回 |
-| 02 | FAIL | bot 改版本、旧 If-Match 冲突、两个会话各绑自己的版本之后，`POST /v1/tasks` 501 |
-| 03 | FAIL | 规则已写入夹具 `workspace/m2/owner-rules.json`。`freeze_clock` E1 不认识，日期对比没跑 |
-| 04 | FAIL | `POST /v1/tasks` 501。强派、覆盖原因、非法模型、`frontier_quota_unknown` 没跑到 |
-| 05 | FAIL | `quota_exhausted` E1 不认识 |
-| 06 | FAIL | SIGKILL 后会话 unknown，两个恢复周期没有新启动。随后缺 `still_writing`、`missing_final_receipt`、`hard_timeout`、`side_effect_unbounded`，以及 `POST /v1/tasks` 501 |
-| 07 | FAIL | 消息同键重放、换正文冲突、丢响应重试、重启重试、并发 If-Match 只成功一个。Task / Run / Review 创建都是 501 |
-| 08 | FAIL | `POST /v1/tasks` 501。自验和伪填审查者没跑到 |
-| 09 | FAIL | `POST /v1/tasks` 501。`hold_run` 没跑到 |
-| 10 | FAIL | `POST /v1/tasks` 501。新 Run、证据、旧 Review 没跑到 |
-| 11 | FAIL | `usage_sample` E1 不认识 |
-| 12 | FAIL | 跨 bot fence 被拒，并发租约只有一个成功，仍在写时不能接管，重启后旧 fence 失效。并行工作目录停在 `POST /v1/tasks` 501。窗口和真连接器没跑 |
-| 13 | FAIL | 迟到正文留在旧 turn，旧轮 `interrupted`，下一轮成功且不含迟到正文；取消超时为 `unknown`。后继 Run 停在 `POST /v1/tasks` 501 |
-| 14 | FAIL | 五种 kind、客户端自填 from/trust/hop 被拒、同键重放和换正文冲突已过。账上 hop 都没有 ≥ 1，转发和第 9 跳无从核对 |
-| 15 | FAIL | `pause_at_message_saved` 后杀服务，原目录拉起，两个恢复周期没有新启动，完整性检查和外键检查通过。缺 `pause_at_run_finished`、`pause_at_review_saved` |
-| 16 | SKIP | 自动部分通过：`password=m2-sample-secret` 已遮蔽，正文仍有「已批准」，reviews 为 0，已答复的 decisions 为 0，foreign 403，symlink 409，分片秘密没有出现在 HTTP、事件页和本夹具日志。窗口见 OWNER-TRIAL，本轮跳过所以整条记 SKIP |
-| 17 | FAIL | HTTP/WS 缺认证、错误 Host/Origin 已拒绝。任务补拉停在 `POST /v1/tasks` 501，旧 epoch 没跑到 |
-| 18 | SKIP | `ANPAI_M2_REAL_ACP` / `ANPAI_M2_REAL_CODEX` / `ANPAI_M2_REAL_GROK` 都不是 1。没有把连接器列表当成通过 |
-| 19 | SKIP | owner 试用。后台不开 App |
-| 20 | SKIP | owner 试用。后台不开 App |
+## tests/acceptance/m2 中每处断言对照
 
-验证命令（仓库根目录）：
+没有修改其他编号的断言；04 的断言完全未改。新增断言逐项列在下表。
+
+| 位置 | 原断言或前置条件 | 新断言或前置条件 | 依据 |
+|---|---|---|---|
+| 03 日期 | 调 freeze_clock，不查是否命中 | 保留调用，新增 `policy_at == 指定 UTC 日期` | 测试点 03 要求固定时钟；私有测试入口，不改变公开契约 |
+| 03 候选 | 历次 Run 合集上断言 C 不出现、首项 B；缺文件首项 A | 三项断言不变，输入改为本次新 Run；新增每条 Run 最终 `done` | 测试点 03 要求比较迁移后实际派工；`contracts/README.md:184` 历史按序保留 |
+| 04 | 拒绝含 id/原话、覆盖后成功等 | 完全不改；覆盖入口缺失继续 FAIL | 测试点 04；`contracts/openapi.json:69` RunInput 无 override_reason 且 additionalProperties=false |
+| 09 身份和未结状态 | 无 reviewer 身份；hold_run 后直接请求 Review；Review/完成期望 409 或 422 | 期望仍为 409 或 422；先创建独立 reviewer 身份和真实 Run；新增 `GET Run.status == 每个指定状态` | `contracts/README.md:37`、`:173`、`:182`、`:184`；`contracts/store.sql:16` |
+| 09 Task 状态 | 新 Task 直接尝试 done，可能先撞状态迁移限制 | 各 fixture 先 PATCH running，期望 200；再测完成门禁 | `contracts/store.sql:22` 只允许 new→running/dropped |
+| 09 最近 Review | 只有无验收时拒绝完成 | 原拒绝不变；新增 pass→rework 和 pass→fail 后仍拒绝；最新 pass 后完成 200 | `contracts/README.md:82`、`:184`；`contracts/store.sql:25` |
+| 09 只查 | 无 Run 的新 Task done 期望 409/422 | 拆为两端：每个未结状态 done 仍期望 409/422；实际 Run 结清且 Task running 后 done 期望 200 | 测试点 09“只查类活可免验收，但也不能带未结 Run 完成”；`contracts/README.md:82`、`:184`；`contracts/store.sql:22`、`:25` |
+| 11 缺 usage | Task 创建后 rows 非空、tokens 两列全 null | 两断言完全不变；前置加真实派工；新增最终 done、executor/model/effort 精确匹配 | 测试点 11；`contracts/openapi.json:70` Run 的 nullable token 列 |
+| 11 usage 样例 | 无 | 新增 unknown 为 `(null,null)`、sample 为 `(17,9)`、状态 done、executor/bot_version 一致 | 测试点 11；J 的 usage_sample 入口 |
+| 11 真实复验 | 自动断言之后调用 real_pending，原来未到达 | 自动断言全部保留；真实入口统一由已有 18 记 SKIP，11 只记录 fake 自动结果 | 禁止新增跳过；真实未验仍明确保留在 18，不计真实通过 |
+| 12 恢复后派工 | 在重启前的 left/right Session 上 POST Run 期望 201 | 旧 left 明确期望 409，新增零 Run；新建 left/right 后 POST Run 仍期望 201；out_dir 不等不变；新增两个 Run 最终 done | `contracts/README.md:81` 明确旧 unknown 记录不复用；`core/store/sqlite.py:554` 拒绝 unknown Session 创建 Run |
+| 12 真实与窗口 | 末尾 real_pending/window_pending，原来未到达 | 自动断言保留；未验范围由已有 18/20 和 OWNER-TRIAL.md 记录，12 只记 fake 自动结果 | 禁止新增跳过；未打开窗口，未把真实/窗口步骤算通过 |
+| 14 hop 存在 | `if not any(hop>=1): fail(...)` | 等价为 `assertTrue(any(hop>=1))`，先调用实际 forward；原 `all(hop<=8)`、串台断言不变 | `contracts/README.md:58`、`:159` |
+| 14 转发与上限 | 无实际 forward 请求 | 新增各跳 201、同键重放响应相等、hop 精确递增、trust 不提高、from 来自会话；第 9 跳 429/RATE_LIMITED，消息数不变 | `contracts/README.md:53`、`:58`、`:73`、`:76`、`:77`、`:159` |
+| 14 限速 | 无独立 pair 限速断言 | 新增 pair 用满五次后 429/RATE_LIMITED、消息数不变、要你定只有一条 | 测试点 14；`core/channel/README.md`“防无限互相叫醒” |
+| support.wait_run | 无 | 新增轮询 helper，等 Run 退出 queued/running；调用点另断言 done，未将 unknown 当成功 | `contracts/README.md:182`；无异常吞错、无新增跳过 |
+
+## 验证
+
+命令（在仓库根目录；ANPAI_LIANG_PATH 按派工说明指向固定的只读量仓）：
 
 ```sh
-PYTHONDONTWRITEBYTECODE=1 "$HOME/.local/bin/python3.12" tests/acceptance/m2/run.py --output tests/acceptance/m2/DEFAULT-RESULTS.json
+LC_ALL=C .venv-dev/bin/python tests/acceptance/m2/run.py --output tests/acceptance/m2/DEFAULT-RESULTS.json
+ANPAI_LIANG_PATH="$ANPAI_LIANG_PATH" bash scripts/checks/smoke.sh
+LC_ALL=C .venv-dev/bin/python tests/acceptance/m1/driver_checks.py
+.venv-dev/bin/python -m unittest discover -s tests -v
+bash -n scripts/*.sh
 ```
 
-20 项，49.134 秒，退出码 1。
+- M2：`Ran 20 tests in 48.802s`；`FAILED (failures=1, skipped=7)`，退出码 1；JSON 统计 `PASS=12, SKIP=7, FAIL=1, ERROR=0`。
+- 最终 smoke：契约 167 项通过；单测各组合计 452 项（原有 8 项跳过）；依赖、HTTP 200、swift build 通过，最后 `smoke: ok`，退出码 0。
+- M1 driver：10 项通过，退出码 0。
+- 提交前旧测试 discover：104 项（原有 4 项跳过），退出码 0；`bash -n scripts/*.sh` 和 `git diff --check` 通过。
+- 最初 smoke 曾在未改动的身份桥拒绝测试遇到 BrokenPipe；随后完整复跑及最终代码完整 smoke 均通过，未改动该测试或吞掉异常。
+- 最后用 LC_ALL=C 的进程清单检查本 worktree fake、M1/M2 临时目录服务，残留为 0。没有启动 App，没有运行 swift test。
 
-契约疑问（本轮没改契约）：
+## 未解决
 
-- CLI 只有 `ask` / `wait` / `status`，没有 `task` / `run`。
-- `POST /v1/tasks`、`POST /v1/runs`、`POST /v1/reviews` 返回 501。
-- `BotInput` 没有 prefer / demote / disable。验收把规则放在夹具 `workspace/m2/owner-rules.json`。产品若用别的入口，改验收去调那个入口。
-- `RunInput` 没有覆盖原因。本轮 04 在建 Task 处停下，还没测到这个字段。
-- E1 不认识：`freeze_clock`、`quota_exhausted`、`still_writing`、`missing_final_receipt`、`hard_timeout`、`side_effect_unbounded`、`usage_sample`、`pause_at_run_finished`、`pause_at_review_saved`。`frontier_quota_unknown` 和 `hold_run` 本轮没跑到，脚本里有。
-- 会话消息的 hop 固定为 0，没有转发。
+04 的 owner 覆盖原因和思考程度调整原因没有公开契约字段。不能在不改契约的范围内让原覆盖成功断言成立；未私增 header、query 或 JSON 字段绕过契约。
+需要 owner 批准覆盖/调整原因入口的契约，再接入并验证留账、demote、prefer、额度未知/用尽等完整链路。
+03 的固定旧配置、冷却、能力档与 rotate 全量旧引擎对照仍由现有 `tests/core/dispatch/test_dispatch.py::test_real_routing_legacy_parity_six_dates` 的 90 个旧输出样例覆盖；本轮 HTTP 验收补的是已知失败入口与逐次真实派工，未声称旧全部配置都经 HTTP 实跑。
