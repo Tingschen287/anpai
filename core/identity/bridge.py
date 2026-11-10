@@ -4,6 +4,7 @@ import os
 import re
 import socket
 import stat
+import sys
 import threading
 from pathlib import Path
 
@@ -164,10 +165,13 @@ class HumanProofBridge:
                 else:
                     raise ProofError('INVALID_REQUEST')
             except ProofError as exc:
+                print('human-proof request rejected: code=' + exc.code, file=sys.stderr)
                 response = {'type': 'error', 'request_id': request_id, 'code': exc.code}
             except (ValueError, UnicodeError, OSError):
+                print('human-proof request rejected: code=INVALID_REQUEST', file=sys.stderr)
                 response = {'type': 'error', 'request_id': request_id, 'code': 'INVALID_REQUEST'}
-            except Exception:
+            except Exception as exc:
+                print('human-proof request rejected: code=UNAVAILABLE error=' + type(exc).__name__, file=sys.stderr)
                 response = {'type': 'error', 'request_id': request_id, 'code': 'UNAVAILABLE'}
             try:
                 connection.sendall(json.dumps(response, separators=(',', ':')).encode() + b'\n')

@@ -33,6 +33,10 @@ class MacSignedPeer:
             anchor = 'anchor H"' + test_anchor_sha1 + '"'
         self.requirement = 'identifier "' + bundle_id + '" and ' + anchor
 
+    @staticmethod
+    def _log(reason):
+        print('human-proof peer rejected: ' + reason, file=sys.stderr)
+
     def __call__(self, connection):
         if sys.platform != 'darwin':
             return None
@@ -41,15 +45,18 @@ class MacSignedPeer:
             # includes a PID version, and is passed intact to Security.framework.
             token = connection.getsockopt(0, 6, ctypes.sizeof(_AuditToken))
             if len(token) != ctypes.sizeof(_AuditToken):
+                self._log('invalid audit token length')
                 return None
             audit = _AuditToken.from_buffer_copy(token)
             bsm = ctypes.CDLL(ctypes.util.find_library('bsm'))
             bsm.audit_token_to_euid.argtypes = [_AuditToken]
             bsm.audit_token_to_euid.restype = ctypes.c_uint32
             if bsm.audit_token_to_euid(audit) != os.geteuid():
+                self._log('effective user mismatch')
                 return None
             return token if self._check_signature(token) else None
-        except (OSError, ValueError, AttributeError, TypeError):
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            self._log('peer lookup failed: ' + type(exc).__name__)
             return None
 
     def _check_signature(self, token):
@@ -76,12 +83,20 @@ class MacSignedPeer:
             text = cf.CFStringCreateWithCString(None, self.requirement.encode(), 0x08000100)
             code, requirement = ptr(), ptr()
             if not data or not attrs or not text:
+                self._log('Security.framework allocation failed')
                 return False
-            if sec.SecCodeCopyGuestWithAttributes(None, attrs, 0, ctypes.byref(code)) != 0:
+            status = sec.SecCodeCopyGuestWithAttributes(None, attrs, 0, ctypes.byref(code))
+            if status != 0:
+                self._log(f'SecCodeCopyGuestWithAttributes={status}')
                 return False
-            if sec.SecRequirementCreateWithString(text, 0, ctypes.byref(requirement)) != 0:
+            status = sec.SecRequirementCreateWithString(text, 0, ctypes.byref(requirement))
+            if status != 0:
+                self._log(f'SecRequirementCreateWithString={status}')
                 return False
-            return sec.SecCodeCheckValidity(code, 0, requirement) == 0
+            status = sec.SecCodeCheckValidity(code, 0, requirement)
+            if status != 0:
+                self._log(f'SecCodeCheckValidity={status}')
+            return status == 0
         finally:
             for item in (requirement, code, text, attrs, data):
                 if item:

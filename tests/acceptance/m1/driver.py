@@ -122,23 +122,26 @@ class Driver:
             proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                                     stdout=log, stderr=log, start_new_session=True)
         self.processes.append(proc)  # retain Popen until stop() can reap it in in-process checks
-        info = ps(proc.pid)
-        if not info:
-            raise RuntimeError('环境: 无界面服务未启动')
-        dump(self.state, {'pid': proc.pid, 'birth': info['birth']})
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                raise RuntimeError(f'环境: 服务启动退出 {proc.returncode}；查看私有 service.log')
-            try:
-                # Snapshot is ledger-backed: this also waits until backend wiring is complete.
-                self.request('GET', '/v1/snapshot')
-                self.control('test_status')
-                return {}
-            except (OSError, ValueError, RuntimeError):
-                time.sleep(.05)
-        self.stop()
-        raise RuntimeError('环境: 无界面服务启动超时')
+        try:
+            info = ps(proc.pid)
+            if not info:
+                raise RuntimeError('环境: 无界面服务未启动')
+            dump(self.state, {'pid': proc.pid, 'birth': info['birth']})
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise RuntimeError(f'环境: 服务启动退出 {proc.returncode}；查看私有 service.log')
+                try:
+                    # Snapshot is ledger-backed: this also waits until backend wiring is complete.
+                    self.request('GET', '/v1/snapshot')
+                    self.control('test_status')
+                    return {}
+                except (OSError, ValueError, RuntimeError):
+                    time.sleep(.05)
+            raise RuntimeError('环境: 无界面服务启动超时')
+        except Exception:
+            self.stop()
+            raise
 
     def stop(self, crash=False):
         state = self.owned()
@@ -155,8 +158,13 @@ class Driver:
             if same_process():
                 raise RuntimeError('产品缺陷: 服务没有正常退出')
         for proc in self.processes:
-            if proc.poll() is not None:
-                proc.wait()
+            if proc.poll() is None and (state is None or proc.pid != state['pid']):
+                proc.terminate()
+            try:
+                proc.wait(timeout=12)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
         return {}
 
     def records(self):
@@ -215,9 +223,14 @@ class Driver:
             self.stop()
             return self.launch()
         if operation == 'cleanup':
-            for record in self.connectors():
-                self.kill_connector(record)
-            return self.stop()
+            try:
+                for record in self.connectors():
+                    self.kill_connector(record)
+            finally:
+                self.stop()
+            if self.owned() is not None:
+                raise RuntimeError('驱动缺陷: 清理后隔离服务仍在运行')
+            return {}
         if operation == 'inspect_service':
             if not self.owned():
                 raise RuntimeError('环境: 无运行中的隔离服务')
