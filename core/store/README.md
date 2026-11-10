@@ -67,6 +67,45 @@ same charge ID, and a new attempt may use a new window and charge ID. Already
 separately routed events cannot be admitted retroactively. `list_limits()` reads
 the persisted buckets. It does not clear a trip or decide how limits reset.
 
+## Actual usage after execution (E/F)
+
+Use `record_event_usage(event_id, execution_id, charges)` only to account for
+work that has already happened. It never admits, routes or starts work and has
+no `accepted` result. Automatic starts still require `admit_event_route` (or
+`commit_event_quota` for quota-only admission). E/F must not treat successful
+accounting as permission to launch another execution, including after an overage.
+
+`charges` has the same bucket fields as quota admission, with `amount` a
+nonnegative actual integer or `None` when unknown. Supply every applicable
+bucket, using the execution's original window and trusted bot/source/thread
+bindings. Known zero is allowed only when the actual usage is zero. Unknown
+usage must stay `None`; do not invent zero or omit its bucket. This is one final
+report per execution, not an API for cumulative samples or reservations. Report
+only additional usage not already charged at admission; charging the same tokens
+in both methods counts them twice. Existing E `commit_usage` must use this method
+for post-execution reports rather than the rejecting `commit_event_quota`.
+
+All bucket increments, newly tripped states, `limit.tripped` stream items and the
+report commit together. Actual usage may exceed a maximum and may be recorded
+against an already tripped bucket. A known total reaching its maximum trips the
+bucket; an existing trip stays latched. The Event's processing/route is preserved.
+This adds no recovery/reset method; recovery remains an owner decision.
+
+Keep `execution_id` stable and globally unique for the completed execution.
+An identical report for that event/ID returns the original result without adding
+usage or notifications. Changed charges or reuse under another event conflict.
+The stored bucket maximum must match, just as for admission. Integer values and
+totals must fit SQLite's signed 64-bit integer range.
+
+The result is `{execution_id, charges, limits}`. Each returned charge preserves
+`amount` (`null` for unknown) and adds `unknown: true/false`. Unknowns do not
+increase `limits.used`, which is the sum of known charges, not proof of complete
+usage. `list_event_usage(event_id)` reads the durable final reports in insertion
+order, including unknowns; their `limits` are snapshots at reporting time.
+`list_limits()` reads current totals. Replays and queries survive restart.
+Reports reuse M3's `event_operations` ledger, so existing M3 v2 databases need
+no schema change and M2 v1 databases use the existing in-place migration.
+
 ## Plugin runtime
 
 `register_plugin(id, manifest_hash, enabled=True, declared_permissions=...)`
