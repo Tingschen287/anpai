@@ -1,4 +1,5 @@
 """Real macOS audit-token and code-signature checks using headless peers."""
+from datetime import datetime, timedelta, timezone
 import importlib.util
 import json
 import os
@@ -100,6 +101,42 @@ int main(int argc, char **argv) {
         result = subprocess.run(['/usr/bin/codesign', '--display', '--verbose=4', str(cls.good)],
                                 check=True, capture_output=True, text=True)
         cls.cdhash = next(line.partition('=')[2] for line in result.stderr.splitlines() if line.startswith('CDHash='))
+        swift_main = cls.root / 'main.swift'
+        swift_main.write_text('''
+import Darwin
+import Foundation
+
+enum AnpaiAPI {
+    struct LeaseHandle: Sendable {
+        let lease_id: String
+        let generation: Int
+    }
+}
+
+@main
+struct Main {
+    static func main() async {
+        let bridge = HumanProofBridge(socketPath: CommandLine.arguments[1])
+        do {
+            _ = try await bridge.answer(decisionID: "d", answer: "yes")
+            print("issued")
+        } catch {
+            print(error)
+            Darwin.exit(1)
+        }
+    }
+}
+''')
+        cls.swift = cls.root / 'swift-peer'
+        subprocess.run(['/usr/bin/swiftc', '-parse-as-library',
+                        str(ROOT / 'mac/Sources/AnpaiShell/HumanProofBridge.swift'), str(swift_main),
+                        '-o', str(cls.swift)], check=True, capture_output=True)
+        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', '--identifier', 'app.anpai.fixture',
+                        str(cls.swift)], check=True, capture_output=True)
+        result = subprocess.run(['/usr/bin/codesign', '--display', '--verbose=4', str(cls.swift)],
+                                check=True, capture_output=True, text=True)
+        cls.swift_cdhash = next(line.partition('=')[2] for line in result.stderr.splitlines()
+                                if line.startswith('CDHash='))
 
     @classmethod
     def tearDownClass(cls):
@@ -155,6 +192,34 @@ int main(int argc, char **argv) {
         self.addCleanup(bridge.close)
         result = subprocess.run([str(self.good), str(bridge.path)], capture_output=True, text=True, timeout=5, check=True)
         self.assertEqual(json.loads(result.stdout)['type'], 'issued')
+
+    def swift_proof(self, verifier):
+        class Authority:
+            def issue(self, peer, request_id, decision_id, answer):
+                expires = datetime.now(timezone.utc) + timedelta(seconds=60)
+                return {'type': 'issued', 'request_id': request_id, 'proof': 'p' * 64,
+                        'expires_at': expires.isoformat(timespec='microseconds').replace('+00:00', 'Z')}
+
+        bridge = HumanProofBridge(self.root / 'run', Authority(), verifier).start()
+        try:
+            return subprocess.run([str(self.swift), str(bridge.path)], capture_output=True, text=True, timeout=10)
+        finally:
+            bridge.close()
+
+    def test_swift_bridge_accepts_fractional_expiry_from_real_signed_peer(self):
+        verifier = MacSignedPeer('app.anpai.fixture', test_anchor_sha1='adhoc:' + self.swift_cdhash)
+        result = self.swift_proof(verifier)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), 'issued')
+
+    def test_swift_bridge_rejects_other_bundle_or_cdhash(self):
+        verifiers = [MacSignedPeer('app.anpai.other', test_anchor_sha1='adhoc:' + self.swift_cdhash),
+                     MacSignedPeer('app.anpai.fixture', test_anchor_sha1='adhoc:' + '0' * 40)]
+        for verifier in verifiers:
+            with self.subTest(requirement=verifier.requirement):
+                result = self.swift_proof(verifier)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('identityMismatch', result.stdout)
 
 
 if __name__ == '__main__':

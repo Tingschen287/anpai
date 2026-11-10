@@ -7,7 +7,7 @@ protocol HumanProofProviding: Sendable {
     func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String
 }
 
-enum HumanProofError: Error { case unavailable, rejected, invalidResponse }
+enum HumanProofError: Error { case unavailable, identityMismatch, expired, rejected, invalidResponse }
 
 struct HumanProofBridge: HumanProofProviding {
     let socketPath: String
@@ -25,6 +25,7 @@ struct HumanProofBridge: HumanProofProviding {
         let request_id: String
         let proof: String?
         let expires_at: String?
+        let code: String?
     }
     func answer(decisionID: String, answer: String) async throws -> String {
         try await issue(Request(type: "issue", request_id: Self.requestID(), decision_id: decisionID, answer: answer))
@@ -34,18 +35,30 @@ struct HumanProofBridge: HumanProofProviding {
                                 lease_id: lease.lease_id, generation: lease.generation))
     }
     private static func requestID() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
+    private static func expiration(_ value: String) -> Date? {
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: value) ?? ISO8601DateFormatter().date(from: value)
+    }
     private func issue(_ request: Request) async throws -> String {
         let path = socketPath
         var data = try JSONEncoder().encode(request)
         data.append(10)
         let line = try await Task.detached { try Self.exchange(path: path, data: data) }.value
         let response = try JSONDecoder().decode(Response.self, from: line)
-        guard response.request_id == request.request_id else { throw HumanProofError.invalidResponse }
-        guard response.type == "issued" else { throw HumanProofError.rejected }
-        guard let proof = response.proof, proof.utf8.count >= 32,
-              let expires = response.expires_at, let date = ISO8601DateFormatter().date(from: expires), date > Date() else {
+        let earlyIdentityRefusal = response.type == "error" && response.code == "FORBIDDEN" &&
+            response.request_id == String(repeating: "0", count: 32)
+        guard response.request_id == request.request_id || earlyIdentityRefusal else { throw HumanProofError.invalidResponse }
+        guard response.type == "issued" else {
+            if earlyIdentityRefusal { throw HumanProofError.identityMismatch }
+            if response.code == "UNAVAILABLE" { throw HumanProofError.unavailable }
+            throw HumanProofError.rejected
+        }
+        guard let proof = response.proof, proof.utf8.count >= 32, let expires = response.expires_at else {
             throw HumanProofError.invalidResponse
         }
+        guard let date = Self.expiration(expires) else { throw HumanProofError.invalidResponse }
+        guard date > Date() else { throw HumanProofError.expired }
         return proof
     }
     private static func exchange(path: String, data: Data) throws -> Data {

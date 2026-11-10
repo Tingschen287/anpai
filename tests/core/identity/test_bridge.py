@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+import io
 import json
 import os
 import socket
@@ -87,6 +89,16 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.send(request | {'request_id': 'bad'})['code'], 'INVALID_REQUEST')
         self.assertEqual(self.send(b'{"type":"issue","type":"issue"}\n')['code'], 'INVALID_REQUEST')
         self.assertEqual(self.send(request | {'type': 'issue_resume'})['code'], 'INVALID_REQUEST')
+
+    def test_rejection_log_has_a_reason_but_not_request_data(self):
+        self.start(lambda connection: None)
+        request = {'type': 'issue', 'request_id': 'a' * 32, 'decision_id': 'd', 'answer': 'private-answer'}
+        log = io.StringIO()
+        with redirect_stderr(log):
+            self.assertEqual(self.send(request)['code'], 'FORBIDDEN')
+        self.assertIn('code=FORBIDDEN', log.getvalue())
+        self.assertNotIn(request['request_id'], log.getvalue())
+        self.assertNotIn(request['answer'], log.getvalue())
 
     def test_keys_survive_restart_and_symlinks_are_rejected(self):
         key = load_key(self.run)

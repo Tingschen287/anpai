@@ -85,6 +85,16 @@ final class ConversationModel {
         if case .remote(let status, _) = error { return (400..<500).contains(status) || status == 501 }
         return false
     }
+    private func proofFailure(_ error: Error, action: String) -> String {
+        guard let error = error as? HumanProofError else { return action + "失败 · 输入权或服务不可用" }
+        switch error {
+        case .unavailable: return action + "失败 · 连不上签名桥"
+        case .identityMismatch: return action + "失败 · 身份不符"
+        case .expired: return action + "失败 · 证明过期"
+        case .rejected: return action + "失败 · 服务拒绝"
+        case .invalidResponse: return action + "失败 · 签名桥响应无效"
+        }
+    }
 
     static func local() -> ConversationModel {
         let env = ProcessInfo.processInfo.environment
@@ -336,7 +346,7 @@ final class ConversationModel {
             let body = AnpaiAPI.ResumeInput(lease_id: handle.lease_id, generation: handle.generation, confirm: true, proof: token)
             pendingResume = PendingResume(sessionID: session.id, body: body, key: UUID().uuidString)
             await performResume()
-        } catch { message = "续接身份验证或输入权失败" }
+        } catch { message = proofFailure(error, action: "续接") }
     }
     func retryResume() async {
         guard !busy else { return }
@@ -362,7 +372,7 @@ final class ConversationModel {
             let token = try await proof.answer(decisionID: decision.id, answer: option)
             pendingAnswer = PendingAnswer(decisionID: decision.id, body: .init(answer: option, proof: token))
             await performAnswer()
-        } catch { message = "身份验证失败或不可用" }
+        } catch { message = proofFailure(error, action: "答复") }
     }
     func retryAnswer() async {
         guard !busy else { return }
@@ -375,8 +385,11 @@ final class ConversationModel {
             let decision = try await client.write(["v1", "decisions", pending.decisionID, "answer"], body: pending.body, key: pending.decisionID, as: AnpaiAPI.Decision.self)
             upsert(decision); pendingAnswer = nil; message = nil
         } catch let error as APIClientError {
-            if rejected(error) { pendingAnswer = nil; message = "答复失败 · 服务拒绝请求" }
-            else { message = "答复结果未知 · 可重试原请求" }
+            if rejected(error) {
+                pendingAnswer = nil
+                if case .remote(_, "HUMAN_PROOF_REQUIRED") = error { message = "答复失败 · 证明过期或无效" }
+                else { message = "答复失败 · 服务拒绝请求" }
+            } else { message = "答复结果未知 · 可重试原请求" }
         } catch { message = "答复结果未知 · 可重试原请求" }
     }
 }
