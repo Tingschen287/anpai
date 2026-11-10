@@ -123,9 +123,9 @@ class LeaseStatus:
     def __init__(self):
         self.handle, self.generation, self.valid = "window", 1, True
 
-    def __call__(self, session_id, *, lease_id, generation):
+    def __call__(self, session_id, *, lease_id, generation, principal):
         return dict(resource_id="resource", can_write=self.valid and
-                    lease_id == self.handle and generation == self.generation)
+                    lease_id == self.handle and generation == self.generation and principal == "owner")
 
 
 class CodexTests(unittest.TestCase):
@@ -142,7 +142,7 @@ class CodexTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def lease(self):
-        return dict(lease_id=self.authority.handle, generation=self.authority.generation)
+        return dict(lease_id=self.authority.handle, generation=self.authority.generation, principal="owner")
 
     def stop(self):
         for turn in self.turns:
@@ -440,11 +440,11 @@ class CodexTests(unittest.TestCase):
             cli = CodexConnector(gate, command=self.cli.command, model="gpt-6-luna", effort="low")
             terminal = store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
             with self.assertRaises(ConnectorError):
-                cli.start("dbs", self.tmp.name, lease_id="window", generation=1)
-            lease = {k: terminal[k] for k in ("lease_id", "generation")}
+                cli.start("dbs", self.tmp.name, lease_id="window", generation=1, principal="owner")
+            lease = {k: terminal[k] for k in ("lease_id", "generation", "principal")}
             session = cli.start("dbs", self.tmp.name, **lease)
             with gate.lock:
-                store.release_lease("r", **lease)
+                store.release_lease("r", lease["lease_id"], lease["generation"])
             with self.assertRaises(ConnectorError):
                 cli.send(session, "revoked", "{}", **lease)
 
@@ -462,7 +462,7 @@ class RealCodexTests(unittest.TestCase):
             gate = LeaseGate(LeaseStatus())
             cli = CodexConnector(gate, model=os.environ.get("ANPAI_CODEX_MODEL", "gpt-6-luna"),
                                  effort=os.environ.get("ANPAI_CODEX_EFFORT", "low"), turn_timeout=120)
-            lease = dict(lease_id="window", generation=1)
+            lease = dict(lease_id="window", generation=1, principal="owner")
             session = cli.start("real-test", workdir, **lease)
             marker = "anpai-" + os.urandom(8).hex()
             prompts = [f"Remember {marker}. Reply exactly: 中文🙂 {marker}. Do not use tools.",

@@ -48,8 +48,8 @@ class CodexConnector:
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
         self._usage = {}  # native thread id -> cumulative (input, output)
 
-    def start(self, session_id, workdir, *, lease_id, generation):
-        with self.gate.hold(session_id, lease_id, generation) as resource:
+    def start(self, session_id, workdir, *, lease_id, generation, principal):
+        with self.gate.hold(session_id, lease_id, generation, principal) as resource:
             if not session_id or not Path(workdir).is_dir():
                 raise ValueError("session id and existing workdir required")
             return Session(session_id, str(Path(workdir).resolve()), resource)
@@ -87,13 +87,13 @@ class CodexConnector:
             raise ValueError("confirmation bypass is not allowed")
         return argv
 
-    def send(self, session, turn_id, text, *, lease_id, generation):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         prompt = text.encode("utf-8")
         if not prompt.endswith(b"\n"):
             prompt += b"\n"
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             argv = self._argv(session)  # Refuse before a turn exists, so config is not consulted.
             old = self.gate.turns.get(resource)
@@ -102,7 +102,7 @@ class CodexConnector:
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
-            turn = Turn(turn_id, session)
+            turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             env = {**os.environ, **session.env}
@@ -119,8 +119,8 @@ class CodexConnector:
             threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
             return turn
 
-    def interrupt(self, session, *, lease_id, generation):
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+    def interrupt(self, session, *, lease_id, generation, principal):
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             turn = session.turn
             if not turn or turn.state not in ("running", "cancel_pending"):
@@ -129,14 +129,14 @@ class CodexConnector:
                 turn.cancel_at = time.monotonic()
                 turn.state = "cancel_pending"
                 try:
-                    os.killpg(turn.process.pid, signal.SIGINT)
+                    self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
                 except ProcessLookupError:
                     pass  # Exit without turn.failed becomes unknown.
             return turn
 
-    def resume(self, previous, session_id, *, lease_id, generation,
+    def resume(self, previous, session_id, *, lease_id, generation, principal,
                confirmed=False, stop_verified=False):
-        with self.gate.hold(session_id, lease_id, generation) as resource:
+        with self.gate.hold(session_id, lease_id, generation, principal, previous.resource_id) as resource:
             self._check(previous, resource)
             if not confirmed or session_id == previous.id or not previous.native_id:
                 raise ConnectorError("CONFLICT")
@@ -350,7 +350,8 @@ class CodexConnector:
                         stream = key.fileobj
                         if stream is proc.stdin:
                             try:
-                                sent += os.write(stream.fileno(), prompt[sent:sent + 65536])
+                                sent += self.gate.write(turn, stream.fileno(), prompt[sent:sent + 65536],
+                                                        check_running=True)
                             except BrokenPipeError:
                                 sent = len(prompt)
                             if sent == len(prompt):
@@ -377,7 +378,9 @@ class CodexConnector:
                 if pending.strip() and not failure:
                     with self.gate.lock:
                         self._map(turn, json.loads(pending), seen)
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConnectorError, json.JSONDecodeError):
+        except ConnectorError as error:
+            failure = error.code
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError):
             failure = "invalid_stream"
         finally:
             self._kill(turn)

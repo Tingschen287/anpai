@@ -8,10 +8,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.api import LocalService
 from core.backend import Backend, ledger
@@ -96,6 +99,50 @@ class IntegrationTests(unittest.TestCase):
 
     def calls(self):
         return [json.loads(line) for line in (self.root / 'ws/studio/fake-calls.jsonl').read_text().splitlines()]
+
+    def test_expiry_reclaim_at_cli_boundary_records_failure_and_keeps_unknown_gate(self):
+        clock = [datetime(2030, 1, 1, tzinfo=timezone.utc)]
+        formatted = lambda value: value.isoformat().replace('+00:00', 'Z')
+        adapter = self.backend.connectors['claude-code']
+        gate, selected, resume, finished = adapter.claude.gate, threading.Event(), threading.Event(), threading.Event()
+        write, pump = gate.write, adapter._pump
+
+        def pause(*args, **kwargs):
+            selected.set()
+            if not resume.wait(5):
+                raise TimeoutError('input boundary was not released')
+            return write(*args, **kwargs)
+
+        def finish(*args):
+            try:
+                pump(*args)
+            finally:
+                finished.set()
+
+        with patch('core.store.sqlite._now', side_effect=lambda: formatted(clock[0])), \
+             patch('core.backend.sessions.now', side_effect=lambda seconds=0: formatted(clock[0] + timedelta(seconds=seconds))), \
+             patch.object(gate, 'write', side_effect=pause), patch.object(adapter, '_pump', side_effect=finish):
+            s, old = self.session()
+            try:
+                receipt = self.send(s, old, {'remember': 'must not arrive'})
+                self.assertTrue(selected.wait(5))
+                clock[0] += timedelta(seconds=30)
+                new = self.http('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'}, 201)
+                self.assertEqual(new['generation'], int(old['X-Anpai-Fence']) + 1)
+            finally:
+                resume.set()
+            self.assertTrue(finished.wait(5))
+            self.assertEqual(self.http('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')['state'], 'unknown')
+            self.assertFalse((self.root / 'ws/studio/fake-calls.jsonl').exists())
+            events = self.backend.events.page(0, 100)['items']
+            self.assertTrue(any(e['type'] == 'session.turn_event' and e['data']['kind'] == 'error'
+                                and e['data']['payload'].get('code') == 'LEASE_REVOKED' for e in events))
+            fence = {'X-Anpai-Lease': new['lease_id'], 'X-Anpai-Fence': str(new['generation'])}
+            ref = self.http('POST', '/v1/content', {'text': 'blocked', 'media_type': 'text/plain'}, 201)
+            body = {'mid': uuid.uuid4().hex, 'thread': s['id'], 'to': s['bot_id'],
+                    'kind': 'question', 'body_ref': ref}
+            result = self.http('POST', f'/v1/sessions/{s["id"]}/messages', body, 409, fence)
+            self.assertEqual(result['error']['code'], 'TURN_STOP_UNCONFIRMED')
 
     def test_turns_identity_cli_decisions_proofs_and_expiry(self):
         s, fence = self.session()

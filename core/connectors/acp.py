@@ -5,6 +5,7 @@ manual mode, prompt, receipt, drain and stop. Later turns load the native id.
 The service supplies a shared LeaseGate and owns identity, redaction and storage.
 """
 from dataclasses import dataclass, field
+from collections import deque
 import json
 import os
 import selectors
@@ -21,10 +22,11 @@ LIMIT = 1024 * 1024
 
 @dataclass
 class _Turn(Turn):
-    outgoing: bytearray = field(default_factory=bytearray)
+    outgoing: deque = field(default_factory=deque)
     expected: tuple | None = None
     prompted: bool = False
     cancel_sent: bool = False
+    cancel_handle: tuple | None = None
     agent: dict = field(default_factory=dict)
     actual_model: str | None = None
     actual_effort: str | None = None
@@ -66,7 +68,7 @@ class ACPConnector(ClaudeConnector):
         if session.native_id:
             self._bind(session.native_id, resource)
 
-    def send(self, session, turn_id, text, *, lease_id, generation):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         model = session.model or self.model
@@ -76,7 +78,7 @@ class ACPConnector(ClaudeConnector):
         if session.effort is not None:
             # Never silently claim to have applied a reasoning override.
             raise ValueError("ACP reasoning override is unavailable")
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             old = self.gate.turns.get(resource)
             if (session.state != "idle" or
@@ -84,7 +86,7 @@ class ACPConnector(ClaudeConnector):
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
-            turn = _Turn(turn_id, session)
+            turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             try:
@@ -99,12 +101,12 @@ class ACPConnector(ClaudeConnector):
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
-            threading.Thread(target=self._run, args=(turn, text, model, lease_id, generation),
+            threading.Thread(target=self._run, args=(turn, text, model, lease_id, generation, principal),
                              daemon=True).start()
             return turn
 
-    def interrupt(self, session, *, lease_id, generation):
-        with self.gate.hold(session.id, lease_id, generation) as resource:
+    def interrupt(self, session, *, lease_id, generation, principal):
+        with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             turn = session.turn
             if not turn or turn.state not in ("running", "cancel_pending"):
@@ -112,13 +114,14 @@ class ACPConnector(ClaudeConnector):
             if turn.cancel_at is None:
                 turn.cancel_at = time.monotonic()
                 turn.state = "cancel_pending"
+                turn.cancel_handle = (lease_id, generation, principal)
             # Only the I/O thread writes stdin, including cancellation.
             return turn
 
     @staticmethod
-    def _queue(turn, message):
-        turn.outgoing.extend((json.dumps(dict(jsonrpc="2.0", **message),
-                                         ensure_ascii=False) + "\n").encode())
+    def _queue(turn, message, *, handle=None):
+        data = (json.dumps(dict(jsonrpc="2.0", **message), ensure_ascii=False) + "\n").encode()
+        turn.outgoing.append([bytearray(data), handle, message.get("method") == "session/prompt"])
 
     def _request(self, turn, ident, method, params):
         turn.expected = (ident, method)
@@ -204,7 +207,7 @@ class ACPConnector(ClaudeConnector):
                 turn.context = (self._number(update.get("used")), self._number(update.get("size")))
             # Replay before prompt, thoughts, plans and user chunks are not body.
 
-    def _map(self, turn, raw, text, model, lease_id, generation):
+    def _map(self, turn, raw, text, model, lease_id, generation, principal):
         if not isinstance(raw, dict) or raw.get("jsonrpc") != "2.0":
             raise ValueError("invalid JSON-RPC")
         if "method" in raw:
@@ -253,7 +256,7 @@ class ACPConnector(ClaudeConnector):
             self._request(turn, 3, "session/set_mode", dict(sessionId=native, modeId="default"))
         elif ident == 3:
             # Recheck the fence after handshake, at actual prompt dispatch.
-            with self.gate.hold(turn.session.id, lease_id, generation) as resource:
+            with self.gate.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id) as resource:
                 self._check(turn.session, resource)
                 if turn.cancel_at is not None:
                     raise ValueError("cancelled before prompt")
@@ -263,7 +266,7 @@ class ACPConnector(ClaudeConnector):
         elif ident == 4:
             self._receipt(turn, result)
 
-    def _run(self, turn, text, model, lease_id, generation):
+    def _run(self, turn, text, model, lease_id, generation, principal):
         proc, pending, failure = turn.process, bytearray(), None
         started, receipt_at, terminated = time.monotonic(), None, False
         self._request(turn, 1, "initialize", dict(protocolVersion=1, clientCapabilities={},
@@ -278,7 +281,8 @@ class ACPConnector(ClaudeConnector):
                     now = time.monotonic()
                     with self.gate.lock:
                         if turn.cancel_at is not None and turn.prompted and not turn.cancel_sent and not turn.result_seen:
-                            self._queue(turn, dict(method="session/cancel", params=dict(sessionId=turn.session.native_id)))
+                            self._queue(turn, dict(method="session/cancel", params=dict(sessionId=turn.session.native_id)),
+                                        handle=turn.cancel_handle)
                             turn.cancel_sent = True
                         if turn.result_seen and receipt_at is None:
                             receipt_at = now
@@ -308,9 +312,12 @@ class ACPConnector(ClaudeConnector):
                     for key, _ in selector.select(.02):
                         stream = key.fileobj
                         if stream is proc.stdin:
-                            with self.gate.lock:
-                                sent = os.write(stream.fileno(), turn.outgoing[:65536])
-                                del turn.outgoing[:sent]
+                            data, handle, check_running = turn.outgoing[0]
+                            sent = self.gate.write(turn, stream.fileno(), data[:65536],
+                                                   handle=handle, check_running=check_running)
+                            del data[:sent]
+                            if not data:
+                                turn.outgoing.popleft()
                             continue
                         chunk = os.read(stream.fileno(), 65536)
                         if not chunk:
@@ -326,12 +333,14 @@ class ACPConnector(ClaudeConnector):
                                 raise ValueError("oversize record")
                             if line.strip():
                                 with self.gate.lock:
-                                    self._map(turn, json.loads(line), text, model, lease_id, generation)
+                                    self._map(turn, json.loads(line), text, model, lease_id, generation, principal)
                         if len(pending) > LIMIT:
                             raise ValueError("oversize record")
                 if pending.strip():
                     raise ValueError("truncated JSON-RPC record")
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, ConnectorError):
+        except ConnectorError as error:
+            failure = "LEASE_REVOKED" if error.code == "CONFLICT" else error.code
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
             failure = "invalid_stream"
         finally:
             self._kill(turn)

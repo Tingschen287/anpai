@@ -10,7 +10,7 @@
 - 子进程环境来自 `turn.environment()`：`ANPAI_SESSION`（服务签发）、`ANPAI_BASE_URL`、
   `ANPAI_TOKEN_FILE`、`ANPAI_PYTHON`，`PATH` 前加仓库 `bin/`，所以主管能直接跑 `anpai`。
   只多传一个 `--allowedTools "Bash(anpai:*)"`，允许跑 `anpai` 这一个命令；不改 Claude 全局配置。
-- `LeaseGate.lock` 用账本锁：租约写入都持有它，派发前的核验不会和接管交错。
+- `LeaseGate` 绑定账本锁；每次向 CLI 写入或发送打断前，在同一把锁下核验资源、主体、句柄、有效期和 generation。
 - 进程组确认消失时记 `execution_stopped` 证据，unknown 轮次才能经 owner 签名续接。
 
 Python 3.12 标准库，POSIX 进程后端。没有 Windows 原生后端。
@@ -20,14 +20,14 @@ Python 3.12 标准库，POSIX 进程后端。没有 Windows 原生后端。
 ```python
 gate = LeaseGate(store.lease_status)  # 每个服务仅一个，所有连接器和终端共用
 connector = ClaudeConnector(gate, model="claude-haiku-4-5")
-session = connector.start(session_id, workdir, lease_id=lease_id, generation=generation)
-turn = connector.send(session, turn_id, text, lease_id=lease_id, generation=generation)
+session = connector.start(session_id, workdir, lease_id=lease_id, generation=generation, principal=principal)
+turn = connector.send(session, turn_id, text, lease_id=lease_id, generation=generation, principal=principal)
 for event in turn.read():
     pass  # 服务过滤、落账后分配 epoch/seq，再经 HTTP/WS 发布
 turn.wait()  # 等待进程退出、管道排空；返回最终 turn.state
-connector.interrupt(session, lease_id=lease_id, generation=generation)
+connector.interrupt(session, lease_id=lease_id, generation=generation, principal=principal)
 new = connector.resume(session, new_session_id, lease_id=lease_id,
-                       generation=generation, confirmed=True)
+                       generation=generation, principal=principal, confirmed=True)
 ```
 
 `start` 只建立句柄，不调用模型。每次 `send` 启动一个 print-mode 进程，

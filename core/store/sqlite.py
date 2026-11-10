@@ -698,9 +698,13 @@ class Store:
                 raise StoreError("NOT_FOUND")
             previous = self._conn.execute("SELECT holder,expires_at FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone()
             if previous:
-                if previous["holder"] == "terminal" and _parse_time(previous["expires_at"]) <= _parse_time(_now()):
+                if _parse_time(previous["expires_at"]) > _parse_time(_now()):
+                    raise StoreError("CONFLICT", "resource already leased")
+                if previous["holder"] == "terminal":
                     raise TerminalLeaseUnconfirmed()
-                raise StoreError("CONFLICT", "resource already leased")
+                # Window writes are fenced by the same lock at every actual CLI write.
+                # Delete and advance the fence within this transaction; turn gates are unchanged.
+                self._conn.execute("DELETE FROM input_leases WHERE resource_id=?", (resource_id,))
             generation = resource["generation"] + 1
             lease_id = secrets.token_hex(16)
             self._conn.execute("UPDATE input_resources SET generation=? WHERE id=?", (generation, resource_id))

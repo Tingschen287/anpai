@@ -165,9 +165,9 @@ class LeaseStatus:
     def __init__(self):
         self.handle, self.generation, self.valid = "window", 1, True
 
-    def __call__(self, session_id, *, lease_id, generation):
+    def __call__(self, session_id, *, lease_id, generation, principal):
         return dict(resource_id="resource", can_write=self.valid and
-                    lease_id == self.handle and generation == self.generation)
+                    lease_id == self.handle and generation == self.generation and principal == "owner")
 
 
 class ACPTests(unittest.TestCase):
@@ -183,7 +183,7 @@ class ACPTests(unittest.TestCase):
         self.addCleanup(self.stop)
 
     def lease(self):
-        return dict(lease_id=self.authority.handle, generation=self.authority.generation)
+        return dict(lease_id=self.authority.handle, generation=self.authority.generation, principal="owner")
 
     def stop(self):
         for turn in self.turns:
@@ -443,7 +443,7 @@ class RealKimiTests(unittest.TestCase):
             cli = ACPConnector(LeaseGate(LeaseStatus()),
                                model=os.environ.get("ANPAI_KIMI_MODEL", "kimi-code/kimi-for-coding"),
                                turn_timeout=120)
-            lease = dict(lease_id="window", generation=1)
+            lease = dict(lease_id="window", generation=1, principal="owner")
             session = cli.start("real-kimi", workdir, **lease)
             marker = "anpai-" + os.urandom(8).hex()
             prompts = [f"Remember {marker}. Reply exactly: 中文🙂 {marker}. Do not use tools.",

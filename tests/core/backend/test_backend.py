@@ -10,6 +10,7 @@ import threading
 import time
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -397,6 +398,44 @@ class BackendTests(unittest.TestCase):
         self.assertEqual((status, result['error']['code']), (409, 'CONFLICT'))
         self.assertIn('terminal', result['error']['message'].lower())
         self.assertIn('confirm', result['error']['message'].lower())
+
+    def test_expired_window_can_reacquire_and_old_handle_cannot_write_or_interrupt(self):
+        clock = [datetime(2030, 1, 1, tzinfo=timezone.utc)]
+        formatted = lambda value: value.isoformat().replace('+00:00', 'Z')
+        with patch('core.store.sqlite._now', side_effect=lambda: formatted(clock[0])), \
+             patch('core.backend.sessions.now', side_effect=lambda seconds=0: formatted(clock[0] + timedelta(seconds=seconds))):
+            s = self.session()
+            old = self.lease(s)
+            self.fails(409, 'CONFLICT', 'post_session_lease_acquire', {'holder': 'window'}, id=s['id'])
+            clock[0] += timedelta(seconds=30)
+            new = self.lease(s)  # A second window has the same local principal.
+            self.assertEqual(int(new['X-Anpai-Fence']), int(old['X-Anpai-Fence']) + 1)
+            self.assertNotEqual(new['X-Anpai-Lease'], old['X-Anpai-Lease'])
+            self.fails(409, 'CONFLICT', 'post_sessions_id_messages', self.message(s, 'stale'), old, id=s['id'])
+            self.send(s, new, 'active')
+            self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, old, id=s['id'])
+            self.assertEqual(self.call('post_sessions_id_interrupt', None, new, id=s['id'])[0], 201)
+
+    def test_reclaim_does_not_unblock_running_cancel_pending_or_unknown(self):
+        clock = [datetime(2030, 1, 1, tzinfo=timezone.utc)]
+        formatted = lambda value: value.isoformat().replace('+00:00', 'Z')
+        with patch('core.store.sqlite._now', side_effect=lambda: formatted(clock[0])), \
+             patch('core.backend.sessions.now', side_effect=lambda seconds=0: formatted(clock[0] + timedelta(seconds=seconds))):
+            for state in ('running', 'cancel_pending', 'unknown'):
+                with self.subTest(state=state):
+                    s = self.session()
+                    old = self.lease(s)
+                    receipt = self.send(s, old, 'active')
+                    turn = self.script.sent[-1][0]
+                    if state == 'cancel_pending':
+                        self.call('post_sessions_id_interrupt', None, old, id=s['id'])
+                    elif state == 'unknown':
+                        turn.finish('unknown', {'code': 'NO_RECEIPT'})
+                    clock[0] += timedelta(seconds=30)
+                    new = self.lease(s)
+                    self.assertEqual(self.state(s, receipt), state)
+                    self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages',
+                               self.message(s, 'blocked'), new, id=s['id'])
 
     def test_unknown_blocks_until_stop_evidence_and_owner_resume(self):  # 07, 10
         self.store.register_principal('owner', 'human', 'mac_signed')  # synthetic owner, tests only
