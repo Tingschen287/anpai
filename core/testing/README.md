@@ -1,0 +1,84 @@
+# 测试模式（只给测试和验收驱动用）
+
+```sh
+ANPAI_TEST_MODE=1 python3.12 -m core.api --data-dir D --test-config CFG.json [其余参数照常]
+```
+
+三样缺一就拒绝启动（退出码 2，不取锁、不写令牌、不监听）：`--test-config`、`ANPAI_TEST_MODE=1`、显式 `--data-dir`。
+只设环境变量、只给参数、环境变量不是 `1`、配置有未知字段或坏步骤，都拒绝。App 只传 `--data-dir --port`，
+正式启动不导入本目录。测试模式下 `/v1/status` 多 `test_mode: true`，`connectors` 多 `fake`（version `test-fake`）。
+
+状态目录 `D/run/test/`（0700）：`control.sock`、`fake.json`、`audit.jsonl`、`identity-<native>.json`，
+以及运行中的 `faults.json`、`inject-<native>.json`。故障随进程消失：重启时清掉，按配置的 `faults` 重新布置。
+unix socket 路径不能超过 104 字节，数据目录放短路径（如 `/private/tmp/...`）。
+
+## fake 连接器
+
+bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适配器（`ClaudeCode`），只把 `claude`
+换成 `fake_claude.py`：每轮起一个真子进程，走真实的 stream-json 解析、SIGINT 回执、迟到事件、进程组收尸和
+停稳证据。子进程拿到服务注入的环境（`ANPAI_SESSION`、`ANPAI_BASE_URL`、`ANPAI_TOKEN_FILE`、
+`PATH` 里有 `bin/anpai`），开局把实际收到的 `ANPAI_SESSION` 写进 `identity-<native>.json`。不调模型，不读凭据。
+
+## 配置文件
+
+```json
+{
+  "fake": {
+    "scripts": [{"match": "持续输出", "steps": [{"stream": "第 {n} 行\n"}],
+                 "on_interrupt": [{"result": "error"}, {"text": "迟到\n"}, {"result": "success"}, {"exit": 0}]}],
+    "default": {"steps": [{"text": "fake reply\n"}, {"result": "success"}]},
+    "turn_timeout": 300, "cancel_timeout": 10
+  },
+  "recovery_interval": 0.5,
+  "faults": ["pause_at_message_saved"]
+}
+```
+
+`scripts` 按顺序对消息正文（服务遮蔽后的）做 `re.search`，都不中用 `default`。`on_interrupt` 默认
+`[{"result": "error"}]`，即 Claude 的打断回执，随后 exit 0。全部字段可省。`faults` 只放全局故障（见下表前两行）。
+
+| 步骤 | 作用 |
+|---|---|
+| `{"text": s, "split": n}` | 输出正文，每 n 个字符一片 |
+| `{"stream": "… {n} …", "count": n, "interval": 秒}` | 逐行输出；省略 count 就一直输出到被打断 |
+| `{"tool_result": s, "is_error": b}` | 一条工具结果（外来文字） |
+| `{"run": [argv], "stdin": s, "unreachable": b}` | 真起子进程，记 tool_call 和 tool_result（stdout、退出码≠0 记 is_error）；unreachable 让它连不上服务 |
+| `{"sleep": 秒}` / `{"wait": true}` | 等待；wait 等一次注入（之前已到的也算） |
+| `{"result": "success"/"error", "message": s}` | 最终结果；之后的步骤都是迟到事件 |
+| `{"exit": n}` / `{"die": true}` | 以 n 退出（不写 result 就是缺结果→unknown）/ 自己 SIGKILL |
+
+## 控制
+
+`python3.12 -m core.testing D/run/test/control.sock '<JSON>'`，或 `core.testing.control.call(path, request)`。
+一行请求一行回答，失败是 `{"ok": false, "error": ...}`。
+
+| 请求 | 回答 |
+|---|---|
+| `{"op": "status"}` | `test_mode`、`boundary`、`paused`、`hits`、`connector_fault`、`recovery_cycles` |
+| `{"op": "recovery", "wait": 2, "timeout": 30}` | 等再跑完 2 个完整恢复周期：`recovery_cycles`、`reached`、`orphans` |
+| `{"op": "fixture", "name": "foreign_content" 或 "symlink_content"}` | `body_ref` |
+| `{"op": "fault", "scenario": …}` | 见下表，回答带当前 status |
+
+| scenario | 参数 | 作用 |
+|---|---|---|
+| `pause_at_` / `exit_at_` + `message_saved`、`output_published`、`decision_saved` | | 该边界提交后：exit 立刻退出进程（退出码 86，不保证回 HTTP）；pause 从此冻结所有轮次（派发和连接器回报都等），HTTP 照常回答 |
+| `claude_missing` | | 每个 Claude 适配器（含 claude-code）下一次起进程用不存在的路径 → 真实启动失败 |
+| `claude_logged_out`、`model_unreachable`、`service_unreachable` | | 新的 fake 轮次改跑罐头脚本：未登录、模型连不上（result 报错、exit 1）；子进程 `anpai ask` 连不上服务后 result 报错 |
+| `lease_expiry_still_writing` | `session_id` | 当前租约立刻到期（等于 30 s 没续）；在跑的旧进程继续写；回答带 `lease` |
+| `tool_result_text` / `split_secret_output` | `session_id`、`text` | 注入正在跑的 fake 进程：一条工具结果 / 按 3 字符分片输出 |
+| `late_error_exit_zero` | `session_id` | 注入新的打断处理：回执、迟到正文、迟到成功 result、exit 0。要在打断之前布置 |
+| `inject` | `session_id`、`steps`、可选 `on_interrupt` | 任意注入 |
+| `clear` | | 撤掉所有故障，放开暂停，删未取走的注入 |
+
+注入只发给该会话正在跑的 fake 轮次，在它下一个安全点执行。
+
+## 审计、恢复周期、夹具
+
+- `audit.jsonl` 每行一条，不记正文：`start`（native_id、pid、pgid、script、identity、prompt_sha256、flags）、
+  `run`（command、returncode）、`inject`、`signal`、`exit`（code）。进程被 SIGKILL 就没有 exit。
+  重启不清空，可用来数“启动/投递次数”和“有没有自动重试”。
+- 恢复周期：产品本身只在启动时恢复轮次，周期性工作只有要你定过期。测试模式每 `recovery_interval` 秒跑一个周期：
+  跑一遍全部周期性工作（要你定过期），并列出账本里在跑却没有活连接器句柄的轮次（`orphans`，应为空）。
+  周期只看不改轮次：不重启、不续接、不重送。
+- `foreign_content`：第二个已登记 principal（`test:foreign`，bot/session）拥有并被授权的正文；窗口读它或拿它发消息都是 403。
+- `symlink_content`：窗口自己的正文，存储文件被换成指向 `D/run/test/` 下同内容文件的符号链接；读和引用都被拒（409），不返回内容。

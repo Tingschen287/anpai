@@ -160,6 +160,18 @@ def require_lease(store, sid, handle):
     return status
 
 
+def reached(backend, boundary):
+    """Test mode only (core.testing): a fault may end or pause the service right after a commit."""
+    if getattr(backend, 'probe', None) is not None:
+        backend.probe.reached(boundary)
+
+
+def hold(backend):
+    """Test mode only: a connector report waits while a fault pauses turn activity."""
+    if getattr(backend, 'probe', None) is not None:
+        backend.probe.hold()
+
+
 class Turn:
     """Connector-facing handle for one turn. Each report commits in one ledger transaction with
     its stream event; late reports stay on this turn and can never make it succeed."""
@@ -181,17 +193,21 @@ class Turn:
 
     def output(self, chunk):
         """CLI text; published per complete line so a secret is never split across events."""
+        hold(self.backend)
         with self.lock:
             self.pending += chunk
             cut = len(self.pending) if self.closed else self.pending.rfind('\n') + 1
             if cut:
                 text, self.pending = self.pending[:cut], self.pending[cut:]
                 self._text(text)
+        if cut:
+            reached(self.backend, 'output_published')
 
     def event(self, kind, payload):
         """tool_call, tool_result or usage; unreported token counts stay null, never 0."""
         if kind not in ('tool_call', 'tool_result', 'usage'):
             raise ValueError(kind)
+        hold(self.backend)
         with self.lock:
             self._flush()
             self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else scrub(payload))
@@ -200,6 +216,7 @@ class Turn:
         """succeeded only for a final non-error result; failed; unknown if it cannot be known."""
         if state not in ('succeeded', 'failed', 'unknown'):
             raise ValueError(state)
+        hold(self.backend)
         with self.lock, atomic(self.backend.store):
             self._flush()
             self._event('done' if state == 'succeeded' else 'error', scrub(payload or {}))
@@ -210,6 +227,7 @@ class Turn:
     def stopped(self, kind, evidence):
         """Cancel receipt or verified stop ('cancel_receipt'/'execution_stopped'): the only way
         from cancel_pending to interrupted, and what makes an unknown turn resolvable."""
+        hold(self.backend)
         with self.lock, atomic(self.backend.store):
             self._flush()
             store = self.backend.store
@@ -262,6 +280,9 @@ class Turn:
 
 def dispatch(backend, turn, method, *args):
     """Hand a committed turn to its connector; a crashing connector leaves the turn unknown."""
+    probe = getattr(backend, 'probe', None)
+    if probe is not None and probe.defer(dispatch, backend, turn, method, *args):
+        return  # test mode: held until the pausing fault is cleared; the request still answers
     try:
         getattr(connector(backend, turn.session['cli']), method)(turn, *args)
     except Exception:  # noqa: BLE001 - the outcome is unknowable, so it is never success
@@ -337,6 +358,7 @@ def send(backend, params, query, body, headers):
         return 201, {'message': message, 'turn': turn}
     status, result, fresh = backend.once('post_sessions_id_messages', params, headers, body, run)
     if fresh:
+        reached(backend, 'message_saved')
         dispatch(backend, accepted['turn'], 'send', accepted['text'])
     return status, result
 

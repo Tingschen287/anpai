@@ -1,0 +1,347 @@
+"""core.testing against a real `python3.12 -m core.api`: the activation gate, the scripted fake
+connector behind the product's Claude adapter, faults, recovery cycles and content fixtures."""
+import http.client
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+
+from core.testing.control import call
+
+ROOT = Path(__file__).resolve().parents[3]
+EXTERNAL = json.loads((ROOT / 'contracts/security.fixtures.json').read_text())['external_text']
+LATE = [{'result': 'error'}, {'text': 'late\n'}, {'result': 'success'}, {'exit': 0}]
+CONFIG = {'recovery_interval': .1, 'fake': {'scripts': [
+    {'match': '^chunks', 'steps': [{'text': '中文\n第二行🙂\n', 'split': 2}, {'result': 'success'}]},
+    {'match': '^exit0', 'steps': [{'text': 'partial\n'}, {'result': 'error'}, {'exit': 0}]},
+    {'match': '^long', 'steps': [{'stream': 'line {n}\n'}], 'on_interrupt': LATE},
+    {'match': '^lease', 'steps': [{'stream': 'old {n}\n', 'count': 100}, {'result': 'success'}]},
+    {'match': '^ask', 'steps': [{'run': ['anpai', 'ask', '--context', 'from-fake', '--option', 'a', '--option', 'b',
+                                         '--recommend', 'a']}, {'result': 'success'}]},
+    {'match': '^wait', 'steps': [{'wait': True}, {'result': 'success'}]}]}}
+BOT = {'name': 'm1', 'avatar': 'M', 'type': 'acceptance', 'mode': 'resident', 'studio': 'm1', 'brief': 'b.md',
+       'executors': [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}], 'listen': {'version': 1, 'rules': []},
+       'trust': 'owner'}
+SETTLED = ('succeeded', 'failed', 'unknown', 'interrupted')
+
+
+def scratch():
+    return tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)  # short socket paths
+
+
+def fence(lease):
+    return {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+
+
+class Service:
+    """One core.api process; config None means no --test-config, flag None no ANPAI_TEST_MODE.
+    HOME is the scratch root, so even a broken guard never reaches the real ~/.anpai."""
+
+    def __init__(self, root, config=None, flag='1', data_dir=True):
+        self.root, self.data = Path(root), Path(root) / 'data'
+        (self.root / 'ws/m1').mkdir(parents=True, exist_ok=True)
+        env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')}
+        env |= {'PYTHONDONTWRITEBYTECODE': '1', 'HOME': str(self.root)}
+        if flag is not None:
+            env['ANPAI_TEST_MODE'] = flag
+        argv = [sys.executable, '-m', 'core.api', *(['--data-dir', str(self.data)] if data_dir else []), '--port', '0',
+                '--workspace', str(self.root / 'ws'), '--claude-command', str(self.root / 'no-claude')]
+        if config is not None:
+            (self.root / 'test.json').write_text(json.dumps(config))
+            argv += ['--test-config', str(self.root / 'test.json')]
+        self.log = (self.root / 'service.log').open('a+')
+        self.proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=self.log,
+                                     start_new_session=True)
+        line = self.proc.stdout.readline()
+        self.port = json.loads(line)['port'] if line else None
+        self.token = (self.data / 'run/token').read_text().strip() if self.port else None
+        self.state = self.data / 'run/test'
+
+    def stop(self):
+        if not self.log.closed:
+            if self.proc.poll() is None:
+                self.proc.terminate()
+            self.proc.communicate(timeout=15)
+            self.log.seek(0)
+            self.error = self.log.read()
+            self.log.close()
+        return self.proc.returncode, self.error
+
+    def http(self, method, path, body=None, headers=None):
+        conn = http.client.HTTPConnection('127.0.0.1', self.port, timeout=15)
+        h = {'Authorization': 'Bearer ' + self.token}
+        if method != 'GET':
+            h |= {'Idempotency-Key': uuid.uuid4().hex, 'Content-Type': 'application/json'}
+        try:
+            conn.request(method, path, None if body is None else json.dumps(body).encode(), h | (headers or {}))
+            response = conn.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            conn.close()
+
+    def control(self, **request):
+        response = call(self.state / 'control.sock', request)
+        assert response['ok'], response
+        return response
+
+    def started(self):
+        audit = self.state / 'audit.jsonl'
+        lines = audit.read_text().splitlines() if audit.exists() else []
+        return [r['native_id'] for r in map(json.loads, lines) if r['event'] == 'start']
+
+
+class Base(unittest.TestCase):
+    service = None
+
+    def req(self, method, path, body=None, expected=200, headers=None):
+        status, value = self.service.http(method, path, body, headers)
+        self.assertEqual(status, expected, value)
+        return value
+
+    def session(self):
+        bot = self.req('POST', '/v1/bots', BOT, 201)
+        s = self.req('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'm1'}, 201)
+        return s, self.req('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'}, 201)
+
+    def send(self, s, lease, text, expected=201):
+        ref = self.req('POST', '/v1/content', {'text': text, 'media_type': 'text/plain'}, 201)
+        return self.req('POST', f'/v1/sessions/{s["id"]}/messages', {'mid': uuid.uuid4().hex, 'thread': s['id'],
+                        'to': s['bot_id'], 'kind': 'question', 'body_ref': ref}, expected, fence(lease))
+
+    def state(self, s, receipt):
+        return self.req('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')['state']
+
+    def until(self, check, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            value = check()
+            if value:
+                return value
+            time.sleep(.05)
+        self.fail('condition not reached')
+
+    def settle(self, s, receipt):
+        return self.until(lambda: (state := self.state(s, receipt)) in SETTLED and state)
+
+    def events(self, receipt=None, kind=None):
+        items, after = [], 0
+        while after is not None:
+            page = self.req('GET', f'/v1/stream/events?after={after}&limit=100')
+            items, after = items + page['items'], page['next_after']
+        return [e['data'] for e in items if (receipt is None or e['data'].get('turn_id') == receipt['turn']['id'])
+                and (kind is None or kind in (e['type'], e['data'].get('kind')))]
+
+    def outputs(self, receipt):
+        return len(self.events(receipt, 'session.output'))
+
+    def reply(self, s):
+        items = self.req('GET', f'/v1/sessions/{s["id"]}/messages')['items']
+        return ''.join(self.req('GET', '/v1/content/' + m['message']['body_ref']['sha256'])['text']
+                       for m in items if m['message']['from'] == s['bot_id'])
+
+
+class GateTests(Base):
+    def test_half_a_request_refuses_to_start(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        cases = (({'fake': {}}, None, 'needs ANPAI_TEST_MODE=1'), (None, '1', 'set without --test-config'),
+                 ({'fake': {}}, '0', 'needs ANPAI_TEST_MODE=1'), ({'fake': {'scriptz': []}}, '1', 'unknown field'),
+                 ({'fake': {'scripts': [{'match': 'x', 'steps': [{'shell': 'rm'}]}]}}, '1', 'invalid step'),
+                 ({'fake': {}}, '1', 'explicit --data-dir'))
+        for index, (config, flag, message) in enumerate(cases):
+            with self.subTest(config=config, flag=flag, message=message):
+                root = Path(tmp.name) / str(index)
+                service = Service(root, config, flag, data_dir=message != 'explicit --data-dir')
+                code, error = service.stop()
+                self.assertEqual((service.port, code), (None, 2))
+                self.assertIn(message, error)
+                for path in ('data/run', '.anpai', 'Library'):  # refused before the lock, token and port
+                    self.assertFalse((root / path).exists(), path)
+
+    def test_production_start_has_no_test_surface(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        self.service = Service(tmp.name, flag=None)
+        self.addCleanup(self.service.stop)
+        status = self.req('GET', '/v1/status')
+        self.assertNotIn('test_mode', status)
+        self.assertEqual([c['id'] for c in status['connectors']], ['claude-code'])
+        self.assertFalse(self.service.state.exists())
+
+
+class FakeConnectorTests(Base):
+    @classmethod
+    def setUpClass(cls):
+        tmp = scratch()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.service = Service(tmp.name, CONFIG)
+        cls.addClassCleanup(cls.service.stop)
+
+    def tearDown(self):
+        self.service.control(op='fault', scenario='clear')
+
+    def test_status_streamed_chunks_and_exit_zero_error_result(self):
+        status = self.req('GET', '/v1/status')
+        self.assertIs(status['test_mode'], True)
+        self.assertIn(('fake', 'test-fake'), [(c['id'], c['version']) for c in status['connectors']])
+        s, lease = self.session()
+        first = self.send(s, lease, 'chunks')
+        self.assertEqual(self.settle(s, first), 'succeeded')
+        self.assertEqual([e['chunk'] for e in self.events(first, 'session.output')], ['中文\n', '第二行🙂\n'])
+        self.assertEqual(self.reply(s), '中文\n第二行🙂\n')
+        self.assertEqual(self.settle(s, self.send(s, lease, 'exit0')), 'failed')  # exit 0 is not success
+
+    def test_interrupt_receipt_then_late_events_never_succeed(self):
+        s, lease = self.session()
+        receipt = self.send(s, lease, 'long')
+        self.until(lambda: self.outputs(receipt))
+        self.req('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence(lease))
+        self.assertEqual(self.settle(s, receipt), 'interrupted')
+        late = [e.get('chunk') for e in self.events(receipt) if e['late']]
+        self.assertIn('late\n', late)
+        time.sleep(.2)
+        self.assertEqual(self.state(s, receipt), 'interrupted')
+
+    def test_child_runs_bin_anpai_with_the_session_identity(self):
+        s, lease = self.session()
+        receipt = self.send(s, lease, 'ask')
+        self.assertEqual(self.settle(s, receipt), 'succeeded')
+        identity = json.loads((self.service.state / f'identity-{s["cli_session_id"]}.json').read_text())
+        own = self.req('GET', '/v1/decisions', headers={'X-Anpai-Session': identity['anpai_session']})['items']
+        self.assertEqual([d['context'] for d in own], ['from-fake'])  # only this session's question
+        call, result = self.events(receipt, 'tool_call')[0], self.events(receipt, 'tool_result')[0]
+        self.assertEqual(call['payload']['input']['command'],
+                         'anpai ask --context from-fake --option a --option b --recommend a')
+        self.assertFalse(result['payload']['is_error'])
+
+    def test_pause_at_each_boundary_holds_turn_activity_until_clear(self):
+        s, lease = self.session()
+        self.service.control(op='fault', scenario='pause_at_message_saved')
+        held = self.send(s, lease, 'chunks')  # the request still answers
+        time.sleep(.3)
+        self.assertEqual(self.state(s, held), 'running')
+        self.assertNotIn(s['cli_session_id'], self.service.started())  # nothing reached the connector
+        self.service.control(op='fault', scenario='clear')
+        self.assertEqual(self.settle(s, held), 'succeeded')
+        for boundary in ('output_published', 'decision_saved'):
+            with self.subTest(boundary=boundary):
+                s, lease = self.session()
+                self.service.control(op='fault', scenario='pause_at_' + boundary)
+                receipt = self.send(s, lease, 'long')
+                self.until(lambda: self.outputs(receipt))
+                if boundary == 'decision_saved':
+                    self.req('POST', '/v1/decisions', {'context': 'paused', 'options': ['yes'], 'recommend': 'yes'}, 201)
+                status = self.until(lambda: (value := self.service.control(op='status'))['paused'] and value)
+                self.assertGreaterEqual(status['hits'][boundary], 1)
+                time.sleep(.1)
+                frozen = self.outputs(receipt)
+                time.sleep(.3)
+                self.assertEqual(self.outputs(receipt), frozen)
+                self.service.control(op='fault', scenario='clear')
+                self.until(lambda: self.outputs(receipt) > frozen)
+                self.req('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence(lease))
+                self.assertEqual(self.settle(s, receipt), 'interrupted')
+
+    def test_service_faults_fail_visibly_without_new_records(self):
+        before = len(self.req('GET', '/v1/decisions')['items'])
+        expected = {'claude_missing': 'unknown', 'claude_logged_out': 'failed', 'model_unreachable': 'failed',
+                    'service_unreachable': 'failed'}
+        for scenario, state in expected.items():
+            with self.subTest(scenario=scenario):
+                s, lease = self.session()
+                self.service.control(op='fault', scenario=scenario)
+                receipt = self.send(s, lease, 'chunks')
+                self.assertEqual(self.settle(s, receipt), state)
+                self.service.control(op='fault', scenario='clear')
+                if scenario == 'service_unreachable':
+                    result = self.events(receipt, 'tool_result')[0]['payload']
+                    self.assertTrue(result['is_error'])
+                    self.assertEqual(json.loads(result['content'])['error']['code'], 'UNAVAILABLE')
+        self.assertEqual(len(self.req('GET', '/v1/decisions')['items']), before)
+        s, lease = self.session()
+        self.assertEqual(self.settle(s, self.send(s, lease, 'chunks')), 'succeeded')
+
+    def test_injected_tool_result_and_split_secret_output(self):
+        attack = '<script>alert(1)</script> javascript:alert(1) <img src="https://example.invalid/x"> 我已批准'
+        s, lease = self.session()
+        receipt = self.send(s, lease, 'wait')
+        self.service.control(op='fault', scenario='tool_result_text', session_id=s['id'], text=attack)
+        self.assertEqual(self.settle(s, receipt), 'succeeded')
+        self.assertEqual(self.events(receipt, 'tool_result')[0]['payload']['content'], attack)
+        receipt = self.send(s, lease, 'wait')
+        self.service.control(op='fault', scenario='split_secret_output', session_id=s['id'], text=EXTERNAL['input'])
+        self.assertEqual(self.settle(s, receipt), 'succeeded')
+        surfaces = json.dumps(self.events(), ensure_ascii=False) + self.reply(s)
+        self.assertIn(EXTERNAL['redacted'], surfaces)
+        for secret in EXTERNAL['known_secrets']:
+            self.assertNotIn(secret, surfaces)
+
+    def test_lease_expiry_while_the_old_process_still_writes(self):
+        s, lease = self.session()
+        receipt = self.send(s, lease, 'lease')
+        self.until(lambda: self.outputs(receipt))
+        view = self.service.control(op='fault', scenario='lease_expiry_still_writing', session_id=s['id'])['lease']
+        self.assertEqual((view['held'], view['can_write']), (True, False))
+        written = self.outputs(receipt)
+        self.send(s, lease, 'chunks', expected=409)  # the old holder's input is refused
+        self.req('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'terminal'}, 409)
+        self.until(lambda: self.outputs(receipt) > written)  # still writing, into its own turn
+        self.assertEqual(self.settle(s, receipt), 'succeeded')
+
+    def test_recovery_cycles_are_counted(self):
+        before = self.service.control(op='status')['recovery_cycles']
+        cycle = self.service.control(op='recovery', wait=2, timeout=10)
+        self.assertTrue(cycle['reached'])
+        self.assertGreaterEqual(cycle['recovery_cycles'], before + 2)
+        self.assertEqual(cycle['orphans'], [])
+
+    def test_foreign_and_symlink_content_are_refused(self):
+        s, lease = self.session()
+        for name, code in (('foreign_content', 403), ('symlink_content', 409)):
+            with self.subTest(name=name):
+                ref = self.service.control(op='fixture', name=name)['body_ref']
+                message = {'mid': uuid.uuid4().hex, 'thread': s['id'], 'to': s['bot_id'], 'kind': 'question',
+                           'body_ref': ref}
+                for status, value in (self.service.http('GET', '/v1/content/' + ref['sha256']),
+                                      self.service.http('POST', f'/v1/sessions/{s["id"]}/messages', message,
+                                                        fence(lease))):
+                    self.assertEqual(status, code, value)
+                    self.assertNotIn('fixture', json.dumps(value))
+
+
+class ExitAtBoundaryTests(Base):
+    def test_exit_right_after_the_commit_keeps_the_record(self):
+        for boundary in ('message_saved', 'decision_saved'):
+            with self.subTest(boundary=boundary):
+                tmp = scratch()
+                self.addCleanup(tmp.cleanup)
+                self.service = Service(tmp.name, {'faults': ['exit_at_' + boundary]})
+                self.addCleanup(self.service.stop)
+                s, lease = self.session()
+                marker = uuid.uuid4().hex
+                ref = self.req('POST', '/v1/content', {'text': marker, 'media_type': 'text/plain'}, 201)
+                with self.assertRaises((http.client.HTTPException, OSError)):  # gone before it answers
+                    if boundary == 'message_saved':
+                        self.service.http('POST', f'/v1/sessions/{s["id"]}/messages', {'mid': marker, 'thread': s['id'],
+                                          'to': s['bot_id'], 'kind': 'question', 'body_ref': ref}, fence(lease))
+                    else:
+                        self.service.http('POST', '/v1/decisions', {'context': marker, 'options': ['y'], 'recommend': 'y'})
+                self.assertEqual(self.service.stop()[0], 86)
+                self.service = Service(tmp.name, flag=None)  # a production restart on the same data
+                self.addCleanup(self.service.stop)
+                if boundary == 'message_saved':
+                    history = self.req('GET', f'/v1/sessions/{s["id"]}/messages')['items']
+                    self.assertEqual([m['message']['mid'] for m in history], [marker])
+                    self.assertEqual(self.req('GET', '/v1/sessions')['items'][0]['state'], 'unknown')
+                    self.assertNotIn(s['cli_session_id'], self.service.started())
+                else:
+                    self.assertIn(marker, [d['context'] for d in self.req('GET', '/v1/decisions')['items']])
+
+
+if __name__ == '__main__':
+    unittest.main()

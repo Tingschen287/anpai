@@ -33,7 +33,16 @@ parser.add_argument('--decision-ttl', type=float, default=7 * 86400, help='secon
 parser.add_argument('--signer-bundle-id', default=os.environ.get('ANPAI_SIGNER_BUNDLE_ID'))
 parser.add_argument('--signer-team-id', default=os.environ.get('ANPAI_SIGNER_TEAM_ID'))
 parser.add_argument('--signer-test-anchor', default=os.environ.get('ANPAI_SIGNER_TEST_ANCHOR'))
+parser.add_argument('--test-config', type=Path,
+                    help='tests only, together with ANPAI_TEST_MODE=1; the App never passes it (core/testing)')
 args = parser.parse_args()
+test = None
+if args.test_config is not None or os.environ.get('ANPAI_TEST_MODE'):
+    from core.testing import activate  # a production start never imports test code
+    try:
+        test = activate(args.test_config, os.environ, args.data_dir)
+    except (OSError, ValueError) as exc:  # half a request, or a bad file: refuse before taking the lock
+        parser.error(str(exc))
 
 
 def own(store, principal):
@@ -64,21 +73,28 @@ try:
     authority = ProofAuthority(store, LOCAL, load_key(runtime))
     claude = ClaudeCode(store, args.workspace, command=shlex.split(args.claude_command),
                         allowed_tools=('Bash(anpai:*)',))
-    backend = Backend(store, service.data_dir, {'claude-code': claude}, authority,
+    connectors = {'claude-code': claude}
+    if test:
+        connectors.update(test.connectors(store, args.workspace, service.data_dir))
+    backend = Backend(store, service.data_dir, connectors, authority,
                       decision_ttl=args.decision_ttl or None)
     # A supervisor's tool calls reach this service through bin/anpai with these variables.
     backend.callback = {'ANPAI_BASE_URL': 'http://%s:%d' % service.address,
                         'ANPAI_TOKEN_FILE': str(service.data_dir / 'run' / 'token'),
                         'ANPAI_PYTHON': sys.executable,
                         'PATH': os.pathsep.join([str(ROOT / 'bin'), os.environ.get('PATH', os.defpath)])}
+    if test:
+        test.attach(backend)  # /v1/status says test_mode and fault hooks exist before any request
     service.backend, service.events = backend, backend.events
     backend.start()  # restart recovery runs before the address is announced
+    if test:
+        test.start()  # control socket and recovery cycles, after restart recovery
     bridge = HumanProofBridge(runtime, authority, verifier()).start()
     print(json.dumps({'host': service.address[0], 'port': service.address[1]}), flush=True)
     service._thread.join()
 except KeyboardInterrupt:
     pass
 finally:
-    for item in (bridge, backend, service, store):
+    for item in (test, bridge, backend, service, store):
         if item is not None:
             item.close()
