@@ -116,6 +116,7 @@ private final class ScriptedSocket: @unchecked Sendable {
         }
         guard bound == 0, listen(acceptfd, 8) == 0 else {
             Darwin.close(acceptfd)
+            acceptfd = -1
             throw ReadServiceError.unavailable
         }
         thread = Thread()
@@ -164,9 +165,12 @@ private final class ScriptedSocket: @unchecked Sendable {
     }
 
     func close() {
-        Darwin.close(acceptfd)
+        if acceptfd >= 0 {
+            Darwin.close(acceptfd)
+            acceptfd = -1
+        }
         try? FileManager.default.removeItem(atPath: path)
     }
 
-    deinit { Darwin.close(acceptfd) }
+    deinit { if acceptfd >= 0 { Darwin.close(acceptfd) } }
 }

@@ -2,8 +2,31 @@ import AnpaiShell
 import AppKit
 import LiangUI
 import SwiftUI
+import Darwin
+
+@MainActor private enum AppRuntime {
+    static let packaged = Bundle.main.bundleURL.pathExtension == "app"
+    static let service = LocalServiceLauncher(configuration: LocalServiceConfiguration(
+        resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL,
+        pythonPath: Bundle.main.object(forInfoDictionaryKey: "AnpaiPythonPath") as? String ?? "~/.local/bin/python3.12"))
+}
+
+@MainActor final class AppLifecycle: NSObject, NSApplicationDelegate {
+    private var terminateSignal: DispatchSourceSignal?
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        // Shell-driven launches should have the same cleanup as the normal Quit command.
+        signal(SIGTERM, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        source.setEventHandler { NSApplication.shared.terminate(nil) }
+        source.resume()
+        terminateSignal = source
+    }
+    func applicationWillTerminate(_ notification: Notification) { AppRuntime.service.stop() }
+}
 
 struct AnpaiApp: App {
+    @NSApplicationDelegateAdaptor(AppLifecycle.self) private var appLifecycle
+    @State private var service = AppRuntime.service
     @State private var preferences: ShellPreferences
     @State private var store: ProjectStore
     @State private var quota: any QuotaDataSource
@@ -18,19 +41,20 @@ struct AnpaiApp: App {
         let liveRendering = environment["ANPAI_RENDER_LIVE"] != nil
         let quotaShots = environment["ANPAI_RENDER_QUOTA"] != nil
         let screenshot = rendering || liveRendering || quotaShots
+        let isolatedTest = environment["ANPAI_PACKAGE_TEST_MODE"] == "1"
         self.screenshot = screenshot
         // Rendering is temporary and must not change the user's preferences.
-        let preferences = ShellPreferences(defaults: screenshot ? nil : .standard)
+        let preferences = ShellPreferences(defaults: screenshot || isolatedTest ? nil : .standard)
         _preferences = State(initialValue: preferences)
         // Layout and quota shots never touch the read service. Live rendering does.
-        let projectStore = (rendering || quotaShots) ? ProjectStore(snapshot: .fixture) : ProjectStore(client: ReadServiceClient.local())
+        let projectStore = (rendering || quotaShots || isolatedTest) ? ProjectStore(snapshot: .fixture) : ProjectStore(client: ReadServiceClient.local())
         let state = ShellState(preferences: preferences) { [weak projectStore] in projectStore?.selectedNode = nil }
         let ringState = ShellRingState(numbers: preferences.quotaNumbers)
         _store = State(initialValue: projectStore)
         // Only normal launches construct Liang's production model. Screenshot
         // launches use isolated fixture providers and in-memory snapshots.
         let quota: any QuotaDataSource
-        if rendering {
+        if rendering || isolatedTest {
             quota = SyntheticQuotaModel()
         } else if quotaShots {
             let home = FileManager.default.temporaryDirectory
@@ -50,23 +74,34 @@ struct AnpaiApp: App {
 
     var body: some Scene {
         WindowGroup("安排") {
-            ShellView(store: store, quota: quota, preferences: preferences, state: state,
-                      ringState: ringState, ringActions: ringActions)
-                .frame(minWidth: 1100, minHeight: 700)
-                .task {
-                    if screenshot {
-                        if await Renderer.runIfAsked(store: store, quota: quota, preferences: preferences,
-                                                     state: state, ringState: ringState, ringActions: ringActions) {
-                            exit(0)
+            Group {
+                if screenshot || !AppRuntime.packaged || service.state == .ready {
+                    ShellView(store: store, quota: quota, preferences: preferences, state: state,
+                              ringState: ringState, ringActions: ringActions)
+                        .task {
+                            if screenshot {
+                                if await Renderer.runIfAsked(store: store, quota: quota, preferences: preferences,
+                                                             state: state, ringState: ringState, ringActions: ringActions) {
+                                    exit(0)
+                                }
+                            } else {
+                                (quota as? LiveQuotaModel)?.start()
+                                await store.refresh()
+                                await store.restoreSelection(state.route)
+                            }
                         }
-                    } else {
-                        // Start quota polling before waiting for the read service;
-                        // a stalled socket must not hold the first pass up.
-                        (quota as? LiveQuotaModel)?.start()
-                        await store.refresh()
-                        await store.restoreSelection(state.route)
+                } else {
+                    switch service.state {
+                    case .starting: ProgressView("正在启动本机服务…")
+                    case .failed(let message): Text(message).textSelection(.enabled).padding()
+                    case .ready: EmptyView()
                     }
                 }
+            }
+            .frame(minWidth: 1100, minHeight: 700)
+            .task {
+                if AppRuntime.packaged && !screenshot { await service.start() }
+            }
         }
         .defaultSize(width: 1440, height: 900)
     }

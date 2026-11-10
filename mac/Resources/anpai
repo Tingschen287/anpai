@@ -1,0 +1,8 @@
+#!/bin/sh
+# Packaged entry point: keep signed Resources immutable and use the bundled CLI.
+ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd) || exit 1
+unset PYTHONPATH PYTHONHOME VIRTUAL_ENV __PYVENV_LAUNCHER__
+export PYTHONDONTWRITEBYTECODE=1 PYTHONNOUSERSITE=1
+: "${ANPAI_DATA_DIR:=$HOME/Library/Application Support/Anpai}"
+export ANPAI_DATA_DIR
+exec "$ROOT/libexec/anpai" "$@"
