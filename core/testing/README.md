@@ -99,22 +99,10 @@ bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适�
 - `foreign_content`：第二个已登记 principal（`test:foreign`，bot/session）拥有并被授权的正文；窗口读它或拿它发消息都是 403。
 - `symlink_content`：窗口自己的正文，存储文件被换成指向 `D/run/test/` 下同内容文件的符号链接；读和引用都被拒（409），不返回内容。
 
-## M3 夹具（不是公开 API）
+## M3 夹具（测试控制口，不是公开 API）
 
-控制口 `{"op":"m3","cmd":...}`。只在测试模式进程里存在。正式启动不导入本目录，`/v1/status` 不加字段。
-可选测试配置对象 `m3`（`timezone`、`limits`、`triage`、`rules`）只放进 `probe`，本包不替产品入账。
-未接上的提交边界不能武装：`pause_at_` / `exit_at_` 加上 `raw_saved`、`event_committed`、`triage_committed`、`route_committed`、`quota_committed`、`draft_committed`，产品源码里还没有对应的 `probe.reached` 时，回答是 `未实现入口`。
+`{"op":"m3","cmd":...}`，只在显式测试模式导入。完整操作清单、真实钩子、接线缺口和待 owner 确认项见 [验收范围](../../tests/acceptance/m3/SCOPE.md)。
 
-| cmd | 作用 |
-|---|---|
-| `hooks` | 哪些产品钩子已经接上。缺的写在 `missing`，理由以 `未实现入口:` 开头 |
-| `f1` | 合成插件：`install` / `discover` / `start` / `stop` / `status` / `kick` / `audit` / `argv`。真实发现、清单校验、独立进程、stdio。审计只记 pid、方法、请求 id、字节数 |
-| `f2` | `pause`（分诊 / 排队投递）、`triage`（fixed / invalid / timeout / off）、`record` |
-| `f4` | 测试配置注入额度、受控时钟、闸门规则。不提供额度写入或熔断恢复的公开 API |
-| `f5` | `push` / `disconnect` / `catchup` / `lose_ack` / `cursor`。不联网、不要账号、不记正文 |
-| `f6` | 假外部动作计数、工具白名单、工作空间写保护、共享记忆、发送凭据。夹具自己的 tcp 计数恒为 0，不能当成隔离证明 |
+F1 走 backend.m3.host 的真实发现、独立进程及 stdio；默认不授权，用公开的既有插件设置操作授权。F2 消费 Intake 的分诊注入，支持固定/非法/超时与暂停；排队投递暂停仍未实现。F3 使用 B 的八个 intake_* 和 E 的三个提交钩子，存在才允许武装，必须观察真实命中。最近命中写入 run/test/m3/boundary.json，不记正文。F4 仅注入现有 Quota 配置、受控时钟与已登记动作的规则切换。F5 按插件 ID 操作真实离线上游文件及游标，确认丢失尚未实现。F6 只消费服务已有的真实隔离观测，缺失就报告未实现入口。F7 仅给 owner 的窗口步骤。
 
-F3 仍走原来的 `fault`。产品要自己调用 `probe.reached`，并在源码里引用 `m3_triage`、`m3_pause`、`m3_limits`、`m3_clock`、`m3_rules`（或提供 `backend.intake`）。
-F 单接线用的对象：`backend.plugin_host`、`backend.plugin_loop`、`backend.dingtalk_feed`、`backend.side_probe`、`backend.events.loaders['events']`。
-待 owner 确认：额度怎么配与熔断恢复、监听规则的群/类型/优先级、分诊模型与失败重试、来源上下文与 thread 额度映射。
-这里用现有字段、数组顺序、测试配置注入；失败后停下，不自动重试（`m3_retry` 恒为 false）。
+可选测试配置 m3 含 timezone/limits/triage/rules。失败不自动重试。fault clear 放开分诊暂停，恢复原分诊、额度配置、时钟和规则，不更改已入账的额度或解除熔断。正式启动不导入本包，公开 API 不增加测试能力。待 owner 确认：额度配置与熔断恢复、监听扩展、分诊模型与失败重试、来源/thread 额度映射。

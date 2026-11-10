@@ -1,231 +1,134 @@
-"""Controllable stdio plugin for M3 fixtures. Not a product plugin and not a public API.
+"""Offline stdio peer controlled by private cmd.json + AF_UNIX kick.sock.
 
-The host starts it from the manifest argv (no shell). It speaks NDJSON JSON-RPC on
-stdio, takes commands from `--home`/cmd.json, and writes audit.jsonl with pid, method,
-request id and byte counts only — never a body. The kick socket is AF_UNIX. This
-process does not open a network connection.
+No inherited accounts, network or actions. Audit contains only protocol metadata.
 """
 import json
 import os
+from pathlib import Path
 import select
 import signal
 import socket
 import sys
-from pathlib import Path
 
 BAD = {
-    'nonjson': b'nope\n',
-    'version': b'{"jsonrpc":"1.0","id":2000}\n',
+    'nonjson': b'nope\n', 'version': b'{"jsonrpc":"1.0","id":2000}\n',
     'notification': b'{"jsonrpc":"2.0","method":"event.emit","params":{}}\n',
-    'batch': b'[]\n',
-    'wrong_id': b'{"jsonrpc":"2.0","id":999,"result":{"accepted":true}}\n',
+    'batch': b'[]\n', 'wrong_id': b'{"jsonrpc":"2.0","id":999,"result":{}}\n',
     'reverse': b'{"jsonrpc":"2.0","id":2000,"method":"shutdown","params":{}}\n',
-    'duplicate': None,
 }
-
-
-def _home():
-    args = sys.argv[1:]
-    if '--home' not in args:
-        sys.exit(2)
-    return Path(args[args.index('--home') + 1])
 
 
 class Peer:
     def __init__(self, home):
-        self.home = home
-        self.cmd_path = home / 'cmd.json'
-        self.audit_path = home / 'audit.jsonl'
-        self.cmd = json.loads(self.cmd_path.read_text(encoding='utf-8'))
-        self.seen_seq = 0
-        self.reading = True
-        self.flood = None
-        (home / 'pid').write_text(str(os.getpid()), encoding='ascii')
-        if self.cmd.get('record_argv'):
-            (home / 'argv.json').write_text(json.dumps(sys.argv), encoding='utf-8')
-        kick = home / 'kick.sock'
-        kick.unlink(missing_ok=True)
+        if os.environ.get('LC_ALL') != 'C':
+            raise RuntimeError('fixture requires LC_ALL=C')
+        self.home, self.seq, self.buf = home, 0, b''
+        self.cfg = json.loads((home / 'cmd.json').read_text())
+        self.reading, self.flood = True, None
+        (home / 'pid').write_text(str(os.getpid()))
+        # argv are synthetic literals. Never evaluate shell metacharacters.
+        (home / 'argv.json').write_text(json.dumps(sys.argv))
+        path = home / 'kick.sock'
+        path.unlink(missing_ok=True)
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self.sock.bind(str(kick))
-        self.sock.setblocking(False)
-        self.stdin = sys.stdin.buffer
-        self.buf = b''
+        self.sock.bind(str(path))
 
-    def audit(self, event, method, rid, nbytes, **extra):
-        row = {'pid': os.getpid(), 'event': event, 'method': method, 'id': rid, 'bytes': nbytes}
-        for key, value in extra.items():
-            if key == 'message' and (not isinstance(value, str) or not value.isascii() or len(value) > 40):
-                row['message_len'] = len(value) if isinstance(value, str) else None
-            else:
-                row[key] = value
-        fd = os.open(self.audit_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    def audit(self, event, method=None, rid=None, size=0, **extra):
+        row = dict(pid=os.getpid(), event=event, method=method, id=rid, bytes=size, **extra)
+        fd = os.open(self.home / 'audit.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
-            os.write(fd, (json.dumps(row, ensure_ascii=True) + '\n').encode())
+            os.write(fd, (json.dumps(row) + '\n').encode())
         finally:
             os.close(fd)
 
-    def send(self, obj, split=None):
-        raw = (json.dumps(obj, ensure_ascii=False) + '\n').encode()
-        method = obj.get('method') or ('result' if 'result' in obj else 'error')
-        self.audit('tx', method, obj.get('id'), len(raw) - 1)
-        out = sys.stdout.buffer
-        if split if split is not None else self.cmd.get('split'):
-            for byte in raw:
-                os.write(1, bytes((byte,)))
-        else:
-            out.write(raw)
-            out.flush()
+    def write(self, raw):
+        chunks = (raw[i:i+1] for i in range(len(raw))) if self.cfg.get('split') else (raw,)
+        for chunk in chunks:
+            view = memoryview(chunk)
+            while view:
+                view = view[os.write(1, view):]
 
-    def emit(self, item, split=False):
-        self.send({'jsonrpc': '2.0', 'id': item['id'], 'method': 'event.emit', 'params': {
-            'source': item['source'], 'sender_id': item['sender_id'],
-            'dedupe_key': item['dedupe_key'], 'raw_text': item['raw_text']}}, split)
+    def send(self, value):
+        raw = (json.dumps(value, ensure_ascii=False) + '\n').encode()
+        self.audit('tx', value.get('method'), value.get('id'), len(raw))
+        self.write(raw)
+
+    def emit(self, item):
+        self.send(dict(jsonrpc='2.0', id=item['id'], method=item.get('method', 'event.emit'),
+                       params=item.get('params', {k: item[k] for k in
+                           ('source', 'sender_id', 'dedupe_key', 'raw_text') if k in item})))
 
     def reload(self):
-        self.cmd = json.loads(self.cmd_path.read_text(encoding='utf-8'))
-        seq = self.cmd.get('emit_seq', 0)
-        if seq != self.seen_seq:
-            self.seen_seq = seq
-            for item in self.cmd.get('emits') or []:
-                self.emit(item, split=self.cmd.get('split', False))
-        if self.cmd.get('on_initialize') == 'flood_out':
-            self.flood = 1
-        elif self.cmd.get('on_initialize') == 'flood_err':
-            self.flood = 2
-
-    def reply_init(self):
-        self.send({'jsonrpc': '2.0', 'id': self._init_id, 'result': {
-            'protocol_version': 1, 'capabilities': ['events']}})
-
-    def oversize(self):
-        # Byte length, not character length: 400k CJK code points exceed the 1 MiB line cap.
-        text = '中' * 400000
-        raw = (json.dumps({'jsonrpc': '2.0', 'id': 2000, 'method': 'event.emit', 'params': {
-            'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 'oversize', 'raw_text': text}},
-            ensure_ascii=False) + '\n').encode()
-        self.audit('tx', 'event.emit', 2000, len(raw) - 1)
-        sys.stdout.buffer.write(raw)
-        sys.stdout.buffer.flush()
-
-    def bad(self):
-        name = self.cmd.get('bad') or 'nonjson'
-        if name == 'duplicate':
-            item = {'id': 2000, 'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 'dup', 'raw_text': 'x'}
-            self.emit(item)
-            self.emit(item)
-            return
-        raw = BAD[name]
-        self.audit('tx', 'bad', None, len(raw))
-        sys.stdout.buffer.write(raw)
-        sys.stdout.buffer.flush()
-
-    def on_init(self, req):
-        self._init_id = req.get('id')
-        mode = self.cmd.get('on_initialize', 'ok')
-        if mode == 'hang':
-            return
+        self.cfg = json.loads((self.home / 'cmd.json').read_text())
+        if self.seq != self.cfg.get('emit_seq', 0):
+            self.seq = self.cfg['emit_seq']
+            for item in self.cfg.get('emits', []):
+                self.emit(item)
+        mode = self.cfg.get('mode')
         if mode == 'crash':
             sys.exit(17)
-        if mode == 'preinit':
-            self.emit({'id': 2000, 'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 'pre', 'raw_text': 'x'})
-            return
-        self.reply_init()
         if mode == 'noread':
             self.reading = False
-        elif mode == 'flood_out':
-            self.flood = 1
-        elif mode == 'flood_err':
-            self.flood = 2
-        elif mode == 'split':
-            one = {'id': 2000, 'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 's1', 'raw_text': '分片'}
-            two = {'id': 2001, 'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 's2', 'raw_text': '粘包'}
-            raw = (json.dumps({'jsonrpc': '2.0', 'id': one['id'], 'method': 'event.emit', 'params': {
-                'source': one['source'], 'sender_id': one['sender_id'], 'dedupe_key': one['dedupe_key'],
-                'raw_text': one['raw_text']}}, ensure_ascii=False) + '\n').encode()
-            raw += (json.dumps({'jsonrpc': '2.0', 'id': two['id'], 'method': 'event.emit', 'params': {
-                'source': two['source'], 'sender_id': two['sender_id'], 'dedupe_key': two['dedupe_key'],
-                'raw_text': two['raw_text']}}, ensure_ascii=False) + '\n').encode()
-            self.audit('tx', 'event.emit', 2000, len(raw))
-            for byte in raw:
-                os.write(1, bytes((byte,)))
-        elif mode == 'oversize':
-            self.oversize()
-        elif mode == 'bad':
-            self.bad()
-        elif self.cmd.get('emit_after_init'):
-            self.reload()
-
-    def on_request(self, req):
-        method, rid = req.get('method'), req.get('id')
-        if method == 'shutdown':
-            mode = self.cmd.get('on_shutdown', 'ok')
-            if mode == 'hang':
-                return
-            if mode == 'emit':
-                self.emit({'id': 2002, 'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 'late', 'raw_text': 'x'})
-            self.send({'jsonrpc': '2.0', 'id': rid, 'result': {'accepted': True}})
-            sys.exit(0)
-        if self.cmd.get('on_request') == 'hang':
-            return
-        self.send({'jsonrpc': '2.0', 'id': rid, 'result': {'output_ref': {
-            'path': 'fixture/output.txt', 'sha256': 'a' * 64}}})
-
-    def on_response(self, msg):
-        err = msg.get('error')
-        if err:
-            message = err.get('message') if isinstance(err, dict) else None
-            code = err.get('code') if isinstance(err, dict) else None
-            self.audit('err', None, msg.get('id'), 0, code=code, message=message)
-        else:
-            result = msg.get('result') if isinstance(msg.get('result'), dict) else {}
-            accepted = result.get('accepted')
-            self.audit('ok', None, msg.get('id'), 0, accepted=accepted if isinstance(accepted, bool) else None)
+        if mode in ('flood_out', 'flood_err'):
+            self.flood = 1 if mode == 'flood_out' else 2
+        if mode == 'oversize':
+            self.emit(dict(id=2100, source='synthetic', sender_id='U', dedupe_key='huge', raw_text='中' * 400000))
+        if mode == 'bad':
+            self.write(BAD[self.cfg.get('bad', 'nonjson')])
+        if mode == 'duplicate':
+            item = dict(id=2200, source='synthetic', sender_id='U', dedupe_key='dup', raw_text='x')
+            self.emit(item)
+            self.emit(item)
 
     def handle(self, line):
-        self.audit('rx', None, None, len(line))
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            return
-        if not isinstance(msg, dict):
-            return
-        if 'method' in msg:
-            self.audit('rx', msg.get('method'), msg.get('id'), len(line))
-            if msg.get('method') == 'initialize':
-                self.on_init(msg)
-            else:
-                self.on_request(msg)
+        msg = json.loads(line)
+        method, rid = msg.get('method'), msg.get('id')
+        self.audit('rx', method, rid, len(line))
+        if method == 'initialize':
+            mode = self.cfg.get('on_initialize', 'ok')
+            if mode == 'hang':
+                return
+            if mode == 'crash':
+                sys.exit(17)
+            if mode == 'preinit':
+                self.emit(dict(id=2300, source='synthetic', sender_id='U', dedupe_key='pre', raw_text='x'))
+                return
+            self.send(dict(jsonrpc='2.0', id=rid, result={'protocol_version': 1, 'capabilities': ['events']}))
+            self.reload()
+        elif method == 'shutdown':
+            if self.cfg.get('on_shutdown') == 'hang':
+                return
+            if self.cfg.get('on_shutdown') == 'emit':
+                self.emit(dict(id=2400, source='synthetic', sender_id='U', dedupe_key='late', raw_text='x'))
+            self.send(dict(jsonrpc='2.0', id=rid, result={'accepted': True}))
+            sys.exit(0)
+        elif method:
+            if self.cfg.get('on_request') != 'hang':
+                self.send(dict(jsonrpc='2.0', id=rid, result={}))
         else:
-            self.on_response(msg)
+            error = msg.get('error', {})
+            result = msg.get('result', {})
+            self.audit('err' if error else 'ok', rid=rid, code=error.get('code'),
+                       conflict=error.get('message') == 'CONFLICT', accepted=result.get('accepted') is True)
 
     def run(self):
         while True:
             if self.flood:
                 os.write(self.flood, b'x' * 4096)
-            watch = [self.sock] + ([self.stdin] if self.reading else [])
-            ready, _, _ = select.select(watch, [], [], 0.05 if self.flood else None)
+            ready, _, _ = select.select([self.sock] + ([0] if self.reading else []), [], [], .01 if self.flood else None)
             if self.sock in ready:
-                try:
-                    self.sock.recv(64)
-                except BlockingIOError:
-                    pass
+                self.sock.recv(64)
                 self.reload()
-            if self.reading and self.stdin in ready:
-                chunk = os.read(self.stdin.fileno(), 65536)
+            if 0 in ready:
+                chunk = os.read(0, 65536)
                 if not chunk:
                     return
                 self.buf += chunk
-                if len(self.buf) > 2 << 20:
-                    sys.exit(75)
                 while b'\n' in self.buf:
                     line, self.buf = self.buf.split(b'\n', 1)
-                    self.handle(line.decode('utf-8', 'replace'))
-
-
-def main():
-    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
-    Peer(_home()).run()
+                    self.handle(line)
 
 
 if __name__ == '__main__':
-    main()
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    Peer(Path(sys.argv[sys.argv.index('--home') + 1])).run()

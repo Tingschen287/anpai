@@ -1,0 +1,136 @@
+{
+  "tests_run": 20,
+  "counts": {
+    "PASS": 1,
+    "SKIP": 2,
+    "FAIL": 17
+  },
+  "results": {
+    "01": {
+      "status": "PASS",
+      "reasons": [
+        "该编号全部自动断言通过"
+      ]
+    },
+    "02": {
+      "status": "FAIL",
+      "reasons": [
+        "RPC event.emit 在回执前停止，状态=quarantined"
+      ]
+    },
+    "03": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H03 多插件+HTTP 并发屏障、有效路由次数及迟到事件审计"
+      ]
+    },
+    "04": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H04 分诊/路由/额度/草稿提交崩溃及 unknown 不重放审计"
+      ]
+    },
+    "05": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H05 完整 AND/首条/四路由、忙队列、非法字段/超时和显式恢复驱动"
+      ]
+    },
+    "06": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H06 非法动作 schema/重复清单/activation 与 initialize 顺序矩阵"
+      ]
+    },
+    "07": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H07 30 秒初始化/请求超时、不读 stdin、输出洪泛和资源有界观测"
+      ]
+    },
+    "08": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H08 非 JSON/版本/notification/batch/重复或错 id/反向/生命周期/粘包/超限断开矩阵"
+      ]
+    },
+    "09": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H09 旧连接撤权、伪来源/身份/面板与跨 principal 全矩阵及重启保留"
+      ]
+    },
+    "10": {
+      "status": "FAIL",
+      "reasons": [
+        "m3: ValueError: 未实现入口: F5 持久化后丢确认控制"
+      ]
+    },
+    "11": {
+      "status": "FAIL",
+      "reasons": [
+        "m3: ValueError: 未实现入口: F6 实际外部会话隔离/副作用观测（backend.side_probe.observe）"
+      ]
+    },
+    "12": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: 事件派生草稿服务入口及 H12 丢响应/并发/重启驱动；窗口环节 SKIP: 待 owner 试用: 12 窗口环节、19、20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md"
+      ]
+    },
+    "13": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: 自动唤醒→受信 thread 额度计划接线及 H13 八维额度/第九跳/人工请求驱动；待 owner 确认"
+      ]
+    },
+    "14": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H14 剩余 1 并发 20、重投/提交崩溃/跨午夜/夏令时/thread 不重置驱动"
+      ]
+    },
+    "15": {
+      "status": "FAIL",
+      "reasons": [
+        "m3: ValueError: 未实现入口: F6 实际外部会话隔离/副作用观测（backend.side_probe.observe）"
+      ]
+    },
+    "16": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H16 security.fixtures、插件/摘要/stdout/stderr 分片秘密、WS/账本/WAL/日志及引用攻击完整驱动"
+      ]
+    },
+    "17": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: 备份恢复换 epoch、慢消费者 4408 与 H17 断线分诊/路由/草稿/熔断投影驱动"
+      ]
+    },
+    "18": {
+      "status": "FAIL",
+      "reasons": [
+        "未实现入口: H18 带事件分页/引用权限及 WebSocket 拒绝升级完整矩阵"
+      ]
+    },
+    "19": {
+      "status": "SKIP",
+      "reasons": [
+        "待 owner 试用: 12 窗口环节、19、20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md"
+      ]
+    },
+    "20": {
+      "status": "SKIP",
+      "reasons": [
+        "待 owner 试用: 12 窗口环节、19、20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md"
+      ]
+    }
+  },
+  "window_parts": {
+    "12": {
+      "status": "SKIP",
+      "reason": "与 19/20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md"
+    }
+  }
+}

@@ -157,11 +157,6 @@ class Probe:
         self.armed, self.hits, self.hold_status, self.running = None, {}, None, threading.Event()
         self.policy_at = None
         self.dispatch_quota = None
-        # Read by product code that already looks at these names. Not on the control status.
-        # 待 owner 确认: 失败后停下，不自动重试；额度只从测试配置注入。
-        self.m3_triage = self.m3_pause = self.m3_limits = self.m3_clock = self.m3_rules = None
-        self.m3_timezone = None
-        self.m3_retry = False
         self.running.set()
 
     def held_run(self):
@@ -187,9 +182,6 @@ class Probe:
     def clear(self):
         self.armed, self.hold_status = None, None
         self.policy_at = None
-        self.m3_triage = self.m3_pause = self.m3_limits = self.m3_clock = self.m3_rules = None
-        self.m3_timezone = None
-        self.m3_retry = False
         self.running.set()
 
 
