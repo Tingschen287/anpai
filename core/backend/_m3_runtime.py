@@ -1,0 +1,160 @@
+"""Service-owned event loop and conservative M3 component wiring."""
+import asyncio
+import hashlib
+import json
+import shutil
+import threading
+from pathlib import Path
+
+from core.gate import ActionGate, bind_gate
+from core.intake import Intake
+from core.limits import Quota
+from core.plugin_host import Authorization, PluginError, PluginHost
+from core.store import StoreError
+
+from .events import rows
+
+
+class M3Runtime:
+    def __init__(self, backend, config):
+        self.backend, self.config = backend, config
+        self.quota = Quota(backend.store, config.get('limits'), tz=config.get('timezone', 'UTC'))
+        self.action_gate = ActionGate(config.get('catalog'), secrets=config.get('secrets', ()))
+        bind_gate(backend.store, self.action_gate)
+        self.intake = Intake(backend.store, backend.data_dir, triage=config.get('triage'),
+                             configured_secrets=config.get('secrets', ()))
+        self.host = PluginHost(authorize=self.authorize, emit=self.emit, gate=self.action_gate.plugin_gate)
+        self.loop = self.thread = None
+        self._loop_lock = threading.Lock()
+        self.started = False
+
+    def authorize(self, plugin_id):
+        try:
+            access = self.backend.store.get_plugin_access(plugin_id)
+            declared = set(access['declared_permissions'] or ())
+            sources = self.config.get('plugin_sources', {}).get(plugin_id, ())
+            return Authorization(access['enabled'], frozenset(access['grants']) & declared,
+                                 frozenset(sources), 'external')
+        except (StoreError, TypeError):
+            return Authorization()
+
+    def start(self):
+        if self.started:
+            return
+        directory = Path(self.config.get('plugin_dir', self.backend.data_dir / 'plugins'))
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        bundled = Path(__file__).resolve().parents[2] / 'plugins'
+        if 'plugin_dir' not in self.config and bundled.is_dir():
+            for source in bundled.iterdir():
+                if source.is_dir() and (source / 'manifest.json').is_file() and not (directory / source.name).exists():
+                    shutil.copytree(source, directory / source.name,
+                                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'data'))
+        self.host.discover(directory)
+        for plugin_id, connection in self.host.connections.items():
+            manifest = connection.cwd / 'manifest.json'
+            digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            try:
+                enabled = self.backend.store.get_plugin_access(plugin_id)['enabled']
+            except StoreError as error:
+                if error.code != 'NOT_FOUND':
+                    raise
+                enabled = False
+            try:
+                self.backend.store.register_plugin(plugin_id, digest, enabled=enabled,
+                    declared_permissions=connection.manifest['permissions'])
+                with self.backend.store._lock:
+                    principal = 'plugin:' + plugin_id
+                    existing = rows(self.backend.store, 'SELECT kind,via FROM principals WHERE id=?', principal)
+                    if existing and existing[0] != {'kind': 'plugin', 'via': 'stdio'}:
+                        raise StoreError('CONFLICT')
+                    if not existing:
+                        self.backend.store.register_principal(principal, 'plugin', 'stdio')
+            except StoreError:
+                connection.load_error = True
+        pending = self.intake.recover()
+        self.started = True
+        if any('startup' in c.manifest['activation'] and self.authorize(pid).enabled
+               for pid, c in self.host.connections.items()):
+            self._ensure_loop()
+            asyncio.run_coroutine_threadsafe(self.host.activate('startup'), self.loop)
+        for event in pending:
+            if event.get('processing', {}).get('status') == 'pending':
+                self.schedule(event['id'])
+
+    def _ensure_loop(self):
+        with self._loop_lock:
+            if self.loop is None:
+                self.loop = asyncio.new_event_loop()
+                self.thread = threading.Thread(target=self.loop.run_forever, name='anpai-m3', daemon=True)
+                self.thread.start()
+
+    async def emit(self, plugin_id, params, authorization):
+        if (not authorization.enabled or params.get('source') not in authorization.sources
+                or set(params) != {'source', 'sender_id', 'dedupe_key', 'raw_text'}):
+            raise StoreError('FORBIDDEN')
+        event = await asyncio.to_thread(self.intake.receive, **params,
+                                        principal='plugin:' + plugin_id, trust=authorization.trust)
+        self.schedule(event['id'])
+        return {'accepted': True}
+
+    def schedule(self, event_id):
+        if self.started and not self.backend.closing.is_set():
+            self._ensure_loop()
+            future = asyncio.run_coroutine_threadsafe(self.process(event_id), self.loop)
+            future.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+
+    async def process(self, event_id):
+        store = self.backend.store
+        event = store.get_event(event_id)
+        if event['route'] is not None:
+            return
+        text = self.intake.files.read(event['raw_ref'])
+        matched = []
+        for row in rows(store, 'SELECT id FROM bots ORDER BY rowid'):
+            bot = store.get_bot(row['id'])
+            for rule in bot['definition']['listen']['rules']:
+                if all(value in text if key == 'text_contains' else event[key] == value
+                       for key, value in rule['match'].items()):
+                    matched.append(bot['id'])
+                    break
+        if len(matched) == 1:
+            await self.intake.process(event_id, matched[0])
+        else:
+            reason = 'MULTIPLE_BOTS_OWNER_CONFIRMATION' if matched else 'NO_LISTENER'
+            store.route_event(event_id, 'list', processing={'stage': 'routed', 'status': 'recovered', 'reason': reason})
+
+    def sync_plugin(self, plugin_id):
+        if not self.started:
+            return
+        if self.loop is None and not self.authorize(plugin_id).enabled:
+            return
+        self._ensure_loop()
+        async def sync():
+            connection = self.host.connections[plugin_id]
+            try:
+                if not self.authorize(plugin_id).enabled:
+                    await self.host.stop(plugin_id)
+                elif connection.state not in ('running', 'initializing'):
+                    await self.host.start(plugin_id)
+            except PluginError:
+                pass
+        asyncio.run_coroutine_threadsafe(sync(), self.loop).result(timeout=35)
+
+    def close(self):
+        if self.loop is None:
+            return
+        async def stop():
+            current = asyncio.current_task()
+            pending = [task for task in asyncio.all_tasks() if task is not current]
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await self.host.close()
+        try:
+            asyncio.run_coroutine_threadsafe(stop(), self.loop).result(timeout=5)
+        finally:
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            self.thread.join(timeout=5)
+            if not self.thread.is_alive():
+                self.loop.close()
+            self.loop = None
