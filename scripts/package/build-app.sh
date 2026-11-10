@@ -15,6 +15,7 @@ bin_dir="$(cd "$root/mac" && swift build -c release --disable-automatic-resoluti
 app="$staging/Anpai.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/contracts" "$app/Contents/Resources/bin" "$app/Contents/Resources/libexec"
 cp "$root/mac/Resources/Info.plist" "$app/Contents/Info.plist"
+cp "$root/mac/Resources/service-launch.py" "$app/Contents/Resources/service-launch.py"
 cp "$bin_dir/Anpai" "$app/Contents/MacOS/Anpai"
 rsync -a --exclude='__pycache__' --exclude='*.pyc' "$root/core/" "$app/Contents/Resources/core/"
 cp "$root/contracts/openapi.json" "$root/contracts/store.sql" "$app/Contents/Resources/contracts/"
@@ -24,7 +25,7 @@ cp "$root/mac/Resources/anpai" "$app/Contents/Resources/bin/anpai"
 for bundle in "$bin_dir"/*.bundle; do
     if [ -d "$bundle" ]; then ditto "$bundle" "$app/Contents/Resources/$(basename "$bundle")"; fi
 done
-codesign --force --sign - "$app"
+codesign --force --sign "${ANPAI_SIGN_IDENTITY:--}" "$app"
 codesign --verify --deep --strict "$app"
 rm -rf "$output"
 mv "$app" "$output"

@@ -71,7 +71,9 @@ public final class LocalServiceLauncher {
             reportFailure("找不到 Python 3.12：\(configuration.python.path)")
             return
         }
-        guard fm.fileExists(atPath: configuration.resources.appendingPathComponent("core/api/__main__.py").path),
+        let serviceLauncher = configuration.resources.appendingPathComponent("service-launch.py")
+        guard fm.fileExists(atPath: serviceLauncher.path),
+              fm.fileExists(atPath: configuration.resources.appendingPathComponent("core/api/__main__.py").path),
               fm.fileExists(atPath: configuration.resources.appendingPathComponent("contracts/store.sql").path) else {
             reportFailure("应用资源不完整，请重新安装安排。")
             return
@@ -80,7 +82,7 @@ public final class LocalServiceLauncher {
         let process = Process()
         let output = Pipe()
         process.executableURL = configuration.python
-        process.arguments = ["-m", "core.api", "--data-dir", configuration.dataDirectory.path,
+        process.arguments = [serviceLauncher.path, "--data-dir", configuration.dataDirectory.path,
                              "--port", String(configuration.port)]
         process.currentDirectoryURL = configuration.resources
         var environment = ProcessInfo.processInfo.environment

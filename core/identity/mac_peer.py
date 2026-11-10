@@ -20,6 +20,13 @@ class MacSignedPeer:
             if not re.fullmatch(r'[A-Z0-9]{10}', team_id):
                 raise ValueError('invalid Team ID')
             anchor = 'anchor apple generic and certificate leaf[subject.OU] = "' + team_id + '"'
+        elif test_anchor_sha1.startswith('adhoc:'):
+            cdhash = test_anchor_sha1.removeprefix('adhoc:')
+            if not re.fullmatch(r'[A-Fa-f0-9]{40}', cdhash):
+                raise ValueError('invalid ad-hoc cdhash')
+            # Explicit development mode: bind the signing identifier and the
+            # exact code directory, in addition to the kernel-verified euid.
+            anchor = 'cdhash H"' + cdhash + '"'
         else:
             if not re.fullmatch(r'[A-Fa-f0-9]{40}', test_anchor_sha1):
                 raise ValueError('invalid test certificate fingerprint')
