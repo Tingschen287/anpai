@@ -6,6 +6,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -252,6 +253,150 @@ class BackendTests(unittest.TestCase):
         following = self.send(s, fence, 'next')
         self.assertNotEqual(following['turn']['id'], receipt['turn']['id'])
         self.assertEqual(self.call('get_v1_content_sha256', sha256=self.history(s)[1]['message']['body_ref']['sha256'])[1]['text'], 'partial\n')
+
+    def test_expiry_after_enqueue_prevents_delayed_dispatch(self):
+        clock = ['2030-01-01T00:00:00Z']
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0]), \
+             patch('core.backend.sessions.now', return_value='2030-01-01T00:00:30Z'):
+            s = self.session()
+            fence = self.lease(s)
+
+            def expire_after_save(_backend, boundary):
+                if boundary == 'message_saved':
+                    clock[0] = '2030-01-01T00:00:30Z'
+
+            with patch('core.backend.sessions.reached', side_effect=expire_after_save):
+                receipt = self.send(s, fence, 'must not be delivered')
+            self.assertEqual(self.script.sent, [])
+            self.assertEqual(self.state(s, receipt), 'failed')
+            self.assertEqual(len(self.history(s)), 1)
+
+    def test_expiry_before_delayed_interrupt_does_not_send_signal(self):
+        clock = ['2030-01-01T00:00:00Z']
+
+        class Deferred:
+            def defer(self, function, *args):
+                self.pending = (function, args)
+                return True
+
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0]), \
+             patch('core.backend.sessions.now', return_value='2030-01-01T00:00:30Z'):
+            s = self.session()
+            fence = self.lease(s)
+            receipt = self.send(s, fence, 'long')
+            deferred = self.backend.probe = Deferred()
+            self.assertEqual(self.call('post_sessions_id_interrupt', None, fence, id=s['id'])[0], 201)
+            clock[0] = '2030-01-01T00:00:30Z'
+            self.backend.probe = None
+            function, args = deferred.pending
+            function(*args)
+            self.assertEqual(self.script.interrupted, [])
+            self.assertEqual(self.state(s, receipt), 'unknown')
+
+    def test_synchronous_interrupt_callback_does_not_invert_turn_and_store_locks(self):
+        s = self.session()
+        fence = self.lease(s)
+        self.send(s, fence, 'long')
+        turn = self.script.sent[-1][0]
+        waiting = threading.Event()
+
+        class AnnouncedLock:
+            def __init__(self):
+                self.lock = threading.RLock()
+
+            def __enter__(self):
+                if threading.current_thread() is worker:
+                    waiting.set()
+                self.lock.acquire()
+                return self
+
+            def __exit__(self, *_):
+                self.lock.release()
+
+        turn.lock = AnnouncedLock()
+        self.script.interrupt = lambda target: target.stopped('cancel_receipt', {'stopped': True})
+        outcome = []
+        worker = threading.Thread(target=lambda: outcome.append(
+            self.call('post_sessions_id_interrupt', None, fence, id=s['id'])))
+        with turn.lock:
+            worker.start()
+            self.assertTrue(waiting.wait(5))
+            acquired = self.store._lock.acquire(timeout=2)
+            if acquired:
+                self.store._lock.release()
+        worker.join(5)
+        self.assertTrue(acquired, 'dispatch held the store lock while waiting for the turn lock')
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(outcome[0][0], 201)
+
+    def test_replaced_fence_cannot_write_or_interrupt_and_new_fence_keeps_turn_gate(self):
+        s = self.session()
+        old = self.lease(s)
+        receipt = self.send(s, old, 'long')
+        original = self.script.sent[-1][0]
+        handle = {'lease_id': old['X-Anpai-Lease'], 'generation': int(old['X-Anpai-Fence'])}
+        self.call('post_session_lease_release', handle, id=s['id'])
+        new = self.lease(s)
+
+        self.fails(409, 'CONFLICT', 'post_sessions_id_messages', self.message(s, 'stale'), old, id=s['id'])
+        self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, old, id=s['id'])
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'blocked'), new, id=s['id'])
+        self.assertEqual(self.call('post_sessions_id_interrupt', None, new, id=s['id'])[0], 201)
+        self.assertEqual(self.script.interrupted[-1].handle,
+                         (new['X-Anpai-Lease'], int(new['X-Anpai-Fence'])))
+        self.assertEqual(self.state(s, receipt), 'cancel_pending')
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'still blocked'), new, id=s['id'])
+        self.assertTrue(original.stopped('cancel_receipt', {'stopped': True}))
+
+    def test_interrupt_with_replaced_fence_keeps_original_turn_buffer(self):
+        s = self.session()
+        old = self.lease(s)
+        receipt = self.send(s, old, 'long')
+        original = self.script.sent[-1][0]
+        original.output('buffered output')
+        self.call('post_session_lease_release', {
+            'lease_id': old['X-Anpai-Lease'], 'generation': int(old['X-Anpai-Fence'])}, id=s['id'])
+        new = self.lease(s)
+        self.script.interrupt = lambda turn: turn.stopped('cancel_receipt', {'stopped': True})
+        self.assertEqual(self.call('post_sessions_id_interrupt', None, new, id=s['id'])[0], 201)
+        self.assertEqual(self.state(s, receipt), 'interrupted')
+        output = [event['data'] for event in self.stream() if event['type'] == 'session.output']
+        self.assertEqual([(item['chunk'], item['turn_id'], item['late']) for item in output],
+                         [('buffered output', receipt['turn']['id'], True)])
+        self.assertTrue(original.closed)
+        self.assertEqual(original.pending, '')
+
+    def test_unknown_still_blocks_after_replacing_lease(self):
+        s = self.session()
+        old = self.lease(s)
+        receipt = self.send(s, old, 'crash')
+        self.call('post_session_lease_release', {
+            'lease_id': old['X-Anpai-Lease'], 'generation': int(old['X-Anpai-Fence'])}, id=s['id'])
+        new = self.lease(s)
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'blocked'), new, id=s['id'])
+        self.assertEqual(self.state(s, receipt), 'unknown')
+
+    def test_foreign_principal_cannot_use_even_a_matching_lease_handle(self):
+        s = self.session()
+        resource = self.store.lease_status(s['id'])['resource_id']
+        lease = self.store.acquire_lease(resource, 'other-principal', 'window', '2099-01-01T00:00:00Z')
+        handle = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        self.fails(409, 'CONFLICT', 'post_sessions_id_messages', self.message(s, 'foreign'), handle, id=s['id'])
+        view = self.call('get_session_lease', headers=handle, id=s['id'])[1]
+        self.assertIsNone(view['lease_id'])
+        self.assertFalse(view['can_write'])
+
+    def test_expired_terminal_conflict_explains_missing_stop_confirmation(self):
+        clock = ['2030-01-01T00:00:00Z']
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0]), \
+             patch('core.backend.sessions.now', return_value='2030-01-01T00:00:30Z'):
+            s = self.session()
+            self.lease(s, 'terminal')
+            clock[0] = '2030-01-01T00:00:30Z'
+            status, result = self.call('post_session_lease_acquire', {'holder': 'window'}, id=s['id'])
+        self.assertEqual((status, result['error']['code']), (409, 'CONFLICT'))
+        self.assertIn('terminal', result['error']['message'].lower())
+        self.assertIn('confirm', result['error']['message'].lower())
 
     def test_unknown_blocks_until_stop_evidence_and_owner_resume(self):  # 07, 10
         self.store.register_principal('owner', 'human', 'mac_signed')  # synthetic owner, tests only

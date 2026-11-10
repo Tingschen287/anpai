@@ -24,6 +24,13 @@ class StoreError(Exception):
         self.code = code
 
 
+class TerminalLeaseUnconfirmed(StoreError):
+    """An expired terminal lease has no service-confirmed disconnected proxy."""
+
+    def __init__(self):
+        super().__init__("CONFLICT", "Expired terminal lease: cannot confirm that the terminal proxy exited or disconnected")
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
@@ -689,7 +696,10 @@ class Store:
             resource = self._conn.execute("SELECT generation FROM input_resources WHERE id=?", (resource_id,)).fetchone()
             if not resource:
                 raise StoreError("NOT_FOUND")
-            if self._conn.execute("SELECT 1 FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone():
+            previous = self._conn.execute("SELECT holder,expires_at FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone()
+            if previous:
+                if previous["holder"] == "terminal" and _parse_time(previous["expires_at"]) <= _parse_time(_now()):
+                    raise TerminalLeaseUnconfirmed()
                 raise StoreError("CONFLICT", "resource already leased")
             generation = resource["generation"] + 1
             lease_id = secrets.token_hex(16)
@@ -721,7 +731,7 @@ class Store:
             self._lease(resource_id, lease_id, generation)
             self._conn.execute("DELETE FROM input_leases WHERE resource_id=?", (resource_id,))
 
-    def lease_status(self, session_id, *, lease_id=None, generation=None, now=None):
+    def lease_status(self, session_id, *, lease_id=None, generation=None, principal=None, now=None):
         with self._lock:
             row = self._conn.execute(
                 "SELECT r.id resource_id,r.generation resource_generation,l.* FROM session_input_resources sr JOIN input_resources r ON r.id=sr.resource_id LEFT JOIN input_leases l ON l.resource_id=r.id WHERE sr.session_id=?",
@@ -729,7 +739,8 @@ class Store:
             ).fetchone()
         if not row:
             raise StoreError("NOT_FOUND")
-        owned = row["lease_id"] is not None and row["lease_id"] == lease_id and row["generation"] == generation
+        owned = (row["lease_id"] is not None and row["lease_id"] == lease_id and row["generation"] == generation
+                 and (principal is None or row["principal"] == principal))
         current = _parse_time(now or _now())
         return {
             "resource_id": row["resource_id"],
