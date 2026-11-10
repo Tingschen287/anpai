@@ -1,0 +1,120 @@
+"""Single-use proof receipts backed by Store's transactional idempotency ledger."""
+import hashlib
+import hmac
+import json
+import re
+import time
+from datetime import datetime, timezone
+
+from core.store import StoreError
+
+
+class ProofError(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class _Missing(Exception):
+    pass
+
+
+def _stamp(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def _digest(value):
+    return hashlib.sha256(value.encode('utf-8')).hexdigest()
+
+
+class ProofAuthority:
+    """The principal is configured by the trusted service, never by a client."""
+
+    def __init__(self, store, principal, key, *, clock=time.time, ttl=60):
+        if not principal or len(key) < 32 or not 0 < ttl <= 60:
+            raise ValueError('invalid proof authority configuration')
+        self.store, self.principal, self.key = store, principal, key
+        self.clock, self.ttl = clock, ttl
+
+    def _receipt(self, kind, key, request, operation):
+        return self.store.execute_idempotent(
+            self.principal, 'INTERNAL', '/human-proof/' + kind, key, request, operation)
+
+    def _lookup(self, kind, key, request):
+        def absent():
+            raise _Missing()
+        try:
+            return self._receipt(kind, key, request, absent)[1]
+        except (StoreError, _Missing):
+            raise ProofError('FORBIDDEN') from None
+
+    def issue(self, peer, request_id, decision_id, answer):
+        if (not isinstance(peer, bytes) or not peer or
+            not isinstance(request_id, str) or not re.fullmatch('[a-f0-9]{32}', request_id) or
+            not isinstance(decision_id, str) or not re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', decision_id) or
+            not isinstance(answer, str) or not answer):
+            raise ProofError('INVALID_REQUEST')
+        peer_hash = hashlib.sha256(peer).hexdigest()
+        material = json.dumps([self.principal, peer_hash, request_id, decision_id, _digest(answer)],
+                              separators=(',', ':'), ensure_ascii=True).encode()
+        proof = hmac.new(self.key, material, hashlib.sha256).hexdigest()
+        proof_hash = _digest(proof)
+        binding = {'principal': self.principal, 'decision_id': decision_id, 'answer_hash': _digest(answer)}
+
+        def create():
+            try:
+                decision = self.store.get_decision(decision_id)
+            except StoreError:
+                raise ProofError('FORBIDDEN') from None
+            if decision['state'] != 'open':
+                raise ProofError('CONFLICT')
+            if answer not in decision['options']:
+                raise ProofError('INVALID_REQUEST')
+            now = self.clock()
+            receipt = {'issued_at': now, 'expires_at': now + self.ttl}
+            self._receipt('issued', proof_hash, binding, lambda: (201, receipt))
+            return 201, receipt
+
+        try:
+            _, receipt = self._receipt('requests/' + peer_hash, request_id, binding, create)
+        except StoreError as exc:
+            raise ProofError('CONFLICT' if exc.code == 'IDEMPOTENCY_CONFLICT' else 'UNAVAILABLE') from None
+        if not receipt['issued_at'] <= self.clock() < receipt['expires_at']:
+            raise ProofError('CONFLICT')
+        try:
+            if self.store.get_decision(decision_id)['state'] != 'open':
+                raise ProofError('CONFLICT')
+        except StoreError:
+            raise ProofError('FORBIDDEN') from None
+        try:
+            self._lookup('consumed', proof_hash, {})
+        except ProofError:
+            pass
+        else:
+            raise ProofError('CONFLICT')
+        return {'type': 'issued', 'request_id': request_id, 'proof': proof,
+                'expires_at': _stamp(receipt['expires_at'])}
+
+    def consume(self, proof, principal, decision_id, answer, operation):
+        """Run inside the answer's Store transaction; operation and consumption commit together."""
+        if not isinstance(proof, str) or not re.fullmatch('[a-f0-9]{64}', proof):
+            raise ProofError('FORBIDDEN')
+        proof_hash = _digest(proof)
+        binding = {'principal': principal, 'decision_id': decision_id, 'answer_hash': _digest(answer)}
+        if principal != self.principal:
+            raise ProofError('FORBIDDEN')
+        receipt = self._lookup('issued', proof_hash, binding)
+        if not receipt['issued_at'] <= self.clock() < receipt['expires_at']:
+            raise ProofError('FORBIDDEN')
+        executed = False
+
+        def consume_once():
+            nonlocal executed
+            executed = True
+            status, result = operation()
+            return status, result
+
+        result = self._receipt('consumed', proof_hash, {}, consume_once)
+        if not executed:
+            raise ProofError('FORBIDDEN')
+        return result
