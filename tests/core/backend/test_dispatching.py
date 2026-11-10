@@ -1,6 +1,7 @@
 import time
 import json
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, Connector, ledger
@@ -49,6 +50,93 @@ class DispatchingTests(TaskFixture):
                     return current
             time.sleep(.02)
         self.fail('runs did not settle')
+
+    def freeze_lease_clock(self):
+        self.clock = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        format_time = lambda value: value.isoformat().replace('+00:00', 'Z')
+        self.enterContext(patch('core.store.sqlite._now', side_effect=lambda: format_time(self.clock)))
+        self.enterContext(patch('core.backend.sessions.now',
+                                side_effect=lambda seconds=0: format_time(self.clock + timedelta(seconds=seconds))))
+
+    def assert_lease_dispatch_rejected(self, task, session, headers, old):
+        self.assertEqual(self.error('CONFLICT', 'post_runs', self.run_input(task, session), headers=headers), 409)
+        status = self.store.lease_status(session['id'], lease_id=old['lease_id'],
+                                         generation=old['generation'], principal='local')
+        self.assertEqual((status['generation'], status['lease_id']), (old['generation'], old['lease_id']))
+        self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
+        self.assertEqual(rows(self.store, 'SELECT mid FROM messages'), [])
+        self.assertEqual(self.worker.sent, [])
+
+    def test_dispatch_reclaims_expired_window_and_fences_old_handle(self):  # M2 12
+        self.freeze_lease_clock()
+        owner, worker = self.bot('owner'), self.bot('worker')
+        _, owner_headers = self.session(owner)
+        session, _ = self.session(worker)
+        task = self.task(owner, headers=owner_headers)
+        old = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+        self.clock += timedelta(seconds=30)  # expiry itself is already expired
+        sent = []
+        self.worker.send = lambda turn, text: sent.append((turn, text))
+        status, run = self.call('post_runs', self.run_input(task, session), headers=owner_headers)
+        self.assertEqual(status, 201)
+        self.assertEqual(len(sent), 1)
+        turn = sent[0][0]
+        self.assertEqual(turn.handle[1], old['generation'] + 1)
+        self.assertTrue(self.store.lease_status(session['id'], lease_id=turn.handle[0],
+                                               generation=turn.handle[1], principal=turn.principal)['can_write'])
+
+        # Even if the old expiry is still in the future, its replaced fence cannot write.
+        self.clock -= timedelta(seconds=1)
+        ref = self.call('post_v1_content', {'text': 'stale', 'media_type': 'text/plain'})[1]
+        body = {'mid': 'stale', 'thread': session['id'], 'to': worker['id'],
+                'kind': 'question', 'body_ref': ref}
+        old_headers = {'X-Anpai-Lease': old['lease_id'], 'X-Anpai-Fence': str(old['generation'])}
+        self.assertEqual(self.error('CONFLICT', 'post_sessions_id_messages', body,
+                                    headers=old_headers, id=session['id']), 409)
+        self.assertEqual(len(sent), 1)
+        self.assertEqual([row['kind'] for row in rows(self.store, 'SELECT kind FROM messages')], ['dispatch'])
+        turn.finish('succeeded')
+        self.assertEqual(self.wait_for_runs(1)[0]['id'], run['id'])
+
+    def test_dispatch_rejects_unexpired_foreign_window_lease(self):  # M2 12
+        self.freeze_lease_clock()
+        owner, worker = self.bot('owner'), self.bot('worker')
+        _, owner_headers = self.session(owner)
+        session, _ = self.session(worker)
+        task = self.task(owner, headers=owner_headers)
+        old = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+        self.clock += timedelta(seconds=29)
+        self.assert_lease_dispatch_rejected(task, session, owner_headers, old)
+
+    def test_dispatch_rejects_expired_unconfirmed_terminal_lease(self):  # M2 12
+        self.freeze_lease_clock()
+        owner, worker = self.bot('owner'), self.bot('worker')
+        _, owner_headers = self.session(owner)
+        session, _ = self.session(worker)
+        task = self.task(owner, headers=owner_headers)
+        old = self.call('post_session_lease_acquire', {'holder': 'terminal'}, id=session['id'])[1]
+        self.clock += timedelta(seconds=30)
+        with patch.object(self.store, 'acquire_lease', wraps=self.store.acquire_lease) as acquire:
+            self.assert_lease_dispatch_rejected(task, session, owner_headers, old)
+        acquire.assert_called_once()
+
+    def test_dispatch_does_not_reclaim_while_turn_is_unsettled(self):  # M2 06, 12, 13
+        self.freeze_lease_clock()
+        owner, worker = self.bot('owner'), self.bot('worker')
+        _, owner_headers = self.session(owner)
+        task = self.task(owner, headers=owner_headers)
+        for state in ('running', 'cancel_pending', 'unknown'):
+            with self.subTest(state=state):
+                session, _ = self.session(worker)
+                old = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+                self.store.create_turn('previous-' + state, session['id'])
+                self.store.transition_session(session['id'], 'busy')
+                if state != 'running':
+                    self.store.transition_turn('previous-' + state, state)
+                if state == 'unknown':
+                    self.store.transition_session(session['id'], 'unknown')
+                self.clock += timedelta(seconds=30)
+                self.assert_lease_dispatch_rejected(task, session, owner_headers, old)
 
     def test_dispatch_delivers_finishes_and_replays_without_redo(self):
         owner, worker = self.bot('owner'), self.bot('worker')
