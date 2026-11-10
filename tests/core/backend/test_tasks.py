@@ -1,0 +1,182 @@
+"""Task/run service tests against the real ledger and registered session identities."""
+import concurrent.futures
+import tempfile
+import threading
+import unittest
+import uuid
+from pathlib import Path
+
+from core.api import APIError
+from core.backend import Backend, Connector, ledger
+from core.backend.registry import validate
+
+
+class FakeConnector(Connector):
+    version, capabilities = 'test', {}
+
+    def start(self, session, executor):
+        return 'native-' + session['id']
+
+
+class TaskFixture(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.open_backend()
+
+    def open_backend(self):
+        self.store = ledger(self.directory)
+        self.addCleanup(self.store.close)
+        self.backend = Backend(self.store, self.directory, {'fake': FakeConnector()})
+
+    def call(self, operation, body=None, *, key=None, headers=None, query=None, **params):
+        headers = {'Idempotency-Key': key or uuid.uuid4().hex, **(headers or {})}
+        return self.backend.handle(operation, params, query or {}, body, headers)
+
+    def error(self, code, operation, body=None, **kwargs):
+        with self.assertRaises(APIError) as cm:
+            self.call(operation, body, **kwargs)
+        self.assertEqual(cm.exception.code, code)
+        return cm.exception.status
+
+    def bot(self, name, trust='owner'):
+        data = {'name': name, 'avatar': 'A', 'type': 'lead', 'mode': 'resident',
+                'executors': [{'cli': 'fake', 'model': 'm1', 'effort': 'low'}],
+                'studio': 'test', 'brief': 'test/brief.md',
+                'listen': {'version': 1, 'rules': []}, 'trust': trust}
+        return self.call('post_bots', data)[1]
+
+    def session(self, bot):
+        result = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': 'test'})[1]
+        return result, {'X-Anpai-Session': self.backend.identities.token(result['id'])}
+
+    def task(self, owner, change=True, headers=None):
+        return self.call('post_tasks', {'title': 'work', 'owner_bot': owner['id'], 'change': change},
+                         headers=headers)[1]
+
+    def patch_task(self, task, body, *, headers=None, key=None):
+        return self.call('patch_tasks_id', body, headers={'If-Match': f'"{task["revision"]}"',
+                         **(headers or {})}, key=key, id=task['id'])[1]
+
+    def run_input(self, task, session):
+        return {'task_id': task['id'], 'executor': session['bot_id'], 'model': 'm1', 'effort': 'low',
+                'session_id': session['id'], 'bot_version': session['bot_version'],
+                'task_revision': task['revision']}
+
+    def make_run(self, task, session, *, headers=None, key=None):
+        return self.call('post_runs', self.run_input(task, session), headers=headers, key=key)[1]
+
+    def settle(self, run, status='done'):
+        if status == 'done':
+            self.store.transition_run(run['id'], 'running')
+        return self.store.transition_run(run['id'], status)
+
+    def review(self, task, headers, verdict='pass', key=None):
+        body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': verdict,
+                'notes_ref': {'path': 'reviews/notes.md', 'sha256': 'a' * 64}}
+        return self.call('post_reviews', body, headers=headers, key=key)[1]
+
+
+class TaskTests(TaskFixture):
+    def test_create_snapshot_pages_and_session_identity(self):
+        owner = self.bot('owner')
+        _, headers = self.session(owner)
+        one = self.task(owner, headers=headers)
+        two = self.task(owner)
+        self.assertEqual(one['created_by'], 'session:' + self.backend.authenticate_session(
+            headers['X-Anpai-Session'])['session_id'])
+        self.assertEqual(two['created_by'], 'local')
+        for item in (one, two):
+            validate('Task', item)
+            self.assertEqual((item['state'], item['revision'], item['evidence']), ('new', 1, []))
+        first = self.call('get_tasks', query={'limit': '1'})[1]
+        second = self.call('get_tasks', query={'limit': '1', 'after': str(first['next_after'])})[1]
+        self.assertEqual([first['items'][0]['id'], second['items'][0]['id']], [one['id'], two['id']])
+        self.assertIsNone(second['next_after'])
+        snapshot = self.backend.events.snapshot()
+        self.assertEqual(snapshot['objects']['tasks'], [one, two])
+        events = self.backend.events.page(0, 100)['items']
+        self.assertEqual([e['data'] for e in events if e['type'] == 'task.updated'], [one, two])
+        self.error('INVALID_REQUEST', 'post_tasks', {'title': 'x', 'owner_bot': owner['id'],
+                   'change': True, 'created_by': 'fake'})
+        self.error('INVALID_REQUEST', 'get_tasks', query={'after': '-1'})
+        self.error('FORBIDDEN', 'get_tasks', headers={'X-Anpai-Session': 'invented'})
+
+    def test_run_version_session_and_revision_binding(self):
+        owner, worker, other = self.bot('owner'), self.bot('worker'), self.bot('other')
+        first, _ = self.session(worker)
+        task = self.task(owner)
+        original = self.make_run(task, first)
+        replacement = {k: v for k, v in worker.items() if k not in ('id', 'version')}
+        replacement['executors'] = [{'cli': 'fake', 'model': 'm2', 'effort': 'high'}]
+        updated = self.call('put_bots_id', replacement, id=worker['id'],
+                            headers={'If-Match': '"1"'})[1]
+        second, _ = self.session(updated)
+        newer = self.make_run(task, second)
+        self.assertEqual((original['bot_version'], newer['bot_version']), (1, 2))
+        validate('Run', original)
+        for changes in ({'executor': other['id']}, {'bot_version': 2}, {'task_revision': 99}):
+            self.assertEqual(self.error('CONFLICT', 'post_runs', {**self.run_input(task, first), **changes}), 409)
+        running_task = self.patch_task(task, {'state': 'running'})
+        self.error('CONFLICT', 'post_runs', self.run_input(task, second))
+        self.assertEqual(self.call('get_runs_id', id=original['id'])[1], original)
+        self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [original, newer])
+        self.assertGreater(running_task['revision'], task['revision'])
+
+    def test_retry_concurrency_and_restart_do_not_duplicate(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        body = {'title': 'once', 'owner_bot': owner['id'], 'change': True}
+        barrier = threading.Barrier(8)
+        def submit():
+            barrier.wait()
+            return self.call('post_tasks', body, key='same')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: submit(), range(8)))
+        self.assertTrue(all(r == results[0] for r in results))
+        task = results[0][1]
+        self.error('IDEMPOTENCY_CONFLICT', 'post_tasks', {**body, 'title': 'different'}, key='same')
+        run = self.make_run(task, session, key='run-key')
+        self.assertEqual(self.make_run(task, session, key='run-key'), run)
+        self.error('IDEMPOTENCY_CONFLICT', 'post_runs', {**self.run_input(task, session), 'model': 'other'},
+                   key='run-key')
+        before = self.backend.events.page(0, 100)
+        self.store.close()
+        self.open_backend()
+        self.assertEqual(self.call('post_tasks', body, key='same'), results[0])
+        self.assertEqual(self.make_run(task, session, key='run-key'), run)
+        self.assertEqual(self.backend.events.page(0, 100), before)
+        self.assertEqual(len(self.call('get_tasks')[1]['items']), 1)
+        self.assertEqual(len(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items']), 1)
+
+    def test_if_match_concurrent_updates_have_one_winner(self):
+        task = self.task(self.bot('owner'))
+        barrier = threading.Barrier(2)
+        def submit(number):
+            barrier.wait()
+            try:
+                return self.patch_task(task, {'evidence': [{'path': f'{number}.txt', 'sha256': str(number) * 64}]})
+            except APIError as exc:
+                return exc.code
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, (1, 2)))
+        self.assertEqual(sum(isinstance(x, dict) for x in results), 1)
+        self.assertIn('CONFLICT', results)
+        self.assertEqual(self.store.get_task(task['id'])['revision'], 2)
+
+    def test_external_session_only_reads_authorized_task(self):
+        owner, external = self.bot('owner'), self.bot('external', 'external')
+        session, headers = self.session(external)
+        visible, hidden = self.task(owner), self.task(owner)
+        run = self.make_run(visible, session)
+        self.assertEqual([t['id'] for t in self.call('get_tasks', headers=headers)[1]['items']], [visible['id']])
+        self.assertEqual(self.call('get_runs_id', id=run['id'], headers=headers)[1], run)
+        self.error('FORBIDDEN', 'get_v1_tasks_id_runs', id=hidden['id'], headers=headers)
+        self.error('FORBIDDEN', 'post_runs', self.run_input(visible, session), headers=headers)
+        self.error('FORBIDDEN', 'get_tasks', query={'bot': owner['id']}, headers=headers)
+        self.error('NOT_FOUND', 'get_task_projection', id=visible['id'], headers=headers)
+
+
+if __name__ == '__main__':
+    unittest.main()
