@@ -60,7 +60,9 @@ def main():
         def addSubTest(self, test, subtest, err):
             super().addSubTest(test, subtest, err)
             if err:
-                self.record(subtest, 'FAIL', str(err[1]).splitlines()[0])
+                reason = (str(err[1]).splitlines()[0] if issubclass(err[0], AssertionError) else
+                          '驱动异常: ' + err[0].__name__ + '；详见本次 stderr')
+                self.record(subtest, 'FAIL', reason)
 
     import test_m3
     names = unittest.defaultTestLoader.getTestCaseNames(test_m3.M3Acceptance)
@@ -70,6 +72,8 @@ def main():
     counts = {s: sum(x['status'] == s for x in results.values()) for s in rank}
     payload = {'tests_run': outcome.testsRun, 'counts': counts, 'results': dict(sorted(results.items())),
                'window_parts': {'12': {'status': 'SKIP', 'reason': '与 19/20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md'}}}
+    payload['quota_evidence'] = getattr(test_m3.M3Acceptance, 'quota_evidence', [])
+    payload['recovery_evidence'] = getattr(test_m3.M3Acceptance, 'recovery_evidence', [])
     for point, item in sorted(results.items()):
         print(point + ' ' + item['status'] + ' ' + '；'.join(item['reasons']))
     print(f"M3: {counts['PASS']} PASS / {counts['FAIL']} FAIL / {counts['SKIP']} SKIP")
@@ -84,6 +88,7 @@ def main():
             lines.append(f"| {point} | {item['status']} | {reason} |")
         lines += ['', '12 的窗口环节单独 SKIP；19、20 SKIP。见 [OWNER-TRIAL.md](OWNER-TRIAL.md)。', '',
                   Path(__file__).with_name('SCOPE.md').read_text(),
+                  Path(__file__).with_name('REVIEW-R2.md').read_text(),
                   Path(__file__).with_name('FINDINGS.md').read_text(),
                   Path(__file__).with_name('VERIFICATION.md').read_text()]
         args.markdown.write_text('\n'.join(lines))

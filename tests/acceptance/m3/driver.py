@@ -34,6 +34,10 @@ def configure(root, point):
                     ignore=shutil.ignore_patterns('data', '__pycache__'))
     manifest = json.loads((bundled / 'manifest.json').read_text())
     manifest['run'] = ['/usr/bin/env', 'LC_ALL=C', sys.executable, *manifest['run'][1:]]
+    if point == '10':
+        # Bind the audit launcher BEFORE first product discovery/manifest hashing.
+        manifest['run'][3:3] = [str(m1.ROOT / 'core/testing/plugin_audit.py'),
+                               str(root / 'data/run/test/m3/plugin-audit.jsonl')]
     m1.dump(bundled / 'manifest.json', manifest)
     (root / 'workspace/m3').mkdir(parents=True, exist_ok=True)
     (root / 'home').mkdir(mode=0o700, exist_ok=True)

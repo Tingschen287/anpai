@@ -134,5 +134,255 @@
       "status": "SKIP",
       "reason": "与 19/20 共用 tests/ui 一轮一次窗口；见 OWNER-TRIAL.md"
     }
-  }
+  },
+  "quota_evidence": [
+    {
+      "phase": "route",
+      "boundary": "quota_before_commit",
+      "usage_operations": 1,
+      "replays": 3,
+      "quota_unchanged": true
+    },
+    {
+      "phase": "route",
+      "boundary": "quota_committed",
+      "usage_operations": 1,
+      "replays": 3,
+      "quota_unchanged": true
+    },
+    {
+      "phase": "usage",
+      "boundary": "quota_before_commit",
+      "usage_operations": 1,
+      "replays": 3,
+      "quota_unchanged": true
+    },
+    {
+      "phase": "usage",
+      "boundary": "quota_committed",
+      "usage_operations": 1,
+      "replays": 3,
+      "quota_unchanged": true
+    }
+  ],
+  "recovery_evidence": [
+    {
+      "boundary": "intake_raw_before",
+      "receipt": {
+        "acknowledged": false,
+        "transport": "RemoteDisconnected"
+      },
+      "durable_target_count": 0,
+      "pre_replay_target_count": 0
+    },
+    {
+      "boundary": "intake_raw_saved",
+      "receipt": {
+        "acknowledged": false,
+        "transport": "RemoteDisconnected"
+      },
+      "durable_target_count": 0,
+      "pre_replay_target_count": 0
+    },
+    {
+      "boundary": "intake_event_before",
+      "receipt": {
+        "acknowledged": false,
+        "transport": "RemoteDisconnected"
+      },
+      "durable_target_count": 0,
+      "pre_replay_target_count": 0
+    },
+    {
+      "boundary": "intake_event_saved",
+      "receipt": {
+        "acknowledged": false,
+        "transport": "RemoteDisconnected"
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    },
+    {
+      "boundary": "intake_triage_saved",
+      "receipt": {
+        "acknowledged": true,
+        "event": {
+          "id": "e-3f0c2abc9202ca4c5e94cf5b0de2c146",
+          "source": "S",
+          "sender_id": "U",
+          "raw_ref": {
+            "path": "content/ce/ce5d5be25ef9b5b8b2e733442005f20401a0238c7aebc2248d5f96b03ee777e1.txt",
+            "sha256": "ce5d5be25ef9b5b8b2e733442005f20401a0238c7aebc2248d5f96b03ee777e1"
+          },
+          "dedupe_key": "intake_triage_saved",
+          "trust": "external",
+          "triage": null,
+          "route": null,
+          "received_at": "2026-11-10T17:32:54.598414Z",
+          "processing": {
+            "stage": "received",
+            "status": "pending"
+          }
+        }
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    },
+    {
+      "boundary": "intake_route_saved",
+      "receipt": {
+        "acknowledged": true,
+        "event": {
+          "id": "e-67128e74d0938dead9b14813a0ea5777",
+          "source": "S",
+          "sender_id": "U",
+          "raw_ref": {
+            "path": "content/ad/adf387c81de5c3604cf4f2b4d01adb0b0ac776d28269186a9e4d5b35d44cc67a.txt",
+            "sha256": "adf387c81de5c3604cf4f2b4d01adb0b0ac776d28269186a9e4d5b35d44cc67a"
+          },
+          "dedupe_key": "intake_route_saved",
+          "trust": "external",
+          "triage": null,
+          "route": null,
+          "received_at": "2026-11-10T17:32:59.002724Z",
+          "processing": {
+            "stage": "received",
+            "status": "pending"
+          }
+        }
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    },
+    {
+      "boundary": "intake_delivery_before",
+      "receipt": {
+        "acknowledged": true,
+        "event": {
+          "id": "e-71811870fc4cb470020a9f6b33926e76",
+          "source": "S",
+          "sender_id": "U",
+          "raw_ref": {
+            "path": "content/26/26df5653d464084ce07c09eb5aab52b11007438187a5d79d3acf52784ab25872.txt",
+            "sha256": "26df5653d464084ce07c09eb5aab52b11007438187a5d79d3acf52784ab25872"
+          },
+          "dedupe_key": "intake_delivery_before",
+          "trust": "external",
+          "triage": null,
+          "route": null,
+          "received_at": "2026-11-10T17:33:03.278806Z",
+          "processing": {
+            "stage": "received",
+            "status": "pending"
+          }
+        }
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    },
+    {
+      "boundary": "intake_delivery_saved",
+      "receipt": {
+        "acknowledged": true,
+        "event": {
+          "id": "e-5b2715abe4eb78afb39ce1175b76f435",
+          "source": "S",
+          "sender_id": "U",
+          "raw_ref": {
+            "path": "content/29/2904e08fede3a0406405c7df789199031d465ae0bb81e158dab2a411e2a06b0b.txt",
+            "sha256": "2904e08fede3a0406405c7df789199031d465ae0bb81e158dab2a411e2a06b0b"
+          },
+          "dedupe_key": "intake_delivery_saved",
+          "trust": "external",
+          "triage": null,
+          "route": null,
+          "received_at": "2026-11-10T17:33:07.555730Z",
+          "processing": {
+            "stage": "received",
+            "status": "pending"
+          }
+        }
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    },
+    {
+      "boundary": "quota_before_commit",
+      "receipt": {
+        "acknowledged": true,
+        "event": {
+          "id": "e-c67d27269282e438b2d402f6f66d4217",
+          "source": "S",
+          "sender_id": "U",
+          "raw_ref": {
+            "path": "content/97/97a615a4c1afae1bd3105c8d6ed95b3accbd8200ad6834ae297dc8d2df9947d5.txt",
+            "sha256": "97a615a4c1afae1bd3105c8d6ed95b3accbd8200ad6834ae297dc8d2df9947d5"
+          },
+          "dedupe_key": "quota_before_commit",
+          "trust": "external",
+          "triage": null,
+          "route": null,
+          "received_at": "2026-11-10T17:33:11.665495Z",
+          "processing": {
+            "stage": "received",
+            "status": "pending"
+          }
+        }
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    },
+    {
+      "boundary": "quota_committed",
+      "receipt": {
+        "acknowledged": true,
+        "event": {
+          "id": "e-42b79c518f5fe1932bde0389ee484943",
+          "source": "S",
+          "sender_id": "U",
+          "raw_ref": {
+            "path": "content/9c/9ccbf2b8bb01a9755ee4818b9aceea27991aed2837dd30f15210f1ab9382e6d6.txt",
+            "sha256": "9ccbf2b8bb01a9755ee4818b9aceea27991aed2837dd30f15210f1ab9382e6d6"
+          },
+          "dedupe_key": "quota_committed",
+          "trust": "external",
+          "triage": null,
+          "route": null,
+          "received_at": "2026-11-10T17:33:15.961770Z",
+          "processing": {
+            "stage": "received",
+            "status": "pending"
+          }
+        }
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    },
+    {
+      "boundary": "draft_committed",
+      "receipt": {
+        "acknowledged": true,
+        "event": {
+          "id": "e-1485ea495862ce2056073460c0118d40",
+          "source": "S",
+          "sender_id": "U",
+          "raw_ref": {
+            "path": "content/ec/ec52870083499de4ab3f695246c27fab8a9993163d519aa96b1a99cb9d9ac189.txt",
+            "sha256": "ec52870083499de4ab3f695246c27fab8a9993163d519aa96b1a99cb9d9ac189"
+          },
+          "dedupe_key": "draft_committed",
+          "trust": "external",
+          "triage": null,
+          "route": null,
+          "received_at": "2026-11-10T17:33:20.277035Z",
+          "processing": {
+            "stage": "received",
+            "status": "pending"
+          }
+        }
+      },
+      "durable_target_count": 1,
+      "pre_replay_target_count": 1
+    }
+  ]
 }

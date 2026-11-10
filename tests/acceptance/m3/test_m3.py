@@ -2,10 +2,11 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import random
+import threading
 
 from support import Case, uid
 from protocol_cases import ProtocolCases
-from wake_cases import WakeCases
+from wake_cases import FULL, WakeCases
 from recovery_cases import RecoveryCases
 
 
@@ -61,53 +62,72 @@ class M3Acceptance(ProtocolCases, WakeCases, RecoveryCases, Case):
         self.assertEqual(self.m3('f2', action='record', event_id=original['id'])['attempts'], 1)
 
     def test_03_concurrent_sources(self):
-        bot = self.bot()
+        bot = self.wake_setup()
         body = {k: v for k, v in bot.items() if k not in ('id', 'version')}
-        body['listen']['rules'].append({'match': {'source': 'T'}, 'route': 'list'})
+        body['listen']['rules'].append({'match': {'source': 'T'}, 'route': 'wake'})
         self.http('PUT', '/v1/bots/' + bot['id'], body, 200, {'If-Match': '"1"'})
-        self.triage()
         jobs = [(str(n), 'mark-' + uid()) for n in range(50)]
-        requests = jobs * 3
-        random.Random(3).shuffle(requests)
+        bodies = {key: dict(source='ST'[int(key)%2], sender_id='U'+key,
+                           dedupe_key=key, raw_ref=self.content(marker)) for key, marker in jobs}
+        self.plugin([{'id': 'p1'}, {'id': 'p2'}])
+        self.enable('p1')
+        self.enable('p2')
+        # Three producers cross the same barrier before any event is submitted.
+        # Plugin batches stay below the protocol's 16 in-flight requests.
+        start = threading.Barrier(3)
         def push(pair):
-            key, marker = pair
-            return self.http('POST', '/v1/events', dict(source='ST'[int(key)%2], sender_id='U'+key,
-                             dedupe_key=key, raw_ref=self.content(marker)), 201)
-        # Independent HTTP connections; all exceptions propagate through map.
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            list(pool.map(push, requests))
+            return self.http('POST', '/v1/events', bodies[pair[0]], 201)
+        def http_wave():
+            requests = jobs * 3
+            random.Random(3).shuffle(requests)
+            start.wait(timeout=10)
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(push, requests))
+        def plugin_wave(pid, parity):
+            items = [dict(id=3000+n, source='ST'[n%2], sender_id='U'+key,
+                          dedupe_key=key, raw_text=marker)
+                     for n, (key, marker) in enumerate(jobs) if n % 2 == parity]
+            start.wait(timeout=10)
+            for offset in range(0, len(items), 8):
+                self.m3('f1', action='kick', id=pid, patch={'emits': items[offset:offset+8]})
+                expected = min(offset+8, len(items))
+                self.wait(lambda: sum(x['event'] == 'ok' and x['accepted'] for x in
+                          self.m3('f1', action='audit', id=pid)['items']) == expected, '插件批量回执')
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = [pool.submit(http_wave), pool.submit(plugin_wave, 'p1', 0),
+                       pool.submit(plugin_wave, 'p2', 1)]
+            for result in results:
+                result.result()
+        self.wait(lambda: len(self.http('GET', '/v1/action-invocations')['items']) == 50,
+                  '每条并发事件恰好生成一份草稿')
         events = self.events()
         self.assertEqual(len(events), 50)
         for key, marker in jobs:
             event = next(e for e in events if e['dedupe_key'] == key)
             self.assertEqual(event['sender_id'], 'U'+key)
             self.assertEqual(event['source'], 'ST'[int(key)%2])
-            if (self.root / 'data' / event['raw_ref']['path']).read_text() != marker:
-                self.fail('并发事件原文串线')
-        self.plugin([{'id': 'p1'}, {'id': 'p2'}])
-        self.enable('p1')
-        self.enable('p2')
-        def plugin_batch(pid, parity):
-            items = [dict(id=3000+n, source='ST'[n%2], sender_id='U'+key, dedupe_key=key, raw_text=marker)
-                     for n, (key, marker) in enumerate(jobs) if n % 2 == parity]
-            for offset in range(0, len(items), 8):
-                self.m3('f1', action='kick', id=pid, patch={'emits': items[offset:offset+8]})
-                expected = min(offset+8, len(items))
-                self.wait(lambda: sum(x['event'] == 'ok' for x in self.m3('f1', action='audit', id=pid)['items']) == expected, '插件批量回执')
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            results = [pool.submit(plugin_batch, 'p1', 0), pool.submit(plugin_batch, 'p2', 1)]
-            results += [pool.submit(push, pair) for pair in jobs]
-            for result in results:
-                result.result()
-        self.post_event('late-1900', 'created=1900 late arrival')
-        self.wait(lambda: all(e['route'] == 'list' for e in self.events()), '所有事件路由完成')
-        self.assertEqual(len(self.events()), 51)
-        for event in self.events():
+            self.assertEqual(event['route'], 'wake')
+            self.assertEqual((self.root / 'data' / event['raw_ref']['path']).read_text(), marker,
+                             '产品缺陷: 并发事件原文串线')
             self.assertEqual(self.m3('f2', action='record', event_id=event['id'])['attempts'], 1)
-        self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
+        original = next(e for e in events if e['dedupe_key'] == '0')
+        self.assertEqual(self.http('POST', '/v1/events', bodies['0'], 201)['id'], original['id'])
+        late = {**bodies['0'], 'raw_ref': self.content('created=1900 late arrival')}
+        self.http('POST', '/v1/events', late, 409)
+        self.control('wait_recovery_cycle')
+        self.control('wait_recovery_cycle')
+        self.assertEqual(next(e for e in self.events() if e['id'] == original['id']), original,
+                         '产品缺陷: 迟到旧键覆盖已有事件')
+        observed = self.observe()
+        self.assertEqual(len(observed['external_starts']), 50, '产品缺陷: 并发重投重复叫醒')
+        self.assertEqual({e['event_id'] for e in observed['external_inputs']}, {e['id'] for e in events})
+        self.assertEqual(len(self.http('GET', '/v1/action-invocations')['items']), 50,
+                         '产品缺陷: 并发或迟到重投重复草稿')
 
     def test_05_rules_and_failed_triage(self):
         # 待 owner 确认：只用 source/sender_id/text_contains AND、数组首条命中。
+        self.observe()
+        self.m3('f4', limits=FULL)
         bot = self.bot()
         self.triage({'category': 'note', 'urgency': 'normal', 'summary': 'synthetic'})
         event, _ = self.post_event('list', 'hello')
@@ -138,11 +158,31 @@ class M3Acceptance(ProtocolCases, WakeCases, RecoveryCases, Case):
         bot = self.http('PUT', '/v1/bots/' + bot['id'], {**{k: v for k, v in bot.items() if k not in ('id', 'version')}, 'listen': {'version': 1, 'rules': rules}}, 200, {'If-Match': '"%d"' % bot['version']})
         for source, text, expected in [('S', 'first', 'ignore'), ('T', 'first', 'list'), ('S', 'other', 'list'), ('S', 'escalate', 'escalate')]:
             item, _ = self.post_event(uid(), text, source=source)
-            self.assertEqual(self.wait(lambda: next((e for e in self.events() if e['id'] == item['id'] and e['route']), None), 'AND/首条/未命中')['route'], expected)
+            saved = self.wait(lambda: next((e for e in self.events() if e['id'] == item['id'] and e['route']), None), 'AND/首条/未命中')
+            self.assertEqual(saved['route'], expected)
+            if expected == 'ignore':
+                self.control('wait_recovery_cycle')
+                self.assertFalse(any(x['event_id'] == item['id'] for x in self.observe()['external_inputs']),
+                                 '产品缺陷: ignore 事件仍然唤醒主管')
+                self.assertEqual(self.http('GET', '/v1/action-invocations?event_id=' + item['id'])['items'], [])
+            elif expected == 'escalate':
+                self.assert_escalation(saved)
         item = dict(source='S', sender_id='V', dedupe_key='different-sender', raw_ref=self.content('first'))
         item = self.http('POST', '/v1/events', item, 201)
-        self.assertEqual(self.wait(lambda: next((e for e in self.events() if e['id'] == item['id'] and e['route']), None), 'sender AND')['route'], 'escalate')
+        saved = self.wait(lambda: next((e for e in self.events() if e['id'] == item['id'] and e['route']), None), 'sender AND')
+        self.assertEqual(saved['route'], 'escalate')
+        self.assert_escalation(saved)
+        self.assertEqual(self.observe()['external_starts'], [], '产品缺陷: ignore/list/escalate 触发叫醒')
         self.busy_queue()
+
+    def assert_escalation(self, event):
+        links = [x['decision_id'] for x in event['links'] if x.get('decision_id')]
+        self.assertEqual(len(links), 1, '产品缺陷: escalate 未生成唯一事件关联要你定')
+        decisions = self.http('GET', '/v1/decisions')['items']
+        decision = next((x for x in decisions if x['id'] == links[0]), None)
+        self.assertIsNotNone(decision, '产品缺陷: escalate 决定单不存在')
+        self.assertIn(event['id'], decision['context'], '产品缺陷: 要你定未包含来源事件')
+        self.assertEqual(decision['state'], 'open')
 
     def test_19_one_app(self):
         self.fail('window guard failed')

@@ -42,3 +42,20 @@ def handle(m3, request):
         backend.action_gate.secrets = secrets
         return {'configured': True}
     raise ValueError('unknown recovery fixture operation')
+
+
+def durable_snapshot(m3, boundary):
+    """Independent read-only WAL reader: never mistakes uncommitted rows for durable data."""
+    import subprocess
+    import hashlib
+    backend = m3.tm.backend
+    snapshot = {'boundary': boundary, 'tables': {}, 'content': {}}
+    for table in ('events', 'event_links', 'action_invocations', 'event_operations', 'session_turns', 'limits'):
+        proc = subprocess.run(['sqlite3', '-readonly', '-json', str(backend.data_dir / 'ledger.sqlite3'),
+                               'SELECT * FROM ' + table + ' ORDER BY rowid;'],
+                              check=True, capture_output=True, text=True)
+        snapshot['tables'][table] = json.loads(proc.stdout or '[]')
+    for path in (backend.data_dir / 'content').rglob('*'):
+        if path.is_file() and not path.is_symlink():
+            snapshot['content'][str(path.relative_to(backend.data_dir))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    write_private(m3.root / 'durable-snapshot.json', json.dumps(snapshot))

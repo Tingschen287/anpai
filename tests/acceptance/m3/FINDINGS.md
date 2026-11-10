@@ -1,6 +1,6 @@
 ## 产品缺陷清单
 
-基线 `2ae677a`（已含 F2 #66）。以下区分产品行为缺陷和未实现产品入口；后者不代表已发现安全绕过。没有把已修复的夹具错误列成产品问题。
+产品基线 `2ae677a`（已含 F2 #66），本轮只补验收与测试夹具。以下区分产品行为缺陷和未实现产品入口；后者不代表已发现安全绕过。没有把已修复的夹具错误列成产品问题。
 
 | 编号 | 类型 | 缺陷一句话 | 严重度 | 建议归属 |
 |---|---|---|---|---|
@@ -11,7 +11,7 @@
 
 ### M3-01：thread 额度与第九跳
 
-复现：运行 `LC_ALL=C .venv-dev/bin/python tests/acceptance/m3/run.py --point 13 --point 14 --output /tmp/h3-thread.json`。13 的 thread/turns 与 thread/hops 子场景分别设置小额度，投两条事件；14 跨日/DST 后再次核对旧 thread 桶。
+复现：运行 `LC_ALL=C .venv-dev/bin/python tests/acceptance/m3/run.py --point 13 --point 14 --output /tmp/h3-thread.json`。13 的 thread/turns 与 thread/hops 子场景分别设置小额度，投两条事件；14 先完成准入和用量两阶段的提交前/后四次崩溃：重启前后用量不少扣不重扣，同事件三次重投也不再扣；然后跨日/DST 再核对旧 thread 桶。
 
 期望：同一条对话累积 turns/hops，达到上限停止，第九跳拒绝，跨日不重置 thread。实际：准入与用量都固定 `thread='event-'+event_id`，hops=0，每条新事件都是独立桶；没有把下一事件绑定既有受信 thread 或发起第九跳的入口。旧桶保留本身已经通过，不能用它代替同 thread 续轮。相关位置：`core/backend/_external.py:73`、`:74`、`:244`、`:245`。同 thread 绑定待 owner 确认，本轮没有发明 Event 字段。
 

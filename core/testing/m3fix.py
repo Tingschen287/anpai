@@ -86,6 +86,9 @@ class M3:
         b = self.tm.backend
         original = self.tm.probe.reached
         def reached(name):
+            if self.tm.probe.armed == (name, 'exit'):
+                from .recovery_fix import durable_snapshot
+                durable_snapshot(self, name)
             write_private(self.root / 'boundary.json', json.dumps({'boundary': name}))
             original(name)
         self.tm.probe.reached = reached
@@ -187,9 +190,22 @@ class M3:
                 if key in before:
                     continue
                 digest = hashlib.sha256((c.cwd / 'manifest.json').read_bytes()).hexdigest()
-                self.tm.backend.store.register_plugin(key, digest, enabled=False,
+                from core.store import StoreError
+                try:
+                    enabled = self.tm.backend.store.get_plugin_access(key)['enabled']
+                except StoreError as error:
+                    if error.code != 'NOT_FOUND':
+                        raise
+                    enabled = False
+                self.tm.backend.store.register_plugin(key, digest, enabled=enabled,
                     declared_permissions=c.manifest['permissions'])
-                self.tm.backend.store.register_principal('plugin:' + key, 'plugin', 'stdio')
+                with self.tm.backend.store._lock:
+                    existing = self.tm.backend.store._conn.execute(
+                        'SELECT kind,via FROM principals WHERE id=?', ('plugin:' + key,)).fetchone()
+                    if existing is None:
+                        self.tm.backend.store.register_principal('plugin:' + key, 'plugin', 'stdio')
+                    elif tuple(existing) != ('plugin', 'stdio'):
+                        raise ValueError('plugin principal mismatch')
                 rt.config.setdefault('plugin_sources', {})[key] = list(c.manifest['events'])
             return {'rejected': rejected, 'ids': sorted(rt.host.connections)}
         if action in ('start', 'stop'):
