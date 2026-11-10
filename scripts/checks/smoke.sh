@@ -26,7 +26,37 @@ echo "== contracts.test_contracts =="
 "$PY" -m unittest contracts.test_contracts
 
 echo "== tests =="
-"$PY" -m unittest discover -s tests
+# tests/core/<x>/ 不是包，discover -s tests 看不到，所以逐组单独跑。
+# tests/acceptance/ 不在任何组里（产品未完成前它本该失败，单独跑）。
+# test_groups.py 列出组；有测试文件落在组外就非零。
+groups=()
+while IFS= read -r g; do groups+=("$g"); done < <("$PY" "$ROOT/scripts/checks/test_groups.py")
+"$PY" "$ROOT/scripts/checks/test_groups.py" >/dev/null
+tests_log="$(mktemp)"
+trap 'rm -f "$tests_log"' EXIT
+summary=()
+total=0
+skipped_total=0
+for g in "${groups[@]}"; do
+  echo "-- ${g}"
+  if ! "$PY" -m unittest discover -s "$g" 2>&1 | tee "$tests_log"; then
+    echo "smoke: ${g} 失败" >&2
+    exit 1
+  fi
+  n="$(sed -n 's/^Ran \([0-9][0-9]*\) test.*/\1/p' "$tests_log" | tail -n1)"
+  s="$(sed -n 's/.*skipped=\([0-9][0-9]*\).*/\1/p' "$tests_log" | tail -n1)"
+  if [[ -z "$n" || "$n" -eq 0 ]]; then
+    echo "smoke: ${g} 没跑到任何测试" >&2
+    exit 1
+  fi
+  s="${s:-0}"
+  summary+=("${g}: ${n}（跳过 ${s}）")
+  total=$((total + n))
+  skipped_total=$((skipped_total + s))
+done
+echo "== tests 各组 =="
+printf '  %s\n' "${summary[@]}"
+echo "  合计: ${total}（跳过 ${skipped_total}）"
 
 echo "== deps =="
 "$PY" "$ROOT/scripts/checks/deps.py"
