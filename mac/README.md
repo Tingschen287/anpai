@@ -9,16 +9,15 @@ macOS 15 原生 SwiftUI 外壳。项目与节点只经 n075 的 Unix socket 读�
 ```bash
 export ANPAI_LIANG_PATH=/path/to/liang
 scripts/package/build-app.sh
-open mac/.build/Anpai.app
-# 无开发环境变量的端到端检查，使用独立临时数据目录和端口
+# 无界面检查：包结构、签名、Info.plist、服务状态和数据重启
 tests/package/check-app.sh
 ```
 
 脚本先构建 Swift release，打包窗口、`core/`、运行所需契约、账本 schema 和
-`bin/anpai`，再用 `codesign -s -` 做临时签名。也可向构建脚本传入以
+`bin/anpai`，默认用 `codesign -s -` 做 ad-hoc 签名。也可向构建脚本传入以
 `/Anpai.app` 结尾的输出路径。交付包内的命令位于
-`Anpai.app/Contents/Resources/bin/anpai`。验收脚本隔离旧项目和配额来源，
-避免访问测试账户以外的数据，服务与账本仍为真实进程和文件。
+`Anpai.app/Contents/Resources/bin/anpai`。无界面检查只运行包内的服务启动入口，
+使用独立临时数据目录和端口，不运行 App 的图形界面；它不能代替 owner 的窗口试用。
 
 App 自动启动本机服务；数据默认放在 `~/Library/Application Support/Anpai`，
 HTTP 和 WebSocket 只监听 `127.0.0.1:18761`。再次打开时复用持有同一数据目录锁、
@@ -31,11 +30,14 @@ HTTP 和 WebSocket 只监听 `127.0.0.1:18761`。再次打开时复用持有同�
 `Info.plist` 记录这个位置，找不到时窗口显示错误。打包只使用本机架构的 Swift
 release 产物。项目、节点栏仍使用旧读取服务；M1 API 的对话栏使用本机 API。
 
-当前 `core.api` 启动入口尚未接入本机人类证明桥，开发签名只保证 App 能以 ad-hoc
-签名运行，不能用作已接通或已验证的桥身份。后续接入桥时开发模式按 owner 要求校验
-同一系统用户；正式版使用固定 Bundle ID 和 Apple Developer Team ID 校验对端签名，
-用 Developer ID Application 证书替换临时签名，并在分发前完成公证和验签。不要把
-证书私钥或个人机器路径提交到仓库。
+本机人类证明桥验证内核提供的对端系统用户和运行中代码的签名。启动入口先验包，
+并要求签名标识与 Info.plist 的 Bundle ID 一致。ad-hoc 开发包将 Bundle ID 和
+该版本的 cdhash 固定给桥；重新打包后要启动对应版本的服务。这个开发身份不能隔离
+同一系统用户下的恶意进程。
+
+正式版可通过 `ANPAI_SIGN_IDENTITY` 指定本机 Developer ID Application 签名身份。
+有 Team ID 的签名走 Apple 签名锚、Team ID 和 Bundle ID 校验，绝不退回 ad-hoc 路径；
+分发前还须公证和验签。不要把证书私钥或个人机器路径提交到仓库。
 
 ## 构建与运行
 

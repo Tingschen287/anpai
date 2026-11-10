@@ -15,7 +15,13 @@
 3. 后端 context 提供 `store`、`local_principal`、`proof_authority` 和 `authenticate_session(token)`。后者须查询服务签发的会话注册信息，返回 `{principal, role: 'owner', session_id, bot_id}`；无效、过期或外部会话返回 `None`。HTTP 服务先验证 bearer，不能让 HTTP 客户端直接调用 handler 或签发证明。
 4. 连接器调用 `delivery_for_session(context, decision_id, session_id)` 读取持久答复。当前只记录唯一的待投递结果，没有唤醒、投递确认或自动重派；连接器接入后仍需完成 05 的真实链路。
 
-开发构建在隔离测试账号的私有目录生成临时测试证书和私钥，不提交私钥。准备以下 `openssl.cnf`，以私有目录路径设置 `ANPAI_DEV_DIR`：
+ad-hoc 开发包没有 Team ID。包内 `service-launch.py` 先验签，读取签名标识和 cdhash，
+确认 Info.plist 的 Bundle ID 一致，再通过已有 `--signer-test-anchor adhoc:<cdhash>`
+参数启动服务。桥要求同一有效系统用户、相同 Bundle ID 和 cdhash；此模式只用于开发，
+同一用户并非恶意进程隔离边界。正式签名使用 `--signer-team-id` 和 Apple 签名锚。
+启动入口清除继承的签名身份环境变量，验签或识别失败时拒绝启动。
+
+也可在隔离测试账号的私有目录生成临时测试证书和私钥，不提交私钥。准备以下 `openssl.cnf`，以私有目录路径设置 `ANPAI_DEV_DIR`：
 
 ```ini
 [req]
