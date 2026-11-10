@@ -325,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
             status, result = svc.backend.handle(op, params, query, body, self.headers)
             return self.respond(status, result)
         except APIError as exc:
-            self.respond(exc.status, {'error': {'code': exc.code, 'message': exc.code,
+            self.respond(exc.status, {'error': {'code': exc.code, 'message': exc.message,
                                                 'request_id': secrets.token_hex(16)}})
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True

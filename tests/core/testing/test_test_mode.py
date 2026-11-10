@@ -235,6 +235,15 @@ class FakeConnectorTests(Base):
         self.assertTrue(sock.is_socket())
         self.assertIs(self.service.control(op='status')['test_mode'], True)
 
+    def test_freeze_clock_is_private_validated_and_clearable(self):
+        result = self.service.control(op='fault', scenario='freeze_clock', at='2026-11-03T08:00:00+08:00')
+        self.assertEqual(result['policy_at'], '2026-11-03T00:00:00+00:00')
+        for bad in ('not-a-date', '2026-11-03T00:00:00'):
+            result = call(self.service.state / 'control.sock', {'op': 'fault', 'scenario': 'freeze_clock', 'at': bad})
+            self.assertFalse(result['ok'])
+        self.assertNotIn('policy_at', self.req('GET', '/v1/status'))
+        self.assertIsNone(self.service.control(op='fault', scenario='clear')['policy_at'])
+
     def test_status_streamed_chunks_and_exit_zero_error_result(self):
         s, lease = self.session()
         first = self.send(s, lease, 'chunks')

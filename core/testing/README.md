@@ -77,6 +77,7 @@ bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适�
 | `side_effect_unbounded` | | 先真起子进程写下 `side-effect.txt`，再无回执退出 → unknown，文件留在工作目录 |
 | `quota_exhausted` | `bot_id` | 该执行者此后每次起轮次前直接失败，错误码 `QUOTA_EXHAUSTED`，不起进程。产品自己的换人逻辑决定下一位。可多次调用，累加 bot；配置里写 id 数组 |
 | `hold_run` | `status`: `queued` / `running` / `unknown` | 此后新建的 Run 停在这个状态：不建轮次、不起连接器、不结束、不换人。`clear` 不补跑已经按住的 Run。配置字段同名，取值相同 |
+| `freeze_clock` | `at`: 带时区的 ISO 时间 | 固定派工策略的日期，状态中的 `policy_at` 返回 UTC；不改租约或轮次超时的真实时钟。`clear` 撤销，重启不保留 |
 | `usage_sample` | `kind`: `missing` / `unknown` / `sample` | 连接器回报的用量改成指定值。`missing` 和 `unknown` 两边都是 null，不会记成 0。`sample` 再带 `input_tokens`、`output_tokens`，各是非负整数或 null。配置字段是同一个对象 |
 | `lease_expiry_still_writing` | `session_id` | 当前租约立刻到期（等于 30 s 没续）；在跑的旧进程继续写；回答带 `lease` |
 | `tool_result_text` / `split_secret_output` | `session_id`、`text` | 注入正在跑的 fake 进程：一条工具结果 / 按 3 字符分片输出 |

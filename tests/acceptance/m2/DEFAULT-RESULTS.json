@@ -4,108 +4,79 @@
   "real_grok": false,
   "tests_run": 20,
   "counts": {
-    "PASS": 0,
-    "SKIP": 4,
-    "FAIL": 16,
+    "PASS": 12,
+    "SKIP": 7,
+    "FAIL": 1,
     "ERROR": 0
   },
   "results": {
     "01": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: anpai task/run（退出码 2 INVALID_REQUEST argument command: invalid choice: 'task' (choose from ask, wait, status)）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "02": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "03": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: 测试故障 freeze_clock（E1 不认识该场景）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "04": {
       "status": "FAIL",
       "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
+        "未实现入口: 强派覆盖原因（RunInput 没有该字段，也没有别的契约入口）"
       ]
     },
     "05": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "未实现入口: 测试故障 quota_exhausted（E1 不认识该场景）"
+        "SKIP: 自动部分已跑完；真 ACP/Codex/Grok 默认关闭（ANPAI_M2_REAL_ACP / ANPAI_M2_REAL_CODEX / ANPAI_M2_REAL_GROK）"
       ]
     },
     "06": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "未实现入口: 测试故障 still_writing（E1 不认识该场景）",
-        "未实现入口: 测试故障 missing_final_receipt（E1 不认识该场景）",
-        "未实现入口: 测试故障 hard_timeout（E1 不认识该场景）",
-        "未实现入口: 测试故障 side_effect_unbounded（E1 不认识该场景）",
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
+        "SKIP: 自动部分已跑完；真 ACP/Codex/Grok 默认关闭（ANPAI_M2_REAL_ACP / ANPAI_M2_REAL_CODEX / ANPAI_M2_REAL_GROK）"
       ]
     },
     "07": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）",
-        "未实现入口: POST /v1/runs（HTTP 501 NOT_IMPLEMENTED）",
-        "未实现入口: POST /v1/reviews（HTTP 501 NOT_IMPLEMENTED）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "08": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "09": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "10": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "11": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: 测试故障 usage_sample（E1 不认识该场景）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "12": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "13": {
-      "status": "FAIL",
+      "status": "SKIP",
       "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
+        "SKIP: 自动部分已跑完；真 ACP/Codex/Grok 默认关闭（ANPAI_M2_REAL_ACP / ANPAI_M2_REAL_CODEX / ANPAI_M2_REAL_GROK）"
       ]
     },
     "14": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: 消息转发（hop 没有递增，第 9 跳停止也无从核对）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "15": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: 测试故障 pause_at_run_finished（E1 不认识该场景）",
-        "未实现入口: 测试故障 pause_at_review_saved（E1 不认识该场景）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "16": {
       "status": "SKIP",
@@ -114,10 +85,8 @@
       ]
     },
     "17": {
-      "status": "FAIL",
-      "reasons": [
-        "未实现入口: POST /v1/tasks（HTTP 501 NOT_IMPLEMENTED）"
-      ]
+      "status": "PASS",
+      "reasons": []
     },
     "18": {
       "status": "SKIP",

@@ -222,6 +222,10 @@ class Case(unittest.TestCase):
     def dispatch_run(self, task, executor, session):
         return self.http('POST', '/v1/runs', self.run_body(task, executor, session), 201)
 
+    def wait_run(self, run):
+        return self.wait(lambda: (item if (item := self.http('GET', '/v1/runs/' + run['id']))['status']
+                                 in ('done', 'failed', 'unknown') else None), 'Run 退出 queued/running')
+
     def audit(self):
         path = self.root / 'data/run/test/audit.jsonl'
         if not path.is_file():

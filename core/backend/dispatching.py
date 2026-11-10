@@ -13,6 +13,7 @@ from core.dispatch import PolicyError, UsageCounter, fallback, import_legacy, se
 
 from .events import atomic, rows
 from .registry import validate
+from .redact import redact
 from .sessions import Turn, connector, dispatch, issue_identity, live, save_text, set_state
 from .tasks import active, identity, once
 
@@ -79,10 +80,12 @@ def _rules(backend, owner, candidates, executors):
         raw = json.loads(path.read_text(encoding='utf-8'))['rules'] if path.is_file() else []
         converted = []
         for item in raw:
-            if (not isinstance(item, dict) or set(item) != {'id', 'op', 'target', 'quote'}
+            if (not isinstance(item, dict) or not {'id', 'op', 'target', 'quote'} <= set(item)
+                    or set(item) - {'id', 'op', 'target', 'quote', 'since', 'until'}
                     or item['op'] not in ('disable', 'prefer', 'demote')):
                 raise PolicyError('owner 派工规则格式无效')
-            converted.append({'id': item['id'], 'since': '1970-01-01', 'until': None,
+            converted.append({'id': item['id'], 'since': item.get('since', '1970-01-01'),
+                              'until': item.get('until'),
                               'owner_quote': item['quote'], 'roles': [owner],
                               'prefer': [item['target']] if item['op'] == 'prefer' else [],
                               'demote': [item['target']] if item['op'] == 'demote' else [],
@@ -113,7 +116,8 @@ def _selection(backend, task, requested, *, exhausted=(), explicit=True):
     settings = _rules(backend, task['owner_bot'], candidates, executors)
     bot = settings.bots[task['owner_bot']]
     names = [requested] if explicit and requested != task['owner_bot'] else None
-    return settings, select(settings, bot, at=datetime.now(timezone.utc), exhausted=exhausted,
+    at = getattr(backend.probe, 'policy_at', None) or datetime.now(timezone.utc)
+    return settings, select(settings, bot, at=at, exhausted=exhausted,
                             explicit=names)
 
 
@@ -316,8 +320,8 @@ def create(backend, params, query, body, headers):
             pending.append(value)
             return 201, value['run']
         result = once(backend, who, 'POST', '/v1/runs', headers, body, commit)
-    except PolicyError:
-        raise APIError(409, 'CONFLICT') from None
+    except PolicyError as exc:
+        raise APIError(409, 'CONFLICT', redact(str(exc))) from None
     if pending:
         _activate(backend, pending[0])
     return result

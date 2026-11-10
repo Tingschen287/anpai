@@ -1,4 +1,6 @@
 import time
+import json
+from datetime import datetime, timezone
 
 from core.api import APIError
 from core.backend import Backend, Connector, ledger
@@ -58,6 +60,42 @@ class DispatchingTests(TaskFixture):
         self.assertEqual([(m['kind'], m['thread']) for m in messages], [('dispatch', task['id']), ('handoff', task['id'])])
         self.assertEqual(self.make_run(task, session, key='once'), run)
         self.assertEqual(len(self.worker.sent), 1)
+
+    def test_rule_rejection_keeps_quote_and_masks_credentials(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        workspace = self.directory / 'workspace'
+        workspace.mkdir()
+        self.worker.workspace = workspace
+        rules = {'rules': [{'id': 'no-worker', 'op': 'disable', 'target': worker['id'],
+                            'quote': '别派这个执行者 password=synthetic-secret'}]}
+        (workspace / 'owner-rules.json').write_text(json.dumps(rules))
+        with self.assertRaises(APIError) as caught:
+            self.make_run(self.task(owner), session)
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'CONFLICT'))
+        self.assertIn('no-worker', caught.exception.message)
+        self.assertIn('别派这个执行者', caught.exception.message)
+        self.assertNotIn('synthetic-secret', caught.exception.message)
+        self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
+        self.assertEqual(self.worker.sent, [])
+
+    def test_dispatch_uses_frozen_policy_date_and_current_selection(self):
+        owner, first, second = self.bot('owner'), self.bot('first'), self.bot('second')
+        workspace = self.directory / 'workspace'
+        workspace.mkdir()
+        self.worker.workspace = workspace
+        rules = {'rules': [{'id': 'prefer-second', 'op': 'prefer', 'target': second['id'],
+                            'quote': '这两天优先第二位', 'since': '2026-11-04', 'until': '2026-11-12'}]}
+        (workspace / 'owner-rules.json').write_text(json.dumps(rules))
+        from core.testing import Probe
+        self.backend.probe = Probe()
+        for index, day in enumerate((3, 4, 9, 10, 12, 13), 1):
+            with self.subTest(day=day):
+                self.backend.probe.policy_at = datetime(2026, 11, day, tzinfo=timezone.utc)
+                session, _ = self.session(owner)
+                run = self.make_run(self.task(owner), session)
+                self.assertEqual(run['executor'], second['id'] if 4 <= day <= 12 else first['id'])
+                self.wait_for_runs(index)
 
     def test_quota_switches_once_but_unknown_never_does(self):
         owner, first, second = self.bot('owner'), self.bot('first'), self.bot('second')
