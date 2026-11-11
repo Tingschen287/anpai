@@ -307,6 +307,47 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(len(self.script.interrupted), 1)
         self.assertEqual(self.state(s, following), 'running')
 
+    def test_first_409_interrupt_cannot_retarget_next_clients_turn(self):
+        s, key = self.session(), 'first-rejected-interrupt'
+        old = self.lease(s)
+        receipt = self.send(s, old, 'original')
+        original = self.script.sent[-1][0]
+        self.call('post_session_lease_release', {'lease_id': old['X-Anpai-Lease'],
+                                                'generation': int(old['X-Anpai-Fence'])}, id=s['id'])
+        self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, old, key=key, id=s['id'])
+        self.assertEqual(self.state(s, receipt), 'running')
+        self.assertEqual(self.script.interrupted, [])
+        original.finish('succeeded')
+        new = self.lease(s, holder='terminal')
+        following = self.send(s, new, 'another client')
+        self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, new, key=key, id=s['id'])
+        self.assertEqual(self.state(s, receipt), 'succeeded')
+        self.assertEqual(self.state(s, following), 'running')
+        self.assertEqual(self.script.interrupted, [])
+
+    def test_first_409_interrupt_can_retry_same_turn_with_replacement_lease(self):
+        s, key = self.session(), 'retry-rejected-interrupt'
+        old = self.lease(s)
+        receipt = self.send(s, old, 'original')
+        original = self.script.sent[-1][0]
+        self.call('post_session_lease_release', {'lease_id': old['X-Anpai-Lease'],
+                                                'generation': int(old['X-Anpai-Fence'])}, id=s['id'])
+        self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, old, key=key, id=s['id'])
+        new = self.lease(s)
+        self.assertEqual(self.call('post_sessions_id_interrupt', None, new, key=key, id=s['id'])[0], 201)
+        self.assertEqual(self.state(s, receipt), 'cancel_pending')
+        self.assertEqual([(t.id, t.handle) for t in self.script.interrupted],
+                         [(original.id, (new['X-Anpai-Lease'], int(new['X-Anpai-Fence'])))])
+
+    def test_first_409_without_running_turn_cannot_target_future_turn(self):
+        s, key = self.session(), 'idle-interrupt'
+        fence = self.lease(s)
+        self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, fence, key=key, id=s['id'])
+        following = self.send(s, fence, 'future')
+        self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, fence, key=key, id=s['id'])
+        self.assertEqual(self.state(s, following), 'running')
+        self.assertEqual(self.script.interrupted, [])
+
     def test_cached_pending_interrupt_is_not_dispatched_twice(self):
         s, key = self.session(), 'pending-interrupt'
         fence = self.lease(s)

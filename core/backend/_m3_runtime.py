@@ -163,9 +163,10 @@ class M3Runtime:
                 store.route_event(event_id, 'list', links=[{'bot_id': bot_id}], processing={
                     'stage': 'routed', 'status': 'limited', 'reason': '未配置分诊，已放入列表'})
                 return
-            if route == 'wake' and not self.work.verified(bot):
+            reason = self.work.restriction(bot) if route == 'wake' else None
+            if reason:
                 store.route_event(event_id, 'list', links=[{'bot_id': bot_id}], processing={
-                    'stage': 'routed', 'status': 'limited', 'reason': '外部会话隔离未就绪，已放入列表'})
+                    'stage': 'routed', 'status': 'limited', 'reason': reason})
                 return
             await self.intake.process(event_id, matched[0])
         else:

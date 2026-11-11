@@ -1,5 +1,7 @@
 # M3 默认验收记录：Q 第 17 条接真入口复验
 
+> R 第 3 轮完整复验：16 PASS / 2 FAIL / 2 SKIP；15 已通过，13、14 仍为既有 thread 入口缺失。以下 Q 记录是历史结果，R 复验见文末。
+
 产品基线：最新 main `e3a4367`，含 #69（`a649105`）。分支 `test/m3-q-accept-17`。
 
 20 条：15 PASS / 3 FAIL / 2 SKIP。退出码 1，无驱动异常。17 已通过；13、14、15 仍因既有产品缺失入口 FAIL。
@@ -122,3 +124,37 @@ M3: 15 PASS / 3 FAIL / 2 SKIP
 ```
 
 覆盖范围与夹具见 [SCOPE.md](SCOPE.md)，剩余产品缺失及两个已关闭缺陷见 [FINDINGS.md](FINDINGS.md)。历史独立评审及未补覆盖见 [REVIEW-R2.md](REVIEW-R2.md)。结构化原始输出见 [DEFAULT-RESULTS.json](DEFAULT-RESULTS.json)。
+
+## R 第 15 条复验（2026-11-11）
+
+第 3 轮按主会话裁定，只检查启动时本机能读到的托管策略。离线夹具只重定向策略文件路径、替换 Claude 子进程，仍执行生产策略文件读取与解析：没有文件时真实连接器会启动；加入含 hooks 的托管文件后拒绝启动并返回原因；删掉文件后再次启动。验收保留 argv、环境、空目录、伪指令、影子动作和 HTTP/WS 档位断言，以及 ACP、Codex、Grok 真实实例在初次路由、队列和恢复三条路径上的拒绝断言。CLI 为登录仍使用本机账号 HOME；启动后远程下发或刷新的策略不在检查范围内；CLI 的认证缓存与日志是否写盘未实测。
+
+第 3 轮 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --point 15 --output /tmp/r3-policy-15.json`：1 PASS / 0 FAIL / 0 SKIP，32.612 秒，退出码 0。
+
+第 3 轮完整复验 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /private/tmp/anpai-r3-final-m3.json`：16 PASS / 2 FAIL / 2 SKIP，退出码 1。逐条结果：
+
+```text
+01 PASS   02 PASS   03 PASS   04 PASS   05 PASS
+06 PASS   07 PASS   08 PASS   09 PASS   10 PASS
+11 PASS   12 PASS   13 FAIL   14 FAIL   15 PASS
+16 PASS   17 PASS   18 PASS   19 SKIP   20 SKIP
+```
+
+13、14 仍缺同一 thread 续轮和第九跳入口。12 的窗口环节及 19、20 留待 owner 试用。
+
+第 2 轮历史说明：第 15 条的 Claude 离线夹具显式提供已知空托管策略，验证启动参数及影子结果；真实 CLI 因远端策略可能在启动后更新而被拒绝。ACP、Codex、Grok 的真实连接器实例及离线进程夹具在初次路由、队列和恢复三条路径均受入口监视，不能以未注册连接器代替。
+
+第 2 轮 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /tmp/r2-m3.json`：16 PASS / 2 FAIL / 2 SKIP，退出码 1；01–12、15–18 PASS，13、14 为原有 thread 入口缺失，19、20 为窗口环节 SKIP。第 15 条为 `test_15_external_is_not_authority`，策略读取、动态变化和事件原因另由 `test_managed_policy.py`、`test_each_external_launch_rechecks_changed_managed_policy`、`test_managed_hooks_are_visible_in_list_without_start`、`test_queued_event_rechecks_managed_policy_before_connector_start`、`test_managed_policy_change_at_spawn_is_reported_on_event`、`test_delayed_spawn_refusal_updates_already_delivered_event` 覆盖。
+
+依据 owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不再要求 OS 强隔离证明。原判定把四个真实连接器全部拒绝、且测试 fake 不足以证明隔离，故 15 FAIL。新判定在不调用模型的前提下，以离线子进程截获生产 Claude 连接器的 argv、环境和新建空目录；检查只读工具白名单、限制用户自定义配置/钩子/MCP 的参数、没有绕过审批参数、没有额外工作目录、没有发送凭据，且 HTTP/WS 显示 `tool_policy`，不声称 `verified`。CLI 的管理员托管策略仍可能生效；其是否自动改写自身全局登录或配置未验证。伪指令不能修改 trust、配置或已有 Decision；影子草稿 `shadow=true, executed=false`，对外动作计数为 0。无确定白名单的其余连接器仍受限。
+
+`LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /tmp/r-m3.json`：394.491 秒，退出码 1；逐条：
+
+```text
+01 PASS   02 PASS   03 PASS   04 PASS   05 PASS
+06 PASS   07 PASS   08 PASS   09 PASS   10 PASS
+11 PASS   12 PASS   13 FAIL   14 FAIL   15 PASS
+16 PASS   17 PASS   18 PASS   19 SKIP   20 SKIP
+```
+
+13、14 的同一 thread 续轮、跨日及第九跳入口属另案，本轮未改。19、20 窗口步骤留待 owner。`ANPAI_LIANG_PATH=<固定量仓> bash scripts/checks/smoke.sh`：契约 180 项、其他测试 617 项（8 SKIP），`smoke: ok`，退出码 0。M2：13 PASS / 7 SKIP / 0 FAIL；M1 驱动：10 PASS。没有运行 `swift test`、App 窗口或真实模型。

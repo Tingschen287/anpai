@@ -27,7 +27,7 @@ BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-ho
 
 
 class CodexConnector:
-    external_isolation_verified = False
+    external_isolation = 'none'
     """One `codex exec --json` process per turn. The service owns leases and the ledger.
 
     The CLI assigns the thread id (`thread.started`); this adapter cannot pre-bind one.
@@ -392,8 +392,13 @@ class CodexConnector:
                 stream.close()
             with self.gate.lock:
                 turn.stopped = self._stopped(turn)
-                if failure or not turn.result_seen or not turn.stopped:
-                    self._unknown(turn, failure or "missing_result")
+                # A failure receipt can explain a normal nonzero exit. Signals
+                # and nonzero exits after success leave the execution unknown.
+                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
+                                    turn.state == "failed")
+                abnormal_exit = proc.returncode != 0 and not reported_failure
+                if failure or abnormal_exit or not turn.result_seen or not turn.stopped:
+                    self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_result"))
                 elif turn.state == "unknown":
                     turn.session.state = "unknown"
                 else:

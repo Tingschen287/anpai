@@ -40,7 +40,7 @@ class _Turn(Turn):
 
 
 class ACPConnector(ClaudeConnector):
-    external_isolation_verified = False
+    external_isolation = 'none'
     """Same Session/Turn interface as Claude, with fail-closed ACP permissions.
 
     Plan mode is NOT a read-only boundary (A3); native load exclusivity is only
@@ -320,12 +320,13 @@ class ACPConnector(ClaudeConnector):
                                     selector.unregister(proc.stdin)
                                 if receipt_at is not None:
                                     proc.stdin.close()
-                    if receipt_at is not None and now - receipt_at > .2 and not terminated:
+                    if (receipt_at is not None and now - receipt_at > .2 and
+                            not terminated and proc.poll() is None):
                         try:
                             os.killpg(proc.pid, signal.SIGTERM)
+                            terminated = True
                         except ProcessLookupError:
                             pass
-                        terminated = True
                     for key, _ in selector.select(.02):
                         stream = key.fileobj
                         if stream is proc.stdin:
@@ -384,8 +385,13 @@ class ACPConnector(ClaudeConnector):
             with self.gate.lock:
                 turn.stopped = self._stopped(turn)
                 self._usage(turn)
-                if proc.returncode == -signal.SIGKILL:
-                    failure = failure or "process_killed"
+                # ACP servers may stay alive after the receipt; our own SIGTERM
+                # is normal cleanup. A peer's abnormal exit is not a success.
+                own_termination = terminated and proc.returncode == -signal.SIGTERM
+                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
+                                    turn.state == "failed")
+                if proc.returncode != 0 and not own_termination and not reported_failure:
+                    failure = failure or "abnormal_exit"
                 if failure or not turn.result_seen or not turn.stopped:
                     self._emit(turn, "error", dict(code=failure or "missing_receipt", state="unknown"))
                     turn.state = turn.session.state = "unknown"
