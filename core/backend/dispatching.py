@@ -15,12 +15,61 @@ from .events import atomic, rows
 from .registry import validate
 from .redact import redact
 from .sessions import Turn, connector, dispatch, issue_identity, live, save_text, set_state
-from .tasks import active, identity, once
+from .tasks import active, header, identity, once
 
 INTERNAL = '@anpai-dispatch'
 TERMINAL = {'succeeded': 'done', 'failed': 'failed', 'interrupted': 'failed', 'unknown': 'unknown'}
 QUOTA = {'QUOTA', 'QUOTA_EXHAUSTED', 'RATE_LIMIT', 'RATE_LIMITED', 'OVERLOADED', 'NETWORK', 'STUCK'}
 EFFORTS = dict(zip(('low', 'medium', 'high', 'xhigh', 'max'), ('低', '中', '高', '更高', '最高')))
+REASONS = ('override_reason', 'effort_reason')
+
+
+def _authorize_reasons(backend, who, body):
+    """Trust is not a job role: only the window or a registered supervisor may override.
+
+    Use both the session's frozen bot version and its current definition. Promoting a
+    worker cannot promote an old session; demoting a supervisor revokes its privilege.
+    Task.owner_bot is routing/ownership metadata, not an override grant.
+    """
+    if not any(key in body for key in REASONS):
+        return
+    if (who.get('role') == 'window' and who.get('principal') == backend.local_principal
+            and backend.local_principal and who.get('session_id') is None and who.get('bot_id') is None):
+        return
+    sid, bot_id = who.get('session_id'), who.get('bot_id')
+    if who.get('role') == 'owner' and sid and bot_id and who.get('principal') == 'session:' + sid:
+        session = backend.store.get_session(sid)
+        if session['bot_id'] == bot_id and session['origin'] != 'event':
+            current = backend.store.get_bot(bot_id)
+            frozen = current['definition'] if session['bot_version'] == current['version'] else None
+            if frozen is None:
+                # get_bot(id, old_version) retains the hash, but returns the CURRENT
+                # definition. Only the trusted write receipt contains the old content.
+                receipts = rows(backend.store, "SELECT response FROM idempotency WHERE method IN ('POST','PUT') "
+                                "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
+                                bot_id, session['bot_version'])
+                frozen = json.loads(receipts[0]['response']) if receipts else None
+            definitions = [frozen, current['definition']]
+            if all(d and d.get('type') == 'supervisor' and d.get('trust') == 'owner' for d in definitions):
+                return
+    raise APIError(403, 'FORBIDDEN')
+
+
+def _audit_denial(backend, who, body, headers):
+    # Save independently of the rejected dispatch transaction; never save bearer/session
+    # tokens or raw reasons. This internal receipt is not a Run or a public stream event.
+    if who is None:
+        try:
+            token = header(headers, 'X-Anpai-Session')
+            who = backend.authenticate_session(token) if token else None
+        except APIError:
+            who = None
+    audit = {'code': 'FORBIDDEN', 'task_id': body['task_id'],
+             'executor': body['executor'],
+             'caller': {key: who.get(key) for key in ('principal', 'bot_id', 'session_id', 'role')} if who else None,
+             'reasons': {key: redact(body[key]) for key in REASONS if key in body}}
+    backend.store.execute_idempotent(INTERNAL, 'INTERNAL', '/dispatch/denied', uuid.uuid4().hex,
+                                     audit, lambda: (403, audit))
 
 
 def _policy_spec(spec, probe):
@@ -191,6 +240,7 @@ def _old_spec(store, bot, session):
 
 
 def _commit(backend, who, body, selected=None, fresh_session=False):
+    _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
     task = store.get_task(body['task_id'])
@@ -378,9 +428,12 @@ def _fallback(backend, old):
 
 def create(backend, params, query, body, headers):
     validate('RunInput', body)
-    who = identity(backend, headers, write=True)
+    who = None
     pending = []
     try:
+        who = identity(backend, headers, write=True)
+        with atomic(backend.store):
+            _authorize_reasons(backend, who, body)
         def commit():
             value = _commit(backend, who, body)
             pending.append(value)
@@ -388,6 +441,10 @@ def create(backend, params, query, body, headers):
         result = once(backend, who, 'POST', '/v1/runs', headers, body, commit)
     except PolicyError as exc:
         raise APIError(409, 'CONFLICT', redact(str(exc))) from None
+    except APIError as exc:
+        if exc.code == 'FORBIDDEN' and any(key in body for key in REASONS):
+            _audit_denial(backend, who, body, headers)
+        raise
     if pending:
         _activate(backend, pending[0])
     return result

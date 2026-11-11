@@ -181,7 +181,7 @@ HTTP 假服务实现补拉限页、排他游标与 epoch 失配；WS 使用同�
 
 Run 必填 session_id、bot_version、task_revision，store 校验 session 绑定同一 executor 和版本、task_revision 等于创建时任务 revision。新增 queued/running Run 即使之后失败，也使此前 Review 失效；Run 身份、插入顺序和已结束结果不可改、不可删除。结束意味着执行进程已退出或其写权限已撤销。queued/running/unknown 是未结状态；unknown 不自动重放，须查证并显式裁定 done/failed 后才可验收或完成。
 
-RunInput 可选 `override_reason`、`effort_reason`，沿用 dispatch 引擎的名称；旧请求仍合法，空串或全空白不算原因。理由：调用方附原因并留痕才能覆盖 owner 的 demote/disable 或调整思考程度；权限范围待 owner 确认。
+RunInput 可选 `override_reason`、`effort_reason`，沿用 dispatch 引擎的名称；旧请求仍合法，空串或全空白不算原因。owner 2026-11-11 定：只有 owner 本人（本机 window 主体）及主管 bot 的会话可附原因覆盖 owner 的 demote/disable 或调整思考程度并留痕；执行 bot、审查 bot、外部事件会话（origin=event / role external）、插件及其他持本机令牌但非窗口主体的调用方一律无权，带原因字段须以 FORBIDDEN 拒绝、留审计且不启动执行者、不创建 Run；原因不解除其他门禁。
 
 原因只解除 demote/disable，不解除租约、unknown、自验、模型/档位或额度门禁。服务将原因和命中规则的 id、owner 原话、发起 principal/bot 做凭据过滤后写入既有 `run.created` 账本事件；Run 的可选 `dispatch_context` 在单笔和历史查询中返回该记录，重启后仍可查。原因不进入执行提示或日志原文。
 

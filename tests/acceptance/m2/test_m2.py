@@ -170,6 +170,22 @@ class M2Acceptance(Case):
         self.assertIn('别派这个执行者', message)
         self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), [{'n': 0}])
         forced = {**body, 'override_reason': 'owner 明确覆盖'}
+        worker_token, lease = self.idle(session)
+        self.http('POST', f'/v1/sessions/{session["id"]}/lease/release',
+                  {key: lease[key] for key in ('lease_id', 'generation')}, 201)
+        starts = self.control('observe', session_id=session['id'])['connector_starts']
+        for reason in ('override_reason', 'effort_reason'):
+            refused = self.http('POST', '/v1/runs', {**body, reason: '执行 bot 无权覆盖'}, 403,
+                                {'X-Anpai-Session': worker_token})
+            self.assertEqual(refused['error']['code'], 'FORBIDDEN')
+            self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), [{'n': 0}])
+            self.assertEqual(self.control('observe', session_id=session['id'])['connector_starts'], starts)
+        audits = self.sql("SELECT response FROM idempotency WHERE method='INTERNAL' AND path='/dispatch/denied';")
+        self.assertEqual(len(audits), 2)
+        for row in audits:
+            audit = json.loads(row['response'])
+            self.assertEqual(audit['caller']['bot_id'], worker['id'])
+            self.assertEqual(audit['code'], 'FORBIDDEN')
         status, value = self.raw('POST', '/v1/runs', forced)
         if status == 400 and value['error']['code'] == 'INVALID_REQUEST':
             self.fail('未实现入口: 强派覆盖原因（RunInput 没有该字段，也没有别的契约入口）')
