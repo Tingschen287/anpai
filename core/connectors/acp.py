@@ -25,7 +25,9 @@ class _Turn(Turn):
     outgoing: deque = field(default_factory=deque)
     expected: tuple | None = None
     prompted: bool = False
-    cancel_sent: bool = False
+    prompt_sent: bool = False
+    cancel_queued: bool = False
+    cancel_bytes: int = 0
     cancel_handle: tuple | None = None
     agent: dict = field(default_factory=dict)
     actual_model: str | None = None
@@ -110,7 +112,7 @@ class ACPConnector(ClaudeConnector):
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             turn = session.turn
-            if not turn or turn.state not in ("running", "cancel_pending"):
+            if not turn or not turn.prompt_sent or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
             if turn.cancel_at is None:
                 turn.cancel_at = time.monotonic()
@@ -141,6 +143,9 @@ class ACPConnector(ClaudeConnector):
             context_used=turn.context[0], context_size=turn.context[1]))
 
     def _receipt(self, turn, result=None, error=None):
+        if turn.cancel_at is not None and not turn.cancel_bytes:
+            # The process finished before any cancellation byte was written.
+            self._cancel_refused(turn, "CONFLICT")
         result = result or {}
         usage = result.get("usage") or {}
         if not isinstance(usage, dict):
@@ -167,6 +172,14 @@ class ACPConnector(ClaudeConnector):
             payload.update(code="rpc_error", rpc_code=code if type(code) is int else None)
         turn.receipt_payload = payload
         turn.state, turn.result_seen = state, True
+
+    def _cancel_refused(self, turn, reason):
+        # No cancellation byte reached the peer: remove its queued frame and
+        # leave the original prompt running, so its own receipt can settle it.
+        turn.outgoing = deque(item for item in turn.outgoing if item[1] is None)
+        turn.cancel_at, turn.cancel_queued, turn.cancel_handle = None, False, None
+        turn.state = "running"
+        self._emit(turn, "error", dict(code="INTERRUPT_NOT_DISPATCHED", reason=reason))
 
     def _notification(self, turn, raw):
         method, params = raw["method"], raw.get("params", {})
@@ -281,12 +294,15 @@ class ACPConnector(ClaudeConnector):
                 while selector.get_map() or proc.poll() is None:
                     now = time.monotonic()
                     with self.gate.lock:
-                        if turn.cancel_at is not None and turn.prompted and not turn.cancel_sent and not turn.result_seen:
+                        if turn.cancel_at is not None and turn.prompted and not turn.cancel_queued and not turn.result_seen:
                             self._queue(turn, dict(method="session/cancel", params=dict(sessionId=turn.session.native_id)),
                                         handle=turn.cancel_handle)
-                            turn.cancel_sent = True
+                            turn.cancel_queued = True
                         if turn.result_seen and receipt_at is None:
                             receipt_at = now
+                        if (not turn.result_seen and turn.cancel_at is not None and
+                                now - turn.cancel_at > self.cancel_timeout and not turn.cancel_bytes):
+                            self._cancel_refused(turn, "CONFLICT")
                         if (now - started > self.turn_timeout or
                                 (not turn.result_seen and turn.cancel_at is not None and
                                  now - turn.cancel_at > self.cancel_timeout)):
@@ -313,9 +329,26 @@ class ACPConnector(ClaudeConnector):
                     for key, _ in selector.select(.02):
                         stream = key.fileobj
                         if stream is proc.stdin:
+                            if not turn.outgoing:
+                                continue  # A natural receipt discarded an unsent cancel.
                             data, handle, check_running = turn.outgoing[0]
-                            sent = self.gate.write(turn, stream.fileno(), data[:65536],
-                                                   handle=handle, check_running=check_running)
+
+                            def written(sent):
+                                if handle is not None:
+                                    turn.cancel_bytes += sent
+                                if check_running and sent == len(data):
+                                    turn.prompt_sent = True
+
+                            try:
+                                sent = self.gate.write(turn, stream.fileno(), data[:65536],
+                                                       handle=handle, check_running=check_running,
+                                                       on_write=written)
+                            except ConnectorError as error:
+                                if handle is None or turn.cancel_bytes:
+                                    raise
+                                with self.gate.lock:
+                                    self._cancel_refused(turn, "CONFLICT" if error.code == "LEASE_REVOKED" else error.code)
+                                continue
                             del data[:sent]
                             if not data:
                                 turn.outgoing.popleft()

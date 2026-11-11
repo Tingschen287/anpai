@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, Connector, ledger
-from core.backend.sessions import record_process
+from core.backend.sessions import InterruptNotDispatched, record_process
 
 ROOT = Path(__file__).resolve().parents[3]
 BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident',
@@ -283,6 +283,50 @@ class BackendTests(unittest.TestCase):
         self.assertNotEqual(following['turn']['id'], receipt['turn']['id'])
         self.assertEqual(self.call('get_v1_content_sha256', sha256=self.history(s)[1]['message']['body_ref']['sha256'])[1]['text'], 'partial\n')
 
+    def test_cached_refusal_retries_original_turn_once_with_same_key(self):
+        s, key = self.session(), 'same-interrupt'
+        old = self.lease(s)
+        receipt = self.send(s, old, 'long')
+        original = self.script.sent[-1][0]
+        with patch.object(self.script, 'interrupt', side_effect=InterruptNotDispatched('CONFLICT')):
+            first = self.call('post_sessions_id_interrupt', None, old, key=key, id=s['id'])
+        self.assertEqual(self.state(s, receipt), 'running')
+        self.call('post_session_lease_release', {'lease_id': old['X-Anpai-Lease'],
+                                                'generation': int(old['X-Anpai-Fence'])}, id=s['id'])
+        new = self.lease(s)
+        replay = self.call('post_sessions_id_interrupt', None, new, key=key, id=s['id'])
+        self.assertEqual(replay, first)
+        self.assertEqual(len(self.script.interrupted), 1)
+        self.assertEqual((self.script.interrupted[0].id, self.script.interrupted[0].handle),
+                         (original.id, (new['X-Anpai-Lease'], int(new['X-Anpai-Fence']))))
+        self.call('post_sessions_id_interrupt', None, new, key=key, id=s['id'])
+        self.assertEqual(len(self.script.interrupted), 1)
+        self.assertTrue(original.stopped('cancel_receipt', {'stopped': True}))
+        following = self.send(s, new, 'next')
+        self.call('post_sessions_id_interrupt', None, new, key=key, id=s['id'])
+        self.assertEqual(len(self.script.interrupted), 1)
+        self.assertEqual(self.state(s, following), 'running')
+
+    def test_cached_pending_interrupt_is_not_dispatched_twice(self):
+        s, key = self.session(), 'pending-interrupt'
+        fence = self.lease(s)
+        receipt = self.send(s, fence, 'long')
+
+        class Deferred:
+            def defer(self, function, *args):
+                self.pending = function, args
+                return True
+
+        deferred = self.backend.probe = Deferred()
+        first = self.call('post_sessions_id_interrupt', None, fence, key=key, id=s['id'])
+        self.assertEqual(self.call('post_sessions_id_interrupt', None, fence, key=key, id=s['id']), first)
+        self.assertEqual(self.script.interrupted, [])
+        self.backend.probe = None
+        function, args = deferred.pending
+        function(*args)
+        self.assertEqual(len(self.script.interrupted), 1)
+        self.assertEqual(self.state(s, receipt), 'cancel_pending')
+
     def test_expiry_after_enqueue_prevents_delayed_dispatch(self):
         clock = ['2030-01-01T00:00:00Z']
         with patch('core.store.sqlite._now', side_effect=lambda: clock[0]), \
@@ -320,7 +364,12 @@ class BackendTests(unittest.TestCase):
             function, args = deferred.pending
             function(*args)
             self.assertEqual(self.script.interrupted, [])
-            self.assertEqual(self.state(s, receipt), 'unknown')
+            self.assertEqual(self.state(s, receipt), 'running')
+            errors = [e['data']['payload'] for e in self.stream() if e['data'].get('kind') == 'error']
+            self.assertIn({'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': 'CONFLICT'}, errors)
+            self.script.sent[-1][0].finish('succeeded')
+            self.assertEqual(self.state(s, receipt), 'succeeded')
+            self.assertEqual(self.store.get_session(s['id'])['state'], 'idle')
 
     def test_synchronous_interrupt_callback_does_not_invert_turn_and_store_locks(self):
         s = self.session()

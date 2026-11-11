@@ -40,9 +40,18 @@ final class ConversationModel {
     private struct PendingStart {
         let body: AnpaiAPI.SessionInput, key: String
     }
+    private struct TurnKey: Hashable {
+        let sessionID: String, turnID: String
+    }
     private struct PendingInterrupt {
         let sessionID: String, turnID: String, key: String
+        var conflicts = 0
+        var baseline: AnpaiAPI.Cursor?
+        var mayHaveBeenDispatched = false
+        var ambiguousRetry = false
+        var turnKey: TurnKey { .init(sessionID: sessionID, turnID: turnID) }
     }
+    private struct InterruptFailure { let reason: String? }
     let client: APIClient
     let work: WorkModel
     let events: EventModel
@@ -83,7 +92,14 @@ final class ConversationModel {
     private var pendingAnswer: PendingAnswer?
     private var pendingResume: PendingResume?
     private var pendingStart: PendingStart?
-    private var pendingInterrupt: PendingInterrupt?
+    private var pendingInterrupts: [TurnKey: PendingInterrupt] = [:]
+    private var acceptedInterrupts: [TurnKey: PendingInterrupt] = [:]
+    private var interruptInFlight: Set<String> = []
+    private var deferredInterruptFailures: [String: InterruptFailure] = [:]
+    private var seenInterruptFailures: Set<String> = []
+    private var interruptCursors: [String: AnpaiAPI.Cursor] = [:]
+    private var interruptMessages: [TurnKey: String] = [:]
+    private var displayedInterruptMessage: TurnKey?
     private var polling: Set<String> = []
     private var historyGeneration = 0
     private var replayCursor: AnpaiAPI.Cursor?
@@ -106,7 +122,10 @@ final class ConversationModel {
     var retryAnswerAvailable: Bool { pendingAnswer != nil }
     var retryResumeAvailable: Bool { pendingResume != nil }
     var retryStartAvailable: Bool { pendingStart != nil }
-    var retryInterruptAvailable: Bool { pendingInterrupt != nil }
+    var retryInterruptAvailable: Bool {
+        guard let turn = activeTurn else { return false }
+        return pendingInterrupts[.init(sessionID: turn.sessionID, turnID: turn.id)] != nil
+    }
     var selectedSession: AnpaiAPI.Session? { sessions.first { $0.id == selectedSessionID } }
     var selectedBot: AnpaiAPI.Bot? { bots.first { $0.id == selectedBotID } }
     var canStartNewSession: Bool {
@@ -209,7 +228,11 @@ final class ConversationModel {
                 let i = turnIndex(event.turn_id, sessionID: event.session_id)
                 if event.kind == "tool_call" || event.kind == "tool_result" {
                     recordTool(event, seq: stream.seq, index: i)
-                } else if event.kind == "error" { work.recordReason(event) }
+                } else if event.kind == "error" {
+                    if event.payload["code"] == .string("INTERRUPT_NOT_DISPATCHED") {
+                        interruptNotDispatched(event, epoch: stream.epoch, seq: stream.seq)
+                    } else { work.recordReason(event) }
+                }
                 poll(event.session_id, event.turn_id)
             case .task(let task): work.update(task)
             case .run(let run): work.update(run)
@@ -272,6 +295,9 @@ final class ConversationModel {
     func selectSession(_ id: String?, load: Bool = true) {
         guard selectedSessionID != id else { return }
         selectedSessionID = id; history = []; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
+        if let turn = activeTurn, let saved = interruptMessages[.init(sessionID: turn.sessionID, turnID: turn.id)] {
+            message = saved; displayedInterruptMessage = .init(sessionID: turn.sessionID, turnID: turn.id)
+        } else if displayedInterruptMessage != nil { message = nil; displayedInterruptMessage = nil }
         if let id, load { Task { await loadHistory(id); await checkLease(id) } }
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
@@ -377,8 +403,9 @@ final class ConversationModel {
             guard leases[leaseOwner(id)]?.handle == handle else { return }
             acceptLease(view, for: id)
         } catch {
+            leases[leaseOwner(id)]?.uncertain = true
             if displaysLease(id) {
-                leases[leaseOwner(id)]?.uncertain = true; isReadOnly = false
+                isReadOnly = false
                 leaseStatus = "输入权查询失败 · 操作前重新申请"
             }
         }
@@ -463,42 +490,205 @@ final class ConversationModel {
         } catch { message = "发送结果未知 · 可重试原请求" }
     }
     func interrupt() async {
-        guard let id = selectedSessionID, let turn = activeTurn, turn.state == "running", !busy, pendingInterrupt == nil else { return }
+        guard let id = selectedSessionID, let turn = activeTurn, turn.state == "running", !busy else { return }
+        let turnKey = TurnKey(sessionID: id, turnID: turn.id)
+        guard pendingInterrupts[turnKey] == nil else { return }
         busy = true; defer { busy = false }
         do {
             _ = try await acquire(id)
-            pendingInterrupt = PendingInterrupt(sessionID: id, turnID: turn.id, key: UUID().uuidString)
+            guard turns.first(where: { $0.id == turn.id && $0.sessionID == id })?.state == "running" else { return }
+            let pending = PendingInterrupt(sessionID: id, turnID: turn.id, key: UUID().uuidString)
+            pendingInterrupts[turnKey] = pending; setInterruptMessage(pending, nil)
             applyTurnState(session: id, turn: turn.id, state: "cancel_pending")
-            await performInterrupt()
-        } catch { message = "打断失败 · " + (leaseStatus ?? "服务不可达") }
+            await performInterrupt(pending)
+        } catch { if selectedSessionID == id { message = "打断失败 · " + (leaseStatus ?? "服务不可达") } }
     }
     func retryInterrupt() async {
-        guard !busy else { return }
+        guard !busy, let turn = activeTurn,
+              let pending = pendingInterrupts[.init(sessionID: turn.sessionID, turnID: turn.id)] else { return }
         busy = true; defer { busy = false }
-        await performInterrupt()
+        await performInterrupt(pending)
     }
-    private func performInterrupt() async {
-        guard let pending = pendingInterrupt else { return }
+    private func performInterrupt(_ requested: PendingInterrupt) async {
+        guard var pending = pendingInterrupts[requested.turnKey], pending.key == requested.key else { return }
+        guard let turn = turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
+              ["running", "cancel_pending"].contains(turn.state) else {
+            forgetInterrupt(pending); return
+        }
         let handle: AnpaiAPI.LeaseHandle
         do { handle = try await acquire(pending.sessionID) }
-        catch { message = "打断失败 · " + (leaseStatus ?? "输入权重取失败"); return }
+        catch {
+            if pending.mayHaveBeenDispatched {
+                setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+                poll(pending.sessionID, pending.turnID)
+            } else {
+                forgetInterrupt(pending); restoreRunning(pending)
+                setInterruptMessage(pending, "打断失败 · " + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "输入权重取失败"))
+            }
+            return
+        }
+        guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
+        guard let current = turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
+              ["running", "cancel_pending"].contains(current.state) else {
+            forgetInterrupt(pending); return
+        }
+        if pending.baseline == nil {
+            do {
+                let snapshot = try await client.snapshot()
+                guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
+                pending.baseline = .init(epoch: snapshot.epoch, seq: snapshot.high_watermark)
+                pendingInterrupts[pending.turnKey] = pending
+            } catch {
+                if pendingInterrupts[pending.turnKey]?.key == pending.key {
+                    if pending.mayHaveBeenDispatched {
+                        setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+                        poll(pending.sessionID, pending.turnID)
+                    } else {
+                        forgetInterrupt(pending); restoreRunning(pending)
+                        setInterruptMessage(pending, "打断失败 · 无法核对事件状态")
+                    }
+                }
+                return
+            }
+        }
+        guard let current = turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
+              ["running", "cancel_pending"].contains(current.state) else {
+            forgetInterrupt(pending); return
+        }
+        let previouslyUncertain = pending.mayHaveBeenDispatched
+        pending.ambiguousRetry = pending.ambiguousRetry || previouslyUncertain
+        pending.mayHaveBeenDispatched = true
+        pendingInterrupts[pending.turnKey] = pending
+        applyTurnState(session: pending.sessionID, turn: pending.turnID, state: "cancel_pending")
+        interruptInFlight.insert(pending.key)
         do {
             let session = try await client.write(["v1", "sessions", pending.sessionID, "interrupt"], body: EmptyBody(), key: pending.key, lease: handle, as: AnpaiAPI.Session.self)
-            upsert(session)
-            pendingInterrupt = nil
-            applyTurnState(session: pending.sessionID, turn: pending.turnID, state: "cancel_pending")
-            message = nil; poll(pending.sessionID, pending.turnID)
-        } catch let error as APIClientError {
-            if rejected(error) {
-                pendingInterrupt = nil
-                await checkLease(pending.sessionID)
-                message = "打断失败 · " + (leaseStatus ?? "服务拒绝请求")
-                let i = turnIndex(pending.turnID, sessionID: pending.sessionID)
-                if turns[i].state == "cancel_pending" { turns[i].state = "running" }
+            interruptInFlight.remove(pending.key)
+            if let failure = takeDeferredFailure(pending) {
+                if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
+                return
             }
-            else { message = "打断结果未知 · 可重试原请求" }
+            guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
+            if !pending.ambiguousRetry { pendingInterrupts.removeValue(forKey: pending.turnKey) }
+            if let current = turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
+               ["running", "cancel_pending"].contains(current.state) {
+                acceptedInterrupts[pending.turnKey] = pending; upsert(session)
+                applyTurnState(session: pending.sessionID, turn: pending.turnID, state: "cancel_pending")
+                setInterruptMessage(pending, nil); poll(pending.sessionID, pending.turnID)
+            } else { forgetInterrupt(pending) }
+        } catch let error as APIClientError {
+            interruptInFlight.remove(pending.key)
+            if let failure = takeDeferredFailure(pending) {
+                if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
+            } else if previouslyUncertain && rejected(error) {
+                acceptedInterrupts[pending.turnKey] = pending
+                setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+            } else if case .remote(status: 409, code: "CONFLICT") = error {
+                if let retry = interruptFailed(pending, reason: "CONFLICT") { await recheckAndRetryInterrupt(retry) }
+            } else if rejected(error) { _ = interruptFailed(pending, reason: nil) }
+            else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "打断结果未知 · 可重试原请求") }
             poll(pending.sessionID, pending.turnID)
-        } catch { message = "打断结果未知 · 可重试原请求"; poll(pending.sessionID, pending.turnID) }
+        } catch {
+            interruptInFlight.remove(pending.key)
+            if let failure = takeDeferredFailure(pending) {
+                if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
+            } else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "打断结果未知 · 可重试原请求") }
+            poll(pending.sessionID, pending.turnID)
+        }
+    }
+    private func takeDeferredFailure(_ pending: PendingInterrupt) -> InterruptFailure? {
+        deferredInterruptFailures.removeValue(forKey: pending.key)
+    }
+    private func forgetInterrupt(_ pending: PendingInterrupt) {
+        if pendingInterrupts[pending.turnKey]?.key == pending.key { pendingInterrupts.removeValue(forKey: pending.turnKey) }
+        if acceptedInterrupts[pending.turnKey]?.key == pending.key { acceptedInterrupts.removeValue(forKey: pending.turnKey) }
+        interruptCursors.removeValue(forKey: pending.key)
+    }
+    private func setInterruptMessage(_ pending: PendingInterrupt, _ value: String?) {
+        interruptMessages[pending.turnKey] = value
+        if selectedSessionID == pending.sessionID {
+            message = value; displayedInterruptMessage = value == nil ? nil : pending.turnKey
+        }
+    }
+    private func restoreRunning(_ pending: PendingInterrupt) {
+        if let i = turns.firstIndex(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
+           turns[i].state == "cancel_pending" { turns[i].state = "running" }
+    }
+    private func interruptFailed(_ pending: PendingInterrupt, reason: String?) -> PendingInterrupt? {
+        forgetInterrupt(pending)
+        restoreRunning(pending)
+        guard turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID })?.state == "running" else { return nil }
+        if reason == "CONFLICT", pending.conflicts == 0 {
+            let retry = PendingInterrupt(sessionID: pending.sessionID, turnID: pending.turnID, key: pending.key, conflicts: 1)
+            pendingInterrupts[pending.turnKey] = retry
+            return retry
+        }
+        let status = displaysLease(pending.sessionID) ? leaseStatus : nil
+        setInterruptMessage(pending, "打断失败 · " + (status ?? (reason == "CONFLICT" ? "输入权或回合状态冲突" : "连接器未接收请求")))
+        return nil
+    }
+    private func interruptNotDispatched(_ event: AnpaiAPI.TurnEvent, epoch: String, seq: Int) {
+        guard seenInterruptFailures.insert(epoch + ":" + String(seq)).inserted else { return }
+        let key = TurnKey(sessionID: event.session_id, turnID: event.turn_id)
+        guard let pending = pendingInterrupts[key] ?? acceptedInterrupts[key] else { return }
+        guard let baseline = pending.baseline, epoch == baseline.epoch, seq > baseline.seq else { return }
+        // A rejection from an earlier lost response may arrive after a retry was
+        // dispatched. It is not evidence that the later attempt was undelivered.
+        if pending.ambiguousRetry {
+            setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+            poll(pending.sessionID, pending.turnID)
+            return
+        }
+        let reason: String?
+        if case .string(let value)? = event.payload["reason"] { reason = value } else { reason = nil }
+        restoreRunning(pending)
+        if interruptInFlight.contains(pending.key) {
+            deferredInterruptFailures[pending.key] = .init(reason: reason)
+        } else if let retry = interruptFailed(pending, reason: reason) {
+            Task { await recheckAndRetryInterrupt(retry) }
+        }
+    }
+    private func recoverInterruptFailure(_ pending: PendingInterrupt) async {
+        guard var cursor = interruptCursors[pending.key] ?? pending.baseline else { return }
+        do {
+            while acceptedInterrupts[pending.turnKey]?.key == pending.key {
+                let before = cursor.seq
+                let page = try await client.events(after: cursor, limit: 100)
+                guard acceptedInterrupts[pending.turnKey]?.key == pending.key else { return }
+                for item in page.items {
+                    guard item.epoch == cursor.epoch, item.seq == cursor.seq + 1 else { return }
+                    cursor.seq = item.seq
+                    if case .turn(let event) = item.payload, event.session_id == pending.sessionID,
+                       event.turn_id == pending.turnID, event.kind == "error",
+                       event.payload["code"] == .string("INTERRUPT_NOT_DISPATCHED") {
+                        interruptCursors[pending.key] = cursor
+                        interruptNotDispatched(event, epoch: item.epoch, seq: item.seq)
+                        return
+                    }
+                }
+                interruptCursors[pending.key] = cursor
+                guard let next = page.next_after else { return }
+                guard next == cursor.seq, next > before else { return }
+            }
+        } catch { /* No evidence: keep waiting for the stream or a later poll. */ }
+    }
+    private func recheckAndRetryInterrupt(_ pending: PendingInterrupt) async {
+        do {
+            let turn = try await client.get(["v1", "sessions", pending.sessionID, "turns", pending.turnID], as: AnpaiAPI.SessionTurn.self)
+            guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
+            applyTurnState(session: pending.sessionID, turn: pending.turnID, state: turn.state)
+            guard turn.state == "running" else {
+                forgetInterrupt(pending); setInterruptMessage(pending, nil); return
+            }
+            // Status is authenticated with the current session's fence; acquire never bypasses it.
+            await checkLease(pending.sessionID)
+            guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
+            await performInterrupt(pending)
+        } catch {
+            if pendingInterrupts[pending.turnKey]?.key == pending.key {
+                forgetInterrupt(pending); setInterruptMessage(pending, "打断失败 · 回合状态查询失败")
+            }
+        }
     }
     private struct EmptyBody: Encodable, Sendable {}
     func applyTurnState(session: String, turn: String, state: String) {
@@ -506,7 +696,7 @@ final class ConversationModel {
         let previous = turns[i].state
         if ["succeeded", "interrupted", "failed", "unknown"].contains(previous) { return }
         if previous == "cancel_pending" && state == "running" { return }
-        turns[i].state = previous == "cancel_pending" && state == "succeeded" ? "unknown" : state
+        turns[i].state = state
     }
     private func poll(_ session: String, _ turn: String) {
         let key = session + ":" + turn
@@ -517,11 +707,19 @@ final class ConversationModel {
                 do {
                     let value = try await client.get(["v1", "sessions", session, "turns", turn], as: AnpaiAPI.SessionTurn.self)
                     applyTurnState(session: session, turn: turn, state: value.state)
-                    if value.state != "running", pendingInterrupt?.sessionID == session, pendingInterrupt?.turnID == turn {
-                        pendingInterrupt = nil; message = nil
+                    let turnKey = TurnKey(sessionID: session, turnID: turn)
+                    if value.state == "running", let pending = acceptedInterrupts[turnKey] {
+                        await recoverInterruptFailure(pending)
                     }
-                    if !["running", "cancel_pending"].contains(value.state) { await loadHistory(session); return }
-                } catch { message = "回合状态未知" }
+                    if !["running", "cancel_pending"].contains(value.state), let pending = pendingInterrupts[turnKey],
+                       !interruptInFlight.contains(pending.key) {
+                        pendingInterrupts.removeValue(forKey: turnKey); setInterruptMessage(pending, nil)
+                    }
+                    if !["running", "cancel_pending"].contains(value.state) {
+                        if let accepted = acceptedInterrupts[turnKey] { forgetInterrupt(accepted) }
+                        await loadHistory(session); return
+                    }
+                } catch { if selectedSessionID == session { message = "回合状态未知" } }
                 try? await Task.sleep(for: .seconds(2))
             }
         }

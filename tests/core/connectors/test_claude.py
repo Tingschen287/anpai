@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -55,8 +56,10 @@ class ClaudeTests(unittest.TestCase):
 
     def ready(self, turn):
         event = turn.events.get(timeout=3)
+        while event["type"] != "session.output":
+            event = turn.events.get(timeout=3)
         self.assertEqual(event["type"], "session.output")
-        self.assertEqual(event["data"]["chunk"], "就绪")
+        self.assertIn(event["data"]["chunk"], ("就绪", "后台任务已开始。"))
 
     def test_03_utf8_offsets_snapshot_dedup_and_contract_events(self):
         turn = self.send()
@@ -178,6 +181,48 @@ class ClaudeTests(unittest.TestCase):
         for mode in ("snapshot", "blocks"):
             _, output = self.output(self.send(mode=mode))
             self.assertEqual("".join(e["chunk"] for e in output), "就绪中文\n第二行🙂", mode)
+
+    def test_first_result_is_provisional_while_cli_continues(self):
+        turn = self.send(mode="two_stage_final_error")
+        self.ready(turn)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.assertEqual(turn.state, 'running')
+        Path(self.tmp.name, 'continue-two-stage').touch()
+        events, output = self.output(turn)
+        self.assertEqual(turn.state, 'failed')
+        self.assertIn('中文', ''.join(e['chunk'] for e in output))
+        self.assertFalse(any(e['data']['late'] for e in events))
+
+    def test_first_result_cannot_be_used_as_interrupt_receipt(self):
+        turn = self.send(mode="two_stage_no_receipt")
+        self.ready(turn)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, 'unknown')
+
+    def test_sigkill_after_intermediate_result_is_unknown(self):
+        self._abnormal_after_intermediate_result('two_stage_kill', -9)
+
+    def test_exit_one_after_intermediate_result_is_unknown(self):
+        self._abnormal_after_intermediate_result('two_stage_exit1', 1)
+
+    def _abnormal_after_intermediate_result(self, mode, returncode):
+        turn = self.send(mode=mode)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        Path(self.tmp.name, 'continue-two-stage').touch()
+        self.output(turn)
+        self.assertEqual(turn.process.returncode, returncode)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
 
     def test_08_interrupt_error_receipt_exit_zero_and_late_events(self):
         turn = self.send(mode="cancel")

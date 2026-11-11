@@ -5,6 +5,7 @@ import selectors
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -23,8 +24,13 @@ if sys.stdin.read().strip():
 '''
 
 ACP_FAKE = r'''
-import json, sys
+import json, sys, threading, time
 from pathlib import Path
+def finish_when_requested():
+    while not Path('finish').exists():
+        time.sleep(.01)
+    print(json.dumps({'jsonrpc': '2.0', 'id': 4, 'result': {'stopReason': 'end_turn'}}), flush=True)
+    Path('finished').touch()
 for line in sys.stdin:
     req = json.loads(line)
     method = req.get('method')
@@ -36,9 +42,12 @@ for line in sys.stdin:
         result = {}
     elif method == 'session/prompt':
         Path('delivered').touch()
+        threading.Thread(target=finish_when_requested, daemon=True).start()
         continue
     elif method == 'session/cancel':
         Path('cancelled').touch()
+        if Path('accept-cancel').exists():
+            print(json.dumps({'jsonrpc': '2.0', 'id': 4, 'result': {'stopReason': 'cancelled'}}), flush=True)
         continue
     else:
         continue
@@ -55,6 +64,193 @@ if Path(path).read_text():
 
 
 class LeaseWriteTests(unittest.TestCase):
+    def wait_prompt(self, turn):
+        deadline = time.monotonic() + 5
+        while not turn.prompt_sent and time.monotonic() < deadline:
+            threading.Event().wait(.001)
+        self.assertTrue(turn.prompt_sent)
+
+    def test_acp_unsent_cancel_rejected_then_natural_result_succeeds(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            authority = {'generation': 1}
+
+            def status(_sid, *, lease_id, generation, principal):
+                return {'resource_id': 'r', 'can_write': lease_id == 'window'
+                        and generation == authority['generation'] and principal == 'owner'}
+
+            gate = LeaseGate(status)
+            cli = ACPConnector(gate, command=(sys.executable, '-u', '-c', ACP_FAKE),
+                               model='test-model', turn_timeout=5)
+            lease = dict(lease_id='window', generation=1, principal='owner')
+            session = cli.start('s', tmp, **lease)
+            selected, resume, ready = threading.Event(), threading.Event(), threading.Event()
+            write = gate.write
+
+            def pause(turn, fd, data, **kwargs):
+                if kwargs.get('check_running'):
+                    result = write(turn, fd, data, **kwargs)
+                    ready.set()
+                    return result
+                if kwargs.get('handle'):
+                    selected.set()
+                    if not resume.wait(5):
+                        raise TimeoutError('cancel boundary was not released')
+                return write(turn, fd, data, **kwargs)
+
+            with patch.object(gate, 'write', side_effect=pause):
+                turn = cli.send(session, 'turn', 'input', **lease)
+                try:
+                    self.assertTrue(ready.wait(5))
+                    self.wait_prompt(turn)
+                    cli.interrupt(session, **lease)
+                    self.assertTrue(selected.wait(5))
+                    authority['generation'] = 2
+                    Path(tmp, 'finish').touch()  # CLI completes before cancel can be sent.
+                finally:
+                    resume.set()
+                try:
+                    self.assertEqual(turn.wait(5), 'succeeded')
+                finally:
+                    if not turn.drained.is_set():
+                        cli._kill(turn)
+                        turn.wait(5)
+            errors = [e['data']['payload'] for e in turn.read(timeout=1)
+                      if e['data'].get('kind') == 'error']
+            self.assertIn({'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': 'CONFLICT'}, errors)
+            self.assertFalse(Path(tmp, 'cancelled').exists())
+
+    def test_acp_partial_cancel_then_fence_loss_remains_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            authority = {'generation': 1}
+
+            def status(_sid, *, lease_id, generation, principal):
+                return {'resource_id': 'r', 'can_write': lease_id == 'window'
+                        and generation == authority['generation'] and principal == 'owner'}
+
+            gate = LeaseGate(status)
+            cli = ACPConnector(gate, command=(sys.executable, '-u', '-c', ACP_FAKE),
+                               model='test-model', turn_timeout=5)
+            lease = dict(lease_id='window', generation=1, principal='owner')
+            session = cli.start('s', tmp, **lease)
+            ready, write = threading.Event(), gate.write
+
+            def partial(turn, fd, data, **kwargs):
+                if kwargs.get('check_running'):
+                    result = write(turn, fd, data, **kwargs)
+                    ready.set()
+                    return result
+                if kwargs.get('handle') and authority['generation'] == 1:
+                    result = write(turn, fd, data[:5], **kwargs)
+                    authority['generation'] = 2
+                    return result
+                return write(turn, fd, data, **kwargs)
+
+            with patch.object(gate, 'write', side_effect=partial):
+                turn = cli.send(session, 'turn', 'input', **lease)
+                try:
+                    self.assertTrue(ready.wait(5))
+                    self.wait_prompt(turn)
+                    cli.interrupt(session, **lease)
+                    self.assertEqual(turn.wait(5), 'unknown')
+                finally:
+                    if not turn.drained.is_set():
+                        cli._kill(turn)
+                        turn.wait(5)
+            self.assertFalse(Path(tmp, 'cancelled').exists())
+
+    def test_acp_unsent_cancel_can_retry_with_replacement_fence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            authority = {'generation': 1}
+
+            def status(_sid, *, lease_id, generation, principal):
+                return {'resource_id': 'r', 'can_write': lease_id == 'window'
+                        and generation == authority['generation'] and principal == 'owner'}
+
+            gate = LeaseGate(status)
+            cli = ACPConnector(gate, command=(sys.executable, '-u', '-c', ACP_FAKE),
+                               model='test-model', turn_timeout=5)
+            lease = dict(lease_id='window', generation=1, principal='owner')
+            session = cli.start('s', tmp, **lease)
+            selected, resume, write = threading.Event(), threading.Event(), gate.write
+
+            def pause(turn, fd, data, **kwargs):
+                if kwargs.get('handle') and not selected.is_set():
+                    selected.set()
+                    if not resume.wait(5):
+                        raise TimeoutError('cancel boundary was not released')
+                return write(turn, fd, data, **kwargs)
+
+            with patch.object(gate, 'write', side_effect=pause):
+                turn = cli.send(session, 'turn', 'input', **lease)
+                try:
+                    self.wait_prompt(turn)
+                    cli.interrupt(session, **lease)
+                    self.assertTrue(selected.wait(5))
+                    authority['generation'] = 2
+                    resume.set()
+                    deadline = time.monotonic() + 5
+                    while turn.cancel_at is not None and time.monotonic() < deadline:
+                        time.sleep(.001)
+                    self.assertIsNone(turn.cancel_at)
+                    self.assertEqual(turn.state, 'running')
+                    with self.assertRaises(ConnectorError):
+                        cli.interrupt(session, **lease)
+                    Path(tmp, 'accept-cancel').touch()
+                    cli.interrupt(session, **{**lease, 'generation': 2})
+                    self.assertEqual(turn.wait(5), 'interrupted')
+                finally:
+                    resume.set()
+                    if not turn.drained.is_set():
+                        cli._kill(turn)
+                        turn.wait(5)
+            self.assertTrue(Path(tmp, 'cancelled').exists())
+
+    def test_acp_natural_receipt_before_queued_cancel_is_not_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = LeaseGate(lambda _sid, **_kw: {'resource_id': 'r', 'can_write': True})
+            cli = ACPConnector(gate, command=(sys.executable, '-u', '-c', ACP_FAKE),
+                               model='test-model', turn_timeout=5)
+            lease = dict(lease_id='window', generation=1, principal='owner')
+            session = cli.start('s', tmp, **lease)
+            queue_cancel = cli._queue
+            selector_factory = selectors.DefaultSelector
+
+            class ReadFirst:
+                def __init__(self):
+                    self.inner = selector_factory()
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return self.inner.__exit__(*args)
+                def __getattr__(self, name):
+                    return getattr(self.inner, name)
+                def select(self, timeout):
+                    return sorted(self.inner.select(timeout), key=lambda pair: not (pair[1] & selectors.EVENT_READ))
+
+            def queue_after_result(turn, message, **kwargs):
+                if message.get('method') == 'session/cancel':
+                    Path(tmp, 'finish').touch()
+                    deadline = time.monotonic() + 5
+                    while not Path(tmp, 'finished').exists() and time.monotonic() < deadline:
+                        time.sleep(.001)
+                return queue_cancel(turn, message, **kwargs)
+
+            with patch.object(cli, '_queue', side_effect=queue_after_result), \
+                    patch('core.connectors.acp.selectors.DefaultSelector', ReadFirst):
+                turn = cli.send(session, 'turn', 'input', **lease)
+                try:
+                    self.wait_prompt(turn)
+                    cli.interrupt(session, **lease)
+                    self.assertEqual(turn.wait(5), 'succeeded')
+                finally:
+                    if not turn.drained.is_set():
+                        cli._kill(turn)
+                        turn.wait(5)
+            errors = [e['data']['payload'] for e in turn.read(timeout=1)
+                      if e['data'].get('kind') == 'error']
+            self.assertIn({'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': 'CONFLICT'}, errors)
+            self.assertFalse(Path(tmp, 'cancelled').exists())
+
     def test_expiry_before_stdin_write_must_prevent_delivery(self):
         selected, resume = threading.Event(), threading.Event()
         real_selector = selectors.DefaultSelector
@@ -197,16 +393,18 @@ class LeaseWriteTests(unittest.TestCase):
                 turn = cli.send(session, 'turn', 'input', **lease)
                 try:
                     self.assertTrue(ready.wait(5))
+                    self.wait_prompt(turn)
                     cli.interrupt(session, **lease)
                     self.assertTrue(selected.wait(5))
                     with gate.lock:
                         clock[0] = 30
                 finally:
                     resume.set()
-                self.assertEqual(turn.wait(5), 'unknown')
+                Path(tmp, 'finish').touch()
+                self.assertEqual(turn.wait(5), 'succeeded')
             errors = [e['data']['payload'].get('code') for e in turn.read(timeout=1)
                       if e['data'].get('kind') == 'error']
-            self.assertIn('LEASE_REVOKED', errors)
+            self.assertIn('INTERRUPT_NOT_DISPATCHED', errors)
             self.assertFalse(Path(tmp, 'cancelled').exists())
 
     def test_partial_input_is_checked_again_before_the_next_chunk(self):
@@ -279,3 +477,5 @@ class LeaseWriteTests(unittest.TestCase):
                     with self.assertRaises(ConnectorError):
                         cli.interrupt(session, **lease)
                 signal_process.assert_not_called()
+                self.assertIsNone(session.turn.cancel_at)
+                self.assertEqual(session.turn.state, 'running')
