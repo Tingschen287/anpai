@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from core.connectors import ClaudeConnector, ConnectorError, LeaseGate, Session
-from core.connectors.policy import account_home
+from core.connectors.policy import account_home, external_directory_identity
 
 
 class LeaseStatus:
@@ -103,6 +103,7 @@ class ClaudeTests(unittest.TestCase):
         self.cli.command = ('claude', '--dangerously-skip-permissions')
         self.cli.allowed_tools = ('Bash(anpai:*)',)
         self.session.external = True
+        self.session.external_dir_identity = external_directory_identity(self.session.workdir)
         self.session.fresh = True
         self.session.native_id = '12345678-1234-4234-8234-123456789abc'
         self.session.env = {'ANPAI_SESSION': 'service-secret', 'PATH': '/unsafe'}
@@ -144,6 +145,7 @@ class ClaudeTests(unittest.TestCase):
     def test_each_external_launch_rechecks_changed_managed_policy(self):
         from core.connectors import policy
         self.session.external, self.session.fresh = True, True
+        self.session.external_dir_identity = external_directory_identity(self.session.workdir)
         self.session.native_id = '12345678-1234-4234-8234-123456789abc'
         fake = Path(__file__).resolve().parents[3] / 'core/testing/external_cli.py'
         capture = self.tmp.name + '-policy-input.json'
@@ -160,8 +162,11 @@ class ClaudeTests(unittest.TestCase):
             first = self.cli.send(self.session, 'first', '{}', **self.lease())
             self.turns.append(first)
             self.output(first)
-            second = self.cli.start('s2', self.tmp.name, **self.lease())
+            second_dir = Path(self.tmp.name) / 'second'
+            second_dir.mkdir(mode=0o700)
+            second = self.cli.start('s2', str(second_dir), **self.lease())
             second.external, second.fresh = True, True
+            second.external_dir_identity = external_directory_identity(second.workdir)
             with self.assertRaises(ConnectorError) as error:
                 self.cli.send(second, 'second', '{}', **self.lease())
             self.assertEqual(error.exception.code, 'EXTERNAL_MANAGED_POLICY_REJECTED')

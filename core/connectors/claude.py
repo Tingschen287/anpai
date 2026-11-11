@@ -93,6 +93,7 @@ class Session:
     effort: str | None = None
     env: dict = field(default_factory=dict)  # service-issued variables for the CLI child
     external: bool = False
+    external_dir_identity: tuple[int, int] | None = None
 
 
 @dataclass
@@ -181,13 +182,7 @@ class ClaudeConnector:
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
-            if session.external:
-                allowed, reason = external_policy.external_policy_decision(session.workdir)
-                if not allowed:
-                    raise ConnectorError('EXTERNAL_MANAGED_POLICY_REJECTED', reason)
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
-            self.gate.turns[resource] = session.turn = turn
-            session.state = "busy"
             # Event launches never inherit a configurable wrapper or extra arguments.
             argv = [*(('claude',) if session.external else self.command),
                     "-p", "--input-format", "stream-json", "--output-format", "stream-json",
@@ -210,9 +205,21 @@ class ClaudeConnector:
                 argv += ["--session-id" if session.fresh else "--resume", session.native_id]
             env = ({"HOME": str(account_home()), "PATH": os.defpath}
                    if session.external else {**os.environ, **session.env})
+            cwd = session.workdir
+            if session.external:
+                allowed, reason = external_policy.external_policy_decision(cwd)
+                if not allowed:
+                    raise ConnectorError('EXTERNAL_MANAGED_POLICY_REJECTED', reason)
+                try:
+                    cwd = external_policy.verified_external_directory(cwd, session.external_dir_identity)
+                except (OSError, ValueError):
+                    raise ConnectorError('EXTERNAL_WORKDIR_CHANGED',
+                                         '隔离目录已改变或不为空，外部会话不启动') from None
+            self.gate.turns[resource] = session.turn = turn
+            session.state = "busy"
             # Prompts use stdin, never shell interpolation or process arguments.
             try:
-                turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
+                turn.process = subprocess.Popen(argv, cwd=cwd, env=env,
                                                 stdin=subprocess.PIPE,
                                                 stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE,

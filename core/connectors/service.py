@@ -11,7 +11,7 @@ from core.backend import Connector, ConnectorError as Refused
 from core.backend.sessions import record_process
 
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
-from .policy import account_home
+from .policy import account_home, verified_external_directory
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
@@ -41,6 +41,10 @@ class ClaudeCode(Connector):
                     or path.is_relative_to(account_home() / 'ai') or path == self.workspace
                     or not path.is_dir() or path.resolve() != path or any(path.iterdir())):
                 raise Refused('external workdir must be a new empty data directory')
+            try:
+                verified_external_directory(path, spec.get('_external_dir_identity'))
+            except (OSError, ValueError):
+                raise Refused('external workdir identity or permissions changed') from None
         else:
             path = (self.workspace / spec['workdir']).resolve()
             if not path.is_relative_to(self.workspace) or not path.is_dir():
@@ -48,7 +52,8 @@ class ClaudeCode(Connector):
         effort = executor.get('effort')
         self.sessions[spec['id']] = Session(spec['id'], str(path), resource, native, fresh=fresh,
                                             model=executor.get('model'),
-                                            effort=effort if effort in EFFORTS else None, external=external)
+                                            effort=effort if effort in EFFORTS else None, external=external,
+                                            external_dir_identity=spec.get('_external_dir_identity') if external else None)
         return native
 
     def start(self, session, executor):
@@ -81,7 +86,8 @@ class ClaudeCode(Connector):
             path = Path(session.workdir)
             if session.external and (path.parent.is_symlink() or path.is_symlink() or not path.is_dir()
                                      or path.resolve() != path or any(path.iterdir())):
-                return turn.finish('failed', {'code': 'EXTERNAL_WORKDIR_CHANGED'})
+                return turn.finish('failed', {'code': 'EXTERNAL_WORKDIR_CHANGED',
+                                              'reason': '隔离目录已改变或不为空，外部会话不启动'})
             if not turn.writable():
                 return self._never_started(turn)
             if session.resource_id is None:

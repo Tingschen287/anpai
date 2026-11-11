@@ -253,7 +253,9 @@ external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shad
 
 ## M3 事件与插件（向后兼容补充）
 
-Session 可选 `external_isolation` 为 `none`、`tool_policy` 或 `verified`，记录启动时的实际档位；旧 Session 可省略。`tool_policy` 供界面标注非强隔离。理由：owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不是强隔离。外部启动时逐次检查本机托管设置和远端策略缓存；损坏、无法读取、解析不确定、是符号链接或非普通文件，以及含钩子、辅助命令或隔离目录以外的可访问目录时，外部会话不启动；均不存在或确认内容安全时允许启动。真实 HOME 仍用于登录；检查只看启动时本机能读到的托管策略，启动后才远程下发或刷新的策略不在检查范围；CLI 自身认证缓存和日志是否写盘未实测。
+Session 可选 `external_isolation` 为 `none`、`tool_policy` 或 `verified`，记录启动时的实际档位；旧 Session 可省略。`tool_policy` 供界面标注非强隔离。理由：owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不是强隔离。外部启动时逐次检查本机托管设置和远端策略缓存；损坏、无法读取、解析不确定、是符号链接或非普通文件，以及含钩子、辅助命令或隔离目录以外的可访问目录时，外部会话不启动；均不存在或确认内容安全时允许启动。
+
+外部档用工具白名单和隔离目录降低外部文字诱导模型越权的风险，不是强隔离；不防能以本用户或管理员身份改本机文件的攻击者。检查只看启动时本机能读到的托管策略；读取后到进程启动前，策略或目录仍可能被替换，启动后下发或刷新的策略也不在检查范围。真实 HOME 仍用于登录；CLI 自身的认证缓存与日志是否写盘未实测。
 
 Event 可选 `processing`：`stage` 是 received、triaged、routed，`status` 是 pending、processing、failed、limited、recovered，`reason` 可选且须过滤秘密；阶段与处理状态分开记录，恢复不抹掉事件。可选 `links` 是关联数组，每项可以记录目标 `bot_id`、`session_id`、`message_id`、草稿 `action_id` 和 `decision_id`；Action 和 Decision 可选 `event_id` 提供反向关联。不存在关联时不编造 ID。理由：公开处理进度和去向，同时保留旧 Event 形状（设计 §7、§8）。
 

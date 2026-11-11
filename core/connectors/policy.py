@@ -121,14 +121,48 @@ def read_managed_settings():
     return read_managed_files(*locations)
 
 
+def _no_symlink_components(path):
+    """Check every existing component, including ancestors of a missing file."""
+    path = Path(path).absolute()
+    for component in reversed((path, *path.parents)):
+        try:
+            info = component.lstat()
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError('managed settings path contains a symlink')
+    return True
+
+
+def external_directory_identity(path):
+    """Check an empty private directory and return its filesystem identity."""
+    path = Path(path)
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or stat.S_IMODE(info.st_mode) != 0o700 or path.resolve(strict=True) != path):
+        raise ValueError('external directory is not a private real directory')
+    with os.scandir(path) as entries:
+        if next(entries, None) is not None:
+            raise ValueError('external directory is not empty')
+    return info.st_dev, info.st_ino
+
+
+def verified_external_directory(path, created_identity):
+    """Recheck the service-created directory immediately before launch."""
+    identity = external_directory_identity(path)
+    if not isinstance(created_identity, tuple) or identity != created_identity:
+        raise ValueError('external directory identity changed')
+    return str(path)
+
+
 def read_managed_files(base, remote_cache, plists=(), *, uncertain=False):
     """Read the file-based sources; errors remain distinguishable from absence."""
     documents = []
 
     def read(path, plist=False):
         try:
-            if path.is_symlink() or path.parent.is_symlink():
-                raise ValueError('managed settings symlink cannot be verified')
+            if not _no_symlink_components(path):
+                return
             flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
             descriptor = os.open(path, flags)
             with os.fdopen(descriptor, 'rb') as stream:
@@ -136,8 +170,7 @@ def read_managed_files(base, remote_cache, plists=(), *, uncertain=False):
                     raise ValueError('managed settings is not a regular file')
                 content = stream.read(1024 * 1024 + 1)
         except FileNotFoundError:
-            if path.is_symlink():
-                raise ValueError('dangling managed settings') from None
+            _no_symlink_components(path)
             return
         if len(content) > 1024 * 1024:
             raise ValueError('managed settings too large')
@@ -148,17 +181,12 @@ def read_managed_files(base, remote_cache, plists=(), *, uncertain=False):
         documents.append(value)
 
     try:
-        if base.is_symlink():
-            raise ValueError('managed settings directory is a symlink')
         read(base / 'managed-settings.json')
         dropins = base / 'managed-settings.d'
         try:
-            if dropins.is_symlink():
-                raise ValueError('managed settings directory is a symlink')
-            entries = sorted(dropins.iterdir())
+            entries = sorted(dropins.iterdir()) if _no_symlink_components(dropins) else []
         except FileNotFoundError:
-            if dropins.is_symlink():
-                raise ValueError('dangling managed settings directory') from None
+            _no_symlink_components(dropins)
             entries = []
         for path in entries:
             if not path.name.startswith('.') and path.name.endswith('.json'):

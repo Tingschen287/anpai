@@ -8,14 +8,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.connectors.policy import (ManagedSettings, check_managed_settings, external_policy_decision,
-                                    managed_settings_locations, read_managed_files, read_managed_settings)
+                                    external_directory_identity, managed_settings_locations,
+                                    read_managed_files, read_managed_settings, verified_external_directory)
 
 
 class ManagedPolicyTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.base = self.root / 'system'
         self.cache = self.root / 'remote-settings.json'
         self.workspace = self.root / 'external' / 'session'
@@ -142,6 +143,51 @@ class ManagedPolicyTests(unittest.TestCase):
         result = read_managed_files(self.base, self.cache)
         self.assertEqual(result.documents, ())
         self.assertTrue(result.uncertain)
+
+    def test_symlinked_ancestor_refuses_every_managed_source(self):
+        real = self.root / 'real'
+        real.mkdir()
+        alias = self.root / 'alias'
+        alias.symlink_to(real, target_is_directory=True)
+        system = real / 'system'
+        system.mkdir()
+        (system / 'managed-settings.json').write_text('{}')
+        (real / 'remote-settings.json').write_text('{}')
+        (real / 'managed.plist').write_bytes(plistlib.dumps({}))
+        for base, cache, plists in (
+                (alias / 'system', self.cache, ()),
+                (system, alias / 'remote-settings.json', ()),
+                (system, self.cache, (alias / 'managed.plist',)),
+                (alias / 'missing-system', self.cache, ())):
+            with self.subTest(base=base, cache=cache, plists=plists):
+                result = read_managed_files(base, cache, plists)
+                self.assertTrue(result.uncertain)
+                self.assertFalse(check_managed_settings(result, self.workspace)[0])
+
+    def test_external_directory_identity_requires_original_private_empty_directory(self):
+        directory = self.root.resolve() / 'isolated'
+        directory.mkdir(mode=0o700)
+        identity = external_directory_identity(directory)
+        self.assertEqual(verified_external_directory(directory, identity), str(directory))
+        (directory / 'unexpected').touch()
+        with self.assertRaises(ValueError):
+            verified_external_directory(directory, identity)
+        (directory / 'unexpected').unlink()
+        directory.chmod(0o755)
+        with self.assertRaises(ValueError):
+            verified_external_directory(directory, identity)
+        directory.chmod(0o700)
+        with patch('core.connectors.policy.os.getuid', return_value=directory.stat().st_uid + 1):
+            with self.assertRaises(ValueError):
+                verified_external_directory(directory, identity)
+        directory.rename(directory.with_name('original'))
+        directory.mkdir(mode=0o700)
+        with self.assertRaises(ValueError):
+            verified_external_directory(directory, identity)
+        directory.rmdir()
+        directory.symlink_to(directory.with_name('original'), target_is_directory=True)
+        with self.assertRaises(ValueError):
+            verified_external_directory(directory, identity)
 
     def test_dropins_and_remote_cache_are_read_and_never_merged_open(self):
         self.base.mkdir()

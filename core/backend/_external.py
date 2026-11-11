@@ -128,8 +128,8 @@ class ExternalTurn(Turn):
         super()._close(state)
 
     def finish(self, state, payload=None):
-        if payload and payload.get('code') == 'EXTERNAL_MANAGED_POLICY_REJECTED':
-            self.policy_refusal = payload.get('reason') or '无法确认托管策略，外部会话不启动'
+        if payload and payload.get('code') in ('EXTERNAL_MANAGED_POLICY_REJECTED', 'EXTERNAL_WORKDIR_CHANGED'):
+            self.policy_refusal = payload.get('reason') or '无法确认外部会话启动条件'
         if super().finish(state, payload):
             if self.policy_refusal:
                 self.backend.store.set_event_processing(self.event_id, {
@@ -237,6 +237,8 @@ class ExternalWork:
                 expires_at='9999-12-31T23:59:59Z')
             workspace.mkdir(mode=0o700)  # exclusive: a fresh, empty directory for each event
             try:
+                # Keep the identity observed immediately after the service creates it.
+                spec['_external_dir_identity'] = external_policy.external_directory_identity(workspace)
                 native = driver.start(spec, executor)
             except Exception:
                 workspace.rmdir()

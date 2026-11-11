@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from core.backend import ConnectorError
 from core.connectors.service import ClaudeCode
+from core.connectors.policy import external_directory_identity
 
 
 class ExternalBoundaryTests(unittest.TestCase):
@@ -21,8 +22,9 @@ class ExternalBoundaryTests(unittest.TestCase):
         (self.root / 'workspace').mkdir()
         self.sid = 'a' * 32
         self.workdir = self.root / 'external' / self.sid
-        self.workdir.mkdir(parents=True)
-        self.spec = {'id': self.sid, 'workdir': 'external/' + self.sid, 'origin': 'event'}
+        self.workdir.mkdir(mode=0o700, parents=True)
+        self.spec = {'id': self.sid, 'workdir': 'external/' + self.sid, 'origin': 'event',
+                     '_external_dir_identity': external_directory_identity(self.workdir)}
 
     def test_only_new_empty_data_directory_is_accepted(self):
         self.connector.start(self.spec, {})
@@ -46,7 +48,8 @@ class ExternalBoundaryTests(unittest.TestCase):
         (self.workdir / 'unexpected').write_text('x')
         turn = SimpleNamespace(session=self.spec, finish=Mock(), environment=Mock())
         self.connector.send(turn, 'external content')
-        turn.finish.assert_called_once_with('failed', {'code': 'EXTERNAL_WORKDIR_CHANGED'})
+        turn.finish.assert_called_once_with('failed', {'code': 'EXTERNAL_WORKDIR_CHANGED',
+                                                       'reason': '隔离目录已改变或不为空，外部会话不启动'})
 
     def test_event_session_cannot_be_resumed_in_either_direction(self):
         for old, new in ((self.spec, {'id': 'new', 'workdir': '.', 'origin': 'human'}),

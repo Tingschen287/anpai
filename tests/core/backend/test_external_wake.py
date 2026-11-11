@@ -198,6 +198,33 @@ class ExternalWakeTests(unittest.TestCase):
             self.assertIn('托管策略含钩子', event['processing']['reason'])
             spawn.assert_not_called()
 
+    def test_replaced_directory_after_service_check_is_refused_at_spawn(self):
+        from core.connectors import policy
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
+        outside = self.root.resolve() / 'outside'
+        outside.mkdir()
+        original_send = ClaudeConnector.send
+        swapped = []
+
+        def replace_after_check(connector, session, *args, **kwargs):
+            directory = Path(session.workdir)
+            self.assertEqual(policy.external_directory_identity(directory), session.external_dir_identity)
+            directory.rename(directory.with_name(directory.name + '-original'))
+            directory.symlink_to(outside, target_is_directory=True)
+            swapped.append(directory)
+            return original_send(connector, session, *args, **kwargs)
+
+        with patch.object(policy, 'read_managed_settings', return_value=policy.ManagedSettings()), \
+                patch.object(ClaudeConnector, 'send', autospec=True, side_effect=replace_after_check), \
+                patch('core.connectors.claude.subprocess.Popen') as spawn:
+            event_id = self.event('directory-replaced-after-check')
+            event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['processing']
+                                          ['status'] == 'limited' else None))
+            self.assertEqual(len(swapped), 1)
+            self.assertTrue(swapped[0].is_symlink())
+            self.assertIn('隔离目录已改变', event['processing']['reason'])
+            spawn.assert_not_called()
+
     def test_delayed_spawn_refusal_updates_already_delivered_event(self):
         from core.connectors import policy
         self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
