@@ -288,6 +288,10 @@ class Handler(BaseHTTPRequestHandler):
                 # Only a value the backend issued to a live session; it never adds window rights.
                 check = getattr(svc.backend, 'authenticate_session', None)
                 if is_ws or len(sessions) != 1 or check is None or check(sessions[0]) is None:
+                    if self.command == 'POST' and target.path == '/v1/limits/reset':
+                        runtime = getattr(svc.backend, 'm3', None)
+                        if runtime is not None:
+                            runtime.audit_limit_denial()  # never retain the untrusted credential
                     raise APIError(403, 'FORBIDDEN')
             operation, params = svc.route(self.command.lower(), target.path)
             query = parse_qs(target.query, keep_blank_values=True)

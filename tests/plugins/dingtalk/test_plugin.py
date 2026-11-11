@@ -19,7 +19,7 @@ SOURCE = ROOT / "plugins" / "dingtalk"
 
 
 def message(mid, text="hello", **extra):
-    value = dict(message_id=mid, sender_id="user-1", conversation_id="group-1",
+    value = dict(message_id=mid, sender_id="user-1", group_id="group-1", thread_id="thread-1",
                  conversation_type="group", message_type="text", text=text)
     value.update(extra)
     return value
@@ -106,11 +106,23 @@ class MappingTests(unittest.TestCase):
                 packet = peer.emit()
                 self.assertEqual(packet["params"], {
                     "source": "dingtalk", "sender_id": "staff-1", "dedupe_key": "stable-1",
-                    "raw_text": '{"conversation_id":"chat-1","conversation_type":"2",'
-                                '"created_at":1762732800000,"message_type":"text","text":"外部文字"}'})
+                    "raw_text": "外部文字", "group_id": "chat-1", "thread_id": "chat-1"})
             finally:
                 stderr = peer.close()
             self.assertNotIn("外部文字".encode(), stderr)
+
+    def test_source_context_is_bounded_and_optional(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("dingtalk_mapping", SOURCE / "mapping.py")
+        mapping = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mapping)
+        legacy = dict(message_id="legacy", sender_id="user-1", text="plain")
+        self.assertEqual(mapping.map_message(legacy)["raw_text"], "plain")
+        for value in ("", None, 1, "x" * 257):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                mapping.map_message(legacy | {"thread_id": value})
+        mapped = mapping.map_message(message("context"))
+        self.assertEqual((mapped["group_id"], mapped["thread_id"]), ("group-1", "thread-1"))
 
     def test_real_adapter_is_closed(self):
         result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=SOURCE,
@@ -207,7 +219,7 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.plugin = install(self.tmp.name)
         self.input = self.plugin / "synthetic.ndjson"
-        write_lines(self.input, [message("m1", "one"), message("m2", "two", conversation_id="chat-2")])
+        write_lines(self.input, [message("m1", "one"), message("m2", "two", thread_id="chat-2")])
         self.received = asyncio.Queue()
         async def emit(pid, params, auth):
             self.received.put_nowait((pid, params, auth))
@@ -228,7 +240,9 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([x[1]["dedupe_key"] for x in (first, second)], ["m1", "m2"])
         self.assertEqual(first[0], "dingtalk")
         self.assertEqual(first[2].trust, "external")
-        self.assertEqual(json.loads(second[1]["raw_text"])["conversation_id"], "chat-2")
+        self.assertEqual(second[1]["thread_id"], "chat-2")
+        self.assertEqual(second[1]["group_id"], "group-1")
+        self.assertEqual(second[1]["raw_text"], "two")
         cursor = self.plugin / "data" / "cursor.json"
         async with asyncio.timeout(2):
             while not cursor.exists() or json.loads(cursor.read_text())["offset"] != self.input.stat().st_size:

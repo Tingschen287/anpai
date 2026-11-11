@@ -25,12 +25,12 @@ class ServiceIntake(Intake):
     WAIT_LIMIT = '等待额度熔断处理'
     QUEUE_REASONS = ('QUEUED', WAIT_USAGE, WAIT_UNKNOWN, WAIT_LIMIT)
 
-    def mark_queue(self, bot_id, reason):
+    def mark_queue(self, bot_id, reason, status='pending'):
         for event in self._events(bot_id):
             state = event.get('processing', {})
             if (event['route'] == 'wake' and state.get('status') == 'pending'
                     and state.get('reason') in self.QUEUE_REASONS and state['reason'] != reason):
-                self._state(event['id'], 'routed', 'pending', reason)
+                self._state(event['id'], 'routed', status, reason)
 
     async def drain(self, bot_id):
         if self.work.unrecorded():
@@ -40,7 +40,7 @@ class ServiceIntake(Intake):
             self.mark_queue(bot_id, self.WAIT_UNKNOWN)
             return
         if self.work.runtime.quota.status()['tripped']:
-            self.mark_queue(bot_id, self.WAIT_LIMIT)
+            self.mark_queue(bot_id, self.WAIT_LIMIT, 'limited')
             return
         self.mark_queue(bot_id, 'QUEUED')
         try:
@@ -71,9 +71,10 @@ class EventStore:
         if plan != {'event_id': event_id, 'bot': links[0]['bot_id']}:
             raise ValueError('untrusted admission plan')
         event = self.get_event(event_id)
+        thread, started = self.event_thread(event_id)
         return self.runtime.quota.admit_event_route(event_id, charge_id, route,
-            bot=plan['bot'], thread='event-' + event_id, thread_started_at=timestamp(event['received_at']),
-            amounts={'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 0, 'hops': 0},
+            bot=plan['bot'], thread=thread, thread_started_at=timestamp(started),
+            amounts={'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1},
             links=links, processing=processing)
 
 
@@ -284,9 +285,10 @@ class ExternalWork:
                 tokens = [counts.get('input_tokens'), counts.get('output_tokens')]
                 total = sum(tokens) if turn['state'] != 'unknown' and all(type(n) is int and n >= 0 for n in tokens) else None
                 completed = None if turn['state'] == 'unknown' else 1
+                thread, started = store.event_thread(event_id)
                 self.runtime.quota.commit_usage(event_id, turn_id, bot=bot_id, source=event['source'],
-                    thread='event-' + event_id, thread_started_at=timestamp(event['received_at']), snapshot=snapshot,
-                    amounts={'tokens': total, 'runs': completed, 'wakeups': 0, 'turns': completed, 'hops': 0})
+                    thread=thread, thread_started_at=timestamp(started), snapshot=snapshot,
+                    amounts={'tokens': total, 'runs': completed, 'wakeups': 0, 'turns': 0, 'hops': 0})
         except Exception:
             store.set_event_processing(event_id, {'stage': 'routed', 'status': 'failed', 'reason': 'USAGE_UNRECORDED'})
             return  # do not start further automatic work with an unaccounted turn

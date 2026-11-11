@@ -25,3 +25,14 @@ HTTP 需要 bearer，Host 必须等于监听地址，Origin 如有提供必须�
 验收慢消费者时，可将订阅连接的 `SO_RCVBUF` 设为 1024、暂停读取，再持续产生大事件至服务发送阻塞超过 1 秒；恢复读取后应依次读到完整的帧和 4408。服务等待慢客户端读取完关闭帧；客户端一直不读时，服务关闭会中断等待。`tests/core/api/test_stream_transport.py` 用同步信号验证该过程。
 
 后续真实业务后端负责调用者授权、写入字段校验、人类证明、幂等及乐观并发，并在存储事务内提交对象和事件。fixture 后端仅在测试中使用，不代表人类身份或真实业务实现。打包时须包含 OpenAPI 文件，或显式传入 `spec_path`。
+
+## 自动额度启动配置
+
+服务在启动时读取 `<data-dir>/limits.json`（JSON，与 `--m3-config` 相同风格）。
+示例：`{"timezone":"UTC","limits":{"bot":{"tokens":1000,"runs":10},"source":{"wakeups":10},"thread":{"turns":8,"hops":8},"global":{"tokens":1000,"runs":10,"wakeups":10}}}`。
+省略的上限为 0；缺文件禁止自动唤醒。损坏文件拒绝启动并打印 `invalid limits.json`，不输出内容。
+改文件后重启生效，保留已经扣记的用量与熔断。生产额度以此文件为准，`--m3-config` 继续提供来源授权与密钥过滤。
+thread 由受信来源插件给出的 `(source, group_id, thread_id)` 精确归并，缺 thread_id 仍按事件独立计算。
+每次自动准入预扣一轮与一跳，跳数最多 8，完成用量不重复扣。对话桶不跨日重置。
+熔断不会跨日或重启自动解除。owner 本机 window 可用带幂等键的 `POST /v1/limits/reset`，正文 `{scope,key}`，
+解除指定身份的所有额度桶；未结清用量或在途轮次时拒绝，解除前用量、操作者和时间留在账本。

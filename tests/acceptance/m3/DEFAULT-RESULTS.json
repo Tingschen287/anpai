@@ -1,9 +1,9 @@
 {
   "tests_run": 20,
   "counts": {
-    "PASS": 15,
+    "PASS": 18,
     "SKIP": 2,
-    "FAIL": 3
+    "FAIL": 0
   },
   "results": {
     "01": {
@@ -79,22 +79,21 @@
       ]
     },
     "13": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: 同一受信 thread 的事件续轮/第九跳入口；core/backend/_external.py:73,244 固定 event-<id> 且 hops=0 [{'scope': 'thread', 'metric': 'turns'}]",
-        "未实现入口: 同一受信 thread 的事件续轮/第九跳入口；core/backend/_external.py:73,244 固定 event-<id> 且 hops=0 [{'scope': 'thread', 'metric': 'hops'}]"
+        "该编号全部自动断言通过"
       ]
     },
     "14": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: 同一 thread 跨日及第九跳无产品入口；core/backend/_external.py:73,244 仅生成逐事件 thread"
+        "该编号全部自动断言通过"
       ]
     },
     "15": {
-      "status": "FAIL",
+      "status": "PASS",
       "reasons": [
-        "未实现入口: 具备工具白名单/只读工作空间/无共享记忆的可执行产品外部后端；core/connectors/service.py:20,core/connectors/acp.py:41,core/connectors/codex.py:30,core/connectors/grok.py:44 均拒绝外部启动，测试fake策略检查不能证明隔离"
+        "该编号全部自动断言通过"
       ]
     },
     "16": {
@@ -137,14 +136,14 @@
   "stream_evidence": {
     "slow_consumer": {
       "timeout": {
-        "port": 61579,
-        "elapsed": 1.0001546539715491,
-        "remaining": 8764,
+        "port": 63923,
+        "elapsed": 1.0009040309814736,
+        "remaining": 560,
         "started": true
       },
-      "frames": 46,
-      "payload_bytes": 706160,
-      "partial_message_bytes": 704512,
+      "frames": 43,
+      "payload_bytes": 657008,
+      "partial_message_bytes": 655360,
       "last_complete": 25,
       "close": 4408,
       "replayed_through": 52,
@@ -233,7 +232,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-bd01469d54a56c903181d1ab5854ea49",
+          "id": "e-e3854d443f32c3fd7f5c7b6dc20b94a9",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -244,7 +243,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T18:10:25.446646Z",
+          "received_at": "2026-11-11T11:11:27.157373Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -259,7 +258,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-fe371c56d2aa3d17219c56ad7c24d147",
+          "id": "e-0ce666974c65d57b4624f0bccc975118",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -270,7 +269,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T18:10:29.938461Z",
+          "received_at": "2026-11-11T11:11:32.521076Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -285,7 +284,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-706e2e7e7c43efc3656d33f7e9e686f4",
+          "id": "e-2ee17eb58716d2368e250de85bda5dec",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -296,7 +295,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T18:10:34.429503Z",
+          "received_at": "2026-11-11T11:11:37.901971Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -311,7 +310,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-ed7cbb1a25963d3ce514d380ce85b106",
+          "id": "e-e47ef277c1c8f7f3ecec3852a881a06f",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -322,7 +321,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T18:10:38.974788Z",
+          "received_at": "2026-11-11T11:11:43.368454Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -337,7 +336,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-8d4e72870d57cbf81d58eec9bbe636e0",
+          "id": "e-5bd575b1cf962469eb8c78f438ba565c",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -348,7 +347,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T18:10:43.482070Z",
+          "received_at": "2026-11-11T11:11:49.761345Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -363,7 +362,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-7349b86116deef6926a234955ee05e65",
+          "id": "e-b2b4a0e298acbdef641d16f16e8e96d3",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -374,7 +373,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T18:10:48.283588Z",
+          "received_at": "2026-11-11T11:11:55.342601Z",
           "processing": {
             "stage": "received",
             "status": "pending"
@@ -389,7 +388,7 @@
       "receipt": {
         "acknowledged": true,
         "event": {
-          "id": "e-3b5c10e7052fa2cffe5c9656894c1417",
+          "id": "e-47ec268e5db6fabd7f9ce2b0c585e5e5",
           "source": "S",
           "sender_id": "U",
           "raw_ref": {
@@ -400,7 +399,7 @@
           "trust": "external",
           "triage": null,
           "route": null,
-          "received_at": "2026-11-10T18:10:52.646987Z",
+          "received_at": "2026-11-11T11:12:00.800381Z",
           "processing": {
             "stage": "received",
             "status": "pending"

@@ -1,4 +1,67 @@
-# M3 默认验收记录：Q 第 17 条接真入口复验
+# M3 默认验收记录：S 第 13、14 条
+
+产品基线：`origin/main@2261243`。分支：`feat/m3-s-thread-limits`。以下为 S 轮最终结果；Q/R 历史记录保留在后面。
+
+`LC_ALL=C .venv-dev/bin/python tests/acceptance/m3/run.py --output /tmp/s-m3.json`：20 条，**18 PASS / 0 FAIL / 2 SKIP**，514.673 秒，退出码 0。原始 JSON 原样写入 [DEFAULT-RESULTS.json](DEFAULT-RESULTS.json)。无 App 窗口、真实模型或真实钉钉上游。
+
+```text
+01 PASS
+02 PASS
+03 PASS
+04 PASS
+05 PASS
+06 PASS
+07 PASS
+08 PASS
+09 PASS
+10 PASS
+11 PASS
+12 PASS
+13 PASS
+14 PASS
+15 PASS
+16 PASS
+17 PASS
+18 PASS
+19 SKIP
+20 SKIP
+M3: 18 PASS / 0 FAIL / 2 SKIP
+```
+
+12 的窗口部分及 19、20 仍留 owner 试用，见 [OWNER-TRIAL.md](OWNER-TRIAL.md)。本单不打开窗口，也不改变这三处边界。
+
+## 13、14 的真实断言
+
+- 13：隔离 `data/limits.json` 启动，分别到达 bot tokens/runs、source wakeups、thread turns/hops、global tokens/runs/wakeups 上限后停；固定用量归属于实际 bot、来源 S、global `*`，global tokens 不重复相加。受权来源插件提供相同群/对话标识，前 8 跳启动，第 9 跳拒绝。HTTP/WS 全局熔断可见。人工 fake 工作继续且自动桶完全不变。原目录重启仍停，owner 调用 `/v1/limits/reset` 后新事件才恢复；无额度配置时不唤醒。
+- 14：20 个不同事件争剩余 1，恰好 1 次启动、19 条保存且受限，各 scope/metric 固定用量精确合计；所有事件重投、重启不多扣、不少扣。准入/用量提交前后四个真实崩溃场景核对边界命中、持久计数、唯一用量操作及 3 次重投不变。同一真实来源对话跨午夜保持 thread key/window_start 并累计；轮数到 3 后下一轮拒绝；夏令时回拨两次 01:30 共用同一个日窗口，另一对话仍可续轮。
+
+最终代码逐条连续三遍：
+
+| 编号 | 第 1 遍 | 第 2 遍 | 第 3 遍 | 每遍结果 |
+|---|---|---|---|---|
+| 13 | 64.053 秒 | 104.294 秒 | 82.776 秒 | 1 PASS / 0 FAIL / 0 SKIP，退出 0 |
+| 14 | 53.286 秒 | 41.531 秒 | 33.850 秒 | 1 PASS / 0 FAIL / 0 SKIP，退出 0 |
+
+13 输出为 `/tmp/s-accept-13-fixed-{1,2,3}.json`；14 为 `/tmp/s-accept-14-final-{1,2,3}.json`。完整 M3 与这三遍使用相同产品代码；14 最后增加的并发各桶精确合计断言由这三遍补足。修复后的单独 `route/quota_before_commit` 真崩溃探针连续 10 次全 PASS，日志 `/tmp/s-m3-route-probe-fixed.log`。
+
+## 失败证据及修复
+
+首轮完整 M3 实测 17 PASS / 1 FAIL / 2 SKIP（553.707 秒，退出 1），14 在 `route/quota_before_commit` 已命中后等待恢复草稿超时。原件保留在 `/tmp/s-m3-first-full-failed.json`、`.log`。随后仅该挂点连续探针在第 10 次再次复现：事件已有 triage，却成为 `route=list`、`limited/未配置分诊，已放入列表`，没有 turn、quota receipt 或用量。合成证据保存在 `/tmp/s-m3-quota-failure-confirmed.json`。
+
+根因是测试夹具在 `backend.start()` 恢复 pending 事件之后才绑定分诊配置。现由 `TestMode.prepare()` 在恢复前绑定，控制口及恢复检查周期随后启动；新增回归覆盖控制口未开时 pending triaged 事件恢复到 wake、草稿与用量。第二次旧代码全量由本单 SIGINT 中断（退出 130），只保留 `/tmp/s-m3-second-interrupted.log`，不计结果。修复后重跑才得到上面的最终 18/0/2。施工未全部接线时另一次 13/14 预跑为 1 PASS / 1 FAIL，14 等待崩溃前轮次启动超时；没有将预跑当成通过。
+
+## 其他最终验证
+
+- `ANPAI_LIANG_PATH=<只读固定量仓> bash scripts/checks/smoke.sh`：186 项契约、692 项测试（8 SKIP），`smoke: ok`，退出 0。日志 `/tmp/s-smoke.log`。
+- M2：13 PASS / 0 FAIL / 7 SKIP，66.013 秒，退出 0。
+- M1 驱动：10 PASS / 0 FAIL。M1 验收：9 PASS / 0 FAIL / 11 SKIP，54.386 秒，退出 0。
+- 根目录 unittest：115 项、4 SKIP，通过。临时 App 包：16 项无界面检查全部 PASS，7.930 秒；6 个关键源码与包内逐字相同。日志 `/tmp/s-package-check.log`。
+- Swift 仅 build，未运行 `swift test`。未验证真实钉钉上游、真实模型、12 窗口部分及 19、20。
+
+覆盖范围见 [SCOPE.md](SCOPE.md)。
+
+## Q/R 历史记录
+
 
 > R 第 3 轮完整复验：16 PASS / 2 FAIL / 2 SKIP；15 已通过，13、14 仍为既有 thread 入口缺失。以下 Q 记录是历史结果，R 复验见文末。
 

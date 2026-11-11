@@ -97,6 +97,51 @@ class M3StoreTests(unittest.TestCase):
         self.reopen()
         self.assertEqual(self.store.get_event(results[0]["id"])["raw_ref"], self.ref)
 
+    def test_source_context_is_opaque_durable_and_part_of_dedupe(self):
+        def event(e, group="g", source="ding", **extra):
+            return self.store.record_event(e, source, "sender", self.ref, e, "external",
+                                           group_id=group, thread_id="t", **extra)
+        first = event("first", received_at="2026-11-10T23:59:00Z")
+        later = event("later", received_at="2026-11-11T00:01:00Z")
+        thread = self.store.event_thread("first")
+        self.assertEqual(self.store.event_thread("later"), thread)
+        self.assertEqual(thread[1], first["received_at"])
+        self.assertEqual(later["group_id"], "g")
+        self.assertNotEqual(self.store.event_thread(event("group", group="other")["id"])[0], thread[0])
+        self.assertNotEqual(self.store.event_thread(event("source", source="other")["id"])[0], thread[0])
+        with self.assertRaises(StoreError):
+            event("first", group="changed")
+        with self.assertRaises(StoreError):
+            event("long", group="x" * 257)
+        self.event("plain", "plain")
+        self.assertNotIn("thread_id", self.store.get_event("plain"))
+        self.assertEqual(self.store.event_thread("plain")[0], "event-plain")
+        self.reopen()
+        self.assertEqual(self.store.event_thread("later"), thread)
+
+    def test_reset_is_durable_audited_and_blocks_unknown_usage(self):
+        self.event()
+        charge = {"scope": "global", "key": "*", "metric": "wakeups", "period": "day", "timezone": "UTC",
+                  "window_start": "2026-11-10T00:00:00Z", "maximum": 0, "amount": 1}
+        self.assertFalse(self.store.commit_event_quota("e", "trip", [charge])["accepted"])
+        self.store.configure_limits({("global", "wakeups"): 2})
+        self.assertTrue(self.store.list_limits()[0]["tripped"])
+        audit = self.store.reset_limits("global", "*", {"wakeups": 2}, "owner")
+        self.assertEqual(audit["principal"], "owner")
+        self.assertTrue(audit["before"][0]["tripped"])
+        self.assertEqual(audit["limits"][0]["maximum"], 2)
+        self.reopen()
+        saved = self.store._conn.execute("SELECT response FROM idempotency WHERE principal='@anpai-limits'").fetchone()
+        self.assertEqual(json.loads(saved["response"]), audit)
+        with self.assertRaises(StoreError):
+            self.store.reset_limits("global", "*", {"wakeups": 2}, "owner")
+        self.store.record_event_usage("e", "unknown", [{**charge, "amount": None}])
+        self.store.commit_event_quota("e", "trip-again", [{**charge, "maximum": 2, "amount": 3}])
+        with self.assertRaises(StoreError) as caught:
+            self.store.reset_limits("global", "*", {"wakeups": 2}, "owner")
+        self.assertEqual(caught.exception.code, "CONFLICT")
+        self.assertTrue(self.store.list_limits()[0]["tripped"])
+
     def test_event_and_stream_are_rolled_back_together(self):
         self.store._conn.execute("CREATE TRIGGER fail_stream BEFORE INSERT ON stream_events BEGIN SELECT RAISE(ABORT,'CONFLICT'); END")
         with self.assertRaises(StoreError):

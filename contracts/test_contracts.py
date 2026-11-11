@@ -109,6 +109,20 @@ class SchemaTests(unittest.TestCase):
                 with self.subTest(name=name, patch=patch), self.assertRaises(ValidationError):
                     validate(schema, bases[name] | patch)
 
+    def test_event_source_context_is_optional_and_bounded(self):
+        http = next(f for f in FIXTURES if f['path'] == '/v1/events' and f['method'] == 'post')['request']
+        plugin = next(f['params'] for f in read('plugin.fixtures.json')['positive'] if f.get('method') == 'event.emit')
+        rpc = Draft202012Validator(read('plugin-rpc.schema.json'))
+        for name, base in (('EventInput', http), ('PluginEventInput', plugin)):
+            schema = {'$ref': '#/components/schemas/' + name}
+            for patch in ({}, {'group_id': 'g', 'thread_id': 't'}, {'thread_id': 't' * 256}):
+                validate(schema, base | patch)
+                if name == 'PluginEventInput':
+                    rpc.validate({'jsonrpc': '2.0', 'id': 30, 'method': 'event.emit', 'params': base | patch})
+            for patch in ({'group_id': ''}, {'thread_id': None}, {'thread_id': 't' * 257}, {'group_id': 1}):
+                with self.subTest(name=name, patch=patch), self.assertRaises(ValidationError):
+                    validate(schema, base | patch)
+
     def test_event_snapshot_and_repeated_received_replace_by_identity(self):
         fixture = next(f for f in FIXTURES if f['path'] == '/v1/snapshot')['response']
         validate({'$ref': '#/components/schemas/Snapshot'}, fixture)

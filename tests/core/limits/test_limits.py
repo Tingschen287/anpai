@@ -9,7 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from core.limits import Quota
+from core.limits import Quota, load_config
 from core.store import Store, StoreError
 
 
@@ -41,6 +41,33 @@ class QuotaTests(unittest.TestCase):
     def admit(self, quota, event_id, *, at=None, usage=USAGE, automatic=True):
         return quota.admit_event_route(event_id, 'wake', 'wake', bot='bot', thread='thread',
             thread_started_at=NOW - timedelta(days=1), amounts=usage, at=at, automatic=automatic)
+
+    def test_startup_file_defaults_validation_and_restart(self):
+        path = self.db.parent / 'limits.json'
+        self.assertEqual(load_config(path), {})
+        for bad in ('{', '[]', '{"limits":null}', '{"limits":{"bot":{"runs":true}}}',
+                    '{"limits":{"bot":{"runs":-1}}}', '{"timezone":"not/a/zone"}',
+                    '{"limits":{"bot":{"runs":1,"runs":2}}}'):
+            path.write_text(bad)
+            with self.assertRaisesRegex(ValueError, 'invalid limits.json'):
+                load_config(path)
+        import json
+        from core.backend import Backend
+        path.write_text(json.dumps({'limits': LIMITS}))
+        backend = Backend(self.store, path.parent)
+        self.assertEqual(backend.quota.limits['source', 'wakeups'], 50)
+        path.write_text('{"limits":{"source":{"wakeups":3}}}')
+        self.assertEqual(backend.quota.limits['source', 'wakeups'], 50)
+        backend.close()
+        restarted = Backend(self.store, path.parent)
+        self.assertEqual(restarted.quota.limits['source', 'wakeups'], 3)
+        restarted.close()
+        path.write_text('broken-private-value')
+        result = subprocess.run([sys.executable, '-m', 'core.api', '--data-dir', str(path.parent)],
+                                capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid limits.json', result.stderr)
+        self.assertNotIn('broken-private-value', result.stderr)
 
     def test_default_configuration_stops_automatic_wakeup_but_not_human(self):
         self.event('auto')
@@ -207,7 +234,7 @@ class QuotaTests(unittest.TestCase):
         script = '''
 import os, sys
 from datetime import datetime, timezone, timedelta
-from core.limits import Quota
+from core.limits import Quota, load_config
 from core.store import Store
 now = datetime(2026, 3, 8, 6, 59, tzinfo=timezone.utc)
 limits = {'bot': {'tokens': 50, 'runs': 50}, 'source': {'wakeups': 50},
