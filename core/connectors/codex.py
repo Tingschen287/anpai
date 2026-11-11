@@ -127,12 +127,14 @@ class CodexConnector:
             if not turn or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
             if turn.cancel_at is None:
-                turn.cancel_at = time.monotonic()
-                turn.state = "cancel_pending"
                 try:
                     self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
                 except ProcessLookupError:
-                    pass  # Exit without turn.failed becomes unknown.
+                    raise ConnectorError("CONFLICT") from None
+                except OSError:
+                    raise ConnectorError("SIGNAL_FAILED") from None
+                turn.cancel_at = time.monotonic()
+                turn.state = "cancel_pending"
             return turn
 
     def resume(self, previous, session_id, *, lease_id, generation, principal,

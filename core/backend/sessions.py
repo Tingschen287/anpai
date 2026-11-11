@@ -34,6 +34,14 @@ class ConnectorError(Exception):
     """A connector refuses to start or resume; the request fails with 409."""
 
 
+class InterruptNotDispatched(Exception):
+    """The connector can prove that no interrupt reached the CLI."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class Connector:
     """Driver for one CLI, registered by executor cli: Backend(connectors={'claude-code': c}).
 
@@ -358,15 +366,24 @@ def dispatch(backend, turn, method, *args):
                 turn.finish('failed', {'code': 'NOT_STARTED'})
             return
         if method == 'interrupt':
-            with turn.lock, backend.store._lock:
-                status = backend.store.lease_status(turn.session['id'], lease_id=turn.handle[0],
-                                                    generation=turn.handle[1], principal=turn.principal)
-                pending = backend.store.get_turn(turn.id)['state'] == 'cancel_pending'
-                if pending and status['can_write']:
-                    connector(backend, turn.session['cli']).interrupt(turn, *args)
-                    return
-            if pending:
-                turn.finish('unknown', {'code': 'INTERRUPT_NOT_DISPATCHED'})
+            # The schema deliberately cannot change cancel_pending back to running.
+            # Commit that transition only if the connector actually accepts the signal.
+            # The turn lock also keeps natural completion from racing this decision.
+            with turn.lock:
+                try:
+                    with atomic(backend.store):
+                        if backend.store.get_turn(turn.id)['state'] != 'running':
+                            return
+                        status = backend.store.lease_status(turn.session['id'], lease_id=turn.handle[0],
+                                                            generation=turn.handle[1], principal=turn.principal)
+                        if not status['can_write']:
+                            raise InterruptNotDispatched('CONFLICT')
+                        backend.store.transition_turn(turn.id, 'cancel_pending')
+                        connector(backend, turn.session['cli']).interrupt(turn, *args)
+                except InterruptNotDispatched as exc:
+                    # Roll back the uncommitted transition, then record the failure on
+                    # the still-running turn without closing it or discarding output.
+                    turn._event('error', {'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': exc.reason})
             return
         getattr(connector(backend, turn.session['cli']), method)(turn, *args)
     except Exception:  # noqa: BLE001 - the outcome is unknowable, so it is never success
@@ -472,7 +489,7 @@ def get_turn(backend, params, query, body, headers):
 
 
 def interrupt(backend, params, query, body, headers):
-    """Accepting marks the running turn cancel_pending; only a receipt makes it interrupted."""
+    """A dispatched interrupt marks cancel_pending; only a receipt makes it interrupted."""
     store, sid, handle = backend.store, params['id'], lease_handle(headers)
     principal = caller(headers)
     target = {}
@@ -483,7 +500,6 @@ def interrupt(backend, params, query, body, headers):
         active = rows(store, "SELECT id FROM session_turns WHERE session_id=? AND state='running'", sid)
         if not active:
             raise APIError(409, 'CONFLICT')
-        store.transition_turn(active[0]['id'], 'cancel_pending')
         target['turn'] = live(backend).get(active[0]['id'])
         if target['turn'] is None:
             target['turn'] = Turn(backend, session, active[0]['id'], handle, principal=principal)

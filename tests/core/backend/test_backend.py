@@ -320,7 +320,12 @@ class BackendTests(unittest.TestCase):
             function, args = deferred.pending
             function(*args)
             self.assertEqual(self.script.interrupted, [])
-            self.assertEqual(self.state(s, receipt), 'unknown')
+            self.assertEqual(self.state(s, receipt), 'running')
+            errors = [e['data']['payload'] for e in self.stream() if e['data'].get('kind') == 'error']
+            self.assertIn({'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': 'CONFLICT'}, errors)
+            self.script.sent[-1][0].finish('succeeded')
+            self.assertEqual(self.state(s, receipt), 'succeeded')
+            self.assertEqual(self.store.get_session(s['id'])['state'], 'idle')
 
     def test_synchronous_interrupt_callback_does_not_invert_turn_and_store_locks(self):
         s = self.session()

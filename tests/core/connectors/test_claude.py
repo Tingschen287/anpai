@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import time
 import unittest
 
 from core.connectors import ClaudeConnector, ConnectorError, LeaseGate, Session
@@ -97,6 +98,31 @@ class ClaudeTests(unittest.TestCase):
         for mode in ("snapshot", "blocks"):
             _, output = self.output(self.send(mode=mode))
             self.assertEqual("".join(e["chunk"] for e in output), "就绪中文\n第二行🙂", mode)
+
+    def test_first_result_is_provisional_while_cli_continues(self):
+        turn = self.send(mode="two_stage_final_error")
+        self.ready(turn)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.assertEqual(turn.state, 'running')
+        Path(self.tmp.name, 'continue-two-stage').touch()
+        events, output = self.output(turn)
+        self.assertEqual(turn.state, 'failed')
+        self.assertIn('中文', ''.join(e['chunk'] for e in output))
+        self.assertFalse(any(e['data']['late'] for e in events))
+
+    def test_first_result_cannot_be_used_as_interrupt_receipt(self):
+        turn = self.send(mode="two_stage_no_receipt")
+        self.ready(turn)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, 'unknown')
 
     def test_08_interrupt_error_receipt_exit_zero_and_late_events(self):
         turn = self.send(mode="cancel")

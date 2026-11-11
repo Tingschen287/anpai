@@ -24,6 +24,12 @@ private func ref(_ char: String) -> [String: String] { ["path": "content/" + cha
 private func msg(_ id: String, from: String, to: String, body: String) -> [String: Any] {
     ["mid": id, "thread": "s1", "from": from, "to": to, "kind": "question", "body_ref": ref(body), "trust": "owner", "hop": 0]
 }
+private func interruptRejectedEvent(_ seq: Int, session: String = "s1") throws -> APIStream.Update {
+    let data: [String: Any] = ["session_id": session, "turn_id": "t1", "kind": "error", "late": false,
+                               "payload": ["code": "INTERRUPT_NOT_DISPATCHED", "reason": "CONFLICT"]]
+    return .event(try decoded(AnpaiAPI.StreamEvent.self,
+                              ["version": 1, "epoch": "e", "seq": seq, "type": "session.turn_event", "data": data]))
+}
 private actor ProofStub: HumanProofProviding {
     var calls: [String] = []
     var allowed: Bool
@@ -50,6 +56,15 @@ private actor ConversationTransport: APITransport {
     var rejectResume = false
     var dropStart = false
     var dropInterrupt = false
+    var interruptConflicts = 0
+    var expireOnInterruptConflict = false
+    var transferOnInterruptConflict = false
+    var holdInterruptResponse = false
+    var interruptResponse: CheckedContinuation<Void, Never>?
+    var snapshotWatermark = 0
+    var queueInterruptFailure = false
+    var interruptFailurePublished = false
+    var catchupHasGap = false
     var turnState = "succeeded"
     var historyWithTurns = false
     var newHistory = false
@@ -98,6 +113,14 @@ private actor ConversationTransport: APITransport {
     func denyResume() { rejectResume = true }
     func loseStart() { dropStart = true }
     func loseInterrupt() { dropInterrupt = true; turnState = "running" }
+    func keepRunning() { turnState = "running" }
+    func rejectInterrupts(_ count: Int, expireLease: Bool = false, transferLease: Bool = false) {
+        interruptConflicts = count; expireOnInterruptConflict = expireLease; transferOnInterruptConflict = transferLease
+    }
+    func holdNextInterruptResponse() { holdInterruptResponse = true }
+    func releaseInterruptResponse() { interruptResponse?.resume(); interruptResponse = nil }
+    func setSnapshotWatermark(_ value: Int) { snapshotWatermark = value }
+    func queueFailureForCatchup(gap: Bool = false) { queueInterruptFailure = true; catchupHasGap = gap }
     func retainLease() { ownLease = true }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -105,6 +128,12 @@ private actor ConversationTransport: APITransport {
         if let reply = try leaseReply(request) { return reply }
         let path = request.url!.path
         let post = request.httpMethod == "POST"
+        if post, path.hasSuffix("/interrupt"), interruptConflicts > 0 {
+            interruptConflicts -= 1
+            if expireOnInterruptConflict, let date = leaseTime { expires = date.addingTimeInterval(-1) }
+            if transferOnInterruptConflict, let date = leaseTime { generation += 1; expires = date.addingTimeInterval(30) }
+            throw APIClientError.remote(status: 409, code: "CONFLICT")
+        }
         if let date = leaseTime, post, path.hasSuffix("/interrupt") || path.hasSuffix("/messages") {
             guard holder == "window", expires > date,
                   request.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-\(generation)",
@@ -116,13 +145,25 @@ private actor ConversationTransport: APITransport {
         let lease: [String: Any] = ["session_id": "s1", "held": true, "holder": "window", "lease_id": "lease-1",
                                     "generation": 1, "expires_at": "2099-01-01T00:00:00Z", "can_write": true]
         switch (path, post) {
+        case ("/v1/snapshot", false):
+            object = ["epoch": "e", "high_watermark": snapshotWatermark,
+                      "objects": ["bots": [], "sessions": [], "tasks": [], "decisions": []]]
+        case ("/v1/stream/events", false):
+            let after = Int(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value ?? "0") ?? 0
+            let first = after == 0 && !catchupHasGap
+            let target = first ? "s2" : "s1", seq = first ? 1 : 2
+            let data: [String: Any] = ["session_id": target, "turn_id": "t1", "kind": "error", "late": false,
+                                       "payload": ["code": "INTERRUPT_NOT_DISPATCHED", "reason": "CONFLICT"]]
+            let event: [String: Any] = ["version": 1, "epoch": "e", "seq": seq, "type": "session.turn_event", "data": data]
+            object = ["items": interruptFailurePublished && after < 2 ? [event] : [],
+                      "next_after": interruptFailurePublished && first ? 1 as Any : NSNull()]
         case ("/v1/sessions", true):
             if dropStart { dropStart = false; throw URLError(.networkConnectionLost) }
             object = session("s2", state: "starting")
-        case ("/v1/sessions/s1/lease", false):
+        case ("/v1/sessions/s1/lease", false), ("/v1/sessions/s2/lease", false):
             object = ownLease ? lease : ["session_id": "s1", "held": false, "holder": NSNull(), "lease_id": NSNull(),
                       "generation": 0, "expires_at": NSNull(), "can_write": false] as [String: Any]
-        case ("/v1/sessions/s1/lease/acquire", true): object = lease
+        case ("/v1/sessions/s1/lease/acquire", true), ("/v1/sessions/s2/lease/acquire", true): object = lease
         case ("/v1/content", true): object = ref("a")
         case ("/v1/sessions/s1/messages", true), ("/v1/sessions/s2/messages", true):
             let input = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
@@ -137,10 +178,16 @@ private actor ConversationTransport: APITransport {
         case ("/v1/content/" + String(repeating: "b", count: 64), false): object = ["body_ref": ref("b"), "text": "回复🙂", "media_type": "text/plain"]
         case ("/v1/sessions/s1/turns/unresolved", false):
             object = ["id": "unresolved", "session_id": "s1", "state": "unknown", "started_at": "2026-11-09T00:00:00Z"]
-        case ("/v1/sessions/s1/turns/t1", false): object = ["id": "t1", "session_id": "s1", "state": turnState, "started_at": "2026-11-09T00:00:00Z"]
-        case ("/v1/sessions/s1/interrupt", true):
+        case ("/v1/sessions/s1/turns/t1", false), ("/v1/sessions/s2/turns/t1", false):
+            object = ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": turnState, "started_at": "2026-11-09T00:00:00Z"]
+        case ("/v1/sessions/s1/interrupt", true), ("/v1/sessions/s2/interrupt", true):
             if dropInterrupt { dropInterrupt = false; throw URLError(.networkConnectionLost) }
-            object = session(state: "busy")
+            if holdInterruptResponse {
+                holdInterruptResponse = false
+                await withCheckedContinuation { interruptResponse = $0 }
+            }
+            if queueInterruptFailure && !interruptFailurePublished { interruptFailurePublished = true; snapshotWatermark = 2 }
+            object = session(path.contains("/s2/") ? "s2" : "s1", state: "busy")
         case ("/v1/decisions/d1/answer", true):
             if dropAnswer { dropAnswer = false; throw URLError(.networkConnectionLost) }
             object = decision(state: "answered")
@@ -183,7 +230,7 @@ private actor ConversationTransport: APITransport {
         #expect(model.history.map(\.text) == ["中文🙂\n第一轮", "回复🙂"])
         #expect(model.history.map(\.outgoing) == [true, false])
     }
-    @Test func outputBelongsToItsTurnAndCancelCannotBecomeSuccess() throws {
+    @Test func outputBelongsToItsTurnAndServerCompletionIsAuthoritative() throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         func output(_ turn: String, _ offset: Int, _ chunk: String, _ late: Bool) throws -> APIStream.Update {
             let object: [String: Any] = ["version": 1, "epoch": "e", "seq": offset + 1, "type": "session.output",
@@ -200,9 +247,9 @@ private actor ConversationTransport: APITransport {
         model.applyTurnState(session: "s1", turn: "old", state: "running")
         #expect(model.turns.first { $0.id == "old" }?.state == "cancel_pending")
         model.applyTurnState(session: "s1", turn: "old", state: "succeeded")
-        #expect(model.turns.first { $0.id == "old" }?.state == "unknown")
+        #expect(model.turns.first { $0.id == "old" }?.state == "succeeded")
         model.applyTurnState(session: "s1", turn: "old", state: "succeeded")
-        #expect(model.turns.first { $0.id == "old" }?.state == "unknown")
+        #expect(model.turns.first { $0.id == "old" }?.state == "succeeded")
     }
     @Test func repeatedAnswersAreMatchedOnlyAfterTheirOwnInput() throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
@@ -300,6 +347,211 @@ private actor ConversationTransport: APITransport {
         try #require(writes.count == 2)
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.turns.first?.state == "cancel_pending")
+    }
+    @Test func resumedSessionRechecksAndReacquiresFenceAfterInterruptConflict() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup("unknown", clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date)
+        await transport.keepRunning()
+        await model.resume()
+        model.sessions[model.sessions.firstIndex { $0.id == "s2" }!].state = "idle"
+        model.draft = "后台任务"; await model.send()
+        await transport.rejectInterrupts(1, expireLease: true)
+        await model.interrupt()
+        let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
+        #expect(writes.map { $0.url!.path } == ["/v1/sessions/s2/interrupt", "/v1/sessions/s2/interrupt"])
+        #expect(writes.map { $0.value(forHTTPHeaderField: "X-Anpai-Fence") } == ["1", "2"])
+        #expect(writes.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Lease") != nil })
+        #expect(await transport.requests.contains { $0.url!.path == "/v1/sessions/s2/lease" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
+        #expect(model.currentTurns.first { $0.id == "t1" }?.state == "cancel_pending")
+    }
+    @Test func interruptConflictNeverBorrowsAnotherWindowsFence() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date); await transport.keepRunning()
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await transport.rejectInterrupts(1, transferLease: true)
+        await model.interrupt()
+        let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
+        #expect(writes.count == 1 && writes.first?.value(forHTTPHeaderField: "X-Anpai-Fence") == "1")
+        #expect(model.currentTurns.first?.state == "running")
+        #expect(model.message?.contains("其他窗口") == true && model.isReadOnly)
+    }
+    @Test func repeatedHTTPConflictStopsAutomaticRetryAndAllowsAnotherClick() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date); await transport.keepRunning()
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await transport.rejectInterrupts(2)
+        await model.interrupt()
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
+        #expect(model.currentTurns.first?.state == "running" && model.message?.contains("打断失败") == true)
+        await model.interrupt()
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
+    }
+    @Test func refusedDispatchAfterTextRechecksLeaseAndRetriesOnlyOnce() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date)
+        await transport.keepRunning()
+        model.turns = [.init(id: "t1", sessionID: "s1", chunks: [0: "后台任务已开始"])]
+        await model.interrupt()
+        model.apply(try interruptRejectedEvent(1))
+        for _ in 0..<1000 {
+            if await transport.requests.filter({ $0.url!.path.hasSuffix("/interrupt") }).count >= 2 { break }
+            await Task.yield()
+        }
+        let firstWrites = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
+        #expect(firstWrites.count == 2)
+        if firstWrites.count == 2 {
+            #expect(firstWrites[0].value(forHTTPHeaderField: "Idempotency-Key") != firstWrites[1].value(forHTTPHeaderField: "Idempotency-Key"))
+            #expect(firstWrites.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-1" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
+        }
+        #expect(await transport.requests.contains { $0.url!.path == "/v1/sessions/s1/lease" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
+        model.apply(try interruptRejectedEvent(2))
+        for _ in 0..<100 { await Task.yield() }
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
+        #expect(model.currentTurns.first?.state == "running")
+        #expect(model.message?.contains("打断失败") == true)
+        await model.interrupt()
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
+    }
+    @Test func pollRecoversPagedRejectionWhileStreamIsDisconnected() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.keepRunning(); await transport.queueFailureForCatchup()
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await model.interrupt()
+        for _ in 0..<1000 {
+            if await transport.requests.filter({ $0.url!.path.hasSuffix("/interrupt") }).count == 2 { break }
+            await Task.yield()
+        }
+        let requests = await transport.requests
+        let writes = requests.filter { $0.url!.path.hasSuffix("/interrupt") }
+        let pages = requests.filter { $0.url!.path == "/v1/stream/events" }
+        #expect(writes.count == 2)
+        if writes.count == 2 { #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") != writes[1].value(forHTTPHeaderField: "Idempotency-Key")) }
+        #expect(pages.count >= 2)
+        #expect(pages.contains { URLComponents(url: $0.url!, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "after" && $0.value == "1" }) == true })
+        #expect(writes.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-1" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
+    }
+    @Test func pollRunningWithoutRejectionEvidenceDoesNotRetry() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.keepRunning()
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await model.interrupt()
+        for _ in 0..<1000 {
+            if await transport.requests.contains(where: { $0.url!.path == "/v1/stream/events" }) { break }
+            await Task.yield()
+        }
+        #expect(await transport.requests.contains { $0.url!.path == "/v1/stream/events" })
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+    }
+    @Test func catchupGapDoesNotTriggerAnInterruptRetry() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.keepRunning(); await transport.queueFailureForCatchup(gap: true)
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await model.interrupt()
+        for _ in 0..<1000 {
+            if await transport.requests.contains(where: { $0.url!.path == "/v1/stream/events" }) { break }
+            await Task.yield()
+        }
+        #expect(await transport.requests.contains { $0.url!.path == "/v1/stream/events" })
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+    }
+    @Test func dispatchRejectionBeforeHTTPResponseAndReplayedEventRetryOnce() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.keepRunning(); await transport.holdNextInterruptResponse()
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        let task = Task { await model.interrupt() }
+        for _ in 0..<1000 {
+            if await transport.requests.contains(where: { $0.url!.path.hasSuffix("/interrupt") }) { break }
+            await Task.yield()
+        }
+        model.apply(try interruptRejectedEvent(11))
+        model.apply(try interruptRejectedEvent(11))
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
+        await transport.releaseInterruptResponse(); await task.value
+        for _ in 0..<1000 {
+            if await transport.requests.filter({ $0.url!.path.hasSuffix("/interrupt") }).count >= 2 { break }
+            await Task.yield()
+        }
+        model.apply(try interruptRejectedEvent(11))
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
+    }
+    @Test func oldDispatchEventFirstDeliveredAfterNewClickDoesNotRetry() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.keepRunning(); await transport.setSnapshotWatermark(10)
+        await transport.holdNextInterruptResponse()
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        let task = Task { await model.interrupt() }
+        for _ in 0..<1000 {
+            if await transport.requests.contains(where: { $0.url!.path.hasSuffix("/interrupt") }) { break }
+            await Task.yield()
+        }
+        model.apply(try interruptRejectedEvent(10))
+        await transport.releaseInterruptResponse(); await task.value
+        for _ in 0..<100 { await Task.yield() }
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+    }
+    @Test func switchingSessionsKeepsInterruptRejectionsWithTheirOwnTurn() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.keepRunning()
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2", state: "busy")))
+        model.turns = [.init(id: "t1", sessionID: "s1"), .init(id: "t1", sessionID: "s2")]
+        await model.interrupt()
+        model.selectSession("s2", load: false); await model.interrupt()
+        model.apply(try interruptRejectedEvent(31, session: "s1"))
+        for _ in 0..<1000 {
+            if await transport.requests.filter({ $0.url!.path == "/v1/sessions/s1/interrupt" }).count == 2 { break }
+            await Task.yield()
+        }
+        model.apply(try interruptRejectedEvent(32, session: "s1"))
+        for _ in 0..<1000 {
+            model.selectSession("s1", load: false)
+            let shown = model.message?.contains("打断失败") == true
+            model.selectSession("s2", load: false)
+            if shown { break }
+            await Task.yield()
+        }
+        #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s1/interrupt" }.count == 2)
+        #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s2/interrupt" }.count == 1)
+        #expect(model.turns.first { $0.sessionID == "s2" }?.state == "cancel_pending" && model.message == nil)
+        model.selectSession("s1", load: false)
+        #expect(model.turns.first { $0.sessionID == "s1" }?.state == "running")
+        #expect(model.message?.contains("打断失败") == true)
+        await model.interrupt()
+        #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s1/interrupt" }.count == 3)
+        #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s2/interrupt" }.count == 1)
+    }
+    @Test func rejectedInterruptRacingWithNaturalCompletionStaysSucceeded() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.keepRunning(); await transport.holdNextInterruptResponse()
+        model.turns = [.init(id: "t1", sessionID: "s1", chunks: [0: "正在后台运行"])]
+        let task = Task { await model.interrupt() }
+        for _ in 0..<1000 {
+            if await transport.requests.contains(where: { $0.url!.path.hasSuffix("/interrupt") }) { break }
+            await Task.yield()
+        }
+        model.apply(try interruptRejectedEvent(21))
+        model.applyTurnState(session: "s1", turn: "t1", state: "succeeded")
+        await transport.releaseInterruptResponse(); await task.value
+        for _ in 0..<100 { await Task.yield() }
+        #expect(model.currentTurns.first?.state == "succeeded")
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
     }
     @Test func renewsAtHalfTTLThenReacquiresExpiredFenceBeforeInterrupt() async throws {
         let clock = LeaseClock()

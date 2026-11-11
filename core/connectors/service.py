@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
-from core.backend.sessions import record_process
+from core.backend.sessions import InterruptNotDispatched, record_process
 
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 
@@ -85,15 +85,18 @@ class ClaudeCode(Connector):
         session = self.sessions.get(turn.session['id'])
         with self.claude.gate.lock:
             current = session.turn if session else None
-            # Not spawned yet: send() sees cancel_pending and never starts it. Drained: the
-            # pump reports the outcome.
-            if current is None or current.id != turn.id or current.drained.is_set():
+            # A turn not yet spawned can be stopped without touching a CLI.
+            if current is None or current.id != turn.id:
+                turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False})
                 return
+            # A drained process has already finished; let the pump report its result.
+            if current.drained.is_set():
+                raise InterruptNotDispatched('CONFLICT')
             try:
                 self.claude.interrupt(session, lease_id=turn.handle[0], generation=turn.handle[1],
                                       principal=turn.principal)
             except ConnectorError as exc:
-                turn.finish('unknown', {'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': exc.code})
+                raise InterruptNotDispatched(exc.code) from exc
 
     @staticmethod
     def _never_started(turn):

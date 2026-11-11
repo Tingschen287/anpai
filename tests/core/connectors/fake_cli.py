@@ -45,7 +45,7 @@ def cancel(signum, frame):
     text("回执前🙂")
     if mode == "cancel_success":
         result()
-    elif mode != "no_receipt":
+    elif mode not in ("no_receipt", "two_stage_no_receipt"):
         result(True)
         text("回执后")
         result()  # Cannot promote an interrupted turn back to success.
@@ -71,6 +71,13 @@ if mode == "missing_result":
     emit(dict(type="stream_event", event=dict(type="message_stop")))
     sys.exit(0)
 text("就绪")
+if mode in ("two_stage", "two_stage_no_receipt", "two_stage_final_error"):
+    # A CLI may finish an assistant response while a background task keeps the
+    # same process alive and later causes a second response.
+    result()
+    Path("two-stage-ready").touch()
+    while not Path("continue-two-stage").exists():
+        time.sleep(.01)
 if mode in ("cancel", "cancel_success", "no_receipt", "stall"):
     while True:
         time.sleep(.05)
@@ -92,4 +99,4 @@ else:
         dict(type="tool_use", id="tool-1", name="Bash", input={"command": "synthetic"})])))
 emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="tool-1",
                                                   content="<script>数据</script>", is_error=True)])))
-result(mode == "error")
+result(mode in ("error", "two_stage_final_error"))

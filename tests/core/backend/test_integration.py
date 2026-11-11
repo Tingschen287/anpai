@@ -225,6 +225,139 @@ class IntegrationTests(unittest.TestCase):
         reply = self.http('GET', f'/v1/sessions/{resumed["id"]}/messages')['items'][-1]
         self.assertEqual(reply['turn_id'], recalled['turn']['id'])
         self.assertIn('kept', self.http('GET', '/v1/content/' + reply['message']['body_ref']['sha256'])['text'])
+        # A lease carried across resume and renewed during a two-stage turn must
+        # still authorize an interrupt against the new session.
+        next_turn = self.send(resumed, fence, {'mode': 'two_stage'})
+        current = self.backend.connectors['claude-code'].sessions[resumed['id']].turn
+        for _ in range(200):
+            if current.result_seen:
+                break
+            time.sleep(.01)
+        self.assertTrue(current.result_seen)
+        self.http('POST', f'/v1/sessions/{resumed["id"]}/lease/renew', handle, 201)
+        self.http('POST', f'/v1/sessions/{resumed["id"]}/interrupt', None, 201, fence)
+        self.assertEqual(self.settle(resumed, next_turn), 'interrupted')
+
+    def test_interrupt_after_intermediate_result_uses_replacement_lease(self):
+        s, old = self.session()
+        receipt = self.send(s, old, {'mode': 'two_stage'})
+        adapter = self.backend.connectors['claude-code']
+        current = adapter.sessions[s['id']].turn
+        self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+        for _ in range(200):
+            if current.result_seen:
+                break
+            time.sleep(.01)
+        self.assertTrue(current.result_seen)
+        self.http('POST', f'/v1/sessions/{s["id"]}/lease/release',
+                  {'lease_id': old['X-Anpai-Lease'], 'generation': int(old['X-Anpai-Fence'])}, 201)
+        lease = self.http('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'}, 201)
+        new = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 409, old)
+        self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, new)
+        self.assertEqual(self.settle(s, receipt), 'interrupted')
+
+    def test_rejected_interrupt_keeps_running_then_cli_succeeds(self):
+        s, fence = self.session()
+        receipt = self.send(s, fence, {'mode': 'two_stage'})
+        adapter = self.backend.connectors['claude-code']
+        current = adapter.sessions[s['id']].turn
+        self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+        for _ in range(200):
+            if current.result_seen:
+                break
+            time.sleep(.01)
+        self.assertTrue(current.result_seen)
+        from core.connectors import ConnectorError
+        with patch.object(adapter.claude, 'interrupt', side_effect=ConnectorError('CONFLICT')):
+            self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+        state = self.http('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')
+        self.assertEqual(state['state'], 'running')
+        errors = [e['data']['payload'] for e in self.backend.events.page(0, 100)['items']
+                  if e['type'] == 'session.turn_event' and e['data']['kind'] == 'error']
+        self.assertIn({'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': 'CONFLICT'}, errors)
+        (self.root / 'ws/studio/continue-two-stage').touch()
+        self.assertEqual(self.settle(s, receipt), 'succeeded')
+        sessions = self.http('GET', '/v1/sessions')['items']
+        self.assertEqual(next(item for item in sessions if item['id'] == s['id'])['state'], 'idle')
+
+    def test_interrupt_with_expired_then_reacquired_lease_uses_new_generation(self):
+        clock = [datetime(2030, 1, 1, tzinfo=timezone.utc)]
+        formatted = lambda value: value.isoformat().replace('+00:00', 'Z')
+        with patch('core.store.sqlite._now', side_effect=lambda: formatted(clock[0])), \
+             patch('core.backend.sessions.now', side_effect=lambda seconds=0: formatted(clock[0] + timedelta(seconds=seconds))):
+            s, old = self.session()
+            receipt = self.send(s, old, {'mode': 'two_stage'})
+            adapter = self.backend.connectors['claude-code']
+            current = adapter.sessions[s['id']].turn
+            self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+            for _ in range(200):
+                if current.result_seen:
+                    break
+                time.sleep(.01)
+            self.assertTrue(current.result_seen)
+            clock[0] += timedelta(seconds=30)
+            lease = self.http('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'}, 201)
+            new = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+            self.assertEqual(lease['generation'], int(old['X-Anpai-Fence']) + 1)
+            self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 409, old)
+            self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, new)
+            self.assertEqual(self.settle(s, receipt), 'interrupted')
+
+    def test_interrupt_signal_recheck_failure_leaves_cli_and_turn_running(self):
+        s, fence = self.session()
+        receipt = self.send(s, fence, {'mode': 'two_stage'})
+        adapter = self.backend.connectors['claude-code']
+        current = adapter.sessions[s['id']].turn
+        self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+        for _ in range(200):
+            if current.result_seen:
+                break
+            time.sleep(.01)
+        self.assertTrue(current.result_seen)
+        gate, checks = adapter.claude.gate, []
+        status = gate.status
+
+        def revoke_at_signal(*args, **kwargs):
+            result = status(*args, **kwargs)
+            checks.append(result)
+            return {**result, 'can_write': False} if len(checks) == 2 else result
+
+        with patch.object(gate, 'status', side_effect=revoke_at_signal), patch('os.killpg') as signal_process:
+            self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+            signal_process.assert_not_called()
+        self.assertEqual(len(checks), 2)
+        self.assertIsNone(current.cancel_at)
+        self.assertEqual(current.state, 'running')
+        self.assertEqual(self.http('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')['state'], 'running')
+        (self.root / 'ws/studio/continue-two-stage').touch()
+        self.assertEqual(self.settle(s, receipt), 'succeeded')
+
+    def test_interrupt_after_process_drain_does_not_hide_natural_success(self):
+        s, fence = self.session()
+        adapter = self.backend.connectors['claude-code']
+        proceed, pump_started = threading.Event(), threading.Event()
+        original_pump = adapter._pump
+
+        def delayed_pump(*args):
+            pump_started.set()
+            if not proceed.wait(5):
+                raise TimeoutError('test did not release pump')
+            original_pump(*args)
+
+        try:
+            with patch.object(adapter, '_pump', side_effect=delayed_pump):
+                receipt = self.send(s, fence, {'mode': 'two_stage'})
+                current = adapter.sessions[s['id']].turn
+                self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+                self.assertTrue(pump_started.wait(5))
+                (self.root / 'ws/studio/continue-two-stage').touch()
+                self.assertTrue(current.drained.wait(5))
+                self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+                self.assertEqual(self.http('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')['state'], 'running')
+        finally:
+            proceed.set()
+        self.assertEqual(self.settle(s, receipt), 'succeeded')
 
 
 if __name__ == '__main__':
