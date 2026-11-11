@@ -20,8 +20,8 @@
 | 10 | 使用实际钉钉插件及 synthetic.ndjson/data/cursor.json。宿主真实持久化后杀插件，丢失确认；核对游标未推进、重连重投、断连补拉重叠、过滤去重和禁用。重启后测试控制重新装载同一可信来源授权，不修改输入/游标。静态核对核心依赖及插件 SQLite 导入；实际插件从导入前安装审计钩子，三次启动中 SQLite 连接/账本写入均为零。依赖规矩另由 smoke 检查。 |
 | 11 | 使用当前 Action shadow/executed 形状及 notify 参数；四类合成注册动作走通用/插件路径，核对 gate checks/Decision。测试 effect/shadow 伪字段、路径错配、未注册及 local 声明。正式动作前安装出口观测，逐包装边界自检计数 1 后清零；覆盖插件底层发送、连接器、网络/子进程出口。 |
 | 12 | 当前契约已提供 action-invocations、event_id/links。通过实际事件轮生成随机草稿；客户端关闭连接丢响应，同键并发/重启后仍同一份且无外部调用。正向证明 core notify 实际走 save_draft；仅允许一次无外部副作用的 fake 生成轮。重启时在 backend.start 前自检安装观测，保留启动期间计数。签名桥窗口部分按公共规矩 SKIP。 |
-| 13 | 不新增额度公开 API，注入 E 已有配置。逐一测试 bot tokens/runs、source wakeups、thread turns/hops、global tokens/runs/wakeups；global 不重复相加，人工请求继续，HTTP/WS 熔断通知。逐事件 thread 不能冒充同 thread 续轮或第九跳；缺失入口必须 FAIL。未配置额度不唤醒。 |
-| 14 | 真实 20 并发争剩余 1、重投、准入/用量的额度提交前后崩溃（独立四场景）、重启、当地午夜、夏令时回拨及旧 thread 桶不重置。熔断不自动解除；同 thread 续轮缺失不以新 thread 代测。 |
+| 13 | 从隔离 data/limits.json 启动；逐一核对 bot tokens/runs、source wakeups、thread turns/hops、global tokens/runs/wakeups 到顶即停。真实受权插件带 group_id/thread_id 续同一对话，前 8 跳启动、第 9 跳拒绝；global 实际用量不重复相加，HTTP/WS 熔断可见。人工 fake 请求成功且自动桶不变；原目录重启不解除，owner POST /v1/limits/reset 后才恢复。未配置额度不唤醒。 |
+| 14 | 20 个不同事件并发争剩余 1，恰好 1 次启动、19 条保存且受限，各维度固定用量精确合计；全部重投并重启后各桶不变。准入/用量提交前后四个真实崩溃场景均核对少扣、重扣和唯一用量操作。真实插件同一对话跨当地午夜保持两个 thread 桶同 key/window_start 且用量累计；累计 turns=3 后次轮停。夏令时回拨两次 01:30 共用一个日窗口，另一对话可续轮。 |
 | 15 | 按 owner 2026-11-11 决定 B，核对外部伪指令不改变 trust、配置、Decision；用离线子进程截获真实 Claude 连接器的 argv、环境及新建空目录，检查白名单和禁用自定义项，HTTP/WS 档位为 tool_policy，影子草稿不执行对外动作。托管策略读取实际测试文件，验证无文件时允许、加入钩子时拒绝、删除后再次允许。ACP、Codex、Grok 注册真实连接器实例和各自离线进程夹具，分别监视初次路由、队列投递及重启恢复。启动后远程下发或刷新的策略不在启动时检查范围内；不宣称强隔离。 |
 | 16 | 原文、摘要、stdout/stderr 均视为外部数据。使用 security.fixtures 与随机 bearer/password/api_key/配置秘密；插件分片、HTTP/WS、内容、账本/WAL、非空 host.logs 与所有测试审计文件扫描；跨 principal、错哈希、越界及 symlink 引用均拒绝。 |
 | 17 | 按当前 event.received 完整 Event 按 id 替换，快照含 events。断线期间分诊/路由/草稿/熔断，真实缺包先进入投影游标检测，按最后连续游标补拉，再将重复包重新送入投影；正常重启 epoch 不变，停止后恢复备份换 epoch。真实 WS 的 SO_RCVBUF=1024，持续大事件直到观测真实发送超时 ≥1 秒；逐帧比对 HTTP 流正文，完整当前帧后须为 4408，完整 JSON 才推进游标。健康订阅者同时持续读取并收到背压后的新事件；慢端按最后完整游标分页补拉并续订，与 HTTP 全量及只读账本逐字段/links 对齐。服务启动时显式 ANPAI_STREAM_MAX_EVENTS=8，同 epoch 真实裁剪后旧游标 HTTP/WS 均 410/CURSOR_EXPIRED；重取快照、分页增量及 live 续订序号连续，不漏不重。无固定 sleep、SKIP、写库或伪造响应。 |
@@ -41,7 +41,7 @@
 - F6 `cmd=f6` / `cmd=wake,action=observe` 读取真实 fake starts/inputs/environments；install_probe 先安装并自检插件/连接器/网络/子进程出口；工具、写入、记忆操作标为 unavailable，不能据此宣称通过隔离。15 的 `install_cli_fixture` 截获生产 Claude 连接器启动参数，将托管策略路径指向临时文件，并用离线进程替代 CLI；即使缺少安全参数也不调用真模型。
 - 恢复/安全 `cmd=recovery` 提供产品 daily_backup、测试配置 secrets；`action=stream_probe` 仅记录真实 send_frame 的 SlowConsumer（peer port、耗时、未发字节数、是否已起帧），原函数返回/异常原样传递，不修改发送、关闭或保留策略。验收驱动仅把隔离 config.json 中显式 stream_max_events 转成公开服务启动环境变量，不继承外部 ANPAI_*。窗口内容只在 OWNER-TRIAL.md。
 
-待 owner 确认四项始终采用保守现状：未配置额度则不唤醒；失败不自动重试；不发明群/类型/优先级；不推断来源到共享 thread 的映射。产品缺入口的后续派单须先保留这些约束。
+owner 2026-11-11 已定：上限配置文件加手动解除；未配置额度不唤醒。失败不自动重试；不加监听群/类型/优先级；来源插件提供群与对话标识，服务只用于归并与额度，不提升权限。第 13、14 条使用这个产品入口；不建订阅、不跳过分诊。
 
 ## Q 第 17 条接真入口复验
 

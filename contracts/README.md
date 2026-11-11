@@ -263,13 +263,27 @@ Event 可选 `processing`：`stage` 是 received、triaged、routed，`status` �
 
 `GET /v1/action-invocations` 是动作调用历史，支持 `limit`、`after` 和可选 `event_id`，返回 `{items,next_after}`；每个 Action 仍按对象权限过滤，原 `GET /v1/actions` 仍是动作目录。理由：按事件找到已持久化的影子草稿和关联决定（设计 §7、§8）。
 
-同一 `source` 和 `dedupe_key` 的过滤后正文哈希、`sender_id` 与服务赋予的 `trust` 均相同，重复投递复用原事件，不再创建路由、草稿或扣费；不同合法 `raw_ref.path` 不影响复用，保留原引用。哈希或身份不同不覆盖原件，HTTP 返回已有的 `409 CONFLICT`，插件 RPC 返回已有 `-32602`、message 为 `CONFLICT`。过滤会使仅在被遮蔽秘密上有差异的原文不可区分，不持久化未过滤原文或其摘要来消除这一局限。这和 HTTP 幂等键冲突独立。`event.emit` 的 `{accepted:true}` 仅在过滤后的原文引用和事件持久化成功后返回；相同业务键的安全重投也可返回 true，失败或冲突不得回 true，来源收到 true 后才可推进对应游标。理由：去重不丢原件，也不把排队误当落盘（设计 §7）。
+同一 `source` 和 `dedupe_key` 的过滤后正文哈希、`sender_id`、可选来源上下文与服务赋予的 `trust` 均相同，重复投递复用原事件，不再创建路由、草稿或扣费；不同合法 `raw_ref.path` 不影响复用，保留原引用。哈希或身份不同不覆盖原件，HTTP 返回已有的 `409 CONFLICT`，插件 RPC 返回已有 `-32602`、message 为 `CONFLICT`。过滤会使仅在被遮蔽秘密上有差异的原文不可区分，不持久化未过滤原文或其摘要来消除这一局限。这和 HTTP 幂等键冲突独立。`event.emit` 的 `{accepted:true}` 仅在过滤后的原文引用和事件持久化成功后返回；相同业务键的安全重投也可返回 true，失败或冲突不得回 true，来源收到 true 后才可推进对应游标。理由：去重不丢原件，也不把排队误当落盘（设计 §7）。
 
 Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected、crashed、timed_out 或 quarantined，原因须过滤秘密。插件清单及读取结果可选 `capabilities_v1`：activation 条件分 startup、event（带 event）、panel（带 panel_id）；event_sources 是来源名；permissions 只列既有契约的 `tasks.project` grant 和已有插件夹具中的 `event.emit` 示例。此字段只表达可识别的子集，原 `activation`、`events`、`permissions` 和 `grants` 仍保留；来源必须与认证插件已声明且获授的范围匹配。设计 §10 没有给完整权限名或 source 作用域的封闭词表，此字段不定义新的授权映射，不得根据缺席推定拒绝或授权。理由：展示运行状态及已知声明而不收紧旧插件（设计 §7、§10）。
 
-## M3 待 owner 确认
+## M3 owner 2026-11-11 已定
 
-- 额度配置和全局熔断恢复的操作缺失；设计 §8 要求额度及熔断但未定恢复方式，可选配置文件加人工解除，或受控 API 加自动恢复。
-- 监听规则缺群、消息类型和显式优先级；设计 §7 提到这些条件，可选扩展现有规则或继续使用当前字段和数组顺序。
-- 按来源选择分诊模型的配置及失败重试约定缺失；设计 §7 要求使用者按来源选择模型，可选逐来源配置加人工重试，或默认配置加来源例外及受控自动重试。
-- 群、对话、来源消息时间或序号及 thread 额度归属的映射缺失；设计 §7–§8 要求来源分诊和单条对话额度，可选来源适配器提供映射或由服务建立映射。
+- 1A：各维度上限从数据目录的配置文件启动时读取，修改后重启生效；缺失时自动唤醒额度为 0，损坏时自动唤醒停下并给出可见原因。熔断保持到 owner 手动解除，不做配置 API、界面改上限或自动恢复。
+- 2A：监听规则继续使用 source、sender_id、text_contains 和首条命中顺序，不增加群、消息类型或优先级。
+- 3A：一个默认分诊模型；分诊失败停下等人，不做按来源选模型或自动重试。
+- 4A：来源插件告知群及对话标识。M3 不建订阅直通，每条事件仍先分诊再路由。
+
+`EventInput`、`PluginEventInput` 与读出的 `Event` 新增可选 `group_id`、`thread_id`，各为 1–256 字符的来源侧不透明字符串；旧请求及旧返回仍合法。经插件宿主授权的来源插件给出的对话按 `(source, group_id, thread_id)` 归并，缺少对话标识时每事件独立。标识只用于归并及额度归属，**不是权限**；不能提升 trust、跳过分诊、过滤或来源授权。HTTP 直接投递目前只有 window principal 且没有插件来源授权链，因此带 `group_id` 或 `thread_id` 的 HTTP 请求返回 403；旧的不带来源上下文请求继续合法。只有经宿主授权的插件 emit 可提供可信归并标识，无权主体不能挤入他人的 thread。理由：owner 4A，设计 §7–§8 的 thread 生命周期 turns/hops 和第九跳门禁需要稳定的来源关联，服务不猜关联。
+
+配置路径为 `<data_dir>/limits.json`，JSON 形状如下（每个数值是非负整数；hops 大于 8 仍按 8 生效），修改后重启生效：
+
+```json
+{"timezone":"UTC","limits":{"bot":{"tokens":10000,"runs":20},"source":{"wakeups":20},"thread":{"turns":8,"hops":8},"global":{"tokens":10000,"runs":20,"wakeups":20}}}
+```
+
+缺失文件时上述额度全部为 0；损坏或非法配置拒绝启动并给出可见错误，不能当成无限额。
+
+同一 thread 后续事件累计 turns/hops，thread 额度不因跨日重置，第 9 跳拒绝；bot/source/global 的日窗口按已配置时区计算，但已熔断状态不随窗口或重启自动解除。
+
+`POST /v1/limits/reset` 是只增的人工解除入口，带 `Idempotency-Key`，正文 `{scope,key}`（scope 为 bot/source/thread/global，global 的 key 为 `*`）。只接受本机 owner window 主体；bot、event 会话及插件拒绝且留审计。解除该身份已熔断的额度桶，按当前启动配置重新开始准入，返回 `{items,next_after}` 的 Limit 列表；记录操作人、时间、桶和解除前用量。存在未入账用量 `USAGE_UNRECORDED` 时禁止解除。`GET /v1/limits` 的 `tripped` 继续公开熔断状态。理由：owner 1A 要求停下等人，同时复用已有 Limit 形状，不新增配置写入口。

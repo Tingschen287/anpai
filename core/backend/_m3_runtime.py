@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 from core.gate import ActionGate, bind_gate
-from core.limits import Quota
+from core.limits import Quota, load_config
 from core.plugin_host import Authorization, PluginError
 from core.plugin_host.schema import valid
 from core.store import StoreError
@@ -30,7 +30,10 @@ class _SyncProbe:
 class M3Runtime:
     def __init__(self, backend, config):
         self.backend, self.config = backend, config
-        self.quota = Quota(backend.store, config.get('limits'), tz=config.get('timezone', 'UTC'))
+        quota_config = load_config(backend.data_dir / 'limits.json')
+        quota_config.update({k: config[k] for k in ('limits', 'timezone') if k in config})
+        self.quota = Quota(backend.store, quota_config.get('limits'), tz=quota_config.get('timezone', 'UTC'))
+        backend.store.configure_limits(self.quota.limits)
         self.action_gate = ActionGate(config.get('catalog'), secrets=config.get('secrets', ()))
         bind_gate(backend.store, self.action_gate)
         self.work = ExternalWork(self)
@@ -43,6 +46,12 @@ class M3Runtime:
         self.loop = self.thread = None
         self._loop_lock = threading.Lock()
         self.started = False
+
+    def audit_limit_denial(self, who=None):
+        import uuid
+        audit = {'code': 'FORBIDDEN', 'caller': who, 'operation': 'limits.reset'}
+        self.backend.store.execute_idempotent('@anpai-limits', 'INTERNAL', '/limits/reset/denied',
+            uuid.uuid4().hex, audit, lambda: (403, audit))
 
     def authorize(self, plugin_id):
         try:
@@ -112,7 +121,9 @@ class M3Runtime:
 
     async def emit(self, plugin_id, params, authorization):
         if (not authorization.enabled or params.get('source') not in authorization.sources
-                or set(params) != {'source', 'sender_id', 'dedupe_key', 'raw_text'}):
+                or 'events.emit' not in authorization.grants
+                or not {'source', 'sender_id', 'dedupe_key', 'raw_text'} <= params.keys()
+                or set(params) - {'source', 'sender_id', 'dedupe_key', 'raw_text', 'group_id', 'thread_id'}):
             raise StoreError('FORBIDDEN')
         event = await asyncio.to_thread(self.intake.receive, **params,
                                         principal='plugin:' + plugin_id, trust=authorization.trust)

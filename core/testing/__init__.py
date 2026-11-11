@@ -278,9 +278,16 @@ class TestMode:
             self.m3.effect_selftest = self.m3.effects.selftest()
         return self
 
+    def prepare(self):
+        # Recovery can schedule pending events immediately. Install trusted test
+        # policy and fault boundaries before backend.start(), not after it.
+        if not self.m3.saved:
+            self.m3.bind()
+            self.backend.m3.set_probe(self.probe)
+        return self
+
     def start(self):
-        self.m3.bind()
-        self.backend.m3.set_probe(self.probe)
+        self.prepare()
         self.recovery = Recovery(self.backend, self.config['recovery_interval'])
         self.server = ControlServer(self.state / 'control.sock', self.handle).start()
         return self

@@ -15,9 +15,9 @@ stream epoch.
 
 ## Events, routes and drafts
 
-- `record_event(id, source, sender_id, raw_ref, dedupe_key, trust)` inserts the
+- `record_event(id, source, sender_id, raw_ref, dedupe_key, trust, *, group_id=None, thread_id=None)` inserts the
   event and its complete `event.received` stream item together. Same source/key,
-  sender, trust and filtered-content hash returns the original event without a
+  sender, trust, optional source context and filtered-content hash returns the original event without a
   second notification. Conflicting values raise `StoreError("CONFLICT")`.
 - `set_event_processing(id, processing, *, triage=...)` commits processing,
   triage and the complete stream item together. Omit `triage` to preserve it;
@@ -51,8 +51,10 @@ call must not be acknowledged before its outer transaction commits.
 unique buckets, each containing `scope`, `key`, `metric`, `period`, `timezone`,
 `window_start`, nonnegative integer `maximum`, and positive integer `amount`.
 The caller resolves valid bucket dimensions and windows; this method does not
-configure limits or implement recovery controls. The first use persists the
-bucket's maximum; a later call with a different maximum conflicts. It returns
+configure limits or authorize recovery. The first use persists the bucket's
+maximum; a later call with a different maximum conflicts. Trusted startup calls
+`configure_limits({(scope, metric): maximum})` once to apply the new configuration
+without clearing used values or trips. It returns
 `{accepted, limits}`. Every applicable bucket is incremented together or none
 is. A rejected charge persists tripped buckets, `limit.tripped` notifications,
 and the event's limited status in the same transaction. Repeating the same
@@ -89,7 +91,7 @@ All bucket increments, newly tripped states, `limit.tripped` stream items and th
 report commit together. Actual usage may exceed a maximum and may be recorded
 against an already tripped bucket. A known total reaching its maximum trips the
 bucket; an existing trip stays latched. The Event's processing/route is preserved.
-This adds no recovery/reset method; recovery remains an owner decision.
+Recovery is explicit and owner-authorized; usage accounting never clears trips.
 
 Keep `execution_id` stable and globally unique for the completed execution.
 An identical report for that event/ID returns the original result without adding
@@ -128,3 +130,19 @@ for every request so that revocation takes effect immediately.
 `set_plugin_runtime(id, state, reason=None)` and `get_plugin_runtime(id)` persist
 and read runtime state and its optional reason. Runtime state is not an OS
 sandbox or permission grant.
+
+## Source threads and manual recovery
+
+`event_thread(event_id)` returns `(key, started_at)`. With a thread identifier,
+the key hashes the exact `(source, group_id or "", thread_id)` tuple; the first
+committed event supplies its durable start time. Without it the key stays
+`event-<id>`. Source context is stored in the existing operation ledger, returned
+only when present, and conflicts on changed dedupe retries. It grants no trust,
+authority or route bypass; the caller must authorize the source plugin first.
+
+`reset_limits(scope, key, maximums, principal)` requires caller-verified owner
+window authority. It rejects an untripped bucket, `USAGE_UNRECORDED`, or unknown
+usage for that bucket. It resets all that bucket's windows to zero using current
+metric maxima. The reset and immutable audit response commit together in the
+idempotency ledger (`@anpai-limits`, `INTERNAL`, `/limits/reset`), including actor,
+time, bucket identity and all previous usage. No automatic reset is performed.

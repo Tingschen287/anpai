@@ -7,7 +7,7 @@
 - 发现：`PluginHost.discover()` 的目录下放置 `dingtalk/`，清单为 `manifest.json`。
 - 启动：插件 id 为 `dingtalk`，激活词为 `startup`，`run` 是 argv；宿主 cwd 必须包含插件文件。
 - 授权：`events.emit` grant，授权来源仅为 `dingtalk`；信任由宿主回调填写，插件不传 trust。
-- 投递：`event.emit(source="dingtalk", sender_id, dedupe_key, raw_text)`。F 的 emit 回调必须先过滤凭据并持久化，再返回 `{accepted:true}`。其他回执、错误、断连均不会推进游标。
+- 投递：`event.emit(source="dingtalk", sender_id, dedupe_key, raw_text, group_id?, thread_id?)`。F 的 emit 回调必须先过滤凭据并持久化，再返回 `{accepted:true}`。其他回执、错误、断连均不会推进游标。
 - 停止：正常走 `shutdown`；崩溃或断连后由 F 按宿主限制显式重启，不自动重试失败投递。
 
 ## F5 离线输入
@@ -15,12 +15,14 @@
 默认读取 cwd 下的 `synthetic.ndjson`，也可用 `--input /path/to/input.ndjson` 指定。UTF-8 NDJSON，一行一条，追加完整行即可推送；插件轮询追加内容。推荐规范形状：
 
 ```json
-{"message_id":"m-001","sender_id":"user-1","conversation_id":"group-1","conversation_type":"group","message_type":"text","created_at":"2026-11-10T00:00:00Z","text":"合成文字"}
+{"message_id":"m-001","sender_id":"user-1","group_id":"group-1","thread_id":"thread-1","text":"合成文字"}
 ```
 
-也接受钉钉风格的 `msgId`、`senderStaffId`、`conversationId`、`conversationType`、`msgtype`、`createAt`，以及 `{"text":{"content":"..."}}`。稳定消息标识原样成为 `dedupe_key`。
+也接受钉钉风格的 `msgId`、`senderStaffId`、`conversationId`，以及 `{"text":{"content":"..."}}`。稳定消息标识原样成为 `dedupe_key`，`raw_text` 只放文字正文，不再封装上下文 JSON。离线合成消息应逐条给出 `group_id` 和 `thread_id`（各 1–256 字符）；旧的无标识消息仍可投递。
 
-`raw_text` 是包含 `text` 及可用 `conversation_id`、`conversation_type`、`message_type`、`created_at` 的 JSON 字符串。来源上下文只能借这个现有契约字段传递；群/类型监听及 thread 额度映射仍待 owner 确认，本插件不发明 Event 字段或自行映射额度。
+真实钉钉映射：群标识候选字段为机器人收消息的 `conversationId`；该字段标识会话容器，没有独立话题标识的群消息只能把同一个 `conversationId` 同时作为 `group_id` 与 `thread_id`，不能由服务猜话题。合成上游可以提供独立 `thread_id`，旧 `conversation_id` 兼容映射到对话标识。**未接真实上游，未实测**；真实接入前需核对选用接口是否另提供稳定话题标识。类型、时间和消息类型不作为监听条件传入契约。
+
+来源标识只是外部数据。宿主鉴别插件身份与来源授权后，服务按 `(source, group_id, thread_id)` 归并额度；不能靠这些标识提升 trust、跳过分诊、过滤或授权。M3 每条事件仍先分诊再路由，不建订阅直通。
 
 故障控制：
 
