@@ -3,6 +3,8 @@ import concurrent.futures
 import json
 import threading
 import time
+import uuid
+from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, ledger
@@ -41,7 +43,7 @@ class OverrideTests(TaskFixture):
         (self.workspace / 'owner-rules.json').write_text(json.dumps({'rules': rules}))
 
     def setup_run(self, reasoning=False):
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.typed_bot('supervisor'), self.typed_bot('worker')
         if reasoning:
             definition = {k: v for k, v in worker.items() if k not in ('id', 'version')}
             definition['executors'] = [{'cli': 'fake', 'model': 'gpt-6.1-sol', 'effort': 'low',
@@ -50,6 +52,137 @@ class OverrideTests(TaskFixture):
         session, worker_headers = self.session(worker)
         task = self.task(owner)
         return owner, worker, session, worker_headers, self.run_input(task, session)
+
+    def typed_bot(self, kind, *, name=None, trust='owner'):
+        # Names and brief prose are deliberately unrelated to the authority fact.
+        definition = {'name': name or 'arbitrary', 'avatar': 'A', 'type': kind, 'mode': 'resident',
+                      'executors': [{'cli': 'fake', 'model': 'm1', 'effort': 'low'}],
+                      'studio': 'test', 'brief': 'test/brief.md',
+                      'listen': {'version': 1, 'rules': []}, 'trust': trust}
+        return self.call('post_bots', definition)[1]
+
+    def denial_audits(self):
+        return [json.loads(row['response']) for row in rows(
+            self.store, "SELECT response FROM idempotency WHERE method='INTERNAL' AND path='/dispatch/denied'")]
+
+    def assert_reason_denied(self, body, headers):
+        opened, sent = len(self.worker.opened), len(self.worker.sent)
+        runs = rows(self.store, 'SELECT id FROM runs')
+        audits = len(self.denial_audits())
+        self.assertEqual(self.error('FORBIDDEN', 'post_runs', body, headers=headers), 403)
+        self.assertEqual(rows(self.store, 'SELECT id FROM runs'), runs)
+        self.assertEqual((len(self.worker.opened), len(self.worker.sent)), (opened, sent))
+        self.assertEqual(len(self.denial_audits()), audits + 1)
+        self.assertEqual(self.denial_audits()[-1]['code'], 'FORBIDDEN')
+
+    def test_window_and_supervisor_can_override_and_adjust_effort(self):
+        owner, worker, _, _, body = self.setup_run(reasoning=True)
+        _, supervisor = self.session(owner)
+        self.rules(worker, 'demote', 'disable')
+        for headers in ({}, supervisor):
+            with self.subTest(caller=headers != {}):
+                task = self.task(owner)
+                request = {**body, 'task_id': task['id'], 'effort': 'high',
+                           'override_reason': 'owner 决定覆盖', 'effort_reason': '需要推理'}
+                run = self.call('post_runs', request, headers=headers)[1]
+                self.wait_done(run)
+                self.assertEqual(run['effort'], 'high')
+                context = run['dispatch_context']
+                self.assertEqual(context['override_reason'], request['override_reason'])
+                self.assertEqual(context['effort_reason'], request['effort_reason'])
+                self.assertEqual(context['bot_id'], owner['id'] if headers else None)
+                self.assertEqual([hit['id'] for hit in context['owner_rules']], ['rule-demote', 'rule-disable'])
+        self.assertEqual(self.denial_audits(), [])
+
+    def test_non_supervisors_denied_even_when_task_owner_and_normal_dispatch_survives(self):
+        _, _, _, _, body = self.setup_run(reasoning=True)
+        for kind in ('worker', 'executor', 'reviewer', 'review', 'plugin', 'lead'):
+            bot = self.typed_bot(kind, name='supervisor')
+            _, headers = self.session(bot)
+            task = self.task(bot)  # Task.owner_bot is not a supervisor grant.
+            request = {**body, 'task_id': task['id']}
+            for field in ('override_reason', 'effort_reason'):
+                with self.subTest(kind=kind, field=field):
+                    self.assert_reason_denied({**request, field: '拒绝 token=denial-secret'}, headers)
+            self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
+        for audit in self.denial_audits():
+            self.assertEqual(audit['caller']['role'], 'owner')
+            self.assertIn('token=[REDACTED]', json.dumps(audit))
+        self.assertNotIn('denial-secret', '\n'.join(self.store._conn.iterdump()))
+        # A refusal must not poison the original idempotency key or ordinary dispatch.
+        denied = {**request, 'effort_reason': '没有权限'}
+        self.error('FORBIDDEN', 'post_runs', denied, headers=headers, key='retry-normal')
+        run = self.call('post_runs', request, headers=headers, key='retry-normal')[1]
+        self.wait_done(run)
+
+    def test_event_external_and_forged_session_bindings_are_denied(self):
+        owner, worker, _, worker_headers, body = self.setup_run()
+        for origin, role in (('event', 'external'), ('event', 'owner'), ('human', 'external')):
+            sid = uuid.uuid4().hex
+            self.store.create_session(sid, owner['id'], 'fake', origin, 'test', bot_version=owner['version'])
+            token = self.backend.identities.issue(sid, owner['id'], role)
+            for field in ('override_reason', 'effort_reason'):
+                with self.subTest(origin=origin, role=role, field=field):
+                    self.assert_reason_denied({**body, field: '有原因也不行'}, {'X-Anpai-Session': token})
+        # A token claiming the supervisor bot cannot borrow a worker's ledger session.
+        sid = uuid.uuid4().hex
+        self.store.create_session(sid, worker['id'], 'fake', 'human', 'test', bot_version=worker['version'])
+        borrowed = self.backend.identities.issue(sid, owner['id'], 'owner')
+        for headers in ({'X-Anpai-Session': 'invented'}, {'X-Anpai-Session': borrowed}, worker_headers):
+            self.assert_reason_denied({**body, 'override_reason': '伪装主管'}, headers)
+        # Conversely a worker token and a supervisor's requested execution session remain
+        # the worker's identity; RunInput.session_id is never the caller's authority.
+        supervisor_session, _ = self.session(owner)
+        borrowed_body = self.run_input(self.store.get_task(body['task_id']), supervisor_session)
+        self.assert_reason_denied({**borrowed_body, 'effort_reason': '借用会话'}, worker_headers)
+        self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
+        self.assertEqual(self.worker.sent, [])
+
+    def test_supervisor_identity_survives_unrelated_bot_edit_and_restart(self):
+        owner, worker, _, _, body = self.setup_run()
+        _, headers = self.session(owner)
+        definition = self.store.get_bot(owner['id'])['definition']
+        definition['name'] = 'renamed without changing authority'
+        self.call('put_bots_id', definition, id=owner['id'], headers={'If-Match': '"1"'})
+        self.rules(worker, 'disable')
+        request = {**body, 'override_reason': '仍是主管'}
+        run = self.call('post_runs', request, headers=headers, key='supervisor-edit')[1]
+        self.wait_done(run)
+        self.backend.close()
+        self.store.close()
+        self.open_backend()
+        self.backend.start()
+        self.assertEqual(self.call('post_runs', request, headers=headers, key='supervisor-edit')[1], run)
+        self.assertEqual(self.worker.sent, [])
+
+    def test_worker_and_reviewer_can_dispatch_normally_after_reason_refusal(self):
+        _, _, _, _, body = self.setup_run()
+        for kind in ('worker', 'reviewer'):
+            caller = self.typed_bot(kind)
+            _, headers = self.session(caller)
+            request = {**body, 'task_id': self.task(caller)['id']}
+            self.assert_reason_denied({**request, 'override_reason': '无权强派'}, headers)
+            self.assert_reason_denied({**request, 'effort_reason': '无权调整'}, headers)
+            run = self.call('post_runs', request, headers=headers)[1]
+            self.wait_done(run)
+
+    def test_forged_principal_and_bot_versions_do_not_grant_supervisor_rights(self):
+        owner, worker, _, worker_headers, body = self.setup_run()
+        session, headers = self.session(owner)
+        who = self.backend.authenticate_session(headers['X-Anpai-Session'])
+        with patch.object(self.backend, 'authenticate_session', return_value={**who, 'principal': 'local'}):
+            self.assert_reason_denied({**body, 'override_reason': '伪装窗口'}, headers)
+        with patch.object(self.backend, 'authenticate_session', return_value={**who, 'role': 'window'}):
+            self.assert_reason_denied({**body, 'effort_reason': '伪装窗口'}, headers)
+        definition = self.store.get_bot(owner['id'])['definition']
+        definition['type'] = 'worker'
+        self.call('put_bots_id', definition, id=owner['id'], headers={'If-Match': '"1"'})
+        self.assert_reason_denied({**body, 'override_reason': '旧主管已撤权'}, headers)
+        definition = self.store.get_bot(worker['id'])['definition']
+        definition['type'] = 'supervisor'
+        self.call('put_bots_id', definition, id=worker['id'], headers={'If-Match': '"1"'})
+        self.assert_reason_denied({**body, 'override_reason': '旧执行会话不升权'}, worker_headers)
+        self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
 
     def wait_done(self, run):
         deadline = time.monotonic() + 5
