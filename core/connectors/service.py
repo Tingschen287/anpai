@@ -147,7 +147,13 @@ class ClaudeCode(Connector):
                     'exited_before_cleanup': handle.exited_before_cleanup,
                     'process_group_stopped': handle.stopped,
                     'observed_pids': sorted(handle.cancel_processes or ()),
-                    'observed_groups': sorted(handle.cancel_groups or ())}
+                    'observed_groups': sorted(handle.cancel_groups or ()),
+                    'process_snapshot': [
+                        {'pid': info.pid, 'ppid': info.parent, 'pgid': info.group,
+                         'session': info.session, 'started': list(info.started)}
+                        for info in sorted((handle.cancel_snapshot or {}).values(), key=lambda item: item.pid)
+                    ],
+                    'cleanup_error': handle.cleanup_error}
         if (state == 'interrupted' and handle.stopped and
                 turn.stopped(handle.stop_kind, {**final, **evidence})):
             return

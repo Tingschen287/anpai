@@ -63,7 +63,8 @@ def cancel(signum, frame):
             time.sleep(.01)
         sys.exit(0)
     if mode in ("two_stage_exit_on_interrupt", "two_stage_child_holds_group", "two_stage_detached_child",
-                 "two_stage_orphan_before_interrupt"):
+                 "two_stage_separate_group", "two_stage_complex_group", "two_stage_ignores_term",
+                 "two_stage_session_orphan", "two_stage_orphan_before_interrupt"):
         sys.exit(0)  # Real Claude: no further result after the interrupt.
     if mode.startswith("two_stage") and mode != "two_stage_no_receipt":
         text("收到打断，后台任务已停止。")
@@ -115,6 +116,22 @@ if mode == "two_stage_orphan_before_interrupt":
     os.waitpid(child, 0)
     while not Path("early-orphan").exists():
         time.sleep(.01)
+if mode == "two_stage_session_orphan":
+    child = os.fork()
+    if child == 0:
+        if os.fork():
+            os._exit(0)
+        os.setpgid(0, 0)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        Path("session-orphan").write_text(str(os.getpid()))
+        time.sleep(30)
+        os._exit(0)
+    os.waitpid(child, 0)
+    while not Path("session-orphan").exists():
+        time.sleep(.01)
 if mode == "two_stage_escape_after_interrupt":
     import subprocess
     child_code = """import os, signal, time
@@ -139,18 +156,42 @@ if mode == "two_stage_detached_child":
         start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     while not Path("detached-child").exists():
         time.sleep(.01)
+if mode in ("two_stage_separate_group", "two_stage_complex_group"):
+    import subprocess
+    child = subprocess.Popen(["/bin/sleep", str(request.get("duration", 30))], process_group=0,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    Path("separate-group-child").write_text(str(child.pid))
+if mode == "two_stage_same_group":
+    import subprocess
+    child = subprocess.Popen(["/bin/sleep", str(request.get("duration", 30))],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    Path("same-group-child").write_text(str(child.pid))
+if mode == "two_stage_same_group_held_pipe":
+    import subprocess
+    child = subprocess.Popen(["/bin/sleep", str(request.get("duration", 30))])
+    Path("same-group-pipe-child").write_text(str(child.pid))
+if mode == "two_stage_ignores_term":
+    import subprocess
+    subprocess.Popen([sys.executable, "-c",
+        "import os,signal,time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "Path('ignored-term-child').write_text(str(os.getpid())); time.sleep(30)"],
+        process_group=0, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while not Path("ignored-term-child").exists():
+        time.sleep(.01)
 if mode == "two_stage_child_holds_group":
     import subprocess
     subprocess.Popen([sys.executable, "-c",
         "import signal,time; from pathlib import Path; "
-        "signal.signal(signal.SIGINT, signal.SIG_IGN); Path(\"child-ready\").touch(); time.sleep(30)"])
+        "import os; signal.signal(signal.SIGINT, signal.SIG_IGN); Path(\"child-ready\").write_text(str(os.getpid())); time.sleep(30)"])
     while not Path("child-ready").exists():
         time.sleep(.01)
 if mode.startswith("two_stage"):
     # A CLI may finish an assistant response while a background task keeps the
     # same process alive and later causes a second response.
     emit(dict(type="assistant", message=dict(content=[dict(type="tool_use", id="background-1", name="Bash",
-        input=dict(command="python3 daemon.py" if mode == "two_stage_orphan_before_interrupt" else "sleep 30",
+        input=dict(command=("python3 daemon.py" if mode == "two_stage_orphan_before_interrupt" else
+                            "sleep 30; echo done" if mode == "two_stage_complex_group" else "sleep 30"),
                    run_in_background=True))])))
     emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="background-1",
         content="Command running in background with ID: fake-background")])))

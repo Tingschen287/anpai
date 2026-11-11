@@ -7,3 +7,11 @@
 - 调用 4：修复后重复调用 1，SIGINT 后同样只有三个 system 任务事件，没有取消 result；exit 0，约 1.128 秒排空，轮次 interrupted、会话 idle。调用 5 在同一原生会话续写成功。调用 6 的前台对照取得 error_during_execution，exit 0，轮次 interrupted。
 - 调用 4 的进程树显示后台 shell 和 sleep 有独立进程组；已观察的进程均已退出。此发现后增加了派生组、PID 和原系统会话核查；受 6 次预算限制，这些附加核查使用独立进程组及迟生子进程假夹具验证，没有再次调用真模型。
 - 另用假 CLI 复现后台孙进程在打断前脱离进程树并另建会话：单次进程快照会漏掉它。当前只对可确认不会派生的简单 sleep 允许凭停进程结算；其他后台 Bash 保守保持 unknown，直到有更强的进程监管。该规则同样只经过假 CLI 验证。
+
+## 第 2 轮：最终版本复验
+
+- 无界面，CLI 2.1.322，Haiku / low；沿用原私有调用账，累计上限调整为 12。以下原始事件见 `claude-interrupt-final-*.json`，写入前已过滤凭据和本机路径。
+- 调用 7：后台 `sleep 60` 产生 Bash tool_use、tool_result、正文和首个成功 result；约 10 秒后发 SIGINT。打断后依次收到 `task_notification`、`task_updated`、`background_tasks_changed`，没有取消 result；CLI exit 0，1.703 秒排空。快照中的独立进程组 sleep 已结束，轮次 interrupted、会话 idle。调用 8 在同一会话续写成功，exit 0。
+- 调用 9：后台 `sleep 20` 未打断；从后台工具调用到排空 23.361 秒，CLI exit 0，轮次 succeeded、会话 idle。探针曾观察到 sleep 存活，随后自然结束，没有发取消或收尾信号。
+- 调用 10：前台持续输出时发 SIGINT；收到两个 user 事件和 `error_during_execution` 取消 result，CLI exit 0，1.897 秒排空，轮次 interrupted、会话 idle。打断前观察到的 sleep 已结束。
+- 此轮新增 4 次调用，累计 10/12。快照前已脱离父子链或无法排除提前脱链的后台程序，仍不能凭猜测证明停稳；已确认的快照进程会先收尾，并在事件中写明未确认原因。

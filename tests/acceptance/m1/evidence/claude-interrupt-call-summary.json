@@ -1,5 +1,5 @@
 {
-  "limit": 6,
+  "limit": 12,
   "calls": [
     {
       "event": "start",
@@ -65,6 +65,50 @@
     {
       "event": "exit",
       "call": 6,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 7,
+      "phase": "final",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 7,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 8,
+      "phase": "final",
+      "scenario": "continuation"
+    },
+    {
+      "event": "exit",
+      "call": 8,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 9,
+      "phase": "final",
+      "scenario": "natural"
+    },
+    {
+      "event": "start",
+      "call": 10,
+      "phase": "final",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 10,
+      "returncode": 0
+    },
+    {
+      "event": "exit",
+      "call": 9,
       "returncode": 0
     }
   ]

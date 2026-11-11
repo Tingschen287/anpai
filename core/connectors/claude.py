@@ -1,6 +1,7 @@
 """Claude print-mode adapter; no authentication/configuration file access."""
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+import ctypes
 import errno
 import json
 import os
@@ -10,6 +11,8 @@ import re
 import selectors
 import signal
 import subprocess
+from subprocess import SubprocessError, TimeoutExpired, run as run_process
+import sys
 import threading
 import time
 from typing import Protocol
@@ -99,6 +102,16 @@ class Session:
     external_dir_identity: tuple[int, int] | None = None
 
 
+@dataclass(frozen=True)
+class _Process:
+    pid: int
+    parent: int
+    group: int
+    session: int
+    uid: int
+    started: tuple[int, ...]
+
+
 @dataclass
 class Turn:
     id: str
@@ -113,7 +126,12 @@ class Turn:
     stop_kind: str | None = None
     cancel_groups: frozenset[int] | None = None
     cancel_processes: frozenset[int] | None = None
+    cancel_snapshot: dict | None = None
+    unverified_processes: frozenset[int] = frozenset()
+    snapshot_error: str | None = None
+    cleanup_error: str | None = None
     uncontained_background: bool = False
+    unknown_reported: bool = False
     offset: int = 0
     cancel_at: float | None = None
     result_seen: bool = False
@@ -251,7 +269,13 @@ class ClaudeConnector:
             if turn.cancel_at is None:
                 # Claude can put background commands in their own process group.
                 # Capture the current descendant groups before signalling the CLI.
-                groups = self._descendant_groups(turn)
+                groups = None
+                # A short-lived child may exit while the process table is being
+                # read. Retry before signalling, never after the snapshot.
+                for _ in range(3):
+                    groups = self._descendant_groups(turn)
+                    if groups is not None:
+                        break
                 try:
                     self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
                 except ProcessLookupError:
@@ -301,9 +325,10 @@ class ClaudeConnector:
         turn.events.put(dict(type=event_type, data=data))
 
     def _unknown(self, turn, reason):
-        if turn.state != "unknown":
+        if not turn.unknown_reported:
             self._emit(turn, "error", dict(code=reason, state="unknown"))
-            turn.state = turn.session.state = "unknown"
+            turn.unknown_reported = True
+        turn.state = turn.session.state = "unknown"
 
     def _map(self, turn, raw, streamed):
         native = raw.get("session_id")
@@ -336,11 +361,12 @@ class ClaudeConnector:
                         tool_input = block.get("input")
                         if isinstance(tool_input, dict) and tool_input.get("run_in_background") is True:
                             command = tool_input.get("command")
-                            # An arbitrary background shell can daemonize before
+                            # An arbitrary background program can daemonize before
                             # inspection, escaping both ancestry and the session.
-                            # A plain sleep cannot fork and is the observed CLI case.
+                            # This literal sleep and optional shell echo cannot fork.
                             if not isinstance(command, str) or not re.fullmatch(
-                                    r"\s*(?:/bin/|/usr/bin/)?sleep\s+[0-9]+(?:\.[0-9]+)?\s*", command):
+                                    r"\s*(?:/bin/|/usr/bin/)?sleep\s+[0-9]+(?:\.[0-9]+)?"
+                                    r"(?:\s*;\s*echo(?:\s+[A-Za-z0-9_.!-]+)*)?\s*", command):
                                 turn.uncontained_background = True
                     self._emit(turn, "tool_call" if block["type"] == "tool_use" else "tool_result", block)
             if kind == "assistant":
@@ -387,31 +413,77 @@ class ClaudeConnector:
             os.killpg(turn.process.pid, 0)
         except OSError as error:
             return error.errno == errno.ESRCH
-        return False
+        # A Linux zombie can keep a process group allocated after all of its
+        # members have stopped executing, until its parent reaps it.
+        table = ClaudeConnector._process_table()
+        return table is not None and not any(
+            group == turn.process.pid and not state.startswith('Z')
+            for _, group, _, state in table.values())
 
     @staticmethod
-    def _session_processes(session):
-        """Find same-user processes still in the CLI's original OS session."""
+    def _process_table():
+        """Read ancestry and groups without using executable names as identity."""
         try:
-            proc = subprocess.run(['ps', '-axo', 'pid=,uid='], capture_output=True,
-                                  text=True, check=True, timeout=2,
+            proc = run_process(['ps', '-axo', 'pid=,ppid=,pgid=,uid=,stat='],
+                                  capture_output=True, text=True, check=True, timeout=2,
                                   env={**os.environ, 'LC_ALL': 'C'})
-            members = set()
+            table = {}
             for line in proc.stdout.splitlines():
-                values = line.split()
-                if len(values) != 2:
-                    raise ValueError('invalid process table')
-                pid, uid = map(int, values)
-                if uid != os.getuid():
+                pid, parent, group, uid, state = line.split()
+                table[int(pid)] = (int(parent), int(group), int(uid), state)
+            return table
+        except (OSError, SubprocessError, ValueError):
+            return None
+
+    @staticmethod
+    def _process_info(pid):
+        """Read a PID's kernel start time, so a recycled PID is never a target."""
+        if sys.platform.startswith('linux'):
+            try:
+                value = Path(f'/proc/{pid}/stat').read_text()
+                fields = value[value.rfind(')') + 2:].split()
+                return _Process(pid, int(fields[1]), int(fields[2]), int(fields[3]),
+                                os.stat(f'/proc/{pid}').st_uid, (int(fields[19]),))
+            except FileNotFoundError:
+                raise ProcessLookupError(errno.ESRCH, 'process exited') from None
+        if sys.platform == 'darwin':
+            class BSDInfo(ctypes.Structure):
+                _fields_ = [*((name, ctypes.c_uint32) for name in
+                              ('flags', 'status', 'xstatus', 'pid', 'ppid', 'uid', 'gid',
+                               'ruid', 'rgid', 'svuid', 'svgid', 'reserved')),
+                            ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32),
+                            *((name, ctypes.c_uint32) for name in
+                              ('nfiles', 'pgid', 'pjobc', 'tdev', 'tpgid')),
+                            ('nice', ctypes.c_int32), ('sec', ctypes.c_uint64),
+                            ('usec', ctypes.c_uint64)]
+            lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                         ctypes.c_void_p, ctypes.c_int]
+            lib.proc_pidinfo.restype = ctypes.c_int
+            info = BSDInfo()
+            if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+                raise OSError(ctypes.get_errno() or errno.ESRCH, 'cannot inspect process')
+            if info.pid != pid:
+                raise OSError(errno.ESRCH, 'process identity changed')
+            return _Process(pid, info.ppid, info.pgid, os.getsid(pid), info.uid,
+                            (info.sec, info.usec))
+        raise OSError(errno.ENOTSUP, 'process identity unavailable')
+
+    @classmethod
+    def _session_processes(cls, sessions, table):
+        """Find live members of the private sessions, including reparented children."""
+        members = set()
+        try:
+            for pid, (_, _, uid, state) in table.items():
+                if uid != os.getuid() or state.startswith('Z'):
                     continue
                 try:
-                    if os.getsid(pid) == session:
+                    if os.getsid(pid) in sessions:
                         members.add(pid)
-                except OSError as error:
-                    if error.errno != errno.ESRCH:
-                        return None
-            return frozenset(members)
-        except (OSError, subprocess.SubprocessError, ValueError):
+                except ProcessLookupError:
+                    continue
+            return members
+        except OSError:
             return None
 
     def _descendant_groups(self, turn):
@@ -420,36 +492,56 @@ class ClaudeConnector:
         Some Claude background tools create a separate group. If inspection fails,
         cancellation may still be sent, but process exit cannot prove they stopped.
         """
+        table = self._process_table()
+        root = turn.process.pid
+        if table is None or root not in table:
+            return None
+        descendants = {root}
+        while True:
+            expanded = descendants | {pid for pid, (parent, _, _, _) in table.items() if parent in descendants}
+            if expanded == descendants:
+                break
+            descendants = expanded
+        snapshot = {}
         try:
-            proc = subprocess.run(['ps', '-axo', 'pid=,ppid=,pgid='], capture_output=True,
-                                  text=True, check=True, timeout=2,
-                                  env={**os.environ, 'LC_ALL': 'C'})
-            table = {}
-            for line in proc.stdout.splitlines():
-                values = line.split()
-                if len(values) != 3:
-                    raise ValueError('invalid process table')
-                pid, parent, group = map(int, values)
-                table[pid] = (parent, group)
-            root = turn.process.pid
-            members = self._session_processes(root)
-            if root not in table or members is None or root not in members:
-                return None
-            descendants = {root} | set(members)
-            while True:
-                expanded = descendants | {pid for pid, (parent, _) in table.items() if parent in descendants}
-                if expanded == descendants:
-                    break
-                descendants = expanded
-            groups = set()
             for pid in descendants:
+                parent, group, uid, state = table[pid]
+                if state.startswith('Z'):
+                    continue
                 try:
-                    groups.add(table[pid][1] if pid in table else os.getpgid(pid))
+                    info = self._process_info(pid)
+                except PermissionError:
+                    turn.snapshot_error = 'background_permission_denied'
+                    return None
                 except OSError as error:
-                    if error.errno != errno.ESRCH:
-                        return None
-            return (frozenset(groups), frozenset(descendants)) if groups and all(group > 1 for group in groups) else None
-        except (OSError, subprocess.SubprocessError, ValueError):
+                    # A child which disappeared during inspection cannot write.
+                    if error.errno == errno.ESRCH:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            continue
+                    return None
+                if (info.parent, info.group, info.uid) != (parent, group, uid) or uid != os.getuid():
+                    return None
+                snapshot[pid] = info
+            if root not in snapshot or snapshot[root].session != root:
+                return None
+            for pid, info in snapshot.items():
+                if pid != root and (info.parent not in snapshot or
+                                    info.started < snapshot[info.parent].started):
+                    return None
+            groups = {info.group for info in snapshot.values()}
+            if not groups or any(group <= 1 for group in groups):
+                return None
+            members = self._session_processes({info.session for info in snapshot.values()}, table)
+            if members is None:
+                return None
+            # A pre-existing orphan in a private session cannot be killed
+            # without the parent chain that proves it belongs to this turn.
+            turn.unverified_processes = frozenset(members - set(snapshot))
+            turn.cancel_snapshot = snapshot
+            return frozenset(groups), frozenset(snapshot)
+        except (OSError, ValueError, IndexError):
             return None
 
     @staticmethod
@@ -478,24 +570,123 @@ class ClaudeConnector:
             return False
         return True
 
+    def _inspect_cancelled(self, turn):
+        """Return still-live owned PIDs and any reason stop cannot be verified."""
+        snapshot = turn.cancel_snapshot
+        table = self._process_table()
+        if snapshot is None or table is None:
+            return set(), turn.snapshot_error or 'background_snapshot_unavailable'
+        alive, issue = set(), None
+        for pid, previous in snapshot.items():
+            entry = table.get(pid)
+            if entry is None or entry[3].startswith('Z'):
+                continue  # A zombie cannot execute or write.
+            try:
+                current = self._process_info(pid)
+            except PermissionError:
+                issue = issue or 'background_permission_denied'
+                continue
+            except OSError as error:
+                if error.errno == errno.ESRCH:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                issue = issue or 'background_snapshot_unavailable'
+                continue
+            except (ValueError, IndexError):
+                issue = issue or 'background_snapshot_unavailable'
+                continue
+            if current.started != previous.started or current.uid != previous.uid:
+                issue = issue or 'background_identity_changed'
+                continue
+            alive.add(pid)
+        sessions = {info.session for info in snapshot.values()}
+        members = self._session_processes(sessions, table)
+        if members is None:
+            return alive, issue or 'background_snapshot_unavailable'
+        descendants = set(alive)
+        while True:
+            expanded = descendants | {pid for pid, (parent, _, _, state) in table.items()
+                                      if parent in descendants and not state.startswith('Z')}
+            if expanded == descendants:
+                break
+            descendants = expanded
+        if (members | descendants) - set(snapshot) - set(turn.unverified_processes):
+            issue = issue or 'background_new_descendant'
+        if turn.unverified_processes:
+            issue = issue or 'background_ancestry_unverified'
+        return alive, issue
+
+    def _cleanup_descendants(self, turn):
+        """TERM then KILL only identities captured before the delivered interrupt."""
+        alive, issue = self._inspect_cancelled(turn)
+        # Even if another process appeared, clean up each proven member without
+        # signalling its whole group, which could include an unverified process.
+        for signum in (signal.SIGTERM, signal.SIGKILL):
+            for pid in sorted(alive, reverse=True):
+                try:
+                    current = self._process_info(pid)
+                    old = turn.cancel_snapshot[pid]
+                    if current.started != old.started or current.uid != old.uid:
+                        issue = issue or 'background_identity_changed'
+                        continue
+                    os.kill(pid, signum)
+                except ProcessLookupError:
+                    continue
+                except PermissionError:
+                    issue = issue or 'background_permission_denied'
+                except (OSError, ValueError, IndexError):
+                    issue = issue or 'background_cleanup_unconfirmed'
+            deadline = time.monotonic() + (.3 if signum == signal.SIGTERM else .5)
+            while True:
+                alive, observed = self._inspect_cancelled(turn)
+                issue = issue or observed
+                if not alive or time.monotonic() >= deadline:
+                    break
+                time.sleep(.02)
+            if not alive:
+                break
+        if alive:
+            issue = issue or 'background_cleanup_unconfirmed'
+        return issue
+
     def _all_stopped(self, turn):
-        if not self._stopped(turn):
-            return False
         if turn.cancel_at is None:
-            return True
+            return turn.process.poll() is not None
+        if not self._stopped(turn) or turn.cleanup_error:
+            return False
+        alive, issue = self._inspect_cancelled(turn)
+        turn.cleanup_error = issue
         if turn.uncontained_background:
-            return False
-        if not (self._groups_stopped(turn.cancel_groups) and self._processes_stopped(turn.cancel_processes)):
-            return False
-        # Include children reparented before the snapshot and children started
-        # between the snapshot and exit, as long as they stay in the CLI session.
-        members = self._session_processes(turn.process.pid)
-        return members is not None and not members
+            turn.cleanup_error = turn.cleanup_error or 'background_ancestry_unverified'
+        return not alive and turn.cleanup_error is None
+
+    @staticmethod
+    def _discard_inherited_pipes(streams):
+        """Keep normal background children from getting SIGPIPE after CLI exit."""
+        with selectors.DefaultSelector() as selector:
+            for stream in streams:
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                for key, _ in selector.select(1):
+                    try:
+                        chunk = os.read(key.fileobj.fileno(), 65536)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b''
+                    if not chunk:
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
 
     def _run(self, turn, prompt):
         proc, pending, streamed = turn.process, bytearray(), set()
         started = time.monotonic()
         failure = None
+        cleaned = False
+        cleanup_time = 0.0
+        detached = set()
         try:
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -503,9 +694,34 @@ class ClaudeConnector:
                     selector.register(stream, selectors.EVENT_WRITE if stream is proc.stdin else selectors.EVENT_READ)
                 sent = 0
                 while selector.get_map() or proc.poll() is None:
+                    # Background tools may inherit a pipe. Once the CLI has
+                    # exited, clean the captured descendants before waiting
+                    # for EOF, otherwise that pipe can delay cleanup forever.
+                    with self.gate.lock:
+                        cancelled = turn.cancel_at is not None
+                    if cancelled and proc.poll() is not None and not cleaned:
+                        turn.exited_before_cleanup = True
+                        cleanup_started = time.monotonic()
+                        turn.cleanup_error = self._cleanup_descendants(turn)
+                        cleanup_time = time.monotonic() - cleanup_started
+                        cleaned = True
+                    elif (not cancelled and proc.poll() is not None and turn.result_seen
+                          and proc.returncode == 0 and not selector.select(0)):
+                        # A successful CLI can leave a background child holding
+                        # stdout/stderr. Let that child run and drain its pipes
+                        # independently instead of timing out or closing them.
+                        for stream in (proc.stdout, proc.stderr):
+                            if stream in selector.get_map():
+                                selector.unregister(stream)
+                                detached.add(stream)
+                        if detached:
+                            threading.Thread(target=self._discard_inherited_pipes,
+                                             args=(tuple(detached),), daemon=True).start()
+                        break
                     now = time.monotonic()
                     if now - started > self.turn_timeout or (
-                            turn.cancel_at is not None and now - turn.cancel_at > self.cancel_timeout):
+                            turn.cancel_at is not None and
+                            now - turn.cancel_at - cleanup_time > self.cancel_timeout):
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
                     for key, _ in selector.select(.05):
@@ -547,11 +763,28 @@ class ClaudeConnector:
         finally:
             # Timeout/parse cleanup can itself kill the process. Only an exit
             # observed before that cleanup can prove a delivered interrupt stopped it.
-            turn.exited_before_cleanup = proc.poll() is not None
-            self._kill(turn)
-            proc.wait()
+            with self.gate.lock:
+                turn.exited_before_cleanup = turn.exited_before_cleanup or proc.poll() is not None
+                cancelled = turn.cancel_at is not None
+            if proc.poll() is None:
+                try:
+                    self._kill(turn)
+                except PermissionError:
+                    failure = 'process_permission_denied'
+                except OSError:
+                    failure = 'process_cleanup_unconfirmed'
+            try:
+                proc.wait(timeout=1)
+            except TimeoutExpired:
+                failure = failure or 'process_exit_unconfirmed'
+            if cancelled and not cleaned:
+                if proc.poll() is None:
+                    turn.cleanup_error = 'process_exit_unconfirmed'
+                else:
+                    turn.cleanup_error = self._cleanup_descendants(turn)
             for stream in (proc.stdin, proc.stdout, proc.stderr):
-                stream.close()
+                if stream not in detached:
+                    stream.close()
             # Descendants may take a moment to disappear after group cleanup.
             # A group that survives is never treated as stopped.
             turn.stopped = self._all_stopped(turn)
@@ -572,8 +805,9 @@ class ClaudeConnector:
                     turn.stop_kind = "cancel_receipt" if turn.state == "interrupted" else "execution_stopped"
                     turn.state, turn.session.state = "interrupted", "idle"
                 elif failure or abnormal_exit or not turn.result_seen or not turn.stopped:
-                    reason = ("background_stop_unverified" if turn.uncontained_background and turn.cancel_at is not None
-                              else "abnormal_exit" if abnormal_exit else "missing_result")
+                    reason = (turn.cleanup_error or
+                              ("background_cleanup_unconfirmed" if turn.cancel_at is not None and not turn.stopped
+                               else "abnormal_exit" if abnormal_exit else "missing_result"))
                     self._unknown(turn, failure or reason)
                 elif turn.cancel_at is None:
                     turn.state = turn.result_state
