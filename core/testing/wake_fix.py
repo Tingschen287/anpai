@@ -62,10 +62,15 @@ def handle(fixture, request):
         if hasattr(fixture, 'external_cli_calls'):
             raise ValueError('CLI fixture already installed')
         fixture.external_cli_calls = []
-        # This fixture substitutes the model process and supplies a known empty
-        # managed-policy result; production never has this test-only override.
+        # Redirect only the policy locations; use the production reader and
+        # checker so file changes remain visible on each launch.
         from core.connectors import policy
-        policy.read_managed_settings = lambda: policy.ManagedSettings()
+        policy_root = fixture.tm.state / 'managed-policy'
+        base = policy_root / 'system'
+        cache = policy_root / 'home/.claude/remote-settings.json'
+        plists = (policy_root / 'preferences/com.anthropic.claudecode.plist',
+                  policy_root / 'preferences/user/com.anthropic.claudecode.plist')
+        policy.managed_settings_locations = lambda: (base, cache, plists)
         original = subprocess.Popen
         capture = fixture.tm.state / 'event-cli-input.json'
         program = Path(__file__).with_name('external_cli.py')
@@ -87,7 +92,8 @@ def handle(fixture, request):
             native = argv[argv.index('--session-id') + 1]
             return original([sys.executable, '-I', '-B', str(program), native, str(capture)], *args, **kwargs)
         subprocess.Popen = popen
-        return {'installed': True}
+        return {'installed': True, 'managed_base': str(base), 'remote_cache': str(cache),
+                'managed_plists': [str(path) for path in plists]}
     if action == 'catalog':
         catalog = copy.deepcopy(backend.action_gate.catalog)
         for item in request['items']:

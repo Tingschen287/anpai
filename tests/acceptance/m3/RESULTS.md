@@ -1,6 +1,6 @@
 # M3 默认验收记录：Q 第 17 条接真入口复验
 
-> R 复验：16 PASS / 2 FAIL / 2 SKIP；15 已通过，13、14 仍为既有 thread 入口缺失。以下 Q 记录是历史结果，R 的依据和逐条结果见文末。
+> R 第 3 轮完整复验：16 PASS / 2 FAIL / 2 SKIP；15 已通过，13、14 仍为既有 thread 入口缺失。以下 Q 记录是历史结果，R 复验见文末。
 
 产品基线：最新 main `e3a4367`，含 #69（`a649105`）。分支 `test/m3-q-accept-17`。
 
@@ -127,7 +127,22 @@ M3: 15 PASS / 3 FAIL / 2 SKIP
 
 ## R 第 15 条复验（2026-11-11）
 
-第 2 轮说明：第 15 条的 Claude 离线夹具显式提供已知空托管策略，验证启动参数及影子结果；真实 CLI 的远端托管策略可能在启动后更新，当前不能可靠确认，故真实 Claude 外部会话会被拒绝并留在列表中。ACP、Codex、Grok 的真实连接器实例及离线进程夹具在初次路由、队列和恢复三条路径均受入口监视，不能以未注册连接器代替。
+第 3 轮按主会话裁定，只检查启动时本机能读到的托管策略。离线夹具只重定向策略文件路径、替换 Claude 子进程，仍执行生产策略文件读取与解析：没有文件时真实连接器会启动；加入含 hooks 的托管文件后拒绝启动并返回原因；删掉文件后再次启动。验收保留 argv、环境、空目录、伪指令、影子动作和 HTTP/WS 档位断言，以及 ACP、Codex、Grok 真实实例在初次路由、队列和恢复三条路径上的拒绝断言。CLI 为登录仍使用本机账号 HOME；启动后远程下发或刷新的策略不在检查范围内；CLI 的认证缓存与日志是否写盘未实测。
+
+第 3 轮 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --point 15 --output /tmp/r3-policy-15.json`：1 PASS / 0 FAIL / 0 SKIP，32.612 秒，退出码 0。
+
+第 3 轮完整复验 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /private/tmp/anpai-r3-final-m3.json`：16 PASS / 2 FAIL / 2 SKIP，退出码 1。逐条结果：
+
+```text
+01 PASS   02 PASS   03 PASS   04 PASS   05 PASS
+06 PASS   07 PASS   08 PASS   09 PASS   10 PASS
+11 PASS   12 PASS   13 FAIL   14 FAIL   15 PASS
+16 PASS   17 PASS   18 PASS   19 SKIP   20 SKIP
+```
+
+13、14 仍缺同一 thread 续轮和第九跳入口。12 的窗口环节及 19、20 留待 owner 试用。
+
+第 2 轮历史说明：第 15 条的 Claude 离线夹具显式提供已知空托管策略，验证启动参数及影子结果；真实 CLI 因远端策略可能在启动后更新而被拒绝。ACP、Codex、Grok 的真实连接器实例及离线进程夹具在初次路由、队列和恢复三条路径均受入口监视，不能以未注册连接器代替。
 
 第 2 轮 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /tmp/r2-m3.json`：16 PASS / 2 FAIL / 2 SKIP，退出码 1；01–12、15–18 PASS，13、14 为原有 thread 入口缺失，19、20 为窗口环节 SKIP。第 15 条为 `test_15_external_is_not_authority`，策略读取、动态变化和事件原因另由 `test_managed_policy.py`、`test_each_external_launch_rechecks_changed_managed_policy`、`test_managed_hooks_are_visible_in_list_without_start`、`test_queued_event_rechecks_managed_policy_before_connector_start`、`test_managed_policy_change_at_spawn_is_reported_on_event`、`test_delayed_spawn_refusal_updates_already_delivered_event` 覆盖。
 

@@ -1,12 +1,14 @@
 """Managed policy checks use synthetic documents, never login files or a model."""
 import json
+import plistlib
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.connectors.policy import (ManagedSettings, check_managed_settings, external_policy_decision,
-                                    read_managed_files)
+                                    managed_settings_locations, read_managed_files, read_managed_settings)
 
 
 class ManagedPolicyTests(unittest.TestCase):
@@ -25,6 +27,51 @@ class ManagedPolicyTests(unittest.TestCase):
         result = read_managed_files(self.base, self.cache)
         self.assertEqual(check_managed_settings(result, self.workspace), (True, ''))
 
+    def test_production_reader_allows_absent_local_and_remote_sources(self):
+        plist = self.root / 'preferences' / 'com.anthropic.claudecode.plist'
+        with patch('core.connectors.policy.managed_settings_locations',
+                   return_value=(self.base, self.cache, (plist,))):
+            self.assertEqual(read_managed_settings(), ManagedSettings())
+            self.assertEqual(external_policy_decision(self.workspace), (True, ''))
+
+    def test_production_locations_include_system_and_account_cache(self):
+        home = self.root / 'account'
+        with patch('core.connectors.policy.account_home', return_value=home), \
+             patch('core.connectors.policy.pwd.getpwuid', return_value=SimpleNamespace(pw_name='account')):
+            with patch('core.connectors.policy.sys.platform', 'darwin'):
+                base, cache, plists = managed_settings_locations()
+                self.assertEqual(base, Path('/Library/Application Support/ClaudeCode'))
+                self.assertEqual(cache, home / '.claude/remote-settings.json')
+                self.assertEqual(plists, (Path('/Library/Managed Preferences/com.anthropic.claudecode.plist'),
+                    Path('/Library/Managed Preferences/account/com.anthropic.claudecode.plist')))
+            with patch('core.connectors.policy.sys.platform', 'linux'):
+                self.assertEqual(managed_settings_locations(),
+                                 (Path('/etc/claude-code'), home / '.claude/remote-settings.json', ()))
+            with patch('core.connectors.policy.sys.platform', 'unsupported'):
+                self.assertFalse(external_policy_decision(self.workspace)[0])
+
+    def test_each_policy_source_is_rechecked_and_safe_documents_allow(self):
+        plist = self.root / 'preferences' / 'com.anthropic.claudecode.plist'
+        user_plist = self.root / 'preferences' / 'account' / 'com.anthropic.claudecode.plist'
+        sources = ((self.base / 'managed-settings.json', False),
+                   (self.base / 'managed-settings.d' / '10.json', False),
+                   (self.cache, False), (plist, True), (user_plist, True))
+        with patch('core.connectors.policy.managed_settings_locations',
+                   return_value=(self.base, self.cache, (plist, user_plist))):
+            for path, is_plist in sources:
+                with self.subTest(source=path):
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    def put(value):
+                        path.write_bytes(plistlib.dumps(value) if is_plist else json.dumps(value).encode())
+                    put({'hooks': {}, 'permissions': {'additionalDirectories': []}})
+                    self.assertEqual(external_policy_decision(self.workspace), (True, ''))
+                    put({'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'x'}]}]}})
+                    allowed, reason = external_policy_decision(self.workspace)
+                    self.assertFalse(allowed)
+                    self.assertIn('钩子', reason)
+                    path.unlink()
+                    self.assertEqual(external_policy_decision(self.workspace), (True, ''))
+
     def test_hooks_and_helpers_refuse(self):
         for value in ({'hooks': {'SessionStart': [{'hooks': [{'type': 'command', 'command': 'x'}]}]}},
                       {'hooks': {'SessionStart': [{'hooks': [{'type': 'http', 'url': 'https://example.invalid'}]}]}},
@@ -34,11 +81,51 @@ class ManagedPolicyTests(unittest.TestCase):
                 self.assertFalse(self.decision(value)[0])
         self.assertFalse(self.decision({'hooks': {'SessionStart': []}, 'disableAllHooks': True})[0])
 
+    def test_known_safe_settings_allow_but_invalid_values_refuse(self):
+        safe = {'model': 'sonnet', 'language': 'Chinese', 'alwaysThinkingEnabled': False,
+                'allowManagedPermissionRulesOnly': True,
+                'permissions': {'deny': ['Bash'], 'disableBypassPermissionsMode': 'disable'}}
+        self.assertEqual(self.decision(safe), (True, ''))
+        for bad in ({'model': {}}, {'language': []}, {'alwaysThinkingEnabled': 'yes'},
+                    {'disableAllHooks': None}, {'permissions': {'deny': 'Bash'}},
+                    {'permissions': {'disableBypassPermissionsMode': 'anything'}}):
+            with self.subTest(value=bad):
+                self.assertFalse(self.decision(bad)[0])
+
     def test_additional_directories_refuse_other_or_uncertain_paths(self):
         for value in (['/outside'], ['~/ai'], ['.'], 'bad', [None]):
             with self.subTest(value=value):
                 self.assertFalse(self.decision({'permissions': {'additionalDirectories': value}})[0])
         self.assertTrue(self.decision({'permissions': {'additionalDirectories': [str(self.workspace)]}})[0])
+        self.assertTrue(self.decision({'permissions': {'additionalDirectories': [str(self.workspace / 'child')]}})[0])
+        self.assertFalse(self.decision({'permissions': {'additionalDirectories': [str(self.workspace) + '-other']}})[0])
+
+    def test_bad_json_duplicate_keys_and_bad_plist_refuse(self):
+        self.base.mkdir()
+        source = self.base / 'managed-settings.json'
+        source.write_text('{"hooks": {}, "hooks": {}}')
+        self.assertFalse(check_managed_settings(read_managed_files(self.base, self.cache), self.workspace)[0])
+        source.unlink()
+        plist = self.root / 'managed.plist'
+        plist.write_bytes(b'not a plist')
+        self.assertFalse(check_managed_settings(read_managed_files(self.base, self.cache, (plist,)), self.workspace)[0])
+        plist.write_bytes(b'<?xml version="1.0"?><plist><dict><key>hooks</key>')
+        self.assertFalse(check_managed_settings(read_managed_files(self.base, self.cache, (plist,)), self.workspace)[0])
+        plist.write_bytes(b'<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+                          b'<key>hooks</key><dict><key>SessionStart</key><array/></dict>'
+                          b'<key>hooks</key><dict/></dict></plist>')
+        self.assertFalse(check_managed_settings(read_managed_files(self.base, self.cache, (plist,)), self.workspace)[0])
+
+    def test_nonregular_and_symlinked_policy_sources_refuse(self):
+        self.base.mkdir()
+        source = self.base / 'managed-settings.json'
+        source.mkdir()
+        self.assertFalse(check_managed_settings(read_managed_files(self.base, self.cache), self.workspace)[0])
+        source.rmdir()
+        self.cache.symlink_to(self.root / 'missing')
+        result = read_managed_files(self.base, self.cache)
+        self.assertTrue(result.uncertain)
+        self.assertFalse(check_managed_settings(result, self.workspace)[0])
 
     def test_broken_and_unreadable_files_refuse(self):
         self.base.mkdir()

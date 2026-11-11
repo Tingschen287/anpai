@@ -162,7 +162,9 @@ class ExternalWork:
         if tier not in ('tool_policy', 'verified'):
             return '外部会话隔离未就绪，已放入列表'
         if tier == 'tool_policy':
-            workspace = workspace or self.backend.data_dir.resolve() / 'external' / '__new_session__'
+            # Before a session ID exists, only pre-screen against the parent.
+            # deliver() and the connector recheck against the actual new workspace.
+            workspace = workspace or self.backend.data_dir.resolve() / 'external'
             allowed, reason = external_policy.external_policy_decision(workspace)
             if not allowed:
                 return reason

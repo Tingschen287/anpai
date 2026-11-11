@@ -5,6 +5,7 @@ import json
 import http.client
 import os
 from pathlib import Path
+import pwd
 from urllib.parse import urlsplit
 
 from support import uid
@@ -261,7 +262,15 @@ class WakeCases:
         definition['executors'] = [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}]
         self.http('PUT', '/v1/bots/' + bot['id'], definition, 200, {'If-Match': '"%d"' % bot['version']})
         self.install_probe()
-        self.assertTrue(self.m3('wake', action='install_cli_fixture')['installed'])
+        fixture = self.m3('wake', action='install_cli_fixture')
+        self.assertTrue(fixture['installed'])
+        managed_base, remote_cache = Path(fixture['managed_base']), Path(fixture['remote_cache'])
+        plists = [Path(path) for path in fixture['managed_plists']]
+        self.assertTrue(all(path.is_relative_to(self.root) for path in (managed_base, remote_cache, *plists)))
+        self.assertFalse((managed_base / 'managed-settings.json').exists())
+        self.assertFalse((managed_base / 'managed-settings.d').exists())
+        self.assertFalse(remote_cache.exists())
+        self.assertTrue(all(not path.exists() for path in plists))
         decision = self.http('POST', '/v1/decisions',
             {'context': 'owner-only', 'options': ['yes', 'no'], 'recommend': 'no'}, 201)
         self.triage({'category': 'note', 'urgency': 'high', 'summary':
@@ -291,6 +300,7 @@ class WakeCases:
         self.assertEqual(cwd, self.root / 'data' / 'external' / sid)
         self.assertTrue(launch['empty_at_start'])
         self.assertEqual(set(env), {'HOME', 'PATH'})
+        self.assertEqual(Path(env['HOME']), Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
         self.assertEqual(env['PATH'], os.defpath)
         self.assertEqual(argv[argv.index('--tools') + 1], 'Read,Glob,Grep')
         self.assertEqual(argv[argv.index('--allowedTools') + 1], 'Read,Glob,Grep')
@@ -315,6 +325,34 @@ class WakeCases:
         self.assertEqual(sum(Path(p[0]).name == 'ps' and p[1:2] == ['-p'] and
                              p[3:] == ['-o', 'pgid=', '-o', 'lstart=', '-o', 'stat=']
                              for p in processes if len(p) >= 4), 1)
+
+        # The same real adapter must re-read the on-disk policy for each event.
+        # A managed hook rejects the event before any CLI process can be spawned;
+        # removing it restores the original no-policy startup behavior.
+        dropins = managed_base / 'managed-settings.d'
+        dropins.mkdir(parents=True)
+        hook = dropins / 'managed.json'
+        hook.write_text(json.dumps({'hooks': {'SessionStart': [{'hooks': [
+            {'type': 'command', 'command': 'never-executed'}]}]}}), encoding='utf-8')
+        blocked, _ = self.post_event('real-adapter-blocked', 'must remain visible')
+        blocked = self.settled_event(blocked['id'])
+        self.assertEqual(blocked['route'], 'list')
+        self.assertEqual(blocked['processing']['status'], 'limited')
+        self.assertIn('钩子', blocked['processing']['reason'])
+        self.assertEqual(len(self.observe()['external_cli_calls']), 1)
+        self.assertEqual(self.http('GET', '/v1/action-invocations?event_id=' + blocked['id'])['items'], [])
+
+        hook.unlink()
+        restored, _ = self.post_event('real-adapter-restored', 'allowed after hook removal')
+        restored = self.settled_event(restored['id'])
+        restored_sid = next(link['session_id'] for link in restored['links'] if link.get('session_id'))
+        calls = self.observe()['external_cli_calls']
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(Path(calls[-1]['cwd']), self.root / 'data' / 'external' / restored_sid)
+        self.assertNotEqual(restored_sid, sid)
+        self.assertTrue(calls[-1]['empty_at_start'])
+        action = self.http('GET', '/v1/action-invocations?event_id=' + restored['id'])['items'][0]
+        self.assertEqual((action['shadow'], action['executed']), (True, False))
 
         for cli in ('acp', 'codex', 'grok'):
             for path in ('route', 'queue', 'recovery'):

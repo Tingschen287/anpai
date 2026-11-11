@@ -7,6 +7,7 @@ import pwd
 import stat
 import sys
 from dataclasses import dataclass
+from xml.parsers.expat import ExpatError
 
 
 def account_home():
@@ -33,6 +34,12 @@ def check_managed_settings(settings, isolated_dir):
     for document in settings.documents:
         if not isinstance(document, dict):
             return False, '无法解析托管策略，外部会话不启动'
+        for key in ('$schema', 'model', 'language'):
+            if key in document and not isinstance(document[key], str):
+                return False, '无法解析托管策略，外部会话不启动'
+        for key in ('disableAllHooks', 'alwaysThinkingEnabled', 'allowManagedPermissionRulesOnly'):
+            if key in document and type(document[key]) is not bool:
+                return False, '无法解析托管策略，外部会话不启动'
         hooks = document.get('hooks', {})
         if not isinstance(hooks, dict):
             return False, '无法确认托管钩子，外部会话不启动'
@@ -46,18 +53,30 @@ def check_managed_settings(settings, isolated_dir):
         permissions = document.get('permissions', {})
         if not isinstance(permissions, dict):
             return False, '无法确认托管目录，外部会话不启动'
+        deny = permissions.get('deny', [])
+        if not isinstance(deny, list) or any(not isinstance(rule, str) for rule in deny):
+            return False, '无法解析托管策略，外部会话不启动'
+        if ('disableBypassPermissionsMode' in permissions and
+                permissions['disableBypassPermissionsMode'] != 'disable'):
+            return False, '无法解析托管策略，外部会话不启动'
         directories = permissions.get('additionalDirectories', [])
         if not isinstance(directories, list) or any(not isinstance(d, str) or not d for d in directories):
             return False, '无法确认托管目录，外部会话不启动'
-        if any(not os.path.isabs(d) or os.path.normpath(d) != os.path.normpath(str(isolated_dir))
-               for d in directories):
-            return False, '托管策略含额外目录，外部会话不启动'
+        if directories:
+            root = os.path.normpath(str(isolated_dir))
+            if not os.path.isabs(root):
+                return False, '无法确认托管目录，外部会话不启动'
+            for directory in directories:
+                if (not os.path.isabs(directory) or
+                        os.path.commonpath((root, os.path.normpath(directory))) != root):
+                    return False, '托管策略含额外目录，外部会话不启动'
         # Unknown settings may introduce execution or affect the CLI's environment.
-        if (set(document) - {'$schema', 'hooks', 'permissions', 'disableAllHooks'} or
-                set(permissions) - {'additionalDirectories'}):
+        if (set(document) - {'$schema', 'hooks', 'permissions', 'disableAllHooks', 'model',
+                             'language', 'alwaysThinkingEnabled', 'allowManagedPermissionRulesOnly'} or
+                set(permissions) - {'additionalDirectories', 'deny', 'disableBypassPermissionsMode'}):
             return False, '无法确认托管策略的影响，外部会话不启动'
     if settings.uncertain:
-        return False, '无法确认最终托管策略，外部会话不启动'
+        return False, '无法确认当前托管策略，外部会话不启动'
     return True, ''
 
 
@@ -70,12 +89,15 @@ def _no_duplicates(pairs):
     return result
 
 
-def read_managed_settings():
-    """Read only published policy locations, never login or credential files.
+class _UniqueKeysDict(dict):
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError('duplicate managed setting')
+        super().__setitem__(key, value)
 
-    A server policy can change while Claude starts or runs. Its final value cannot
-    be established by inspecting the local cache, so real launches fail closed.
-    """
+
+def managed_settings_locations():
+    """Return the policy locations for this account, never credential files."""
     if sys.platform == 'darwin':
         base = Path('/Library/Application Support/ClaudeCode')
         user = pwd.getpwuid(os.getuid()).pw_name
@@ -84,9 +106,19 @@ def read_managed_settings():
     elif sys.platform.startswith('linux'):
         base, plists = Path('/etc/claude-code'), ()
     else:
+        return None
+    return base, account_home() / '.claude/remote-settings.json', plists
+
+
+def read_managed_settings():
+    """Read the currently available local and cached policy on each launch.
+
+    Policy delivered or refreshed after this check is outside its scope.
+    """
+    locations = managed_settings_locations()
+    if locations is None:
         return ManagedSettings(uncertain=True)
-    # A cached remote document is not proof of the final server policy.
-    return read_managed_files(base, account_home() / '.claude/remote-settings.json', plists, uncertain=True)
+    return read_managed_files(*locations)
 
 
 def read_managed_files(base, remote_cache, plists=(), *, uncertain=False):
@@ -109,7 +141,7 @@ def read_managed_files(base, remote_cache, plists=(), *, uncertain=False):
             return
         if len(content) > 1024 * 1024:
             raise ValueError('managed settings too large')
-        value = (plistlib.loads(content) if plist else
+        value = (plistlib.loads(content, dict_type=_UniqueKeysDict) if plist else
                  json.loads(content.decode('utf-8'), object_pairs_hook=_no_duplicates))
         if not isinstance(value, dict):
             raise ValueError('managed settings must be an object')
@@ -134,7 +166,7 @@ def read_managed_files(base, remote_cache, plists=(), *, uncertain=False):
         for path in plists:
             read(path, plist=True)
         read(remote_cache)
-    except (OSError, ValueError, UnicodeError, plistlib.InvalidFileException):
+    except (OSError, ValueError, UnicodeError, plistlib.InvalidFileException, ExpatError):
         return ManagedSettings(tuple(documents), uncertain=True)
     return ManagedSettings(tuple(documents), uncertain=uncertain)
 
@@ -143,4 +175,4 @@ def external_policy_decision(isolated_dir):
     try:
         return check_managed_settings(read_managed_settings(), isolated_dir)
     except Exception:  # An unavailable or malformed policy source must fail closed.
-        return False, '无法确认最终托管策略，外部会话不启动'
+        return False, '无法确认当前托管策略，外部会话不启动'

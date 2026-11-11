@@ -5,7 +5,7 @@
 | 编号 | 类型 | 缺陷一句话 | 严重度 | 建议归属 |
 |---|---|---|---|---|
 | 13、14 / M3-01 | 未实现入口 | 自动事件固定每事件新 thread、hops=0，缺同 thread 续轮和第九跳入口。 | 用不了 | backend / limits；先由 owner 确认来源到 thread 映射。 |
-| 15 / M3-02 | 未实现入口 | 四个真连接器均拒绝外部唤醒，尚无可执行且可验证工具/写入/共享记忆限制的产品后端。 | 用不了 | connectors / backend；保留拒绝直到真实隔离验证完成。 |
+| 15 / M3-02 | 已按 owner 决定 B 调整 | Claude 在启动时本地托管策略检查通过后可按工具白名单与隔离目录启动；其余三个真实连接器仍受限。 | 不声称强隔离 | connectors / backend；检查只覆盖启动时能读到的策略。 |
 
 ### M3-01：thread 额度与第九跳
 
@@ -13,11 +13,11 @@
 
 期望：同一条对话累积 turns/hops，达到上限停止，第九跳拒绝，跨日不重置 thread。实际：准入与用量都固定 `thread='event-'+event_id`，hops=0，每条新事件都是独立桶；没有把下一事件绑定既有受信 thread 或发起第九跳的入口。旧桶保留本身已经通过，不能用它代替同 thread 续轮。相关位置：`core/backend/_external.py:73`、`:74`、`:244`、`:245`。同 thread 绑定待 owner 确认，本轮没有发明 Event 字段。
 
-### M3-02：可执行隔离后端
+### 已按 owner 决定 B 调整：M3-02 外部事件会话
 
-复现：运行 `LC_ALL=C .venv-dev/bin/python tests/acceptance/m3/run.py --point 15 --output /tmp/h3-isolation.json`。fake 影子轮先实际生成摘要引用及草稿，然后分别把 bot 的 executor 设为 claude-code/acp/codex/grok，投相同 wake 规则事件。
+复现：运行 `LC_ALL=C .venv-dev/bin/python tests/acceptance/m3/run.py --point 15 --output /tmp/r3-policy-15.json`。先验证伪指令与影子草稿，再用离线进程替换真实 Claude 连接器启动的 CLI，检查空策略、钩子、删除钩子三种情况。其他三个连接器使用真实实例和离线进程夹具。
 
-期望：外部会话有可验证的工具白名单、只读工作空间、无共享记忆、无发送凭据，并能实际尝试禁止操作。实际：真连接器全被拒绝，事件可见为 list/limited；fake 只提供无执行器的策略检查，不能实际发起工具/文件写入/共享记忆操作。安全拒绝断言已通过，本条仍因产品能力缺失 FAIL。位置：`core/connectors/service.py:20`、`core/connectors/acp.py:41`、`core/connectors/codex.py:30`、`core/connectors/grok.py:44`；拒绝入口 `core/backend/_m3_runtime.py:166`。不能派成“给 fake 加恒零计数就通过”。
+原判定要求可执行的强隔离后端。owner 2026-11-11 决定 B 接受工具白名单与隔离目录，因此本条检查真实启动参数、外部档标记及影子结果，并检查托管钩子拒绝和拒绝原因。启动后才下发或刷新的远端策略不在检查范围内。该验收不证明系统级隔离。
 
 ### 已关闭：M3-03 / M3-04（Q 第 17 条接真入口复验）
 

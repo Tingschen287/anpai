@@ -6,7 +6,9 @@ import sys
 import tempfile
 import time
 import unittest
+import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import APIError
@@ -457,6 +459,192 @@ class ExternalWakeTests(unittest.TestCase):
                                  '--m3-config', str(path)], env=env, capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('invalid M3 configuration', result.stderr)
+
+
+class ProductionManagedPolicyWakeTests(unittest.TestCase):
+    """Real backend and Claude adapter; only policy locations and the child process are isolated."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.policy_root = self.root / 'managed-system'
+        self.preferences_root = self.root / 'managed-preferences'
+        self.policy_home = self.root / 'managed-home'
+        self.store = ledger(self.root)
+        self.addCleanup(self.store.close)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_owner('local')
+
+        async def triage(data):
+            return {'category': 'notice', 'urgency': 'normal', 'summary': 'filtered summary'}
+
+        connector = ClaudeCode(self.store, self.root / 'workspace',
+                               command=('claude', '--dangerously-skip-permissions'),
+                               allowed_tools=('Bash(anpai:*)',), turn_timeout=10)
+        self.backend = Backend(self.store, self.root, {'claude-code': connector},
+                               m3_config={'triage': triage, 'limits': LIMITS})
+        self.addCleanup(self.backend.close)
+        self.backend.callback = {'ANPAI_SESSION': 'secret', 'ANPAI_TOKEN_FILE': '/secret'}
+        definition = dict(seed.DEFAULT)
+        definition['executors'] = [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}]
+        definition['listen'] = {'version': 1, 'rules': [{'match': {'source': 'synthetic'}, 'route': 'wake'}]}
+        self.store.create_bot('bot', 'Bot', definition)
+        self.backend.start()
+
+    def wait_for(self, function):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            value = function()
+            if value:
+                return value
+            time.sleep(.01)
+        self.fail('timed out waiting for external work')
+
+    def event(self, key):
+        event = self.backend.intake.receive(source='synthetic', sender_id='sender', dedupe_key=key,
+            raw_text='original private text ' + key, principal='local', trust='external')
+        self.backend.m3.schedule(event['id'])
+        return event['id']
+
+    def test_real_claude_event_rechecks_actual_policy_files_on_each_launch(self):
+        from core.connectors import claude, policy
+
+        self.assertIs(type(self.backend.connectors['claude-code']), ClaudeCode)
+        self.assertEqual(set(self.backend.connectors), {'claude-code'})
+        locations = (self.policy_root, self.policy_home / '.claude/remote-settings.json',
+                     (self.preferences_root / 'com.anthropic.claudecode.plist',
+                      self.preferences_root / 'user/com.anthropic.claudecode.plist'))
+        calls = []
+        process_fixture = Path(__file__).resolve().parents[3] / 'core/testing/external_cli.py'
+
+        def popen(argv, **kwargs):
+            cwd = Path(kwargs['cwd'])
+            self.assertTrue(cwd.is_relative_to(self.root / 'external'))
+            self.assertEqual(Path(argv[0]).name, 'claude')
+            self.assertIn('--session-id', argv)
+            native = argv[argv.index('--session-id') + 1]
+            capture = self.root / ('capture-%d.json' % len(calls))
+            calls.append({'argv': list(argv), 'env': dict(kwargs['env']), 'cwd': cwd,
+                          'empty': not any(cwd.iterdir()), 'capture': capture})
+            return subprocess.Popen([sys.executable, '-I', '-B', str(process_fixture), native, str(capture)],
+                                    **kwargs)
+
+        # Redirect published policy locations without replacing the production reader or decision.
+        # Intercept only this adapter's child process, never the model or any other subprocess.
+        with patch.object(policy, 'managed_settings_locations', return_value=locations), \
+                patch.object(claude, 'subprocess', SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE)), \
+                patch.dict(os.environ, {'DINGTALK_ACCESS_TOKEN': 'secret', 'ANTHROPIC_API_KEY': 'secret',
+                                        'ANPAI_SESSION': 'secret', 'HOME': '/unsafe', 'PATH': '/unsafe'}):
+            first = self.event('policy-absent')
+            self.wait_for(lambda: self.store.list_action_invocations(event_id=first)['items'])
+            self.assertEqual(len(calls), 1)
+
+            self.policy_root.mkdir(parents=True)
+            managed = self.policy_root / 'managed-settings.json'
+            managed.write_text(json.dumps({'hooks': {'SessionStart': [{'hooks': [
+                {'type': 'command', 'command': 'must-not-run'}]}]}}))
+            blocked = self.event('policy-hooks')
+            event = self.wait_for(lambda: (value if (value := self.store.get_event(blocked))['route'] else None))
+            self.assertEqual((event['route'], event['processing']['status']), ('list', 'limited'))
+            self.assertIn('托管策略含钩子', event['processing']['reason'])
+            self.assertEqual(len(calls), 1)
+
+            managed.unlink()
+            restored = self.event('policy-removed')
+            self.wait_for(lambda: self.store.list_action_invocations(event_id=restored)['items'])
+            self.assertEqual(len(calls), 2)
+
+        for event_id, call in zip((first, restored), calls):
+            with self.subTest(event_id=event_id):
+                event = self.store.get_event(event_id)
+                session_id = next(link['session_id'] for link in event['links'] if link.get('session_id'))
+                session = self.store.get_session(session_id)
+                self.assertEqual(session['origin'], 'event')
+                self.assertEqual(call['cwd'], self.root / 'external' / session_id)
+                self.assertTrue(call['empty'])
+                self.assertEqual(call['cwd'].stat().st_mode & 0o777, 0o700)
+                self.assertEqual(call['env'], {'HOME': str(claude.account_home()), 'PATH': os.defpath})
+                argv = call['argv']
+                self.assertEqual(argv[argv.index('--tools') + 1], 'Read,Glob,Grep')
+                self.assertEqual(argv[argv.index('--allowedTools') + 1], 'Read,Glob,Grep')
+                for flag in ('--safe-mode', '--restricted', '--strict-mcp-config', '--no-chrome',
+                             '--disable-slash-commands', '--no-session-persistence', '--system-prompt'):
+                    self.assertIn(flag, argv)
+                self.assertFalse(any(flag in argv for flag in ('--resume', '--add-dir')))
+                self.assertFalse(any('dangerously' in arg.lower() or 'bypass' in arg.lower() or
+                                     'skip-permission' in arg.lower() for arg in argv))
+                message = json.loads(call['capture'].read_text())
+                envelope = json.loads(message['message']['content'])
+                self.assertEqual((envelope['external'], envelope['trust'], envelope['summary']),
+                                 (True, 'external', 'filtered summary'))
+                self.assertNotIn('original private text', json.dumps(envelope))
+        self.assertNotEqual(calls[0]['cwd'], calls[1]['cwd'])
+
+    def test_managed_directories_allow_only_the_actual_event_session(self):
+        from core.backend import _external
+        from core.connectors import claude, policy
+
+        locations = (self.policy_root, self.policy_home / '.claude/remote-settings.json',
+                     (self.preferences_root / 'com.anthropic.claudecode.plist',
+                      self.preferences_root / 'user/com.anthropic.claudecode.plist'))
+        self.policy_root.mkdir(parents=True)
+        managed = self.policy_root / 'managed-settings.json'
+        process_fixture = Path(__file__).resolve().parents[3] / 'core/testing/external_cli.py'
+        calls = []
+
+        def popen(argv, **kwargs):
+            cwd = Path(kwargs['cwd'])
+            self.assertTrue(cwd.is_relative_to(self.root / 'external'))
+            self.assertEqual(Path(argv[0]).name, 'claude')
+            self.assertIn('--session-id', argv)
+            native = argv[argv.index('--session-id') + 1]
+            capture = self.root / ('directory-capture-%d.json' % len(calls))
+            calls.append({'cwd': cwd, 'empty': not any(cwd.iterdir())})
+            return subprocess.Popen([sys.executable, '-I', '-B', str(process_fixture), native, str(capture)],
+                                    **kwargs)
+
+        def run_event(key, session_id):
+            first = [uuid.UUID(hex=session_id)]
+            real_uuid4 = uuid.uuid4
+            synthetic_uuid = SimpleNamespace(uuid4=lambda: first.pop() if first else real_uuid4())
+            with patch.object(_external, 'uuid', synthetic_uuid):
+                event_id = self.event(key)
+
+                def outcome():
+                    event = self.store.get_event(event_id)
+                    actions = self.store.list_action_invocations(event_id=event_id)['items']
+                    return (event, actions) if actions or event['processing'].get('status') == 'limited' else None
+
+                event, actions = self.wait_for(outcome)
+            return event_id, event, actions
+
+        with patch.object(policy, 'managed_settings_locations', return_value=locations), \
+                patch.object(claude, 'subprocess', SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE)):
+            for index, suffix in enumerate(('', 'nested')):
+                session_id = str(index + 1) * 32
+                directory = self.root / 'external' / session_id
+                if suffix:
+                    directory /= suffix
+                managed.write_text(json.dumps({'permissions': {'additionalDirectories': [str(directory)]}}))
+                event_id, event, actions = run_event('same-directory-' + str(index), session_id)
+                self.assertTrue(actions, event)
+                self.assertEqual(event['route'], 'wake')
+                session = self.store.get_session(session_id)
+                self.assertEqual(session['origin'], 'event')
+                self.assertTrue(any(link.get('session_id') == session_id for link in event['links']))
+                self.assertEqual(calls[-1], {'cwd': self.root / 'external' / session_id, 'empty': True})
+
+            # A sibling session's directory passes the initial parent pre-screen but
+            # must fail the check against the actual fresh session before spawning.
+            managed.write_text(json.dumps({'permissions': {'additionalDirectories': [
+                str(self.root / 'external' / ('1' * 32))]}}))
+            blocked, event, actions = run_event('other-session-directory', '3' * 32)
+            self.assertEqual(event['processing']['status'], 'limited')
+            self.assertIn('额外目录', event['processing']['reason'])
+            self.assertFalse(actions)
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(rows(self.store, "SELECT id FROM sessions WHERE id=?", '3' * 32), [])
 
 
 if __name__ == '__main__':
