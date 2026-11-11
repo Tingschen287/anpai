@@ -47,9 +47,14 @@ private actor ConversationTransport: APITransport {
     var requests: [URLRequest] = []
     var dropAnswer = false
     var dropResume = false
+    var rejectResume = false
     var dropStart = false
     var dropInterrupt = false
     var turnState = "succeeded"
+    var historyWithTurns = false
+    var newHistory = false
+    func includeTurns() { historyWithTurns = true }
+    func appendHistory() { newHistory = true }
     var ownLease = false
     var leaseTime: Date?
     var expires = Date.distantPast
@@ -90,6 +95,7 @@ private actor ConversationTransport: APITransport {
     }
     func loseAnswer() { dropAnswer = true }
     func loseResume() { dropResume = true }
+    func denyResume() { rejectResume = true }
     func loseStart() { dropStart = true }
     func loseInterrupt() { dropInterrupt = true; turnState = "running" }
     func retainLease() { ownLease = true }
@@ -118,15 +124,19 @@ private actor ConversationTransport: APITransport {
                       "generation": 0, "expires_at": NSNull(), "can_write": false] as [String: Any]
         case ("/v1/sessions/s1/lease/acquire", true): object = lease
         case ("/v1/content", true): object = ref("a")
-        case ("/v1/sessions/s1/messages", true):
+        case ("/v1/sessions/s1/messages", true), ("/v1/sessions/s2/messages", true):
             let input = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
-            object = ["message": result, "turn": ["id": "t1", "session_id": "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
+            object = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
         case ("/v1/sessions/s1/messages", false):
-            object = ["items": [["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z", "message": msg("m1", from: "human", to: "bot", body: "a")],
+            object = ["items": [["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z", "turn_id": historyWithTurns ? "unresolved" as Any : NSNull(), "message": msg("m1", from: "human", to: "bot", body: "a")],
                                 ["seq": 2, "session_id": "s1", "created_at": "2026-11-09T00:00:01Z", "message": msg("m2", from: "bot", to: "human", body: "b")]], "next_after": NSNull()] as [String: Any]
+        case ("/v1/sessions/s2/messages", false):
+            object = ["items": newHistory ? [["seq": 3, "session_id": "s2", "created_at": "2026-11-09T00:00:02Z", "message": msg("m3", from: "human", to: "bot", body: "a")]] : [], "next_after": NSNull()] as [String: Any]
         case ("/v1/content/" + String(repeating: "a", count: 64), false): object = ["body_ref": ref("a"), "text": "中文🙂\n第一轮", "media_type": "text/plain"]
         case ("/v1/content/" + String(repeating: "b", count: 64), false): object = ["body_ref": ref("b"), "text": "回复🙂", "media_type": "text/plain"]
+        case ("/v1/sessions/s1/turns/unresolved", false):
+            object = ["id": "unresolved", "session_id": "s1", "state": "unknown", "started_at": "2026-11-09T00:00:00Z"]
         case ("/v1/sessions/s1/turns/t1", false): object = ["id": "t1", "session_id": "s1", "state": turnState, "started_at": "2026-11-09T00:00:00Z"]
         case ("/v1/sessions/s1/interrupt", true):
             if dropInterrupt { dropInterrupt = false; throw URLError(.networkConnectionLost) }
@@ -135,6 +145,7 @@ private actor ConversationTransport: APITransport {
             if dropAnswer { dropAnswer = false; throw URLError(.networkConnectionLost) }
             object = decision(state: "answered")
         case ("/v1/sessions/s1/resume", true):
+            if rejectResume { throw APIClientError.remote(status: 409, code: "CONFLICT") }
             if dropResume { dropResume = false; throw URLError(.networkConnectionLost) }
             object = session("s2", state: "starting")
         default: throw URLError(.badServerResponse)
@@ -376,6 +387,61 @@ private actor ConversationTransport: APITransport {
         await model.interrupt()
         #expect(model.message?.contains("旧输入通道尚未释放") == true)
         #expect(await transport.requests.allSatisfy { !$0.url!.path.hasSuffix("/interrupt") && !$0.url!.path.hasSuffix("/release") })
+    }
+    @Test func resumeTransfersFenceAndRenewsOnlyTheNewSession() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup("unknown", clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date)
+        await model.resume()
+        model.sessions[model.sessions.firstIndex { $0.id == "s2" }!].state = "idle"
+        await model.checkLease("s2")
+        #expect(!model.isReadOnly && model.canSend && model.leaseStatus == nil)
+        clock.advance(10); await transport.advanceLease(to: clock.date)
+        await model.maintainLease()
+        let renews = await transport.requests.filter { $0.url!.path.hasSuffix("/renew") }
+        #expect(renews.map { $0.url!.path } == ["/v1/sessions/s2/lease/renew"])
+        #expect(renews.first?.httpBody != nil)
+        model.draft = "续接后的新一轮"; await model.send()
+        let send = await transport.requests.first { $0.url!.path == "/v1/sessions/s2/messages" && $0.httpMethod == "POST" }
+        #expect(send?.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-1")
+        #expect(send?.value(forHTTPHeaderField: "X-Anpai-Fence") == "1")
+        model.selectedSessionID = "s1"
+        await model.checkLease("s1")
+        #expect(!model.canSend && model.leaseStatus == nil)
+        let read = await transport.requests.last { $0.url!.path.hasSuffix("/lease") }
+        #expect(read?.value(forHTTPHeaderField: "X-Anpai-Fence") == "1")
+    }
+    @Test func resumedHistoryIncludesNativeConversationAndUnknownTurn() async throws {
+        let (model, transport, _, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.retainLease()
+        await transport.includeTurns()
+        await model.resume()
+        await model.loadHistory("s2")
+        #expect(model.history.map(\.text) == ["中文🙂\n第一轮", "回复🙂"])
+        #expect(model.currentTurns.contains { $0.id == "unresolved" && $0.state == "unknown" })
+        await transport.appendHistory(); await model.loadHistory("s2")
+        #expect(model.history.map(\.id) == ["m1", "m2", "m3"])
+        #expect(model.turns.first { $0.id == "unresolved" }?.state == "unknown")
+        #expect(await transport.requests.filter { $0.httpMethod == "POST" && $0.url!.path.hasSuffix("/messages") }.isEmpty)
+    }
+    @Test func anotherWindowRemainsReadOnlyAndRejectedResumeNeverBecomesWritable() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup("unknown", clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date, holder: "window")
+        await model.checkLease("s1")
+        #expect(model.isReadOnly && model.leaseStatus?.contains("其他窗口") == true)
+        await model.resume()
+        #expect(model.selectedSessionID == "s1" && !model.canSend)
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/resume") }.isEmpty)
+        let (denied, service, _, otherToken) = try setup("unknown", clock: clock)
+        defer { try? FileManager.default.removeItem(at: otherToken) }
+        await service.configureLease(at: clock.date)
+        await service.denyResume(); await denied.resume()
+        #expect(denied.selectedSessionID == "s1" && !denied.canSend && !denied.retryResumeAvailable)
+        #expect(denied.sessions.count == 1)
     }
     @Test func externalTextStaysInertAndOnlyExplicitHTTPSLinksAreEnabled() throws {
         let input = "<script>alert(1)</script> <img src='https://example.test/x'> https://example.test/plain javascript:evil() [re\u{200B}dacted] \u{1B}[31m红\u{1B}[0m"

@@ -55,6 +55,27 @@ final class ConversationModel {
         var uncertain = false
     }
     private var leases: [String: HeldLease] = [:]
+    // Resume changes the ledger Session, not the input resource. Only the newest
+    // Session owns renewal; older IDs authenticate status reads with that fence.
+    private var leaseOwners: [String: String] = [:]
+    private func leaseOwner(_ id: String) -> String { leaseOwners[id] ?? id }
+    private func displaysLease(_ id: String) -> Bool {
+        selectedSessionID.map { leaseOwner($0) == leaseOwner(id) } ?? false
+    }
+    private func transferLease(from old: String, to new: String) {
+        guard old != new else { return }
+        let owner = leaseOwner(old)
+        if let held = leases.removeValue(forKey: owner) { leases[new] = held }
+        for alias in Array(leaseOwners.keys) where leaseOwners[alias] == owner { leaseOwners[alias] = new }
+        leaseOwners[owner] = new; leaseOwners[old] = new
+    }
+    private func conversationSessions(_ id: String) -> [AnpaiAPI.Session] {
+        guard let selected = sessions.first(where: { $0.id == id }) else { return [] }
+        return sessions.filter {
+            $0.id == id || (selected.cli_session_id != nil && $0.cli_session_id == selected.cli_session_id
+                           && $0.cli == selected.cli && $0.bot_id == selected.bot_id)
+        }
+    }
     private let now: () -> Date
     private var leaseChecking = false
     var leaseStatus: String?
@@ -91,8 +112,11 @@ final class ConversationModel {
     var canStartNewSession: Bool {
         selectedBot != nil && (selectedSession == nil || ["unknown", "ended"].contains(selectedSession!.state))
     }
-    var currentTurns: [Turn] { turns.filter { $0.sessionID == selectedSessionID } }
-    var activeTurn: Turn? { currentTurns.last { ["running", "cancel_pending", "unknown"].contains($0.state) } }
+    var currentTurns: [Turn] {
+        let ids = Set(selectedSessionID.map { [$0] + conversationSessions($0).map(\.id) } ?? [])
+        return turns.filter { ids.contains($0.sessionID) }
+    }
+    var activeTurn: Turn? { currentTurns.last { $0.sessionID == selectedSessionID && ["running", "cancel_pending", "unknown"].contains($0.state) } }
     var canSend: Bool {
         connection == "已连接" && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil && pendingSend == nil
     }
@@ -220,11 +244,11 @@ final class ConversationModel {
                 }
                 guard !page.items.isEmpty else { break }
                 for item in page.items where item.seq <= high.seq {
-                    if case .turn(let event) = item.payload, event.session_id == session,
+                    if case .turn(let event) = item.payload, (event.session_id == session || conversationSessions(session).contains(where: { $0.id == event.session_id })),
                        ["tool_call", "tool_result"].contains(event.kind),
                        history.contains(where: { $0.turnID == event.turn_id }) {
-                        let exists = turns.contains { $0.id == event.turn_id && $0.sessionID == session }
-                        let index = turnIndex(event.turn_id, sessionID: session)
+                        let exists = turns.contains { $0.id == event.turn_id && $0.sessionID == event.session_id }
+                        let index = turnIndex(event.turn_id, sessionID: event.session_id)
                         if !exists { turns[index].state = "history" }
                         recordTool(event, seq: item.seq, index: index)
                     }
@@ -245,10 +269,10 @@ final class ConversationModel {
         let latest = sessions.filter { $0.bot_id == id }.sorted { $0.started_at > $1.started_at }.first
         selectSession(latest?.id)
     }
-    func selectSession(_ id: String?) {
+    func selectSession(_ id: String?, load: Bool = true) {
         guard selectedSessionID != id else { return }
         selectedSessionID = id; history = []; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
-        if let id { Task { await loadHistory(id); await checkLease(id) } }
+        if let id, load { Task { await loadHistory(id); await checkLease(id) } }
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
         if history.contains(where: { !$0.outgoing && $0.turnID == turn.id }) { return true }
@@ -276,15 +300,29 @@ final class ConversationModel {
         } catch { message = "启动结果未知 · 可重试原请求" }
     }
     func loadHistory(_ id: String) async {
+        guard selectedSessionID == id else { return }
         historyGeneration += 1
         let generation = historyGeneration
         do {
-            var after = 0, records: [AnpaiAPI.SessionMessage] = []
-            while true {
-                let page = try await client.get(["v1", "sessions", id, "messages"], query: ["after": String(after), "limit": "100"], as: AnpaiAPI.Page<AnpaiAPI.SessionMessage>.self)
-                records += page.items
-                guard let next = page.next_after else { break }
-                guard next > after else { throw APIClientError.invalidResponse }; after = next
+            var records: [AnpaiAPI.SessionMessage] = []
+            let ids = conversationSessions(id).map(\.id)
+            for sessionID in ids.isEmpty ? [id] : ids {
+                var after = 0
+                while true {
+                    let page = try await client.get(["v1", "sessions", sessionID, "messages"], query: ["after": String(after), "limit": "100"], as: AnpaiAPI.Page<AnpaiAPI.SessionMessage>.self)
+                    records += page.items
+                    guard let next = page.next_after else { break }
+                    guard next > after else { throw APIClientError.invalidResponse }; after = next
+                }
+            }
+            // Message seq is global and persistent, including across resumed Sessions.
+            records.sort { $0.seq < $1.seq }
+            var restored: [AnpaiAPI.SessionTurn] = []
+            var seen: Set<String> = []
+            for record in records {
+                if let turn = record.turn_id, seen.insert(turn).inserted {
+                    restored.append(try await client.get(["v1", "sessions", record.session_id, "turns", turn], as: AnpaiAPI.SessionTurn.self))
+                }
             }
             var rows: [History] = []
             for record in records {
@@ -294,6 +332,9 @@ final class ConversationModel {
                                     outgoing: record.message.to == bot, turnID: record.turn_id))
             }
             if selectedSessionID == id && generation == historyGeneration {
+                for turn in restored {
+                    applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state)
+                }
                 history = rows
                 if let cursor = replayCursor { await restoreTools(id, cursor: cursor) }
             }
@@ -316,12 +357,12 @@ final class ConversationModel {
         if view.can_write, view.holder == "window", let value = view.lease_id, view.generation > 0, expires > now() {
             // Use the server's remaining TTL, capped at the contract's recommended 10 s.
             let renewAt = now().addingTimeInterval(min(10, expires.timeIntervalSince(now()) / 2))
-            leases[id] = HeldLease(handle: .init(lease_id: value, generation: view.generation), expires: expires, renewAt: renewAt)
-            if selectedSessionID == id { isReadOnly = false; leaseStatus = nil; leaseHolder = view.holder }
+            leases[leaseOwner(id)] = HeldLease(handle: .init(lease_id: value, generation: view.generation), expires: expires, renewAt: renewAt)
+            if displaysLease(id) { isReadOnly = false; leaseStatus = nil; leaseHolder = view.holder }
         } else {
             // Retain our handle for authenticated status reads, but never use it to write.
-            leases[id]?.uncertain = true
-            guard selectedSessionID == id else { return }
+            leases[leaseOwner(id)]?.uncertain = true
+            guard displaysLease(id) else { return }
             leaseHolder = view.holder
             isReadOnly = view.held && expires > now()
             if isReadOnly {
@@ -330,24 +371,24 @@ final class ConversationModel {
         }
     }
     func checkLease(_ id: String) async {
-        let handle = leases[id]?.handle
+        let handle = leases[leaseOwner(id)]?.handle
         do {
             let view = try await client.get(["v1", "sessions", id, "lease"], lease: handle, as: AnpaiAPI.LeaseView.self)
-            guard leases[id]?.handle == handle else { return }
+            guard leases[leaseOwner(id)]?.handle == handle else { return }
             acceptLease(view, for: id)
         } catch {
-            if selectedSessionID == id {
-                leases[id]?.uncertain = true; isReadOnly = false
+            if displaysLease(id) {
+                leases[leaseOwner(id)]?.uncertain = true; isReadOnly = false
                 leaseStatus = "输入权查询失败 · 操作前重新申请"
             }
         }
     }
     private func acquire(_ id: String) async throws -> AnpaiAPI.LeaseHandle {
-        if let held = leases[id], !held.uncertain, held.expires > now() { return held.handle }
-        if selectedSessionID == id { leaseStatus = "输入权已失效 · 正在重新申请" }
+        if let held = leases[leaseOwner(id)], !held.uncertain, held.expires > now() { return held.handle }
+        if displaysLease(id) { leaseStatus = "输入权已失效 · 正在重新申请" }
         // A failed renewal may only have lost its response. Check our fence before acquiring.
-        if leases[id] != nil { await checkLease(id) }
-        if let held = leases[id], !held.uncertain, held.expires > now() { return held.handle }
+        if leases[leaseOwner(id)] != nil { await checkLease(id) }
+        if let held = leases[leaseOwner(id)], !held.uncertain, held.expires > now() { return held.handle }
         do {
             let view = try await client.write(["v1", "sessions", id, "lease", "acquire"], body: AnpaiAPI.LeaseRequest(holder: "window"), key: UUID().uuidString, as: AnpaiAPI.LeaseView.self)
             guard view.can_write, let value = view.lease_id, view.generation > 0, expiry(view) > now() else { throw APIClientError.invalidResponse }
@@ -355,7 +396,7 @@ final class ConversationModel {
             return .init(lease_id: value, generation: view.generation)
         } catch {
             await checkLease(id)
-            if selectedSessionID == id, !isReadOnly {
+            if displaysLease(id), !isReadOnly {
                 leaseStatus = "输入权重取失败 · 旧输入通道尚未释放或服务不可达"
             }
             throw error
@@ -506,7 +547,11 @@ final class ConversationModel {
         do {
             let resumed = try await client.write(["v1", "sessions", pending.sessionID, "resume"], body: pending.body, key: pending.key, as: AnpaiAPI.Session.self)
             pendingResume = nil; upsert(resumed)
-            if selectedSessionID == pending.sessionID { selectSession(resumed.id) }
+            transferLease(from: pending.sessionID, to: resumed.id)
+            if selectedSessionID == pending.sessionID {
+                selectSession(resumed.id, load: false)
+                await loadHistory(resumed.id); await checkLease(resumed.id)
+            }
             message = nil
         } catch let error as APIClientError {
             if rejected(error) { pendingResume = nil; message = "续接失败 · 服务拒绝请求" }
