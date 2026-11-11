@@ -96,6 +96,10 @@ class ClaudeTests(unittest.TestCase):
         self.assertNotIn("marker-🙂", str(calls))
 
     def test_external_launch_ignores_host_credentials_and_command_overrides(self):
+        from core.connectors import policy
+        policy_fixture = patch.object(policy, 'read_managed_settings', return_value=policy.ManagedSettings())
+        policy_fixture.start()
+        self.addCleanup(policy_fixture.stop)
         self.cli.command = ('claude', '--dangerously-skip-permissions')
         self.cli.allowed_tools = ('Bash(anpai:*)',)
         self.session.external = True
@@ -136,6 +140,34 @@ class ClaudeTests(unittest.TestCase):
                 self.cli.send(self.session, 'second', '{"external": true}', **self.lease())
             self.assertEqual(error.exception.code, 'EXTERNAL_SESSION_SINGLE_TURN')
             spawn.assert_not_called()
+
+    def test_each_external_launch_rechecks_changed_managed_policy(self):
+        from core.connectors import policy
+        self.session.external, self.session.fresh = True, True
+        self.session.native_id = '12345678-1234-4234-8234-123456789abc'
+        fake = Path(__file__).resolve().parents[3] / 'core/testing/external_cli.py'
+        capture = self.tmp.name + '-policy-input.json'
+        self.addCleanup(lambda: Path(capture).unlink(missing_ok=True))
+        original = __import__('subprocess').Popen
+
+        def launch(argv, **kwargs):
+            return original([sys.executable, '-I', '-B', str(fake), self.session.native_id, capture], **kwargs)
+
+        changed = policy.ManagedSettings(({'hooks': {'SessionStart': [{'hooks': [
+            {'type': 'command', 'command': 'touch /tmp/no'}]}]}},))
+        with patch.object(policy, 'read_managed_settings', side_effect=[policy.ManagedSettings(), changed]) as read, \
+                patch('core.connectors.claude.subprocess.Popen', side_effect=launch) as spawn:
+            first = self.cli.send(self.session, 'first', '{}', **self.lease())
+            self.turns.append(first)
+            self.output(first)
+            second = self.cli.start('s2', self.tmp.name, **self.lease())
+            second.external, second.fresh = True, True
+            with self.assertRaises(ConnectorError) as error:
+                self.cli.send(second, 'second', '{}', **self.lease())
+            self.assertEqual(error.exception.code, 'EXTERNAL_MANAGED_POLICY_REJECTED')
+            self.assertIn('钩子', error.exception.reason)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(spawn.call_count, 1)
 
     def test_03_snapshot_fallback(self):
         for mode in ("snapshot", "blocks"):

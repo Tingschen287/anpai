@@ -1,5 +1,6 @@
 """Trusted test-only policy registration and actual launch/stdio observations."""
 import copy
+import ast
 import json
 from pathlib import Path
 import subprocess
@@ -8,10 +9,44 @@ import sys
 from core.gate import ActionGate
 
 
+def none_connectors(store):
+    """Real connector classes, each bound exclusively to its existing offline fixture."""
+    from core.connectors.acp import ACPConnector
+    from core.connectors.claude import LeaseGate
+    from core.connectors.codex import CodexConnector
+    from core.connectors.grok import GrokConnector, GrokLeaseGate
+    tests = Path(__file__).resolve().parents[2] / 'tests/core/connectors'
+
+    def script(name):
+        tree = ast.parse((tests / ('test_' + name + '.py')).read_text())
+        node = next(n for n in tree.body if isinstance(n, ast.Assign) and
+                    any(isinstance(t, ast.Name) and t.id == 'FAKE' for t in n.targets))
+        return ast.literal_eval(node.value)
+
+    codex = tests / 'test_codex.py'
+    codex_fixture = "import os,runpy;os.environ['ANPAI_CODEX_FAKE']='1';runpy.run_path(" + repr(str(codex)) + ")"
+    return {
+        'acp': ACPConnector(LeaseGate(store.lease_status), model='fixture',
+                            command=(sys.executable, '-I', '-u', '-c', script('acp'))),
+        'codex': CodexConnector(LeaseGate(store.lease_status), model='fixture', effort='low',
+                                command=(sys.executable, '-I', '-u', '-c', codex_fixture)),
+        'grok': GrokConnector(GrokLeaseGate(store.lease_status), model='fixture',
+                              command=(sys.executable, '-I', '-u', '-c', script('grok'))),
+    }
+
+
 def handle(fixture, request):
     backend = fixture.tm.backend
     fake = backend.connectors['fake']
     action = request.get('action', 'observe')
+    if action == 'install_none_connectors':
+        if hasattr(fixture, 'effects'):
+            raise ValueError('install connectors before probe')
+        backend.connectors.update(none_connectors(backend.store))
+        from .fake_claude import write_private
+        write_private(fixture.tm.state / 'none-connectors.enabled', '1')
+        return {'registered': {name: type(backend.connectors[name]).__name__
+                               for name in ('acp', 'codex', 'grok')}}
     if action == 'install_probe':
         from .effect_probe import Effects
         if not hasattr(fixture, 'effects'):
@@ -27,6 +62,10 @@ def handle(fixture, request):
         if hasattr(fixture, 'external_cli_calls'):
             raise ValueError('CLI fixture already installed')
         fixture.external_cli_calls = []
+        # This fixture substitutes the model process and supplies a known empty
+        # managed-policy result; production never has this test-only override.
+        from core.connectors import policy
+        policy.read_managed_settings = lambda: policy.ManagedSettings()
         original = subprocess.Popen
         capture = fixture.tm.state / 'event-cli-input.json'
         program = Path(__file__).with_name('external_cli.py')
@@ -57,6 +96,8 @@ def handle(fixture, request):
         backend.action_gate.catalog = checked.catalog
     elif action == 'result':
         fake.external_result = copy.deepcopy(request['result'])
+    elif action == 'hold_queue':
+        backend.intake.busy = lambda _bot: True
     elif action in ('hold', 'release'):
         (fake.external_release.clear if action == 'hold' else fake.external_release.set)()
         if action == 'release':

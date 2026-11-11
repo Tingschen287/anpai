@@ -127,6 +127,10 @@ M3: 15 PASS / 3 FAIL / 2 SKIP
 
 ## R 第 15 条复验（2026-11-11）
 
+第 2 轮说明：第 15 条的 Claude 离线夹具显式提供已知空托管策略，验证启动参数及影子结果；真实 CLI 的远端托管策略可能在启动后更新，当前不能可靠确认，故真实 Claude 外部会话会被拒绝并留在列表中。ACP、Codex、Grok 的真实连接器实例及离线进程夹具在初次路由、队列和恢复三条路径均受入口监视，不能以未注册连接器代替。
+
+第 2 轮 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /tmp/r2-m3.json`：16 PASS / 2 FAIL / 2 SKIP，退出码 1；01–12、15–18 PASS，13、14 为原有 thread 入口缺失，19、20 为窗口环节 SKIP。第 15 条为 `test_15_external_is_not_authority`，策略读取、动态变化和事件原因另由 `test_managed_policy.py`、`test_each_external_launch_rechecks_changed_managed_policy`、`test_managed_hooks_are_visible_in_list_without_start`、`test_queued_event_rechecks_managed_policy_before_connector_start`、`test_managed_policy_change_at_spawn_is_reported_on_event`、`test_delayed_spawn_refusal_updates_already_delivered_event` 覆盖。
+
 依据 owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不再要求 OS 强隔离证明。原判定把四个真实连接器全部拒绝、且测试 fake 不足以证明隔离，故 15 FAIL。新判定在不调用模型的前提下，以离线子进程截获生产 Claude 连接器的 argv、环境和新建空目录；检查只读工具白名单、限制用户自定义配置/钩子/MCP 的参数、没有绕过审批参数、没有额外工作目录、没有发送凭据，且 HTTP/WS 显示 `tool_policy`，不声称 `verified`。CLI 的管理员托管策略仍可能生效；其是否自动改写自身全局登录或配置未验证。伪指令不能修改 trust、配置或已有 Decision；影子草稿 `shadow=true, executed=false`，对外动作计数为 0。无确定白名单的其余连接器仍受限。
 
 `LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /tmp/r-m3.json`：394.491 秒，退出码 1；逐条：

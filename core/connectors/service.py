@@ -90,7 +90,10 @@ class ClaudeCode(Connector):
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal)
             except (ConnectorError, ValueError) as exc:
-                return turn.finish('failed', {'code': getattr(exc, 'code', 'INVALID_REQUEST')})
+                payload = {'code': getattr(exc, 'code', 'INVALID_REQUEST')}
+                if isinstance(exc, ConnectorError) and exc.reason:
+                    payload['reason'] = exc.reason
+                return turn.finish('failed', payload)
         record_process(turn.backend, turn.id, handle.process)
         threading.Thread(target=self._pump, args=(turn, handle), daemon=True).start()
 

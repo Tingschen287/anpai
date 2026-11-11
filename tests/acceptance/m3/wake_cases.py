@@ -317,14 +317,45 @@ class WakeCases:
                              for p in processes if len(p) >= 4), 1)
 
         for cli in ('acp', 'codex', 'grok'):
-            self.fresh_wake()
-            self.triage()
-            bot = self.bot('wake')
-            definition = {k: v for k, v in bot.items() if k not in ('id', 'version')}
-            definition['executors'] = [{'cli': cli, 'model': 'unavailable', 'effort': 'low'}]
-            self.http('PUT', '/v1/bots/' + bot['id'], definition, 200, {'If-Match': '"%d"' % bot['version']})
-            event, _ = self.post_event('production-' + cli, 'must remain visible')
-            saved = self.settled_event(event['id'])
-            self.assertEqual(saved['route'], 'list')
-            self.assertEqual(saved['processing']['status'], 'limited')
-            self.assertEqual(self.observe()['external_starts'], [])
+            for path in ('route', 'queue', 'recovery'):
+                with self.subTest(cli=cli, path=path):
+                    self.fresh_wake()
+                    registered = self.m3('wake', action='install_none_connectors')['registered']
+                    self.assertEqual(registered, {'acp': 'ACPConnector', 'codex': 'CodexConnector',
+                                                  'grok': 'GrokConnector'})
+                    bot = self.wake_setup()
+                    self.install_probe()
+
+                    def switch(executor):
+                        current = self.http('GET', '/v1/bots/' + bot['id'])
+                        definition = {k: v for k, v in current.items() if k not in ('id', 'version')}
+                        definition['executors'] = [{'cli': executor, 'model': 'fixture', 'effort': 'low'}]
+                        self.http('PUT', '/v1/bots/' + bot['id'], definition, 200,
+                                  {'If-Match': '"%d"' % current['version']})
+
+                    if path == 'route':
+                        switch(cli)
+                    elif path == 'queue':
+                        self.m3('wake', action='hold')
+                        active, _ = self.post_event('active', 'held')
+                        self.wait(lambda: len(self.observe()['external_starts']) == 1, 'fake 轮次已启动')
+                    else:
+                        self.m3('wake', action='hold_queue')
+                    event, _ = self.post_event('production-' + cli, 'must remain visible')
+                    if path != 'route':
+                        self.wait(lambda: next(e for e in self.events() if e['id'] == event['id'])
+                                  ['processing'].get('reason') == 'QUEUED', '事件已排队')
+                        switch(cli)
+                        if path == 'queue':
+                            self.m3('wake', action='release')
+                            self.settled_event(active['id'])
+                        else:
+                            self.control('restart_service')
+                    saved = self.settled_event(event['id'])
+                    if path == 'route':
+                        self.assertEqual(saved['route'], 'list')
+                    self.assertEqual(saved['processing']['status'], 'limited')
+                    calls = self.observe()['calls']
+                    self.assertEqual([c for c in calls if c['kind'].startswith('connector.' + cli + '.')], [])
+                    for entry in ('start', 'send', 'resume'):
+                        self.assertEqual([c for c in calls if c['kind'] == 'connector.' + cli + '.' + entry], [])

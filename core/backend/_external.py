@@ -8,6 +8,7 @@ from core.channel import Channel
 from core.intake import Intake
 from core.api import APIError
 from core.connectors.policy import account_home
+from core.connectors import policy as external_policy
 from core.store import StoreError
 
 from .events import atomic, rows
@@ -103,6 +104,7 @@ class ExternalTurn(Turn):
     def __init__(self, *args, event_id, **kwargs):
         super().__init__(*args, **kwargs)
         self.event_id, self.result_text = event_id, ''
+        self.policy_refusal = None
 
     def environment(self):
         return {}  # no callback token, send credentials, or inherited environment
@@ -126,7 +128,12 @@ class ExternalTurn(Turn):
         super()._close(state)
 
     def finish(self, state, payload=None):
+        if payload and payload.get('code') == 'EXTERNAL_MANAGED_POLICY_REJECTED':
+            self.policy_refusal = payload.get('reason') or '无法确认托管策略，外部会话不启动'
         if super().finish(state, payload):
+            if self.policy_refusal:
+                self.backend.store.set_event_processing(self.event_id, {
+                    'stage': 'routed', 'status': 'limited', 'reason': self.policy_refusal})
             self.backend.m3.work.completed(self.event_id, self.session['bot_id'], self.id)
 
     def stopped(self, kind, evidence):
@@ -149,6 +156,17 @@ class ExternalWork:
         if tier == 'tool_policy' and (base.is_symlink() or base.is_relative_to(account_home() / 'ai')):
             return 'none'
         return tier
+
+    def restriction(self, bot, workspace=None):
+        tier = self.isolation(bot)
+        if tier not in ('tool_policy', 'verified'):
+            return '外部会话隔离未就绪，已放入列表'
+        if tier == 'tool_policy':
+            workspace = workspace or self.backend.data_dir.resolve() / 'external' / '__new_session__'
+            allowed, reason = external_policy.external_policy_decision(workspace)
+            if not allowed:
+                return reason
+        return None
 
     def plan(self, event, bot_id):
         return 'wake', {'event_id': event['id'], 'bot': bot_id}
@@ -177,17 +195,19 @@ class ExternalWork:
     async def deliver(self, bot_id, envelope):
         store = self.backend.store
         bot = store.get_bot(bot_id)
-        tier = self.isolation(bot)
-        if tier not in ('tool_policy', 'verified'):
-            raise StoreError('FORBIDDEN')
         executor = bot['definition']['executors'][0]
         driver = connector(self.backend, executor['cli'])
         sid, resource, turn_id = (uuid.uuid4().hex for _ in range(3))
         base = self.backend.data_dir.resolve() / 'external'
+        workspace = base / sid
+        reason = self.restriction(bot, workspace)
+        if reason:
+            self.deferred[bot_id] = (envelope['event_id'], reason)
+            raise StoreError('FORBIDDEN')
+        tier = self.isolation(bot)
         if base.is_symlink():
             raise StoreError('FORBIDDEN')
         base.mkdir(mode=0o700, parents=True, exist_ok=True)
-        workspace = base / sid
         policy = {'tools': [], 'workspace': str(workspace), 'read_only': True,
                   'shared_memory': False, 'environment': {}, 'structured_only': True}
         spec = {'id': sid, 'bot_id': bot_id, 'bot_version': bot['version'], 'cli': executor['cli'],
@@ -236,6 +256,9 @@ class ExternalWork:
                                 message, principal='local', event_id=envelope['event_id'])
             live(self.backend)[turn_id] = turn
         dispatch(self.backend, turn, 'send', text)
+        if turn.policy_refusal:
+            self.deferred[bot_id] = (envelope['event_id'], turn.policy_refusal)
+            raise StoreError('FORBIDDEN')
 
     def completed(self, event_id, bot_id, turn_id):
         if self.runtime.loop and not self.backend.closing.is_set():

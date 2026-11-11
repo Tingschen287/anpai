@@ -15,6 +15,7 @@ import time
 from typing import Protocol
 
 from .policy import account_home, claude_executable
+from . import policy as external_policy
 
 EXTERNAL_TOOLS = ("Read", "Glob", "Grep")
 EXTERNAL_SYSTEM_PROMPT = (
@@ -26,9 +27,10 @@ EXTERNAL_SYSTEM_PROMPT = (
 
 
 class ConnectorError(RuntimeError):
-    def __init__(self, code):
+    def __init__(self, code, reason=None):
         super().__init__(code)
         self.code = code
+        self.reason = reason
 
 
 class LeaseGate:
@@ -179,6 +181,10 @@ class ClaudeConnector:
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
+            if session.external:
+                allowed, reason = external_policy.external_policy_decision(session.workdir)
+                if not allowed:
+                    raise ConnectorError('EXTERNAL_MANAGED_POLICY_REJECTED', reason)
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"

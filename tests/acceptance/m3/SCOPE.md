@@ -22,7 +22,7 @@
 | 12 | 当前契约已提供 action-invocations、event_id/links。通过实际事件轮生成随机草稿；客户端关闭连接丢响应，同键并发/重启后仍同一份且无外部调用。正向证明 core notify 实际走 save_draft；仅允许一次无外部副作用的 fake 生成轮。重启时在 backend.start 前自检安装观测，保留启动期间计数。签名桥窗口部分按公共规矩 SKIP。 |
 | 13 | 不新增额度公开 API，注入 E 已有配置。逐一测试 bot tokens/runs、source wakeups、thread turns/hops、global tokens/runs/wakeups；global 不重复相加，人工请求继续，HTTP/WS 熔断通知。逐事件 thread 不能冒充同 thread 续轮或第九跳；缺失入口必须 FAIL。未配置额度不唤醒。 |
 | 14 | 真实 20 并发争剩余 1、重投、准入/用量的额度提交前后崩溃（独立四场景）、重启、当地午夜、夏令时回拨及旧 thread 桶不重置。熔断不自动解除；同 thread 续轮缺失不以新 thread 代测。 |
-| 15 | 按 owner 2026-11-11 决定 B，核对外部伪指令不改变 trust、配置、Decision；用离线子进程截获真实 Claude 连接器的 argv、环境及新建空目录，检查白名单和禁用自定义项，HTTP/WS 档位为 tool_policy，影子草稿不执行对外动作。其余未满足白名单的连接器保持受限。测试不宣称强隔离。 |
+| 15 | 按 owner 2026-11-11 决定 B，核对外部伪指令不改变 trust、配置、Decision；用离线子进程及已知空托管策略夹具截获真实 Claude 连接器的 argv、环境及新建空目录，检查白名单和禁用自定义项，HTTP/WS 档位为 tool_policy，影子草稿不执行对外动作。ACP、Codex、Grok 注册真实连接器实例和各自离线进程夹具，分别监视初次路由、队列投递及重启恢复。真实 Claude 目前因无法确认最终远端策略而拒绝外部启动；该夹具通过不代表真实启动可用，也不宣称强隔离。 |
 | 16 | 原文、摘要、stdout/stderr 均视为外部数据。使用 security.fixtures 与随机 bearer/password/api_key/配置秘密；插件分片、HTTP/WS、内容、账本/WAL、非空 host.logs 与所有测试审计文件扫描；跨 principal、错哈希、越界及 symlink 引用均拒绝。 |
 | 17 | 按当前 event.received 完整 Event 按 id 替换，快照含 events。断线期间分诊/路由/草稿/熔断，真实缺包先进入投影游标检测，按最后连续游标补拉，再将重复包重新送入投影；正常重启 epoch 不变，停止后恢复备份换 epoch。真实 WS 的 SO_RCVBUF=1024，持续大事件直到观测真实发送超时 ≥1 秒；逐帧比对 HTTP 流正文，完整当前帧后须为 4408，完整 JSON 才推进游标。健康订阅者同时持续读取并收到背压后的新事件；慢端按最后完整游标分页补拉并续订，与 HTTP 全量及只读账本逐字段/links 对齐。服务启动时显式 ANPAI_STREAM_MAX_EVENTS=8，同 epoch 真实裁剪后旧游标 HTTP/WS 均 410/CURSOR_EXPIRED；重取快照、分页增量及 live 续订序号连续，不漏不重。无固定 sleep、SKIP、写库或伪造响应。 |
 | 18 | 独立 Python HTTP/WS 客户端读取与校验 schema；分页、原文、去向、鉴权、Host/Origin/session 与跨素材权限均走公开接口，不依赖 Swift 或直读账本完成展示。 |
@@ -38,7 +38,7 @@
 - F3 `op=fault` 的 exit_at/pause_at 真实挂点；`cmd=hooks` 列出实际调用；boundary.json 在退出前写命中。`cmd=wake,action=hold/release` 控制测试 fake 当前轮，便于 unknown 恢复检查。
 - F4 `cmd=f4` 注入 E 额度、受控时钟与时区、已有规则切换；`cmd=wake,action=catalog` 注册合成动作策略，result 提供合成结构化草稿。所有扣费和草稿仍走产品。
 - F5 `cmd=f5` install/push/catchup/disconnect/cursor/lose_ack；`cmd=recovery,action=reconnect` 在重启后重装可信来源授权。丢确认只在真实 receive 完成后断真实插件管道。
-- F6 `cmd=f6` / `cmd=wake,action=observe` 读取真实 fake starts/inputs/environments；install_probe 先安装并自检插件/连接器/网络/子进程出口；工具、写入、记忆操作标为 unavailable，不能据此宣称通过隔离。15 的 `install_cli_fixture` 另截获生产 Claude 连接器启动参数，并用离线进程替代 CLI；即使缺少安全参数也不调用真模型。
+- F6 `cmd=f6` / `cmd=wake,action=observe` 读取真实 fake starts/inputs/environments；install_probe 先安装并自检插件/连接器/网络/子进程出口；工具、写入、记忆操作标为 unavailable，不能据此宣称通过隔离。15 的 `install_cli_fixture` 截获生产 Claude 连接器启动参数，注入已知空托管策略，并用离线进程替代 CLI；即使缺少安全参数也不调用真模型。
 - 恢复/安全 `cmd=recovery` 提供产品 daily_backup、测试配置 secrets；`action=stream_probe` 仅记录真实 send_frame 的 SlowConsumer（peer port、耗时、未发字节数、是否已起帧），原函数返回/异常原样传递，不修改发送、关闭或保留策略。验收驱动仅把隔离 config.json 中显式 stream_max_events 转成公开服务启动环境变量，不继承外部 ANPAI_*。窗口内容只在 OWNER-TRIAL.md。
 
 待 owner 确认四项始终采用保守现状：未配置额度则不唤醒；失败不自动重试；不发明群/类型/优先级；不推断来源到共享 thread 的映射。产品缺入口的后续派单须先保留这些约束。

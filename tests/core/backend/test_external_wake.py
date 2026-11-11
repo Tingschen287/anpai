@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, ledger, seed
@@ -148,6 +149,69 @@ class ExternalWakeTests(unittest.TestCase):
         self.assertEqual((event['route'], event['processing']['status'], event['processing']['reason']),
                          ('list', 'limited', '外部会话隔离未就绪，已放入列表'))
         self.assertEqual(rows(self.store, "SELECT id FROM sessions WHERE origin='event'"), [])
+
+    def test_managed_hooks_are_visible_in_list_without_start(self):
+        from core.connectors import policy
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
+        settings = policy.ManagedSettings(({'hooks': {'SessionStart': [{'hooks': [
+            {'type': 'command', 'command': 'no-op'}]}]}},))
+        with patch.object(policy, 'read_managed_settings', return_value=settings), \
+                patch('core.connectors.claude.subprocess.Popen') as spawn:
+            event_id = self.event('managed-hooks')
+            event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['route'] else None))
+            self.assertEqual((event['route'], event['processing']['status']), ('list', 'limited'))
+            self.assertIn('托管策略含钩子', event['processing']['reason'])
+            spawn.assert_not_called()
+            self.assertEqual(rows(self.store, "SELECT id FROM sessions WHERE origin='event'"), [])
+
+    def test_queued_event_rechecks_managed_policy_before_connector_start(self):
+        from core.connectors import policy
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
+        self.backend.intake.busy = lambda _: True
+        state = [policy.ManagedSettings()]
+        with patch.object(policy, 'read_managed_settings', side_effect=lambda: state[0]), \
+                patch('core.connectors.claude.subprocess.Popen') as spawn:
+            event_id = self.event('changed-after-route')
+            self.wait_for(lambda: self.store.get_event(event_id)['processing'].get('reason') == 'QUEUED')
+            state[0] = policy.ManagedSettings(({'permissions': {'additionalDirectories': ['/other']}},))
+            self.backend.intake.busy = lambda _: False
+            self.backend.m3.turn_finished('bot')
+            event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['processing']
+                                          ['status'] == 'limited' else None))
+            self.assertIn('额外目录', event['processing']['reason'])
+            spawn.assert_not_called()
+            self.assertEqual(rows(self.store, "SELECT id FROM sessions WHERE origin='event'"), [])
+
+    def test_managed_policy_change_at_spawn_is_reported_on_event(self):
+        from core.connectors import policy
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
+        unsafe = policy.ManagedSettings(({'hooks': {'SessionStart': [{'hooks': [
+            {'type': 'command', 'command': 'no-op'}]}]}},))
+        with patch.object(policy, 'read_managed_settings',
+                          side_effect=[policy.ManagedSettings(), policy.ManagedSettings(), unsafe]), \
+                patch('core.connectors.claude.subprocess.Popen') as spawn:
+            event_id = self.event('changed-before-spawn')
+            event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['processing']
+                                          ['status'] == 'limited' else None))
+            self.assertIn('托管策略含钩子', event['processing']['reason'])
+            spawn.assert_not_called()
+
+    def test_delayed_spawn_refusal_updates_already_delivered_event(self):
+        from core.connectors import policy
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
+        state, delayed = [policy.ManagedSettings()], []
+        with patch.object(policy, 'read_managed_settings', side_effect=lambda: state[0]), \
+                patch('core.backend._external.dispatch', side_effect=lambda *args: delayed.append(args)), \
+                patch('core.connectors.claude.subprocess.Popen') as spawn:
+            event_id = self.event('delayed-spawn')
+            self.wait_for(lambda: self.store.get_event(event_id)['processing'].get('reason') == 'DELIVERED')
+            self.assertEqual(len(delayed), 1)
+            state[0] = policy.ManagedSettings(({'hooks': {'SessionStart': []}},))
+            dispatch(*delayed[0])
+            event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['processing']
+                                          ['status'] == 'limited' else None))
+            self.assertIn('托管策略含钩子', event['processing']['reason'])
+            spawn.assert_not_called()
 
     def test_event_session_cannot_be_reused_as_a_human_turn_or_resume(self):
         event_id = self.event('no-downgrade')
