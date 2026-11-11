@@ -273,8 +273,21 @@ class IntakeTests(unittest.IsolatedAsyncioTestCase):
             if path.is_file():
                 self.assertNotIn(b'random-configured-secret', path.read_bytes())
 
+    async def test_emit_requires_events_emit_grant_before_receiving(self):
+        params = dict(source='synthetic', sender_id='u', dedupe_key='rpc', raw_text='body')
+        for grants in (set(), {'panels.update'}):
+            with self.subTest(grants=grants):
+                auth = SimpleNamespace(enabled=True, sources={'synthetic'}, trust='external', grants=grants)
+                with patch.object(self.intake, 'receive') as receive:
+                    with self.assertRaises(StoreError) as caught:
+                        await self.intake.emit('fake', params, auth)
+                    self.assertEqual(caught.exception.code, 'FORBIDDEN')
+                    receive.assert_not_called()
+                self.assertEqual(self.store.event_snapshot()['events'], [])
+
     async def test_emit_and_symlink_hash_and_path_refusals(self):
-        auth = SimpleNamespace(enabled=True, sources={'synthetic'}, trust='external')
+        auth = SimpleNamespace(enabled=True, sources={'synthetic'}, trust='external',
+                               grants={'events.emit'})
         params = {'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 'rpc', 'raw_text': 'body'}
         self.assertEqual(await self.intake.emit('fake', params, auth), {'accepted': True})
         self.assertEqual(await self.intake.emit('fake', params, auth), {'accepted': True})

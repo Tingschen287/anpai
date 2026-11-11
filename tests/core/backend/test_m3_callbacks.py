@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, ledger
@@ -39,6 +40,26 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
             self.backend.handle('get_plugins_id_panels_panel', {'id': 'p', 'panel': 'other'}, {}, None, {})
         with self.assertRaises(StoreError):
             await self.backend.m3.panel('p', panel, Authorization())
+
+    async def test_runtime_emit_requires_grant_and_still_receives_with_grant(self):
+        runtime = self.backend.m3
+        params = dict(source='synthetic', sender_id='u', dedupe_key='rpc', raw_text='body')
+        with patch.object(runtime, 'schedule') as schedule:
+            for grants in (frozenset(), frozenset({'panels.update'})):
+                with self.subTest(grants=grants), patch.object(runtime.intake, 'receive') as receive:
+                    auth = Authorization(True, grants, frozenset({'synthetic'}), 'external')
+                    with self.assertRaises(StoreError) as caught:
+                        await runtime.emit('p', params, auth)
+                    self.assertEqual(caught.exception.code, 'FORBIDDEN')
+                    receive.assert_not_called()
+                    schedule.assert_not_called()
+            self.assertEqual(self.store.list_events()['items'], [])
+            self.store.register_principal('plugin:p', 'plugin', 'stdio')
+            auth = Authorization(True, frozenset({'events.emit'}), frozenset({'synthetic'}), 'external')
+            self.assertEqual(await runtime.emit('p', params, auth), {'accepted': True})
+            event, = self.store.list_events()['items']
+            self.assertEqual((event['source'], event['trust']), ('synthetic', 'external'))
+            schedule.assert_called_once_with(event['id'])
 
     async def test_rpc_conflict_is_precise_and_connection_survives(self):
         count = 0

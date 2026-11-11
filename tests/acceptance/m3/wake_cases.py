@@ -228,11 +228,37 @@ class WakeCases:
                 self.settled_event(restored['id'])
                 self.assertEqual(len(self.observe()['external_starts']), starts + 1,
                                  '产品缺陷: owner 解除后没有按当前配置恢复准入')
+                restored_bucket = next(r for r in self.http('GET', '/v1/limits')['items']
+                    if all(r[field] == bucket[field] for field in
+                           ('scope', 'key', 'metric', 'period', 'timezone', 'window_start')))
+                configured = json.loads((self.root / 'data/limits.json').read_text())['limits']
+                self.assertEqual(restored_bucket['maximum'], configured[scope][metric],
+                                 '产品缺陷: 手动解除改变或清除了配置上限')
         self.fresh_wake()
         self.wake_setup({})
         event, _ = self.post_event('unconfigured', 'must not wake')
         self.settled_event(event['id'])
         self.assertEqual(self.observe()['external_starts'], [])
+        self.fresh_wake()
+        # Exercise the startup default without wake_setup/F4 or an injected clock.
+        limits_path = self.root / 'data/limits.json'
+        self.assertFalse(limits_path.exists())
+        fixture = json.loads((self.root / 'test-config.json').read_text())
+        self.assertFalse({'limits', 'clock'} & fixture.get('m3', {}).keys())
+        self.triage()
+        self.bot('wake')
+        self.thread_source()
+        event, _ = self.post_event('missing-file-http', 'must not wake')
+        plugin_event = self.thread_event('missing-file-plugin')
+        for item in (event, plugin_event):
+            self.assertEqual(self.settled_event(item['id'])['processing']['status'], 'limited')
+        self.control('wait_recovery_cycle')
+        self.control('wait_recovery_cycle')
+        self.assertFalse(limits_path.exists())
+        observed = self.observe()
+        self.assertEqual(observed['external_starts'], [])
+        self.assertEqual(observed['external_inputs'], [])
+        self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
 
     def test_14_quota_restart_and_clock(self):
         from quota_recovery import check_quota_crashes
@@ -276,6 +302,11 @@ class WakeCases:
         rows = self.http('GET', '/v1/limits')['items']
         windows = {r['window_start'] for r in rows if r['scope'] == 'source' and r['timezone'] == 'America/Los_Angeles'}
         self.assertEqual(windows, {'2026-11-12T08:00:00Z', '2026-11-13T08:00:00Z'})
+        source_rows = [r for r in rows if r['scope'] == 'source' and r['timezone'] == 'America/Los_Angeles']
+        self.assertEqual(len(source_rows), 2)
+        self.assertEqual({r['window_start']: r['used'] for r in source_rows},
+                         {'2026-11-12T08:00:00Z': 1, '2026-11-13T08:00:00Z': 1},
+                         '产品缺陷: 跨当地午夜的 source 用量没有分属各自窗口')
         shared = [r for r in rows if r['scope'] == 'thread']
         self.assertEqual(len(shared), 2)
         self.assertEqual({r['key'] for r in shared}, {r['key'] for r in original})
