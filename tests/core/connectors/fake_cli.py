@@ -42,6 +42,21 @@ def result(error=False, input_tokens=7, output_tokens=3):
 
 
 def cancel(signum, frame):
+    if mode == "two_stage_orphan_after_interrupt":
+        child = os.fork()
+        if child == 0:
+            os.setpgid(0, 0)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            null = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(null, 1)
+            os.dup2(null, 2)
+            Path("late-orphan").write_text(str(os.getpid()))
+            time.sleep(30)
+            os._exit(0)
+        deadline = time.monotonic() + 2
+        while not Path("late-orphan").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        sys.exit(0)
     if mode == "two_stage_escape_after_interrupt":
         deadline = time.monotonic() + 2
         while not Path("child-escaped").exists() and time.monotonic() < deadline:

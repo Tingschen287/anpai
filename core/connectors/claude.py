@@ -338,7 +338,31 @@ class ClaudeConnector:
         return False
 
     @staticmethod
-    def _descendant_groups(turn):
+    def _session_processes(session):
+        """Find same-user processes still in the CLI's original OS session."""
+        try:
+            proc = subprocess.run(['ps', '-axo', 'pid=,uid='], capture_output=True,
+                                  text=True, check=True, timeout=2,
+                                  env={**os.environ, 'LC_ALL': 'C'})
+            members = set()
+            for line in proc.stdout.splitlines():
+                values = line.split()
+                if len(values) != 2:
+                    raise ValueError('invalid process table')
+                pid, uid = map(int, values)
+                if uid != os.getuid():
+                    continue
+                try:
+                    if os.getsid(pid) == session:
+                        members.add(pid)
+                except OSError as error:
+                    if error.errno != errno.ESRCH:
+                        return None
+            return frozenset(members)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+
+    def _descendant_groups(self, turn):
         """Snapshot all live descendant process groups before sending SIGINT.
 
         Some Claude background tools create a separate group. If inspection fails,
@@ -356,16 +380,23 @@ class ClaudeConnector:
                 pid, parent, group = map(int, values)
                 table[pid] = (parent, group)
             root = turn.process.pid
-            if root not in table:
+            members = self._session_processes(root)
+            if root not in table or members is None or root not in members:
                 return None
-            descendants = {root}
+            descendants = {root} | set(members)
             while True:
                 expanded = descendants | {pid for pid, (parent, _) in table.items() if parent in descendants}
                 if expanded == descendants:
                     break
                 descendants = expanded
-            groups = frozenset(table[pid][1] for pid in descendants)
-            return (groups, frozenset(descendants)) if groups and all(group > 1 for group in groups) else None
+            groups = set()
+            for pid in descendants:
+                try:
+                    groups.add(table[pid][1] if pid in table else os.getpgid(pid))
+                except OSError as error:
+                    if error.errno != errno.ESRCH:
+                        return None
+            return (frozenset(groups), frozenset(descendants)) if groups and all(group > 1 for group in groups) else None
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
 
@@ -396,8 +427,16 @@ class ClaudeConnector:
         return True
 
     def _all_stopped(self, turn):
-        return self._stopped(turn) and (turn.cancel_at is None or (
-            self._groups_stopped(turn.cancel_groups) and self._processes_stopped(turn.cancel_processes)))
+        if not self._stopped(turn):
+            return False
+        if turn.cancel_at is None:
+            return True
+        if not (self._groups_stopped(turn.cancel_groups) and self._processes_stopped(turn.cancel_processes)):
+            return False
+        # Include children reparented before the snapshot and children started
+        # between the snapshot and exit, as long as they stay in the CLI session.
+        members = self._session_processes(turn.process.pid)
+        return members is not None and not members
 
     def _run(self, turn, prompt):
         proc, pending, streamed = turn.process, bytearray(), set()

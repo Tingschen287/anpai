@@ -193,6 +193,29 @@ class ClaudeTests(unittest.TestCase):
         self.assertFalse(turn.stopped)
         self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
 
+    def test_child_started_after_signal_in_same_session_blocks_stop(self):
+        import signal
+        turn = self.send(mode="two_stage_orphan_after_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.cli.interrupt(self.session, **self.lease())
+        try:
+            self.output(turn)
+            child = int(Path(self.tmp.name, "late-orphan").read_text())
+            self.assertNotIn(child, turn.cancel_processes)
+            self.assertEqual(os.getsid(child), turn.process.pid)
+            self.assertFalse(turn.stopped)
+            self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        finally:
+            marker = Path(self.tmp.name, "late-orphan")
+            if marker.exists():
+                try:
+                    os.kill(int(marker.read_text()), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
     def test_failed_descendant_inspection_cannot_prove_stopped(self):
         from unittest.mock import patch
         turn = self.send(mode="two_stage_exit_on_interrupt")
