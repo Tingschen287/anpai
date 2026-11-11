@@ -573,6 +573,46 @@ class ClaudeTests(unittest.TestCase):
         Path(self.tmp.name, 'continue-two-stage').touch()
         self.output(turn)
 
+    def _cleanup_identity_failure_settles_unknown(self, missing_anchor):
+        self.cli.turn_timeout = 1
+        turn = self.send(mode='two_stage_exit_on_interrupt')
+        deadline = time.monotonic() + .8
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        if missing_anchor:
+            turn.root_identity = None
+        try:
+            with patch.object(self.cli, '_process_info', side_effect=OSError(errno.EIO, 'synthetic')):
+                events, _ = self.output(turn)
+            self.assertIsNone(turn.process.returncode)
+            self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+            self.assertTrue(turn.drained.is_set())
+            self.assertFalse(turn.stopped)
+            self.assertTrue(all(stream.closed for stream in
+                                (turn.process.stdin, turn.process.stdout, turn.process.stderr)))
+            self.assertTrue(any(e['data'].get('kind') == 'error' for e in events))
+            with self.assertRaises(ConnectorError):
+                self.send()
+        finally:
+            if turn.process.poll() is None:
+                turn.process.kill()
+            turn.process.wait(timeout=3)
+
+    def test_missing_root_identity_and_wait_timeout_drains_unknown(self):
+        self._cleanup_identity_failure_settles_unknown(True)
+
+    def test_cleanup_root_identity_eio_and_wait_timeout_drains_unknown(self):
+        self._cleanup_identity_failure_settles_unknown(False)
+
+    def test_unexpected_stop_verification_exception_drains_unknown(self):
+        with patch.object(self.cli, '_all_stopped', side_effect=RuntimeError('synthetic')):
+            turn = self.send()
+            events, _ = self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertFalse(turn.stopped)
+        self.assertTrue(any(e['data'].get('kind') == 'error' for e in events))
+
     def test_sampled_foreground_daemon_is_cleaned_before_interrupted(self):
         turn = self.send(mode="two_stage_foreground_daemon")
         deadline = time.monotonic() + 4
@@ -713,24 +753,34 @@ class ClaudeTests(unittest.TestCase):
         self.assertEqual((turn.state, self.session.state), ("succeeded", "idle"))
         self.assert_process_gone(child)
 
-    def test_background_daemon_orphaned_before_interrupt_remains_unknown(self):
+    def test_known_limit_instant_orphan_with_new_session_is_not_observable(self):
         turn = self.send(mode="two_stage_orphan_before_interrupt")
         deadline = time.monotonic() + 3
         while not turn.result_seen and time.monotonic() < deadline:
             time.sleep(.01)
         self.assertTrue(turn.result_seen)
         child = self.owned_child("early-orphan")
+        known = self.owned_child("known-child")
+        self.assertNotEqual(os.getsid(child), turn.root_identity.session)
+        self.assertNotEqual(self.cli._process_info(child).parent, turn.process.pid)
+        # Known limitation: the daemon detached and created a session within
+        # one sampling interval, before it could be observed.
+        time.sleep(1.2)
+        self.assertNotIn(child, {info.pid for info in turn.observed_descendants.values()})
+        self.assertIn(known, {info.pid for info in turn.observed_descendants.values()})
         self.cli.interrupt(self.session, **self.lease())
-        events, _ = self.output(turn)
-        os.kill(child, 0)  # The detached descendant is not safe to identify.
+        self.output(turn)
+        os.kill(child, 0)
+        self.assert_process_gone(known)
         self.assertNotIn(child, turn.cancel_processes)
-        self.assertTrue(turn.uncontained_background)
-        self.assertFalse(turn.stopped)
-        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
-        errors = [event["data"]["payload"].get("code") for event in events if event["data"].get("kind") == "error"]
-        self.assertIn("background_ancestry_unverified", errors)
+        self.assertTrue(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        writes = Path(self.tmp.name, "early-orphan-writes")
+        size = writes.stat().st_size
+        time.sleep(.15)
+        self.assertGreater(writes.stat().st_size, size)
 
-    def test_reparented_same_session_process_has_unverified_ancestry(self):
+    def test_reparented_same_session_process_is_cleaned_before_interrupted(self):
         turn = self.send(mode="two_stage_session_orphan")
         deadline = time.monotonic() + 3
         while not turn.result_seen and time.monotonic() < deadline:
@@ -738,13 +788,13 @@ class ClaudeTests(unittest.TestCase):
         self.assertTrue(turn.result_seen)
         child = self.owned_child("session-orphan")
         self.assertEqual(os.getsid(child), turn.process.pid)
+        self.assertNotIn(child, {info.pid for info in turn.observed_descendants.values()})
         self.cli.interrupt(self.session, **self.lease())
-        events, _ = self.output(turn)
-        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
-        self.assertFalse(turn.stopped)
-        errors = [event["data"]["payload"].get("code") for event in events if event["data"].get("kind") == "error"]
-        self.assertIn("background_ancestry_unverified", errors)
-        os.kill(child, 0)  # A same-session PID alone does not prove ancestry.
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assertTrue(turn.stopped)
+        self.assertIn(child, turn.cancel_processes)
+        self.assert_process_gone(child)
 
     def test_child_started_after_signal_in_same_session_blocks_stop(self):
         turn = self.send(mode="two_stage_orphan_after_interrupt")

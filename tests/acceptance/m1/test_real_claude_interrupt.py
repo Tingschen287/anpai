@@ -4,7 +4,7 @@ ANPAI_M1_REAL_CLAUDE=1 ANPAI_M1_PROBE_PHASE=final \
 ANPAI_M1_PROBE_CALLS=/private/tmp/<private-ledger> python3.12 \
     tests/acceptance/m1/test_real_claude_interrupt.py
 
-At most sixteen Claude launches in the same ledger, including all earlier runs,
+At most eighteen Claude launches in the same ledger, including all earlier runs,
 retries and the post-fix continuation. Model defaults to Haiku.
 """
 import fcntl
@@ -30,7 +30,8 @@ REAL = os.getenv('ANPAI_M1_REAL_CLAUDE') == '1'
 EVIDENCE = Path(__file__).parent / 'evidence'
 PRIVATE_KEYS = {'email', 'username', 'account', 'organization', 'apiKeySource', 'cwd', 'home',
                 'original_cwd', 'memory_paths', 'messaging_socket_path', 'mcp_servers', 'plugins',
-                'agents', 'skills', 'slash_commands', 'terminal_slash_commands'}
+                'agents', 'skills', 'slash_commands', 'terminal_slash_commands', 'signature',
+                'thinking', 'credential_expires_at', 'rate_limit_info', 'unifiedWindows'}
 
 
 def clean(value):
@@ -48,13 +49,22 @@ def clean(value):
 
 
 def background_result_ready(records):
-    starts = [item['monotonic'] for item in records
-              if item['event'].get('type') == 'assistant' and any(
-                  block.get('type') == 'tool_use' and block.get('name') == 'Bash'
-                  and block.get('input', {}).get('run_in_background') is True
-                  for block in item['event'].get('message', {}).get('content', []))]
-    return bool(starts and any(item['event'].get('type') == 'result' and item['monotonic'] > starts[0]
-                               for item in records))
+    calls = set()
+    returned = set()
+    for item in records:
+        event = item['event']
+        blocks = event.get('message', {}).get('content', [])
+        blocks = [block for block in blocks if isinstance(block, dict)] if isinstance(blocks, list) else []
+        if event.get('type') == 'assistant':
+            calls.update(block['id'] for block in blocks if block.get('type') == 'tool_use'
+                         and block.get('name') == 'Bash' and block.get('id')
+                         and block.get('input', {}).get('run_in_background') is True)
+        elif event.get('type') == 'user':
+            returned.update(block.get('tool_use_id') for block in blocks
+                            if block.get('type') == 'tool_result' and block.get('tool_use_id') in calls)
+        elif event.get('type') == 'result' and returned:
+            return True
+    return False
 
 
 
@@ -102,8 +112,8 @@ def reserve(phase, scenario):
         fcntl.flock(stream, fcntl.LOCK_EX)
         stream.seek(0)
         count = sum(json.loads(line)['event'] == 'start' for line in stream if line.strip())
-        if count >= 16:
-            raise RuntimeError('real Claude call budget exhausted (16)')
+        if count >= 18:
+            raise RuntimeError('real Claude call budget exhausted (18)')
         call = count + 1
         stream.write(json.dumps({'event': 'start', 'call': call, 'phase': phase, 'scenario': scenario}) + '\n')
         stream.flush()
@@ -140,12 +150,12 @@ class ObservedClaude(ClaudeConnector):
 
 
 class ProbeBudgetTests(unittest.TestCase):
-    def test_private_ledger_refuses_seventeenth_start(self):
+    def test_private_ledger_refuses_nineteenth_start(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'calls.jsonl'
             with patch.dict(os.environ, {'ANPAI_M1_PROBE_CALLS': str(path)}):
-                self.assertEqual([reserve('before', 'background') for _ in range(16)], list(range(1, 17)))
+                self.assertEqual([reserve('before', 'background') for _ in range(18)], list(range(1, 19)))
                 with self.assertRaises(RuntimeError):
                     reserve('before', 'background')
             self.assertEqual(path.stat().st_mode & 0o077, 0)
@@ -160,10 +170,13 @@ class ProbeBudgetTests(unittest.TestCase):
         records = [
             {'monotonic': 1, 'event': {'type': 'result'}},
             {'monotonic': 2, 'event': {'type': 'assistant', 'message': {'content': [
-                {'type': 'tool_use', 'name': 'Bash', 'input': {'run_in_background': True}}]}}},
+                {'type': 'tool_use', 'id': 'new-call', 'name': 'Bash', 'input': {'run_in_background': True}}]}}},
+            {'monotonic': 3, 'event': {'type': 'result'}},
         ]
         self.assertFalse(background_result_ready(records))
-        records.append({'monotonic': 3, 'event': {'type': 'result'}})
+        records.append({'monotonic': 4, 'event': {'type': 'user', 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': 'new-call'}]}}})
+        records.append({'monotonic': 5, 'event': {'type': 'result'}})
         self.assertTrue(background_result_ready(records))
 
 
@@ -171,8 +184,8 @@ class ProbeBudgetTests(unittest.TestCase):
 class RealClaudeInterruptProbe(unittest.TestCase):
     def probe(self, scenario):
         phase = os.environ.get('ANPAI_M1_PROBE_PHASE')
-        if phase not in ('before', 'before2', 'after', 'final', 'final2', 'final3'):
-            self.fail('ANPAI_M1_PROBE_PHASE must be before, before2, after, final, final2 or final3')
+        if phase not in ('before', 'before2', 'after', 'final', 'final2', 'final3', 'final4'):
+            self.fail('unknown ANPAI_M1_PROBE_PHASE')
         path = EVIDENCE / f'claude-interrupt-{phase}-{scenario}.json'
         if path.exists():
             self.fail('evidence file exists; do not overwrite a previous observation')
@@ -199,7 +212,7 @@ class RealClaudeInterruptProbe(unittest.TestCase):
             try:
                 deadline = time.monotonic() + 110
                 while time.monotonic() < deadline and not turn.drained.is_set():
-                    ready = turn.result_seen if scenario in ('background', 'natural') else any(
+                    ready = background_result_ready(cli.raw) if scenario in ('background', 'natural') else any(
                         item['event'].get('type') == 'assistant' and any(
                             block.get('type') == 'tool_use' and block.get('name') == 'Bash'
                             for block in item['event'].get('message', {}).get('content', []))
@@ -335,6 +348,7 @@ class RealClaudeInterruptProbe(unittest.TestCase):
                         self.assertTrue(natural_sleeps, 'continuation did not observe a live sleep')
                         self.assertFalse(natural_remaining)
                         self.assertEqual(cli.cleanup_actions[action_start:], [], 'natural completion triggered cleanup')
+                        self.assertEqual(next_turn.process.returncode, 0)
                         self.assertGreaterEqual(evidence['continuation']['seconds_from_background_call_to_drained'], 19)
             if scenario == 'natural':
                 self.assertIsNone(signal_at)

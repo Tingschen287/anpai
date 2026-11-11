@@ -139,7 +139,6 @@ class Turn:
     unverified_processes: frozenset[int] = frozenset()
     snapshot_error: str | None = None
     cleanup_error: str | None = None
-    uncontained_background: bool = False
     unknown_reported: bool = False
     offset: int = 0
     cancel_at: float | None = None
@@ -263,7 +262,7 @@ class ClaudeConnector:
                 try:
                     # The unreaped child still owns its PID while gate.lock is held.
                     turn.root_identity = self._process_info(turn.process.pid)
-                except (OSError, ValueError, IndexError):
+                except Exception:
                     turn.root_identity = None
             except OSError:
                 self._unknown(turn, "spawn_failed")
@@ -374,17 +373,6 @@ class ClaudeConnector:
                 if block.get("type") == "text" and kind == "assistant" and not streamed:
                     self._emit(turn, "text", block["text"])
                 elif block.get("type") in ("tool_use", "tool_result"):
-                    if kind == "assistant" and block.get("type") == "tool_use" and block.get("name") == "Bash":
-                        tool_input = block.get("input")
-                        if isinstance(tool_input, dict) and tool_input.get("run_in_background") is True:
-                            command = tool_input.get("command")
-                            # An arbitrary background program can daemonize before
-                            # inspection, escaping both ancestry and the session.
-                            # This literal sleep and optional shell echo cannot fork.
-                            if not isinstance(command, str) or not re.fullmatch(
-                                    r"\s*(?:/bin/|/usr/bin/)?sleep\s+[0-9]+(?:\.[0-9]+)?"
-                                    r"(?:\s*;\s*echo(?:\s+[A-Za-z0-9_.!-]+)*)?\s*", command):
-                                turn.uncontained_background = True
                     self._emit(turn, "tool_call" if block["type"] == "tool_use" else "tool_result", block)
             if kind == "assistant":
                 streamed.clear()
@@ -611,6 +599,23 @@ class ClaudeConnector:
         try:
             if current[root] != turn.root_identity:
                 return None
+            # The root owns a private session, so an orphan still in that
+            # session belongs to this turn even if sampling missed its parent.
+            root_info = current[root]
+            root_members = self._session_processes({root_info.session}, table)
+            if root_members is None:
+                return None
+            for pid in root_members - {info.pid for info in snapshot.values()}:
+                try:
+                    info = self._process_info(pid)
+                except ProcessLookupError:
+                    continue
+                parent, group, uid, state = table[pid]
+                if (state.startswith('Z') or info.session != root_info.session or
+                        info.uid != root_info.uid or uid != info.uid or
+                        info.group != group or info.started < root_info.started):
+                    return None
+                snapshot[_process_key(info)] = info
             groups = {info.group for info in snapshot.values()}
             if not groups or any(group <= 1 for group in groups):
                 return None
@@ -738,8 +743,6 @@ class ClaudeConnector:
             return False
         alive, issue = self._inspect_cancelled(turn)
         turn.cleanup_error = issue
-        if turn.uncontained_background:
-            turn.cleanup_error = turn.cleanup_error or 'background_ancestry_unverified'
         return not alive and turn.cleanup_error is None
 
     @staticmethod
@@ -844,64 +847,77 @@ class ClaudeConnector:
                         self._map(turn, json.loads(pending), streamed)
         except ConnectorError as error:
             failure = error.code
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except Exception:
             failure = "invalid_stream"
         finally:
-            # Timeout/parse cleanup can itself kill the process. Only an exit
-            # observed before that cleanup can prove a delivered interrupt stopped it.
-            with self.gate.lock:
-                turn.exited_before_cleanup = turn.exited_before_cleanup or proc.poll() is not None
-                cancelled = turn.cancel_at is not None
-            if self._poll(turn) is None:
-                try:
-                    self._kill(turn)
-                except PermissionError:
-                    failure = 'process_permission_denied'
-                except OSError:
-                    failure = 'process_cleanup_unconfirmed'
             try:
+                # Only an exit observed before our cleanup proves an interrupt stopped it.
+                cancelled = turn.cancel_at is not None
+                try:
+                    with self.gate.lock:
+                        turn.exited_before_cleanup = turn.exited_before_cleanup or proc.poll() is not None
+                    if self._poll(turn) is None:
+                        self._kill(turn)
+                except PermissionError:
+                    failure = failure or 'process_permission_denied'
+                except Exception:
+                    failure = failure or 'process_cleanup_unconfirmed'
+                try:
+                    with self.gate.lock:
+                        proc.wait(timeout=1)
+                except TimeoutExpired:
+                    failure = failure or 'process_exit_unconfirmed'
+                except Exception:
+                    failure = failure or 'process_cleanup_unconfirmed'
+                if cancelled and not cleaned:
+                    try:
+                        if self._poll(turn) is None:
+                            turn.cleanup_error = 'process_exit_unconfirmed'
+                        else:
+                            turn.cleanup_error = self._cleanup_descendants(turn)
+                    except Exception:
+                        turn.cleanup_error = 'background_cleanup_unconfirmed'
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None and stream not in detached:
+                        try:
+                            stream.close()
+                        except Exception:
+                            failure = failure or 'process_cleanup_unconfirmed'
+                try:
+                    turn.stopped = proc.returncode is not None and self._all_stopped(turn)
+                    if turn.cancel_at is not None and turn.exited_before_cleanup and not failure:
+                        deadline = time.monotonic() + .5
+                        while not turn.stopped and time.monotonic() < deadline:
+                            time.sleep(.01)
+                            turn.stopped = self._all_stopped(turn)
+                except Exception:
+                    turn.stopped = False
+                    failure = failure or 'process_cleanup_unconfirmed'
                 with self.gate.lock:
-                    proc.wait(timeout=1)
-            except TimeoutExpired:
-                failure = failure or 'process_exit_unconfirmed'
-            if cancelled and not cleaned:
-                if self._poll(turn) is None:
-                    turn.cleanup_error = 'process_exit_unconfirmed'
-                else:
-                    turn.cleanup_error = self._cleanup_descendants(turn)
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                if stream not in detached:
-                    stream.close()
-            # Descendants may take a moment to disappear after group cleanup.
-            # A group that survives is never treated as stopped.
-            turn.stopped = self._all_stopped(turn)
-            if turn.cancel_at is not None and turn.exited_before_cleanup and not failure:
-                deadline = time.monotonic() + .5
-                while not turn.stopped and time.monotonic() < deadline:
-                    time.sleep(.01)
-                    turn.stopped = self._all_stopped(turn)
-            with self.gate.lock:
-                # An explicit error result can explain a normal nonzero exit (for
-                # example login failure). A signal or a nonzero exit after a
-                # provisional success cannot establish successful completion.
-                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
-                                    turn.result_state == "failed")
-                abnormal_exit = proc.returncode != 0 and not reported_failure
-                if (turn.cancel_at is not None and turn.exited_before_cleanup
-                        and not failure and turn.stopped):
-                    turn.stop_kind = "cancel_receipt" if turn.state == "interrupted" else "execution_stopped"
-                    turn.state, turn.session.state = "interrupted", "idle"
-                elif failure or abnormal_exit or not turn.result_seen or not turn.stopped:
-                    reason = (turn.cleanup_error or
-                              ("background_cleanup_unconfirmed" if turn.cancel_at is not None and not turn.stopped
-                               else "abnormal_exit" if abnormal_exit else "missing_result"))
-                    self._unknown(turn, failure or reason)
-                elif turn.cancel_at is None:
-                    turn.state = turn.result_state
-                    turn.session.state = "idle"
-                elif turn.state == "unknown":
-                    turn.session.state = "unknown"
-                else:
-                    turn.session.state = "idle"
+                    # An explicit error result can explain a positive exit code.
+                    reported_failure = (proc.returncode is not None and proc.returncode > 0 and
+                                        turn.cancel_at is None and turn.result_state == "failed")
+                    abnormal_exit = proc.returncode != 0 and not reported_failure
+                    if (turn.cancel_at is not None and turn.exited_before_cleanup
+                            and not failure and turn.stopped):
+                        turn.stop_kind = "cancel_receipt" if turn.state == "interrupted" else "execution_stopped"
+                        turn.state, turn.session.state = "interrupted", "idle"
+                    elif failure or abnormal_exit or not turn.result_seen or not turn.stopped:
+                        reason = (turn.cleanup_error or
+                                  ("background_cleanup_unconfirmed" if turn.cancel_at is not None and not turn.stopped
+                                   else "abnormal_exit" if abnormal_exit else "missing_result"))
+                        self._unknown(turn, failure or reason)
+                    elif turn.cancel_at is None:
+                        turn.state = turn.result_state
+                        turn.session.state = "idle"
+                    elif turn.state == "unknown":
+                        turn.session.state = "unknown"
+                    else:
+                        turn.session.state = "idle"
+            except Exception:
+                turn.stopped = False
+                with self.gate.lock:
+                    self._unknown(turn, 'process_cleanup_unconfirmed')
+            finally:
                 turn.drained.set()
                 turn.events.put(None)

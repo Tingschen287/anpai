@@ -111,10 +111,21 @@ if mode == "two_stage_orphan_before_interrupt":
         os.dup2(null, 1)
         os.dup2(null, 2)
         Path("early-orphan").write_text(str(os.getpid()))
-        time.sleep(30)
-        os._exit(0)
+        while True:
+            with open("early-orphan-writes", "a", encoding="utf-8") as output:
+                output.write("writing\n")
+            time.sleep(.05)
     os.waitpid(child, 0)
     while not Path("early-orphan").exists():
+        time.sleep(.01)
+    # A second, observable child must still be collected when the daemon escapes.
+    import subprocess
+    subprocess.Popen([sys.executable, "-c",
+        "import os,signal,time; from pathlib import Path; "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); "
+        "Path('known-child').write_text(str(os.getpid())); time.sleep(30)"],
+        process_group=0, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while not Path("known-child").exists():
         time.sleep(.01)
 if mode == "two_stage_foreground_daemon":
     # Keep the intermediate parent alive long enough for periodic sampling,
@@ -213,7 +224,7 @@ if mode.startswith("two_stage"):
     emit(dict(type="assistant", message=dict(content=[dict(type="tool_use", id="background-1", name="Bash",
         input=dict(command=("python3 daemon.py" if mode in ("two_stage_orphan_before_interrupt", "two_stage_foreground_daemon") else
                             "sleep 30; echo done" if mode == "two_stage_complex_group" else "sleep 30"),
-                   run_in_background=mode != "two_stage_foreground_daemon"))])))
+                   run_in_background=mode not in ("two_stage_foreground_daemon", "two_stage_orphan_before_interrupt")))])))
     emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="background-1",
         content="Command running in background with ID: fake-background")])))
     text("后台任务已开始。")

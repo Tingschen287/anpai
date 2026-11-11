@@ -31,3 +31,10 @@
 - 本次探针退出码 1：续写开始时 CLI 先发出了上一轮的成功 result，探针误把它当作本轮后台命令的 result，提前采样，未捕获本轮 sleep 的 PID。上述自然结束事实来自任务启动、完成及 exit 0 原始事件，并非本机 sleep PID 观察；已修正探针等待本轮后台 Bash 后的 result，未再调用模型。
 - 本轮共新增 6 次调用，累计 16/16。前台对照（调用 14）发生在补齐后代 PID 复用身份记录之前；最终版前台场景未另行调用。
 - 调用 15、16 后，smoke 发现 ACP 继承的旧收尾路径需要兼容保护，遂在 `_kill` 中增加仅适用于 ACP 的分支。复核又补了进程表缺项时的身份查询和未知错误码保护，防止把无法查证误当作已退出。额度已用完，这些改动后的提交未再运行真 CLI；相关分支由合成进程回归验证。
+
+## 第 4 轮：最终版本复验
+
+- 无界面，Haiku / low；沿用私有调用账，累计上限 18。经过过滤的事件及进程快照见 `claude-interrupt-final4-background.json`。
+- 调用 17：后台 `sleep 60`，本轮 Bash 工具调用及对应工具结果后的首个 result 约 10 秒后发 SIGINT。之后收到 `task_notification`、`task_updated`、`background_tasks_changed`，没有取消 result；CLI exit 0，打断后 1.452 秒排空。记录的 sleep PID 89106 已结束；执行后代收尾，轮次 interrupted、会话 idle。
+- 调用 18：同一会话后台 `sleep 20`，未打断；CLI exit 0，轮次 succeeded、会话 idle。本轮 sleep PID 89365 曾存活，距 Bash 工具调用 23.059 秒后排空时已结束；没有触发根进程强杀或后代收尾，符合自然结束。
+- 第 18 次先收到上一轮 success result；探针等待本轮后台 Bash、相同 tool-use ID 的工具结果及其后的 result，才记录本轮进程。两次调用结束后，本轮记录的 claude 和 sleep 均无残留；其他会话的既有 claude 进程未动。累计 18/18。

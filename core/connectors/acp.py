@@ -283,9 +283,9 @@ class ACPConnector(ClaudeConnector):
     def _run(self, turn, text, model, lease_id, generation, principal):
         proc, pending, failure = turn.process, bytearray(), None
         started, receipt_at, terminated = time.monotonic(), None, False
-        self._request(turn, 1, "initialize", dict(protocolVersion=1, clientCapabilities={},
-                      clientInfo=dict(name="anpai", version="1")))
         try:
+            self._request(turn, 1, "initialize", dict(protocolVersion=1, clientCapabilities={},
+                          clientInfo=dict(name="anpai", version="1")))
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     os.set_blocking(stream.fileno(), False)
@@ -375,29 +375,51 @@ class ACPConnector(ClaudeConnector):
                     raise ValueError("truncated JSON-RPC record")
         except ConnectorError as error:
             failure = "LEASE_REVOKED" if error.code == "CONFLICT" else error.code
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except Exception:
             failure = "invalid_stream"
         finally:
-            self._kill(turn)
-            proc.wait()
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                stream.close()
-            with self.gate.lock:
-                turn.stopped = self._stopped(turn)
-                self._usage(turn)
-                # ACP servers may stay alive after the receipt; our own SIGTERM
-                # is normal cleanup. A peer's abnormal exit is not a success.
-                own_termination = terminated and proc.returncode == -signal.SIGTERM
-                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
-                                    turn.state == "failed")
-                if proc.returncode != 0 and not own_termination and not reported_failure:
-                    failure = failure or "abnormal_exit"
-                if failure or not turn.result_seen or not turn.stopped:
-                    self._emit(turn, "error", dict(code=failure or "missing_receipt", state="unknown"))
-                    turn.state = turn.session.state = "unknown"
-                else:
-                    turn.session.state = "unknown" if turn.state == "unknown" else "idle"
-                    self._emit(turn, "done" if turn.state == "succeeded" else "error", turn.receipt_payload)
+            try:
+                try:
+                    self._kill(turn)
+                except PermissionError:
+                    failure = failure or "process_permission_denied"
+                except Exception:
+                    failure = failure or "process_cleanup_unconfirmed"
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    failure = failure or "process_exit_unconfirmed"
+                except Exception:
+                    failure = failure or "process_cleanup_unconfirmed"
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            failure = failure or "process_cleanup_unconfirmed"
+                try:
+                    turn.stopped = proc.returncode is not None and self._stopped(turn)
+                except Exception:
+                    turn.stopped = False
+                    failure = failure or "process_cleanup_unconfirmed"
+                with self.gate.lock:
+                    self._usage(turn)
+                    # ACP's own SIGTERM after a receipt is normal cleanup.
+                    own_termination = terminated and proc.returncode == -signal.SIGTERM
+                    reported_failure = (proc.returncode is not None and proc.returncode > 0 and
+                                        turn.cancel_at is None and turn.state == "failed")
+                    if proc.returncode != 0 and not own_termination and not reported_failure:
+                        failure = failure or "abnormal_exit"
+                    if failure or not turn.result_seen or not turn.stopped:
+                        self._unknown(turn, failure or "missing_receipt")
+                    else:
+                        turn.session.state = "unknown" if turn.state == "unknown" else "idle"
+                        self._emit(turn, "done" if turn.state == "succeeded" else "error", turn.receipt_payload)
+            except Exception:
+                turn.stopped = False
+                with self.gate.lock:
+                    self._unknown(turn, "process_cleanup_unconfirmed")
+            finally:
                 turn.drained.set()
                 turn.events.put(None)
 

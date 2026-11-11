@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+import errno
 import fcntl
 import json
 import os
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 from core.connectors import ConnectorError, LeaseGate, Session
 from core.connectors.acp import ACPConnector
@@ -341,6 +343,40 @@ class ACPTests(unittest.TestCase):
                         self.send()
                 self.assertEqual(len(self.calls()), before)
                 self.session = self.cli.resume(self.session, "after-" + mode, confirmed=True, **self.lease())
+
+    def test_cleanup_identity_eio_and_permission_denied_drains_unknown(self):
+        for err in (errno.EIO, errno.EPERM):
+            with self.subTest(errno=err):
+                # Each case gets a fresh lease gate: unknown deliberately fences reuse.
+                self.gate = LeaseGate(self.authority)
+                self.cli.gate = self.gate
+                self.session = self.cli.start('s-' + str(err), self.tmp.name, **self.lease())
+                self.cli.turn_timeout = 1
+                turn = self.send(mode='stall')
+                self.ready(turn)
+                try:
+                    with patch.object(self.cli, '_process_info', side_effect=OSError(err, 'synthetic')):
+                        events, _ = self.output(turn)
+                    self.assertTrue(turn.drained.is_set())
+                    self.assertFalse(turn.stopped)
+                    self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+                    self.assertTrue(all(stream.closed for stream in
+                                        (turn.process.stdin, turn.process.stdout, turn.process.stderr)))
+                    self.assertTrue(any(e['data'].get('kind') == 'error' for e in events))
+                    with self.assertRaises(ConnectorError):
+                        self.send()
+                finally:
+                    if turn.process.poll() is None:
+                        turn.process.kill()
+                    turn.process.wait(timeout=3)
+
+    def test_unexpected_stop_verification_exception_drains_unknown(self):
+        with patch.object(self.cli, '_stopped', side_effect=RuntimeError('synthetic')):
+            turn = self.send()
+            events, _ = self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertFalse(turn.stopped)
+        self.assertTrue(any(e['data'].get('kind') == 'error' for e in events))
 
     def test_06_protocol_failures_and_missing_usage_validation(self):
         for mode in ("invalid", "oversize", "foreign", "wrong_id", "basic"):
