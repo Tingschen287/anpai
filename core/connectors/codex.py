@@ -27,7 +27,7 @@ BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-ho
 
 
 class CodexConnector:
-    external_isolation_verified = False
+    external_isolation = 'none'
     """One `codex exec --json` process per turn. The service owns leases and the ledger.
 
     The CLI assigns the thread id (`thread.started`); this adapter cannot pre-bind one.

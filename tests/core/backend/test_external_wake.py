@@ -94,6 +94,27 @@ class ExternalWakeTests(unittest.TestCase):
                          'intake_delivery_saved', 'quota_before_commit', 'quota_committed', 'draft_committed'}
                         <= self.test.probe.hits.keys())
 
+    def test_session_tier_is_recorded_and_not_recomputed_from_current_connector(self):
+        event_id = self.event('tier-record')
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])
+        sid = next(link['session_id'] for link in self.store.get_event(event_id)['links'] if link.get('session_id'))
+        from core.backend.sessions import sessions_index
+        get = lambda: next(x for x in sessions_index(self.backend, {}, {}, {}, {})[1]['items'] if x['id'] == sid)
+        self.assertEqual(get()['external_isolation'], 'verified')
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
+        self.assertEqual(get()['external_isolation'], 'verified')
+        self.assertEqual(next(s for s in self.backend.events.snapshot()['objects']['sessions']
+                              if s['id'] == sid)['external_isolation'], 'verified')
+        states = [e['data'] for e in self.backend.events.page(limit=100)['items']
+                  if e['type'] == 'session.state' and e['data']['id'] == sid]
+        self.assertTrue(states)
+        self.assertTrue(all(s['external_isolation'] == 'verified' for s in states))
+
+    def test_production_policy_refuses_a_data_dir_under_home_ai(self):
+        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
+        self.backend.data_dir = Path.home() / 'ai' / 'not-created'
+        self.assertEqual(self.backend.m3.work.isolation(self.store.get_bot('bot')), 'none')
+
     def test_busy_queue_drains_once_after_human_turn(self):
         self.store.create_session('human', 'bot', 'fake', 'human', '.')
         self.store.register_input_resource('resource', 'fake')
@@ -121,7 +142,7 @@ class ExternalWakeTests(unittest.TestCase):
         self.assertEqual(self.connectors['fake'].external_starts, [])
 
     def test_unverified_connector_has_visible_restriction(self):
-        self.backend.connectors['fake'] = ClaudeCode(self.store, self.root, command=('claude',))
+        self.backend.connectors['fake'] = self.backend.connectors.get('missing')
         event_id = self.event('unverified')
         event = self.wait_for(lambda: (e if (e := self.store.get_event(event_id))['route'] else None))
         self.assertEqual((event['route'], event['processing']['status'], event['processing']['reason']),
@@ -350,11 +371,24 @@ class ExternalWakeTests(unittest.TestCase):
         self.assertFalse(self.store.get_action_invocation(action['id'])['executed'])
 
     def test_production_isolation_cannot_be_enabled_by_config_or_environment(self):
-        for cls in (ClaudeCode, ClaudeConnector, ACPConnector, CodexConnector, GrokConnector):
-            self.assertIs(cls.external_isolation_verified, False)
+        self.assertEqual(ClaudeCode.external_isolation, 'tool_policy')
+        for cls in (ClaudeConnector, ACPConnector, CodexConnector, GrokConnector):
+            self.assertEqual(cls.external_isolation, 'none')
+        self.backend.connectors['fake'].external_isolation = 'verified'
+        from core.backend.sessions import isolation_tier
+        self.assertEqual(isolation_tier(self.backend.connectors['fake']), 'verified')
+        production = ClaudeCode(self.store, self.root)
+        production.external_isolation = 'verified'
+        self.assertEqual(isolation_tier(production), 'tool_policy')
+        for tier in ('tool_policy', 'verified'):
+            with self.assertRaises(APIError) as error:
+                self.backend.handle('post_sessions', {}, {},
+                    {'bot_id': 'bot', 'workdir': '.', 'external_isolation': tier},
+                    {'Idempotency-Key': 'forged-' + tier})
+            self.assertEqual(error.exception.code, 'INVALID_REQUEST')
         path = self.root / 'production.json'
-        path.write_text(json.dumps({'external_isolation_verified': True}))
-        env = dict(os.environ, ANPAI_EXTERNAL_ISOLATION_VERIFIED='1')
+        path.write_text(json.dumps({'external_isolation': 'verified'}))
+        env = dict(os.environ, ANPAI_EXTERNAL_ISOLATION='verified')
         result = subprocess.run([sys.executable, '-m', 'core.api', '--data-dir', str(self.root / 'prod'),
                                  '--m3-config', str(path)], env=env, capture_output=True, text=True, timeout=10)
         self.assertNotEqual(result.returncode, 0)

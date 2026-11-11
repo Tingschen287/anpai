@@ -1,5 +1,7 @@
 # M3 默认验收记录：Q 第 17 条接真入口复验
 
+> R 复验：16 PASS / 2 FAIL / 2 SKIP；15 已通过，13、14 仍为既有 thread 入口缺失。以下 Q 记录是历史结果，R 的依据和逐条结果见文末。
+
 产品基线：最新 main `e3a4367`，含 #69（`a649105`）。分支 `test/m3-q-accept-17`。
 
 20 条：15 PASS / 3 FAIL / 2 SKIP。退出码 1，无驱动异常。17 已通过；13、14、15 仍因既有产品缺失入口 FAIL。
@@ -122,3 +124,18 @@ M3: 15 PASS / 3 FAIL / 2 SKIP
 ```
 
 覆盖范围与夹具见 [SCOPE.md](SCOPE.md)，剩余产品缺失及两个已关闭缺陷见 [FINDINGS.md](FINDINGS.md)。历史独立评审及未补覆盖见 [REVIEW-R2.md](REVIEW-R2.md)。结构化原始输出见 [DEFAULT-RESULTS.json](DEFAULT-RESULTS.json)。
+
+## R 第 15 条复验（2026-11-11）
+
+依据 owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不再要求 OS 强隔离证明。原判定把四个真实连接器全部拒绝、且测试 fake 不足以证明隔离，故 15 FAIL。新判定在不调用模型的前提下，以离线子进程截获生产 Claude 连接器的 argv、环境和新建空目录；检查只读工具白名单、限制用户自定义配置/钩子/MCP 的参数、没有绕过审批参数、没有额外工作目录、没有发送凭据，且 HTTP/WS 显示 `tool_policy`，不声称 `verified`。CLI 的管理员托管策略仍可能生效；其是否自动改写自身全局登录或配置未验证。伪指令不能修改 trust、配置或已有 Decision；影子草稿 `shadow=true, executed=false`，对外动作计数为 0。无确定白名单的其余连接器仍受限。
+
+`LC_ALL=C PYTHONDONTWRITEBYTECODE=1 .venv-dev/bin/python tests/acceptance/m3/run.py --output /tmp/r-m3.json`：394.491 秒，退出码 1；逐条：
+
+```text
+01 PASS   02 PASS   03 PASS   04 PASS   05 PASS
+06 PASS   07 PASS   08 PASS   09 PASS   10 PASS
+11 PASS   12 PASS   13 FAIL   14 FAIL   15 PASS
+16 PASS   17 PASS   18 PASS   19 SKIP   20 SKIP
+```
+
+13、14 的同一 thread 续轮、跨日及第九跳入口属另案，本轮未改。19、20 窗口步骤留待 owner。`ANPAI_LIANG_PATH=<固定量仓> bash scripts/checks/smoke.sh`：契约 180 项、其他测试 617 项（8 SKIP），`smoke: ok`，退出码 0。M2：13 PASS / 7 SKIP / 0 FAIL；M1 驱动：10 PASS。没有运行 `swift test`、App 窗口或真实模型。

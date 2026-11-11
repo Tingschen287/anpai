@@ -253,6 +253,8 @@ external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shad
 
 ## M3 事件与插件（向后兼容补充）
 
+Session 可选 `external_isolation` 为 `none`、`tool_policy` 或 `verified`，记录启动时的实际档位；旧 Session 可省略。`tool_policy` 供界面标注非强隔离。理由：owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不是强隔离。
+
 Event 可选 `processing`：`stage` 是 received、triaged、routed，`status` 是 pending、processing、failed、limited、recovered，`reason` 可选且须过滤秘密；阶段与处理状态分开记录，恢复不抹掉事件。可选 `links` 是关联数组，每项可以记录目标 `bot_id`、`session_id`、`message_id`、草稿 `action_id` 和 `decision_id`；Action 和 Decision 可选 `event_id` 提供反向关联。不存在关联时不编造 ID。理由：公开处理进度和去向，同时保留旧 Event 形状（设计 §7、§8）。
 
 `event.received` 除初次接收外，也在分诊、排队、路由、草稿和受限状态发生变化时发布完整 Event；对象和对应增量同事务提交。客户端按同一 epoch 的 seq 顺序，用 Event.id 替换投影，而不是把每条视作新消息。Snapshot.objects 可选 `events`，M3 服务快照应返回授权范围内该高水位的一致事件集；无此字段的旧快照依然合法。理由：复用已有类型，兼容严格枚举客户端并支持断线恢复（设计 §4.2、§7）。

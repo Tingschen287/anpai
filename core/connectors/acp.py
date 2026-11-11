@@ -38,7 +38,7 @@ class _Turn(Turn):
 
 
 class ACPConnector(ClaudeConnector):
-    external_isolation_verified = False
+    external_isolation = 'none'
     """Same Session/Turn interface as Claude, with fail-closed ACP permissions.
 
     Plan mode is NOT a read-only boundary (A3); native load exclusivity is only

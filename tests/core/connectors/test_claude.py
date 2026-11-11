@@ -5,8 +5,10 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from core.connectors import ClaudeConnector, ConnectorError, LeaseGate, Session
+from core.connectors.policy import account_home
 
 
 class LeaseStatus:
@@ -92,6 +94,48 @@ class ClaudeTests(unittest.TestCase):
         self.assertIn("synthetic-native", calls[1]["args"])
         self.assertTrue(all(c["session"] == "service-issued" for c in calls))
         self.assertNotIn("marker-🙂", str(calls))
+
+    def test_external_launch_ignores_host_credentials_and_command_overrides(self):
+        self.cli.command = ('claude', '--dangerously-skip-permissions')
+        self.cli.allowed_tools = ('Bash(anpai:*)',)
+        self.session.external = True
+        self.session.fresh = True
+        self.session.native_id = '12345678-1234-4234-8234-123456789abc'
+        self.session.env = {'ANPAI_SESSION': 'service-secret', 'PATH': '/unsafe'}
+        original, observed = __import__('subprocess').Popen, {}
+        fake = Path(__file__).resolve().parents[3] / 'core/testing/external_cli.py'
+        capture = self.tmp.name + '-input.json'
+        self.addCleanup(lambda: Path(capture).unlink(missing_ok=True))
+
+        def launch(argv, **kwargs):
+            observed.update(argv=argv, env=kwargs['env'], cwd=kwargs['cwd'], empty=not any(Path(kwargs['cwd']).iterdir()))
+            return original([sys.executable, '-I', '-B', str(fake), self.session.native_id, capture], **kwargs)
+
+        with patch.dict(os.environ, {'DINGTALK_ACCESS_TOKEN': 'secret', 'ANTHROPIC_API_KEY': 'secret',
+                                     'ANPAI_SESSION': 'secret', 'CLAUDE_CONFIG_DIR': '/unsafe',
+                                     'HOME': '/unsafe', 'PATH': '/unsafe'}), \
+                patch('core.connectors.claude.subprocess.Popen', side_effect=launch):
+            turn = self.cli.send(self.session, 'external', '{"external": true}', **self.lease())
+            self.turns.append(turn)
+            self.output(turn)
+        self.assertEqual(turn.state, 'succeeded')
+        self.assertEqual(Path(observed['cwd']), Path(self.tmp.name).resolve())
+        self.assertTrue(observed['empty'])
+        self.assertEqual(set(observed['env']), {'HOME', 'PATH'})
+        self.assertEqual(observed['env']['PATH'], os.defpath)
+        self.assertEqual(observed['env']['HOME'], str(account_home()))
+        argv = observed['argv']
+        self.assertNotIn('/unsafe', argv[0])
+        self.assertEqual(argv[argv.index('--tools') + 1], 'Read,Glob,Grep')
+        self.assertEqual(argv[argv.index('--allowedTools') + 1], 'Read,Glob,Grep')
+        self.assertFalse(any('dangerously' in x.lower() or 'bypass' in x.lower() or
+                             'skip-permission' in x.lower() for x in argv))
+        self.assertNotIn('--add-dir', argv)
+        with patch('core.connectors.claude.subprocess.Popen') as spawn:
+            with self.assertRaises(ConnectorError) as error:
+                self.cli.send(self.session, 'second', '{"external": true}', **self.lease())
+            self.assertEqual(error.exception.code, 'EXTERNAL_SESSION_SINGLE_TURN')
+            spawn.assert_not_called()
 
     def test_03_snapshot_fallback(self):
         for mode in ("snapshot", "blocks"):

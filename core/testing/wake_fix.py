@@ -1,5 +1,9 @@
 """Trusted test-only policy registration and actual launch/stdio observations."""
 import copy
+import json
+from pathlib import Path
+import subprocess
+import sys
 
 from core.gate import ActionGate
 
@@ -17,6 +21,34 @@ def handle(fixture, request):
             write_private(fixture.tm.state / 'effects.enabled', '1')
         # Never clear on reinstallation: startup recovery calls must stay visible.
         return {'selftest': fixture.effect_selftest, 'calls': fixture.effects.snapshot()}
+    if action == 'install_cli_fixture':
+        # Observe the actual production adapter's Popen arguments, then substitute
+        # a no-network process; this hook is available only through test mode.
+        if hasattr(fixture, 'external_cli_calls'):
+            raise ValueError('CLI fixture already installed')
+        fixture.external_cli_calls = []
+        original = subprocess.Popen
+        capture = fixture.tm.state / 'event-cli-input.json'
+        program = Path(__file__).with_name('external_cli.py')
+        def popen(argv, *args, **kwargs):
+            cwd = kwargs.get('cwd')
+            external_root = (backend.data_dir / 'external').resolve()
+            event_cwd = cwd and Path(cwd).resolve().is_relative_to(external_root)
+            # Only the process-identity probe may run unchanged after installation.
+            # All other launches are intercepted or rejected, even if CLI flags,
+            # executable or cwd regress. The test must never reach a real model.
+            if (Path(argv[0]).name == 'ps' and argv[1:2] == ['-p'] and
+                    argv[3:] == ['-o', 'pgid=', '-o', 'lstart=', '-o', 'stat=']):
+                return original(argv, *args, **kwargs)
+            if not event_cwd or Path(argv[0]).name != 'claude' or '--session-id' not in argv:
+                raise RuntimeError('unexpected event CLI invocation')
+            cwd = Path(cwd)
+            fixture.external_cli_calls.append({'argv': list(argv), 'env': dict(kwargs['env']),
+                'cwd': str(cwd), 'empty_at_start': not any(cwd.iterdir())})
+            native = argv[argv.index('--session-id') + 1]
+            return original([sys.executable, '-I', '-B', str(program), native, str(capture)], *args, **kwargs)
+        subprocess.Popen = popen
+        return {'installed': True}
     if action == 'catalog':
         catalog = copy.deepcopy(backend.action_gate.catalog)
         for item in request['items']:
@@ -34,8 +66,12 @@ def handle(fixture, request):
     elif action != 'observe':
         raise ValueError('unknown wake control')
     calls = fixture.effects.snapshot() if hasattr(fixture, 'effects') else []
+    capture = fixture.tm.state / 'event-cli-input.json'
     return {'external_starts': list(fake.external_starts), 'external_inputs': list(fake.external_inputs),
             'external_environments': list(fake.external_environments), 'plugin_requests': [c for c in calls if c['kind'] == 'plugin.request'],
             'calls': calls,
+            'limit_config': [[scope, metric, value] for (scope, metric), value in sorted(backend.quota.limits.items())],
+            'external_cli_calls': getattr(fixture, 'external_cli_calls', []),
+            'external_cli_input': json.loads(capture.read_text()) if capture.exists() else None,
             'isolation_operations': {'tools': 'unavailable', 'workspace_write': 'unavailable',
                                      'shared_memory': 'unavailable'}}
