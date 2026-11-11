@@ -134,6 +134,7 @@ class Intake:
         Host errors map StoreError(CONFLICT) to RPC -32602 / CONFLICT in F.
         """
         if (not authorization.enabled or params.get('source') not in authorization.sources
+                or 'events.emit' not in authorization.grants
                 or not {'source', 'sender_id', 'dedupe_key', 'raw_text'} <= set(params)
                 or set(params) - {'source', 'sender_id', 'dedupe_key', 'raw_text', 'group_id', 'thread_id'}):
             raise StoreError('FORBIDDEN')

@@ -1,7 +1,8 @@
 """M3 control-socket fixtures. Imported only by explicit test mode.
 
-待 owner 确认：额度配置/恢复、监听扩展、分诊模型/重试、来源/thread 映射。
-只用现有字段与配置注入；失败停下，无自动重试。这里不实现产品规则。
+owner 2026-11-11 已定 1A–4A：额度启动时读文件，熔断仅手动解除；
+监听沿用现有字段与首条命中；单一默认分诊失败停下，无自动重试；
+群/thread 标识由受信来源插件提供，每条仍先分诊。这里只注入测试配置，不实现产品规则。
 """
 import ast
 import asyncio
@@ -267,7 +268,7 @@ class M3:
         missing('F2 ' + str(action))
 
     def f4(self, r):
-        # 待 owner 确认：使用 E 的配置形状，不加公开 API，不解除熔断。
+        # owner 2026-11-11 1A：沿用启动额度形状；此测试注入不加配置 API、不解除熔断。
         b = self.tm.backend
         if 'limits' in r:
             from core.limits import Quota

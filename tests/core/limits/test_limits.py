@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -262,6 +263,24 @@ with Store(sys.argv[1]) as store:
             self.assertEqual(count_before_retry, 2 if committed else 0)
             self.assertTrue(self.admit(self.quota(), event, at=NOW)['quota']['accepted'])
         self.assertEqual(next(x['used'] for x in self.store.list_limits() if x['scope'] == 'source'), 2)
+
+    def test_startup_file_cannot_raise_thread_hops_above_eight(self):
+        limits = {s: dict(v) for s, v in LIMITS.items()}
+        limits['thread']['hops'] = 100
+        path = self.db.parent / 'limits.json'
+        path.write_text(json.dumps({'limits': limits, 'timezone': 'America/New_York'}))
+        config = load_config(path)
+        self.assertEqual(config['limits']['thread']['hops'], 100)
+        quota = Quota(self.store, config['limits'], tz=config['timezone'], clock=lambda: self.now)
+        for i in range(9):
+            self.event(str(i))
+            result = self.admit(quota, str(i))
+            self.assertEqual(result['quota']['accepted'], i < 8)
+            if i == 8:
+                self.assertIsNone(result['event']['route'])
+                self.assertEqual(result['event']['processing']['status'], 'limited')
+        hops = next(r for r in quota.status()['limits'] if r['scope'] == 'thread' and r['metric'] == 'hops')
+        self.assertEqual((hops['maximum'], hops['used'], hops['tripped']), (8, 8, True))
 
     def test_ninth_hop_and_untrusted_dimensions(self):
         limits = {s: dict(v) for s, v in LIMITS.items()}
