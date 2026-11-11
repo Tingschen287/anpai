@@ -136,6 +136,13 @@ for line in sys.stdin:
         finish(current.get("stop", "end_turn"))
         if mode == "receipt_kill":
             os.kill(os.getpid(), signal.SIGKILL)
+        if mode == "receipt_exit1":
+            sys.exit(1)
+        if mode == "receipt_term":
+            os.kill(os.getpid(), signal.SIGTERM)
+        if mode == "receipt_wait":
+            while True:
+                time.sleep(.05)
         if mode == "duplicate":
             reply(req, dict(stopReason="cancelled", usage=dict(inputTokens=999, outputTokens=999)))
         if mode == "receipt_hang":
@@ -290,6 +297,34 @@ class ACPTests(unittest.TestCase):
             old = self.session
             self.session = self.cli.resume(old, "after-" + mode, confirmed=True, **self.lease())
             self.assertEqual(old.state, "unknown")
+
+    def test_sigkill_after_success_receipt_is_unknown(self):
+        self._abnormal_after_success_receipt("receipt_kill", -signal.SIGKILL)
+
+    def test_exit_one_after_success_receipt_is_unknown(self):
+        self._abnormal_after_success_receipt("receipt_exit1", 1)
+
+    def test_peer_sigterm_after_success_receipt_is_unknown(self):
+        self._abnormal_after_success_receipt("receipt_term", -signal.SIGTERM)
+
+    def _abnormal_after_success_receipt(self, mode, returncode):
+        turn = self.send(mode=mode)
+        events, _ = self.output(turn)
+        self.assertTrue(turn.result_seen)
+        self.assertTrue(turn.stopped)
+        self.assertEqual(turn.process.returncode, returncode)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        self.assertFalse(any(e["data"].get("kind") == "done" for e in events))
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_adapter_sigterm_after_success_receipt_preserves_success(self):
+        turn = self.send(mode="receipt_wait")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.process.returncode, -signal.SIGTERM)
+        self.assertEqual((turn.state, self.session.state), ("succeeded", "idle"))
+        self.assertTrue(turn.stopped)
+        self.assertEqual(events[-1]["data"]["kind"], "done")
 
     def test_06_missing_receipt_kill_timeout_and_drain_hang_no_retry(self):
         self.cli.turn_timeout = 1.5

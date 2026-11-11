@@ -525,16 +525,30 @@ def interrupt(backend, params, query, body, headers):
     identity = json.dumps([principal, sid, headers.get('Idempotency-Key')], separators=(',', ':'))
     audit_path = '/interrupt/' + hashlib.sha256(identity.encode()).hexdigest()
 
+    # Commit the first target separately: a rejected lease must not roll this
+    # binding back with the public request, or a retry could select a later turn.
+    with atomic(store):
+        store.get_session(sid)
+        saved = rows(store, "SELECT response FROM idempotency WHERE principal=? AND method='INTERNAL' "
+                            "AND path=? AND key='target'", INTERRUPT_AUDIT, audit_path)
+        cached = rows(store, "SELECT 1 FROM idempotency WHERE principal=? AND method='POST' AND path=? AND key=?",
+                      principal, f'/v1/sessions/{sid}/interrupt', headers.get('Idempotency-Key'))
+        if not saved and not cached:
+            active = rows(store, "SELECT id FROM session_turns WHERE session_id=? AND state='running'", sid)
+            bound = {'turn_id': active[0]['id'] if active else None}
+            interrupt_audit(store, audit_path, 'target', bound)
+        else:
+            bound = json.loads(saved[0]['response']) if saved else {'turn_id': None}
+
     def run():
         session = store.get_session(sid)
         require_lease(store, sid, handle, principal)
-        active = rows(store, "SELECT id FROM session_turns WHERE session_id=? AND state='running'", sid)
-        if not active:
+        turn_id = bound['turn_id']
+        if turn_id is None or store.get_turn(turn_id)['state'] != 'running':
             raise APIError(409, 'CONFLICT')
-        interrupt_audit(store, audit_path, 'target', {'turn_id': active[0]['id']})
-        target['turn'] = live(backend).get(active[0]['id'])
+        target['turn'] = live(backend).get(turn_id)
         if target['turn'] is None:
-            target['turn'] = Turn(backend, session, active[0]['id'], handle, principal=principal)
+            target['turn'] = Turn(backend, session, turn_id, handle, principal=principal)
         elif target['turn'].handle != handle:
             target['turn'] = InterruptContext(target['turn'], handle, principal)
         return 201, session
