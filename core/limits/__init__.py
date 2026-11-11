@@ -17,15 +17,14 @@ def _utc(value):
 class Quota:
     """Limits are trusted startup/test config; all omitted limits are zero.
 
-    待 owner 确认: configuration, recovery and source-to-thread mapping. The caller
-    supplies the verified thread ID and its creation time; no mapping is guessed.
-    Global trips stay latched, including across restart and local-midnight changes.
+    Owner 2026-11-11: startup file, manual reset, plugin-supplied thread identity.
+    Trips stay latched, including across restart and local-midnight changes.
     """
     def __init__(self, store, limits=None, *, tz='UTC', clock=None, probe=None):
         self.store, self.zone = store, ZoneInfo(tz)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.probe = probe
-        supplied = limits or {}
+        supplied = {} if limits is None else limits
         if not isinstance(supplied, dict) or set(supplied) - _METRICS.keys():
             raise ValueError('invalid limit configuration')
         self.limits = {}
@@ -35,7 +34,7 @@ class Quota:
                 raise ValueError('invalid limit configuration')
             for metric in metrics:
                 maximum = config.get(metric, 0)
-                if type(maximum) is not int or maximum < 0:
+                if type(maximum) is not int or not 0 <= maximum <= 2**63 - 1:
                     raise ValueError('invalid limit configuration')
                 self.limits[scope, metric] = min(maximum, 8) if metric == 'hops' else maximum
 
@@ -79,10 +78,11 @@ class Quota:
                 charges.append(item)
             elif not replay and (exhausted or used >= item['maximum']):
                 charges.append({**item, 'amount': 1})
-        # A historical global trip is a persistent circuit breaker, not a daily reset.
+        # Trips remain latched for each identity until the owner resets them.
         if not replay:
             for row in rows:
-                if row['scope'] == 'global' and row['tripped'] and identity(row) not in {identity(c) for c in charges}:
+                if (row['tripped'] and row['key'] == next(b['key'] for b in buckets if b['scope'] == row['scope'])
+                        and identity(row) not in {identity(c) for c in charges}):
                     charges.append({k: row[k] for k in ('scope', 'key', 'metric', 'period', 'timezone', 'window_start', 'maximum')} | {'amount': 1})
         if not charges:
             raise ValueError('automatic work must include a positive usage amount')
@@ -175,9 +175,10 @@ class Quota:
         The original charge cannot be silently moved into another quota window.
         Call while holding the store transaction that creates the event turn.
         """
-        start = datetime.fromisoformat(event['received_at'].replace('Z', '+00:00'))
-        amounts = {'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 0, 'hops': 0}
-        current = self.buckets(bot=bot, source=event['source'], thread='event-' + event['id'],
+        thread, started = self.store.event_thread(event['id'])
+        start = datetime.fromisoformat(started.replace('Z', '+00:00'))
+        amounts = {'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1}
+        current = self.buckets(bot=bot, source=event['source'], thread=thread,
                                thread_started_at=start, amounts=amounts)
         original = admission.get('usage_buckets')
         fields = ('scope', 'key', 'metric', 'period', 'timezone', 'window_start')
@@ -187,6 +188,8 @@ class Quota:
         rows = self.store.list_limits()
         if any(b['scope'] == 'global' and b['tripped'] for b in rows):
             return None
+        if any(self.store.limits_reset_after(b['scope'], b['key'], event['received_at']) for b in current):
+            return None  # old reservations were cleared; never start them for free
         existing = {identity(b): b for b in rows}
         for bucket in current:
             row = existing.get(identity(bucket))
@@ -194,3 +197,30 @@ class Quota:
             if (row and row['tripped']) or (used > bucket['maximum'] if bucket['amount'] else used >= bucket['maximum']):
                 return None
         return current
+
+
+def load_config(path):
+    """Read only at startup. Missing means zero; corrupt files stop startup closed."""
+    import json
+    from zoneinfo import ZoneInfoNotFoundError
+    def unique(pairs):
+        result = {}
+        for key, item in pairs:
+            if key in result:
+                raise ValueError()
+            result[key] = item
+        return result
+    try:
+        value = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=unique)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, UnicodeError):
+        raise ValueError('invalid limits.json: automatic wake disabled; fix file and restart') from None
+    try:
+        if (not isinstance(value, dict) or set(value) - {'limits', 'timezone'}
+                or 'limits' in value and not isinstance(value['limits'], dict)):
+            raise ValueError()
+        Quota(None, value.get('limits'), tz=value.get('timezone', 'UTC'))
+    except (ValueError, TypeError, ZoneInfoNotFoundError):
+        raise ValueError('invalid limits.json: automatic wake disabled; fix file and restart') from None
+    return value

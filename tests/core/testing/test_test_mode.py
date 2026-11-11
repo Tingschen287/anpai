@@ -62,6 +62,9 @@ class Service:
             (self.root / 'test.json').write_text(json.dumps(config))
             argv += ['--test-config', str(self.root / 'test.json')]
         if m3 is not None:
+            self.data.mkdir(parents=True, exist_ok=True)
+            (self.data / 'limits.json').write_text(json.dumps(
+                {k: v for k, v in m3.items() if k in ('limits', 'timezone')}))
             (self.root / 'm3.json').write_text(json.dumps(m3))
             argv += ['--m3-config', str(self.root / 'm3.json')]
         self.log = (self.root / 'service.log').open('a+')
@@ -181,6 +184,45 @@ class Base(unittest.TestCase):
 
 
 class EventWakeHTTPTests(Base):
+    def test_m3_policy_is_ready_before_startup_recovery(self):
+        from core.backend import Backend, ledger
+        from core.testing import activate
+        with scratch() as directory:
+            root = Path(directory)
+            cfg = root / 'test.json'
+            cfg.write_text(json.dumps({'m3': {'limits': {
+                'bot': {'tokens': 20, 'runs': 3}, 'source': {'wakeups': 3},
+                'thread': {'turns': 3, 'hops': 8}, 'global': {'tokens': 20, 'runs': 3, 'wakeups': 3}},
+                'triage': {'mode': 'fixed', 'result': {
+                    'category': 'note', 'urgency': 'normal', 'summary': 'ready'}}}}))
+            mode = activate(cfg, {'ANPAI_TEST_MODE': '1'}, root)
+            with ledger(root) as store:
+                backend = Backend(store, root, mode.connectors(store, root, root))
+                try:
+                    store.register_principal('local', 'human', 'mac_signed')
+                    store.register_owner('local')
+                    store.create_bot('bot', 'test', {**BOT, 'listen': {'version': 1, 'rules': [
+                        {'match': {'source': 'S'}, 'route': 'wake'}]}})
+                    event = backend.intake.receive(source='S', sender_id='U', dedupe_key='pending',
+                        raw_text='pending recovery', principal='local')
+                    store.set_event_processing(event['id'], {'stage': 'triaged', 'status': 'pending'},
+                        triage={'category': 'note', 'urgency': 'normal', 'summary': 'saved'})
+                    mode.attach(backend).prepare()
+                    self.assertIsNotNone(backend.intake.triage)
+                    self.assertEqual(backend.quota.limits['source', 'wakeups'], 3)
+                    # Do not start the control server: recovered work must already
+                    # see the policy, and preparing twice must preserve its hooks.
+                    reached = mode.probe.reached
+                    mode.prepare()
+                    self.assertIs(mode.probe.reached, reached)
+                    backend.start()
+                    self.until(lambda: store.list_action_invocations(event_id=event['id'])['items'])
+                    self.assertEqual(store.get_event(event['id'])['route'], 'wake')
+                    self.assertEqual(len(store.list_event_usage(event['id'])), 1)
+                    self.assertIsNone(mode.server)
+                finally:
+                    backend.close()
+
     def test_real_service_http_to_fake_shadow_draft(self):
         tmp = scratch()
         self.addCleanup(tmp.cleanup)

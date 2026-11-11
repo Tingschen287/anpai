@@ -85,6 +85,16 @@ class IntakeTests(unittest.IsolatedAsyncioTestCase):
                 dedupe_key='token=key-secret', raw_text='body', principal='p')
         self.assertEqual(len(self.store.event_snapshot()['events']), 2)
 
+    async def test_source_context_is_validated_and_kept_out_of_text(self):
+        event = self.receive(group_id="opaque-group", thread_id="opaque-thread")
+        self.assertEqual(event["group_id"], "opaque-group")
+        self.assertEqual(self.intake.files.read(event["raw_ref"]), "raw marker")
+        self.assertEqual(self.receive(group_id="opaque-group", thread_id="opaque-thread")["id"], event["id"])
+        for fields in ({"group_id": "changed", "thread_id": "opaque-thread"},
+                       {"thread_id": ""}, {"thread_id": "x" * 257}, {"group_id": "password=synthetic-secret"}):
+            with self.subTest(fields=fields), self.assertRaises(StoreError):
+                self.receive(**fields)
+
     async def test_concurrent_shuffled_duplicate_routes_are_single(self):
         work = list(range(50)) * 3
         random.Random(7).shuffle(work)
@@ -263,8 +273,21 @@ class IntakeTests(unittest.IsolatedAsyncioTestCase):
             if path.is_file():
                 self.assertNotIn(b'random-configured-secret', path.read_bytes())
 
+    async def test_emit_requires_events_emit_grant_before_receiving(self):
+        params = dict(source='synthetic', sender_id='u', dedupe_key='rpc', raw_text='body')
+        for grants in (set(), {'panels.update'}):
+            with self.subTest(grants=grants):
+                auth = SimpleNamespace(enabled=True, sources={'synthetic'}, trust='external', grants=grants)
+                with patch.object(self.intake, 'receive') as receive:
+                    with self.assertRaises(StoreError) as caught:
+                        await self.intake.emit('fake', params, auth)
+                    self.assertEqual(caught.exception.code, 'FORBIDDEN')
+                    receive.assert_not_called()
+                self.assertEqual(self.store.event_snapshot()['events'], [])
+
     async def test_emit_and_symlink_hash_and_path_refusals(self):
-        auth = SimpleNamespace(enabled=True, sources={'synthetic'}, trust='external')
+        auth = SimpleNamespace(enabled=True, sources={'synthetic'}, trust='external',
+                               grants={'events.emit'})
         params = {'source': 'synthetic', 'sender_id': 'u', 'dedupe_key': 'rpc', 'raw_text': 'body'}
         self.assertEqual(await self.intake.emit('fake', params, auth), {'accepted': True})
         self.assertEqual(await self.intake.emit('fake', params, auth), {'accepted': True})

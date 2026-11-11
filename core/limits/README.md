@@ -30,12 +30,17 @@ Use the execution's original quota window and a globally unique execution ID.
 Set `automatic=False` only for requests authenticated as human initiated. Such
 requests bypass automatic quotas; this package does not establish identity.
 `status()` returns `tripped` and persisted `limits`. The store emits the existing
-`limit.tripped` WS event on first trip. A global trip remains latched even after
+`limit.tripped` WS event on first trip. Every tripped identity remains latched even after
 midnight and service restart; it is not automatically cleared. Daily windows use
 local midnight including DST. Thread windows use their supplied creation instant.
 
-待 owner 确认：额度配置及熔断恢复入口、来源与 thread 归属。No public config
-or recovery API is added, and this package never guesses a thread mapping.
+owner 2026-11-11 已定：启动读 `<data-dir>/limits.json`，缺失时全零，损坏拒绝启动；改后重启生效。
+配置格式见 `core/api/README.md`。来源插件经宿主授权后提供可选 group_id/thread_id，
+Store.event_thread 按 `(source, group_id 或空串, thread_id)` 返回稳定键和首条事件时间；缺 thread_id 每事件独立。
+每次自动准入预扣 turns=1、hops=1，完成只补 tokens/runs，不重扣轮数与跳数；第 9 跳拒绝。
+`POST /v1/limits/reset` 仅本机 owner window 可调用，按当前配置清除指定 scope/key 的额度，审计保留旧用量。
+有未结清或在途用量时不能解除。解除前事件的旧排队预留不能复用，后续新事件重新准入。
+不增加配置 API，不猜 thread，不跳过分诊。
 事件轮次结果为 unknown 后，同一 bot 的排队事件保持可见且不重派；出口待 owner 确认。
 
 已执行轮次按启动时持久化的完整额度桶快照补账。缺少快照或入账失败时，

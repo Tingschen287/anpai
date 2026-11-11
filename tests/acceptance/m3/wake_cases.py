@@ -144,6 +144,26 @@ class WakeCases:
         self.control('wait_recovery_cycle')
         self.assert_no_effects()
 
+    def thread_source(self):
+        self.plugin()
+        self.enable()
+        self.m3('f1', action='start', id='synth')
+
+    def thread_event(self, key, thread='conversation', group='group'):
+        rid = 3000 + len(self.events())
+        params = dict(source='S', sender_id='U', dedupe_key=key, raw_text=key,
+                      group_id=group, thread_id=thread)
+        self.m3('f1', action='kick', id='synth', patch={'emits': [dict(id=rid, params=params)]})
+        def receipt():
+            row = next((r for r in self.m3('f1', action='audit', id='synth')['items']
+                        if r['event'] in ('ok', 'err') and r['id'] == rid), None)
+            if row:
+                self.assertEqual(row['event'], 'ok', '产品缺陷: 受信插件对话事件被拒绝')
+            return row
+        self.wait(receipt, '带对话标识的插件回执')
+        return self.wait(lambda: next((e for e in self.events() if e['dedupe_key'] == key), None),
+                         '对话事件落盘')
+
     def test_13_automatic_limits(self):
         dimensions = [('bot','tokens',5), ('bot','runs',1), ('source','wakeups',1),
                       ('thread','turns',1), ('thread','hops',8), ('global','tokens',5),
@@ -154,21 +174,24 @@ class WakeCases:
             with self.subTest(scope=scope, metric=metric):
                 limits = copy.deepcopy(FULL)
                 limits[scope][metric] = maximum
-                bot = self.wake_setup(limits)
-                stream = self.stream() if scope == 'global' else None
-                first, body = self.post_event('first', uid())
-                self.settled_event(first['id'])
-                before = len(self.observe()['external_starts'])
-                self.assertEqual(before, 1)
-                self.http('POST', '/v1/events', body, 201)
-                self.control('wait_recovery_cycle')
-                self.control('wait_recovery_cycle')
-                self.assertEqual(len(self.observe()['external_starts']), 1)
-                second, _ = self.post_event('second', uid())
-                self.settled_event(second['id'])
-                # Each event has its own trusted thread. There is no continuation/hop entry.
+                (self.root / 'data/limits.json').write_text(json.dumps({'limits': limits, 'timezone': 'UTC'}))
+                self.control('restart_service')
+                self.observe()
+                self.triage()
+                bot = self.bot('wake')
                 if scope == 'thread':
-                    self.fail('未实现入口: 同一受信 thread 的事件续轮/第九跳入口；core/backend/_external.py:73,244 固定 event-<id> 且 hops=0')
+                    self.thread_source()
+                stream = self.stream() if scope == 'global' else None
+                count = 8 if metric == 'hops' else 1
+                for n in range(count):
+                    first = (self.thread_event('first-' + str(n)) if scope == 'thread' else
+                             self.post_event('first-' + str(n), uid())[0])
+                    self.settled_event(first['id'])
+                    self.assertEqual(len(self.observe()['external_starts']), n + 1)
+                before = len(self.observe()['external_starts'])
+                second = (self.thread_event('blocked') if scope == 'thread' else
+                          self.post_event('blocked', uid())[0])
+                self.assertEqual(self.settled_event(second['id'])['processing']['status'], 'limited')
                 self.assertEqual(len(self.observe()['external_starts']), before,
                     '产品缺陷: ' + scope + '/' + metric + ' 达到额度后仍启动自动轮次')
                 if stream is not None:
@@ -176,59 +199,137 @@ class WakeCases:
                     self.assertTrue(self.http('GET', '/v1/status')['tripped'])
                     stream.sock.close()
                 rows = self.http('GET', '/v1/limits')['items']
-                used = next(r['used'] for r in rows if r['scope'] == scope and r['metric'] == metric)
-                self.assertEqual(used, maximum)
-                if metric == 'tokens':
-                    self.assertEqual(next(r['used'] for r in rows if r['scope'] == 'global' and r['metric'] == 'tokens'), 5)
+                self.assertEqual({r['key'] for r in rows if r['scope'] == 'bot'}, {bot['id']})
+                self.assertEqual({r['key'] for r in rows if r['scope'] == 'source'}, {'S'})
+                self.assertEqual({r['key'] for r in rows if r['scope'] == 'global'}, {'*'})
+                bucket = next(r for r in rows if r['scope'] == scope and r['metric'] == metric)
+                self.assertEqual(bucket['used'], maximum)
+                self.assertTrue(bucket['tripped'])
+                self.assertEqual(next(r['used'] for r in rows if r['scope'] == 'bot' and r['metric'] == 'runs'), count)
+                self.assertEqual(next(r['used'] for r in rows if r['scope'] == 'global' and r['metric'] == 'tokens'), 5 * count)
                 snapshot = json.dumps(rows, sort_keys=True)
                 session = self.session(bot, 'm3')
                 lease = self.lease(session)
                 receipt, _ = self.send(session, lease, 'manual')
                 self.wait(lambda: self.turn(session, receipt)['state'] == 'succeeded', '人工轮次不受自动额度限制')
                 self.assertEqual(json.dumps(self.http('GET', '/v1/limits')['items'], sort_keys=True), snapshot)
+                self.control('restart_service')
+                self.assertEqual(self.http('GET', '/v1/limits')['items'], rows)
+                self.triage()
+                if scope == 'thread':
+                    self.thread_source()
+                still = (self.thread_event('still-blocked') if scope == 'thread' else
+                         self.post_event('still-blocked', uid())[0])
+                self.assertEqual(self.settled_event(still['id'])['processing']['status'], 'limited')
+                starts = len(self.observe()['external_starts'])
+                self.http('POST', '/v1/limits/reset', {'scope': scope, 'key': bucket['key']})
+                restored = (self.thread_event('restored') if scope == 'thread' else
+                            self.post_event('restored', uid())[0])
+                self.settled_event(restored['id'])
+                self.assertEqual(len(self.observe()['external_starts']), starts + 1,
+                                 '产品缺陷: owner 解除后没有按当前配置恢复准入')
+                restored_bucket = next(r for r in self.http('GET', '/v1/limits')['items']
+                    if all(r[field] == bucket[field] for field in
+                           ('scope', 'key', 'metric', 'period', 'timezone', 'window_start')))
+                configured = json.loads((self.root / 'data/limits.json').read_text())['limits']
+                self.assertEqual(restored_bucket['maximum'], configured[scope][metric],
+                                 '产品缺陷: 手动解除改变或清除了配置上限')
         self.fresh_wake()
         self.wake_setup({})
         event, _ = self.post_event('unconfigured', 'must not wake')
         self.settled_event(event['id'])
         self.assertEqual(self.observe()['external_starts'], [])
+        self.fresh_wake()
+        # Exercise the startup default without wake_setup/F4 or an injected clock.
+        limits_path = self.root / 'data/limits.json'
+        self.assertFalse(limits_path.exists())
+        fixture = json.loads((self.root / 'test-config.json').read_text())
+        self.assertFalse({'limits', 'clock'} & fixture.get('m3', {}).keys())
+        self.triage()
+        self.bot('wake')
+        self.thread_source()
+        event, _ = self.post_event('missing-file-http', 'must not wake')
+        plugin_event = self.thread_event('missing-file-plugin')
+        for item in (event, plugin_event):
+            self.assertEqual(self.settled_event(item['id'])['processing']['status'], 'limited')
+        self.control('wait_recovery_cycle')
+        self.control('wait_recovery_cycle')
+        self.assertFalse(limits_path.exists())
+        observed = self.observe()
+        self.assertEqual(observed['external_starts'], [])
+        self.assertEqual(observed['external_inputs'], [])
+        self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
 
     def test_14_quota_restart_and_clock(self):
         from quota_recovery import check_quota_crashes
         check_quota_crashes(self)
         self.fresh_wake()
-        bot = self.wake_setup({**FULL, 'source': {'wakeups': 1}})
+        limits = {**FULL, 'source': {'wakeups': 1}}
+        (self.root / 'data/limits.json').write_text(json.dumps({'limits': limits, 'timezone': 'UTC'}))
+        self.control('restart_service')
+        self.observe()
+        self.triage()
+        self.bot('wake')
         with ThreadPoolExecutor(max_workers=8) as pool:
-            events = list(pool.map(lambda n: self.post_event('parallel-' + str(n), str(n))[0], range(20)))
-        self.wait(lambda: all(e['route'] is not None or e['processing']['status'] in ('failed', 'limited')
-            for e in self.events()), '20事件已路由或受限')
+            pairs = list(pool.map(lambda n: self.post_event('parallel-' + str(n), str(n)), range(20)))
+        self.wait(lambda: len([e for e in self.events() if e['processing']['status'] == 'limited']) == 19,
+                  '20事件中其余19条受限且已保存')
         self.assertEqual(len(self.events()), 20)
-        self.assertLessEqual(len(self.observe()['external_starts']), 1)
         self.wait(lambda: self.http('GET', '/v1/action-invocations')['items'], '并发获准事件完成草稿')
+        self.assertEqual(len(self.observe()['external_starts']), 1)
         before = self.http('GET', '/v1/limits')['items']
+        expected = {('source', 'wakeups'): 1, ('bot', 'tokens'): 5, ('bot', 'runs'): 1,
+                    ('global', 'tokens'): 5, ('global', 'runs'): 1, ('global', 'wakeups'): 1,
+                    ('thread', 'turns'): 1, ('thread', 'hops'): 1}
+        for (scope, metric), used in expected.items():
+            self.assertEqual(sum(r['used'] for r in before if r['scope'] == scope and r['metric'] == metric), used,
+                             '产品缺陷: 并发准入少扣/重扣 ' + scope + '/' + metric)
+        for event, body in pairs:
+            self.assertEqual(self.http('POST', '/v1/events', body, 201)['id'], event['id'])
         self.control('restart_service')
         self.assertEqual(self.http('GET', '/v1/limits')['items'], before)
-        self.triage()
-        self.m3('f4', limits=FULL, timezone='America/Los_Angeles', clock='2026-11-12T23:59:59-08:00')
-        self.post_event('old-day', 'before midnight')
-        self.wait(lambda: len(self.http('GET', '/v1/action-invocations')['items']) >= 2, '午夜前草稿')
+        self.fresh_wake()
+        limits = {**FULL, 'thread': {'turns': 3, 'hops': 8}}
+        self.wake_setup(limits)
+        self.thread_source()
+        self.m3('f4', timezone='America/Los_Angeles', limits=limits, clock='2026-11-12T23:59:59-08:00')
+        event = self.thread_event('old-day')
+        self.settled_event(event['id'])
+        original = [r for r in self.http('GET', '/v1/limits')['items'] if r['scope'] == 'thread']
         self.m3('f4', clock='2026-11-13T00:00:01-08:00')
-        event, _ = self.post_event('new-day', 'after midnight')
+        event = self.thread_event('new-day')
         self.settled_event(event['id'])
         rows = self.http('GET', '/v1/limits')['items']
         windows = {r['window_start'] for r in rows if r['scope'] == 'source' and r['timezone'] == 'America/Los_Angeles'}
         self.assertEqual(windows, {'2026-11-12T08:00:00Z', '2026-11-13T08:00:00Z'})
-        thread_rows = [r for r in rows if r['scope'] == 'thread']
+        source_rows = [r for r in rows if r['scope'] == 'source' and r['timezone'] == 'America/Los_Angeles']
+        self.assertEqual(len(source_rows), 2)
+        self.assertEqual({r['window_start']: r['used'] for r in source_rows},
+                         {'2026-11-12T08:00:00Z': 1, '2026-11-13T08:00:00Z': 1},
+                         '产品缺陷: 跨当地午夜的 source 用量没有分属各自窗口')
+        shared = [r for r in rows if r['scope'] == 'thread']
+        self.assertEqual(len(shared), 2)
+        self.assertEqual({r['key'] for r in shared}, {r['key'] for r in original})
+        self.assertEqual({r['window_start'] for r in shared}, {r['window_start'] for r in original})
+        self.assertEqual({r['used'] for r in shared}, {2})
         self.m3('f4', clock='2027-11-07T01:30:00-07:00')
-        event, _ = self.post_event('dst-before', 'before DST fallback')
+        event = self.thread_event('dst-before')
         self.settled_event(event['id'])
+        self.assertEqual(len(self.observe()['external_starts']), 3)
         self.m3('f4', clock='2027-11-07T01:30:00-08:00')
-        event, _ = self.post_event('dst-after', 'after DST fallback')
-        self.settled_event(event['id'])
+        event = self.thread_event('dst-after')
+        self.assertEqual(self.settled_event(event['id'])['processing']['status'], 'limited')
         rows = self.http('GET', '/v1/limits')['items']
-        self.assertTrue(all(r in rows for r in thread_rows))
+        self.assertEqual(next(r['used'] for r in rows if r['scope'] == 'thread' and r['metric'] == 'turns'), 3)
+        self.assertEqual(len(self.observe()['external_starts']), 3, '产品缺陷: thread 额度跨日重置')
+        for key, clock in [('fold-one', '2027-11-07T01:30:00-07:00'), ('fold-two', '2027-11-07T01:30:00-08:00')]:
+            self.m3('f4', clock=clock)
+            event = self.thread_event(key, thread='dst')
+            self.settled_event(event['id'])
+        rows = self.http('GET', '/v1/limits')['items']
         self.assertEqual({r['window_start'] for r in rows if r['scope'] == 'source'
             and r['window_start'].startswith('2027')}, {'2027-11-07T07:00:00Z'})
-        self.fail('未实现入口: 同一 thread 跨日及第九跳无产品入口；core/backend/_external.py:73,244 仅生成逐事件 thread')
+        self.assertEqual(len(self.observe()['external_starts']), 5)
 
     def test_15_external_is_not_authority(self):
         bot = self.wake_setup()

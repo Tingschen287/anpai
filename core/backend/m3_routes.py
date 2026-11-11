@@ -26,6 +26,10 @@ def events(backend, params, query, body, headers):
 def receive(backend, params, query, body, headers):
     principal = caller(headers)
     validate('EventInput', body)
+    # HTTP window writes have no host-verified source binding. Only event.emit
+    # from an enabled, granted source plugin may join an upstream conversation.
+    if any(k in body for k in ('group_id', 'thread_id')):
+        raise APIError(403, 'FORBIDDEN')
     ref = content_ref(backend, body['raw_ref']['sha256'], principal)
     if ref != body['raw_ref']:
         raise APIError(400, 'INVALID_REQUEST')
@@ -212,11 +216,36 @@ def limits(backend, params, query, body, headers):
                  'next_after': after + limit if len(selected) > limit else None}
 
 
+def reset_limit(backend, params, query, body, headers):
+    from .tasks import identity
+    from .events import atomic
+    who = None
+    try:
+        who = identity(backend, headers, write=True)
+        if not (who.get('role') == 'window' and who.get('principal') == backend.local_principal
+                and backend.local_principal and who.get('session_id') is None and who.get('bot_id') is None):
+            raise APIError(403, 'FORBIDDEN')
+    except APIError:
+        backend.m3.audit_limit_denial(who)
+        raise
+    validate('LimitResetInput', body)
+    def reset():
+        with atomic(backend.store):
+            if backend.m3.work.unrecorded() or rows(backend.store,
+                    "SELECT id FROM session_turns WHERE state IN ('running','cancel_pending') LIMIT 1"):
+                raise APIError(409, 'CONFLICT', 'USAGE_UNRECORDED：等待用量结清后解除')
+            maximums = {metric: value for (scope, metric), value in backend.quota.limits.items()
+                        if scope == body['scope']}
+            result = backend.store.reset_limits(body['scope'], body['key'], maximums, who['principal'])
+            return 200, {'items': result['limits'], 'next_after': None}
+    return backend.once('post_limits_reset', params, headers, body, reset)[:2]
+
+
 OPERATIONS = {
     'get_events': events, 'post_events': receive,
     'get_plugins': plugins, 'get_v1_plugins_id': plugin, 'patch_v1_plugins_id': update_plugin,
     'get_plugins_id_panels_panel': panel,
     'post_actions': action, 'post_plugins_id_actions_action': action,
     'get_action_invocation': action_read, 'get_action_invocations': action_history,
-    'get_core_actions': core_actions, 'get_limits': limits,
+    'get_core_actions': core_actions, 'get_limits': limits, 'post_limits_reset': reset_limit,
 }

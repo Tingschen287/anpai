@@ -13,7 +13,7 @@ FOREVER = '9999-12-31T23:59:59Z'
 
 
 def match_route(listen, event, text):
-    # 待 owner 确认：群/类型/优先级缺契约；只用现有字段与数组顺序。
+    # owner 2026-11-11：监听不加群/类型/优先级，只用现有字段与数组顺序。
     for rule in listen['rules']:
         match = rule['match']
         if all(text.find(value) >= 0 if key == 'text_contains' else event[key] == value
@@ -77,7 +77,7 @@ class Intake:
             raise StoreError('CONFLICT')
 
     def receive(self, *, source, sender_id, dedupe_key, raw_text, principal,
-                trust='external', transaction=None):
+                trust='external', transaction=None, group_id=None, thread_id=None):
         """Auth/source permissions belong to the caller. Return only after commit.
 
         HTTP resolves and authorizes raw_ref first, then supplies its text here;
@@ -85,7 +85,10 @@ class Intake:
         """
         if trust not in ('external', 'colleague', 'owner') or not principal:
             raise StoreError('INVALID_REQUEST')
-        values = [source, sender_id, dedupe_key]
+        context = {k: v for k, v in (("group_id", group_id), ("thread_id", thread_id)) if v is not None}
+        if any(not isinstance(v, str) or not 1 <= len(v) <= 256 for v in context.values()):
+            raise StoreError('INVALID_REQUEST')
+        values = [source, sender_id, dedupe_key, *context.values()]
         if any(not isinstance(v, str) or not v for v in values):
             raise StoreError('INVALID_REQUEST')
         # Identity must remain exact for source+key dedupe. Reject credential-bearing
@@ -96,12 +99,12 @@ class Intake:
         ref = self.files.save(raw_text)
         self._reached('intake_raw_saved')
         key = hashlib.sha256(json.dumps([source, dedupe_key]).encode()).hexdigest()
-        request = {'sender_id': sender_id, 'trust': trust, 'sha256': ref['sha256']}
+        request = {'sender_id': sender_id, 'trust': trust, 'sha256': ref['sha256'], **context}
 
         def commit():
             self.store.put_content(ref['sha256'], ref['path'], principal, principals=[principal])
             event = self.store.record_event('e-' + secrets.token_hex(16), source, sender_id,
-                                            ref, dedupe_key, trust)
+                                            ref, dedupe_key, trust, **context)
             return 201, event
 
         self._reached('intake_event_before')
@@ -131,7 +134,9 @@ class Intake:
         Host errors map StoreError(CONFLICT) to RPC -32602 / CONFLICT in F.
         """
         if (not authorization.enabled or params.get('source') not in authorization.sources
-                or set(params) != {'source', 'sender_id', 'dedupe_key', 'raw_text'}):
+                or 'events.emit' not in authorization.grants
+                or not {'source', 'sender_id', 'dedupe_key', 'raw_text'} <= set(params)
+                or set(params) - {'source', 'sender_id', 'dedupe_key', 'raw_text', 'group_id', 'thread_id'}):
             raise StoreError('FORBIDDEN')
         await asyncio.to_thread(self.receive, **params, principal='plugin:' + plugin_id,
                                 trust=authorization.trust)
@@ -160,7 +165,7 @@ class Intake:
                     self._state(event_id, 'received', 'processing')
                     if self.triage is None:
                         return self._state(event_id, 'received', 'failed', 'TRIAGE_NOT_CONFIGURED')
-                    # 待 owner 确认：只注入 fake/测试分诊，失败停下，绝不自动重试。
+                    # 一个默认分诊；测试可注入，失败停下，绝不自动重试。
                     value = await asyncio.wait_for(self.triage({
                         'external': True, 'trust': 'external', 'text': text,
                         'event_id': event_id}), self.timeout)
@@ -178,7 +183,7 @@ class Intake:
                 listen = self.store.get_bot(bot_id)['definition']['listen']
                 route = match_route(listen, event, text)
                 if route == 'wake':
-                    # 待 owner 确认：额度/熔断恢复、来源→thread 映射由 E/F 注入，
+                    # 额度/熔断恢复与受信来源 thread 映射由服务适配器注入，
                     # 不发明额度或上下文。未配置拒绝唤醒，不借用 channel pair 额度。
                     plan = self.quota(copy.deepcopy(event), bot_id) if self.quota else None
                     if plan is None:

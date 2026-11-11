@@ -31,7 +31,7 @@ parser.add_argument('--claude-command', default=os.environ.get('ANPAI_CLAUDE_COM
 parser.add_argument('--decision-ttl', type=float, default=7 * 86400, help='seconds; 0 never expires')
 parser.add_argument('--stream-max-events', type=int, default=os.environ.get('ANPAI_STREAM_MAX_EVENTS', '10000'),
                     help='maximum retained stream events (default 10000)')
-parser.add_argument('--m3-config', type=Path, help='trusted startup limits and plugin sources (JSON)')
+parser.add_argument('--m3-config', type=Path, help='plugin sources and secret filters (JSON); quotas use <data-dir>/limits.json')
 # Fixed by the trusted App bundle; without them the bridge refuses every peer.
 parser.add_argument('--signer-bundle-id', default=os.environ.get('ANPAI_SIGNER_BUNDLE_ID'))
 parser.add_argument('--signer-team-id', default=os.environ.get('ANPAI_SIGNER_TEAM_ID'))
@@ -56,6 +56,15 @@ if args.m3_config:
             raise ValueError('invalid secret filters')
     except (OSError, ValueError):
         parser.error('invalid M3 configuration')
+from core.limits import load_config
+try:
+    quota_config = load_config((args.data_dir or Path.home() / '.anpai') / 'limits.json')
+except ValueError as exc:
+    parser.error(str(exc))
+# Production quotas have one source of truth; in-process tests may inject config.
+for field in ('limits', 'timezone'):
+    m3_config.pop(field, None)
+m3_config.update(quota_config)
 test = None
 if args.test_config is not None or os.environ.get('ANPAI_TEST_MODE'):
     from core.testing import activate  # a production start never imports test code
@@ -96,6 +105,9 @@ try:
     connectors = {'claude-code': claude}
     if test:
         connectors.update(test.connectors(store, args.workspace, service.data_dir))
+    if test:
+        m3_config.update({k: v for k, v in (test.config.get('m3') or {}).items()
+                          if k in ('limits', 'timezone')})
     backend = Backend(store, service.data_dir, connectors, authority,
                       decision_ttl=args.decision_ttl or None, m3_config=m3_config)
     # A supervisor's tool calls reach this service through bin/anpai with these variables.
@@ -104,7 +116,7 @@ try:
                         'ANPAI_PYTHON': sys.executable,
                         'PATH': os.pathsep.join([str(ROOT / 'bin'), os.environ.get('PATH', os.defpath)])}
     if test:
-        test.attach(backend)  # fault hooks before any request; public /v1/status stays the contract
+        test.attach(backend).prepare()  # test policy and probes before startup recovery
     service.backend, service.events = backend, backend.events
     backend.start()  # restart recovery runs before the address is announced
     if test is None:

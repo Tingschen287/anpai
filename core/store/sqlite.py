@@ -573,15 +573,21 @@ class Store:
             items.append(item)
         return {"items": items, "next_after": items[-1]["seq"] if len(rows) > limit else None}
 
-    def record_event(self, event_id, source, sender_id, raw_ref, dedupe_key, trust, *, received_at=None):
+    def record_event(self, event_id, source, sender_id, raw_ref, dedupe_key, trust, *, received_at=None,
+                     group_id=None, thread_id=None):
         if not isinstance(raw_ref, dict) or set(raw_ref) != {"path", "sha256"}:
             raise StoreError("INVALID_REQUEST", "invalid content reference")
+        context = {k: v for k, v in (("group_id", group_id), ("thread_id", thread_id)) if v is not None}
+        if any(not isinstance(v, str) or not 1 <= len(v) <= 256 for v in context.values()):
+            raise StoreError("INVALID_REQUEST", "invalid source context")
         values = (event_id, source, sender_id, _json(raw_ref), dedupe_key, trust, received_at or _now())
         with self._write():
             old = self._conn.execute("SELECT * FROM events WHERE source=? AND dedupe_key=?", (source, dedupe_key)).fetchone()
             if old:
                 if (old["sender_id"] != sender_id or old["trust"] != trust
-                        or json.loads(old["raw_ref"])["sha256"] != raw_ref.get("sha256")):
+                        or json.loads(old["raw_ref"])["sha256"] != raw_ref.get("sha256")
+                        or {k: self.get_event(old["id"])[k] for k in ("group_id", "thread_id")
+                            if k in self.get_event(old["id"])} != context):
                     raise StoreError("CONFLICT", "event dedupe key has different content")
                 return self.get_event(old["id"])
             self._check_content_ref(raw_ref)
@@ -589,6 +595,9 @@ class Store:
                 "INSERT INTO events(id,source,sender_id,raw_ref,dedupe_key,trust,received_at,processing) VALUES(?,?,?,?,?,?,?,?)",
                 (*values, _json({"stage": "received", "status": "pending"}))
             )
+            if context:
+                digest, _ = self._operation(event_id, "source_context", "context", context)
+                self._remember_operation(event_id, "source_context", "context", digest, context)
             return self._emit_event(event_id)
 
     def get_event(self, event_id):
@@ -598,6 +607,9 @@ class Store:
                 raise StoreError("NOT_FOUND")
             links = self._conn.execute("SELECT bot_id,session_id,message_id,action_id,decision_id FROM event_links WHERE event_id=? ORDER BY rowid", (event_id,)).fetchall()
             result = dict(row)
+            context = self._conn.execute("SELECT response FROM event_operations WHERE event_id=? AND kind='source_context' AND operation_key='context'", (event_id,)).fetchone()
+            if context:
+                result.update(json.loads(context["response"]))
             result["raw_ref"] = json.loads(result["raw_ref"])
             result["triage"] = json.loads(result["triage"]) if result["triage"] else None
             if result["processing"] is None:
@@ -607,6 +619,22 @@ class Store:
             if links:
                 result["links"] = [{k: v for k, v in dict(link).items() if v is not None} for link in links]
             return result
+
+    def event_thread(self, event_id):
+        """Resolve the service-authorized opaque source tuple; never infer identity."""
+        with self._lock:
+            event = self.get_event(event_id)
+            if "thread_id" not in event:
+                return "event-" + event_id, event["received_at"]
+            group = event.get("group_id", "")
+            key = "source-" + hashlib.sha256(_json([event["source"], group, event["thread_id"]]).encode()).hexdigest()
+            first = self._conn.execute(
+                "SELECT e.received_at FROM events e JOIN event_operations o ON o.event_id=e.id "
+                "WHERE e.source=? AND o.kind='source_context' AND o.operation_key='context' "
+                "AND json_extract(o.response,'$.thread_id')=? "
+                "AND coalesce(json_extract(o.response,'$.group_id'),'')=? ORDER BY e.rowid LIMIT 1",
+                (event["source"], event["thread_id"], group)).fetchone()
+            return key, first["received_at"]
 
     def _check_content_ref(self, ref):
         if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
@@ -872,6 +900,51 @@ class Store:
         for row in result:
             row["tripped"] = bool(row["tripped"])
         return result
+
+    def configure_limits(self, limits):
+        """Apply trusted startup maxima without clearing usage or latched trips."""
+        with self._write():
+            for (scope, metric), maximum in limits.items():
+                if type(maximum) is not int or not 0 <= maximum <= 2**63 - 1:
+                    raise StoreError("INVALID_REQUEST")
+                self._conn.execute("UPDATE limits SET maximum=? WHERE scope=? AND metric=?",
+                                   (maximum, scope, metric))
+
+    def limits_reset_after(self, scope, key, since):
+        """An old queued admission cannot consume a manually reset reservation."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT response FROM idempotency WHERE principal='@anpai-limits' AND method='INTERNAL' "
+                "AND path='/limits/reset' AND json_extract(response,'$.scope')=? "
+                "AND json_extract(response,'$.key')=?", (scope, key)).fetchall()
+            return any(_parse_time(json.loads(row["response"])["reset_at"]) > _parse_time(since) for row in rows)
+
+    def reset_limits(self, scope, key, maximums, principal):
+        """Owner authorization belongs to the caller; reset and audit commit together."""
+        with self._write():
+            if self._conn.execute("SELECT 1 FROM events WHERE json_extract(processing,'$.reason')='USAGE_UNRECORDED' LIMIT 1").fetchone():
+                raise StoreError("CONFLICT", "USAGE_UNRECORDED")
+            unknown = self._conn.execute(
+                "SELECT 1 FROM event_operations o,json_each(o.response,'$.charges') c "
+                "WHERE o.kind='usage' AND json_extract(c.value,'$.amount') IS NULL "
+                "AND json_extract(c.value,'$.scope')=? AND json_extract(c.value,'$.key')=? LIMIT 1",
+                (scope, key)).fetchone()
+            if unknown:
+                raise StoreError("CONFLICT", "USAGE_UNRECORDED")
+            before = [r for r in self.list_limits() if r["scope"] == scope and r["key"] == key]
+            if not any(r["tripped"] for r in before):
+                raise StoreError("CONFLICT", "quota bucket is not tripped")
+            for row in before:
+                maximum = maximums[row["metric"]]
+                if type(maximum) is not int or not 0 <= maximum <= 2**63 - 1:
+                    raise StoreError("INVALID_REQUEST")
+                self._conn.execute("UPDATE limits SET used=0,tripped=0,maximum=? WHERE scope=? AND key=? AND metric=?",
+                                   (maximum, scope, key, row["metric"]))
+            result = {"scope": scope, "key": key, "principal": principal, "reset_at": _now(), "before": before,
+                      "limits": [r for r in self.list_limits() if r["scope"] == scope and r["key"] == key]}
+            self.execute_idempotent("@anpai-limits", "INTERNAL", "/limits/reset", secrets.token_hex(16),
+                                    result, lambda: (200, result), expires_at=_FOREVER)
+            return result
 
     def admit_event_route(self, event_id, charge_id, charges, route, *, links=(), processing=None):
         """Admit the quota and record the corresponding route atomically."""
