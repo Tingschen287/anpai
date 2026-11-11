@@ -45,14 +45,17 @@ class LeaseGate:
                 raise ConnectorError("CONFLICT")
             yield status["resource_id"]
 
-    def write(self, turn, fd, data, *, handle=None, check_running=False):
+    def write(self, turn, fd, data, *, handle=None, check_running=False, on_write=None):
         """Validate and write under the lease lock, including every partial write."""
         lease_id, generation, principal = handle or (turn.lease_id, turn.generation, turn.principal)
         try:
             with self.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id):
                 if check_running and turn.state != "running":
                     raise ConnectorError("INPUT_CANCELLED")
-                return os.write(fd, data)
+                sent = os.write(fd, data)
+                if on_write is not None:
+                    on_write(sent)
+                return sent
         except ConnectorError as error:
             raise ConnectorError("LEASE_REVOKED" if error.code == "CONFLICT" else error.code) from error
 
@@ -94,6 +97,7 @@ class Turn:
     offset: int = 0
     cancel_at: float | None = None
     result_seen: bool = False
+    result_state: str | None = None
     drained: threading.Event = field(default_factory=threading.Event)
     events: queue.Queue = field(default_factory=queue.Queue)
 
@@ -199,12 +203,17 @@ class ClaudeConnector:
             if not turn or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
             if turn.cancel_at is None:
-                turn.cancel_at = time.monotonic()
-                turn.state = "cancel_pending"
                 try:
                     self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
                 except ProcessLookupError:
-                    pass  # EOF without a final error result becomes unknown.
+                    raise ConnectorError("CONFLICT") from None
+                except OSError:
+                    raise ConnectorError("SIGNAL_FAILED") from None
+                turn.cancel_at = time.monotonic()
+                turn.state = "cancel_pending"
+                # A result emitted while the process continued is not a cancel
+                # receipt. Only a result observed after SIGINT can settle it.
+                turn.result_seen = False
             return turn
 
     def resume(self, previous, session_id, *, lease_id, generation, principal,
@@ -289,15 +298,19 @@ class ClaudeConnector:
             error = raw.get("is_error")
             if type(error) is not bool:
                 raise ValueError("result missing is_error")
-            state = ("interrupted" if error else "unknown") if turn.cancel_at else (
+            state = ("interrupted" if error else "unknown") if turn.cancel_at is not None else (
                 "failed" if error else "succeeded")
-            if turn.result_seen or turn.state == "unknown":
-                state = turn.state  # Late results cannot revise the first outcome.
+            if turn.cancel_at is not None and (turn.result_seen or turn.state == "unknown"):
+                state = turn.state  # Late results cannot revise a cancellation receipt.
             self._emit(turn, "done" if state == "succeeded" else "error",
                        dict(state=state, subtype=raw.get("subtype"),
                             permission_denials=raw.get("permission_denials", [])))
-            if not turn.result_seen and turn.state != "unknown":
+            if turn.cancel_at is not None and not turn.result_seen and turn.state != "unknown":
                 turn.state = state
+            elif turn.cancel_at is None and turn.state != "unknown":
+                # Results can be followed by background-task output and another
+                # result. Keep the process interruptible until it really drains.
+                turn.result_state = state
             turn.result_seen = True
 
     @staticmethod
@@ -375,8 +388,17 @@ class ClaudeConnector:
                 stream.close()
             with self.gate.lock:
                 turn.stopped = self._stopped(turn)
-                if failure or not turn.result_seen or not turn.stopped:
-                    self._unknown(turn, failure or "missing_result")
+                # An explicit error result can explain a normal nonzero exit (for
+                # example login failure). A signal or a nonzero exit after a
+                # provisional success cannot establish successful completion.
+                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
+                                    turn.result_state == "failed")
+                abnormal_exit = proc.returncode != 0 and not reported_failure
+                if failure or abnormal_exit or not turn.result_seen or not turn.stopped:
+                    self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_result"))
+                elif turn.cancel_at is None:
+                    turn.state = turn.result_state
+                    turn.session.state = "idle"
                 elif turn.state == "unknown":
                     turn.session.state = "unknown"
                 else:
