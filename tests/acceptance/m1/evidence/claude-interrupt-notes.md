@@ -6,3 +6,4 @@
 - 调用 3：改用前台持续输出命令；SIGINT 后收到两个 user 事件及 error_during_execution result，exit 0，约 0.999 秒排空，旧连接器判 interrupted。
 - 调用 4：修复后重复调用 1，SIGINT 后同样只有三个 system 任务事件，没有取消 result；exit 0，约 1.128 秒排空，轮次 interrupted、会话 idle。调用 5 在同一原生会话续写成功。调用 6 的前台对照取得 error_during_execution，exit 0，轮次 interrupted。
 - 调用 4 的进程树显示后台 shell 和 sleep 有独立进程组；已观察的进程均已退出。此发现后增加了派生组、PID 和原系统会话核查；受 6 次预算限制，这些附加核查使用独立进程组及迟生子进程假夹具验证，没有再次调用真模型。
+- 另用假 CLI 复现后台孙进程在打断前脱离进程树并另建会话：单次进程快照会漏掉它。当前只对可确认不会派生的简单 sleep 允许凭停进程结算；其他后台 Bash 保守保持 unknown，直到有更强的进程监管。该规则同样只经过假 CLI 验证。

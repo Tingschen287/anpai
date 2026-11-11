@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import re
 import selectors
 import signal
 import subprocess
@@ -98,6 +99,7 @@ class Turn:
     stop_kind: str | None = None
     cancel_groups: frozenset[int] | None = None
     cancel_processes: frozenset[int] | None = None
+    uncontained_background: bool = False
     offset: int = 0
     cancel_at: float | None = None
     result_seen: bool = False
@@ -290,6 +292,16 @@ class ClaudeConnector:
                 if block.get("type") == "text" and kind == "assistant" and not streamed:
                     self._emit(turn, "text", block["text"])
                 elif block.get("type") in ("tool_use", "tool_result"):
+                    if kind == "assistant" and block.get("type") == "tool_use" and block.get("name") == "Bash":
+                        tool_input = block.get("input")
+                        if isinstance(tool_input, dict) and tool_input.get("run_in_background") is True:
+                            command = tool_input.get("command")
+                            # An arbitrary background shell can daemonize before
+                            # inspection, escaping both ancestry and the session.
+                            # A plain sleep cannot fork and is the observed CLI case.
+                            if not isinstance(command, str) or not re.fullmatch(
+                                    r"\s*(?:/bin/|/usr/bin/)?sleep\s+[0-9]+(?:\.[0-9]+)?\s*", command):
+                                turn.uncontained_background = True
                     self._emit(turn, "tool_call" if block["type"] == "tool_use" else "tool_result", block)
             if kind == "assistant":
                 streamed.clear()
@@ -431,6 +443,8 @@ class ClaudeConnector:
             return False
         if turn.cancel_at is None:
             return True
+        if turn.uncontained_background:
+            return False
         if not (self._groups_stopped(turn.cancel_groups) and self._processes_stopped(turn.cancel_processes)):
             return False
         # Include children reparented before the snapshot and children started
@@ -518,7 +532,9 @@ class ClaudeConnector:
                     turn.stop_kind = "cancel_receipt" if turn.state == "interrupted" else "execution_stopped"
                     turn.state, turn.session.state = "interrupted", "idle"
                 elif failure or abnormal_exit or not turn.result_seen or not turn.stopped:
-                    self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_result"))
+                    reason = ("background_stop_unverified" if turn.uncontained_background and turn.cancel_at is not None
+                              else "abnormal_exit" if abnormal_exit else "missing_result")
+                    self._unknown(turn, failure or reason)
                 elif turn.cancel_at is None:
                     turn.state = turn.result_state
                     turn.session.state = "idle"

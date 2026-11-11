@@ -62,7 +62,8 @@ def cancel(signum, frame):
         while not Path("child-escaped").exists() and time.monotonic() < deadline:
             time.sleep(.01)
         sys.exit(0)
-    if mode in ("two_stage_exit_on_interrupt", "two_stage_child_holds_group", "two_stage_detached_child"):
+    if mode in ("two_stage_exit_on_interrupt", "two_stage_child_holds_group", "two_stage_detached_child",
+                 "two_stage_orphan_before_interrupt"):
         sys.exit(0)  # Real Claude: no further result after the interrupt.
     if mode.startswith("two_stage") and mode != "two_stage_no_receipt":
         text("收到打断，后台任务已停止。")
@@ -99,6 +100,21 @@ if mode == "mismatch":
 if mode == "missing_result":
     emit(dict(type="stream_event", event=dict(type="message_stop")))
     sys.exit(0)
+if mode == "two_stage_orphan_before_interrupt":
+    child = os.fork()
+    if child == 0:
+        os.setsid()
+        if os.fork():
+            os._exit(0)
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        Path("early-orphan").write_text(str(os.getpid()))
+        time.sleep(30)
+        os._exit(0)
+    os.waitpid(child, 0)
+    while not Path("early-orphan").exists():
+        time.sleep(.01)
 if mode == "two_stage_escape_after_interrupt":
     import subprocess
     child_code = """import os, signal, time
@@ -134,7 +150,8 @@ if mode.startswith("two_stage"):
     # A CLI may finish an assistant response while a background task keeps the
     # same process alive and later causes a second response.
     emit(dict(type="assistant", message=dict(content=[dict(type="tool_use", id="background-1", name="Bash",
-        input=dict(command="sleep 30", run_in_background=True))])))
+        input=dict(command="python3 daemon.py" if mode == "two_stage_orphan_before_interrupt" else "sleep 30",
+                   run_in_background=True))])))
     emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="background-1",
         content="Command running in background with ID: fake-background")])))
     text("后台任务已开始。")

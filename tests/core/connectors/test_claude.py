@@ -193,6 +193,28 @@ class ClaudeTests(unittest.TestCase):
         self.assertFalse(turn.stopped)
         self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
 
+    def test_background_daemon_orphaned_before_interrupt_remains_unknown(self):
+        import signal
+        turn = self.send(mode="two_stage_orphan_before_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = int(Path(self.tmp.name, "early-orphan").read_text())
+        try:
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+            os.kill(child, 0)  # The detached descendant is still running.
+            self.assertNotIn(child, turn.cancel_processes)
+            self.assertTrue(turn.uncontained_background)
+            self.assertFalse(turn.stopped)
+            self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        finally:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
     def test_child_started_after_signal_in_same_session_blocks_stop(self):
         import signal
         turn = self.send(mode="two_stage_orphan_after_interrupt")
