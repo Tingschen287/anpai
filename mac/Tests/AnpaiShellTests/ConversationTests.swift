@@ -56,6 +56,7 @@ private actor ConversationTransport: APITransport {
     var rejectResume = false
     var dropStart = false
     var dropInterrupt = false
+    var failInterruptChecks = false
     var interruptConflicts = 0
     var expireOnInterruptConflict = false
     var transferOnInterruptConflict = false
@@ -113,6 +114,8 @@ private actor ConversationTransport: APITransport {
     func denyResume() { rejectResume = true }
     func loseStart() { dropStart = true }
     func loseInterrupt() { dropInterrupt = true; turnState = "running" }
+    func failInterruptQueries() { failInterruptChecks = true }
+    func restoreInterruptQueries() { failInterruptChecks = false }
     func keepRunning() { turnState = "running" }
     func rejectInterrupts(_ count: Int, expireLease: Bool = false, transferLease: Bool = false) {
         interruptConflicts = count; expireOnInterruptConflict = expireLease; transferOnInterruptConflict = transferLease
@@ -125,6 +128,9 @@ private actor ConversationTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
+        if failInterruptChecks, request.url!.path.contains("/lease") || request.url!.path.contains("/turns/") {
+            throw URLError(.notConnectedToInternet)
+        }
         if let reply = try leaseReply(request) { return reply }
         let path = request.url!.path
         let post = request.httpMethod == "POST"
@@ -348,6 +354,65 @@ private actor ConversationTransport: APITransport {
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.turns.first?.state == "cancel_pending")
     }
+    @Test func lostInterruptThenExpiredLeaseAndFailedQueriesKeepsPendingRequest() async throws {
+        let clock = LeaseClock()
+        let (model, transport, _, token) = try setup(clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date)
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await transport.loseInterrupt()
+        await model.interrupt()
+        clock.advance(31); await transport.advanceLease(to: clock.date)
+        await transport.failInterruptQueries()
+        await model.retryInterrupt()
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+        #expect(model.retryInterruptAvailable && !model.canSend)
+        #expect(model.message?.contains("未知") == true)
+        let before = await transport.requests.filter { $0.url!.path.contains("/turns/") }.count
+        try await Task.sleep(for: .milliseconds(2200))
+        let after = await transport.requests.filter { $0.url!.path.contains("/turns/") }.count
+        #expect(after > before) // Status queries continue even while the lease is unavailable.
+        await transport.restoreInterruptQueries()
+        await model.retryInterrupt()
+        let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
+        try #require(writes.count == 2)
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+    }
+    @Test func conflictAfterLostResponseDoesNotProveFirstAttemptWasUndelivered() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await transport.loseInterrupt()
+        await model.interrupt()
+        await transport.rejectInterrupts(1)
+        await model.retryInterrupt()
+        let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
+        #expect(writes.count == 2)
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+        #expect(model.retryInterruptAvailable && model.message?.contains("未知") == true)
+    }
+    @Test func lateRefusalFromLostAttemptCannotClearAnAmbiguousRetry() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        await transport.loseInterrupt()
+        await model.interrupt()
+        await transport.holdNextInterruptResponse()
+        let retry = Task { await model.retryInterrupt() }
+        for _ in 0..<1000 {
+            if await transport.requests.filter({ $0.url!.path.hasSuffix("/interrupt") }).count == 2 { break }
+            await Task.yield()
+        }
+        try #require(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
+        model.apply(try interruptRejectedEvent(1))
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+        await transport.releaseInterruptResponse(); await retry.value
+        model.apply(try interruptRejectedEvent(2))
+        #expect(model.currentTurns.first?.state == "cancel_pending")
+        #expect(model.retryInterruptAvailable && model.message?.contains("未知") == true)
+        #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
+    }
     @Test func resumedSessionRechecksAndReacquiresFenceAfterInterruptConflict() async throws {
         let clock = LeaseClock()
         let (model, transport, _, token) = try setup("unknown", clock: clock)
@@ -362,6 +427,7 @@ private actor ConversationTransport: APITransport {
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(writes.map { $0.url!.path } == ["/v1/sessions/s2/interrupt", "/v1/sessions/s2/interrupt"])
         #expect(writes.map { $0.value(forHTTPHeaderField: "X-Anpai-Fence") } == ["1", "2"])
+        #expect(Set(writes.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }).count == 1)
         #expect(writes.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Lease") != nil })
         #expect(await transport.requests.contains { $0.url!.path == "/v1/sessions/s2/lease" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
         #expect(model.currentTurns.first { $0.id == "t1" }?.state == "cancel_pending")
@@ -408,7 +474,7 @@ private actor ConversationTransport: APITransport {
         let firstWrites = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(firstWrites.count == 2)
         if firstWrites.count == 2 {
-            #expect(firstWrites[0].value(forHTTPHeaderField: "Idempotency-Key") != firstWrites[1].value(forHTTPHeaderField: "Idempotency-Key"))
+            #expect(firstWrites[0].value(forHTTPHeaderField: "Idempotency-Key") == firstWrites[1].value(forHTTPHeaderField: "Idempotency-Key"))
             #expect(firstWrites.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-1" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
         }
         #expect(await transport.requests.contains { $0.url!.path == "/v1/sessions/s1/lease" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
@@ -434,7 +500,7 @@ private actor ConversationTransport: APITransport {
         let writes = requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         let pages = requests.filter { $0.url!.path == "/v1/stream/events" }
         #expect(writes.count == 2)
-        if writes.count == 2 { #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") != writes[1].value(forHTTPHeaderField: "Idempotency-Key")) }
+        if writes.count == 2 { #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key")) }
         #expect(pages.count >= 2)
         #expect(pages.contains { URLComponents(url: $0.url!, resolvingAgainstBaseURL: false)?.queryItems?.contains(where: { $0.name == "after" && $0.value == "1" }) == true })
         #expect(writes.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Lease") == "lease-1" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })

@@ -47,6 +47,8 @@ final class ConversationModel {
         let sessionID: String, turnID: String, key: String
         var conflicts = 0
         var baseline: AnpaiAPI.Cursor?
+        var mayHaveBeenDispatched = false
+        var ambiguousRetry = false
         var turnKey: TurnKey { .init(sessionID: sessionID, turnID: turnID) }
     }
     private struct InterruptFailure { let reason: String? }
@@ -516,8 +518,14 @@ final class ConversationModel {
         let handle: AnpaiAPI.LeaseHandle
         do { handle = try await acquire(pending.sessionID) }
         catch {
-            forgetInterrupt(pending); restoreRunning(pending)
-            setInterruptMessage(pending, "打断失败 · " + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "输入权重取失败")); return
+            if pending.mayHaveBeenDispatched {
+                setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+                poll(pending.sessionID, pending.turnID)
+            } else {
+                forgetInterrupt(pending); restoreRunning(pending)
+                setInterruptMessage(pending, "打断失败 · " + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "输入权重取失败"))
+            }
+            return
         }
         guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
         guard let current = turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
@@ -532,8 +540,13 @@ final class ConversationModel {
                 pendingInterrupts[pending.turnKey] = pending
             } catch {
                 if pendingInterrupts[pending.turnKey]?.key == pending.key {
-                    forgetInterrupt(pending); restoreRunning(pending)
-                    setInterruptMessage(pending, "打断失败 · 无法核对事件状态")
+                    if pending.mayHaveBeenDispatched {
+                        setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+                        poll(pending.sessionID, pending.turnID)
+                    } else {
+                        forgetInterrupt(pending); restoreRunning(pending)
+                        setInterruptMessage(pending, "打断失败 · 无法核对事件状态")
+                    }
                 }
                 return
             }
@@ -542,6 +555,11 @@ final class ConversationModel {
               ["running", "cancel_pending"].contains(current.state) else {
             forgetInterrupt(pending); return
         }
+        let previouslyUncertain = pending.mayHaveBeenDispatched
+        pending.ambiguousRetry = pending.ambiguousRetry || previouslyUncertain
+        pending.mayHaveBeenDispatched = true
+        pendingInterrupts[pending.turnKey] = pending
+        applyTurnState(session: pending.sessionID, turn: pending.turnID, state: "cancel_pending")
         interruptInFlight.insert(pending.key)
         do {
             let session = try await client.write(["v1", "sessions", pending.sessionID, "interrupt"], body: EmptyBody(), key: pending.key, lease: handle, as: AnpaiAPI.Session.self)
@@ -551,7 +569,7 @@ final class ConversationModel {
                 return
             }
             guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
-            pendingInterrupts.removeValue(forKey: pending.turnKey)
+            if !pending.ambiguousRetry { pendingInterrupts.removeValue(forKey: pending.turnKey) }
             if let current = turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
                ["running", "cancel_pending"].contains(current.state) {
                 acceptedInterrupts[pending.turnKey] = pending; upsert(session)
@@ -562,6 +580,9 @@ final class ConversationModel {
             interruptInFlight.remove(pending.key)
             if let failure = takeDeferredFailure(pending) {
                 if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
+            } else if previouslyUncertain && rejected(error) {
+                acceptedInterrupts[pending.turnKey] = pending
+                setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
             } else if case .remote(status: 409, code: "CONFLICT") = error {
                 if let retry = interruptFailed(pending, reason: "CONFLICT") { await recheckAndRetryInterrupt(retry) }
             } else if rejected(error) { _ = interruptFailed(pending, reason: nil) }
@@ -598,7 +619,7 @@ final class ConversationModel {
         restoreRunning(pending)
         guard turns.first(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID })?.state == "running" else { return nil }
         if reason == "CONFLICT", pending.conflicts == 0 {
-            let retry = PendingInterrupt(sessionID: pending.sessionID, turnID: pending.turnID, key: UUID().uuidString, conflicts: 1)
+            let retry = PendingInterrupt(sessionID: pending.sessionID, turnID: pending.turnID, key: pending.key, conflicts: 1)
             pendingInterrupts[pending.turnKey] = retry
             return retry
         }
@@ -611,6 +632,13 @@ final class ConversationModel {
         let key = TurnKey(sessionID: event.session_id, turnID: event.turn_id)
         guard let pending = pendingInterrupts[key] ?? acceptedInterrupts[key] else { return }
         guard let baseline = pending.baseline, epoch == baseline.epoch, seq > baseline.seq else { return }
+        // A rejection from an earlier lost response may arrive after a retry was
+        // dispatched. It is not evidence that the later attempt was undelivered.
+        if pending.ambiguousRetry {
+            setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+            poll(pending.sessionID, pending.turnID)
+            return
+        }
         let reason: String?
         if case .string(let value)? = event.payload["reason"] { reason = value } else { reason = nil }
         restoreRunning(pending)
@@ -683,8 +711,8 @@ final class ConversationModel {
                     if value.state == "running", let pending = acceptedInterrupts[turnKey] {
                         await recoverInterruptFailure(pending)
                     }
-                    if value.state != "running", let pending = pendingInterrupts[turnKey], !interruptInFlight.contains(pending.key),
-                       acceptedInterrupts[turnKey]?.key == pending.key || !["running", "cancel_pending"].contains(value.state) {
+                    if !["running", "cancel_pending"].contains(value.state), let pending = pendingInterrupts[turnKey],
+                       !interruptInFlight.contains(pending.key) {
                         pendingInterrupts.removeValue(forKey: turnKey); setInterruptMessage(pending, nil)
                     }
                     if !["running", "cancel_pending"].contains(value.state) {

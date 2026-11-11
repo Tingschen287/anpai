@@ -33,15 +33,19 @@ def text(value):
                                               delta=dict(type="text_delta", text=value))), True)
 
 
-def result(error=False):
+def result(error=False, input_tokens=7, output_tokens=3):
     emit(dict(type="result", session_id=native, is_error=error,
               subtype="error_during_execution" if error else "success",
-              usage=dict(input_tokens=7, output_tokens=3),
+              usage=dict(input_tokens=input_tokens, output_tokens=output_tokens),
               modelUsage={"haiku": {"inputTokens": 999999}},
               permission_denials=[{"tool_name": "Bash"}]))
 
 
 def cancel(signum, frame):
+    if mode.startswith("two_stage") and mode != "two_stage_no_receipt":
+        text("收到打断，后台任务已停止。")
+        result(True, 11, 5)
+        sys.exit(0)
     text("回执前🙂")
     if mode == "cancel_success":
         result()
@@ -70,14 +74,26 @@ if mode == "mismatch":
 if mode == "missing_result":
     emit(dict(type="stream_event", event=dict(type="message_stop")))
     sys.exit(0)
-text("就绪")
-if mode in ("two_stage", "two_stage_no_receipt", "two_stage_final_error"):
+if mode.startswith("two_stage"):
     # A CLI may finish an assistant response while a background task keeps the
     # same process alive and later causes a second response.
+    emit(dict(type="assistant", message=dict(content=[dict(type="tool_use", id="background-1", name="Bash",
+        input=dict(command="sleep 30", run_in_background=True))])))
+    emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="background-1",
+        content="Command running in background with ID: fake-background")])))
+    text("后台任务已开始。")
     result()
     Path("two-stage-ready").touch()
     while not Path("continue-two-stage").exists():
         time.sleep(.01)
+    if mode == "two_stage_kill":
+        os.kill(os.getpid(), signal.SIGKILL)
+    if mode == "two_stage_exit1":
+        sys.exit(1)
+    text("中文，后台任务结束。")
+    result(mode == "two_stage_final_error", 11, 5)
+    sys.exit(0)
+text("就绪")
 if mode in ("cancel", "cancel_success", "no_receipt", "stall"):
     while True:
         time.sleep(.05)

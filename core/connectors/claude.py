@@ -388,8 +388,14 @@ class ClaudeConnector:
                 stream.close()
             with self.gate.lock:
                 turn.stopped = self._stopped(turn)
-                if failure or not turn.result_seen or not turn.stopped:
-                    self._unknown(turn, failure or "missing_result")
+                # An explicit error result can explain a normal nonzero exit (for
+                # example login failure). A signal or a nonzero exit after a
+                # provisional success cannot establish successful completion.
+                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
+                                    turn.result_state == "failed")
+                abnormal_exit = proc.returncode != 0 and not reported_failure
+                if failure or abnormal_exit or not turn.result_seen or not turn.stopped:
+                    self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_result"))
                 elif turn.cancel_at is None:
                     turn.state = turn.result_state
                     turn.session.state = "idle"

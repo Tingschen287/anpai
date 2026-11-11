@@ -19,6 +19,8 @@ from unittest.mock import patch
 from core.api import LocalService
 from core.backend import Backend, ledger
 from core.backend.decisions import expire_due
+from core.backend.dispatching import _usage
+from core.backend.events import rows
 from core.backend.registry import LOCAL
 from core.connectors.service import ClaudeCode
 from core.identity import ProofAuthority
@@ -99,6 +101,58 @@ class IntegrationTests(unittest.TestCase):
 
     def calls(self):
         return [json.loads(line) for line in (self.root / 'ws/studio/fake-calls.jsonl').read_text().splitlines()]
+
+    def wait_background_usage(self, turn_id):
+        for _ in range(300):
+            if rows(self.store, "SELECT seq FROM turn_events WHERE turn_id=? AND kind='usage'", turn_id):
+                return
+            time.sleep(.01)
+        self.fail('first background usage was not recorded')
+
+    def refuse_deferred_interrupt_with_new_fence(self, s, fence, key):
+        class Deferred:
+            def defer(self, function, *args):
+                self.pending = function, args
+                return True
+
+            def hold(self):
+                pass
+
+            def reached(self, boundary):
+                pass
+
+        probe = self.backend.probe = Deferred()
+        try:
+            first = self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201,
+                              fence | {'Idempotency-Key': key})
+        finally:
+            self.backend.probe = None
+        self.http('POST', f'/v1/sessions/{s["id"]}/lease/release',
+                  {'lease_id': fence['X-Anpai-Lease'], 'generation': int(fence['X-Anpai-Fence'])}, 201)
+        lease = self.http('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'}, 201)
+        new = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        function, args = probe.pending
+        function(*args)  # Real lease validation rejects the old fence before sending a signal.
+        return first, new
+
+    def assert_background_events(self, turn_id, *, interrupted):
+        events = rows(self.store, 'SELECT turn_id,kind,late,payload FROM turn_events WHERE turn_id=? ORDER BY seq', turn_id)
+        kinds = [event['kind'] for event in events]
+        self.assertEqual(kinds, ['tool_call', 'tool_result', 'text', 'usage'] +
+                         ([] if interrupted else ['error']) + ['text', 'usage'] + ([] if interrupted else ['done']))
+        self.assertTrue(all(event['turn_id'] == turn_id for event in events))
+        payloads = [json.loads(event['payload']) for event in events]
+        self.assertEqual(payloads[0]['input'], {'command': 'sleep 30', 'run_in_background': True})
+        self.assertIn('background', payloads[1]['content'])
+        text = ''.join(payload['chunk'] for event, payload in zip(events, payloads) if event['kind'] == 'text')
+        self.assertEqual(text, '后台任务已开始。' + ('收到打断，后台任务已停止。' if interrupted else '中文，后台任务结束。'))
+        usage = [(payload['input_tokens'], payload['output_tokens']) for event, payload in zip(events, payloads)
+                 if event['kind'] == 'usage']
+        self.assertEqual(usage, [(7, 3), (11, 5)])
+        self.assertEqual(_usage(self.store, turn_id), (11, 5))
+        evidence = rows(self.store, 'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', turn_id)
+        self.assertEqual(evidence, [{'kind': 'cancel_receipt'}] if interrupted else [])
+        self.assertEqual(kinds.count('done'), 0 if interrupted else 1)
 
     def test_expiry_reclaim_at_cli_boundary_records_failure_and_keeps_unknown_gate(self):
         clock = [datetime(2030, 1, 1, tzinfo=timezone.utc)]
@@ -268,9 +322,9 @@ class IntegrationTests(unittest.TestCase):
                 break
             time.sleep(.01)
         self.assertTrue(current.result_seen)
-        from core.connectors import ConnectorError
-        with patch.object(adapter.claude, 'interrupt', side_effect=ConnectorError('CONFLICT')):
-            self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+        self.wait_background_usage(receipt['turn']['id'])
+        self.refuse_deferred_interrupt_with_new_fence(s, fence, 'scene-refused')
+        self.assertIsNone(current.cancel_at)
         state = self.http('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')
         self.assertEqual(state['state'], 'running')
         errors = [e['data']['payload'] for e in self.backend.events.page(0, 100)['items']
@@ -278,8 +332,54 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn({'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': 'CONFLICT'}, errors)
         (self.root / 'ws/studio/continue-two-stage').touch()
         self.assertEqual(self.settle(s, receipt), 'succeeded')
+        self.assert_background_events(receipt['turn']['id'], interrupted=False)
         sessions = self.http('GET', '/v1/sessions')['items']
         self.assertEqual(next(item for item in sessions if item['id'] == s['id'])['state'], 'idle')
+
+    def test_background_sequence_delivered_interrupt_has_one_terminal(self):
+        s, fence = self.session()
+        receipt = self.send(s, fence, {'mode': 'two_stage'})
+        adapter = self.backend.connectors['claude-code']
+        current = adapter.sessions[s['id']].turn
+        self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+        self.wait_background_usage(receipt['turn']['id'])
+        self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+        self.assertEqual(self.settle(s, receipt), 'interrupted')
+        self.assert_background_events(receipt['turn']['id'], interrupted=True)
+
+    def test_cached_refusal_same_key_redelivers_to_original_cli(self):
+        s, fence = self.session()
+        receipt = self.send(s, fence, {'mode': 'two_stage'})
+        adapter = self.backend.connectors['claude-code']
+        current = adapter.sessions[s['id']].turn
+        self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+        self.wait_background_usage(receipt['turn']['id'])
+        key = 'scene-retry'
+        first, new = self.refuse_deferred_interrupt_with_new_fence(s, fence, key)
+        self.assertIsNone(current.cancel_at)
+        retry = self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201,
+                          new | {'Idempotency-Key': key})
+        self.assertEqual(first, retry)
+        self.assertEqual(self.settle(s, receipt), 'interrupted')
+        self.assertIsNotNone(current.cancel_at)
+
+    def test_background_kill_after_result_makes_ledger_unknown(self):
+        self._background_abnormal_exit('two_stage_kill', -9)
+
+    def test_background_exit_one_after_result_makes_ledger_unknown(self):
+        self._background_abnormal_exit('two_stage_exit1', 1)
+
+    def _background_abnormal_exit(self, mode, returncode):
+        s, fence = self.session()
+        receipt = self.send(s, fence, {'mode': mode})
+        current = self.backend.connectors['claude-code'].sessions[s['id']].turn
+        self.addCleanup(lambda: self.backend.connectors['claude-code'].claude._kill(current)
+                        if not current.drained.is_set() else None)
+        self.wait_background_usage(receipt['turn']['id'])
+        (self.root / 'ws/studio/continue-two-stage').touch()
+        self.assertEqual(self.settle(s, receipt), 'unknown')
+        self.assertEqual(current.process.returncode, returncode)
+        self.assertEqual(self.store.get_session(s['id'])['state'], 'unknown')
 
     def test_interrupt_with_expired_then_reacquired_lease_uses_new_generation(self):
         clock = [datetime(2030, 1, 1, tzinfo=timezone.utc)]

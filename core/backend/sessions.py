@@ -28,6 +28,7 @@ FROM session_turns t JOIN session_input_resources l ON l.session_id=t.session_id
 WHERE l.resource_id=? AND t.state IN ('running','cancel_pending','unknown')"""
 PROCESS_AUDIT = ('@anpai-process', 'INTERNAL', '/turns/process')
 FOREVER = '9999-12-31T23:59:59Z'
+INTERRUPT_AUDIT = '@anpai-interrupt'
 
 
 class ConnectorError(Exception):
@@ -379,11 +380,15 @@ def dispatch(backend, turn, method, *args):
                         if not status['can_write']:
                             raise InterruptNotDispatched('CONFLICT')
                         backend.store.transition_turn(turn.id, 'cancel_pending')
-                        connector(backend, turn.session['cli']).interrupt(turn, *args)
+                        connector(backend, turn.session['cli']).interrupt(turn)
                 except InterruptNotDispatched as exc:
                     # Roll back the uncommitted transition, then record the failure on
                     # the still-running turn without closing it or discarding output.
-                    turn._event('error', {'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': exc.reason})
+                    with atomic(backend.store):
+                        if args:
+                            path, attempt = args
+                            interrupt_audit(backend.store, path, f'refused-{attempt}', {})
+                        turn._event('error', {'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': exc.reason})
             return
         getattr(connector(backend, turn.session['cli']), method)(turn, *args)
     except Exception:  # noqa: BLE001 - the outcome is unknowable, so it is never success
@@ -488,11 +493,19 @@ def get_turn(backend, params, query, body, headers):
     return 200, turn
 
 
+def interrupt_audit(store, path, key, value):
+    """Immutable internal facts, committed via the existing idempotency ledger."""
+    return store.execute_idempotent(INTERRUPT_AUDIT, 'INTERNAL', path, key, value,
+                                    lambda: (200, value))
+
+
 def interrupt(backend, params, query, body, headers):
     """A dispatched interrupt marks cancel_pending; only a receipt makes it interrupted."""
     store, sid, handle = backend.store, params['id'], lease_handle(headers)
     principal = caller(headers)
     target = {}
+    identity = json.dumps([principal, sid, headers.get('Idempotency-Key')], separators=(',', ':'))
+    audit_path = '/interrupt/' + hashlib.sha256(identity.encode()).hexdigest()
 
     def run():
         session = store.get_session(sid)
@@ -500,6 +513,7 @@ def interrupt(backend, params, query, body, headers):
         active = rows(store, "SELECT id FROM session_turns WHERE session_id=? AND state='running'", sid)
         if not active:
             raise APIError(409, 'CONFLICT')
+        interrupt_audit(store, audit_path, 'target', {'turn_id': active[0]['id']})
         target['turn'] = live(backend).get(active[0]['id'])
         if target['turn'] is None:
             target['turn'] = Turn(backend, session, active[0]['id'], handle, principal=principal)
@@ -507,8 +521,31 @@ def interrupt(backend, params, query, body, headers):
             target['turn'] = InterruptContext(target['turn'], handle, principal)
         return 201, session
     status, result, fresh = backend.once('post_sessions_id_interrupt', params, headers, {}, run)
-    if fresh:
-        dispatch(backend, target['turn'], 'interrupt')
+    if not fresh:
+        saved = rows(store, "SELECT response FROM idempotency WHERE principal=? AND method='INTERNAL' "
+                            "AND path=? AND key='target'", INTERRUPT_AUDIT, audit_path)
+        # Old cached responses and turns no longer held by this process are not safe to replay.
+        turn_id = json.loads(saved[0]['response'])['turn_id'] if saved else None
+        turn = live(backend).get(turn_id)
+        if turn is None:
+            return status, result
+        target['turn'] = turn if turn.handle == handle else InterruptContext(turn, handle, principal)
+    turn = target['turn']
+    # Serialize claims with completion and other replays. A claim without a matching
+    # refusal is uncertain (including process loss) and must never be dispatched again.
+    with turn.lock:
+        if store.get_turn(turn.id)['state'] != 'running':
+            return status, result
+        facts = rows(store, "SELECT key FROM idempotency WHERE principal=? AND method='INTERNAL' AND path=?",
+                     INTERRUPT_AUDIT, audit_path)
+        keys = {fact['key'] for fact in facts}
+        attempts = [int(key[8:]) for key in keys if key.startswith('attempt-')]
+        last = max(attempts, default=0)
+        if last and f'refused-{last}' not in keys:
+            return status, result
+        attempt = last + 1
+        interrupt_audit(store, audit_path, f'attempt-{attempt}', {})
+        dispatch(backend, turn, 'interrupt', audit_path, attempt)
     return status, result
 
 
