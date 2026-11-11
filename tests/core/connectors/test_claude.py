@@ -126,6 +126,97 @@ class ClaudeTests(unittest.TestCase):
         self.output(turn)
         self.assertEqual(turn.state, 'unknown')
 
+    def test_background_interrupt_without_receipt_confirms_exit_and_can_continue(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.cli.interrupt(self.session, **self.lease())
+        events, _ = self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertTrue(turn.exited_before_cleanup and turn.stopped)
+        self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.assertFalse(any(e["data"].get("late") for e in events))
+        self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
+
+    def test_background_child_keeps_group_alive_until_timeout_is_unknown(self):
+        turn = self.send(mode="two_stage_child_holds_group")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+
+    def test_detached_descendant_group_keeps_interrupted_turn_unknown(self):
+        import signal
+        turn = self.send(mode="two_stage_detached_child")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = int(Path(self.tmp.name, "detached-child").read_text())
+        def cleanup():
+            try:
+                os.killpg(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(cleanup)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertIn(child, turn.cancel_groups)
+        self.assertFalse(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+
+    def test_descendant_escaping_group_after_signal_still_blocks_stop(self):
+        import signal
+        turn = self.send(mode="two_stage_escape_after_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = int(Path(self.tmp.name, "escaping-child").read_text())
+        def cleanup():
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(cleanup)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertTrue(Path(self.tmp.name, "child-escaped").exists())
+        self.assertIn(child, turn.cancel_processes)
+        self.assertNotIn(child, turn.cancel_groups)
+        self.assertFalse(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+
+    def test_failed_descendant_inspection_cannot_prove_stopped(self):
+        from unittest.mock import patch
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with patch.object(self.cli, "_descendant_groups", return_value=None):
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+
+    def test_unconfirmed_process_group_remains_unknown(self):
+        from unittest.mock import patch
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with patch.object(self.cli, "_stopped", return_value=False):
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+
     def test_sigkill_after_intermediate_result_is_unknown(self):
         self._abnormal_after_intermediate_result('two_stage_kill', -9)
 

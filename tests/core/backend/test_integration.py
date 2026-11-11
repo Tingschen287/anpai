@@ -347,6 +347,31 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.settle(s, receipt), 'interrupted')
         self.assert_background_events(receipt['turn']['id'], interrupted=True)
 
+    def test_background_interrupt_without_receipt_keeps_output_and_session_writable(self):
+        s, fence = self.session()
+        receipt = self.send(s, fence, {'mode': 'two_stage_exit_on_interrupt'})
+        adapter = self.backend.connectors['claude-code']
+        current = adapter.sessions[s['id']].turn
+        self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+        self.wait_background_usage(receipt['turn']['id'])
+        self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+        self.assertEqual(self.settle(s, receipt), 'interrupted')
+        self.assertEqual(self.store.get_session(s['id'])['state'], 'idle')
+        events = rows(self.store, 'SELECT kind,payload FROM turn_events WHERE turn_id=? ORDER BY seq',
+                      receipt['turn']['id'])
+        self.assertEqual([e['kind'] for e in events], ['tool_call', 'tool_result', 'text', 'usage'])
+        self.assertIn('后台任务已开始', ''.join(json.loads(e['payload']).get('chunk', '') for e in events))
+        evidence = rows(self.store, 'SELECT kind,evidence_ref FROM turn_stop_evidence WHERE turn_id=?',
+                        receipt['turn']['id'])
+        self.assertEqual(evidence[0]['kind'], 'execution_stopped')
+        ref = json.loads(evidence[0]['evidence_ref'])
+        proof = json.loads((self.root / 'data' / ref['path']).read_text())
+        self.assertTrue(proof['interrupt_dispatched'] and proof['exited_before_cleanup']
+                        and proof['process_group_stopped'])
+        self.assertIn(current.process.pid, proof['observed_pids'])
+        self.assertIn(current.process.pid, proof['observed_groups'])
+        self.assertEqual(self.settle(s, self.send(s, fence, {'remember': 'continued'})), 'succeeded')
+
     def test_cached_refusal_same_key_redelivers_to_original_cli(self):
         s, fence = self.session()
         receipt = self.send(s, fence, {'mode': 'two_stage'})

@@ -42,6 +42,13 @@ def result(error=False, input_tokens=7, output_tokens=3):
 
 
 def cancel(signum, frame):
+    if mode == "two_stage_escape_after_interrupt":
+        deadline = time.monotonic() + 2
+        while not Path("child-escaped").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        sys.exit(0)
+    if mode in ("two_stage_exit_on_interrupt", "two_stage_child_holds_group", "two_stage_detached_child"):
+        sys.exit(0)  # Real Claude: no further result after the interrupt.
     if mode.startswith("two_stage") and mode != "two_stage_no_receipt":
         text("收到打断，后台任务已停止。")
         result(True, 11, 5)
@@ -53,6 +60,9 @@ def cancel(signum, frame):
         result(True)
         text("回执后")
         result()  # Cannot promote an interrupted turn back to success.
+    if mode in ("cancel_success", "no_receipt", "two_stage_no_receipt"):
+        while True:  # No confirmed stop: timeout must still be unknown.
+            time.sleep(.05)
     sys.exit(0)
 
 
@@ -74,6 +84,37 @@ if mode == "mismatch":
 if mode == "missing_result":
     emit(dict(type="stream_event", event=dict(type="message_stop")))
     sys.exit(0)
+if mode == "two_stage_escape_after_interrupt":
+    import subprocess
+    child_code = """import os, signal, time
+from pathlib import Path
+def escape(signum, frame):
+    os.setsid()
+    Path('child-escaped').touch()
+signal.signal(signal.SIGINT, escape)
+Path('escaping-child').write_text(str(os.getpid()))
+while True:
+    time.sleep(.05)
+"""
+    subprocess.Popen([sys.executable, "-c", child_code], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while not Path("escaping-child").exists():
+        time.sleep(.01)
+if mode == "two_stage_detached_child":
+    import subprocess
+    subprocess.Popen([sys.executable, "-c",
+        "import os,signal,time; from pathlib import Path; "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); Path(\"detached-child\").write_text(str(os.getpid())); time.sleep(30)"],
+        start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while not Path("detached-child").exists():
+        time.sleep(.01)
+if mode == "two_stage_child_holds_group":
+    import subprocess
+    subprocess.Popen([sys.executable, "-c",
+        "import signal,time; from pathlib import Path; "
+        "signal.signal(signal.SIGINT, signal.SIG_IGN); Path(\"child-ready\").touch(); time.sleep(30)"])
+    while not Path("child-ready").exists():
+        time.sleep(.01)
 if mode.startswith("two_stage"):
     # A CLI may finish an assistant response while a background task keeps the
     # same process alive and later causes a second response.

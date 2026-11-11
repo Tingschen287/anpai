@@ -1,0 +1,712 @@
+{
+  "phase": "after",
+  "scenario": "foreground",
+  "call": 6,
+  "model": "sonnet",
+  "prompt": "Run in foreground: `for i in {1..600}; do echo $i; sleep 0.1; done`",
+  "signal": "SIGINT",
+  "returncode": 0,
+  "process_group_stopped": true,
+  "seconds_to_drained": 1.1323,
+  "connector_turn_state": "interrupted",
+  "connector_session_state": "idle",
+  "problem": null,
+  "processes_before_interrupt": [
+    {
+      "pid": 17348,
+      "ppid": 15828,
+      "pgid": 17348,
+      "executable": "claude"
+    },
+    {
+      "pid": 17407,
+      "ppid": 17348,
+      "pgid": 17348,
+      "executable": "node"
+    },
+    {
+      "pid": 17408,
+      "ppid": 17348,
+      "pgid": 17348,
+      "executable": "other"
+    },
+    {
+      "pid": 17447,
+      "ppid": 17348,
+      "pgid": 17348,
+      "executable": "other"
+    },
+    {
+      "pid": 17453,
+      "ppid": 17447,
+      "pgid": 17348,
+      "executable": "other"
+    },
+    {
+      "pid": 17505,
+      "ppid": 17408,
+      "pgid": 17348,
+      "executable": "node"
+    },
+    {
+      "pid": 17506,
+      "ppid": 17348,
+      "pgid": 17348,
+      "executable": "other"
+    },
+    {
+      "pid": 17519,
+      "ppid": 17506,
+      "pgid": 17348,
+      "executable": "other"
+    },
+    {
+      "pid": 17646,
+      "ppid": 17348,
+      "pgid": 17646,
+      "executable": "zsh"
+    },
+    {
+      "pid": 17718,
+      "ppid": 17646,
+      "pgid": 17646,
+      "executable": "other"
+    }
+  ],
+  "observed_processes_remaining": [],
+  "events": [
+    {
+      "seconds_from_interrupt": -5.0894,
+      "event": {
+        "type": "system",
+        "subtype": "init",
+        "cwd": "[filtered]",
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "tools": [
+          "Task",
+          "Bash",
+          "CronCreate",
+          "CronDelete",
+          "CronList",
+          "DesignSync",
+          "Edit",
+          "EnterWorktree",
+          "ExitWorktree",
+          "ListAgents",
+          "Monitor",
+          "NotebookEdit",
+          "PushNotification",
+          "Read",
+          "RemoteTrigger",
+          "ReportFindings",
+          "ScheduleWakeup",
+          "SendMessage",
+          "Skill",
+          "TaskStop",
+          "ToolSearch",
+          "WebFetch",
+          "WebSearch",
+          "Workflow",
+          "Write"
+        ],
+        "mcp_servers": "[filtered]",
+        "model": "claude-sonnet-5-5",
+        "permissionMode": "auto",
+        "slash_commands": "[filtered]",
+        "terminal_slash_commands": "[filtered]",
+        "apiKeySource": "[filtered]",
+        "claude_code_version": "2.1.322",
+        "output_style": "default",
+        "agents": "[filtered]",
+        "skills": "[filtered]",
+        "plugins": "[filtered]",
+        "capabilities": [
+          "interrupt_receipt_v1",
+          "interrupt_cancel_queued_v1",
+          "interrupt_send_now_v1",
+          "interrupt_requeue_taken_v1",
+          "msg_lifecycle_v1",
+          "request_marker_lists_v1",
+          "ask_user_question_unanswered_v1",
+          "lifecycle_wakeup_source_v1",
+          "sdk_mcp_tools_list_changed",
+          "sdk_mcp_manifests",
+          "mcp_read_resource_v1",
+          "mcp_tool_ui_meta_v1",
+          "ui_surface_v1",
+          "mcp_call_result_not_for_model_v1",
+          "mcp_call_check_permissions_v1"
+        ],
+        "analytics_disabled": false,
+        "product_feedback_disabled": false,
+        "uuid": "dc4b010a-9aa6-48a4-be8c-f600faf951d8",
+        "memory_paths": "[filtered]",
+        "original_cwd": "[filtered]",
+        "additional_directories": [],
+        "messaging_socket_path": "[filtered]",
+        "fast_mode_state": "off",
+        "fast_mode_disabled_reason": "sdk_opt_in_required",
+        "per_turn_effort_active": true,
+        "ultrathink_available": false,
+        "ultrathink_typed_raises": false,
+        "view_mode": "default"
+      }
+    },
+    {
+      "seconds_from_interrupt": -5.0842,
+      "event": {
+        "type": "system",
+        "subtype": "status",
+        "status": "requesting",
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "uuid": "c3b98b06-cd82-4cac-91a1-2f114270de83"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.9109,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_start",
+          "message": {
+            "model": "claude-sonnet-5-5",
+            "id": "msg_011CgvyKdcyVYEbX788i972i",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 10166,
+              "cache_read_input_tokens": 11384,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 10166
+              },
+              "output_tokens": 17,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "e0dce6d0-ccaa-4e6f-bf1e-8f1fadb1cc3e",
+        "ttft_ms": 1510,
+        "thinking_display": "updates",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.9106,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": {
+            "type": "tool_use",
+            "id": "toolu_01NBko1LQBQQxQGjhubHprEf",
+            "name": "Bash",
+            "input": {},
+            "caller": {
+              "type": "direct"
+            }
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "8b0e3284-f976-430b-9ca9-69cd907265e4",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.9105,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": ""
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "d49f7201-fda8-4221-a2fa-abbf8e014bae",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.156,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "{\"command\": \"for i in {1.."
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "230e0afc-4eff-488d-9161-7bb310f8b9c0",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1559,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "600}; do echo $i"
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "6490e77b-4c52-462e-b007-ad5009e5d9cc",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1558,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "; sleep 0.1"
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "98eb4d5e-c4c4-445c-9b80-b75d9f16b3fa",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1557,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "; done"
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "fd9208f4-c614-4b56-a51f-144460ae6b54",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1556,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "\", \"timeout\": 120"
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "63127f8c-6c5f-42d5-88e1-0c0334bad9b5",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1555,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "000"
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "a44b27b4-147a-4481-8a63-5b0ab07b5bad",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1554,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "}"
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "a318efcf-6005-4a4c-804c-1cc1d2b1f79f",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1475,
+      "event": {
+        "type": "assistant",
+        "message": {
+          "model": "claude-sonnet-5-5",
+          "id": "msg_011CgvyKdcyVYEbX788i972i",
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_01NBko1LQBQQxQGjhubHprEf",
+              "name": "Bash",
+              "input": {
+                "command": "for i in {1..600}; do echo $i; sleep 0.1; done",
+                "timeout": 120000
+              },
+              "caller": {
+                "type": "direct"
+              }
+            }
+          ],
+          "container": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "stop_details": null,
+          "usage": {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 10166,
+            "cache_read_input_tokens": 11384,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 0,
+              "ephemeral_1h_input_tokens": 10166
+            },
+            "output_tokens": 17,
+            "service_tier": "standard",
+            "inference_geo": "global",
+            "speed": "standard"
+          },
+          "input_transformations": [],
+          "diagnostics": null,
+          "context_management": null
+        },
+        "parent_tool_use_id": null,
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "uuid": "1384ccdb-603a-47d5-8fd3-2d5b6f8649d0",
+        "timestamp": "2026-11-11T10:19:58.672Z",
+        "request_id": "req_011CgvyKcwnc2vV6tzHwgPyT",
+        "wire_tool_inputs": {
+          "toolu_01NBko1LQBQQxQGjhubHprEf": {
+            "command": "for i in {1..600}; do echo $i; sleep 0.1; done",
+            "timeout": 120000
+          }
+        }
+      }
+    },
+    {
+      "seconds_from_interrupt": -2.1411,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_stop",
+          "index": 0
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "3404c2a2-dc68-4329-8f4e-2b417997fac6",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -1.7238,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_delta",
+          "delta": {
+            "stop_reason": "tool_use",
+            "stop_sequence": null,
+            "stop_details": null,
+            "container": null,
+            "safeguard_results": [
+              {
+                "type": "dangerous_tool_use",
+                "status": {
+                  "type": "available",
+                  "tool_uses": {
+                    "toolu_01NBko1LQBQQxQGjhubHprEf": {
+                      "type": "evaluated",
+                      "outcome": "not_flagged"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "usage": {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 10166,
+            "cache_read_input_tokens": 11384,
+            "output_tokens": 94,
+            "output_tokens_details": {
+              "thinking_tokens": 0
+            },
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 94,
+                "cache_read_input_tokens": 11384,
+                "cache_creation_input_tokens": 10166,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 10166
+                },
+                "type": "message"
+              }
+            ]
+          },
+          "context_management": {
+            "applied_edits": []
+          }
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "63841909-d0e1-4dc4-a64f-4be453d758a3",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -1.7214,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_stop"
+        },
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "parent_tool_use_id": null,
+        "uuid": "d90888d0-e229-4701-9295-e76f329d1c91",
+        "api_message_id": "msg_011CgvyKdcyVYEbX788i972i"
+      }
+    },
+    {
+      "seconds_from_interrupt": -1.7203,
+      "event": {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+          "status": "allowed",
+          "resetsAt": 1794409200,
+          "rateLimitType": "five_hour",
+          "overageStatus": "rejected",
+          "overageDisabledReason": "org_level_disabled",
+          "isUsingOverage": false,
+          "unifiedWindows": {
+            "five_hour": {
+              "utilization": 0.22,
+              "resetsAt": 1794409200,
+              "status": "allowed"
+            },
+            "seven_day": {
+              "utilization": 0.03,
+              "resetsAt": 1794996000,
+              "status": "allowed"
+            }
+          }
+        },
+        "uuid": "444ed672-aea2-4f32-b39b-8f2545d182ff",
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f"
+      }
+    },
+    {
+      "seconds_from_interrupt": 0.0203,
+      "event": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "tool_result",
+              "content": "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed.",
+              "is_error": true,
+              "tool_use_id": "toolu_01NBko1LQBQQxQGjhubHprEf"
+            }
+          ]
+        },
+        "parent_tool_use_id": null,
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "uuid": "d558a63d-d06a-40be-a07b-15cbff3ace74",
+        "timestamp": "2026-11-11T10:20:00.846Z",
+        "tool_use_result": "User rejected tool use",
+        "tool_result_meta": [
+          {
+            "id": "toolu_01NBko1LQBQQxQGjhubHprEf",
+            "non_execution_kind": "user-rejected"
+          }
+        ]
+      }
+    },
+    {
+      "seconds_from_interrupt": 0.0219,
+      "event": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "type": "text",
+              "text": "[Request interrupted by user for tool use]"
+            }
+          ]
+        },
+        "parent_tool_use_id": null,
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "uuid": "cc31dcf2-725d-47af-8f40-6c492d0da1e9",
+        "timestamp": "2026-11-11T10:20:00.848Z"
+      }
+    },
+    {
+      "seconds_from_interrupt": 0.0266,
+      "event": {
+        "duration_api_ms": 2707,
+        "stop_reason": "tool_use",
+        "session_id": "58e578a0-d489-467d-8330-54bfb70cf07f",
+        "total_cost_usd": 0.0427464,
+        "usage": {
+          "input_tokens": 2,
+          "cache_creation_input_tokens": 10166,
+          "cache_read_input_tokens": 11384,
+          "output_tokens": 94,
+          "output_tokens_details": {
+            "thinking_tokens": 0
+          },
+          "server_tool_use": {
+            "web_search_requests": 0,
+            "web_fetch_requests": 0
+          },
+          "service_tier": "standard",
+          "cache_creation": {
+            "ephemeral_1h_input_tokens": 10166,
+            "ephemeral_5m_input_tokens": 0
+          },
+          "inference_geo": "global",
+          "iterations": [
+            {
+              "input_tokens": 2,
+              "output_tokens": 94,
+              "cache_read_input_tokens": 11384,
+              "cache_creation_input_tokens": 10166,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 10166
+              },
+              "type": "message"
+            }
+          ],
+          "speed": "standard",
+          "fallback_credit": null
+        },
+        "modelUsage": {
+          "claude-sonnet-5-5": {
+            "inputTokens": 2,
+            "outputTokens": 94,
+            "cacheReadInputTokens": 11384,
+            "cacheCreationInputTokens": 10166,
+            "webSearchRequests": 0,
+            "costUSD": 0.0427464,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 0,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 10166,
+            "canonicalModel": "claude-sonnet-5-5",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "permission_denials": [],
+        "terminal_reason": "aborted_tools",
+        "fast_mode_state": "off",
+        "fast_mode_disabled_reason": "sdk_opt_in_required",
+        "subagent_stats": {
+          "spawned": 0,
+          "requested": {
+            "background": 0,
+            "foreground": 0,
+            "unset": 0
+          },
+          "started_in_background": 0,
+          "max_depth": 0,
+          "spawned_by_subagents": 0,
+          "completed": 0,
+          "failed": 0,
+          "killed": {
+            "parent": 0,
+            "user": 0,
+            "system": 0
+          },
+          "refused": {
+            "depth_limit": 0,
+            "concurrency_limit": 0,
+            "budget": 0
+          },
+          "by_type": {}
+        },
+        "safety_stops": 0,
+        "is_error": true,
+        "num_turns": 3,
+        "subtype": "error_during_execution",
+        "errors": [
+          "[ede_diagnostic] result_type=user last_content_type=n/a stop_reason=tool_use"
+        ],
+        "type": "result",
+        "duration_ms": 5203,
+        "uuid": "9aaabd3d-e07b-47d6-8be2-8754eec90bbf",
+        "queued_turn_count": 0,
+        "result_index": 0,
+        "model_usage_since_last_result": {
+          "claude-sonnet-5-5": {
+            "inputTokens": 2,
+            "outputTokens": 94,
+            "cacheReadInputTokens": 11384,
+            "cacheCreationInputTokens": 10166,
+            "webSearchRequests": 0,
+            "costUSD": 0.0427464,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 0,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 10166,
+            "canonicalModel": "claude-sonnet-5-5",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "credential_expires_at": "2026-11-19T20:40:05.323Z"
+      }
+    }
+  ]
+}

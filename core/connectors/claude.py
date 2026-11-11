@@ -94,6 +94,10 @@ class Turn:
     state: str = "running"
     process: subprocess.Popen | None = None
     stopped: bool = False
+    exited_before_cleanup: bool = False
+    stop_kind: str | None = None
+    cancel_groups: frozenset[int] | None = None
+    cancel_processes: frozenset[int] | None = None
     offset: int = 0
     cancel_at: float | None = None
     result_seen: bool = False
@@ -203,16 +207,21 @@ class ClaudeConnector:
             if not turn or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
             if turn.cancel_at is None:
+                # Claude can put background commands in their own process group.
+                # Capture the current descendant groups before signalling the CLI.
+                groups = self._descendant_groups(turn)
                 try:
                     self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
                 except ProcessLookupError:
                     raise ConnectorError("CONFLICT") from None
                 except OSError:
                     raise ConnectorError("SIGNAL_FAILED") from None
+                if groups is not None:
+                    turn.cancel_groups, turn.cancel_processes = groups
                 turn.cancel_at = time.monotonic()
                 turn.state = "cancel_pending"
                 # A result emitted while the process continued is not a cancel
-                # receipt. Only a result observed after SIGINT can settle it.
+                # receipt; later process-stop evidence can also settle the turn.
                 turn.result_seen = False
             return turn
 
@@ -328,6 +337,68 @@ class ClaudeConnector:
             return error.errno == errno.ESRCH
         return False
 
+    @staticmethod
+    def _descendant_groups(turn):
+        """Snapshot all live descendant process groups before sending SIGINT.
+
+        Some Claude background tools create a separate group. If inspection fails,
+        cancellation may still be sent, but process exit cannot prove they stopped.
+        """
+        try:
+            proc = subprocess.run(['ps', '-axo', 'pid=,ppid=,pgid='], capture_output=True,
+                                  text=True, check=True, timeout=2,
+                                  env={**os.environ, 'LC_ALL': 'C'})
+            table = {}
+            for line in proc.stdout.splitlines():
+                values = line.split()
+                if len(values) != 3:
+                    raise ValueError('invalid process table')
+                pid, parent, group = map(int, values)
+                table[pid] = (parent, group)
+            root = turn.process.pid
+            if root not in table:
+                return None
+            descendants = {root}
+            while True:
+                expanded = descendants | {pid for pid, (parent, _) in table.items() if parent in descendants}
+                if expanded == descendants:
+                    break
+                descendants = expanded
+            groups = frozenset(table[pid][1] for pid in descendants)
+            return (groups, frozenset(descendants)) if groups and all(group > 1 for group in groups) else None
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+
+    @staticmethod
+    def _groups_stopped(groups):
+        if groups is None:
+            return False
+        for group in groups:
+            try:
+                os.killpg(group, 0)
+            except OSError as error:
+                if error.errno == errno.ESRCH:
+                    continue
+            return False  # present, or unable to establish its absence
+        return True
+
+    @staticmethod
+    def _processes_stopped(processes):
+        if processes is None:
+            return False
+        for pid in processes:
+            try:
+                os.kill(pid, 0)
+            except OSError as error:
+                if error.errno == errno.ESRCH:
+                    continue
+            return False
+        return True
+
+    def _all_stopped(self, turn):
+        return self._stopped(turn) and (turn.cancel_at is None or (
+            self._groups_stopped(turn.cancel_groups) and self._processes_stopped(turn.cancel_processes)))
+
     def _run(self, turn, prompt):
         proc, pending, streamed = turn.process, bytearray(), set()
         started = time.monotonic()
@@ -381,20 +452,33 @@ class ClaudeConnector:
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             failure = "invalid_stream"
         finally:
-            # A receipt does not release the resource while the process can write.
+            # Timeout/parse cleanup can itself kill the process. Only an exit
+            # observed before that cleanup can prove a delivered interrupt stopped it.
+            turn.exited_before_cleanup = proc.poll() is not None
             self._kill(turn)
             proc.wait()
             for stream in (proc.stdin, proc.stdout, proc.stderr):
                 stream.close()
+            # Descendants may take a moment to disappear after group cleanup.
+            # A group that survives is never treated as stopped.
+            turn.stopped = self._all_stopped(turn)
+            if turn.cancel_at is not None and turn.exited_before_cleanup and not failure:
+                deadline = time.monotonic() + .5
+                while not turn.stopped and time.monotonic() < deadline:
+                    time.sleep(.01)
+                    turn.stopped = self._all_stopped(turn)
             with self.gate.lock:
-                turn.stopped = self._stopped(turn)
                 # An explicit error result can explain a normal nonzero exit (for
                 # example login failure). A signal or a nonzero exit after a
                 # provisional success cannot establish successful completion.
                 reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
                                     turn.result_state == "failed")
                 abnormal_exit = proc.returncode != 0 and not reported_failure
-                if failure or abnormal_exit or not turn.result_seen or not turn.stopped:
+                if (turn.cancel_at is not None and turn.exited_before_cleanup
+                        and not failure and turn.stopped):
+                    turn.stop_kind = "cancel_receipt" if turn.state == "interrupted" else "execution_stopped"
+                    turn.state, turn.session.state = "interrupted", "idle"
+                elif failure or abnormal_exit or not turn.result_seen or not turn.stopped:
                     self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_result"))
                 elif turn.cancel_at is None:
                     turn.state = turn.result_state

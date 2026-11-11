@@ -1,0 +1,71 @@
+{
+  "limit": 6,
+  "calls": [
+    {
+      "event": "start",
+      "call": 1,
+      "phase": "before",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 1,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 2,
+      "phase": "before",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 2,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 3,
+      "phase": "before2",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 3,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 4,
+      "phase": "after",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 4,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 5,
+      "phase": "after",
+      "scenario": "continuation"
+    },
+    {
+      "event": "exit",
+      "call": 5,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 6,
+      "phase": "after",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 6,
+      "returncode": 0
+    }
+  ]
+}
