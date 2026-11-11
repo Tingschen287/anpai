@@ -53,7 +53,7 @@ class Connector:
     """
     version = None
     capabilities = {}
-    external_isolation_verified = False
+    external_isolation = 'none'
 
     def start(self, session, executor):
         """Prepare a new native session; return its native id, or None while unknown."""
@@ -82,6 +82,12 @@ class UnconfiguredConnector(Connector):
 
 
 UNCONFIGURED = UnconfiguredConnector()
+
+
+def isolation_tier(driver):
+    """Only an explicit class declaration counts; instance/config values are ignored."""
+    tier = type(driver).__dict__.get('external_isolation', 'none')
+    return tier if tier in ('none', 'tool_policy', 'verified') else 'none'
 
 
 def connector(backend, cli):
@@ -159,8 +165,20 @@ def content_ref(backend, sha256, principal):
     return {'path': found[0]['path'], 'sha256': sha256}
 
 
+def session_view(store, session):
+    """The recorded launch tier is immutable, including after connector upgrades/restarts."""
+    if session.get('origin') == 'event':
+        found = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-external' "
+                     "AND method='INTERNAL' AND path='/session/isolation' AND key=?", session['id'])
+        if found:
+            tier = json.loads(found[0]['response']).get('external_isolation')
+            if tier in ('none', 'tool_policy', 'verified'):
+                return {**session, 'external_isolation': tier}
+    return session
+
+
 def set_state(store, sid, state):
-    session = store.transition_session(sid, state)
+    session = session_view(store, store.transition_session(sid, state))
     store.append_stream_event('session.state', session)
     return session
 
@@ -633,7 +651,8 @@ def connectors_view(backend):
 
 def sessions_index(backend, params, query, body, headers):
     caller(headers)
-    return listing(backend.store, 'sessions', query, lambda store, sid: store.get_session(sid), 'bot_id')
+    return listing(backend.store, 'sessions', query,
+                   lambda store, sid: session_view(store, store.get_session(sid)), 'bot_id')
 
 
 def record_process(backend, turn_id, process):
@@ -657,7 +676,7 @@ def startup(backend):
         active = rows(store, "SELECT id FROM sessions WHERE state IN ('starting','idle','busy') ORDER BY rowid")
         store.recover_interrupted()
         for row in active:
-            store.append_stream_event('session.state', store.get_session(row['id']))
+            store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))
     audited = rows(store, """SELECT t.id,t.session_id,i.response AS identity
         FROM session_turns t JOIN idempotency i ON i.principal=? AND i.method=? AND i.path=? AND i.key=t.id
         WHERE t.state='unknown' ORDER BY t.rowid""", *PROCESS_AUDIT)
@@ -703,5 +722,5 @@ OPERATIONS = {
     **{op: lease_operation(op) for op in ('post_session_lease_acquire', 'post_session_lease_renew',
                                            'post_session_lease_release')},
 }
-SNAPSHOT = {'sessions': lambda store: rows(
-    store, 'SELECT id,bot_id,bot_version,cli,cli_session_id,state,origin,workdir,started_at FROM sessions ORDER BY rowid')}
+SNAPSHOT = {'sessions': lambda store: [session_view(store, item) for item in rows(
+    store, 'SELECT id,bot_id,bot_version,cli,cli_session_id,state,origin,workdir,started_at FROM sessions ORDER BY rowid')]}

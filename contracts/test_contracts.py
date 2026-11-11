@@ -79,6 +79,20 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate({'$ref': '#/components/schemas/SessionMessage'}, legacy | {'turn_id': bad})
 
+    def test_session_external_isolation_is_optional_in_http_and_ws(self):
+        legacy = next(f for f in FIXTURES if f['method'] == 'get' and f['path'] == '/v1/sessions')['response']['items'][0]
+        ws_schema = Draft202012Validator(read('ws.schema.json'))
+        for tier in (None, 'none', 'tool_policy', 'verified'):
+            value = legacy if tier is None else legacy | {'external_isolation': tier}
+            validate({'$ref': '#/components/schemas/Session'}, value)
+            ws_schema.validate({'version': 1, 'epoch': 'fixture', 'seq': 1, 'type': 'session.state', 'data': value})
+        for bad in ('sandbox', True, None, 1):
+            value = legacy | {'external_isolation': bad}
+            with self.assertRaises(ValidationError):
+                validate({'$ref': '#/components/schemas/Session'}, value)
+            with self.assertRaises(ValidationError):
+                ws_schema.validate({'version': 1, 'epoch': 'fixture', 'seq': 1, 'type': 'session.state', 'data': value})
+
     def test_m3_extensions_preserve_legacy_and_validate_new_values(self):
         bases = {
             'Event': next(f for f in FIXTURES if f['path'] == '/v1/events' and f['method'] == 'post')['response'],

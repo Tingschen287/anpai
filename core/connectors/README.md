@@ -4,7 +4,7 @@
 `python3.12 -m core.api` 默认以 `claude-code` 注册。账本、轮次、租约和状态都归后端，
 适配层只翻译：连接器事件转 `Turn.output/event`，终态转 `Turn.finish/stopped`。
 
-- 会话 workdir 相对服务的 `--workspace`，必须是其中已有目录，否则建会话 409。
+- 人工会话 workdir 相对服务的 `--workspace`，必须是其中已有目录，否则建会话 409。
 - 建会话时服务先定 native id；第一轮用 `--session-id <id>` 让 Claude 建会话，之后 `--resume <id>`。
   执行器的 model、effort（low…max）按会话传。
 - 子进程环境来自 `turn.environment()`：`ANPAI_SESSION`（服务签发）、`ANPAI_BASE_URL`、
@@ -34,8 +34,25 @@ new = connector.resume(session, new_session_id, lease_id=lease_id,
 使用 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`。
 提示作为一条 stream-json 用户消息经 stdin 发送（纯文本 stdin 会被 Claude Code 当作管道材料，不算用户本人的话）；
 第二轮起加 `--resume <native id>`。
-只注入 `Session.env` 里服务签发的变量，继承现有登录环境；不读、复制认证或改写 CLI 配置。
-不传 sandbox/MCP 参数；权限只按 `allowed_tools` 放开（服务只放 `anpai`）。sandbox 能力声明 unknown。
+人工会话只注入 `Session.env` 里服务签发的变量，继承现有登录环境；不读、复制认证或改写 CLI 配置。
+人工会话不传 sandbox/MCP 参数；权限只按 `allowed_tools` 放开（服务只放 `anpai`）。sandbox 能力声明 unknown。
+
+## 外部事件档
+
+owner 2026-11-11 定 B：接受工具白名单 + 隔离目录，不是强隔离。`service.ClaudeCode` 声明
+`tool_policy`；Kimi ACP、Codex 和 Grok 暂为 `none`。测试专用 fake 的 `verified` 不代表真实 CLI 隔离。
+Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-mode`、`--restricted`、
+`--strict-mcp-config`、`--no-chrome`、`--disable-slash-commands` 和 `--no-session-persistence`；
+启动只允许 `Read,Glob,Grep`，工作目录为数据目录里逐事件新建的空目录，不添加其他目录。
+只传账号的 `HOME`（供 CLI 使用已有登录）和系统默认 `PATH`；不传服务身份或发送凭据。
+外部档按固定位置查找 Claude，忽略命令覆盖；不支持这些参数或缺少登录时，进程可能失败。
+外部启动时逐次检查本机托管设置和远端策略缓存；文件损坏、无法读取、解析不确定、是符号链接或非普通文件，
+以及含钩子、辅助命令或隔离目录以外的可访问目录时，外部会话不启动。
+这些设置均不存在，或确认内容安全时，允许启动。
+外部档用工具白名单和隔离目录降低外部文字诱导模型越权的风险，不是强隔离；不防能以本用户或管理员身份改本机文件的攻击者。
+检查只看启动时本机能读到的托管策略；读取后到进程启动前，策略或目录仍可能被替换，启动后下发或刷新的策略也不在检查范围。
+真实 HOME 仍用于登录；CLI 自身的认证缓存与日志是否写盘未实测。
+会话不续接，服务仅接受结构化输出并保存为影子草稿。
 
 `Session` 提供 id/workdir/resource_id/native_id/state/turn。
 `Turn` 提供 id/state/process/stopped/drained、单消费者 `read(timeout)` 和 `wait(timeout)`。

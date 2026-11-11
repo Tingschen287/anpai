@@ -9,7 +9,7 @@ from core.connectors.service import ClaudeCode
 
 class FakeCode(ClaudeCode):
     # This class is imported only after all three test-mode switches are checked.
-    external_isolation_verified = True
+    external_isolation = 'verified'
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

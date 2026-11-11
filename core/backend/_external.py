@@ -7,10 +7,12 @@ from datetime import datetime
 from core.channel import Channel
 from core.intake import Intake
 from core.api import APIError
+from core.connectors.policy import account_home
+from core.connectors import policy as external_policy
 from core.store import StoreError
 
 from .events import atomic, rows
-from .sessions import Turn, connector, dispatch, live, now, save_text, set_state
+from .sessions import Turn, connector, dispatch, isolation_tier, live, now, save_text, set_state
 
 
 def timestamp(value):
@@ -102,6 +104,7 @@ class ExternalTurn(Turn):
     def __init__(self, *args, event_id, **kwargs):
         super().__init__(*args, **kwargs)
         self.event_id, self.result_text = event_id, ''
+        self.policy_refusal = None
 
     def environment(self):
         return {}  # no callback token, send credentials, or inherited environment
@@ -125,7 +128,12 @@ class ExternalTurn(Turn):
         super()._close(state)
 
     def finish(self, state, payload=None):
+        if payload and payload.get('code') in ('EXTERNAL_MANAGED_POLICY_REJECTED', 'EXTERNAL_WORKDIR_CHANGED'):
+            self.policy_refusal = payload.get('reason') or '无法确认外部会话启动条件'
         if super().finish(state, payload):
+            if self.policy_refusal:
+                self.backend.store.set_event_processing(self.event_id, {
+                    'stage': 'routed', 'status': 'limited', 'reason': self.policy_refusal})
             self.backend.m3.work.completed(self.event_id, self.session['bot_id'], self.id)
 
     def stopped(self, kind, evidence):
@@ -141,9 +149,26 @@ class ExternalWork:
         self.runtime, self.backend = runtime, runtime.backend
         self.deferred = {}
 
-    def verified(self, bot):
+    def isolation(self, bot):
         driver = connector(self.backend, bot['definition']['executors'][0]['cli'])
-        return getattr(type(driver), 'external_isolation_verified', False) is True
+        tier = isolation_tier(driver)
+        base = self.backend.data_dir.resolve() / 'external'
+        if tier == 'tool_policy' and (base.is_symlink() or base.is_relative_to(account_home() / 'ai')):
+            return 'none'
+        return tier
+
+    def restriction(self, bot, workspace=None):
+        tier = self.isolation(bot)
+        if tier not in ('tool_policy', 'verified'):
+            return '外部会话隔离未就绪，已放入列表'
+        if tier == 'tool_policy':
+            # Before a session ID exists, only pre-screen against the parent.
+            # deliver() and the connector recheck against the actual new workspace.
+            workspace = workspace or self.backend.data_dir.resolve() / 'external'
+            allowed, reason = external_policy.external_policy_decision(workspace)
+            if not allowed:
+                return reason
+        return None
 
     def plan(self, event, bot_id):
         return 'wake', {'event_id': event['id'], 'bot': bot_id}
@@ -172,13 +197,19 @@ class ExternalWork:
     async def deliver(self, bot_id, envelope):
         store = self.backend.store
         bot = store.get_bot(bot_id)
-        if not self.verified(bot):
-            raise StoreError('FORBIDDEN')
         executor = bot['definition']['executors'][0]
         driver = connector(self.backend, executor['cli'])
         sid, resource, turn_id = (uuid.uuid4().hex for _ in range(3))
-        workspace = self.backend.data_dir / 'external' / sid
-        workspace.mkdir(mode=0o700, parents=True)
+        base = self.backend.data_dir.resolve() / 'external'
+        workspace = base / sid
+        reason = self.restriction(bot, workspace)
+        if reason:
+            self.deferred[bot_id] = (envelope['event_id'], reason)
+            raise StoreError('FORBIDDEN')
+        tier = self.isolation(bot)
+        if base.is_symlink():
+            raise StoreError('FORBIDDEN')
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
         policy = {'tools': [], 'workspace': str(workspace), 'read_only': True,
                   'shared_memory': False, 'environment': {}, 'structured_only': True}
         spec = {'id': sid, 'bot_id': bot_id, 'bot_version': bot['version'], 'cli': executor['cli'],
@@ -204,9 +235,19 @@ class ExternalWork:
             store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/start/' + event_id, 'start',
                 {'event_id': event_id, 'bot': bot_id}, lambda: (200, {'snapshot': snapshot}),
                 expires_at='9999-12-31T23:59:59Z')
-            native = driver.start(spec, executor)
+            workspace.mkdir(mode=0o700)  # exclusive: a fresh, empty directory for each event
+            try:
+                # Keep the identity observed immediately after the service creates it.
+                spec['_external_dir_identity'] = external_policy.external_directory_identity(workspace)
+                native = driver.start(spec, executor)
+            except Exception:
+                workspace.rmdir()
+                raise
             store.create_session(sid, bot_id, executor['cli'], 'event', spec['workdir'],
                                  bot_version=bot['version'], cli_session_id=native)
+            store.execute_idempotent('@anpai-external', 'INTERNAL', '/session/isolation', sid,
+                {'external_isolation': tier}, lambda: (200, {'external_isolation': tier}),
+                expires_at='9999-12-31T23:59:59Z')
             store.register_input_resource(resource, executor['cli'], native)
             store.link_session_resource(sid, resource)
             lease = store.acquire_lease(resource, 'local', 'window', now(3600))
@@ -219,6 +260,9 @@ class ExternalWork:
                                 message, principal='local', event_id=envelope['event_id'])
             live(self.backend)[turn_id] = turn
         dispatch(self.backend, turn, 'send', text)
+        if turn.policy_refusal:
+            self.deferred[bot_id] = (envelope['event_id'], turn.policy_refusal)
+            raise StoreError('FORBIDDEN')
 
     def completed(self, event_id, bot_id, turn_id):
         if self.runtime.loop and not self.backend.closing.is_set():

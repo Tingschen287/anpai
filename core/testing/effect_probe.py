@@ -30,6 +30,8 @@ class Effects:
 
     def record(self, kind, args=()):
         item = {'kind': kind}
+        if kind == 'subprocess.Popen' and len(args) >= 2:
+            item['argv'] = list(args[1])
         if kind.startswith('connector.') and args:
             value = args[0]
             session = value if isinstance(value, dict) else getattr(value, 'session', {})
@@ -57,7 +59,7 @@ class Effects:
                      'socket.gethostbyname', 'socket.gethostbyaddr', 'socket.getnameinfo',
                      'subprocess.Popen', 'os.system',
                      'os.posix_spawn', 'os.spawn', 'os.exec', 'os.fork', 'os.forkpty'):
-            self.record(event)
+            self.record(event, args)
 
     def selftest(self):
         checked = {}

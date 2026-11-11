@@ -247,7 +247,11 @@ class TestMode:
                           allowed_tools=('Bash(anpai:*)',), turn_timeout=self.config['turn_timeout'],
                           cancel_timeout=self.config['cancel_timeout'])
         fake.version = 'test-fake'
-        return {'fake': fake}
+        connectors = {'fake': fake}
+        if (self.state / 'none-connectors.enabled').exists():
+            from .wake_fix import none_connectors
+            connectors.update(none_connectors(store))
+        return connectors
 
     def attach(self, backend):
         """Hooks and initial faults before any request. Public routes stay the contract;

@@ -4,20 +4,22 @@ The backend owns turn ids, leases, history and every state. This adapter only tr
 ClaudeConnector events -> Turn.output/event, its final state -> Turn.finish/stopped."""
 import threading
 import uuid
+import re
 from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.sessions import InterruptNotDispatched, record_process
 
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
+from .policy import account_home, verified_external_directory
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 
 
 class ClaudeCode(Connector):
-    """Session workdirs are relative to workspace and must already exist inside it."""
+    """Human workdirs are in the workspace; event workdirs are under the data directory."""
 
-    external_isolation_verified = False
+    external_isolation = 'tool_policy'
 
     def __init__(self, store, workspace, **options):
         gate = LeaseGate(store.lease_status)
@@ -26,20 +28,32 @@ class ClaudeCode(Connector):
         self.claude = ClaudeConnector(gate, **options)
         self.capabilities = dict(ClaudeConnector.capabilities)
         self.workspace = Path(workspace).resolve()
+        self.data_dir = Path(store.path).parent.resolve()
         self.sessions = {}  # backend session id -> ClaudeConnector Session
 
     def _session(self, spec, executor, native, fresh, resource=None):
-        # The regular CLI inherits the user's home, environment and tool settings.  It
-        # does not provide a verified sandbox for an external-event session.
-        if spec.get('origin') == 'event' and not type(self).external_isolation_verified:
-            raise Refused('external event isolation unavailable')
-        path = (self.workspace / spec['workdir']).resolve()
-        if not path.is_relative_to(self.workspace) or not path.is_dir():
-            raise Refused('workdir must be an existing directory inside the workspace')
+        external = spec.get('origin') == 'event'
+        if external:
+            root = self.data_dir / 'external'
+            path = root / spec['id']
+            if (not re.fullmatch(r'[0-9a-f]{32}', spec['id']) or
+                    spec['workdir'] != 'external/' + spec['id'] or root.is_symlink() or path.is_symlink()
+                    or path.is_relative_to(account_home() / 'ai') or path == self.workspace
+                    or not path.is_dir() or path.resolve() != path or any(path.iterdir())):
+                raise Refused('external workdir must be a new empty data directory')
+            try:
+                verified_external_directory(path, spec.get('_external_dir_identity'))
+            except (OSError, ValueError):
+                raise Refused('external workdir identity or permissions changed') from None
+        else:
+            path = (self.workspace / spec['workdir']).resolve()
+            if not path.is_relative_to(self.workspace) or not path.is_dir():
+                raise Refused('workdir must be an existing directory inside the workspace')
         effort = executor.get('effort')
         self.sessions[spec['id']] = Session(spec['id'], str(path), resource, native, fresh=fresh,
                                             model=executor.get('model'),
-                                            effort=effort if effort in EFFORTS else None)
+                                            effort=effort if effort in EFFORTS else None, external=external,
+                                            external_dir_identity=spec.get('_external_dir_identity') if external else None)
         return native
 
     def start(self, session, executor):
@@ -48,8 +62,8 @@ class ClaudeCode(Connector):
 
     def resume(self, old, new, executor):
         """Refuse unsafe event origins and sessions with a potentially active process."""
-        if (old.get('origin') == 'event' or new.get('origin') == 'event') and not type(self).external_isolation_verified:
-            raise Refused('external event isolation unavailable')
+        if old.get('origin') == 'event' or new.get('origin') == 'event':
+            raise Refused('external event sessions cannot be resumed')
         prev = self.sessions.get(old['id'])
         with self.claude.gate.lock:
             if prev and prev.turn and not (prev.turn.drained.is_set() and prev.turn.stopped):
@@ -61,14 +75,19 @@ class ClaudeCode(Connector):
     def send(self, turn, text):
         # Check the durable origin again at the actual spawn boundary.  This also
         # rejects sessions prepared without an origin or restored from the ledger.
-        if turn.session.get('origin') == 'event' and not type(self).external_isolation_verified:
-            return turn.finish('failed', {'code': 'EXTERNAL_ISOLATION_UNAVAILABLE'})
         session = self.sessions.get(turn.session['id'])
         if session is None:  # neither started nor resumed by this process
             return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
+        if session.external != (turn.session.get('origin') == 'event'):
+            return turn.finish('failed', {'code': 'EXTERNAL_ORIGIN_MISMATCH'})
         session.env = turn.environment()
         gate = self.claude.gate
         with gate.lock:
+            path = Path(session.workdir)
+            if session.external and (path.parent.is_symlink() or path.is_symlink() or not path.is_dir()
+                                     or path.resolve() != path or any(path.iterdir())):
+                return turn.finish('failed', {'code': 'EXTERNAL_WORKDIR_CHANGED',
+                                              'reason': '隔离目录已改变或不为空，外部会话不启动'})
             if not turn.writable():
                 return self._never_started(turn)
             if session.resource_id is None:
@@ -77,7 +96,10 @@ class ClaudeCode(Connector):
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal)
             except (ConnectorError, ValueError) as exc:
-                return turn.finish('failed', {'code': getattr(exc, 'code', 'INVALID_REQUEST')})
+                payload = {'code': getattr(exc, 'code', 'INVALID_REQUEST')}
+                if isinstance(exc, ConnectorError) and exc.reason:
+                    payload['reason'] = exc.reason
+                return turn.finish('failed', payload)
         record_process(turn.backend, turn.id, handle.process)
         threading.Thread(target=self._pump, args=(turn, handle), daemon=True).start()
 
