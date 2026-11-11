@@ -4,7 +4,7 @@ ANPAI_M1_REAL_CLAUDE=1 ANPAI_M1_PROBE_PHASE=final \
 ANPAI_M1_PROBE_CALLS=/private/tmp/<private-ledger> python3.12 \
     tests/acceptance/m1/test_real_claude_interrupt.py
 
-At most twelve Claude launches in the same ledger, including all earlier runs,
+At most sixteen Claude launches in the same ledger, including all earlier runs,
 retries and the post-fix continuation. Model defaults to Haiku.
 """
 import fcntl
@@ -45,6 +45,16 @@ def clean(value):
         value = re.sub(r'/(?:Users|private/tmp|var/folders)/[^\s"\'`<>]*', '[local-path]', value)
         return re.sub(r'[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}', '[filtered-email]', value)
     return value
+
+
+def background_result_ready(records):
+    starts = [item['monotonic'] for item in records
+              if item['event'].get('type') == 'assistant' and any(
+                  block.get('type') == 'tool_use' and block.get('name') == 'Bash'
+                  and block.get('input', {}).get('run_in_background') is True
+                  for block in item['event'].get('message', {}).get('content', []))]
+    return bool(starts and any(item['event'].get('type') == 'result' and item['monotonic'] > starts[0]
+                               for item in records))
 
 
 
@@ -92,8 +102,8 @@ def reserve(phase, scenario):
         fcntl.flock(stream, fcntl.LOCK_EX)
         stream.seek(0)
         count = sum(json.loads(line)['event'] == 'start' for line in stream if line.strip())
-        if count >= 12:
-            raise RuntimeError('real Claude call budget exhausted (12)')
+        if count >= 16:
+            raise RuntimeError('real Claude call budget exhausted (16)')
         call = count + 1
         stream.write(json.dumps({'event': 'start', 'call': call, 'phase': phase, 'scenario': scenario}) + '\n')
         stream.flush()
@@ -114,19 +124,28 @@ class ObservedClaude(ClaudeConnector):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.raw = []
+        self.cleanup_actions = []
 
     def _map(self, turn, raw, streamed):
         self.raw.append({'monotonic': time.monotonic(), 'event': clean(raw)})
         super()._map(turn, raw, streamed)
 
+    def _kill(self, turn):
+        self.cleanup_actions.append('kill_root_group')
+        return super()._kill(turn)
+
+    def _cleanup_descendants(self, turn):
+        self.cleanup_actions.append('cleanup_descendants')
+        return super()._cleanup_descendants(turn)
+
 
 class ProbeBudgetTests(unittest.TestCase):
-    def test_private_ledger_refuses_thirteenth_start(self):
+    def test_private_ledger_refuses_seventeenth_start(self):
         from unittest.mock import patch
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'calls.jsonl'
             with patch.dict(os.environ, {'ANPAI_M1_PROBE_CALLS': str(path)}):
-                self.assertEqual([reserve('before', 'background') for _ in range(12)], list(range(1, 13)))
+                self.assertEqual([reserve('before', 'background') for _ in range(16)], list(range(1, 17)))
                 with self.assertRaises(RuntimeError):
                     reserve('before', 'background')
             self.assertEqual(path.stat().st_mode & 0o077, 0)
@@ -136,6 +155,16 @@ class ProbeBudgetTests(unittest.TestCase):
                                 'detail': 'token=secret-value'}),
                          {'password': '[filtered]', 'cwd': '[filtered]',
                           'detail': 'token=[REDACTED]'})
+
+    def test_continuation_ignores_result_before_its_background_command(self):
+        records = [
+            {'monotonic': 1, 'event': {'type': 'result'}},
+            {'monotonic': 2, 'event': {'type': 'assistant', 'message': {'content': [
+                {'type': 'tool_use', 'name': 'Bash', 'input': {'run_in_background': True}}]}}},
+        ]
+        self.assertFalse(background_result_ready(records))
+        records.append({'monotonic': 3, 'event': {'type': 'result'}})
+        self.assertTrue(background_result_ready(records))
 
 
 @unittest.skipUnless(REAL, 'real Claude disabled; set ANPAI_M1_REAL_CLAUDE=1')
@@ -225,6 +254,7 @@ class RealClaudeInterruptProbe(unittest.TestCase):
                         'seconds_from_background_call_to_drained': (
                             round(time.monotonic() - background_calls[0], 4) if background_calls else None),
                         'connector_turn_state': turn.state, 'connector_session_state': session.state,
+                        'cleanup_actions': list(cli.cleanup_actions),
                         'problem': problem, 'processes_before_interrupt': before_processes,
                         'observed_sleep_processes': sleeps, 'observed_processes_remaining': remaining,
                         'events': events, 'connector_events': emitted}
@@ -251,8 +281,23 @@ class RealClaudeInterruptProbe(unittest.TestCase):
                                         for item in events), 'CLI did not issue a cancellation receipt')
                 if scenario == 'background':
                     call2 = reserve(phase, 'continuation')
-                    next_turn = cli.send(session, f'probe-{call2}', 'Reply OK.', **auth)
+                    combined = os.getenv('ANPAI_M1_PROBE_COMBINE_NATURAL') == '1'
+                    natural_prompt = 'Run `sleep 20` in the background and reply immediately.'
+                    next_started = time.monotonic()
+                    raw_start, action_start = len(cli.raw), len(cli.cleanup_actions)
+                    next_turn = cli.send(session, f'probe-{call2}', natural_prompt if combined else 'Reply OK.', **auth)
+                    natural_processes = []
                     try:
+                        if combined:
+                            deadline = time.monotonic() + 75
+                            natural_ready = False
+                            while not next_turn.drained.is_set() and time.monotonic() < deadline:
+                                natural_ready = background_result_ready(cli.raw[raw_start:])
+                                if natural_ready:
+                                    break
+                                time.sleep(.02)
+                            if natural_ready:
+                                natural_processes = descendants(next_turn.process.pid)
                         next_turn.wait(90)
                     finally:
                         if not next_turn.drained.is_set():
@@ -263,13 +308,39 @@ class RealClaudeInterruptProbe(unittest.TestCase):
                                                 'session_state': session.state,
                                                 'returncode': next_turn.process.returncode,
                                                 'process_group_stopped': next_turn.stopped}
+                    if combined:
+                        natural_raw = cli.raw[raw_start:]
+                        background_events = [item for item in natural_raw
+                            if item['event'].get('type') == 'assistant' and any(
+                                block.get('type') == 'tool_use' and block.get('name') == 'Bash'
+                                and block.get('input', {}).get('run_in_background') is True
+                                for block in item['event'].get('message', {}).get('content', []))]
+                        natural_sleeps = [item for item in natural_processes if item['executable'] == 'sleep']
+                        table = processes()
+                        natural_remaining = [item for item in natural_processes if item['pid'] in table
+                                             and table[item['pid']]['started'] == item['started']]
+                        evidence['continuation'].update(
+                            scenario='natural', prompt=natural_prompt, signal=None,
+                            observed_sleep_processes=natural_sleeps, observed_processes_remaining=natural_remaining,
+                            cleanup_actions=cli.cleanup_actions[action_start:],
+                            seconds_from_background_call_to_drained=(round(time.monotonic() - background_events[0]['monotonic'], 4)
+                                                                     if background_events else None),
+                            events=[{'seconds_from_start': round(item['monotonic'] - next_started, 4),
+                                     'event': item['event']} for item in natural_raw])
                     path.write_text(json.dumps(clean(evidence), ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
                     self.assertEqual(next_turn.state, 'succeeded')
                     self.assertTrue(next_turn.stopped)
+                    if combined:
+                        self.assertTrue(background_events, 'continuation did not start background Bash')
+                        self.assertTrue(natural_sleeps, 'continuation did not observe a live sleep')
+                        self.assertFalse(natural_remaining)
+                        self.assertEqual(cli.cleanup_actions[action_start:], [], 'natural completion triggered cleanup')
+                        self.assertGreaterEqual(evidence['continuation']['seconds_from_background_call_to_drained'], 19)
             if scenario == 'natural':
                 self.assertIsNone(signal_at)
                 self.assertEqual((turn.state, session.state), ('succeeded', 'idle'))
                 self.assertEqual(turn.process.returncode, 0)
+                self.assertEqual(evidence['cleanup_actions'], [], 'natural completion triggered cleanup')
                 self.assertGreaterEqual(evidence['seconds_from_background_call_to_drained'], 19,
                                         '20-second sleep ended too early to demonstrate natural completion')
 

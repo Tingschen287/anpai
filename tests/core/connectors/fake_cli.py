@@ -64,7 +64,7 @@ def cancel(signum, frame):
         sys.exit(0)
     if mode in ("two_stage_exit_on_interrupt", "two_stage_child_holds_group", "two_stage_detached_child",
                  "two_stage_separate_group", "two_stage_complex_group", "two_stage_ignores_term",
-                 "two_stage_session_orphan", "two_stage_orphan_before_interrupt"):
+                 "two_stage_session_orphan", "two_stage_orphan_before_interrupt", "two_stage_foreground_daemon"):
         sys.exit(0)  # Real Claude: no further result after the interrupt.
     if mode.startswith("two_stage") and mode != "two_stage_no_receipt":
         text("收到打断，后台任务已停止。")
@@ -115,6 +115,27 @@ if mode == "two_stage_orphan_before_interrupt":
         os._exit(0)
     os.waitpid(child, 0)
     while not Path("early-orphan").exists():
+        time.sleep(.01)
+if mode == "two_stage_foreground_daemon":
+    # Keep the intermediate parent alive long enough for periodic sampling,
+    # then orphan a writer in its own session before emitting the first result.
+    child = os.fork()
+    if child == 0:
+        os.setsid()
+        if os.fork():
+            time.sleep(2.5)
+            os._exit(0)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        null = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(null, 1)
+        os.dup2(null, 2)
+        Path("foreground-daemon").write_text(str(os.getpid()))
+        while True:
+            with open("daemon-writes", "a", encoding="utf-8") as output:
+                output.write("writing\n")
+            time.sleep(.05)
+    os.waitpid(child, 0)
+    while not Path("foreground-daemon").exists():
         time.sleep(.01)
 if mode == "two_stage_session_orphan":
     child = os.fork()
@@ -190,9 +211,9 @@ if mode.startswith("two_stage"):
     # A CLI may finish an assistant response while a background task keeps the
     # same process alive and later causes a second response.
     emit(dict(type="assistant", message=dict(content=[dict(type="tool_use", id="background-1", name="Bash",
-        input=dict(command=("python3 daemon.py" if mode == "two_stage_orphan_before_interrupt" else
+        input=dict(command=("python3 daemon.py" if mode in ("two_stage_orphan_before_interrupt", "two_stage_foreground_daemon") else
                             "sleep 30; echo done" if mode == "two_stage_complex_group" else "sleep 30"),
-                   run_in_background=True))])))
+                   run_in_background=mode != "two_stage_foreground_daemon"))])))
     emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="background-1",
         content="Command running in background with ID: fake-background")])))
     text("后台任务已开始。")

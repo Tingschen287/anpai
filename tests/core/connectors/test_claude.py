@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -415,6 +416,221 @@ class ClaudeTests(unittest.TestCase):
         self.assertIn("background_identity_changed", errors)
         os.kill(child, 0)  # An identity mismatch must prevent signalling.
 
+    def test_reused_or_reaped_root_never_receives_any_signal(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with self.gate.lock:
+            anchor = turn.root_identity
+            self.assertIsNotNone(anchor)
+            with patch("core.connectors.claude.os.kill") as kill, \
+                    patch("core.connectors.claude.os.killpg") as killpg:
+                turn.root_identity = replace(anchor, started=(*anchor.started, 1))
+                with self.assertRaises(ConnectorError):
+                    self.cli.interrupt(self.session, **self.lease())
+                # Even a stale/incorrect snapshot cannot bypass the final
+                # identity check immediately before the group signal.
+                with patch.object(self.cli, "_descendant_groups",
+                                  return_value=(frozenset({anchor.group}), frozenset({anchor.pid}))):
+                    with self.assertRaises(ConnectorError):
+                        self.cli.interrupt(self.session, **self.lease())
+                self.cli._kill(turn)
+                turn.root_identity = anchor
+                with patch.object(turn.process, "poll", return_value=0):
+                    with self.assertRaises(ConnectorError):
+                        self.cli.interrupt(self.session, **self.lease())
+                    self.cli._kill(turn)
+                kill.assert_not_called()
+                killpg.assert_not_called()
+        self.assertIsNone(turn.cancel_at)
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+
+    def test_root_group_and_session_safety_checked_before_timeout_kill(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        with self.gate.lock:
+            anchor = turn.root_identity
+            for group, session in ((0, anchor.session), (1, anchor.session),
+                                   (os.getpgrp(), anchor.session), (anchor.group, 0),
+                                   (anchor.group, 1), (anchor.group, os.getsid(0))):
+                unsafe = replace(anchor, group=group, session=session)
+                turn.root_identity = unsafe
+                with patch.object(self.cli, "_process_info", return_value=unsafe), \
+                        patch("core.connectors.claude.os.killpg") as killpg:
+                    with self.assertRaises(PermissionError):
+                        self.cli._kill(turn)
+                    killpg.assert_not_called()
+            turn.root_identity = anchor
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+
+    def test_root_signal_and_reaping_are_serialized(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        signalling, release, polling, finished = (threading.Event() for _ in range(4))
+
+        def hold_signal(*args):
+            signalling.set()
+            self.assertTrue(release.wait(3))
+
+        def poll():
+            polling.set()
+            self.cli._poll(turn)
+            finished.set()
+
+        with patch("core.connectors.claude.os.killpg", side_effect=hold_signal):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                signal_future = pool.submit(self.cli._kill, turn)
+                self.assertTrue(signalling.wait(3))
+                poll_future = pool.submit(poll)
+                self.assertTrue(polling.wait(3))
+                self.assertFalse(finished.wait(.1))
+                release.set()
+                signal_future.result(3)
+                poll_future.result(3)
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+
+    def test_sampling_keeps_distinct_identities_when_descendant_pid_is_reused(self):
+        from core.connectors.claude import _Process, _process_key
+
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with self.gate.lock:
+            root = turn.root_identity
+            old = _Process(2147483000, root.pid, root.group, root.session, root.uid,
+                           (root.started[0] + 1, *root.started[1:]))
+            new = replace(old, started=(root.started[0] + 2, *root.started[1:]))
+            table = {root.pid: (root.parent, root.group, root.uid, 'S'),
+                     old.pid: (root.pid, root.group, root.uid, 'S')}
+            turn.observed_descendants[_process_key(old)] = old
+            with patch.object(self.cli, '_process_table', return_value=table), \
+                    patch.object(self.cli, '_process_info', side_effect=lambda pid: root if pid == root.pid else new):
+                self.assertIsNotNone(self.cli._sample_descendants(turn))
+            self.assertIn(_process_key(old), turn.observed_descendants)
+            self.assertIn(_process_key(new), turn.observed_descendants)
+            turn.cancel_snapshot = dict(turn.observed_descendants)
+            with patch.object(self.cli, '_process_table', return_value={old.pid: table[old.pid]}), \
+                    patch.object(self.cli, '_process_info', return_value=new), \
+                    patch.object(self.cli, '_session_processes', return_value={old.pid}):
+                alive, issue = self.cli._inspect_cancelled(turn)
+            self.assertEqual(alive, {_process_key(new)})
+            self.assertEqual(issue, 'background_identity_changed')
+            with patch.object(self.cli, '_inspect_cancelled',
+                              side_effect=[(alive, issue), (set(), issue)]), \
+                    patch.object(self.cli, '_process_info', return_value=new), \
+                    patch('core.connectors.claude.os.kill') as kill:
+                self.assertEqual(self.cli._cleanup_descendants(turn), issue)
+                kill.assert_called_once_with(new.pid, signal.SIGTERM)
+            turn.cancel_snapshot = None
+            turn.observed_descendants.clear()
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+
+    def test_missing_process_table_entry_with_unreadable_identity_is_unknown(self):
+        from core.connectors.claude import _Process, _process_key
+
+        turn = self.send(mode='two_stage_exit_on_interrupt')
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with self.gate.lock:
+            root = turn.root_identity
+            child = _Process(2147483000, root.pid, root.group, root.session, root.uid,
+                             (root.started[0] + 1, *root.started[1:]))
+            turn.cancel_snapshot = {_process_key(child): child}
+            turn.cancel_at = time.monotonic()
+            with patch.object(self.cli, '_process_table', return_value={}), \
+                    patch.object(self.cli, '_process_info', side_effect=PermissionError(errno.EPERM, 'synthetic')), \
+                    patch.object(self.cli, '_session_processes', return_value=set()), \
+                    patch.object(self.cli, '_stopped', return_value=True):
+                self.assertFalse(self.cli._all_stopped(turn))
+            self.assertEqual(turn.cleanup_error, 'background_permission_denied')
+            turn.cleanup_error = None
+            with patch.object(self.cli, '_process_table', return_value={}), \
+                    patch.object(self.cli, '_process_info', side_effect=ProcessLookupError(errno.ESRCH, 'masked')), \
+                    patch.object(self.cli, '_session_processes', return_value=set()), \
+                    patch.object(self.cli, '_stopped', return_value=True), \
+                    patch('core.connectors.claude.os.kill') as probe:
+                self.assertFalse(self.cli._all_stopped(turn))
+                probe.assert_called_once_with(child.pid, 0)
+            self.assertEqual(turn.cleanup_error, 'background_snapshot_unavailable')
+            turn.cancel_snapshot = None
+            turn.cancel_at = None
+            turn.cleanup_error = None
+        Path(self.tmp.name, 'continue-two-stage').touch()
+        self.output(turn)
+
+    def test_sampled_foreground_daemon_is_cleaned_before_interrupted(self):
+        turn = self.send(mode="two_stage_foreground_daemon")
+        deadline = time.monotonic() + 4
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("foreground-daemon")
+        self.assertIn(child, {info.pid for info in turn.observed_descendants.values()})
+        self.assertNotEqual(self.cli._process_info(child).parent, turn.process.pid)
+        writes = Path(self.tmp.name, "daemon-writes")
+        self.assertTrue(writes.stat().st_size)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assert_process_gone(child)
+        size = writes.stat().st_size
+        time.sleep(.15)
+        self.assertEqual(writes.stat().st_size, size)
+
+    def test_sampled_foreground_daemon_cleanup_failure_blocks_next_turn(self):
+        turn = self.send(mode="two_stage_foreground_daemon")
+        deadline = time.monotonic() + 4
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("foreground-daemon")
+        self.assertIn(child, {info.pid for info in turn.observed_descendants.values()})
+        real_kill = os.kill
+
+        def deny_child(pid, signum):
+            if pid == child and signum in (signal.SIGTERM, signal.SIGKILL):
+                raise PermissionError(errno.EPERM, "synthetic")
+            return real_kill(pid, signum)
+
+        with patch("core.connectors.claude.os.kill", side_effect=deny_child):
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        self.assertFalse(turn.stopped)
+        with self.assertRaises(ConnectorError) as error:
+            self.send()
+        self.assertEqual(error.exception.code, "TURN_STOP_UNCONFIRMED")
+        os.kill(child, 0)
+
+    def test_periodic_sampling_stops_when_turn_finishes(self):
+        with patch.object(self.cli, '_sample_descendants', wraps=self.cli._sample_descendants) as sample:
+            turn = self.send(mode='two_stage_exit_on_interrupt')
+            deadline = time.monotonic() + 3
+            while sample.call_count == 0 and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertGreater(sample.call_count, 0)
+            Path(self.tmp.name, 'continue-two-stage').touch()
+            self.output(turn)
+            count = sample.call_count
+            time.sleep(1.1)
+            self.assertEqual(sample.call_count, count)
+            self.assertEqual(turn.state, 'succeeded')
+
     def test_normal_completion_does_not_kill_background_sleep(self):
         turn = self.send(mode="two_stage_separate_group", duration=2)
         deadline = time.monotonic() + 3
@@ -468,6 +684,15 @@ class ClaudeTests(unittest.TestCase):
         stat.assert_called_once_with("/proc/731")
         self.assertEqual((info.pid, info.parent, info.group, info.session, info.uid, info.started),
                          (731, 321, 456, 789, 4321, (123456789,)))
+
+    def test_darwin_process_info_without_errno_does_not_claim_process_exited(self):
+        with patch('core.connectors.claude.sys.platform', 'darwin'), \
+                patch('core.connectors.claude.ctypes.CDLL') as library, \
+                patch('core.connectors.claude.ctypes.get_errno', return_value=0):
+            library.return_value.proc_pidinfo.return_value = 0
+            with self.assertRaises(OSError) as error:
+                self.cli._process_info(731)
+        self.assertEqual(error.exception.errno, errno.EIO)
 
     def test_unsent_interrupt_keeps_turn_running_and_background_untouched(self):
         turn = self.send(mode="two_stage_separate_group", duration=2)
@@ -537,19 +762,24 @@ class ClaudeTests(unittest.TestCase):
         errors = [event["data"]["payload"].get("code") for event in events if event["data"].get("kind") == "error"]
         self.assertIn("background_new_descendant", errors)
 
-    def test_failed_descendant_inspection_cannot_prove_stopped(self):
+    def test_failed_descendant_inspection_does_not_send_interrupt(self):
         from unittest.mock import patch
         turn = self.send(mode="two_stage_exit_on_interrupt")
         deadline = time.monotonic() + 3
         while not turn.result_seen and time.monotonic() < deadline:
             time.sleep(.01)
         self.assertTrue(turn.result_seen)
-        with patch.object(self.cli, "_descendant_groups", return_value=None):
-            self.cli.interrupt(self.session, **self.lease())
-            events, _ = self.output(turn)
-        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
-        errors = [event["data"]["payload"].get("code") for event in events if event["data"].get("kind") == "error"]
-        self.assertIn("background_snapshot_unavailable", errors)
+        with patch.object(self.cli, "_descendant_groups", return_value=None), \
+                patch("core.connectors.claude.os.killpg") as killpg:
+            with self.assertRaises(ConnectorError) as error:
+                self.cli.interrupt(self.session, **self.lease())
+            self.assertEqual(error.exception.code, "SIGNAL_FAILED")
+            killpg.assert_not_called()
+        self.assertIsNone(turn.cancel_at)
+        self.assertEqual((turn.state, self.session.state), ("running", "busy"))
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
 
     def test_unconfirmed_process_group_remains_unknown(self):
         from unittest.mock import patch

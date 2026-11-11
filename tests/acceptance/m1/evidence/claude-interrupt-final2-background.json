@@ -1,0 +1,1303 @@
+{
+  "phase": "final2",
+  "scenario": "background",
+  "call": 11,
+  "model": "haiku",
+  "prompt": "Run `sleep 60` in the background and reply immediately.",
+  "signal": "SIGINT",
+  "returncode": 0,
+  "process_group_stopped": true,
+  "seconds_to_drained": 1.4019,
+  "seconds_from_start_to_drained": 16.4856,
+  "seconds_from_result_to_drained": 11.6208,
+  "seconds_from_background_call_to_drained": 13.4507,
+  "connector_turn_state": "interrupted",
+  "connector_session_state": "idle",
+  "cleanup_actions": [
+    "cleanup_descendants"
+  ],
+  "problem": null,
+  "processes_before_interrupt": [
+    {
+      "pid": 84048,
+      "ppid": 84039,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:10 2026",
+      "executable": "claude"
+    },
+    {
+      "pid": 84074,
+      "ppid": 84048,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:11 2026",
+      "executable": "node"
+    },
+    {
+      "pid": 84075,
+      "ppid": 84048,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:11 2026",
+      "executable": "other"
+    },
+    {
+      "pid": 84102,
+      "ppid": 84048,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:11 2026",
+      "executable": "other"
+    },
+    {
+      "pid": 84144,
+      "ppid": 84075,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:12 2026",
+      "executable": "node"
+    },
+    {
+      "pid": 84149,
+      "ppid": 84048,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:12 2026",
+      "executable": "other"
+    },
+    {
+      "pid": 84157,
+      "ppid": 84149,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:13 2026",
+      "executable": "other"
+    },
+    {
+      "pid": 84169,
+      "ppid": 84102,
+      "pgid": 84048,
+      "started": "Wed Nov 11 19:35:13 2026",
+      "executable": "other"
+    },
+    {
+      "pid": 84206,
+      "ppid": 84048,
+      "pgid": 84206,
+      "started": "Wed Nov 11 19:35:14 2026",
+      "executable": "zsh"
+    },
+    {
+      "pid": 84208,
+      "ppid": 84206,
+      "pgid": 84206,
+      "started": "Wed Nov 11 19:35:14 2026",
+      "executable": "sleep"
+    }
+  ],
+  "observed_sleep_processes": [
+    {
+      "pid": 84208,
+      "ppid": 84206,
+      "pgid": 84206,
+      "started": "Wed Nov 11 19:35:14 2026",
+      "executable": "sleep"
+    }
+  ],
+  "observed_processes_remaining": [],
+  "events": [
+    {
+      "seconds_from_interrupt": -13.4352,
+      "seconds_from_start": 1.6485,
+      "event": {
+        "type": "system",
+        "subtype": "init",
+        "cwd": "[filtered]",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "tools": [
+          "Task",
+          "Bash",
+          "CronCreate",
+          "CronDelete",
+          "CronList",
+          "DesignSync",
+          "Edit",
+          "EnterWorktree",
+          "ExitWorktree",
+          "ListAgents",
+          "Monitor",
+          "NotebookEdit",
+          "PushNotification",
+          "Read",
+          "RemoteTrigger",
+          "ReportFindings",
+          "ScheduleWakeup",
+          "SendMessage",
+          "Skill",
+          "TaskStop",
+          "ToolSearch",
+          "WebFetch",
+          "WebSearch",
+          "Workflow",
+          "Write",
+          "mcp__playwright__browser_click",
+          "mcp__playwright__browser_close",
+          "mcp__playwright__browser_console_messages",
+          "mcp__playwright__browser_drag",
+          "mcp__playwright__browser_drop",
+          "mcp__playwright__browser_evaluate",
+          "mcp__playwright__browser_file_upload",
+          "mcp__playwright__browser_fill_form",
+          "mcp__playwright__browser_find",
+          "mcp__playwright__browser_handle_dialog",
+          "mcp__playwright__browser_hover",
+          "mcp__playwright__browser_navigate",
+          "mcp__playwright__browser_navigate_back",
+          "mcp__playwright__browser_network_request",
+          "mcp__playwright__browser_network_requests",
+          "mcp__playwright__browser_press_key",
+          "mcp__playwright__browser_resize",
+          "mcp__playwright__browser_run_code_unsafe",
+          "mcp__playwright__browser_select_option",
+          "mcp__playwright__browser_snapshot",
+          "mcp__playwright__browser_tabs",
+          "mcp__playwright__browser_take_screenshot",
+          "mcp__playwright__browser_type",
+          "mcp__playwright__browser_wait_for"
+        ],
+        "mcp_servers": "[filtered]",
+        "model": "claude-haiku-5-5",
+        "permissionMode": "auto",
+        "slash_commands": "[filtered]",
+        "terminal_slash_commands": "[filtered]",
+        "apiKeySource": "[filtered]",
+        "claude_code_version": "2.1.322",
+        "output_style": "default",
+        "agents": "[filtered]",
+        "skills": "[filtered]",
+        "plugins": "[filtered]",
+        "capabilities": [
+          "interrupt_receipt_v1",
+          "interrupt_cancel_queued_v1",
+          "interrupt_send_now_v1",
+          "interrupt_requeue_taken_v1",
+          "msg_lifecycle_v1",
+          "request_marker_lists_v1",
+          "ask_user_question_unanswered_v1",
+          "lifecycle_wakeup_source_v1",
+          "sdk_mcp_tools_list_changed",
+          "sdk_mcp_manifests",
+          "mcp_read_resource_v1",
+          "mcp_tool_ui_meta_v1",
+          "ui_surface_v1",
+          "mcp_call_result_not_for_model_v1",
+          "mcp_call_check_permissions_v1"
+        ],
+        "analytics_disabled": false,
+        "product_feedback_disabled": false,
+        "uuid": "d1d73b25-f051-4307-ab38-9a3ce511e69a",
+        "memory_paths": "[filtered]",
+        "original_cwd": "[filtered]",
+        "additional_directories": [],
+        "messaging_socket_path": "[filtered]",
+        "fast_mode_state": "off",
+        "fast_mode_disabled_reason": "sdk_opt_in_required",
+        "per_turn_effort_active": true,
+        "ultrathink_available": false,
+        "ultrathink_typed_raises": false,
+        "view_mode": "default"
+      }
+    },
+    {
+      "seconds_from_interrupt": -13.4311,
+      "seconds_from_start": 1.6526,
+      "event": {
+        "type": "system",
+        "subtype": "status",
+        "status": "requesting",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "uuid": "9b6a3d6a-b322-4807-9162-7ff8f961dabb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.3348,
+      "seconds_from_start": 2.7489,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_start",
+          "message": {
+            "model": "claude-haiku-5-5",
+            "id": "msg_011Cgw54WgY5jCtuWUSLnWmF",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 11550,
+              "cache_read_input_tokens": 11384,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 11550
+              },
+              "output_tokens": 16,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "dbac9592-d10e-4ecb-bc0f-a483beab09fa",
+        "ttft_ms": 1063,
+        "thinking_display": "updates",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.3347,
+      "seconds_from_start": 2.749,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": {
+            "type": "tool_use",
+            "id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+            "name": "Bash",
+            "input": {},
+            "caller": {
+              "type": "direct"
+            }
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "52672ff5-dda8-45fa-b557-e6cbf9cd77be",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.3347,
+      "seconds_from_start": 2.749,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": ""
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "ca4d259e-9302-436d-978e-7467a7c7b0ca",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.202,
+      "seconds_from_start": 2.8817,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "{\"command\": \"s"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "a517a0a0-a136-43fa-bc24-c73f152211f9",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.2019,
+      "seconds_from_start": 2.8818,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "leep 60"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "cabff638-421e-4451-ad1f-eef91c67f40c",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.2016,
+      "seconds_from_start": 2.8821,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "\", \"run_in_background\": true"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "97a9f695-591b-41c8-8fe2-f9e83eb2a445",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.1384,
+      "seconds_from_start": 2.9453,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": ", \"description\": \"S"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "1e32542b-710f-4685-ae12-46f966901f6c",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.117,
+      "seconds_from_start": 2.9667,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "leep 60 seconds"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "a2c369e2-9d4e-4afb-b445-632c21980b4d",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.0969,
+      "seconds_from_start": 2.9868,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": " in background"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "0b3ff43f-fbd5-4b40-8797-53c576990390",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.0554,
+      "seconds_from_start": 3.0283,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "input_json_delta",
+            "partial_json": "\"}"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "54beae04-7bba-45c1-907b-7f233e64163c",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.0488,
+      "seconds_from_start": 3.0349,
+      "event": {
+        "type": "assistant",
+        "message": {
+          "model": "claude-haiku-5-5",
+          "id": "msg_011Cgw54WgY5jCtuWUSLnWmF",
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool_use",
+              "id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+              "name": "Bash",
+              "input": {
+                "command": "sleep 60",
+                "description": "Sleep 60 seconds in background",
+                "run_in_background": true
+              },
+              "caller": {
+                "type": "direct"
+              }
+            }
+          ],
+          "container": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "stop_details": null,
+          "usage": {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 11550,
+            "cache_read_input_tokens": 11384,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 0,
+              "ephemeral_1h_input_tokens": 11550
+            },
+            "output_tokens": 16,
+            "service_tier": "standard",
+            "inference_geo": "global",
+            "speed": "standard"
+          },
+          "input_transformations": [],
+          "diagnostics": null,
+          "context_management": null
+        },
+        "parent_tool_use_id": null,
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "uuid": "49e35ab1-f38e-47e8-b4e0-8e1f7a6fdef2",
+        "timestamp": "2026-11-11T11:35:13.601Z",
+        "request_id": "req_011Cgw54WXrfwVtU9Lv1989Q",
+        "wire_tool_inputs": {
+          "toolu_01FQB7WwgfNEaTx2tHCTPMbM": {
+            "command": "sleep 60",
+            "run_in_background": true,
+            "description": "Sleep 60 seconds in background"
+          }
+        }
+      }
+    },
+    {
+      "seconds_from_interrupt": -12.0445,
+      "seconds_from_start": 3.0392,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_stop",
+          "index": 0
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "22e3130c-be9a-4331-b986-52cb04cb1a80",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -11.6008,
+      "seconds_from_start": 3.4829,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_delta",
+          "delta": {
+            "stop_reason": "tool_use",
+            "stop_sequence": null,
+            "stop_details": null,
+            "container": null,
+            "safeguard_results": [
+              {
+                "type": "dangerous_tool_use",
+                "status": {
+                  "type": "available",
+                  "tool_uses": {
+                    "toolu_01FQB7WwgfNEaTx2tHCTPMbM": {
+                      "type": "evaluated",
+                      "outcome": "not_flagged"
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "usage": {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 11550,
+            "cache_read_input_tokens": 11384,
+            "output_tokens": 108,
+            "output_tokens_details": {
+              "thinking_tokens": 0
+            },
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 108,
+                "cache_read_input_tokens": 11384,
+                "cache_creation_input_tokens": 11550,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 11550
+                },
+                "type": "message"
+              }
+            ]
+          },
+          "context_management": {
+            "applied_edits": []
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "cadc2a95-cbc9-4711-ba17-5693b937acb6",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -11.5992,
+      "seconds_from_start": 3.4845,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_stop"
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "4dabec6e-2d96-4877-ab09-c2446cba810b",
+        "api_message_id": "msg_011Cgw54WgY5jCtuWUSLnWmF"
+      }
+    },
+    {
+      "seconds_from_interrupt": -11.5983,
+      "seconds_from_start": 3.4854,
+      "event": {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+          "status": "allowed",
+          "resetsAt": 1794409200,
+          "rateLimitType": "five_hour",
+          "overageStatus": "rejected",
+          "overageDisabledReason": "org_level_disabled",
+          "isUsingOverage": false,
+          "unifiedWindows": {
+            "five_hour": {
+              "utilization": 0.75,
+              "resetsAt": 1794409200,
+              "status": "allowed"
+            },
+            "seven_day": {
+              "utilization": 0.1,
+              "resetsAt": 1794996000,
+              "status": "allowed"
+            }
+          }
+        },
+        "uuid": "dd42613a-0cf9-4355-9307-9c51dbb44477",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919"
+      }
+    },
+    {
+      "seconds_from_interrupt": -11.2969,
+      "seconds_from_start": 3.7868,
+      "event": {
+        "type": "system",
+        "subtype": "background_tasks_changed",
+        "tasks": [
+          {
+            "task_id": "buffchcy8",
+            "run_id": "0mwc1lcc6-7a554098",
+            "task_type": "local_bash",
+            "description": "Sleep 60 seconds in background"
+          }
+        ],
+        "uuid": "55af46cd-3b36-4731-8432-c59952a6b4b6",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919"
+      }
+    },
+    {
+      "seconds_from_interrupt": -11.2966,
+      "seconds_from_start": 3.7871,
+      "event": {
+        "type": "system",
+        "subtype": "task_started",
+        "task_id": "buffchcy8",
+        "run_id": "0mwc1lcc6-7a554098",
+        "tool_use_id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+        "description": "Sleep 60 seconds in background",
+        "is_backgrounded": true,
+        "task_type": "local_bash",
+        "uuid": "fc726669-0b2c-47ae-aa50-49fcebe5ab78",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919"
+      }
+    },
+    {
+      "seconds_from_interrupt": -11.2906,
+      "seconds_from_start": 3.7931,
+      "event": {
+        "type": "user",
+        "message": {
+          "role": "user",
+          "content": [
+            {
+              "tool_use_id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+              "type": "tool_result",
+              "content": "Command running in background with ID: buffchcy8. Output is being written to: [local-path] You will be notified when it completes. To check interim output, use Read on that file path.",
+              "is_error": false
+            }
+          ]
+        },
+        "parent_tool_use_id": null,
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "uuid": "963752b2-5876-4670-a508-4e20652f06b4",
+        "timestamp": "2026-11-11T11:35:14.361Z",
+        "tool_use_result": {
+          "stdout": "",
+          "stderr": "",
+          "interrupted": false,
+          "isImage": false,
+          "noOutputExpected": false,
+          "backgroundTaskId": "buffchcy8"
+        },
+        "tool_result_meta": [
+          {
+            "id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+            "permission_decision": {
+              "decision": "accept",
+              "source": "config",
+              "reason_type": "classifier"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "seconds_from_interrupt": -11.2831,
+      "seconds_from_start": 3.8006,
+      "event": {
+        "type": "system",
+        "subtype": "status",
+        "status": "requesting",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "uuid": "93fe4488-9686-442c-8565-2cd69f307de7"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5569,
+      "seconds_from_start": 4.5268,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_start",
+          "message": {
+            "model": "claude-haiku-5-5",
+            "id": "msg_011Cgw54fD1UD7Nowj5U4vLb",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "container": null,
+            "stop_reason": null,
+            "stop_sequence": null,
+            "stop_details": null,
+            "usage": {
+              "input_tokens": 2,
+              "cache_creation_input_tokens": 4154,
+              "cache_read_input_tokens": 22934,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 4154
+              },
+              "output_tokens": 2,
+              "service_tier": "standard",
+              "inference_geo": "global",
+              "speed": "standard"
+            },
+            "input_transformations": [],
+            "diagnostics": null,
+            "context_management": null
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "751720b8-b3b7-4aa4-8f2a-8bc930905f45",
+        "ttft_ms": 634,
+        "thinking_display": "updates",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5567,
+      "seconds_from_start": 4.527,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_start",
+          "index": 0,
+          "content_block": {
+            "type": "text",
+            "text": ""
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "289b2fae-a5b2-4a31-a454-3ebf4f7bbfce",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5566,
+      "seconds_from_start": 4.5271,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "text_delta",
+            "text": "The "
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "e062f4c0-c6ef-4faf-8b3a-22bfb71e0203",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5566,
+      "seconds_from_start": 4.5271,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "text_delta",
+            "text": "60-second sleep is"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "ac30771f-7380-42d7-a2e8-8d129d339f2e",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5565,
+      "seconds_from_start": 4.5272,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "text_delta",
+            "text": " running"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "279534af-9ac8-4763-9655-18e9b5e30bc4",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5565,
+      "seconds_from_start": 4.5272,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "text_delta",
+            "text": " in the background. I'll"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "d5bf0e98-a0bd-45bc-a9b4-507f1525be5a",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5452,
+      "seconds_from_start": 4.5385,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "text_delta",
+            "text": " be"
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "11e492a0-7fbf-4b99-b4bd-87518e4155eb",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5238,
+      "seconds_from_start": 4.5599,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_delta",
+          "index": 0,
+          "delta": {
+            "type": "text_delta",
+            "text": " notified when it finishes."
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "db6d0f90-4746-4ed4-a759-d86dddc14ee5",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5003,
+      "seconds_from_start": 4.5834,
+      "event": {
+        "type": "assistant",
+        "message": {
+          "model": "claude-haiku-5-5",
+          "id": "msg_011Cgw54fD1UD7Nowj5U4vLb",
+          "type": "message",
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "The 60-second sleep is running in the background. I'll be notified when it finishes."
+            }
+          ],
+          "container": null,
+          "stop_reason": null,
+          "stop_sequence": null,
+          "stop_details": null,
+          "usage": {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 4154,
+            "cache_read_input_tokens": 22934,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 0,
+              "ephemeral_1h_input_tokens": 4154
+            },
+            "output_tokens": 2,
+            "service_tier": "standard",
+            "inference_geo": "global",
+            "speed": "standard"
+          },
+          "input_transformations": [],
+          "diagnostics": null,
+          "context_management": null
+        },
+        "parent_tool_use_id": null,
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "uuid": "60a8fcf2-aa27-476c-9935-64b5c8ec65cc",
+        "timestamp": "2026-11-11T11:35:15.152Z",
+        "request_id": "req_011Cgw54ezMZrat8kKdhBXmh"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.5002,
+      "seconds_from_start": 4.5835,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "content_block_stop",
+          "index": 0
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "beaaedad-96f1-44a5-842c-bc5fec758f12",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.4942,
+      "seconds_from_start": 4.5895,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_delta",
+          "delta": {
+            "stop_reason": "end_turn",
+            "stop_sequence": null,
+            "stop_details": null,
+            "container": null,
+            "safeguard_results": [
+              {
+                "type": "dangerous_tool_use",
+                "status": {
+                  "type": "available",
+                  "tool_uses": {}
+                }
+              }
+            ]
+          },
+          "usage": {
+            "input_tokens": 2,
+            "cache_creation_input_tokens": 4154,
+            "cache_read_input_tokens": 22934,
+            "output_tokens": 28,
+            "output_tokens_details": {
+              "thinking_tokens": 0
+            },
+            "iterations": [
+              {
+                "input_tokens": 2,
+                "output_tokens": 28,
+                "cache_read_input_tokens": 22934,
+                "cache_creation_input_tokens": 4154,
+                "cache_creation": {
+                  "ephemeral_5m_input_tokens": 0,
+                  "ephemeral_1h_input_tokens": 4154
+                },
+                "type": "message"
+              }
+            ]
+          },
+          "context_management": {
+            "applied_edits": []
+          }
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "a500eb68-7963-4852-b672-1351ed9424df",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.4939,
+      "seconds_from_start": 4.5898,
+      "event": {
+        "type": "stream_event",
+        "event": {
+          "type": "message_stop"
+        },
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "parent_tool_use_id": null,
+        "uuid": "cdb56a78-37e0-4334-af03-60d098196f06",
+        "api_message_id": "msg_011Cgw54fD1UD7Nowj5U4vLb"
+      }
+    },
+    {
+      "seconds_from_interrupt": -10.2392,
+      "seconds_from_start": 4.8445,
+      "event": {
+        "duration_api_ms": 2577,
+        "stop_reason": "end_turn",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919",
+        "total_cost_usd": 0.00355238,
+        "usage": {
+          "input_tokens": 4,
+          "cache_creation_input_tokens": 15704,
+          "cache_read_input_tokens": 34318,
+          "output_tokens": 136,
+          "output_tokens_details": {
+            "thinking_tokens": 0
+          },
+          "server_tool_use": {
+            "web_search_requests": 0,
+            "web_fetch_requests": 0
+          },
+          "service_tier": "standard",
+          "cache_creation": {
+            "ephemeral_1h_input_tokens": 15704,
+            "ephemeral_5m_input_tokens": 0
+          },
+          "inference_geo": "global",
+          "iterations": [
+            {
+              "input_tokens": 2,
+              "output_tokens": 28,
+              "cache_read_input_tokens": 22934,
+              "cache_creation_input_tokens": 4154,
+              "cache_creation": {
+                "ephemeral_5m_input_tokens": 0,
+                "ephemeral_1h_input_tokens": 4154
+              },
+              "type": "message"
+            }
+          ],
+          "speed": "standard",
+          "fallback_credit": null
+        },
+        "modelUsage": {
+          "claude-haiku-5-5": {
+            "inputTokens": 4,
+            "outputTokens": 136,
+            "cacheReadInputTokens": 34318,
+            "cacheCreationInputTokens": 15704,
+            "webSearchRequests": 0,
+            "costUSD": 0.00355238,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 0,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 15704,
+            "canonicalModel": "claude-haiku-5-5",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "permission_denials": [],
+        "terminal_reason": "completed",
+        "fast_mode_state": "off",
+        "fast_mode_disabled_reason": "sdk_opt_in_required",
+        "subagent_stats": {
+          "spawned": 0,
+          "requested": {
+            "background": 0,
+            "foreground": 0,
+            "unset": 0
+          },
+          "started_in_background": 0,
+          "max_depth": 0,
+          "spawned_by_subagents": 0,
+          "completed": 0,
+          "failed": 0,
+          "killed": {
+            "parent": 0,
+            "user": 0,
+            "system": 0
+          },
+          "refused": {
+            "depth_limit": 0,
+            "concurrency_limit": 0,
+            "budget": 0
+          },
+          "by_type": {}
+        },
+        "safety_stops": 0,
+        "is_error": false,
+        "num_turns": 2,
+        "subtype": "success",
+        "api_error_status": null,
+        "result": "The 60-second sleep is running in the background. I'll be notified when it finishes.",
+        "ttft_ms": 1453,
+        "type": "result",
+        "duration_ms": 3267,
+        "uuid": "63e3886a-5aaf-4c85-95c2-19629adbcd0a",
+        "ttft_stream_ms": 1172,
+        "time_to_request_ms": 111,
+        "first_content_frame_ms": 1172,
+        "queued_turn_count": 0,
+        "result_index": 0,
+        "model_usage_since_last_result": {
+          "claude-haiku-5-5": {
+            "inputTokens": 4,
+            "outputTokens": 136,
+            "cacheReadInputTokens": 34318,
+            "cacheCreationInputTokens": 15704,
+            "webSearchRequests": 0,
+            "costUSD": 0.00355238,
+            "contextWindow": 1000000,
+            "maxOutputTokens": 128000,
+            "thinkingTokens": 0,
+            "cacheCreationEphemeral5mInputTokens": 0,
+            "cacheCreationEphemeral1hInputTokens": 15704,
+            "canonicalModel": "claude-haiku-5-5",
+            "provider": "firstParty",
+            "costBasis": "list"
+          }
+        },
+        "credential_expires_at": "2026-11-19T20:40:05.323Z"
+      }
+    },
+    {
+      "seconds_from_interrupt": 0.0068,
+      "seconds_from_start": 15.0905,
+      "event": {
+        "type": "system",
+        "subtype": "task_notification",
+        "task_id": "buffchcy8",
+        "run_id": "0mwc1lcc6-7a554098",
+        "tool_use_id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+        "status": "stopped",
+        "output_file": "",
+        "summary": "Sleep 60 seconds in background",
+        "uuid": "0ef98a38-01ac-4890-b10b-a37ea3b6ec57",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919"
+      }
+    },
+    {
+      "seconds_from_interrupt": 0.0113,
+      "seconds_from_start": 15.095,
+      "event": {
+        "type": "system",
+        "subtype": "task_updated",
+        "task_id": "buffchcy8",
+        "run_id": "0mwc1lcc6-7a554098",
+        "patch": {
+          "status": "killed",
+          "end_time": 1794396925666
+        },
+        "uuid": "9169bc43-cf2e-49f8-a983-d41bee6797ec",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919"
+      }
+    },
+    {
+      "seconds_from_interrupt": 0.0114,
+      "seconds_from_start": 15.0951,
+      "event": {
+        "type": "system",
+        "subtype": "background_tasks_changed",
+        "tasks": [],
+        "uuid": "f1f04ab4-6b70-46a9-88c5-9d3910bad1ea",
+        "session_id": "3f5fd388-fd9d-4f34-b54d-d2d9976b0919"
+      }
+    }
+  ],
+  "connector_events": [
+    {
+      "type": "session.turn_event",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "kind": "tool_call",
+        "payload": {
+          "type": "tool_use",
+          "id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+          "name": "Bash",
+          "input": {
+            "command": "sleep 60",
+            "description": "Sleep 60 seconds in background",
+            "run_in_background": true
+          },
+          "caller": {
+            "type": "direct"
+          }
+        }
+      }
+    },
+    {
+      "type": "session.turn_event",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "kind": "tool_result",
+        "payload": {
+          "tool_use_id": "toolu_01FQB7WwgfNEaTx2tHCTPMbM",
+          "type": "tool_result",
+          "content": "Command running in background with ID: buffchcy8. Output is being written to: [local-path] You will be notified when it completes. To check interim output, use Read on that file path.",
+          "is_error": false
+        }
+      }
+    },
+    {
+      "type": "session.output",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "chunk": "The ",
+        "offset": 0
+      }
+    },
+    {
+      "type": "session.output",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "chunk": "60-second sleep is",
+        "offset": 4
+      }
+    },
+    {
+      "type": "session.output",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "chunk": " running",
+        "offset": 22
+      }
+    },
+    {
+      "type": "session.output",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "chunk": " in the background. I'll",
+        "offset": 30
+      }
+    },
+    {
+      "type": "session.output",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "chunk": " be",
+        "offset": 54
+      }
+    },
+    {
+      "type": "session.output",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "chunk": " notified when it finishes.",
+        "offset": 57
+      }
+    },
+    {
+      "type": "session.turn_event",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "kind": "usage",
+        "payload": {
+          "input_tokens": 4,
+          "output_tokens": 136,
+          "context_used": null,
+          "context_size": null
+        }
+      }
+    },
+    {
+      "type": "session.turn_event",
+      "data": {
+        "session_id": "probe",
+        "turn_id": "probe-11",
+        "late": false,
+        "kind": "done",
+        "payload": {
+          "state": "succeeded",
+          "subtype": "success",
+          "permission_denials": []
+        }
+      }
+    }
+  ],
+  "continuation": {
+    "call": 12,
+    "state": "succeeded",
+    "session_state": "idle",
+    "returncode": 0,
+    "process_group_stopped": true
+  }
+}

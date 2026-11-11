@@ -1,9 +1,11 @@
 """I1 wiring over real loopback HTTP: Claude connector (synthetic CLI), ANPAI_SESSION, decisions
 answered with bridge proofs, the shadow gate, signed resume and history turn ids."""
 import http.client
+import errno
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -371,6 +373,46 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn(current.process.pid, proof['observed_pids'])
         self.assertIn(current.process.pid, proof['observed_groups'])
         self.assertEqual(self.settle(s, self.send(s, fence, {'remember': 'continued'})), 'succeeded')
+
+    def test_foreground_daemon_cleanup_failure_blocks_next_http_write(self):
+        s, fence = self.session()
+        receipt = self.send(s, fence, {'mode': 'two_stage_foreground_daemon'})
+        adapter = self.backend.connectors['claude-code']
+        current = adapter.sessions[s['id']].turn
+        self.addCleanup(lambda: adapter.claude._kill(current) if not current.drained.is_set() else None)
+        deadline = time.monotonic() + 6
+        while not current.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(current.result_seen)
+        child = int((self.root / 'ws/studio/foreground-daemon').read_text())
+        identity = adapter.claude._process_info(child)
+        self.assertIn(child, {info.pid for info in current.observed_descendants.values()})
+        real_kill = os.kill
+
+        def clean_fixture():
+            try:
+                info = adapter.claude._process_info(child)
+                if (info.started, info.uid) == (identity.started, identity.uid):
+                    real_kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+        self.addCleanup(clean_fixture)
+
+        def deny_child(pid, signum):
+            if pid == child and signum in (signal.SIGTERM, signal.SIGKILL):
+                raise PermissionError(errno.EPERM, 'synthetic')
+            return real_kill(pid, signum)
+
+        with patch('core.connectors.claude.os.kill', side_effect=deny_child):
+            self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+            self.assertEqual(self.settle(s, receipt), 'unknown')
+        self.assertFalse(current.stopped)
+        ref = self.http('POST', '/v1/content', {'text': '{}', 'media_type': 'text/plain'}, 201)
+        self.http('POST', f'/v1/sessions/{s["id"]}/messages',
+                  {'mid': uuid.uuid4().hex, 'thread': s['id'], 'to': s['bot_id'],
+                   'kind': 'question', 'body_ref': ref}, 409, fence)
+        self.assertEqual(len(self.calls()), 1)
 
     def test_cached_refusal_same_key_redelivers_to_original_cli(self):
         s, fence = self.session()

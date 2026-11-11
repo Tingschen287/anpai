@@ -15,3 +15,19 @@
 - 调用 9：后台 `sleep 20` 未打断；从后台工具调用到排空 23.361 秒，CLI exit 0，轮次 succeeded、会话 idle。探针曾观察到 sleep 存活，随后自然结束，没有发取消或收尾信号。
 - 调用 10：前台持续输出时发 SIGINT；收到两个 user 事件和 `error_during_execution` 取消 result，CLI exit 0，1.897 秒排空，轮次 interrupted、会话 idle。打断前观察到的 sleep 已结束。
 - 此轮新增 4 次调用，累计 10/12。快照前已脱离父子链或无法排除提前脱链的后台程序，仍不能凭猜测证明停稳；已确认的快照进程会先收尾，并在事件中写明未确认原因。
+
+## 第 3 轮：身份锚点与周期采样的中途版本
+
+- 无界面，Haiku / low；沿用同一私有调用账，累计上限 16。原始事件见 `claude-interrupt-final2-*.json`。
+- 调用 11：后台 `sleep 60` 的首个 result 后约 10 秒发 SIGINT；随后依次收到 `task_notification`、`task_updated`、`background_tasks_changed`，没有取消 result。CLI exit 0，打断后 1.402 秒排空；观察到的 sleep 已结束，轮次 interrupted、会话 idle。调用 12 在同一会话续写 succeeded，exit 0。
+- 调用 13：后台 `sleep 20` 未打断；从后台工具调用到排空 23.044 秒，CLI exit 0，轮次 succeeded、会话 idle。观察到 sleep 存活并自然结束；未调用根进程强杀或后代收尾。
+- 调用 14：前台持续输出时发 SIGINT；收到两个 user 事件及 `error_during_execution` result，CLI exit 0，1.981 秒排空，轮次 interrupted、会话 idle。
+- 此轮新增 4 次调用，累计 14/16。周期采样只能记录见过的后代；在一个采样间隔内出生并脱离已知父子链的进程可能漏掉。
+
+## 第 3 轮：最终版本复验
+
+- 调用 15：后台 `sleep 60` 首个 result 约 10 秒后发 SIGINT；CLI exit 0，1.486 秒排空，已观察到的 sleep 消失，轮次 interrupted、会话 idle。
+- 调用 16：同一会话续写运行后台 `sleep 20`，未打断。CLI 报告任务启动、约 20 秒后完成并 exit 0；轮次 succeeded、会话 idle。连接器未执行根进程强杀或后代收尾。从后台工具调用到排空 22.894 秒。原始事件和连接器记录在 `claude-interrupt-final3-background.json` 的 `continuation`。
+- 本次探针退出码 1：续写开始时 CLI 先发出了上一轮的成功 result，探针误把它当作本轮后台命令的 result，提前采样，未捕获本轮 sleep 的 PID。上述自然结束事实来自任务启动、完成及 exit 0 原始事件，并非本机 sleep PID 观察；已修正探针等待本轮后台 Bash 后的 result，未再调用模型。
+- 本轮共新增 6 次调用，累计 16/16。前台对照（调用 14）发生在补齐后代 PID 复用身份记录之前；最终版前台场景未另行调用。
+- 调用 15、16 后，smoke 发现 ACP 继承的旧收尾路径需要兼容保护，遂在 `_kill` 中增加仅适用于 ACP 的分支。复核又补了进程表缺项时的身份查询和未知错误码保护，防止把无法查证误当作已退出。额度已用完，这些改动后的提交未再运行真 CLI；相关分支由合成进程回归验证。

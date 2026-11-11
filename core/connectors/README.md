@@ -74,13 +74,20 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 
 所有事件固定携带启动时的 session_id/turn_id。thinking 不进入正文。
 权限拒绝保留在终态 payload，tool_result.is_error 原样保留；done 不保证工具成功。
-SIGINT 发给独立进程组，先标 cancel_pending；只有最终 error result 才是 interrupted 回执。
+SIGINT 发给独立进程组后标记 cancel_pending；最终 error result 是 interrupted 回执。
 取消请求后及回执后的事件均 late=true，归原 turn；重复 result 不修订首个结果。
-取消后的非错误 result 不算取消回执，结论 unknown。
-即使收到 result，也要等进程排空且确认进程组消失才允许下一轮。
+取消后的非错误 result 不算取消回执；但打断确已送达、CLI 退出且已观察到的后代均确认结束时，
+可以凭停稳证据结算 interrupted。无法确认结束则为 unknown，继续禁止下一轮写入。
+
+启动时记录根进程 PID、启动时间、UID、进程组和系统会话；对根进程组发送 SIGINT 或超时强杀前，
+在与 poll/wait 相同的锁内重新核对身份，并拒绝不安全的组或会话。轮次运行时约每秒只读一次
+进程表，累计核实过的后代身份，即使它们后来脱离父子链也可在打断后逐个核实并收尾。
+自然结束不收尾这些后代。采样随轮次结束停止，没有常驻采样线程。
+局限：进程若在一个采样间隔内出生并脱离已知父子链，可能从未被观察到，不能保证发现或结束它。
+对已知可能提前脱链、但无法核实全部后代的后台命令，仍保守结算 unknown。
 
 进程死亡、损坏协议、缺少 result、启动失败、超时均 unknown；不重试或自动重放。
-超时杀掉原进程组并收割子进程；若组仍存在，stopped=false，继续禁止写入。
+超时只在根身份仍匹配时强杀原进程组；若未确认停稳，stopped=false，继续禁止写入。
 原 unknown Session/Turn 永不因续接改判。`resume` 只建新句柄，下一条人类消息才调用 CLI。
 
 ## B1 服务接线责任
