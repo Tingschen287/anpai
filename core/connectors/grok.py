@@ -363,8 +363,13 @@ class GrokConnector:
             self._discard(prompt)
             with self.gate.lock:
                 turn.stopped = self._stopped(turn)
-                if failure or not turn.result_seen or not turn.stopped:
-                    self._unknown(turn, failure or "missing_receipt")
+                # A failure receipt can explain a normal nonzero exit. Signals
+                # and nonzero exits after success leave the execution unknown.
+                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
+                                    turn.state == "failed")
+                abnormal_exit = proc.returncode != 0 and not reported_failure
+                if failure or abnormal_exit or not turn.result_seen or not turn.stopped:
+                    self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_receipt"))
                 elif turn.state == "unknown":
                     turn.session.state = "unknown"
                 else:

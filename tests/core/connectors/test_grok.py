@@ -120,6 +120,10 @@ text(answer, True)
 emit(dict(type="tool_call_update", toolCallId="call-1", status="completed",
           rawOutput={"lines": 42}, content=[], locations=[]))
 end()
+if mode == "receipt_kill":
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "receipt_exit1":
+    sys.exit(1)
 '''
 
 
@@ -268,6 +272,23 @@ class GrokTests(unittest.TestCase):
         self.cli.interrupt(self.session, **self.lease())
         self.output(turn)
         self.assertEqual(turn.state, "unknown")
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_sigkill_after_success_receipt_is_unknown(self):
+        self._abnormal_after_success_receipt("receipt_kill", -9)
+
+    def test_exit_one_after_success_receipt_is_unknown(self):
+        self._abnormal_after_success_receipt("receipt_exit1", 1)
+
+    def _abnormal_after_success_receipt(self, mode, returncode):
+        turn = self.send(mode=mode)
+        events, _ = self.output(turn)
+        self.assertTrue(turn.result_seen)
+        self.assertTrue(turn.stopped)
+        self.assertEqual(turn.process.returncode, returncode)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        self.assertEqual(events[-1]["data"]["payload"]["state"], "unknown")
         with self.assertRaises(ConnectorError):
             self.send()
 
