@@ -14,7 +14,7 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, ledger, seed
 from core.backend.events import rows
-from core.backend.sessions import Turn, dispatch, now, set_state
+from core.backend.sessions import InterruptContext, Turn, dispatch, live, now, set_state
 from core.connectors.acp import ACPConnector
 from core.connectors.claude import ClaudeConnector
 from core.connectors.codex import CodexConnector
@@ -533,6 +533,93 @@ class ProductionManagedPolicyWakeTests(unittest.TestCase):
             raw_text='original private text ' + key, principal='local', trust='external')
         self.backend.m3.schedule(event['id'])
         return event['id']
+
+    def test_external_rejected_interrupt_keeps_running_then_succeeds(self):
+        self._background_external_turn('success', interrupt='rejected')
+
+    def test_external_interrupt_receipt_settles_only_after_exit(self):
+        self._background_external_turn('success', interrupt='accepted')
+
+    def test_external_sigkill_after_intermediate_result_is_unknown(self):
+        self._background_external_turn('kill')
+
+    def test_external_exit_one_after_intermediate_result_is_unknown(self):
+        self._background_external_turn('exit1')
+
+    def _background_external_turn(self, outcome, interrupt=None):
+        from core.connectors import claude, policy
+
+        fixture = Path(__file__).resolve().parents[1] / 'connectors/fake_external_background.py'
+        release = self.root / 'release-external'
+        locations = (self.policy_root, self.policy_home / '.claude/remote-settings.json',
+                     (self.preferences_root / 'com.anthropic.claudecode.plist',))
+        processes = []
+
+        def popen(argv, **kwargs):
+            native = argv[argv.index('--session-id') + 1]
+            process = subprocess.Popen([sys.executable, '-I', '-B', str(fixture), native,
+                                        str(release), outcome], **kwargs)
+            processes.append(process)
+            return process
+
+        def cleanup():
+            release.touch()
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+            for session in adapter.sessions.values():
+                if session.turn:
+                    session.turn.drained.wait(5)
+                    deadline = time.monotonic() + 5
+                    while session.turn.id in live(self.backend) and time.monotonic() < deadline:
+                        time.sleep(.01)
+
+        self.addCleanup(cleanup)
+        adapter = self.backend.connectors['claude-code']
+        with patch.object(policy, 'managed_settings_locations', return_value=locations), \
+                patch.object(claude, 'subprocess', SimpleNamespace(Popen=popen, PIPE=subprocess.PIPE)):
+            event_id = self.event('external-background')
+            session_id = self.wait_for(lambda: next((link['session_id'] for link in
+                self.store.get_event(event_id).get('links', []) if link.get('session_id')), None))
+            current = self.wait_for(lambda: (adapter.sessions.get(session_id) and
+                                             adapter.sessions[session_id].turn))
+            self.wait_for(lambda: current.result_seen and rows(self.store,
+                "SELECT seq FROM turn_events WHERE turn_id=? AND kind='usage'", current.id))
+            self.assertEqual(self.store.get_session(session_id)['origin'], 'event')
+            self.assertEqual(self.store.get_turn(current.id)['state'], 'running')
+            self.assertIsNone(current.process.poll())
+            self.assertEqual(self.store.list_action_invocations(event_id=event_id)['items'], [])
+
+            turn = live(self.backend)[current.id]
+            if interrupt == 'rejected':
+                dispatch(self.backend, InterruptContext(turn, ('wrong-lease', 1), 'local'), 'interrupt')
+                self.assertEqual(self.store.get_turn(current.id)['state'], 'running')
+                self.assertIsNone(current.cancel_at)
+                events = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'",
+                              current.id)
+                self.assertTrue(any(json.loads(event['payload']).get('code') == 'INTERRUPT_NOT_DISPATCHED'
+                                    for event in events))
+            elif interrupt == 'accepted':
+                dispatch(self.backend, turn, 'interrupt')
+            if interrupt != 'accepted':
+                release.touch()
+
+            expected = 'interrupted' if interrupt == 'accepted' else ('succeeded' if outcome == 'success' else 'unknown')
+            self.wait_for(lambda: self.store.get_turn(current.id)['state'] == expected)
+            self.assertTrue(current.drained.wait(5))
+            if expected == 'succeeded':
+                action = self.wait_for(lambda: self.store.list_action_invocations(event_id=event_id)['items'])[0]
+                self.assertEqual((action['shadow'], action['executed']), (True, False))
+                self.assertEqual(current.process.returncode, 0)
+            else:
+                usage = self.wait_for(lambda: self.store.list_event_usage(event_id))[0]
+                self.assertEqual(self.store.list_action_invocations(event_id=event_id)['items'], [])
+                if expected == 'unknown':
+                    self.assertEqual(current.process.returncode, -9 if outcome == 'kill' else 1)
+                    self.assertEqual(self.store.get_session(session_id)['state'], 'unknown')
+                    self.assertTrue(all(charge['amount'] is None for charge in usage['charges']
+                                        if charge['metric'] in ('tokens', 'runs')))
 
     def test_real_claude_event_rechecks_actual_policy_files_on_each_launch(self):
         from core.connectors import claude, policy
