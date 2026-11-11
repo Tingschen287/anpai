@@ -87,6 +87,8 @@ swift test --disable-automatic-resolution --disable-keychain --disable-netrc --d
 
 `swift test` 默认不显示窗口（真实 NSWindow 的测试会跳过）；`ANPAI_WINDOW_TESTS=1 swift test` 只在里程碑验收时手动跑，两次间隔至少 10 分钟。
 
+本机 `scripts/checks/smoke.sh` 只运行明确列出的无窗口测试类，不运行 `InteractionTests`；GitHub Actions 跳过 Swift。
+
 测试用 Swift Testing（本机没有 XCTest 可跑）。除布局、偏好、额度交互、对比度外，
 `SourceBoundaryTests` 会扫描 `Sources/`：不许出现网络 API 与项目事实文件名；钥匙串
 接口不允许出现在任何外壳源码中；只有内嵌的 LiangCore 按量 App 相同规则读取。

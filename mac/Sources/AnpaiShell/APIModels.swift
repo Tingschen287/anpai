@@ -350,6 +350,8 @@ public enum AnpaiAPI {
         public var received_at: String
         public var processing: Processing?
         public var links: [Link]?
+        @OptionalConversationID public var group_id: String?
+        @OptionalConversationID public var thread_id: String?
         public struct Triage: Codable, Sendable, Equatable {
             public var category: String
             public var urgency: String

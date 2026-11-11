@@ -81,6 +81,12 @@ struct EventCenterView: View {
                 section("从哪来", id: "event-detail-\(event.id)-origin") {
                     field("来源", event.source, id: "event-detail-\(event.id)-source")
                     field("发送者", event.sender_id, id: "event-detail-\(event.id)-sender")
+                    if let group = event.group_id {
+                        identifierField("群", group, id: "event-detail-\(event.id)-group")
+                    }
+                    if let thread = event.thread_id {
+                        identifierField("对话", thread, id: "event-detail-\(event.id)-thread")
+                    }
                     if let triage = event.triage {
                         field("摘要", triage.summary, id: "event-detail-\(event.id)-summary")
                     }
@@ -130,6 +136,13 @@ struct EventCenterView: View {
         VStack(alignment: .leading, spacing: Space.xxs) {
             Text(title).font(.caption).foregroundStyle(.secondary)
             EventValue(value: value).accessibilityIdentifier(id)
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+    private func identifierField(_ title: String, _ value: String, id: String) -> some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            Text(title).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("\(id)-label")
+            Text(verbatim: EventText.clean(value)).lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier(id)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
     private func actionStatus(_ action: AnpaiAPI.Action) -> String {
