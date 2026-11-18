@@ -1,9 +1,11 @@
 """Run explicitly: python3.12 tests/ui/checks.py. Never starts an App."""
+import ast
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -14,9 +16,12 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import core.testing
+import evidence
 import fixture
 import harness
 import run
+import runtime
+from fake_work import ARTIFACT, HANDOFFS, TITLES
 
 
 class GateTests(unittest.TestCase):
@@ -132,13 +137,89 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(len(parsed['scripts']), 7)
         self.assertEqual(fixture.supervisor()['executors'][0]['cli'], 'fake')
 
-    def test_dependent_steps_do_not_execute_after_failure(self):
-        class UI:
-            def screenshot(self, _): return '无'
-        suite = run.Suite(UI(), {})
-        suite.run('first', 'first', lambda: (_ for _ in ()).throw(AssertionError('no')))
-        suite.run('next', 'next', lambda: self.fail('must not run'), ('first',))
-        self.assertEqual([row[2] for row in suite.rows], ['失败', '未执行'])
+class ResultTests(unittest.TestCase):
+    def test_step_table_covers_runner_in_order_and_only_depends_on_earlier_steps(self):
+        tree = ast.parse(Path(run.__file__).read_text())
+        scenarios = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'scenarios')
+        steps = [node.args[0].value for node in sorted(ast.walk(scenarios), key=lambda node: getattr(node, 'lineno', 0))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'run']
+        self.assertEqual(steps, list(runtime.STEPS))
+        seen = set()
+        for name, (_, dependencies) in runtime.STEPS.items():
+            self.assertEqual(len(dependencies), len(set(dependencies)))
+            self.assertTrue(set(dependencies) <= seen)
+            seen.add(name)
+
+    def test_selectors_match_product_identifiers(self):
+        swift = '\n'.join(path.read_text() for path in (harness.ROOT / 'mac/Sources').rglob('*.swift'))
+        product = set(re.findall(r'\.accessibilityIdentifier\("([^"]+)"\)', swift))
+        product = {re.sub(r'\\\([^)]*\)', '*', selector) for selector in product}
+        prefixes = ('bot-', 'conversation-', 'decision-', 'lead-', 'section-', 'work-')
+        selectors = {'decisions'}
+        for filename in ('runtime.py', 'milestones.py', 'run.py'):
+            tree = ast.parse((harness.HERE / filename).read_text())
+            parts = {piece for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for piece in node.values}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.JoinedStr):
+                    selector = ''.join(piece.value if isinstance(piece, ast.Constant) else '*' for piece in node.values)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in parts:
+                    selector = node.value
+                else:
+                    continue
+                if selector.startswith(prefixes) and re.fullmatch(r'[a-z0-9*-]+', selector):
+                    selectors.add(selector + '*' if selector.endswith('-') else selector)
+        for selector in sorted(selectors):
+            actual = re.sub(r'(?<=-)\d+(?=-|$)', '*', selector)
+            if actual == 'bot-executor-*-*':
+                for field in ('cli', 'effort', 'model'):
+                    self.assertIn('bot-executor-*-' + field, product)
+            else:
+                self.assertIn(actual, product, selector)
+
+    def test_failure_saves_redacted_artifacts_before_recovery_and_runs_independent_steps(self):
+        class App:
+            run_id, pid = 'safe', 1
+
+            def __init__(self):
+                self.ax = self
+                self.recovered = False
+
+            def call(self, command, **_):
+                assert not self.recovered
+                row = {'role': 'AXTextField', 'id': 'conversation-input', 'title': 'SECRET TITLE',
+                       'description': 'SECRET DESCRIPTION', 'value': 'SECRET BODY', 'enabled': True}
+                return {'ok': True, 'nodes': [row], 'node': row}
+
+            def screenshot(self, _):
+                return '未授权屏幕录制'
+
+            def recover(self):
+                self.recovered = True
+
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'service.log').write_text('{"host": "127.0.0.1", "port": 12345}\nRuntimeError: SECRET LOG\n')
+            app = App()
+            service = type('Service', (), {'root': root})()
+            with patch.object(runtime, 'RESULTS', root), patch.dict(runtime.STEPS, {
+                    'next': ('依赖样例', ('m1-4',)),
+            }):
+                suite = runtime.Suite(app, service)
+                suite.run('m1-4', lambda: runtime.require(False, '固定失败提示'))
+                suite.run('next', lambda: self.fail('blocked step ran'))
+                suite.run('m1-5', lambda: '独立执行' if app.recovered else self.fail('not recovered'))
+                suite.report(True)
+            report = (root / 'LAST-RUN.md').read_text()
+            self.assertIn('| 编号 | 内容 | 结果 | 证据与限制 | 截图 | 失败现场 |', report)
+            self.assertIn('safe-m1-4-ax.json，safe-m1-4-service.log', report)
+            self.assertTrue(all(len(line.split('|')) == 8 for line in report.splitlines() if line.startswith('|')))
+            self.assertEqual([row[2] for row in suite.rows], ['失败', '未执行', '通过'])
+            tree = json.loads((root / 'safe-m1-4-ax.json').read_text())
+            self.assertEqual(tree['nodes'][0]['value_length'], len('SECRET BODY'))
+            self.assertEqual(tree['focus']['role'], 'AXTextField')
+            log = (root / 'safe-m1-4-service.log').read_text()
+            self.assertIn('loopback 端口 12345', log)
+            self.assertNotIn('SECRET', report + log + json.dumps(tree))
 
 
 class BundleSigningTests(unittest.TestCase):
@@ -220,6 +301,69 @@ class E1Tests(unittest.TestCase):
                 self.assertTrue(service.test_status()['test_mode'])
                 recovered = next(s for s in service.get('/v1/sessions')['items'] if s['id'] == sid)
                 self.assertEqual(recovered['state'], 'unknown')
+
+    def test_m2_fake_tools_dispatch_switch_handoff_and_review_without_window(self):
+        with tempfile.TemporaryDirectory(prefix='aui-m2-', dir='/private/tmp') as tmp:
+            service = harness.Service(tmp, '/unused/Anpai.app')
+            with patch.object(service, 'signing', return_value=[]):
+                try:
+                    service.start()
+                    lead = service.seed()
+                    crew = service.seed_crew(lead)
+
+                    def open_session(bot):
+                        code, session = service.request('POST', '/v1/sessions',
+                                                        {'bot_id': bot['id'], 'workdir': bot['studio']})
+                        self.assertEqual(code, 201)
+                        return session
+
+                    leases = {}
+
+                    def send(session, prompt):
+                        sid = session['id']
+                        if sid not in leases:
+                            code, lease = service.request('POST', f'/v1/sessions/{sid}/lease/acquire', {'holder': 'window'})
+                            self.assertEqual(code, 201)
+                            leases[sid] = lease
+                        lease = leases[sid]
+                        code, ref = service.request('POST', '/v1/content', {'text': prompt, 'media_type': 'text/plain'})
+                        self.assertEqual(code, 201)
+                        code, receipt = service.request('POST', f'/v1/sessions/{sid}/messages',
+                            {'mid': prompt, 'thread': sid, 'to': session['bot_id'], 'kind': 'question', 'body_ref': ref},
+                            {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])})
+                        self.assertEqual(code, 201)
+                        turn = receipt['turn']['id']
+                        wait_for_turn = lambda: service.get(f'/v1/sessions/{sid}/turns/{turn}')['state'] == 'succeeded'
+                        run.wait_for(wait_for_turn, 'fake 主管或验收者工具返回', 15)
+
+                    first = open_session(lead)
+                    send(first, 'UI派活')
+                    tasks = service.get('/v1/tasks')['items']
+                    self.assertEqual([t['title'] for t in tasks], list(TITLES.values()))
+                    changed, checked = tasks
+
+                    def runs(task):
+                        return service.get(f"/v1/tasks/{task['id']}/runs")['items']
+
+                    run.wait_for(lambda: len(runs(changed)) == 2 and runs(changed)[-1]['status'] == 'running'
+                                 and runs(checked)[-1]['status'] == 'running', '额度耗尽后两位执行者并行', 15)
+                    (service.root / 'release').touch()
+                    run.wait_for(lambda: all(runs(t)[-1]['status'] == 'done' for t in tasks), '两次 fake 交回', 15)
+                    self.assertIn(HANDOFFS[True], (service.workspace / 'change' / ARTIFACT).read_text())
+                    send(first, 'UI整理交回')
+                    tool_log = service.root / 'fake-tools.log'
+                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'waiting',
+                                     tool_log.read_text() if tool_log.exists() else '')
+                    self.assertEqual(service.get(f"/v1/tasks/{checked['id']}")['state'], 'done')
+                    reviewer = open_session(crew['reviewer'])
+                    for title in ('UI验收返工', 'UI验收通过'):
+                        send(reviewer, title)
+                    self.assertEqual([r['verdict'] for r in service.get(f"/v1/tasks/{changed['id']}/reviews")['items']],
+                                     ['rework', 'pass'])
+                    send(first, 'UI收尾')
+                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'done')
+                finally:
+                    service.close()
 
 
 if __name__ == '__main__':

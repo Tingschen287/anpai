@@ -19,7 +19,8 @@ import tempfile
 import time
 import uuid
 
-from fixture import configuration, supervisor
+from fake_work import NOTES
+from fixture import CREW, configuration, crew_bot, supervisor
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -127,6 +128,7 @@ def _spawn_ax(path):
 
 class AX:
     def __init__(self):
+        self.sequence = 0
         spawned = _spawn_ax(HELPER)
         self.uses_own_identity = spawned is not None
         if self.uses_own_identity:
@@ -137,14 +139,20 @@ class AX:
             self.stdin, self.stdout = self.process.stdin, self.process.stdout
 
     def call(self, command, **args):
-        self.stdin.write(json.dumps({'command': command, **args}, ensure_ascii=False) + '\n')
+        self.sequence += 1
+        self.stdin.write(json.dumps({'command': command, 'request': self.sequence, **args}, ensure_ascii=False) + '\n')
         self.stdin.flush()
-        if not select.select([self.stdout], [], [], 8)[0]:
-            raise RuntimeError('辅助功能工具无响应')
-        line = self.stdout.readline()
-        if not line:
-            raise RuntimeError('辅助功能工具已退出')
-        result = json.loads(line)
+        deadline = time.monotonic() + 8
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.stdout], [], [], remaining)[0]:
+                raise RuntimeError('辅助功能工具无响应')
+            line = self.stdout.readline()
+            if not line:
+                raise RuntimeError('辅助功能工具已退出')
+            result = json.loads(line)
+            if result.get('request') == self.sequence:
+                break
         if command == 'trusted':
             if self.uses_own_identity:
                 print('辅助功能授权按这个固定文件检查：' + str(HELPER))
@@ -264,7 +272,7 @@ class Service:
         (self.workspace / 'ui').mkdir(parents=True)
         (self.workspace / 'ui/brief.md').write_text('UI fixture\n')
         self.config = self.root / 'test-config.json'
-        self.config.write_text(json.dumps(configuration(), ensure_ascii=False))
+        self.config.write_text(json.dumps(configuration(self.root), ensure_ascii=False))
         self.config.chmod(0o600)
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
@@ -329,11 +337,14 @@ class Service:
         self.log.close()
 
     def test_status(self):
+        return self.control({'op': 'status'})
+
+    def control(self, request):
         path = str(self.data / 'run/test/control.sock')
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
             conn.settimeout(2)
             conn.connect(path)
-            conn.sendall(b'{"op":"status"}\n')
+            conn.sendall(json.dumps(request).encode() + b'\n')
             with conn.makefile('rb') as stream:
                 return json.loads(stream.readline())
 
@@ -363,8 +374,37 @@ class Service:
             raise RuntimeError('fake 主管夹具创建失败')
         return bot
 
+    def seed_crew(self, lead):
+        # Only inert test prerequisites. Task creation, dispatch and reviews are
+        # triggered by conversation messages sent from the window.
+        crew = {'lead': lead['id']}
+        for key in CREW:
+            (self.workspace / key).mkdir()
+            status, bot = self.request('POST', '/v1/bots', crew_bot(key))
+            if status != 201 or bot['executors'][0]['cli'] != 'fake':
+                raise RuntimeError('无法创建 fake 工作夹具')
+            crew[key] = bot
+        for key in ('quota', 'read'):
+            status, session = self.request('POST', '/v1/sessions',
+                                           {'bot_id': crew[key]['id'], 'workdir': key})
+            if status != 201:
+                raise RuntimeError('无法创建 fake 执行会话')
+            crew[key + '_session'] = session
+        payload = {'lead': crew['lead'], 'change': crew['quota_session'], 'read': crew['read_session']}
+        payload['notes'] = {}
+        for verdict, text in NOTES.items():
+            code, ref = self.request('POST', '/v1/content', {'text': text, 'media_type': 'text/plain'})
+            if code != 201:
+                raise RuntimeError('无法准备验收说明夹具')
+            payload['notes'][verdict] = ref
+        (self.root / 'crew.json').write_text(json.dumps(payload))
+        result = self.control({'op': 'fault', 'scenario': 'quota_exhausted', 'bot_id': crew['quota']['id']})
+        if not result.get('ok') or crew['quota']['id'] not in self.test_status()['quota_exhausted']:
+            raise RuntimeError('隔离额度故障未生效')
+        return crew
+
     def app_env(self):
         env = clean_env()
         env.update(ANPAI_TEST_MODE='1', ANPAI_PACKAGE_TEST_MODE='1', ANPAI_DATA_DIR=str(self.data),
-                   ANPAI_API_PORT=str(self.port), PYTHONDONTWRITEBYTECODE='1')
+                   ANPAI_API_PORT=str(self.port), ANPAI_WORKSPACE=str(self.workspace), PYTHONDONTWRITEBYTECODE='1')
         return env
