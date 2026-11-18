@@ -55,6 +55,12 @@ class Connector:
     capabilities = {}
     external_isolation = 'none'
 
+    def unavailable_reason(self):
+        """A local prerequisite is missing; never probe login or spend quota here."""
+
+    def executor_error(self, executor):
+        """Refuse unsupported settings before saving or dispatching."""
+
     def start(self, session, executor):
         """Prepare a new native session; return its native id, or None while unknown."""
 
@@ -75,7 +81,9 @@ class UnconfiguredConnector(Connector):
     """Any cli without a connector: nothing is ever started, so every turn fails visibly."""
 
     def send(self, turn, text):
-        turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': turn.session['cli']})
+        cli = turn.session['cli']
+        turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': cli,
+                               'reason': connector_unavailable(self, cli)})
 
     def interrupt(self, turn):
         turn.stopped('execution_stopped', {'code': 'CONNECTOR_NOT_CONFIGURED', 'started': False})
@@ -92,6 +100,26 @@ def isolation_tier(driver):
 
 def connector(backend, cli):
     return backend.connectors.get(cli) or UNCONFIGURED
+
+
+def connector_unavailable(driver, cli):
+    if driver is UNCONFIGURED:
+        return f'{cli}: no connector is registered'
+    check = getattr(driver, 'unavailable_reason', None)
+    return check() if check else None
+
+
+def executor_error(backend, executor):
+    cli = executor['cli']
+    driver = connector(backend, cli)
+    check = getattr(driver, 'executor_error', None)
+    return connector_unavailable(driver, cli) or (check(executor) if check else None)
+
+
+def require_executor(backend, executor):
+    reason = executor_error(backend, executor)
+    if reason:
+        raise APIError(409, 'CONFLICT', reason)
 
 
 def live(backend):
@@ -379,7 +407,13 @@ def dispatch(backend, turn, method, *args):
             # Recheck after any delay, under the same lock as lease mutation and connector spawn.
             with turn.lock, backend.store._lock:
                 if turn.writable():
-                    connector(backend, turn.session['cli']).send(turn, *args)
+                    cli = turn.session['cli']
+                    driver = connector(backend, cli)
+                    reason = connector_unavailable(driver, cli)
+                    if reason and driver is not UNCONFIGURED:
+                        turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': cli, 'reason': reason})
+                    else:
+                        driver.send(turn, *args)
                     return
             if not turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False}):
                 turn.finish('failed', {'code': 'NOT_STARTED'})
@@ -445,10 +479,11 @@ def create_session(backend, params, query, body, headers):
         executor, sid, resource = bot['definition']['executors'][0], uuid.uuid4().hex, uuid.uuid4().hex
         spec = {'id': sid, 'bot_id': bot['id'], 'bot_version': bot['version'], 'cli': executor['cli'],
                 'workdir': body['workdir']}
+        require_executor(backend, executor)
         try:
             native = connector(backend, executor['cli']).start(spec, executor)
-        except ConnectorError:
-            raise APIError(409, 'CONFLICT') from None
+        except ConnectorError as exc:
+            raise APIError(409, 'CONFLICT', str(exc)) from None
         store.create_session(sid, bot['id'], executor['cli'], 'human', body['workdir'],
                              bot_version=bot['version'], cli_session_id=native)
         issue_identity(backend, sid, bot)
@@ -472,9 +507,15 @@ def send(backend, params, query, body, headers):
     accepted = {}
 
     def run():
-        if store.get_session(sid)['origin'] == 'event':
+        session = store.get_session(sid)
+        if session['origin'] == 'event':
             raise APIError(403, 'FORBIDDEN')
         require_lease(store, sid, handle, principal)
+        if session['state'] in ('unknown', 'ended'):
+            cli = session['cli']
+            reason = connector_unavailable(connector(backend, cli), cli)
+            if reason:
+                raise APIError(409, 'CONFLICT', reason)
         if content_ref(backend, body['body_ref']['sha256'], principal)['path'] != body['body_ref']['path']:
             raise APIError(400, 'INVALID_REQUEST')
         message = {**body, 'from': principal, 'trust': 'owner', 'hop': 0}
@@ -606,10 +647,14 @@ def resume(backend, params, query, body, headers):
         executors = store.get_bot(old['bot_id'])['definition']['executors']
         executor = next((e for e in executors if e['cli'] == old['cli']), {'cli': old['cli']})
         sid = uuid.uuid4().hex
+        driver = connector(backend, old['cli'])
+        reason = connector_unavailable(driver, old['cli'])
+        if reason:
+            raise APIError(409, 'CONFLICT', reason)
         try:
-            connector(backend, old['cli']).resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
-        except ConnectorError:
-            raise APIError(409, 'CONFLICT') from None
+            driver.resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
+        except ConnectorError as exc:
+            raise APIError(409, 'CONFLICT', str(exc)) from None
         store.create_session(sid, old['bot_id'], old['cli'], 'human', old['workdir'],
                              bot_version=old['bot_version'], cli_session_id=old['cli_session_id'])
         issue_identity(backend, sid, store.get_bot(old['bot_id']))
@@ -657,10 +702,17 @@ def lease_operation(op):
     return handler
 
 
-def connectors_view(backend):
-    return [{'id': cli, 'version': item.version,
-             'capabilities': {**CAPABILITIES, **item.capabilities, 'service_lease_required': True}}
-            for cli, item in sorted(backend.connectors.items())]
+def connectors_view(backend, *, include_reason=False):
+    items = []
+    for cli, driver in sorted(backend.connectors.items()):
+        reason = connector_unavailable(driver, cli)
+        capabilities = {} if reason else driver.capabilities
+        item = {'id': cli, 'version': getattr(driver, 'version', None),
+                'capabilities': {**CAPABILITIES, **capabilities, 'service_lease_required': True}}
+        if reason and include_reason:
+            item['unavailable_reason'] = reason
+        items.append(item)
+    return items
 
 
 def sessions_index(backend, params, query, body, headers):
@@ -722,7 +774,7 @@ OPERATIONS = {
                                              'plugins': [pid for pid in backend.m3.host.connections
                                                          if backend.m3.host.status(pid)['state'] == 'running'],
                                              'tripped': backend.quota.status()['tripped']}),
-    'get_connectors': lambda backend, *_: (200, {'items': connectors_view(backend)}),
+    'get_connectors': lambda backend, *_: (200, {'items': connectors_view(backend, include_reason=True)}),
     'post_v1_content': post_content,
     'get_v1_content_sha256': get_content,
     'post_sessions': create_session,

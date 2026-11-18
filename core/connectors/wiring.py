@@ -1,0 +1,133 @@
+"""Register native stdio drivers behind the normal service's connector interface."""
+from functools import partial
+import os
+from pathlib import Path
+import shutil
+import threading
+import uuid
+
+from core.backend import Connector, ConnectorError as Refused
+from core.backend.sessions import InterruptNotDispatched, record_process
+
+from .acp import ACPConnector
+from .claude import ConnectorError, LeaseGate, Session
+from .codex import CodexConnector, EFFORTS as CODEX_EFFORTS
+from .grok import GrokConnector, GrokLeaseGate
+from .policy import account_home
+from .service import ClaudeCode, missing_executable, workspace_directory
+
+
+def _command(executable, directory):
+    path = os.pathsep.join((os.environ.get('PATH', os.defpath), str(account_home() / directory),
+                           '/opt/homebrew/bin', '/usr/local/bin'))
+    found = shutil.which(executable, path=path)
+    return (os.path.abspath(found),) if found else (executable,)
+
+
+class NativeCLI(Connector):
+    external_isolation = 'none'
+
+    def __init__(self, cli, executable, driver, workspace):
+        self.cli, self.executable, self.driver = cli, executable, driver
+        self.workspace = Path(workspace).resolve()
+        self.capabilities = dict(driver.capabilities)
+        self.sessions = {}
+
+    def unavailable_reason(self):
+        return missing_executable(self.driver.command, self.executable)
+
+    def executor_error(self, executor):
+        model, effort = executor.get('model', ''), executor.get('effort')
+        if not model or model.startswith('-') or any(ch.isspace() for ch in model):
+            return f'{self.cli} requires an explicit model name'
+        if self.cli == 'acp' and (effort not in ('default', 'low') or executor.get('reasoning')):
+            return 'acp does not support reasoning overrides; use effort "default"'
+        if self.cli == 'codex' and effort not in CODEX_EFFORTS:
+            return 'codex requires a supported reasoning effort'
+
+    def _session(self, spec, executor, *, native=None, resource=None, fresh=False):
+        if spec.get('origin') == 'event':
+            raise Refused('external event sessions cannot use this connector')
+        reason = self.unavailable_reason() or self.executor_error(executor)
+        if reason:
+            raise Refused(reason)
+        path = workspace_directory(self.workspace, spec['workdir'])
+        effort = executor['effort']
+        if self.cli == 'acp' or effort == 'default':
+            effort = None
+        return Session(spec['id'], str(path), resource, native, fresh=fresh,
+                       model=executor['model'], effort=effort)
+
+    def start(self, spec, executor):
+        # Grok accepts an explicit fresh id. Publish it only after the CLI confirms it.
+        fresh = self.cli == 'grok'
+        self.sessions[spec['id']] = self._session(
+            spec, executor, native=str(uuid.uuid4()) if fresh else None, fresh=fresh)
+
+    def resume(self, old, new, executor):
+        # The backend consumed human proof and checked the durable stop gate.
+        gate = self.driver.gate
+        resource = gate.status(old['id'])['resource_id']
+        with gate.lock:
+            previous = gate.turns.get(resource)
+            if previous and not (previous.drained.is_set() and previous.stopped):
+                raise Refused('the previous process may still write')
+            session = self._session(new, executor, native=old['cli_session_id'], resource=resource)
+            gate.turns.pop(resource, None)
+            self.sessions.pop(old['id'], None)
+            self.sessions[new['id']] = session
+
+    def send(self, turn, text):
+        if turn.session['origin'] == 'event':
+            return turn.finish('failed', {'code': 'EXTERNAL_ISOLATION_UNAVAILABLE'})
+        session = self.sessions.get(turn.session['id'])
+        if session is None:
+            return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
+        session.env = turn.environment()
+        gate = self.driver.gate
+        with gate.lock:
+            if not turn.writable():
+                return ClaudeCode._never_started(turn)
+            if session.resource_id is None:
+                session.resource_id = gate.status(session.id)['resource_id']
+            try:
+                handle = self.driver.send(session, turn.id, text, lease_id=turn.handle[0],
+                                          generation=turn.handle[1], principal=turn.principal)
+            except ConnectorError as exc:
+                return turn.finish('failed', {'code': exc.code})
+            except ValueError:
+                return turn.finish('failed', {'code': 'INVALID_REQUEST'})
+        record_process(turn.backend, turn.id, handle.process)
+        threading.Thread(target=partial(ClaudeCode._pump, bind_native=True),
+                         args=(turn, handle), daemon=True).start()
+
+    def interrupt(self, turn):
+        session = self.sessions.get(turn.session['id'])
+        with self.driver.gate.lock:
+            current = session.turn if session else None
+            if current is None or current.id != turn.id:
+                turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False})
+                return
+            if current.drained.is_set():
+                raise InterruptNotDispatched('CONFLICT')
+            try:
+                self.driver.interrupt(session, lease_id=turn.handle[0], generation=turn.handle[1],
+                                      principal=turn.principal)
+            except ConnectorError as exc:
+                raise InterruptNotDispatched(exc.code) from exc
+
+
+def production_connectors(store, workspace, claude_command):
+    if list(claude_command) == ['claude']:
+        claude_command = _command('claude', '.local/bin')
+    return {
+        'claude-code': ClaudeCode(store, workspace, command=claude_command,
+                                 allowed_tools=('Bash(anpai:*)',), check_executable=True),
+        'acp': NativeCLI('acp', 'kimi', ACPConnector(LeaseGate(store.lease_status),
+                        command=_command('kimi', '.kimi-code/bin'),
+                        model='kimi-code/kimi-for-coding'), workspace),
+        'codex': NativeCLI('codex', 'codex', CodexConnector(LeaseGate(store.lease_status),
+                          command=_command('codex', '.local/bin')), workspace),
+        'grok': NativeCLI('grok', 'grok', GrokConnector(GrokLeaseGate(store.lease_status),
+                         command=_command('grok', '.grok/bin'), model='grok-4.7'), workspace),
+    }

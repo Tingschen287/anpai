@@ -17,7 +17,7 @@ PYTHONDONTWRITEBYTECODE=1 "$PY312" tests/acceptance/m2/run.py --output tests/acc
 
 未实现的 HTTP 入口失败信息以 `未实现入口:` 开头（HTTP 501 / `NOT_IMPLEMENTED`，或契约里没有该方法时的 404）。E1 还不认识的故障同样以 `未实现入口: 测试故障 …` 失败，不改数据库补洞。
 
-真连接器默认跳过。要复验时打开其中一个：
+18 先通过正常服务运行三家的离线 CLI 夹具，核对原生会话、派工、两轮上下文、工具事件和交回。真实部分默认跳过。真 CLI 复验请将 `ANPAI_M2_CALL_DIR` 指向一个专用的 0700 目录，复跑使用同一个目录。每家最多启动 6 次，单次验收需要 2 次。启用要跑的连接器：
 
 ```sh
 ANPAI_M2_REAL_ACP=1
@@ -25,7 +25,7 @@ ANPAI_M2_REAL_CODEX=1
 ANPAI_M2_REAL_GROK=1
 ```
 
-三个都没开时，18 整条跳过。05、06、13 的自动部分先跑；自动部分过了才跳过真连接器。11、12 记录无界面 fake 部分的结果，真实连接器统一留在 18、窗口交接留在 20 和 OWNER-TRIAL.md，不能据此宣称实测通过。原有七项跳过保持不变，不因接通 11、12 新增跳过。列表里出现某个连接器不算 18 通过。
+三个都没开时，18 在离线断言通过后记录 SKIP。05、06、13 的自动部分先跑；自动部分过了才跳过真连接器。11、12 记录无界面 fake 部分的结果，真实闭环留在 18，窗口交接留在 20 和 OWNER-TRIAL.md。
 
 01 让 fake 主管在自己的会话环境里执行真实 `anpai task` / `anpai run`（标准输入是契约 `TaskInput` / `RunInput` JSON）。03、04 把 owner 规则写在夹具 `workspace/m2/owner-rules.json`（`version`、`rules[]` 的 `id` / `op=disable|prefer|demote` / `target` / `quote`，可选 `since` / `until` 为 YYYY-MM-DD）。派工必须读这份文件。契约里还没有规则字段；产品若用别的入口，改验收去调那个入口，不要改规则含义。
 

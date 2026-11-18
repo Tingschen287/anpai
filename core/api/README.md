@@ -2,7 +2,7 @@
 
 `python3.12 -m core.api --data-dir /path/to/data --port 18761` 启动仅绑定 `127.0.0.1` 的服务。启动输出监听地址；本机令牌在数据目录的 `run/token`，权限 `0600`。同目录的 `run/service.lock` 在所有请求结束前保持独占锁。不要删除锁文件。
 
-启动时依次：取数据目录锁，打开账本，登记本机 owner（`local`，human/mac_signed），注册 Claude 连接器（`claude-code`），跑重启恢复，最后起签名桥并报地址。可选参数：
+启动时取数据目录锁，打开账本，登记本机 owner（`local`，human/mac_signed），注册 `claude-code`、`acp`、`codex`、`grok`，跑重启恢复，最后起签名桥并报地址。可选参数：
 
 | 参数（环境变量） | 用途，默认 |
 |---|---|

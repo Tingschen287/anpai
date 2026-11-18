@@ -34,6 +34,13 @@ class PackagedAppTests(unittest.TestCase):
                     'PYTHONDONTWRITEBYTECODE': '1', 'PYTHONNOUSERSITE': '1',
                     'ANPAI_DATA_DIR': str(self.data), 'ANPAI_API_PORT': str(self.port),
                     'ANPAI_BASE_URL': f'http://127.0.0.1:{self.port}'}
+        bin_dir = self.root / 'bin'
+        bin_dir.mkdir()
+        kimi = bin_dir / 'kimi'
+        kimi.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
+        kimi.chmod(0o700)
+        self.env['PATH'] = str(bin_dir) + ':' + self.env['PATH']
+        self.env['ANPAI_CLAUDE_COMMAND'] = str(bin_dir / 'missing-claude')
         self.processes = []
         self.addCleanup(self.cleanup_processes)
 
@@ -120,8 +127,14 @@ class PackagedAppTests(unittest.TestCase):
         else:
             self.assertIn('--signer-test-anchor adhoc:' + fields['CDHash'], command)
         self.assertEqual(self.request('GET', '/v1/status')[1]['service'], 'anpai')
+        status, listing = self.request('GET', '/v1/connectors')
+        self.assertEqual(status, 200)
+        connectors = {item['id']: item for item in listing['items']}
+        self.assertEqual(set(connectors), {'claude-code', 'acp', 'codex', 'grok'})
+        self.assertIn('unavailable_reason', connectors['claude-code'])
+        self.assertTrue(connectors['acp']['capabilities']['stream_json'])
         bot = {'name': 'package-test', 'avatar': 'P', 'type': 'test', 'mode': 'resident',
-               'executors': [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}], 'studio': 'm1',
+               'executors': [{'cli': 'acp', 'model': 'fixture', 'effort': 'default'}], 'studio': 'm1',
                'brief': 'm1/brief.md', 'listen': {'version': 1, 'rules': []}, 'trust': 'owner'}
         status, saved = self.request('POST', '/v1/bots', bot)
         self.assertEqual(status, 201)
