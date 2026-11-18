@@ -61,6 +61,32 @@ class GateTests(unittest.TestCase):
                 gate.check(now=5000)
 
 
+@unittest.skipUnless(harness.HELPER.is_file(), '先用 run.py --check 准备 AnpaiAX')
+class AXTests(unittest.TestCase):
+    def assert_trusted_reply(self, ax):
+        self.addCleanup(ax.close)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            reply = ax.call('trusted')
+        self.assertIs(reply.get('ok'), True)
+        self.assertIsInstance(reply.get('trusted'), bool)
+        return output.getvalue()
+
+    def test_trusted_with_own_identity(self):
+        ax = harness.AX()
+        output = self.assert_trusted_reply(ax)
+        if not ax.uses_own_identity:
+            self.skipTest('本机没有独立授权的启动接口')
+        self.assertIn('辅助功能授权按这个固定文件检查', output)
+
+    def test_trusted_with_fallback(self):
+        with patch.object(harness.ctypes, 'CDLL', return_value=object()):
+            ax = harness.AX()
+        output = self.assert_trusted_reply(ax)
+        self.assertFalse(ax.uses_own_identity)
+        self.assertIn('按启动它的终端', output)
+
+
 class PreflightTests(unittest.TestCase):
     def test_no_permission_exits_before_service_or_app(self):
         class DeniedAX:

@@ -1,4 +1,7 @@
 """Safety gates and isolated E1 service for the manually invoked UI test."""
+from contextlib import ExitStack
+import ctypes
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -7,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import socket
 import stat
 import subprocess
@@ -51,28 +55,128 @@ def prepare_helper():
     return HELPER
 
 
+def _spawn_check(result, operation):
+    if result:
+        raise OSError(result, f'{operation}: {os.strerror(result)}')
+
+
+def _spawn_ax(path):
+    """Start AnpaiAX with its own macOS responsibility, or return None if unavailable."""
+    if sys.platform != 'darwin':
+        return None
+    lib = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+    disclaim = getattr(lib, 'responsibility_spawnattrs_setdisclaim', None)
+    if disclaim is None:
+        return None
+
+    # Darwin's opaque spawn handles are pointers. The SPI takes the address
+    # of the handle, just like posix_spawnattr_setflags does.
+    disclaim.argtypes = (ctypes.POINTER(ctypes.c_void_p), ctypes.c_bool)
+    attr, actions = ctypes.c_void_p(), ctypes.c_void_p()
+    attr_ref, actions_ref = ctypes.byref(attr), ctypes.byref(actions)
+    with ExitStack() as resources, ExitStack() as streams:
+        _spawn_check(lib.posix_spawnattr_init(attr_ref), 'posix_spawnattr_init')
+        resources.callback(lib.posix_spawnattr_destroy, attr_ref)
+        result = disclaim(attr_ref, True)
+        if result in (errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP):
+            return None
+        _spawn_check(result, 'responsibility_spawnattrs_setdisclaim')
+
+        # Match Popen: close other descriptors and restore Python-ignored signals.
+        flags = ctypes.c_short(0x4000 | 0x0004)  # Darwin CLOEXEC_DEFAULT | SETSIGDEF
+        defaults = ctypes.c_uint32((1 << (signal.SIGPIPE - 1)) | (1 << (signal.SIGXFSZ - 1)))
+        _spawn_check(lib.posix_spawnattr_setflags(attr_ref, flags), 'posix_spawnattr_setflags')
+        _spawn_check(lib.posix_spawnattr_setsigdefault(attr_ref, ctypes.byref(defaults)),
+                     'posix_spawnattr_setsigdefault')
+        _spawn_check(lib.posix_spawn_file_actions_init(actions_ref), 'posix_spawn_file_actions_init')
+        resources.callback(lib.posix_spawn_file_actions_destroy, actions_ref)
+        try:
+            stderr_inherited = os.get_inheritable(2)
+        except OSError as exc:
+            if exc.errno != errno.EBADF:
+                raise
+            stderr_inherited = False
+        if stderr_inherited:
+            _spawn_check(lib.posix_spawn_file_actions_addinherit_np(actions_ref, 2),
+                         'posix_spawn_file_actions_addinherit_np')
+
+        child_in, parent_in = os.pipe()
+        resources.callback(os.close, child_in)
+        stdin = streams.enter_context(os.fdopen(parent_in, 'w', buffering=1))
+        parent_out, child_out = os.pipe()
+        resources.callback(os.close, child_out)
+        stdout = streams.enter_context(os.fdopen(parent_out, 'r', buffering=1))
+        for fd, target in ((child_in, 0), (child_out, 1)):
+            if fd == target:
+                _spawn_check(lib.posix_spawn_file_actions_addinherit_np(actions_ref, fd),
+                             'posix_spawn_file_actions_addinherit_np')
+            else:
+                _spawn_check(lib.posix_spawn_file_actions_adddup2(actions_ref, fd, target),
+                             'posix_spawn_file_actions_adddup2')
+
+        executable = os.fsencode(path)
+        argv = (ctypes.c_char_p * 2)(executable, None)
+        env = [key + b'=' + value for key, value in os.environb.items()]
+        envp = (ctypes.c_char_p * (len(env) + 1))(*env, None)
+        pid = ctypes.c_int()
+        _spawn_check(lib.posix_spawn(ctypes.byref(pid), executable, actions_ref, attr_ref, argv, envp),
+                     'posix_spawn')
+        streams.pop_all()
+        return pid.value, stdin, stdout
+
+
 class AX:
     def __init__(self):
-        self.process = subprocess.Popen([str(HELPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                        text=True, bufsize=1)
+        spawned = _spawn_ax(HELPER)
+        self.uses_own_identity = spawned is not None
+        if self.uses_own_identity:
+            self.pid, self.stdin, self.stdout = spawned
+        else:
+            self.process = subprocess.Popen([str(HELPER)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                            text=True, bufsize=1)
+            self.stdin, self.stdout = self.process.stdin, self.process.stdout
 
     def call(self, command, **args):
-        self.process.stdin.write(json.dumps({'command': command, **args}, ensure_ascii=False) + '\n')
-        self.process.stdin.flush()
-        if not select.select([self.process.stdout], [], [], 8)[0]:
+        self.stdin.write(json.dumps({'command': command, **args}, ensure_ascii=False) + '\n')
+        self.stdin.flush()
+        if not select.select([self.stdout], [], [], 8)[0]:
             raise RuntimeError('辅助功能工具无响应')
-        line = self.process.stdout.readline()
+        line = self.stdout.readline()
         if not line:
             raise RuntimeError('辅助功能工具已退出')
-        return json.loads(line)
+        result = json.loads(line)
+        if command == 'trusted':
+            if self.uses_own_identity:
+                print('辅助功能授权按这个固定文件检查：' + str(HELPER))
+                if not result.get('trusted'):
+                    print('若已启用仍未通过，请确认授权列表里选的是这个路径。')
+            else:
+                print('辅助功能授权已回退，按启动它的终端或启动链上的负责程序检查。')
+                if not result.get('trusted'):
+                    print('若固定文件已启用仍未通过，请给启动它的终端或负责程序授权。')
+        return result
 
     def close(self):
-        self.process.stdin.close()
         try:
-            self.process.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+            self.stdin.close()
+        finally:
+            try:
+                if self.uses_own_identity:
+                    deadline = time.monotonic() + 3
+                    while not os.waitpid(self.pid, os.WNOHANG)[0]:
+                        if time.monotonic() >= deadline:
+                            os.kill(self.pid, signal.SIGKILL)
+                            os.waitpid(self.pid, 0)
+                            break
+                        time.sleep(.02)
+                else:
+                    try:
+                        self.process.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait()
+            finally:
+                self.stdout.close()
 
 
 class Gate:
