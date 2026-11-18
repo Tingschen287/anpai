@@ -5,10 +5,10 @@ import errno
 import fcntl
 import hashlib
 import http.client
-import importlib.util
 import json
 import os
 from pathlib import Path
+import runpy
 import select
 import signal
 import socket
@@ -273,10 +273,23 @@ class Service:
 
     def signing(self):
         path = self.app / 'Contents/Resources/service-launch.py'
-        spec = importlib.util.spec_from_file_location('ui_service_launcher', path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        return module.signing_arguments(self.app)
+        # Loading the file through an import loader writes bytecode into the sealed bundle.
+        launcher = runpy.run_path(str(path))
+        try:
+            return launcher['signing_arguments'](self.app)
+        except subprocess.CalledProcessError as exc:
+            detail = exc.stderr
+            if isinstance(detail, bytes):
+                detail = detail.decode(errors='replace')
+            if '--verify' in exc.cmd:
+                # The launcher uses quiet verification, which omits affected resource paths.
+                verbose = subprocess.run([*exc.cmd[:-1], '--verbose=4', exc.cmd[-1]],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, errors='replace')
+                if verbose.returncode and verbose.stdout.strip():
+                    detail = verbose.stdout
+            detail = (detail or '').strip() or str(exc)
+            raise RuntimeError('无法验证临时包签名：\n' + detail) from exc
 
     def start(self):
         if self.process and self.process.poll() is None:
