@@ -35,6 +35,7 @@ final class EventModel {
     var drafts: [String: String] = [:]
     var draftFailures: Set<String> = []
     var actionsError = false
+    var unreadableActions = 0
     var loading = false
     private var generation = 0
 
@@ -60,13 +61,13 @@ final class EventModel {
     }
     func clear() {
         generation += 1; selectedID = nil; raw = nil; actions = []; drafts = [:]
-        rawError = false; actionsError = false; draftFailures = []; loading = false
+        rawError = false; actionsError = false; unreadableActions = 0; draftFailures = []; loading = false
     }
     func select(_ id: String) {
         guard let event = items.first(where: { $0.id == id }) else { return }
         generation += 1; let current = generation
         selectedID = id; raw = nil; actions = []; drafts = [:]
-        rawError = false; actionsError = false; draftFailures = []; loading = true
+        rawError = false; actionsError = false; unreadableActions = 0; draftFailures = []; loading = true
         Task { await load(event, generation: current) }
     }
     private func content(_ ref: AnpaiAPI.Ref) async throws -> String {
@@ -74,17 +75,17 @@ final class EventModel {
         guard result.body_ref == ref, result.media_type == "text/plain" else { throw APIClientError.invalidResponse }
         return result.text
     }
-    private func history(_ event: AnpaiAPI.Event) async throws -> (actions: [AnpaiAPI.Action], partial: Bool) {
+    private func history(_ event: AnpaiAPI.Event) async throws -> (actions: [AnpaiAPI.Action], failures: Int) {
         let linked = Set((event.links ?? []).compactMap(\.action_id))
         var byID: [String: AnpaiAPI.Action] = [:]
-        var after = 0, partial = false
+        var after = 0, failures = 0
         while true {
             let page = try await client.get(["v1", "action-invocations"],
                 query: ["event_id": event.id, "after": String(after), "limit": "100"], as: AvailablePage<AnpaiAPI.Action>.self)
-            if page.failures > 0 { partial = true }
+            failures += page.failures
             for action in page.values {
                 guard action.event_id == event.id || (action.event_id == nil && linked.contains(action.id)) else {
-                    partial = true
+                    failures += 1
                     continue
                 }
                 byID[action.id] = action
@@ -97,13 +98,13 @@ final class EventModel {
         for id in linked where byID[id] == nil {
             guard let action = try? await client.get(["v1", "actions", id], as: AnpaiAPI.Action.self),
                   action.id == id, action.event_id == nil || action.event_id == event.id else {
-                partial = true
+                failures += 1
                 continue
             }
             byID[id] = action
         }
         let actions = byID.values.sorted { $0.created_at == $1.created_at ? $0.id < $1.id : $0.created_at < $1.created_at }
-        return (actions, partial)
+        return (actions, failures)
     }
     private func load(_ event: AnpaiAPI.Event, generation current: Int) async {
         async let rawResult = Result(catching: { try await content(event.raw_ref) })
@@ -115,7 +116,7 @@ final class EventModel {
         case .failure: actionsError = true
         case .success(let result):
             actions = result.actions
-            actionsError = result.partial
+            unreadableActions = result.failures
             for action in actions where action.effect == "external" && action.shadow && !action.executed {
                 guard let ref = action.output_ref else { continue }
                 let value = try? await content(ref)

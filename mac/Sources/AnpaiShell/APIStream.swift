@@ -6,7 +6,7 @@ public actor APIStream {
     public enum Update: Sendable {
         case snapshot(AnpaiAPI.Snapshot)
         case event(AnpaiAPI.StreamEvent)
-        case skipped(AnpaiAPI.Cursor, sessionID: String?, turnID: String?, unreadableInterruptRejection: Bool = false)
+        case skipped(AnpaiAPI.Cursor, sessionID: String?, turnID: String?)
     }
     public private(set) var cursor: AnpaiAPI.Cursor?
     private let client: APIClient
@@ -18,26 +18,42 @@ public actor APIStream {
     /// side effects. Application failures stop the stream; only transport loss retries.
     public func run(authentication: APIClient.StreamAuthentication = .bearer,
                     retryDelay: Duration = .seconds(1),
+                    onReconnect: @Sendable () -> Void = {},
                     apply: @Sendable (Update, AnpaiAPI.Cursor) throws -> Void) async throws {
         guard !running else { throw APIClientError.streamAlreadyRunning }
         running = true
         defer { running = false }
+        var failedStarts = 0
+        var reconnecting = false
+        var notifiedReconnect = false
         while true {
             try Task.checkCancellation()
             do {
                 if cursor == nil {
                     let snapshot = try await client.streamSnapshot()
                     let next = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
-                    guard !next.epoch.isEmpty, next.seq >= 0 else { throw APIClientError.invalidResponse }
+                    let page = try await client.streamRecords(after: next)
+                    let checkpoints = try page.checkpoints(after: next, verifyingStart: true)
                     try commit(.snapshot(snapshot), next, apply)
+                    try consume(page, checkpoints: checkpoints, apply)
+                    if page.next_after != nil { try await catchUp(apply) }
+                    failedStarts = 0
+                } else {
+                    try await catchUp(apply)
                 }
-                try await catchUp(apply)
                 let socket = try await client.subscribe(after: cursor!, authentication: authentication)
                 defer { socket.close() }
+                if reconnecting && !notifiedReconnect {
+                    onReconnect()
+                    notifiedReconnect = true
+                }
                 try await withTaskCancellationHandler {
                     while true {
                         try Task.checkCancellation()
                         let frame = try await socket.receive()
+                        try Task.checkCancellation()
+                        reconnecting = false
+                        notifiedReconnect = false
                         guard let record = try? JSONDecoder().decode(StreamRecord.self, from: frame),
                               let epoch = record.epoch, let seq = record.seq else {
                             // Only ordered HTTP replay can locate a frame without a checkpoint.
@@ -51,9 +67,16 @@ public actor APIStream {
                 } onCancel: { socket.close() }
             } catch let error as ApplicationFailure {
                 throw error.underlying
+            } catch let error where cursor == nil && !(error is CancellationError) {
+                try Task.checkCancellation()
+                failedStarts += 1
+                guard failedStarts < 3 else { throw APIClientError.unverifiedStreamStart }
+                try await Task.sleep(for: retryDelay * failedStarts)
             } catch APIClientError.remote(status: 410, code: "CURSOR_EXPIRED") {
                 cursor = nil
+                reconnecting = true
             } catch is URLError {
+                reconnecting = true
                 try Task.checkCancellation()
                 try await Task.sleep(for: retryDelay)
             }
@@ -62,6 +85,7 @@ public actor APIStream {
     private struct ApplicationFailure: Error { let underlying: any Error }
     private func commit(_ update: Update, _ next: AnpaiAPI.Cursor,
                         _ apply: @Sendable (Update, AnpaiAPI.Cursor) throws -> Void) throws {
+        try Task.checkCancellation()
         do { try apply(update, next) } catch { throw ApplicationFailure(underlying: error) }
         cursor = next
     }
@@ -75,17 +99,20 @@ public actor APIStream {
         guard http || seq - 1 == cursor!.seq else { throw APIClientError.invalidResponse }
         let next = AnpaiAPI.Cursor(epoch: cursor!.epoch, seq: seq)
         let update = record.event.map(Update.event) ?? .skipped(
-            next, sessionID: record.sessionID, turnID: record.turnID,
-            unreadableInterruptRejection: record.interruptRejection)
+            next, sessionID: record.sessionID, turnID: record.turnID)
         try commit(update, next, apply)
+    }
+    private func consume(_ page: StreamPage, checkpoints: [Int],
+                         _ apply: @Sendable (Update, AnpaiAPI.Cursor) throws -> Void) throws {
+        for (record, seq) in zip(page.items, checkpoints) {
+            try consume(record, seq: seq, http: true, apply)
+        }
     }
     private func catchUp(_ apply: @Sendable (Update, AnpaiAPI.Cursor) throws -> Void) async throws {
         while true {
             let before = cursor!
             let page = try await client.streamRecords(after: before)
-            for (record, seq) in zip(page.items, try page.checkpoints(after: before)) {
-                try consume(record, seq: seq, http: true, apply)
-            }
+            try consume(page, checkpoints: page.checkpoints(after: before), apply)
             guard page.next_after != nil else { return }
         }
     }
@@ -98,9 +125,8 @@ struct StreamRecord: Decodable, Sendable {
     let seq: Int?
     let sessionID: String?
     let turnID: String?
-    let interruptRejection: Bool
 
-    private enum Key: String, CodingKey { case epoch, seq, type, data, session_id, turn_id, id, kind, payload, code }
+    private enum Key: String, CodingKey { case epoch, seq, type, data, session_id, turn_id, id }
     init(from decoder: any Decoder) {
         event = try? AnpaiAPI.StreamEvent(from: decoder)
         let header = try? decoder.container(keyedBy: Key.self)
@@ -113,11 +139,6 @@ struct StreamRecord: Decodable, Sendable {
         let rawSession = try? data?.decode(String.self, forKey: type == "session.state" ? .id : .session_id)
         sessionID = rawSession.flatMap { $0.isEmpty ? nil : $0 }
         turnID = try? data?.decode(String.self, forKey: .turn_id)
-        let kind = try? data?.decode(String.self, forKey: .kind)
-        let payload = try? data?.nestedContainer(keyedBy: Key.self, forKey: .payload)
-        let code = try? payload?.decode(String.self, forKey: .code)
-        interruptRejection = event == nil && epoch != nil && seq != nil
-            && type == "session.turn_event" && kind == "error" && code == "INTERRUPT_NOT_DISPATCHED"
     }
 }
 
@@ -125,7 +146,8 @@ struct StreamPage: Decodable, Sendable {
     let items: [StreamRecord]
     @AnpaiAPI.Null var next_after: Int?
 
-    func checkpoints(after cursor: AnpaiAPI.Cursor) throws -> [Int] {
+    func checkpoints(after cursor: AnpaiAPI.Cursor, verifyingStart: Bool = false) throws -> [Int] {
+        if verifyingStart, let first = items.first, first.seq == nil { throw APIClientError.invalidResponse }
         var last = cursor.seq
         let checkpoints = try items.map { record in
             if let epoch = record.epoch, epoch != cursor.epoch {
@@ -133,8 +155,9 @@ struct StreamPage: Decodable, Sendable {
             }
             guard last < Int.max else { throw APIClientError.invalidResponse }
             let seq = record.seq ?? last + 1
-            // A fresh epoch can start above one. Only an anchored HTTP record can establish that start.
-            guard seq == last + 1 || (last == 0 && record.epoch == cursor.epoch && record.seq != nil) else {
+            // The page checkpoint independently corroborates a sparse start.
+            let anchoredStart = last == 0 && record.epoch == cursor.epoch && next_after != nil
+            guard seq == last + 1 || anchoredStart else {
                 throw APIClientError.invalidResponse
             }
             last = seq
@@ -176,12 +199,16 @@ private struct StreamSnapshot: Decodable, Sendable {
         }
         let decisions = try rows(.decisions, as: AnpaiAPI.Decision.self) ?? []
         let unreadableDecisions = failures
+        let sessions = try rows(.sessions, as: AnpaiAPI.Session.self) ?? []
+        let epoch = try header.decode(String.self, forKey: .epoch)
+        let watermark = try header.decode(Int.self, forKey: .high_watermark)
+        guard !epoch.isEmpty, watermark >= 0 else { throw APIClientError.invalidResponse }
+        let unreadableSessions = failures - unreadableDecisions
         var snapshot = try AnpaiAPI.Snapshot(
-            epoch: header.decode(String.self, forKey: .epoch),
-            high_watermark: header.decode(Int.self, forKey: .high_watermark),
+            epoch: epoch, high_watermark: watermark,
             objects: .init(
                 bots: rows(.bots, as: AnpaiAPI.Bot.self) ?? [],
-                sessions: rows(.sessions, as: AnpaiAPI.Session.self) ?? [],
+                sessions: sessions,
                 tasks: rows(.tasks, as: AnpaiAPI.Task.self) ?? [],
                 decisions: decisions,
                 events: rows(.events, as: AnpaiAPI.Event.self, optional: true)
@@ -189,6 +216,7 @@ private struct StreamSnapshot: Decodable, Sendable {
         )
         snapshot.unreadableRows = failures
         snapshot.unreadableDecisions = unreadableDecisions
+        snapshot.unreadableSessions = unreadableSessions
         value = snapshot
     }
 }
@@ -201,20 +229,5 @@ extension APIClient {
     }
     func streamSnapshot() async throws -> AnpaiAPI.Snapshot {
         try await get(["v1", "snapshot"], as: StreamSnapshot.self).value
-    }
-
-    func retainedStreamStart(through high: AnpaiAPI.Cursor) async throws -> AnpaiAPI.Cursor {
-        // At most 63 HTTP probes for a nonnegative 64-bit watermark, plus normal pagination.
-        var low = 0, upper = high.seq
-        while low < upper {
-            let mid = low + (upper - low) / 2
-            do {
-                _ = try await streamRecords(after: .init(epoch: high.epoch, seq: mid), limit: 1)
-                upper = mid
-            } catch APIClientError.remote(status: 410, code: "CURSOR_EXPIRED") {
-                low = mid + 1
-            }
-        }
-        return .init(epoch: high.epoch, seq: low)
     }
 }

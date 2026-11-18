@@ -287,7 +287,7 @@ struct M3EventTests {
         model.replace([try decode(AnpaiAPI.Event.self, event("e1", links: [["action_id": "a2"]]))])
         model.select("e1")
         for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
-        #expect(model.actionsError && model.actions.map(\.id) == ["a1", "a2", "a3"])
+        #expect(model.unreadableActions == 2 && model.actions.map(\.id) == ["a1", "a2", "a3"])
         #expect(model.raw == "<script>raw</script>")
     }
     @Test @MainActor func lateDetailCannotReplaceNewSelection() async throws {

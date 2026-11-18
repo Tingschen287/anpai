@@ -247,10 +247,10 @@ struct ConversationView: View {
                     .disabled(!model.canSend)
                     .accessibilityIdentifier("conversation-input")
                     .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
-                if model.activeTurn?.state == "running" {
+                if let turn = model.activeTurn, turn.state == "running" {
                     Button { Task { await model.interrupt() } } label: { Image(systemName: "stop.fill") }
                         .help("打断").disabled(model.busy || model.retryInterruptAvailable)
-                        .accessibilityIdentifier("conversation-stop")
+                        .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
                 } else {
                     Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
                         .help("发送").disabled(!model.canSend || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

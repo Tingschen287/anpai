@@ -52,8 +52,8 @@ private actor ReplayTransport: APITransport {
     var connects = 0
     var expired = false
     var sparse = false
-    var incorrectPage = false
-    func startAtFive(invalidPage: Bool = false) { sparse = true; incorrectPage = invalidPage }
+    var brokenStart: String?
+    func startAtFive(broken: String? = nil) { sparse = true; brokenStart = broken }
     let malformedSource: MalformedSource?
     init(malformedSource: MalformedSource? = nil) throws {
         events = try eventFixtures(); self.malformedSource = malformedSource
@@ -75,7 +75,7 @@ private actor ReplayTransport: APITransport {
             let range: Range<Int>
             let next: Int?
             switch (connects, after) {
-            case (0, 0) where sparse: range = 4..<5; next = incorrectPage ? 6 : 5
+            case (0, 0) where sparse: range = 4..<5; next = brokenStart == "last" ? nil : brokenStart == "mismatch" ? 6 : 5
             case (0, 5) where sparse: range = 5..<6; next = nil
             case (0, 0): range = 0..<2; next = 2
             case (0, _): range = 0..<0; next = nil
@@ -87,6 +87,10 @@ private actor ReplayTransport: APITransport {
             }
             let encoded = try JSONEncoder().encode(Array(events[range]))
             var items = try JSONSerialization.jsonObject(with: encoded) as! [[String: Any]]
+            if after == 0, sparse {
+                if brokenStart == "first" { items = [[:], items[0]] }
+                if brokenStart == "last" { items[0]["seq"] = 1_000_000 }
+            }
             if range.contains(1) {
                 if malformedSource == .http { items[1 - range.lowerBound] = malformed(events[1]) }
                 if malformedSource == .httpWithoutCheckpoint { items[1 - range.lowerBound] = [:] }
@@ -121,8 +125,8 @@ private struct SnapshotRowsTransport: APITransport {
         body = try JSONSerialization.data(withJSONObject: ["epoch": "fixture", "high_watermark": 0, "objects": objects])
     }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        #expect(request.url?.path == "/v1/snapshot")
-        return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        let data = request.url?.path == "/v1/snapshot" ? body : Data(#"{"items":[],"next_after":null}"#.utf8)
+        return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw Stop() }
 }
@@ -211,7 +215,7 @@ struct APIClientTests {
         do {
             try await stream.run(retryDelay: .zero) { update, cursor in
                 if case .event = update { applied.add(cursor.seq) }
-                if case .skipped(let checkpoint, _, _, _) = update {
+                if case .skipped(let checkpoint, _, _) = update {
                     #expect(checkpoint == cursor)
                     skipped.add(cursor.seq)
                 }
@@ -238,26 +242,26 @@ struct APIClientTests {
         }
         #expect(applied.all == [0, 5, 6, 7])
     }
-    @Test func sparseStartStillVerifiesPageCheckpointBeforeApplying() async throws {
+    @Test(arguments: ["first", "last", "mismatch"])
+    func unverifiedEpochStartRetriesSnapshotsWithoutCommitting(_ damage: String) async throws {
         let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
         let transport = try ReplayTransport()
-        await transport.startAtFive(invalidPage: true)
+        await transport.startAtFive(broken: damage)
         let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
         let stream = APIStream(client: client)
         let applied = Applied()
-        await #expect(throws: APIClientError.invalidResponse) {
-            try await stream.run { _, cursor in applied.add(cursor.seq) }
+        await #expect(throws: APIClientError.unverifiedStreamStart) {
+            try await stream.run(retryDelay: .zero) { _, cursor in
+                applied.add(cursor.seq)
+                if cursor.seq > 6 { throw Stop() }
+            }
         }
-        #expect(applied.all == [0])
+        #expect(applied.all.isEmpty)
+        #expect(await stream.cursor == nil)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 3)
+        #expect(await transport.connects == 0)
     }
 
-    @Test func unreadableRejectionRequiresMatchingEventHeader() throws {
-        let data = Data(#"{"epoch":"e","seq":2,"type":"session.turn_event","data":{"session_id":"s1","turn_id":"t1","kind":"error","payload":{"code":"INTERRUPT_NOT_DISPATCHED"}}}"#.utf8)
-        let record = try JSONDecoder().decode(StreamRecord.self, from: data)
-        #expect(record.event == nil && record.interruptRejection && record.sessionID == "s1" && record.turnID == "t1")
-        let unrelated = Data(String(decoding: data, as: UTF8.self).replacingOccurrences(of: "session.turn_event", with: "session.output").utf8)
-        #expect(try !JSONDecoder().decode(StreamRecord.self, from: unrelated).interruptRejection)
-    }
     @Test func liveSnapshotKeepsGoodRowsInEveryCollection() async throws {
         let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
         let transport = try SnapshotRowsTransport()
@@ -271,7 +275,7 @@ struct APIClientTests {
                     #expect(snapshot.objects.decisions.count == 1)
                     #expect(snapshot.objects.tasks.count == 1)
                     #expect(snapshot.objects.events?.count == 1)
-                    #expect(snapshot.unreadableRows == 5 && snapshot.unreadableDecisions == 1)
+                    #expect(snapshot.unreadableRows == 5 && snapshot.unreadableDecisions == 1 && snapshot.unreadableSessions == 1)
                 } else { Issue.record("expected the initial snapshot") }
                 throw Stop()
             }

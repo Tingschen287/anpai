@@ -56,7 +56,6 @@ final class ConversationModel {
         var baseline: AnpaiAPI.Cursor?
         var mayHaveBeenDispatched = false
         var ambiguousRetry = false
-        var dispatch: UUID?
         var turnKey: TurnKey { .init(sessionID: sessionID, turnID: turnID) }
     }
     private struct InterruptFailure { let reason: String? }
@@ -64,7 +63,8 @@ final class ConversationModel {
     let work: WorkModel
     let events: EventModel
     private let proof: any HumanProofProviding
-    private let mailbox = StreamMailbox()
+    private var streamMailbox: StreamMailbox?
+    private var connectionGeneration = 0
     private struct HeldLease {
         var handle: AnpaiAPI.LeaseHandle
         var expires: Date
@@ -114,10 +114,11 @@ final class ConversationModel {
     private var replayedSessions: Set<String> = []
     private var seenStreamGaps: Set<String> = []
     private var calibrationPending: [String?: AnpaiAPI.Cursor] = [:]
+    private var decisionCalibrationPending: AnpaiAPI.Cursor?
     private var calibrationTask: Task<Void, Never>?
+    private var sessionSnapshotCursor: AnpaiAPI.Cursor?
     private var decisionSnapshotCursor: AnpaiAPI.Cursor?
     private var streamDecisionCursors: [String: AnpaiAPI.Cursor] = [:]
-    private var unreadableInterrupts: [TurnKey: (cursor: AnpaiAPI.Cursor, dispatch: UUID)] = [:]
     var unreadableSnapshotRows = 0
     var unreadableMessages = 0
     private var streamGaps: [StreamGap] = []
@@ -190,17 +191,38 @@ final class ConversationModel {
         return ConversationModel(client: client, proof: HumanProofBridge(socketPath: runtime + "/human-proof.sock"))
     }
     func run() async {
-        let client = client, mailbox = mailbox
+        let client = client, mailbox = StreamMailbox()
+        streamMailbox = mailbox
+        scheduleCalibration()
         let streamTask = Task {
             let stream = APIStream(client: client)
             while !Task.isCancelled {
+                let generation = connectionGeneration
                 do {
-                    try await stream.run { [weak self] update, _ in
+                    try await stream.run(onReconnect: { [weak self] in
+                        Task { @MainActor [weak self] in
+                            guard self?.streamMailbox === mailbox else { return }
+                            self?.scheduleCalibration(restart: true)
+                        }
+                    }) { [weak self] update, _ in
                         mailbox.put(update)
-                        Task { @MainActor [weak self] in self?.drain() }
+                        Task { @MainActor [weak self] in
+                            guard self?.streamMailbox === mailbox else { return }
+                            for update in mailbox.take() { self?.apply(update) }
+                        }
                     }
                 } catch is CancellationError { return }
-                catch { message = "实时连接失败"; try? await Task.sleep(for: .seconds(3)) }
+                catch APIClientError.unverifiedStreamStart {
+                    guard !Task.isCancelled else { return }
+                    message = "实时连接失败"
+                    while !Task.isCancelled, connectionGeneration == generation {
+                        try? await Task.sleep(for: .seconds(1))
+                    }
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    message = "实时连接失败"
+                    try? await Task.sleep(for: .seconds(3))
+                }
             }
         }
         let leaseTask = Task {
@@ -209,41 +231,55 @@ final class ConversationModel {
                 try? await Task.sleep(for: .seconds(1))
             }
         }
-        defer { streamTask.cancel(); leaseTask.cancel(); calibrationTask?.cancel() }
+        defer {
+            streamTask.cancel(); leaseTask.cancel()
+            if streamMailbox === mailbox {
+                streamMailbox = nil
+                cancelCalibration()
+            }
+        }
         while !Task.isCancelled {
-            do { _ = try await client.status(); connection = "已连接" }
-            catch { connection = "服务不可用" }
+            do {
+                _ = try await client.status()
+                guard !Task.isCancelled else { return }
+                if connection == "服务不可用" {
+                    connectionGeneration += 1
+                    scheduleCalibration(restart: true)
+                }
+                connection = "已连接"
+            } catch { if !Task.isCancelled { connection = "服务不可用" } }
             try? await Task.sleep(for: .seconds(5))
         }
     }
-    private func drain() { for update in mailbox.take() { apply(update) } }
     func apply(_ update: APIStream.Update) {
         switch update {
         case .snapshot(let snapshot):
-            if replayCursor?.epoch != snapshot.epoch {
+            let cursor = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
+            let previousEpoch = replayCursor?.epoch ?? sessionSnapshotCursor?.epoch ?? decisionSnapshotCursor?.epoch
+            if previousEpoch != snapshot.epoch {
                 for i in turns.indices { turns[i].tools = []; turns[i].toolEvents = [:] }
                 streamGaps.removeAll()
                 seenStreamGaps.removeAll()
-                streamSessionCursors.removeAll()
+                sessions.removeAll(); streamSessionCursors.removeAll(); sessionSnapshotCursor = nil
+                decisions.removeAll(); streamDecisionCursors.removeAll(); decisionSnapshotCursor = nil
                 calibrationPending = calibrationPending.filter { $0.value.epoch == snapshot.epoch }
-                unreadableInterrupts = unreadableInterrupts.filter { $0.value.cursor.epoch == snapshot.epoch }
+                if decisionCalibrationPending?.epoch != snapshot.epoch { decisionCalibrationPending = nil }
+                cancelCalibration()
             }
             replayedSessions.removeAll()
-            replayCursor = .init(epoch: snapshot.epoch, seq: snapshot.high_watermark)
+            replayCursor = cursor
             bots = snapshot.objects.bots
             work.tasks = snapshot.objects.tasks
             work.bots = bots
-            sessions = snapshot.objects.sessions
-            decisions = snapshot.objects.decisions
-            decisionSnapshotCursor = replayCursor
-            streamDecisionCursors.removeAll()
-            unreadableSnapshotRows = snapshot.unreadableRows
+            mergeConversationSnapshot(snapshot, cursor: cursor)
             events.replace(snapshot.objects.events ?? [])
+            if message == "实时连接失败" { message = nil }
             if !bots.contains(where: { $0.id == selectedBotID }) { selectedBotID = bots.first?.id }
             if !sessions.contains(where: { $0.id == selectedSessionID && $0.bot_id == selectedBotID }) {
                 selectBot(selectedBotID)
             } else if let id = selectedSessionID { Task { await loadHistory(id) } }
-        case .skipped(let cursor, let sessionID, let turnID, let unreadableInterruptRejection):
+            scheduleCalibration()
+        case .skipped(let cursor, let sessionID, let turnID):
             let gapID = cursor.epoch + ":" + String(cursor.seq)
             guard seenStreamGaps.insert(gapID).inserted else { return }
             if let id = sessionID ?? selectedSessionID {
@@ -252,22 +288,15 @@ final class ConversationModel {
                     ? conversationRows.last?.id : nil
                 streamGaps.append(.init(cursor: cursor, sessionID: id, turnID: turnID, anchor: anchor))
             }
-            if unreadableInterruptRejection, let sessionID, let turnID {
-                let key = TurnKey(sessionID: sessionID, turnID: turnID)
-                if let pending = pendingInterrupts[key] ?? acceptedInterrupts[key],
-                   let dispatch = pending.dispatch, let baseline = pending.baseline,
-                   !pending.ambiguousRetry, baseline.epoch == cursor.epoch, baseline.seq < cursor.seq {
-                    unreadableInterrupts[key] = (cursor, dispatch)
-                }
-            }
-            if !covers(calibrationPending[sessionID], cursor) { calibrationPending[sessionID] = cursor }
-            if calibrationTask == nil { calibrationTask = Task { await reconcileConversations() } }
+            if !Self.covers(calibrationPending[sessionID], cursor) { calibrationPending[sessionID] = cursor }
+            if !Self.covers(decisionCalibrationPending, cursor) { decisionCalibrationPending = cursor }
+            scheduleCalibration()
         case .event(let stream):
             switch stream.payload {
             case .session(let session):
-                let checkpoint = streamSessionCursors[session.id]
-                if checkpoint?.epoch != stream.epoch || (checkpoint?.seq ?? 0) < stream.seq {
-                    streamSessionCursors[session.id] = .init(epoch: stream.epoch, seq: stream.seq)
+                let cursor = AnpaiAPI.Cursor(epoch: stream.epoch, seq: stream.seq)
+                if !Self.covers(sessionSnapshotCursor, cursor), !Self.covers(streamSessionCursors[session.id], cursor) {
+                    streamSessionCursors[session.id] = cursor
                     upsert(session)
                 }
                 if session.state == "unknown" { leases[session.id]?.uncertain = true }
@@ -292,7 +321,7 @@ final class ConversationModel {
             case .event(let event): events.update(event)
             case .decisionCreated(let decision), .decisionAnswered(let decision):
                 let cursor = AnpaiAPI.Cursor(epoch: stream.epoch, seq: stream.seq)
-                if !covers(decisionSnapshotCursor, cursor), !covers(streamDecisionCursors[decision.id], cursor) {
+                if !Self.covers(decisionSnapshotCursor, cursor), !Self.covers(streamDecisionCursors[decision.id], cursor) {
                     streamDecisionCursors[decision.id] = cursor
                     upsert(decision); events.decisionChanged(decision)
                 }
@@ -300,93 +329,98 @@ final class ConversationModel {
             }
         }
     }
-    private func covers(_ newer: AnpaiAPI.Cursor?, _ older: AnpaiAPI.Cursor) -> Bool {
+    private static func covers(_ newer: AnpaiAPI.Cursor?, _ older: AnpaiAPI.Cursor) -> Bool {
         newer?.epoch == older.epoch && (newer?.seq ?? -1) >= older.seq
     }
+    private func cancelCalibration() {
+        calibrationTask?.cancel()
+        calibrationTask = nil
+    }
+    private func scheduleCalibration(restart: Bool = false) {
+        if restart { cancelCalibration() }
+        guard calibrationTask == nil, !calibrationPending.isEmpty || decisionCalibrationPending != nil else { return }
+        calibrationTask = Task { await reconcileConversations() }
+    }
     private func reconcileConversations() async {
-        defer { calibrationTask = nil }
-        var delay = 250
-        while !Task.isCancelled, let epoch = calibrationPending.values.first?.epoch {
+        defer { if !Task.isCancelled { calibrationTask = nil } }
+        var delay = Duration.seconds(4)
+        while !Task.isCancelled, let epoch = (calibrationPending.values.first ?? decisionCalibrationPending)?.epoch {
             do {
                 let snapshot = try await client.streamSnapshot()
+                try Task.checkCancellation()
                 let cursor = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
-                guard cursor.epoch == epoch, replayCursor.map({ covers(cursor, $0) }) ?? true else {
+                let applied = [replayCursor, sessionSnapshotCursor, decisionSnapshotCursor].compactMap { $0 }
+                guard cursor.epoch == epoch, applied.allSatisfy({ Self.covers(cursor, $0) }) else {
                     throw APIClientError.invalidResponse
                 }
-                // Requests arriving while the read was in flight can share this snapshot.
-                let covered = calibrationPending.filter { covers(cursor, $0.value) }
-                guard !covered.isEmpty else { throw APIClientError.invalidResponse }
-                let all = covered.keys.contains(nil)
-                for session in snapshot.objects.sessions where all || covered.keys.contains(session.id) {
-                    guard !covers(streamSessionCursors[session.id], cursor) else { continue }
-                    streamSessionCursors[session.id] = cursor
-                    upsert(session)
+                let covered = calibrationPending.filter { Self.covers(cursor, $0.value) }
+                let decisionCovered = decisionCalibrationPending.map { Self.covers(cursor, $0) } ?? false
+                guard !covered.isEmpty || decisionCovered else { throw APIClientError.invalidResponse }
+                let previousDecisions = decisions
+                mergeConversationSnapshot(snapshot, cursor: cursor)
+                for decision in decisions where !previousDecisions.contains(decision) {
+                    events.decisionChanged(decision)
                 }
-                reconcileDecisions(snapshot, cursor: cursor)
-                for turn in turns where all || covered.keys.contains(turn.sessionID) {
-                    let key = TurnKey(sessionID: turn.sessionID, turnID: turn.id)
-                    let broken = unreadableInterrupts[key].flatMap { covers(cursor, $0.cursor) ? $0.dispatch : nil }
-                    if let broken, let pending = pendingInterrupts[key] ?? acceptedInterrupts[key],
-                       pending.dispatch == broken, interruptInFlight.contains(pending.key) {
-                        throw APIClientError.invalidResponse
+                let damagedDecisions = decisionCovered && snapshot.unreadableDecisions > 0
+                if decisionCovered && !damagedDecisions { decisionCalibrationPending = nil }
+                let damagedSessions = !covered.isEmpty && snapshot.unreadableSessions > 0
+                if !covered.isEmpty && !damagedSessions {
+                    let all = covered.keys.contains(nil)
+                    for turn in turns where turn.state == "running" && (all || covered.keys.contains(turn.sessionID)) {
+                        let status = try await client.get(["v1", "sessions", turn.sessionID, "turns", turn.id],
+                                                          as: AnpaiAPI.SessionTurn.self)
+                        try Task.checkCancellation()
+                        guard status.id == turn.id, status.session_id == turn.sessionID,
+                              replayCursor.map({ Self.covers(cursor, $0) }) ?? true else {
+                            throw APIClientError.invalidResponse
+                        }
+                        if turns.first(where: { $0.id == turn.id && $0.sessionID == turn.sessionID })?.state == "running" {
+                            applyTurnState(session: turn.sessionID, turn: turn.id, state: status.state)
+                        }
                     }
-                    guard turn.state == "running" || (turn.state == "cancel_pending" && broken != nil) else { continue }
-                    let status = try await client.get(["v1", "sessions", key.sessionID, "turns", key.turnID],
-                                                      as: AnpaiAPI.SessionTurn.self)
-                    try Task.checkCancellation()
-                    guard calibrationPending.values.contains(where: { $0.epoch == epoch }),
-                          replayCursor.map({ covers(cursor, $0) }) ?? true else { throw APIClientError.invalidResponse }
-                    guard status.id == key.turnID, status.session_id == key.sessionID else {
-                        throw APIClientError.invalidResponse
+                    if let selected = selectedSessionID,
+                       all || ([selected] + conversationSessions(selected).map(\.id)).contains(where: { covered.keys.contains($0) }) {
+                        let loaded = await loadHistory(selected)
+                        try Task.checkCancellation()
+                        if !loaded, selected == selectedSessionID { throw APIClientError.invalidResponse }
                     }
-                    if let broken {
-                        reconcileUnreadableInterrupt(key, dispatch: broken, state: status.state)
-                    } else if turns.first(where: { $0.id == key.turnID && $0.sessionID == key.sessionID })?.state == "running" {
-                        applyTurnState(session: key.sessionID, turn: key.turnID, state: status.state)
+                    for (id, gap) in covered where calibrationPending[id] == gap {
+                        calibrationPending.removeValue(forKey: id)
                     }
                 }
-                unreadableInterrupts = unreadableInterrupts.filter { !covers(cursor, $0.value.cursor) }
-                if let selected = selectedSessionID,
-                   all || ([selected] + conversationSessions(selected).map(\.id)).contains(where: { covered.keys.contains($0) }) {
-                    let loaded = await loadHistory(selected)
-                    if !loaded, selected == selectedSessionID { throw APIClientError.invalidResponse }
-                }
-                for (id, gap) in covered where calibrationPending[id] == gap {
-                    calibrationPending.removeValue(forKey: id)
-                }
-                delay = 250
+                if damagedDecisions || damagedSessions { throw APIClientError.invalidResponse }
+                delay = .seconds(4)
             } catch {
-                if calibrationPending.values.contains(where: { $0.epoch == epoch }) {
-                    try? await Task.sleep(for: .milliseconds(delay))
-                    delay = min(delay * 2, 4000)
-                }
+                guard !Task.isCancelled else { return }
+                try? await Task.sleep(for: delay)
+                delay = min(delay * 2, .seconds(60))
             }
         }
     }
-    private func reconcileDecisions(_ snapshot: AnpaiAPI.Snapshot, cursor: AnpaiAPI.Cursor) {
-        guard !covers(decisionSnapshotCursor, cursor) else { return }
-        let incoming = Set(snapshot.objects.decisions.map(\.id))
-        if snapshot.unreadableDecisions == 0 {
-            decisions.removeAll { !incoming.contains($0.id) && !covers(streamDecisionCursors[$0.id], cursor) }
-        }
-        for decision in snapshot.objects.decisions where !covers(streamDecisionCursors[decision.id], cursor) {
-            if decisions.first(where: { $0.id == decision.id }) != decision {
-                upsert(decision); events.decisionChanged(decision)
-            }
-        }
-        decisionSnapshotCursor = cursor
+    private func mergeConversationSnapshot(_ snapshot: AnpaiAPI.Snapshot, cursor: AnpaiAPI.Cursor) {
+        Self.mergeRows(snapshot.objects.sessions, into: &sessions, id: \.id, complete: snapshot.unreadableSessions == 0,
+                       at: cursor, watermark: &sessionSnapshotCursor, rows: &streamSessionCursors)
+        Self.mergeRows(snapshot.objects.decisions, into: &decisions, id: \.id, complete: snapshot.unreadableDecisions == 0,
+                       at: cursor, watermark: &decisionSnapshotCursor, rows: &streamDecisionCursors)
+        unreadableSnapshotRows = snapshot.unreadableRows
     }
-    private func reconcileUnreadableInterrupt(_ key: TurnKey, dispatch: UUID, state: String) {
-        guard let pending = pendingInterrupts[key] ?? acceptedInterrupts[key],
-              pending.dispatch == dispatch, !pending.ambiguousRetry, !interruptInFlight.contains(pending.key),
-              turns.first(where: { $0.id == key.turnID && $0.sessionID == key.sessionID })?.state == "cancel_pending" else { return }
-        if state == "running" {
-            restoreRunning(pending)
-            forgetInterrupt(pending)
-            if interruptMessages[key] != nil { setInterruptMessage(pending, nil) }
-        } else {
-            applyTurnState(session: key.sessionID, turn: key.turnID, state: state)
+    private static func mergeRows<Row>(_ incoming: [Row], into values: inout [Row], id: KeyPath<Row, String>,
+                                       complete: Bool, at cursor: AnpaiAPI.Cursor, watermark: inout AnpaiAPI.Cursor?,
+                                       rows: inout [String: AnpaiAPI.Cursor]) {
+        if let watermark, !covers(cursor, watermark) { return }
+        if complete {
+            let ids = Set(incoming.map { $0[keyPath: id] })
+            values.removeAll { !ids.contains($0[keyPath: id]) && !covers(rows[$0[keyPath: id]], cursor) }
         }
+        for row in incoming {
+            let key = row[keyPath: id]
+            guard !covers(rows[key], cursor) else { continue }
+            if let index = values.firstIndex(where: { $0[keyPath: id] == key }) {
+                values[index] = row
+            } else { values.append(row) }
+            rows[key] = cursor
+        }
+        watermark = cursor
     }
     private func turnIndex(_ id: String, sessionID: String) -> Int {
         if let i = turns.firstIndex(where: { $0.id == id && $0.sessionID == sessionID }) { return i }
@@ -413,15 +447,8 @@ final class ConversationModel {
         defer { if !complete { replayedSessions.remove(key) } }
         do {
             var cursor = AnpaiAPI.Cursor(epoch: high.epoch, seq: 0)
-            var searched = false
             while cursor.seq < high.seq {
-                let page: StreamPage
-                do { page = try await client.streamRecords(after: cursor, limit: 100) }
-                catch APIClientError.remote(status: 410, code: "CURSOR_EXPIRED") where !searched {
-                    cursor = try await client.retainedStreamStart(through: high)
-                    searched = true
-                    continue
-                }
+                let page = try await client.streamRecords(after: cursor, limit: 100)
                 guard !Task.isCancelled, selectedSessionID == session,
                       replayCursor == nil || replayCursor == high else { return }
                 let sessionIDs = Set([session] + conversationSessions(session).map(\.id))
@@ -439,6 +466,9 @@ final class ConversationModel {
                 guard let next = page.next_after else { break }
                 cursor.seq = next
             }
+            complete = true
+        } catch APIClientError.remote(status: 410, code: "CURSOR_EXPIRED") {
+            // The service supplies no replay start in a 410. Durable history is already loaded.
             complete = true
         } catch { /* A later history refresh can retry. */ }
     }
@@ -733,7 +763,7 @@ final class ConversationModel {
         }
         if pending.baseline == nil {
             do {
-                let snapshot = try await client.snapshot()
+                let snapshot = try await client.streamSnapshot()
                 guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
                 pending.baseline = .init(epoch: snapshot.epoch, seq: snapshot.high_watermark)
                 pendingInterrupts[pending.turnKey] = pending
@@ -757,7 +787,6 @@ final class ConversationModel {
         let previouslyUncertain = pending.mayHaveBeenDispatched
         pending.ambiguousRetry = pending.ambiguousRetry || previouslyUncertain
         pending.mayHaveBeenDispatched = true
-        pending.dispatch = UUID()
         pendingInterrupts[pending.turnKey] = pending
         applyTurnState(session: pending.sessionID, turn: pending.turnID, state: "cancel_pending")
         interruptInFlight.insert(pending.key)

@@ -44,7 +44,7 @@ ANPAI_LIANG_PATH=/path/to/liang-pin ~/.local/bin/python3.12 tests/ui/run.py --mi
 
 每个步骤都准备自己的前置条件。冒充答复步骤独立建立一条待答复决定。签名答复和续接都先按标识或精确标题定位提交后出现的弹层，再在该弹层里找确认按钮。恢复只使用已知弹层的取消或关闭控件，原生确认框使用其 AX 取消按钮引用。找不到控件时留现场。
 
-打断前，脚本用服务记录核对本轮会话和活动回合，并要求当前窗口的打断按钮提供 `conversation-stop-<session id>-<turn id>`。当前产品只提供固定的 `conversation-stop`，因此打断和需要确认活动回合的重启步骤会在核对时报告失败。流式 fake 会自行结束，后续独立步骤可等输入恢复后继续。
+打断前，脚本用服务记录核对本轮会话和活动回合，并要求当前窗口的打断按钮提供 `conversation-stop-<session id>-<turn id>`。标识不匹配时，打断和需要确认活动回合的重启步骤会停止。
 
 ## 无界面检查
 
@@ -67,7 +67,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | `lead-main`、`lead-<id>`、`decisions` | 主管／bot 列表和要你定 |
 | `shell-snapshot-failures` | 快照条目读取失败数 |
 | `conversation-resume`、`conversation-confirm-resume`、`conversation-start` | 续接、确认续接和启动会话 |
-| `conversation-input`、`conversation-stop`、`conversation-send` | 输入、打断和发送 |
+| `conversation-input`、`conversation-stop-<session id>-<turn id>`、`conversation-send` | 输入、打断和发送 |
 | `conversation-retry-body-<id>`、`conversation-stream-gap-<seq>` | 重试单条正文、实时更新缺失标记（`<seq>` 为事件序号） |
 | `conversation-history-failures` | 消息元数据读取失败数 |
 | `decision-<id>-option-<n>`、`decision-<id>-submit`、`decision-confirm` | 选项、提交和确认答复 |

@@ -44,6 +44,8 @@ private actor M2Transport: APITransport {
             let message: [String: Any] = ["mid": "m1", "thread": "t1", "to": "b1", "kind": "handoff", "body_ref": reference,
                                            "from": "b1", "trust": "owner", "hop": 0]
             value = ["items": [["seq": 1, "session_id": "s1", "created_at": "2026-11-10T10:31:00Z", "turn_id": "r1", "message": message]], "next_after": NSNull()]
+        } else if path == "/v1/sessions/s1/turns/r1" {
+            value = ["id": "r1", "session_id": "s1", "state": "succeeded", "started_at": "2026-11-10T10:31:00Z"]
         } else if path == "/v1/stream/events" {
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "after" })?.value
             if retainedOnly {
@@ -72,7 +74,11 @@ private actor M2Transport: APITransport {
                 : ["tool_use_id": "tool", "content": "完成", "is_error": false]
             let event: [String: Any] = ["version": 1, "epoch": "e", "seq": isCall ? 1 : 2, "type": "session.turn_event",
                 "data": ["session_id": "s1", "turn_id": "old", "kind": isCall ? "tool_call" : "tool_result", "late": false, "payload": payload]]
-            value = ["items": [event], "next_after": isCall ? 1 : NSNull()] as [String: Any]
+            let output: [String: Any] = ["version": 1, "epoch": "e", "seq": 3, "type": "session.output",
+                "data": ["session_id": "s1", "turn_id": "old", "offset": 0, "chunk": "保留", "late": false]]
+            let later: [String: Any] = ["version": 1, "epoch": "e", "seq": 4, "type": "session.output",
+                "data": ["session_id": "s1", "turn_id": "old", "offset": 6, "chunk": "实时", "late": false]]
+            value = ["items": isCall ? [event] : [event, output, later], "next_after": isCall ? 1 : NSNull()] as [String: Any]
         } else if path.hasPrefix("/v1/content/") {
             value = ["body_ref": reference, "text": "验收内容", "media_type": "text/plain"]
         } else { throw URLError(.badServerResponse) }
@@ -177,7 +183,7 @@ private func client() throws -> (APIClient, M2Transport, URL) {
         #expect(model.tasks.map(\.id) == ["t1"] && model.unreadableTasks == 1)
     }
 
-    @Test func expiredCursorRestoresRetainedOutputAndToolsOnlyThroughSnapshot() async throws {
+    @Test func expiredHistoryDoesNotSearchForRetainedTools() async throws {
         let (client, transport, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
         await transport.pruneStream()
         struct Proof: HumanProofProviding {
@@ -186,14 +192,13 @@ private func client() throws -> (APIClient, M2Transport, URL) {
         }
         let model = ConversationModel(client: client, proof: Proof())
         model.selectedSessionID = "s1"
-        model.history = [.init(id: "m1", text: "先", outgoing: true, turnID: "old")]
+        #expect(await model.loadHistory("s1"))
         let cursor = AnpaiAPI.Cursor(epoch: "e", seq: 6)
         await model.restoreTools("s1", cursor: cursor)
         await model.restoreTools("s1", cursor: cursor)
-        #expect(model.turns.first?.text == "保留")
-        #expect(model.turns.first?.tools.count == 1 && model.turns.first?.tools.first?.outcome == "完成")
-        #expect(model.activeTurn == nil)
-        #expect(await transport.requests.count <= 1 + Int.bitWidth)
+        #expect(model.history.map(\.text) == ["验收内容"])
+        #expect(model.turns.map(\.state) == ["succeeded"] && model.turns.first?.tools.isEmpty == true)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/stream/events" }.count == 1)
     }
 
     @Test func reopeningRestoresRetainedToolsWithoutRepeatingThem() async throws {
@@ -206,12 +211,12 @@ private func client() throws -> (APIClient, M2Transport, URL) {
         model.selectedSessionID = "s1"
         model.history = [.init(id: "m1", text: "先", outgoing: true, turnID: "old"),
                          .init(id: "m2", text: "后", outgoing: true, turnID: "new")]
-        let cursor = AnpaiAPI.Cursor(epoch: "e", seq: 2)
+        let cursor = AnpaiAPI.Cursor(epoch: "e", seq: 3)
         await model.restoreTools("s1", cursor: cursor)
         await model.restoreTools("s1", cursor: cursor)
         #expect(model.timeline.map(\.id) == ["message-m1", "turn-old", "message-m2"])
         #expect(model.turns.first?.tools.count == 1 && model.turns.first?.tools.first?.outcome == "完成")
-        #expect(model.activeTurn == nil)
+        #expect(model.turns.first?.text == "保留" && model.activeTurn == nil)
     }
     @Test func labelsAndLinksAreHumanReadableAndOnlyBareHTTPS() {
         var calendar = Calendar(identifier: .gregorian); calendar.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
