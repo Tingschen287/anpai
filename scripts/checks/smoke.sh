@@ -65,7 +65,7 @@ echo "== /v1/status =="
 "$PY" "$ROOT/scripts/checks/status_probe.py"
 
 if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
-  echo "SKIP swift: GitHub Actions 不跑 swift build"
+  echo "SKIP swift: GitHub Actions 不跑 Swift 构建与测试"
 else
   echo "== swift build =="
   # mac/scripts/check-liang.sh 钉住量仓提交。显式 ANPAI_LIANG_PATH 原样使用。
@@ -107,7 +107,34 @@ else
   echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
   (
     cd "$ROOT/mac"
-    swift build --disable-automatic-resolution --disable-keychain --disable-netrc
+    frameworks=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
+    swift build --disable-automatic-resolution --build-tests --disable-keychain --disable-netrc \
+      -Xswiftc -F -Xswiftc "$frameworks" \
+      -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
+      -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
+
+    # Explicit allowlist: never execute InteractionTests, even if window tests are enabled outside smoke.
+    suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
+      M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
+      QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests)
+    suite_pattern="$(IFS='|'; echo "${suites[*]}")"
+    swift_log="$(mktemp)"
+    trap 'rm -f "$swift_log"' EXIT
+    swift_started=$SECONDS
+    echo "== swift test (无窗口测试类) =="
+    env -u ANPAI_WINDOW_TESTS ANPAI_CONTRACT_PYTHON="$PY" \
+      swift test --skip-build --disable-xctest --disable-automatic-resolution --disable-keychain --disable-netrc \
+      --disable-prefetching --filter "AnpaiShellTests\.(${suite_pattern})/" \
+      -Xswiftc -F -Xswiftc "$frameworks" \
+      -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
+      -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks" 2>&1 | tee "$swift_log"
+    for suite in "${suites[@]}"; do
+      if ! grep -F "Suite ${suite} passed" "$swift_log" >/dev/null; then
+        echo "smoke: Swift 测试类 ${suite} 未通过或未运行" >&2
+        exit 1
+      fi
+    done
+    echo "swift test: ok ($((SECONDS - swift_started))s)"
   )
 fi
 

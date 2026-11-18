@@ -30,6 +30,26 @@ extension AnpaiAPI {
             try c.encode(value)
         }
     }
+    /// Source conversation IDs are optional, but must contain 1–256 Unicode scalars when present.
+    @propertyWrapper public struct OptionalConversationID: Codable, Sendable, Equatable {
+        public var wrappedValue: String?
+        public init(wrappedValue: String? = nil) { self.wrappedValue = wrappedValue }
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.singleValueContainer()
+            let value = try c.decode(String.self)
+            guard (1...256).contains(value.unicodeScalars.count) else {
+                throw DecodingError.dataCorruptedError(in: c, debugDescription: "Invalid conversation ID length")
+            }
+            wrappedValue = value
+        }
+        public func encode(to encoder: any Encoder) throws {
+            var c = encoder.singleValueContainer()
+            guard let value = wrappedValue, (1...256).contains(value.unicodeScalars.count) else {
+                throw EncodingError.invalidValue(wrappedValue as Any, .init(codingPath: encoder.codingPath, debugDescription: "Invalid conversation ID length"))
+            }
+            try c.encode(value)
+        }
+    }
     /// Generic tool/panel JSON stays inert; never turn strings into HTML or instructions.
     public indirect enum JSONValue: Codable, Sendable, Equatable {
         case null, bool(Bool), integer(Int), number(Double), string(String)
@@ -125,6 +145,18 @@ extension KeyedDecodingContainer {
     func decode(_ type: AnpaiAPI.OptionalID.Type, forKey key: Key) throws -> AnpaiAPI.OptionalID {
         guard contains(key) else { return .init() }
         return try .init(from: superDecoder(forKey: key))
+    }
+}
+extension KeyedDecodingContainer {
+    func decode(_ type: AnpaiAPI.OptionalConversationID.Type, forKey key: Key) throws -> AnpaiAPI.OptionalConversationID {
+        guard contains(key) else { return .init() }
+        return try .init(from: superDecoder(forKey: key))
+    }
+}
+extension KeyedEncodingContainer {
+    mutating func encode(_ value: AnpaiAPI.OptionalConversationID, forKey key: Key) throws {
+        guard value.wrappedValue != nil else { return }
+        try value.encode(to: superEncoder(forKey: key))
     }
 }
 extension KeyedEncodingContainer {

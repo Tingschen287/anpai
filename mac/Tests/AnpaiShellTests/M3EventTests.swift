@@ -151,8 +151,12 @@ struct M3EventTests {
             for patch in m3[kind]!["positive"]! {
                 var base = kind == "Event" ? event("fixture") : plugins[0]
                 base.merge(patch) { _, new in new }
-                if kind == "Event" { _ = try decode(AnpaiAPI.Event.self, base) }
-                else { _ = try decode(AnpaiAPI.Plugin.self, base) }
+                if kind == "Event" {
+                    let decoded = try decode(AnpaiAPI.Event.self, base)
+                    #expect(decoded.group_id == (base["group_id"] as? String))
+                    #expect(decoded.thread_id == (base["thread_id"] as? String))
+                    #expect(try JSONDecoder().decode(AnpaiAPI.Event.self, from: JSONEncoder().encode(decoded)) == decoded)
+                } else { _ = try decode(AnpaiAPI.Plugin.self, base) }
             }
             for patch in m3[kind]!["negative"]! {
                 var base = kind == "Event" ? event("fixture") : plugins[0]
@@ -174,6 +178,46 @@ struct M3EventTests {
                 else { #expect(throws: (any Error).self) { try decode(AnpaiAPI.Decision.self, base) } }
             }
         }
+    }
+    @Test func conversationIdentifiersValidateUnicodeAndRoundTrip() throws {
+        let legacy = try decode(AnpaiAPI.Event.self, event("legacy"))
+        #expect(legacy.group_id == nil && legacy.thread_id == nil)
+        let encodedLegacy = try JSONSerialization.jsonObject(with: JSONEncoder().encode(legacy)) as! [String: Any]
+        #expect(encodedLegacy["group_id"] == nil && encodedLegacy["thread_id"] == nil)
+
+        let composed = String(repeating: "e\u{301}", count: 128)
+        for key in ["group_id", "thread_id"] {
+            for value in ["x", "😀", String(repeating: "😀", count: 256), composed] {
+                var input = event("valid")
+                input[key] = value
+                let decoded = try decode(AnpaiAPI.Event.self, input)
+                #expect((key == "group_id" ? decoded.group_id : decoded.thread_id) == value)
+                let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as! [String: Any]
+                #expect(encoded[key] as? String == value)
+            }
+            for value in [NSNull(), "", true, 42, String(repeating: "x", count: 257), composed + "x"] as [Any] {
+                var input = event("invalid")
+                input[key] = value
+                #expect(throws: (any Error).self) { try decode(AnpaiAPI.Event.self, input) }
+            }
+        }
+        var context = event("stream")
+        context["group_id"] = "https://example.invalid/group"
+        context["thread_id"] = "<script>plain</script>"
+        let decoded = try decode(AnpaiAPI.Event.self, context)
+        let streamed = try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: frame(1, context))
+        if case .event(let streamedEvent) = streamed.payload {
+            #expect(streamedEvent == decoded)
+        } else { Issue.record("missing event payload") }
+        let snap = try decode(AnpaiAPI.Snapshot.self, snapshot(high: 1, events: [context]))
+        #expect(snap.objects.events == [decoded])
+
+        var invalid = decoded
+        invalid.group_id = String(repeating: "x", count: 257)
+        #expect(throws: (any Error).self) { try JSONEncoder().encode(invalid) }
+        invalid.group_id = nil
+        invalid.thread_id = ""
+        #expect(throws: (any Error).self) { try JSONEncoder().encode(invalid) }
     }
     @Test @MainActor func reconnectGapAndExpiredSnapshotProduceUniqueCurrentProjection() async throws {
         for expired in [false, true] {
