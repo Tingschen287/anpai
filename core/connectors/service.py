@@ -2,18 +2,110 @@
 
 The backend owns turn ids, leases, history and every state. This adapter only translates:
 ClaudeConnector events -> Turn.output/event, its final state -> Turn.finish/stopped."""
-import threading
-import uuid
+import os
 import re
+import shutil
+import stat
+import subprocess
+import threading
+import time
+import uuid
 from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
-from core.backend.sessions import InterruptNotDispatched, record_process
+from core.backend.events import atomic
+from core.backend.sessions import InterruptNotDispatched, record_process, session_view
 
+from ._environment import child_environment
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 from .policy import account_home, verified_external_directory
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+
+
+def missing_executable(command, executable):
+    if not command or not shutil.which(command[0]):
+        return f'{executable} CLI executable not found or not executable'
+
+
+class CLIProbe:
+    """Check whether a native CLI can start without making a model call."""
+
+    def __init__(self, cli, executable, search_directories):
+        self.cli, self.executable = cli, executable
+        # Keep entries separate: the startup directory itself may contain a PATH separator.
+        startup_directory = os.getcwd()
+        self.search_directories = tuple(os.path.normpath(os.path.join(startup_directory, path))
+                                        for path in search_directories)
+        self.resolved = None
+        self.lock = threading.Lock()
+        self.cached = None
+        self.timeout = 2
+
+    @staticmethod
+    def _executable_stat(path):
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        if stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK):
+            return info
+
+    def _find(self):
+        for directory in self.search_directories:
+            path = os.path.join(directory, self.executable)
+            info = self._executable_stat(path)
+            if info is not None:
+                return path, info
+        return None, None
+
+    def check(self):
+        """Return the command and its probe result for discovery and for launching."""
+        with self.lock:
+            if self.cached is not None:
+                previous, expires, reason = self.cached
+                if previous is None and time.monotonic() < expires:
+                    return None, reason
+            found = self.resolved
+            info = self._executable_stat(found) if found else None
+            if info is None:
+                found, info = self._find()
+                self.resolved = found
+            if info is None:
+                reason = f'{self.executable} CLI executable not found or not executable'
+                self.cached = (None, time.monotonic() + 60, reason)
+                return None, reason
+            command = (found,)
+            fingerprint = (found, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
+            if self.cached is not None:
+                previous, expires, reason = self.cached
+                if previous == fingerprint and time.monotonic() < expires:
+                    return command, reason
+            reason = self._probe([*command, '--version'])
+            self.cached = (fingerprint, time.monotonic() + 60, reason)
+            return command, reason
+
+    def _probe(self, argv):
+        prefix = f'{self.executable} CLI --version'
+        try:
+            result = subprocess.run(argv, env=child_environment(self.cli), timeout=self.timeout,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return f'{prefix} timed out'
+        except (OSError, ValueError):
+            return f'{prefix} could not start'
+        if result.returncode:
+            return f'{prefix} exited with status {result.returncode}'
+        if not result.stdout.strip():
+            return f'{prefix} produced no version output'
+
+
+def workspace_directory(workspace, workdir):
+    path = (workspace / workdir).resolve()
+    if not path.is_relative_to(workspace) or not path.is_dir():
+        raise Refused('workdir must be an existing directory inside the workspace')
+    return path
 
 
 class ClaudeCode(Connector):
@@ -21,7 +113,7 @@ class ClaudeCode(Connector):
 
     external_isolation = 'tool_policy'
 
-    def __init__(self, store, workspace, **options):
+    def __init__(self, store, workspace, *, check_executable=False, **options):
         gate = LeaseGate(store.lease_status)
         # Lease writes hold the store lock, so the check before a spawn cannot race a takeover.
         gate.lock = store._lock
@@ -29,7 +121,12 @@ class ClaudeCode(Connector):
         self.capabilities = dict(ClaudeConnector.capabilities)
         self.workspace = Path(workspace).resolve()
         self.data_dir = Path(store.path).parent.resolve()
+        self.check_executable = check_executable
         self.sessions = {}  # backend session id -> ClaudeConnector Session
+
+    def unavailable_reason(self):
+        if self.check_executable:
+            return missing_executable(self.claude.command, 'claude')
 
     def _session(self, spec, executor, native, fresh, resource=None):
         external = spec.get('origin') == 'event'
@@ -46,9 +143,7 @@ class ClaudeCode(Connector):
             except (OSError, ValueError):
                 raise Refused('external workdir identity or permissions changed') from None
         else:
-            path = (self.workspace / spec['workdir']).resolve()
-            if not path.is_relative_to(self.workspace) or not path.is_dir():
-                raise Refused('workdir must be an existing directory inside the workspace')
+            path = workspace_directory(self.workspace, spec['workdir'])
         effort = executor.get('effort')
         self.sessions[spec['id']] = Session(spec['id'], str(path), resource, native, fresh=fresh,
                                             model=executor.get('model'),
@@ -127,7 +222,7 @@ class ClaudeCode(Connector):
             turn.finish('failed', {'code': 'NOT_STARTED'})
 
     @staticmethod
-    def _pump(turn, handle):
+    def _pump(turn, handle, *, bind_native=False):
         final = {}
         try:
             for event in handle.read():
@@ -139,6 +234,12 @@ class ClaudeCode(Connector):
                 else:
                     turn.event(data['kind'], data['payload'])
             state = handle.wait()
+            if bind_native and handle.session.native_id and not handle.session.fresh:
+                store = turn.backend.store
+                with atomic(store):
+                    session = store.bind_native_session(handle.session.id, handle.session.native_id)
+                    if session is not None:
+                        store.append_stream_event('session.state', session_view(store, session))
         except Exception:  # noqa: BLE001 - an unreadable outcome is never success
             state, final = 'unknown', {'code': 'CONNECTOR_ERROR'}
         process = handle.process

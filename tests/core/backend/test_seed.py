@@ -10,7 +10,7 @@ import unittest
 import uuid
 from pathlib import Path
 
-from core.backend import Backend, ledger, seed
+from core.backend import Backend, Connector, ledger, seed
 
 ROOT = Path(__file__).resolve().parents[3]
 BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident', 'studio': 'm1',
@@ -28,7 +28,7 @@ class LedgerSeedTests(unittest.TestCase):
     def open(self):
         self.store = ledger(self.dir)
         self.addCleanup(self.store.close)
-        self.backend = Backend(self.store, self.dir)
+        self.backend = Backend(self.store, self.dir, {'claude-code': Connector()})
 
     def bots(self):
         return self.backend.handle('get_bots', {}, {}, None, {})[1]['items']
@@ -93,7 +93,7 @@ class ServiceSeedTests(unittest.TestCase):
 
     def test_fresh_install_talks_to_the_default_supervisor_and_keeps_it_on_restart(self):  # I2
         data = self.root / 'data'
-        proc, address = self.launch(data)
+        proc, address = self.launch(data, '--claude-command', sys.executable)
         status, found = self.request(data, address, 'GET', '/v1/bots')
         self.assertEqual((status, [b['name'] for b in found['items']]), (200, ['主管']))
         # The supervisor is immediately usable: its studio is the workspace, a directory that exists.
@@ -101,7 +101,7 @@ class ServiceSeedTests(unittest.TestCase):
                                        {'bot_id': found['items'][0]['id'], 'workdir': found['items'][0]['studio']})
         self.assertEqual((status, session['state']), (201, 'idle'))
         self.stop(proc)
-        proc, address = self.launch(data)
+        proc, address = self.launch(data, '--claude-command', sys.executable)
         status, again = self.request(data, address, 'GET', '/v1/bots')
         self.assertEqual((status, [b['id'] for b in again['items']]), (200, [found['items'][0]['id']]))
         self.stop(proc)

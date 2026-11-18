@@ -4,6 +4,7 @@ The service process gets an isolated HOME, LC_ALL=C, and no ambient credential
 variables. Synthetic plugin processes are reaped here: the host starts them in
 their own session, so stopping the service does not collect them.
 """
+from datetime import datetime
 import importlib.util
 import json
 import os
@@ -45,6 +46,11 @@ def configure(root, point):
     (root / 'workspace/m3/brief.md').write_text('M3 acceptance fixture\n', encoding='utf-8')
     cfg.update(studio='m3', brief='m3/brief.md', real_enabled=False, claude=None,
                control_argv=[sys.executable, '-B', str(HERE / 'driver.py'), str(root / 'config.json')])
+    if point == '14':
+        clock = datetime.fromisoformat(os.getenv('ANPAI_M3_POINT14_CLOCK', '2026-11-11T12:00:00+00:00'))
+        if clock.tzinfo is None or clock.utcoffset() is None:
+            raise ValueError('point 14 fixture clock needs a timezone')
+        cfg['point14_clock'] = clock.isoformat()
     m1.dump(root / 'config.json', cfg)
     # No M3 fault is armed here. An unwired boundary refuses to start.
     m1.dump(root / 'test-config.json', {
@@ -73,9 +79,12 @@ class Driver(m1.Driver):
                     settings = json.loads((self.root / 'config.json').read_text())
                     if 'stream_max_events' in settings:
                         kwargs['env']['ANPAI_STREAM_MAX_EVENTS'] = str(settings['stream_max_events'])
+                    if settings.get('point') == '14':
+                        kwargs['env']['ANPAI_M3_POINT14_CLOCK'] = settings['point14_clock']
+                        argv = [*argv[:2], str(HERE / 'clocked_service.py'), *argv[2:]]
                 return popen(argv, **kwargs)
-            # The M1 driver strips ambient ANPAI_* variables. Supply this one
-            # explicit fixture setting at the public service startup boundary.
+            # M1 strips ambient ANPAI_* variables. Supply only these explicit
+            # fixture settings at the service startup boundary.
             with patch.object(subprocess, 'Popen', side_effect=launch_process):
                 return super().launch()
         finally:

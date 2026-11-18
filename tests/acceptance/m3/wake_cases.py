@@ -275,6 +275,7 @@ class WakeCases:
         self.wait(lambda: len([e for e in self.events() if e['processing']['status'] == 'limited']) == 19,
                   '20事件中其余19条受限且已保存')
         self.assertEqual(len(self.events()), 20)
+        self.assertTrue(all(event['received_at'] == self.cfg['point14_clock'] for event, _ in pairs))
         self.wait(lambda: self.http('GET', '/v1/action-invocations')['items'], '并发获准事件完成草稿')
         self.assertEqual(len(self.observe()['external_starts']), 1)
         before = self.http('GET', '/v1/limits')['items']
@@ -294,10 +295,12 @@ class WakeCases:
         self.thread_source()
         self.m3('f4', timezone='America/Los_Angeles', limits=limits, clock='2026-11-12T23:59:59-08:00')
         event = self.thread_event('old-day')
+        self.assertEqual(event['received_at'], '2026-11-12T23:59:59-08:00')
         self.settled_event(event['id'])
         original = [r for r in self.http('GET', '/v1/limits')['items'] if r['scope'] == 'thread']
         self.m3('f4', clock='2026-11-13T00:00:01-08:00')
         event = self.thread_event('new-day')
+        self.assertEqual(event['received_at'], '2026-11-13T00:00:01-08:00')
         self.settled_event(event['id'])
         rows = self.http('GET', '/v1/limits')['items']
         windows = {r['window_start'] for r in rows if r['scope'] == 'source' and r['timezone'] == 'America/Los_Angeles'}
@@ -314,10 +317,12 @@ class WakeCases:
         self.assertEqual({r['used'] for r in shared}, {2})
         self.m3('f4', clock='2027-11-07T01:30:00-07:00')
         event = self.thread_event('dst-before')
+        self.assertEqual(event['received_at'], '2027-11-07T01:30:00-07:00')
         self.settled_event(event['id'])
         self.assertEqual(len(self.observe()['external_starts']), 3)
         self.m3('f4', clock='2027-11-07T01:30:00-08:00')
         event = self.thread_event('dst-after')
+        self.assertEqual(event['received_at'], '2027-11-07T01:30:00-08:00')
         self.assertEqual(self.settled_event(event['id'])['processing']['status'], 'limited')
         rows = self.http('GET', '/v1/limits')['items']
         self.assertEqual(next(r['used'] for r in rows if r['scope'] == 'thread' and r['metric'] == 'turns'), 3)
@@ -325,6 +330,7 @@ class WakeCases:
         for key, clock in [('fold-one', '2027-11-07T01:30:00-07:00'), ('fold-two', '2027-11-07T01:30:00-08:00')]:
             self.m3('f4', clock=clock)
             event = self.thread_event(key, thread='dst')
+            self.assertEqual(event['received_at'], clock)
             self.settled_event(event['id'])
         rows = self.http('GET', '/v1/limits')['items']
         self.assertEqual({r['window_start'] for r in rows if r['scope'] == 'source'

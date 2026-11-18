@@ -14,6 +14,7 @@ import subprocess
 import threading
 import time
 
+from ._environment import child_environment
 from .claude import ClaudeConnector, ConnectorError, Turn
 
 
@@ -95,7 +96,7 @@ class ACPConnector(ClaudeConnector):
             try:
                 turn.process = subprocess.Popen(
                     [*self.command, "--model", model, "acp"], cwd=session.workdir,
-                    env={**os.environ, **session.env}, stdin=subprocess.PIPE,
+                    env=child_environment("acp", session.env), stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
             except (OSError, ValueError):
                 self._usage(turn)

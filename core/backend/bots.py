@@ -3,6 +3,7 @@ import uuid
 
 from .events import rows
 from .registry import caller, if_match, listing, validate
+from .sessions import require_executor
 
 
 def view(row):
@@ -16,7 +17,12 @@ def load(store, bot_id):
 def create(backend, params, query, body, headers):
     validate('BotInput', body)
     caller(headers)
-    run = lambda: (201, view(backend.store.create_bot(uuid.uuid4().hex, body['name'], body)))  # noqa: E731
+
+    def run():
+        for executor in body['executors']:
+            require_executor(backend, executor)
+        return 201, view(backend.store.create_bot(uuid.uuid4().hex, body['name'], body))
+
     return backend.once('post_bots', params, headers, body, run)[:2]
 
 
@@ -24,7 +30,12 @@ def replace(backend, params, query, body, headers):
     validate('BotInput', body)
     caller(headers)
     version = if_match(headers)
-    run = lambda: (200, view(backend.store.update_bot(params['id'], body, version, name=body['name'])))  # noqa: E731
+
+    def run():
+        for executor in body['executors']:
+            require_executor(backend, executor)
+        return 200, view(backend.store.update_bot(params['id'], body, version, name=body['name']))
+
     return backend.once('put_bots_id', params, headers, {'body': body, 'if_match': version}, run)[:2]
 
 

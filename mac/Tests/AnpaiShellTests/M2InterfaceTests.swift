@@ -14,12 +14,24 @@ private func botFixture() -> [String: Any] {
 private actor M2Transport: APITransport {
     var requests: [URLRequest] = []
     var loseFirstWrite = true
+    let unavailableConnector: Bool
+    init(unavailableConnector: Bool = false) { self.unavailableConnector = unavailableConnector }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
         let path = request.url!.path
+        var status = 200
         var value: Any
-        if request.httpMethod == "POST" || request.httpMethod == "PUT" {
+        if unavailableConnector && request.httpMethod == "POST" {
+            status = 409
+            value = ["error": ["code": "CONFLICT", "message": "synthetic private detail", "request_id": "r"]]
+        } else if path == "/v1/connectors" {
+            let caps: [String: Any] = ["resume": NSNull(), "stream_json": NSNull(), "interrupt": NSNull(),
+                "json_schema": NSNull(), "sandbox": "unknown", "native_resume_exclusive": NSNull(),
+                "plan_mode_read_only": NSNull(), "service_lease_required": true]
+            value = ["items": [["id": "grok", "version": NSNull(), "capabilities": caps,
+                                "unavailable_reason": "grok CLI executable not found or not executable"]]]
+        } else if request.httpMethod == "POST" || request.httpMethod == "PUT" {
             if loseFirstWrite { loseFirstWrite = false; throw URLError(.networkConnectionLost) }
             var bot = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             bot["id"] = "b1"; bot["version"] = 4; value = bot
@@ -51,18 +63,30 @@ private actor M2Transport: APITransport {
         } else if path.hasPrefix("/v1/content/") {
             value = ["body_ref": reference, "text": "验收内容", "media_type": "text/plain"]
         } else { throw URLError(.badServerResponse) }
-        return (try JSONSerialization.data(withJSONObject: value), HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        return (try JSONSerialization.data(withJSONObject: value), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
 }
-private func client() throws -> (APIClient, M2Transport, URL) {
+private func client(unavailableConnector: Bool = false) throws -> (APIClient, M2Transport, URL) {
     let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data("test-token".utf8).write(to: token)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
-    let transport = M2Transport()
+    let transport = M2Transport(unavailableConnector: unavailableConnector)
     return (try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport), transport, token)
 }
 
 @MainActor struct M2InterfaceTests {
+    @Test func unavailableExecutorShowsItsReasonAtSave() async throws {
+        let (client, transport, token) = try client(unavailableConnector: true)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let editor = BotEditorModel(client: client, bot: nil)
+        editor.name = "执行"; editor.brief = "负责执行"; editor.studio = "ai"
+        editor.executors = [.init(cli: "grok", model: "fixture", effort: "default")]
+        #expect(await editor.save() == nil && !editor.retryAvailable)
+        #expect(editor.error == "执行者 grok 不可用：找不到可执行的 CLI")
+        let requests = await transport.requests
+        #expect(requests.map { $0.url?.path } == ["/v1/bots", "/v1/connectors"])
+    }
+
     @Test func creatingRetriesTheSameRequestWithoutCreatingAnotherBot() async throws {
         let (client, transport, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
         let editor = BotEditorModel(client: client, bot: nil)

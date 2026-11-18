@@ -155,7 +155,9 @@ class BackendTests(unittest.TestCase):
         self.fails(409, 'CONFLICT', 'get_v1_content_sha256', sha256=ref['sha256'])
 
     def test_send_without_connector_fails_visibly_and_delivers_once(self):  # 06, 14
-        s = self.session(self.call('post_bots', {**BOT, 'executors': [{'cli': 'fake', 'model': 'f', 'effort': 'low'}]})[1])
+        # A ledger may still have a session created before the executor went away.
+        s = self.session()
+        del self.backend.connectors['script']
         fence, key = self.lease(s), uuid.uuid4().hex
         first = self.send(s, fence, 'hello', key=key, mid='m-1')
         self.assertEqual((first['turn']['state'], first['message']['from'], first['message']['trust']), ('running', 'local', 'owner'))
@@ -176,8 +178,9 @@ class BackendTests(unittest.TestCase):
         second = self.call('post_sessions_id_messages', body, fence, id=s['id'])[1]
         self.assertEqual(self.state(s, second), 'failed')
         self.assertEqual([m['message']['mid'] for m in self.history(s)], ['m-1', body['mid']])
-        errors = [e['data']['payload']['code'] for e in self.stream() if e['type'] == 'session.turn_event']
-        self.assertEqual(errors, ['CONNECTOR_NOT_CONFIGURED'] * 2)
+        errors = [e['data']['payload'] for e in self.stream() if e['type'] == 'session.turn_event']
+        self.assertEqual(errors, [{'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': 'script',
+                                   'reason': 'script: no connector is registered'}] * 2)
         states = [e['data']['state'] for e in self.stream() if e['type'] == 'session.state']
         self.assertEqual(states, ['idle', 'busy', 'idle', 'busy', 'idle'])
 
@@ -679,9 +682,14 @@ class BackendTests(unittest.TestCase):
 
     def test_python_m_core_api_serves_the_ledger(self):  # 02, 06 over real HTTP
         data = self.dir / 'service'
+        executable = self.dir / 'claude'
+        executable.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
+        executable.chmod(0o700)
+        (self.dir / 'm1').mkdir()
 
         def launch():
-            proc = subprocess.Popen([sys.executable, '-m', 'core.api', '--data-dir', str(data), '--port', '0'],
+            proc = subprocess.Popen([sys.executable, '-m', 'core.api', '--data-dir', str(data), '--port', '0',
+                                     '--workspace', str(self.dir), '--claude-command', str(executable)],
                                     cwd=ROOT, stdout=subprocess.PIPE, text=True)
             self.addCleanup(proc.stdout.close)
             self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait()))
@@ -699,9 +707,11 @@ class BackendTests(unittest.TestCase):
                 conn.close()
         proc, address = launch()
         self.assertEqual(request('GET', '/v1/status')[1]['service'], 'anpai')
-        status, bot = request('POST', '/v1/bots', BOT)
+        configured = {**BOT, 'executors': [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}]}
+        status, bot = request('POST', '/v1/bots', configured)
         status2, s = request('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'm1'})
         self.assertEqual((status, status2, s['state']), (201, 201, 'idle'))
+        executable.unlink()
         lease = request('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'})[1]
         ref = request('POST', '/v1/content', {'text': 'hello', 'media_type': 'text/plain'})[1]
         message = {'mid': 'm-1', 'thread': s['id'], 'to': bot['id'], 'kind': 'question', 'body_ref': ref}
@@ -709,6 +719,11 @@ class BackendTests(unittest.TestCase):
                                   **{'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])})
         self.assertEqual(status, 201)
         self.assertEqual(request('GET', f'/v1/sessions/{s["id"]}/turns/{receipt["turn"]["id"]}')[1]['state'], 'failed')
+        snapshot = request('GET', '/v1/snapshot')[1]
+        stream = request('GET', f'/v1/stream/events?after=0&limit=100&epoch={snapshot["epoch"]}')[1]
+        error = next(e['data']['payload'] for e in stream['items'] if e['type'] == 'session.turn_event')
+        self.assertEqual(error, {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': 'claude-code',
+                                 'reason': 'claude CLI executable not found or not executable'})
         # The default supervisor is seeded on first start and the hand-made bot follows it.
         self.assertEqual([b['name'] for b in request('GET', '/v1/snapshot')[1]['objects']['bots']],
                          ['主管', 'lead'])
