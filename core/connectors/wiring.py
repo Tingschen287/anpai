@@ -17,25 +17,28 @@ from .policy import account_home
 from .service import CLIProbe, ClaudeCode, workspace_directory
 
 
+def _search_path(directory):
+    return os.pathsep.join((os.environ.get('PATH', os.defpath), str(account_home() / directory),
+                            '/opt/homebrew/bin', '/usr/local/bin'))
+
+
 def _command(executable, directory):
-    path = os.pathsep.join((os.environ.get('PATH', os.defpath), str(account_home() / directory),
-                           '/opt/homebrew/bin', '/usr/local/bin'))
-    found = shutil.which(executable, path=path)
+    found = shutil.which(executable, path=_search_path(directory))
     return (os.path.abspath(found),) if found else (executable,)
 
 
 class NativeCLI(Connector):
     external_isolation = 'none'
 
-    def __init__(self, cli, executable, driver, workspace):
+    def __init__(self, cli, executable, driver, workspace, *, directory):
         self.cli, self.driver = cli, driver
-        self.probe = CLIProbe(cli, executable)
+        self.probe = CLIProbe(cli, executable, _search_path(directory))
         self.workspace = Path(workspace).resolve()
         self.capabilities = dict(driver.capabilities)
         self.sessions = {}
 
     def unavailable_reason(self):
-        return self.probe.unavailable_reason(self.driver.command)
+        return self.probe.check()[1]
 
     def executor_error(self, executor):
         model, effort = executor.get('model', ''), executor.get('effort')
@@ -93,6 +96,11 @@ class NativeCLI(Connector):
                 return ClaudeCode._never_started(turn)
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
+            command, reason = self.probe.check()
+            if reason:
+                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
+                                              'cli': self.cli, 'reason': reason})
+            self.driver.command = command
             try:
                 handle = self.driver.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal)
@@ -127,10 +135,9 @@ def production_connectors(store, workspace, claude_command):
         'claude-code': ClaudeCode(store, workspace, command=claude_command,
                                  allowed_tools=('Bash(anpai:*)',), check_executable=True),
         'acp': NativeCLI('acp', 'kimi', ACPConnector(LeaseGate(store.lease_status),
-                        command=_command('kimi', '.kimi-code/bin'),
-                        model='kimi-code/kimi-for-coding'), workspace),
-        'codex': NativeCLI('codex', 'codex', CodexConnector(LeaseGate(store.lease_status),
-                          command=_command('codex', '.local/bin')), workspace),
+                        model='kimi-code/kimi-for-coding'), workspace, directory='.kimi-code/bin'),
+        'codex': NativeCLI('codex', 'codex', CodexConnector(LeaseGate(store.lease_status)),
+                          workspace, directory='.local/bin'),
         'grok': NativeCLI('grok', 'grok', GrokConnector(GrokLeaseGate(store.lease_status),
-                         command=_command('grok', '.grok/bin'), model='grok-4.7'), workspace),
+                         model='grok-4.7'), workspace, directory='.grok/bin'),
     }

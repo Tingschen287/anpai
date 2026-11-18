@@ -494,10 +494,13 @@ def create_session(backend, params, query, body, headers):
     return backend.once('post_sessions', params, headers, body, run)[:2]
 
 
-def issue_identity(backend, sid, bot):
+def issue_identity(backend, sid, bot, *, locked_definition=None):
     """The session's ANPAI_SESSION; its rights follow the bot version's trust. A rolled-back
     session never authenticates: the value resolves only to sessions in the ledger."""
-    is_owner = backend.store.get_session(sid)['origin'] != 'event' and bot['definition'].get('trust') == 'owner'
+    current = bot['definition']
+    locked = current if locked_definition is None else locked_definition
+    is_owner = (backend.store.get_session(sid)['origin'] != 'event'
+                and locked.get('trust') == current.get('trust') == 'owner')
     backend.identities.issue(sid, bot['id'], 'owner' if is_owner else 'external')
 
 
@@ -623,7 +626,7 @@ def interrupt(backend, params, query, body, headers):
     return status, result
 
 
-def _resume_executor(store, session, current):
+def _resume_definition(store, session, current):
     version = session['bot_version']
     if current['version'] == version:
         definition = current['definition']
@@ -643,10 +646,7 @@ def _resume_executor(store, session, current):
             if version != 1 or store.get_bot(bot_id, version)['content_hash'] != digest:
                 raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
             definition = seed.DEFAULT
-    for executor in definition['executors']:
-        if executor['cli'] == session['cli']:
-            return executor
-    raise APIError(409, 'CONFLICT', 'Original bot version has no matching executor')
+    return definition
 
 
 def resume(backend, params, query, body, headers):
@@ -676,7 +676,10 @@ def resume(backend, params, query, body, headers):
         if reason:
             raise APIError(409, 'CONFLICT', reason)
         bot = store.get_bot(old['bot_id'])
-        executor = _resume_executor(store, old, bot)
+        definition = _resume_definition(store, old, bot)
+        executor = next((item for item in definition['executors'] if item['cli'] == old['cli']), None)
+        if executor is None:
+            raise APIError(409, 'CONFLICT', 'Original bot version has no matching executor')
         sid = uuid.uuid4().hex
         try:
             driver.resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
@@ -684,7 +687,7 @@ def resume(backend, params, query, body, headers):
             raise APIError(409, 'CONFLICT', str(exc)) from None
         store.create_session(sid, old['bot_id'], old['cli'], 'human', old['workdir'],
                              bot_version=old['bot_version'], cli_session_id=old['cli_session_id'])
-        issue_identity(backend, sid, bot)
+        issue_identity(backend, sid, bot, locked_definition=definition)
         store.link_session_resource(sid, resource)
         return 201, set_state(store, sid, 'idle')
     return backend.once('post_session_resume', params, headers, body, run)[:2]

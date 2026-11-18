@@ -111,7 +111,24 @@ final class BotEditorModel {
             guard let connector = list.items.first(where: { $0.id == executor.cli }) else {
                 return "执行者 \(cli) 未注册"
             }
-            if connector.unavailable_reason != nil { return "执行者 \(cli) 不可用：找不到可执行的 CLI" }
+            if let reason = connector.unavailable_reason {
+                let detail: String
+                switch reason {
+                case let value where value.hasSuffix("CLI executable not found or not executable"):
+                    detail = "找不到可执行的 CLI"
+                case let value where value.hasSuffix("CLI --version timed out"):
+                    detail = "CLI 探测超时"
+                case let value where value.contains("CLI --version exited with status "):
+                    detail = "CLI 探测异常退出"
+                case let value where value.hasSuffix("CLI --version produced no version output"):
+                    detail = "CLI 未返回版本信息"
+                case let value where value.hasSuffix("CLI --version could not start"):
+                    detail = "CLI 无法启动"
+                default:
+                    detail = "CLI 探测失败"
+                }
+                return "执行者 \(cli) 不可用：\(detail)"
+            }
         }
         return nil
     }

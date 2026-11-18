@@ -11,12 +11,14 @@ from core.api import APIError
 from core.backend import Backend, ledger, seed
 from core.backend.events import rows
 from core.connectors._environment import child_environment
+from core.connectors.claude import ConnectorError
 from core.connectors.wiring import production_connectors
 
 
 class ConnectorWiringTests(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = root
         self.bin = root / 'bin'
         self.bin.mkdir()
         self.enterContext(patch.dict(os.environ, {'PATH': str(self.bin)}))
@@ -114,6 +116,71 @@ class ConnectorWiringTests(unittest.TestCase):
         new = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})
         self.assertEqual((new['cli'], new['bot_version']), ('grok', 2))
         self.assertEqual(self.backend.connectors['grok'].sessions[new['id']].model, 'replacement')
+
+    def test_resume_identity_uses_lower_of_locked_and_current_trust(self):
+        self.install('kimi')
+        self.backend.proofs = Mock()
+        self.backend.proofs.consume_resume.return_value = 'local'
+        for locked, current in [('external', 'owner'), ('owner', 'external'), ('owner', 'owner')]:
+            with self.subTest(locked=locked, current=current):
+                definition = {**seed.DEFAULT, 'trust': locked,
+                              'executors': [{'cli': 'acp', 'model': 'original', 'effort': 'default'}]}
+                bot = self.call('post_bots', definition)
+                sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})['id']
+                self.store.bind_native_session(sid, 'native-' + sid)
+                self.store.transition_session(sid, 'ended')
+                lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
+                request = {key: lease[key] for key in ('lease_id', 'generation')}
+                request.update(confirm=True, proof='p' * 32)
+                self.call('put_bots_id', {**definition, 'trust': current, 'executors': [
+                    {'cli': 'grok', 'model': 'replacement', 'effort': 'default'}]},
+                    id=bot['id'], headers={'If-Match': '"1"'})
+
+                with patch.object(self.backend.identities, 'issue') as issue:
+                    status, resumed = self.backend.handle(
+                        'post_session_resume', {'id': sid}, {}, request, {'Idempotency-Key': uuid.uuid4().hex})
+                self.assertEqual(status, 201)
+                self.assertEqual((resumed['cli'], resumed['bot_version']), ('acp', 1))
+                expected = 'owner' if locked == current == 'owner' else 'external'
+                issue.assert_called_once_with(resumed['id'], bot['id'], expected)
+
+    def test_discovers_and_starts_kimi_installed_after_service_start(self):
+        def availability():
+            return next(item for item in self.call('get_connectors')['items'] if item['id'] == 'acp')
+
+        self.assertEqual(availability()['unavailable_reason'], 'kimi CLI executable not found or not executable')
+        install_dir = self.root / '.kimi-code' / 'bin'
+        install_dir.mkdir(parents=True)
+        self.install('kimi')
+        installed = self.bin.joinpath('kimi').rename(install_dir / 'kimi')
+        self.assertNotIn('unavailable_reason', availability())
+        definition = {**seed.DEFAULT,
+                      'executors': [{'cli': 'acp', 'model': 'fixture', 'effort': 'default'}]}
+        bot = self.call('post_bots', definition)
+        spec = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})
+        adapter = self.backend.connectors['acp']
+        turn = Mock(session=spec, handle=('fixture-lease', 1), principal='local')
+        adapter.sessions[spec['id']].resource_id = 'fixture-resource'
+
+        with patch.object(adapter.driver, 'send', side_effect=ConnectorError('fixture')) as send:
+            adapter.send(turn, 'fixture')
+        send.assert_called_once()
+        self.assertEqual(adapter.driver.command, (str(installed),))
+
+        # An invalid remembered path is re-resolved using the original search path.
+        installed.chmod(0o600)
+        other = self.root / 'other'
+        other.mkdir()
+        self.install('kimi')
+        replacement = self.bin / 'kimi'
+        unexpected = other / 'kimi'
+        unexpected.symlink_to(replacement)
+        with patch.dict(os.environ, {'PATH': str(other)}):
+            self.assertNotIn('unavailable_reason', availability())
+            with patch.object(adapter.driver, 'send', side_effect=ConnectorError('fixture')) as send:
+                adapter.send(turn, 'fixture')
+            send.assert_called_once()
+        self.assertEqual(adapter.driver.command, (str(replacement),))
 
     def test_broken_executable_and_probe_cache(self):
         self.install('grok', 'exit 99')

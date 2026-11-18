@@ -37,7 +37,8 @@ class PackagedAppTests(unittest.TestCase):
         bin_dir = self.root / 'bin'
         bin_dir.mkdir()
         kimi = bin_dir / 'kimi'
-        kimi.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
+        kimi.write_text('#!/bin/sh\nif [ "$1" = "--version" ]; then\n'
+                        '  printf "fixture-version\\n"\n  exit 0\nfi\nexit 99\n', encoding='utf-8')
         kimi.chmod(0o700)
         self.env['PATH'] = str(bin_dir) + ':' + self.env['PATH']
         self.env['ANPAI_CLAUDE_COMMAND'] = str(bin_dir / 'missing-claude')

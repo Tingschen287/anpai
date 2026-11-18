@@ -2,6 +2,7 @@
 
 The backend owns turn ids, leases, history and every state. This adapter only translates:
 ClaudeConnector events -> Turn.output/event, its final state -> Turn.finish/stopped."""
+import os
 import re
 import shutil
 import subprocess
@@ -29,29 +30,37 @@ def missing_executable(command, executable):
 class CLIProbe:
     """Check whether a native CLI can start without making a model call."""
 
-    def __init__(self, cli, executable):
+    def __init__(self, cli, executable, search_path):
         self.cli, self.executable = cli, executable
+        # Snapshot the service's PATH, including the meaning of relative entries.
+        self.search_path = os.pathsep.join(os.path.abspath(path) for path in search_path.split(os.pathsep))
+        self.resolved = shutil.which(executable, path=self.search_path)
         self.lock = threading.Lock()
         self.cached = None
         self.timeout = 2
 
-    def unavailable_reason(self, command):
-        found = shutil.which(command[0])
-        try:
-            stat = Path(found).stat() if found else None
-        except OSError:
-            stat = None
-        if stat is None:
-            return f'{self.executable} CLI executable not found or not executable'
-        fingerprint = (found, command, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+    def check(self):
+        """Return the command and its probe result for discovery and for launching."""
         with self.lock:
+            if not self.resolved or not shutil.which(self.resolved):
+                self.resolved = shutil.which(self.executable, path=self.search_path)
+            found = self.resolved
+            try:
+                stat = Path(found).stat() if found else None
+            except OSError:
+                stat = None
+            if stat is None:
+                self.resolved = self.cached = None
+                return None, f'{self.executable} CLI executable not found or not executable'
+            command = (found,)
+            fingerprint = (found, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
             if self.cached is not None:
                 previous, expires, reason = self.cached
                 if previous == fingerprint and time.monotonic() < expires:
-                    return reason
-            reason = self._probe([found, *command[1:], '--version'])
+                    return command, reason
+            reason = self._probe([*command, '--version'])
             self.cached = (fingerprint, time.monotonic() + 60, reason)
-            return reason
+            return command, reason
 
     def _probe(self, argv):
         prefix = f'{self.executable} CLI --version'
