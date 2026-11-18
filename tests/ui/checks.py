@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -61,6 +63,32 @@ class GateTests(unittest.TestCase):
                 gate.check(now=5000)
 
 
+@unittest.skipUnless(harness.HELPER.is_file(), '先用 run.py --check 准备 AnpaiAX')
+class AXTests(unittest.TestCase):
+    def assert_trusted_reply(self, ax):
+        self.addCleanup(ax.close)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            reply = ax.call('trusted')
+        self.assertIs(reply.get('ok'), True)
+        self.assertIsInstance(reply.get('trusted'), bool)
+        return output.getvalue()
+
+    def test_trusted_with_own_identity(self):
+        ax = harness.AX()
+        output = self.assert_trusted_reply(ax)
+        if not ax.uses_own_identity:
+            self.skipTest('本机没有独立授权的启动接口')
+        self.assertIn('辅助功能授权按这个固定文件检查', output)
+
+    def test_trusted_with_fallback(self):
+        with patch.object(harness.ctypes, 'CDLL', return_value=object()):
+            ax = harness.AX()
+        output = self.assert_trusted_reply(ax)
+        self.assertFalse(ax.uses_own_identity)
+        self.assertIn('按启动它的终端', output)
+
+
 class PreflightTests(unittest.TestCase):
     def test_no_permission_exits_before_service_or_app(self):
         class DeniedAX:
@@ -111,6 +139,41 @@ class PreflightTests(unittest.TestCase):
         suite.run('first', 'first', lambda: (_ for _ in ()).throw(AssertionError('no')))
         suite.run('next', 'next', lambda: self.fail('must not run'), ('first',))
         self.assertEqual([row[2] for row in suite.rows], ['失败', '未执行'])
+
+
+class BundleSigningTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-ui-signing-', dir='/private/tmp')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.app = root / 'Anpai.app'
+        contents = self.app / 'Contents'
+        self.resources = contents / 'Resources'
+        self.resources.mkdir(parents=True)
+        (contents / 'MacOS').mkdir()
+        shutil.copyfile(harness.ROOT / 'mac/Resources/Info.plist', contents / 'Info.plist')
+        shutil.copyfile(harness.ROOT / 'mac/Resources/service-launch.py', self.resources / 'service-launch.py')
+        shutil.copy('/usr/bin/true', contents / 'MacOS/Anpai')
+        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(self.app)],
+                       check=True, capture_output=True)
+        self.service = harness.Service(root, self.app)
+        self.addCleanup(self.service.close)
+
+    def test_signing_does_not_write_bytecode_to_bundle(self):
+        # The documented checks command disables bytecode; a manual milestone need not.
+        with patch.object(sys, 'dont_write_bytecode', False):
+            args = self.service.signing()
+        self.assertEqual(args[:3], ['--signer-bundle-id', 'app.anpai.mac', '--signer-test-anchor'])
+        self.assertRegex(args[3], r'^adhoc:[0-9a-fA-F]{40}$')
+        self.assertFalse((self.resources / '__pycache__').exists())
+        subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(self.app)], check=True)
+
+    def test_signing_failure_reports_invalid_resource(self):
+        unsealed = self.resources / 'added-after-signing.txt'
+        unsealed.touch()
+        with self.assertRaises(RuntimeError) as failure:
+            self.service.signing()
+        self.assertIn(str(unsealed), str(failure.exception))
 
 
 class E1Tests(unittest.TestCase):

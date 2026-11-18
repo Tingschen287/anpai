@@ -10,7 +10,11 @@
 ~/.local/bin/python3.12 tests/ui/run.py --check
 ```
 
-脚本会编译并签名固定位置的 `tests/ui/bin/AnpaiAX`，再用 `AXIsProcessTrusted()` 检查授权，不主动弹出系统授权请求。如果提示未授权，在「系统设置 → 隐私与安全性 → 辅助功能」点击加号，选择该固定可执行文件并启用。文件在 Finder 里可用「前往文件夹」输入 `仓库路径/tests/ui/bin/AnpaiAX` 找到。授权的是 **AnpaiAX**，不是 Anpai.app。再次运行上面的命令检查；若刚启用后仍不生效，退出运行脚本的终端会话并重试。辅助工具源码更新时，脚本会拒绝覆盖原文件；删除 `tests/ui/bin` 后重新运行检查，并在必要时重新授权。
+脚本首次会编译并签名固定位置的 `tests/ui/bin/AnpaiAX`。检查只查询权限，不弹出系统授权请求。正常情况下，macOS 检查这个固定文件的辅助功能授权，从终端、tmux 或编辑器运行都用同一条授权。
+
+如果提示未授权，在「系统设置 → 隐私与安全性 → 辅助功能」点击加号，选择这份 `AnpaiAX` 并启用。可在 Finder 用「前往文件夹」定位 `仓库路径/tests/ui/bin/AnpaiAX`。再次运行检查。若固定文件已启用仍未通过，而且输出显示「已回退」，请给启动它的终端或负责程序授权。若输出仍按固定文件检查，请核对授权列表对应的文件路径。
+
+辅助工具源码更新时，脚本会拒绝覆盖原文件。删除 `tests/ui/bin` 后重新运行检查，并在必要时重新授权。
 
 截图只针对本次测试的 App 窗口。测试前会无提示检查屏幕录制权限；需要截图时，可在「系统设置 → 隐私与安全性 → 屏幕录制」中启用 AnpaiAX。若系统另外列出截图调用程序，也需启用它。未授权或系统拒绝截图时，结果表会写明原因，不截取其他窗口或整个屏幕。
 
@@ -24,7 +28,7 @@ ANPAI_LIANG_PATH=/path/to/liang-pin ~/.local/bin/python3.12 tests/ui/run.py --mi
 
 脚本先拒绝 CI 和已运行的 Anpai App，然后持锁检查冷却时间，构建临时签名包，启动独立 E1 服务并确认控制口，最后只启动一次 App。测试过程中仅重启隔离服务，不重启 App。测试结果写入 `tests/ui/results/LAST-RUN.md`，可用的窗口截图写入同目录。返回码 0 表示已执行的步骤没有失败；“部分通过”和“未执行”仍需人工审阅，不能当作完整验收通过。
 
-冷却从 **App 退出时**开始，至少 10 分钟；未到时间拒绝运行。工作区的 `tests/ui/.state/` 和本机用户专用 `/private/tmp/anpai-ui-automation-<uid>/` 都记录时间，本机不同工作树共享锁和冷却记录。不要删除记录、改系统时钟或换工作区来绕过限制。如果脚本中断，记录会保留为未完成状态并拒绝重跑；确认没有 Anpai App 窗口和进程后执行：
+冷却从 **App 退出时**开始，至少 10 分钟；未到时间拒绝运行。工作区的 `tests/ui/.state/` 和本机用户专用 `/private/tmp/anpai-ui-automation-<uid>/` 都记录时间，本机不同工作树共享锁和冷却记录。不要删除记录、改系统时钟或换工作区来绕过限制。建包和验签发生在记录启动之前，此时失败不会计入冷却。从记录启动到确认 App 退出之间，如果脚本中断，记录会保留为未完成状态并拒绝重跑；确认没有 Anpai App 窗口和进程后执行：
 
 ```sh
 ~/.local/bin/python3.12 tests/ui/run.py --recover-after-crash
@@ -38,7 +42,9 @@ ANPAI_LIANG_PATH=/path/to/liang-pin ~/.local/bin/python3.12 tests/ui/run.py --mi
 PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 ```
 
-测试安全门、授权缺失时不启动、隔离环境和 E1 fake 对话及服务重启。它不启动 App；E1 检查需要本机 loopback 权限。文件名有意不用 `test*.py`，避免被仓库的自动测试发现机制收进 smoke。
+测试安全门、授权缺失时不启动、隔离环境和 E1 fake 对话及服务重启。用上面的命令准备好 AnpaiAX 后，检查还会验证独立启动和回退启动都能应答 `trusted`。它不启动 App；E1 检查需要本机 loopback 权限。文件名有意不用 `test*.py`，避免被仓库的自动测试发现机制收进 smoke。
+
+默认还会用最小签名包走一遍里程碑的验签逻辑。它验证允许生成 Python 字节码时签名包仍可通过严格验签，并检查验签失败时是否报告受影响的资源。这个夹具无需构建 Swift。
 
 注意：现有 `mac/Tests/AnpaiShellTests/InteractionTests.swift` 会在 `swift test` 中显示合成 `NSWindow`，不属于无界面检查。开发期间不要反复运行它；也不要用其他测试绕过单窗口和冷却规则。
 
