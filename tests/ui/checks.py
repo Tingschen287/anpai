@@ -1,22 +1,27 @@
 """Run explicitly: python3.12 tests/ui/checks.py. Never starts an App."""
+import ast
 import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import core.testing
+import evidence
 import fixture
 import harness
 import run
+import runtime
+from fake_work import ARTIFACT, HANDOFFS, TITLES
 
 
 class GateTests(unittest.TestCase):
@@ -88,8 +93,170 @@ class AXTests(unittest.TestCase):
         self.assertFalse(ax.uses_own_identity)
         self.assertIn('按启动它的终端', output)
 
+    def test_request_cannot_supply_pid_or_echo_text(self):
+        ax = harness.AX()
+        self.addCleanup(ax.close)
+        ax.stdin.write('{"command":"trusted","pid":1,"request":"private body"}\n')
+        ax.stdin.flush()
+        self.assertEqual(json.loads(ax.stdout.readline()), {'ok': False, 'error': 'INVALID_REQUEST'})
+
+
+class AXBoundaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-ax-checks-', dir='/private/tmp')
+        cls.addClassCleanup(tmp.cleanup)
+        cls.binary = Path(tmp.name) / 'ax-checks'
+        harness.compile_helper(cls.binary, checks=True)
+
+    def check_swift(self, check, *args):
+        subprocess.run([str(self.binary), check, *args], check=True, timeout=15)
+
+    def test_foreign_elements_and_raw_ax_fields_are_rejected_in_swift(self):
+        self.check_swift('redaction')
+        dynamic = f"decision-d-{'a' * 32}-option-1"
+        self.assertEqual(evidence.safe_node({'id': dynamic, 'role': 'AXButton'}), {'id': dynamic, 'role': 'AXButton'})
+        for identifier in (dynamic + '\n', dynamic + '٣', 'private id'):
+            self.assertEqual(evidence.safe_node({'id': identifier, 'role': 'AXPrivateRole', 'subrole': 'AXPrivateSubrole'}),
+                             {'id': '[已隐去]', 'id_length': len(identifier), 'role': 'other', 'subrole': 'other'})
+        self.assertEqual(evidence.safe_node({'id': '[已隐去]', 'id_length': 21}),
+                         {'id': '[已隐去]', 'id_length': 21})
+
+    def test_confirmation_reselects_only_marked_new_modals(self):
+        self.check_swift('confirmation')
+
+    def test_bundle_path_and_exited_binding_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
+            self.check_swift('binding', tmp)
+
+    def test_recovery_does_not_press_when_there_is_no_known_cancel(self):
+        source = (harness.HERE / 'AXDriver.swift').read_text()
+        dismiss = source.split('func dismiss(', 1)[1].split('func error(', 1)[0]
+        self.assertIn('["bot-cancel", "work-content-close"]', dismiss)
+        self.assertIn('kAXCancelButtonAttribute', dismiss)
+        self.assertNotIn('kAXCancelAction', source)
+        self.assertNotIn('dropFirst()', dismiss)
+        self.assertNotIn('"title":', dismiss)
+        self.assertNotIn('.first', dismiss)
+
+        ax = Mock()
+        ax.call.return_value = {'ok': False, 'error': 'MODAL_UNCLOSABLE'}
+        ui = runtime.UI(ax, None, {'id': 'supervisor'})
+        with self.assertRaisesRegex(runtime.CheckFailed, '缺少已知的取消或关闭控件'):
+            ui.recover()
+        ax.call.assert_called_once_with('dismiss')
+
+    def test_stop_requires_the_current_owned_session_and_turn(self):
+        self.check_swift('turn')
+        bot = {'id': 'bot'}
+        ax, service = Mock(), Mock()
+        ui = runtime.UI(ax, service, bot)
+        ui.bot = bot
+        turn = runtime.Turn('bot', 'a' * 32, 'b' * 32)
+        identity = {'session_id': turn.session_id, 'turn_id': turn.id}
+        with patch.object(ui, 'latest', return_value={'id': turn.session_id}) as latest, \
+             patch.object(ui, 'turn_state', return_value='running') as state:
+            self.assertFalse(ui.visible_owned(turn))
+            ui.sessions.add(turn.session_id)
+            self.assertFalse(ui.visible_owned(turn))
+            ui.turns[turn.session_id] = turn
+            latest.return_value = {'id': 'other-session'}
+            self.assertFalse(ui.visible_owned(turn))
+            latest.return_value = {'id': turn.session_id}
+            state.return_value = 'succeeded'
+            self.assertFalse(ui.visible_owned(turn))
+            ax.call.assert_not_called()
+            state.return_value = 'running'
+            ax.call.return_value = {'ok': False, 'error': 'TURN_IDENTITY_UNVERIFIED'}
+            with self.assertRaisesRegex(runtime.CheckFailed, '核对选中会话'):
+                ui.stop_turn(turn, timeout=0.01)
+            ax.call.assert_called_once_with('check_owned_turn', **identity)
+            ax.call.reset_mock()
+            ax.call.side_effect = [{'ok': True}, {'ok': False, 'error': 'TURN_IDENTITY_UNVERIFIED'}]
+            with self.assertRaisesRegex(runtime.CheckFailed, '打断前无法再核对'):
+                ui.stop_turn(turn)
+            self.assertEqual(ax.call.call_args_list, [call('check_owned_turn', **identity), call('stop_owned_turn', **identity)])
+            ax.call.reset_mock()
+            ax.call.side_effect = [{'ok': True}, {'ok': True}]
+            ui.stop_turn(turn)
+            self.assertEqual(ax.call.call_args_list, [call('check_owned_turn', **identity), call('stop_owned_turn', **identity)])
+
+    def test_ready_waits_for_fake_to_finish_when_stop_identity_is_missing(self):
+        bot = {'id': 'bot'}
+        turn = runtime.Turn('bot', 'a' * 32, 'b' * 32)
+        ax, service = Mock(), Mock()
+        ax.call.return_value = {'ok': False, 'error': 'TURN_IDENTITY_UNVERIFIED'}
+        service.process.poll.return_value = None
+        ui = runtime.UI(ax, service, bot)
+        ui.bot = bot
+        ui.sessions.add(turn.session_id)
+        ui.turns[turn.session_id] = turn
+
+        def probe(action, label, _timeout):
+            if label == '既有会话就绪':
+                raise runtime.CheckFailed(label)
+            return action()
+
+        with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), patch.object(ui, 'lead'), \
+             patch.object(ui, 'latest', return_value={'id': turn.session_id}), \
+             patch.object(ui, 'turn_state', return_value='running'), patch.object(ui, 'element', return_value=True):
+            ui.ready(bot)
+        ax.call.assert_called_once_with('check_owned_turn', session_id=turn.session_id, turn_id=turn.id)
+        streams = [script['steps'] for script in fixture.configuration()['fake']['scripts']
+                   if script['match'] in ('UI持续', 'UI未知')]
+        self.assertEqual(len(streams), 2)
+        for stream, result in streams:
+            self.assertGreater(stream['count'], 0)
+            self.assertEqual(result, {'result': 'success'})
+
+    def test_confirmation_distinguishes_missing_modal_from_missing_button(self):
+        def probe(action, label, _timeout):
+            if not action():
+                raise runtime.CheckFailed(label)
+
+        for modal in (False, True):
+            with self.subTest(modal=modal):
+                ax = Mock()
+                ax.call.side_effect = [{'ok': True}, {'ok': modal}, {'ok': False}]
+                ui = runtime.UI(ax, None, {})
+                with patch.object(ui, 'press'), patch.object(runtime, 'wait_for', probe):
+                    reason = '弹层里找不到按钮' if modal else '提交后没出现弹层'
+                    with self.assertRaisesRegex(runtime.CheckFailed, reason):
+                        ui.confirm('resume', 'conversation-resume')
+                self.assertEqual([call.args[0] for call in ax.call.call_args_list],
+                                 ['arm_confirmation', 'modal', 'confirm'] if modal else ['arm_confirmation', 'modal'])
+
 
 class PreflightTests(unittest.TestCase):
+    def test_binding_mismatch_only_terminates_the_spawn_handle(self):
+        for bind in ({'ok': True, 'bound_pid': 82}, {'ok': False}):
+            with self.subTest(bind=bind), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                results = Path(tmp)
+                ax, service, process = Mock(), Mock(), Mock(pid=81, returncode=0)
+                ax.call.side_effect = [{'trusted': True}, {'ok': True, 'running': False},
+                                       {'ok': True, 'running': False}, bind]
+                process.poll.side_effect = [None, 0, 0]
+
+                def probe(action, label, _timeout):
+                    if not action():
+                        raise runtime.CheckFailed(label)
+
+                with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                     patch.object(run, 'Gate'), patch.object(run, 'Service', return_value=service), \
+                     patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
+                     patch.object(run, 'wait_for', probe), patch.object(run.subprocess, 'run'), \
+                     patch.object(run.subprocess, 'Popen', return_value=process), \
+                     patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
+                     patch.object(sys, 'argv', ['run.py', '--milestone']), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(runtime.CheckFailed):
+                        run.main()
+                self.assertEqual([item.args[0] for item in ax.call.call_args_list],
+                                 ['trusted', 'running', 'running', 'bind'])
+                process.terminate.assert_called_once_with()
+                process.wait.assert_called_once_with(timeout=20)
+                [tree] = results.glob('*-setup-ax.json')
+                self.assertEqual(json.loads(tree.read_text())['error'], 'NO_APP')
+
     def test_no_permission_exits_before_service_or_app(self):
         class DeniedAX:
             def call(self, command, **_):
@@ -132,13 +299,95 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(len(parsed['scripts']), 7)
         self.assertEqual(fixture.supervisor()['executors'][0]['cli'], 'fake')
 
-    def test_dependent_steps_do_not_execute_after_failure(self):
-        class UI:
-            def screenshot(self, _): return '无'
-        suite = run.Suite(UI(), {})
-        suite.run('first', 'first', lambda: (_ for _ in ()).throw(AssertionError('no')))
-        suite.run('next', 'next', lambda: self.fail('must not run'), ('first',))
-        self.assertEqual([row[2] for row in suite.rows], ['失败', '未执行'])
+class ResultTests(unittest.TestCase):
+    def test_step_table_covers_runner_in_order_and_only_depends_on_earlier_steps(self):
+        tree = ast.parse(Path(run.__file__).read_text())
+        scenarios = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == 'scenarios')
+        steps = [node.args[0].value for node in sorted(ast.walk(scenarios), key=lambda node: getattr(node, 'lineno', 0))
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'run']
+        self.assertEqual(steps, list(runtime.STEPS))
+        seen = set()
+        for name, (_, dependencies) in runtime.STEPS.items():
+            self.assertEqual(len(dependencies), len(set(dependencies)))
+            self.assertTrue(set(dependencies) <= seen)
+            seen.add(name)
+
+    def test_selectors_match_product_identifiers(self):
+        swift = '\n'.join(path.read_text() for path in (harness.ROOT / 'mac/Sources').rglob('*.swift'))
+        product = set(re.findall(r'\.accessibilityIdentifier\("([^"]+)"\)', swift))
+        product = {re.sub(r'\\\([^)]*\)', '*', selector) for selector in product}
+        prefixes = ('bot-', 'conversation-', 'decision-', 'lead-', 'section-', 'work-')
+        selectors = {'decisions'}
+        helper = (harness.HERE / 'AXDriver.swift').read_text()
+        selectors.update(re.findall(r'"((?:bot|work|conversation|decision)-[a-z][a-z-]+)"', helper))
+        for filename in ('runtime.py', 'milestones.py', 'run.py'):
+            tree = ast.parse((harness.HERE / filename).read_text())
+            parts = {piece for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for piece in node.values}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.JoinedStr):
+                    selector = ''.join(piece.value if isinstance(piece, ast.Constant) else '*' for piece in node.values)
+                elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node not in parts:
+                    selector = node.value
+                else:
+                    continue
+                if selector.startswith(prefixes) and re.fullmatch(r'[a-z0-9*-]+', selector):
+                    selectors.add(selector + '*' if selector.endswith('-') else selector)
+        for selector in sorted(selectors):
+            actual = re.sub(r'(?<=-)\d+(?=-|$)', '*', selector)
+            if actual == 'bot-executor-*-*':
+                for field in ('cli', 'effort', 'model'):
+                    self.assertIn('bot-executor-*-' + field, product)
+            else:
+                self.assertIn(actual, product, selector)
+
+    def test_failure_saves_redacted_artifacts_before_recovery_and_runs_independent_steps(self):
+        class App:
+            run_id = 'safe'
+
+            def __init__(self):
+                self.ax = self
+                self.recovered = False
+                self.notes = []
+
+            def call(self, command, **_):
+                assert not self.recovered
+                row = {'role': 'AXTextField', 'id': 'conversation-input', 'title': 'SECRET TITLE',
+                       'description': 'SECRET DESCRIPTION', 'value': 'SECRET BODY', 'enabled': True,
+                       'title_length': 12, 'description_length': 18, 'value_length': 11}
+                return {'ok': True, 'nodes': [row], 'node': row}
+
+            def recover(self):
+                self.recovered = True
+
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'service.log').write_text('{"host": "127.0.0.1", "port": 12345}\nRuntimeError: SECRET LOG\n')
+            app = App()
+            service = type('Service', (), {'root': root})()
+            with patch.object(runtime, 'RESULTS', root), patch.dict(runtime.STEPS, {
+                    'next': ('依赖样例', ('m1-4',)),
+            }):
+                suite = runtime.Suite(app, service)
+                def fail():
+                    app.notes.append('AX 已接受点击')
+                    runtime.require(False, '固定失败提示')
+
+                suite.run('m1-4', fail)
+                suite.run('next', lambda: self.fail('blocked step ran'))
+                suite.run('m1-5', lambda: '独立执行' if app.recovered else self.fail('not recovered'))
+                suite.report(True)
+            report = (root / 'LAST-RUN.md').read_text()
+            self.assertIn('| 编号 | 内容 | 结果 | 证据与限制 | 界面证据 | 失败现场 |', report)
+            self.assertIn('AX 已接受点击', report)
+            self.assertIn('safe-m1-4-ax.json，safe-m1-4-service.log', report)
+            self.assertTrue(all(len(line.split('|')) == 8 for line in report.splitlines() if line.startswith('|')))
+            self.assertEqual([row[2] for row in suite.rows], ['失败', '未执行', '通过'])
+            tree = json.loads((root / 'safe-m1-4-ax.json').read_text())
+            self.assertEqual(tree['nodes'][0]['value_length'], len('SECRET BODY'))
+            self.assertEqual(tree['focus']['role'], 'AXTextField')
+            log = (root / 'safe-m1-4-service.log').read_text()
+            self.assertIn('loopback 端口 12345', log)
+            self.assertNotIn('SECRET', report + log + json.dumps(tree))
 
 
 class BundleSigningTests(unittest.TestCase):
@@ -207,12 +456,22 @@ class E1Tests(unittest.TestCase):
                 self.assertEqual(result['state'], 'succeeded')
                 audit = (service.data / 'run/test/audit.jsonl').read_text()
                 self.assertIn('"event": "start"', audit)
+                cursor = service.get('/v1/snapshot')
+                status, content = service.request('POST', '/v1/content', {'text': 'UI外来', 'media_type': 'text/plain'})
+                self.assertEqual(status, 201)
+                body.update(mid='ui-check-tool', body_ref=content)
+                status, receipt = service.request('POST', f'/v1/sessions/{sid}/messages', body, headers)
+                self.assertEqual(status, 201)
+                tool_turn = runtime.Turn(bot['id'], sid, receipt['turn']['id'])
+                ui = runtime.UI(None, service, bot)
+                ui.tool_receipt(tool_turn, cursor, fixture.FOREIGN)
+                run.wait_for(lambda: ui.turn_state(tool_turn) == 'succeeded', '工具回执回合完成', 15)
                 status, content = service.request('POST', '/v1/content', {'text': 'UI未知', 'media_type': 'text/plain'})
                 self.assertEqual(status, 201)
                 body.update(mid='ui-check-running', body_ref=content)
                 status, receipt = service.request('POST', f'/v1/sessions/{sid}/messages', body, headers)
                 self.assertEqual(status, 201)
-                run.wait_for(lambda: (service.data / 'run/test/audit.jsonl').read_text().count('"event": "start"') >= 2,
+                run.wait_for(lambda: (service.data / 'run/test/audit.jsonl').read_text().count('"event": "start"') >= 3,
                              '持续 fake 已启动', 10)
                 service.stop()
                 service.start()
@@ -220,6 +479,69 @@ class E1Tests(unittest.TestCase):
                 self.assertTrue(service.test_status()['test_mode'])
                 recovered = next(s for s in service.get('/v1/sessions')['items'] if s['id'] == sid)
                 self.assertEqual(recovered['state'], 'unknown')
+
+    def test_m2_fake_tools_dispatch_switch_handoff_and_review_without_window(self):
+        with tempfile.TemporaryDirectory(prefix='aui-m2-', dir='/private/tmp') as tmp:
+            service = harness.Service(tmp, '/unused/Anpai.app')
+            with patch.object(service, 'signing', return_value=[]):
+                try:
+                    service.start()
+                    lead = service.seed()
+                    crew = service.seed_crew(lead)
+
+                    def open_session(bot):
+                        code, session = service.request('POST', '/v1/sessions',
+                                                        {'bot_id': bot['id'], 'workdir': bot['studio']})
+                        self.assertEqual(code, 201)
+                        return session
+
+                    leases = {}
+
+                    def send(session, prompt):
+                        sid = session['id']
+                        if sid not in leases:
+                            code, lease = service.request('POST', f'/v1/sessions/{sid}/lease/acquire', {'holder': 'window'})
+                            self.assertEqual(code, 201)
+                            leases[sid] = lease
+                        lease = leases[sid]
+                        code, ref = service.request('POST', '/v1/content', {'text': prompt, 'media_type': 'text/plain'})
+                        self.assertEqual(code, 201)
+                        code, receipt = service.request('POST', f'/v1/sessions/{sid}/messages',
+                            {'mid': prompt, 'thread': sid, 'to': session['bot_id'], 'kind': 'question', 'body_ref': ref},
+                            {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])})
+                        self.assertEqual(code, 201)
+                        turn = receipt['turn']['id']
+                        wait_for_turn = lambda: service.get(f'/v1/sessions/{sid}/turns/{turn}')['state'] == 'succeeded'
+                        run.wait_for(wait_for_turn, 'fake 主管或验收者工具返回', 15)
+
+                    first = open_session(lead)
+                    send(first, 'UI派活')
+                    tasks = service.get('/v1/tasks')['items']
+                    self.assertEqual([t['title'] for t in tasks], list(TITLES.values()))
+                    changed, checked = tasks
+
+                    def runs(task):
+                        return service.get(f"/v1/tasks/{task['id']}/runs")['items']
+
+                    run.wait_for(lambda: len(runs(changed)) == 2 and runs(changed)[-1]['status'] == 'running'
+                                 and runs(checked)[-1]['status'] == 'running', '额度耗尽后两位执行者并行', 15)
+                    (service.root / 'release').touch()
+                    run.wait_for(lambda: all(runs(t)[-1]['status'] == 'done' for t in tasks), '两次 fake 交回', 15)
+                    self.assertIn(HANDOFFS[True], (service.workspace / 'change' / ARTIFACT).read_text())
+                    send(first, 'UI整理交回')
+                    tool_log = service.root / 'fake-tools.log'
+                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'waiting',
+                                     tool_log.read_text() if tool_log.exists() else '')
+                    self.assertEqual(service.get(f"/v1/tasks/{checked['id']}")['state'], 'done')
+                    reviewer = open_session(crew['reviewer'])
+                    for title in ('UI验收返工', 'UI验收通过'):
+                        send(reviewer, title)
+                    self.assertEqual([r['verdict'] for r in service.get(f"/v1/tasks/{changed['id']}/reviews")['items']],
+                                     ['rework', 'pass'])
+                    send(first, 'UI收尾')
+                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'done')
+                finally:
+                    service.close()
 
 
 if __name__ == '__main__':
