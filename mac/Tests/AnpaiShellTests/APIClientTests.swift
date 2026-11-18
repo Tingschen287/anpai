@@ -54,9 +54,14 @@ private actor ReplayTransport: APITransport {
     var sparse = false
     var brokenStart: String?
     func startAtFive(broken: String? = nil) { sparse = true; brokenStart = broken }
+    var sparseLastPageRead = false
+    let sparseOutput = Data(#"{"version":1,"epoch":"fixture","seq":5,"type":"session.output","data":{"session_id":"fixture","turn_id":"turn","offset":0,"chunk":"tail","late":false}}"#.utf8)
     let malformedSource: MalformedSource?
-    init(malformedSource: MalformedSource? = nil) throws {
+    let damagedReplayReads: Int
+    var replayReads = 0
+    init(malformedSource: MalformedSource? = nil, damagedReplayReads: Int = 0) throws {
         events = try eventFixtures(); self.malformedSource = malformedSource
+        self.damagedReplayReads = damagedReplayReads
     }
     func data(for r: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(r)
@@ -65,7 +70,8 @@ private actor ReplayTransport: APITransport {
         var status = 200
         var object: Any
         if r.url!.path == "/v1/snapshot" {
-            object = ["epoch": "fixture", "high_watermark": 0,
+            let watermark = sparseLastPageRead ? 5 : damagedReplayReads > 0 ? 2 : 0
+            object = ["epoch": "fixture", "high_watermark": watermark,
                       "objects": ["bots": [], "sessions": [], "tasks": [], "decisions": []]] as [String: Any]
         } else if q["epoch"] != "fixture" {
             expired = true; status = 410
@@ -75,7 +81,9 @@ private actor ReplayTransport: APITransport {
             let range: Range<Int>
             let next: Int?
             switch (connects, after) {
-            case (0, 0) where sparse: range = 4..<5; next = brokenStart == "last" ? nil : brokenStart == "mismatch" ? 6 : 5
+            case (0, 0) where sparse:
+                range = 4..<5
+                next = ["last", "sparse-last"].contains(brokenStart) ? nil : brokenStart == "mismatch" ? 6 : 5
             case (0, 5) where sparse: range = 5..<6; next = nil
             case (0, 0): range = 0..<2; next = 2
             case (0, _): range = 0..<0; next = nil
@@ -90,6 +98,14 @@ private actor ReplayTransport: APITransport {
             if after == 0, sparse {
                 if brokenStart == "first" { items = [[:], items[0]] }
                 if brokenStart == "last" { items[0]["seq"] = 1_000_000 }
+                if brokenStart == "sparse-last" {
+                    sparseLastPageRead = true
+                    items = [try JSONSerialization.jsonObject(with: sparseOutput) as! [String: Any]]
+                }
+            }
+            if damagedReplayReads > 0, after == 0 {
+                replayReads += 1
+                if replayReads <= damagedReplayReads { items[1]["seq"] = 1_000_000 }
             }
             if range.contains(1) {
                 if malformedSource == .http { items[1 - range.lowerBound] = malformed(events[1]) }
@@ -104,6 +120,10 @@ private actor ReplayTransport: APITransport {
     }
     func socket(for r: URLRequest) async throws -> any APIEventSocket {
         requests.append(r); connects += 1
+        if brokenStart == "sparse-last" {
+            let duplicate = try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: sparseOutput)
+            return FakeSocket([duplicate, events[5], events[6]])
+        }
         if sparse { return FakeSocket([events[5], events[6]]) }
         let frames = connects == 1 ? [events[1], events[4]]
             : malformedSource == .socket ? [events[5], events[6], events[6], events[7]]
@@ -212,6 +232,7 @@ struct APIClientTests {
             #expect(await transport.connects == 2)
             #expect(await transport.expired == (epoch != "fixture"))
             let requests = await transport.requests
+            #expect(requests.filter { $0.url?.path == "/v1/snapshot" }.count == (epoch == "fixture" ? 0 : 1))
             #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-only" })
             #expect(requests.filter { $0.url!.scheme == "ws" }.last!.url!.query!.contains("after=6"))
         }
@@ -252,6 +273,54 @@ struct APIClientTests {
             }
         }
         #expect(applied.all == [0, 5, 6, 7])
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 1)
+    }
+
+    @Test func newEpochVerifiesSparseLastPageAndAppliesOutputOnce() async throws {
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        let transport = try ReplayTransport()
+        await transport.startAtFive(broken: "sparse-last")
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let stream = APIStream(client: client, restoredCursor: .init(epoch: "old", seq: 99))
+        let snapshots = Applied(), outputs = Applied()
+        await #expect(throws: Stop.self) {
+            try await stream.run(retryDelay: .zero) { update, cursor in
+                if case .snapshot = update { snapshots.add(cursor.seq) }
+                if case .event(let event) = update, case .output(let output) = event.payload {
+                    #expect(output.chunk == "tail")
+                    outputs.add(cursor.seq)
+                }
+                if cursor.seq == 7 { throw Stop() }
+            }
+        }
+        #expect(snapshots.all == [0])
+        #expect(outputs.all == [5])
+        #expect(await stream.cursor == .init(epoch: "fixture", seq: 6))
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
+    }
+
+    @Test(arguments: [1, 2]) func retriesDamagedReplayAndRebasesAfterTwoFailures(_ failures: Int) async throws {
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        let transport = try ReplayTransport(damagedReplayReads: failures)
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let stream = APIStream(client: client, restoredCursor: .init(epoch: "fixture", seq: 0))
+        let snapshots = Applied(), gaps = Applied(), applied = Applied()
+        await #expect(throws: Stop.self) {
+            try await stream.run(retryDelay: .zero) { update, cursor in
+                if cursor.seq == 6 { throw Stop() }
+                switch update {
+                case .snapshot: snapshots.add(cursor.seq)
+                case .skipped(let gap, _, _):
+                    #expect(gap == cursor)
+                    gaps.add(gap.seq)
+                case .event: applied.add(cursor.seq)
+                }
+            }
+        }
+        #expect(await transport.replayReads == 2)
+        #expect(snapshots.all == (failures == 2 ? [2] : []))
+        #expect(gaps.all == (failures == 2 ? [2] : []))
+        #expect(applied.all == (failures == 2 ? Array(3...5) : Array(1...5)))
     }
     @Test(arguments: ["first", "last", "mismatch"])
     func unverifiedEpochStartRetriesSnapshotsWithoutCommitting(_ damage: String) async throws {
@@ -269,7 +338,7 @@ struct APIClientTests {
         }
         #expect(applied.all.isEmpty)
         #expect(await stream.cursor == nil)
-        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 3)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == (damage == "last" ? 6 : 3))
         #expect(await transport.connects == 0)
     }
 

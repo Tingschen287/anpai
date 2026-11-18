@@ -420,7 +420,7 @@ final class ConversationModel {
             } else { values.append(row) }
             rows[key] = cursor
         }
-        watermark = cursor
+        if complete { watermark = cursor }
     }
     private func turnIndex(_ id: String, sessionID: String) -> Int {
         if let i = turns.firstIndex(where: { $0.id == id && $0.sessionID == sessionID }) { return i }

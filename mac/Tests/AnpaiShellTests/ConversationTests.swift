@@ -432,6 +432,26 @@ private actor ConversationTransport: APITransport {
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
     }
 
+    @Test func partialCalibrationOnlyCoversSuccessfullyReadRows() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareCalibration(withTurns: false)
+        await transport.includeDecisions()
+        await transport.breakCollections()
+        model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: "s1", turnID: nil))
+        for _ in 0..<100 where model.unreadableSnapshotRows != 2 { try await Task.sleep(for: .milliseconds(10)) }
+        try #require(model.unreadableSnapshotRows == 2)
+
+        let updates: [(String, [String: Any])] = [("decision.answered", decision(state: "answered")),
+            ("decision.answered", decision("d2", state: "answered")), ("session.state", session(state: "starting"))]
+        for (type, data) in updates {
+            model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, ["version": 1, "epoch": "e", "seq": 3,
+                                                                       "type": type, "data": data])))
+        }
+        #expect(model.decisions.first { $0.id == "d1" }?.state == "answered")
+        #expect(model.decisions.first { $0.id == "d2" }?.state == "open")
+        #expect(model.selectedSession?.state == "starting")
+    }
+
     @Test func cancelledCalibrationRestartsInSameEpochAndIgnoresOldReply() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         await transport.setSnapshotWatermark(2)

@@ -15,7 +15,7 @@ public actor APIStream {
         self.client = client; cursor = restoredCursor
     }
     /// `apply` must atomically commit the update and its checkpoint, or throw without
-    /// side effects. Application failures stop the stream; only transport loss retries.
+    /// side effects. Application failures stop the stream.
     public func run(authentication: APIClient.StreamAuthentication = .bearer,
                     retryDelay: Duration = .seconds(1),
                     onReconnect: @Sendable () -> Void = {},
@@ -24,16 +24,33 @@ public actor APIStream {
         running = true
         defer { running = false }
         var failedStarts = 0
+        var recoveringPage = false
         var reconnecting = false
         var notifiedReconnect = false
         while true {
             try Task.checkCancellation()
             do {
-                if cursor == nil {
+                if recoveringPage, let previous = cursor {
+                    let snapshot = try await client.streamSnapshot()
+                    let next = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
+                    guard next.epoch != previous.epoch || next.seq >= previous.seq else {
+                        throw APIClientError.invalidResponse
+                    }
+                    try commit(.snapshot(snapshot), next, apply)
+                    try commit(.skipped(next, sessionID: nil, turnID: nil), next, apply)
+                    recoveringPage = false
+                } else if cursor == nil {
                     let snapshot = try await client.streamSnapshot()
                     let next = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
                     let page = try await client.streamRecords(after: next)
-                    let checkpoints = try page.checkpoints(after: next, verifyingStart: true)
+                    var startWatermark: Int?
+                    if next.seq == 0, page.next_after == nil,
+                       let first = page.items.first, first.epoch == next.epoch, let seq = first.seq, seq > 1 {
+                        let latest = try await client.streamSnapshot()
+                        guard latest.epoch == next.epoch else { throw APIClientError.invalidResponse }
+                        startWatermark = latest.high_watermark
+                    }
+                    let checkpoints = try page.checkpoints(after: next, verifyingStart: true, startWatermark: startWatermark)
                     try commit(.snapshot(snapshot), next, apply)
                     try consume(page, checkpoints: checkpoints, apply)
                     if page.next_after != nil { try await catchUp(apply) }
@@ -67,6 +84,9 @@ public actor APIStream {
                 } onCancel: { socket.close() }
             } catch let error as ApplicationFailure {
                 throw error.underlying
+            } catch is DamagedReplayPage {
+                recoveringPage = true
+                reconnecting = true
             } catch let error where cursor == nil && !(error is CancellationError) {
                 try Task.checkCancellation()
                 failedStarts += 1
@@ -74,6 +94,7 @@ public actor APIStream {
                 try await Task.sleep(for: retryDelay * failedStarts)
             } catch APIClientError.remote(status: 410, code: "CURSOR_EXPIRED") {
                 cursor = nil
+                recoveringPage = false
                 reconnecting = true
             } catch is URLError {
                 reconnecting = true
@@ -83,6 +104,7 @@ public actor APIStream {
         }
     }
     private struct ApplicationFailure: Error { let underlying: any Error }
+    private struct DamagedReplayPage: Error {}
     private func commit(_ update: Update, _ next: AnpaiAPI.Cursor,
                         _ apply: @Sendable (Update, AnpaiAPI.Cursor) throws -> Void) throws {
         try Task.checkCancellation()
@@ -109,10 +131,21 @@ public actor APIStream {
         }
     }
     private func catchUp(_ apply: @Sendable (Update, AnpaiAPI.Cursor) throws -> Void) async throws {
+        var failedPage: AnpaiAPI.Cursor?
         while true {
+            try Task.checkCancellation()
             let before = cursor!
             let page = try await client.streamRecords(after: before)
-            try consume(page, checkpoints: page.checkpoints(after: before), apply)
+            let checkpoints: [Int]
+            do {
+                checkpoints = try page.checkpoints(after: before)
+            } catch APIClientError.invalidResponse {
+                if failedPage == before { throw DamagedReplayPage() }
+                failedPage = before
+                continue
+            }
+            failedPage = nil
+            try consume(page, checkpoints: checkpoints, apply)
             guard page.next_after != nil else { return }
         }
     }
@@ -146,7 +179,8 @@ struct StreamPage: Decodable, Sendable {
     let items: [StreamRecord]
     @AnpaiAPI.Null var next_after: Int?
 
-    func checkpoints(after cursor: AnpaiAPI.Cursor, verifyingStart: Bool = false) throws -> [Int] {
+    func checkpoints(after cursor: AnpaiAPI.Cursor, verifyingStart: Bool = false,
+                     startWatermark: Int? = nil) throws -> [Int] {
         if verifyingStart, let first = items.first, first.seq == nil { throw APIClientError.invalidResponse }
         var last = cursor.seq
         let checkpoints = try items.map { record in
@@ -155,8 +189,8 @@ struct StreamPage: Decodable, Sendable {
             }
             guard last < Int.max else { throw APIClientError.invalidResponse }
             let seq = record.seq ?? last + 1
-            // The page checkpoint independently corroborates a sparse start.
-            let anchoredStart = last == 0 && record.epoch == cursor.epoch && next_after != nil
+            // A page checkpoint or later snapshot corroborates a sparse start.
+            let anchoredStart = last == 0 && record.epoch == cursor.epoch && (next_after != nil || startWatermark != nil)
             guard seq == last + 1 || anchoredStart else {
                 throw APIClientError.invalidResponse
             }
@@ -164,6 +198,7 @@ struct StreamPage: Decodable, Sendable {
             return seq
         }
         if let next_after, next_after != last || last <= cursor.seq { throw APIClientError.invalidResponse }
+        if let startWatermark, last > startWatermark { throw APIClientError.invalidResponse }
         return checkpoints
     }
 }
