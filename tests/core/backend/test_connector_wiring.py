@@ -79,3 +79,8 @@ class ConnectorWiringTests(unittest.TestCase):
                                          'bot_version': worker['version'], 'task_revision': task['revision']}, reason)
         self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
         self.assertEqual(rows(self.store, 'SELECT id FROM session_turns'), [])
+
+    def test_grok_effort_cannot_supply_cli_flags(self):
+        definition = {**seed.DEFAULT,
+                      'executors': [{'cli': 'grok', 'model': 'fixture', 'effort': '--always-approve'}]}
+        self.assert_conflict('post_bots', definition, 'grok requires a reasoning effort value')

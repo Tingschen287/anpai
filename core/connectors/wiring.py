@@ -44,6 +44,8 @@ class NativeCLI(Connector):
             return 'acp does not support reasoning overrides; use effort "default"'
         if self.cli == 'codex' and effort not in CODEX_EFFORTS:
             return 'codex requires a supported reasoning effort'
+        if self.cli == 'grok' and (not effort or effort.startswith('-') or any(ch.isspace() for ch in effort)):
+            return 'grok requires a reasoning effort value'
 
     def _session(self, spec, executor, *, native=None, resource=None, fresh=False):
         if spec.get('origin') == 'event':
