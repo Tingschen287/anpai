@@ -44,6 +44,9 @@ final class BotEditorModel {
     private struct Pending {
         let input: AnpaiAPI.BotInput, key: String, botID: String?, version: Int?
     }
+    private struct ConnectorList: Decodable, Sendable {
+        let items: [AnpaiAPI.Connector]
+    }
     let client: APIClient
     let original: AnpaiAPI.Bot?
     var name: String
@@ -89,9 +92,27 @@ final class BotEditorModel {
             pending = nil; error = nil; return bot
         } catch let failure as APIClientError {
             if case .remote(let status, let code) = failure, (400..<500).contains(status) || status == 501 {
-                pending = nil; error = status == 409 ? "版本冲突，请关闭后重新打开" : "保存失败 · \(DisplayText.clean(code))"
+                pending = nil
+                if status == 409 {
+                    error = await connectorProblem(request.input.executors)
+                        ?? (request.botID == nil ? "保存失败 · \(DisplayText.clean(code))" : "版本冲突，请关闭后重新打开")
+                } else {
+                    error = "保存失败 · \(DisplayText.clean(code))"
+                }
             } else { error = "保存结果未知，请重试原请求" }
         } catch { self.error = "保存结果未知，请重试原请求" }
+        return nil
+    }
+
+    private func connectorProblem(_ executors: [AnpaiAPI.Executor]) async -> String? {
+        guard let list = try? await client.get(["v1", "connectors"], as: ConnectorList.self) else { return nil }
+        for executor in executors {
+            let cli = DisplayText.clean(executor.cli)
+            guard let connector = list.items.first(where: { $0.id == executor.cli }) else {
+                return "执行者 \(cli) 未注册"
+            }
+            if connector.unavailable_reason != nil { return "执行者 \(cli) 不可用：找不到可执行的 CLI" }
+        }
         return nil
     }
 }

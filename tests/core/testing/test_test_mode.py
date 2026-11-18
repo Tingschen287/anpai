@@ -250,6 +250,9 @@ class EventWakeHTTPTests(Base):
     def test_production_start_keeps_external_event_visible_without_starting_session(self):
         tmp = scratch()
         self.addCleanup(tmp.cleanup)
+        executable = Path(tmp.name) / 'no-claude'
+        executable.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
+        executable.chmod(0o700)
         self.service = Service(tmp.name, config=None, flag=None)
         self.addCleanup(self.service.stop)
         bot = {**BOT, 'executors': [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}],
@@ -295,7 +298,10 @@ class GateTests(Base):
         self.addCleanup(self.service.stop)
         status = self.req('GET', '/v1/status')
         self.assertNotIn('test_mode', status)
-        self.assertEqual([c['id'] for c in status['connectors']], ['claude-code'])
+        self.assertEqual([c['id'] for c in status['connectors']], ['acp', 'claude-code', 'codex', 'grok'])
+        listing = self.req('GET', '/v1/connectors')
+        claude = next(item for item in listing['items'] if item['id'] == 'claude-code')
+        self.assertEqual(claude['unavailable_reason'], 'claude CLI executable not found or not executable')
         self.assertFalse(self.service.state.exists())
 
 
