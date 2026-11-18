@@ -303,6 +303,24 @@ class Store:
             raise StoreError("NOT_FOUND")
         return dict(row)
 
+    def bind_native_session(self, session_id, native_id):
+        """Bind a CLI-assigned id once, on the session and its fenced input resource."""
+        with self._write():
+            session = self.get_session(session_id)
+            if session['cli_session_id'] == native_id:
+                return None
+            if session['cli_session_id'] is not None:
+                raise StoreError('CONFLICT', 'session already has a different native id')
+            updated = self._conn.execute(
+                "UPDATE input_resources SET native_session_id=? WHERE native_session_id IS NULL "
+                "AND id=(SELECT resource_id FROM session_input_resources WHERE session_id=?)",
+                (native_id, session_id),
+            )
+            if updated.rowcount != 1:
+                raise StoreError('CONFLICT', 'resource cannot bind the native id')
+            self._conn.execute("UPDATE sessions SET cli_session_id=? WHERE id=?", (native_id, session_id))
+            return self.get_session(session_id)
+
     def transition_session(self, session_id, state):
         with self._write():
             self._conn.execute("UPDATE sessions SET state=? WHERE id=?", (state, session_id))

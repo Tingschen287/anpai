@@ -14,7 +14,8 @@ from core.dispatch import PolicyError, UsageCounter, fallback, import_legacy, se
 from .events import atomic, rows
 from .registry import validate
 from .redact import redact
-from .sessions import Turn, connector, dispatch, issue_identity, live, save_text, set_state
+from .sessions import (ConnectorError, Turn, connector, dispatch, executor_error, issue_identity,
+                       live, require_executor, save_text, set_state)
 from .tasks import active, header, identity, once
 
 INTERNAL = '@anpai-dispatch'
@@ -195,11 +196,14 @@ def _selection(backend, task, requested, *, exhausted=(), explicit=True, body=No
 
 def _new_session(backend, bot, executor=None):
     executor = executor or bot['definition']['executors'][0]
+    require_executor(backend, executor)
     sid, resource = uuid.uuid4().hex, uuid.uuid4().hex
     spec = {'id': sid, 'bot_id': bot['id'], 'bot_version': bot['version'], 'cli': executor['cli'],
             'workdir': bot['definition']['studio']}
     try:
         native = connector(backend, executor['cli']).start(spec, executor)
+    except ConnectorError as exc:
+        raise APIError(409, 'CONFLICT', str(exc)) from None
     except Exception as exc:
         raise APIError(409, 'CONFLICT') from exc
     backend.store.create_session(sid, bot['id'], executor['cli'], 'dispatch', spec['workdir'],
@@ -271,6 +275,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
             spec = _old_spec(store, bot, session)
             if (body['model'], body['effort']) != (spec['model'], spec['effort']):
                 raise APIError(409, 'CONFLICT')
+        require_executor(backend, spec)
         if session['state'] in ('ended', 'unknown'):
             raise APIError(409, 'CONFLICT')
         if (body['bot_version'] == current['version'] and choice and choice.effort
@@ -411,6 +416,8 @@ def _fallback(backend, old):
         return
     bot = backend.store.get_bot(name)
     spec = bot['definition']['executors'][0]
+    if executor_error(backend, spec):
+        return
     body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
             'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
     who = {'principal': INTERNAL, 'bot_id': None, 'session_id': None}

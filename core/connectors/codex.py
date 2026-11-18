@@ -1,4 +1,5 @@
 """Codex exec adapter; no authentication or ~/.codex configuration access."""
+from core.connectors._environment import child_environment
 from core.connectors.claude import ConnectorError, LeaseGate, Session, Turn
 import errno
 import json
@@ -106,7 +107,7 @@ class CodexConnector:
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
-            env = {**os.environ, **session.env}
+            env = child_environment("codex", session.env)
             try:
                 turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,

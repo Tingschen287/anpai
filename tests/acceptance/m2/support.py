@@ -62,8 +62,8 @@ class Case(unittest.TestCase):
         self.stage = '测试配置'
         if self.point in ('19', '20'):
             self.skipTest('待 owner 试用: 见 tests/acceptance/m2/OWNER-TRIAL.md；后台禁止打开 App 窗口')
-        if self.point == '18' and not any(REAL.values()):
-            self.skipTest('SKIP: 真 ACP/Codex/Grok 默认关闭（ANPAI_M2_REAL_ACP / ANPAI_M2_REAL_CODEX / ANPAI_M2_REAL_GROK）')
+        if self.point == '18':
+            return  # Point 18 exclusively starts the normal service, without the test switch.
         try:
             tmp = tempfile.TemporaryDirectory(prefix='m2-', dir='/private/tmp' if sys.platform == 'darwin' else None)
             self.addCleanup(tmp.cleanup)
