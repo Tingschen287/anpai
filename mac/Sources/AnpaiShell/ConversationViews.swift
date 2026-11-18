@@ -228,6 +228,10 @@ struct ConversationView: View {
                .onChange(of: model.history.map(\.id)) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
               }
             }
+            if model.unreadableMessages > 0 {
+                Text("消息读取失败：\(model.unreadableMessages)").font(.caption).foregroundStyle(.red)
+                    .accessibilityIdentifier("conversation-history-failures")
+            }
             if let message = model.message {
                 HStack {
                     Text(message).foregroundStyle(.red)

@@ -289,6 +289,9 @@ public enum AnpaiAPI {
         public var epoch: String
         public var high_watermark: Int
         public var objects: Objects
+        var unreadableRows = 0
+        var unreadableDecisions = 0
+        private enum CodingKeys: String, CodingKey { case epoch, high_watermark, objects }
         public struct Objects: Codable, Sendable, Equatable {
             public var bots: [Bot]
             public var sessions: [Session]

@@ -55,9 +55,11 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | 标识 | 控件 |
 |---|---|
 | `lead-main`、`lead-<id>`、`decisions` | 主管／bot 列表和要你定 |
+| `shell-snapshot-failures` | 快照条目读取失败数 |
 | `conversation-resume`、`conversation-confirm-resume`、`conversation-start` | 续接、确认续接和启动会话 |
 | `conversation-input`、`conversation-stop`、`conversation-send` | 输入、打断和发送 |
 | `conversation-retry-body-<id>`、`conversation-stream-gap-<seq>` | 重试单条正文、实时更新缺失标记（`<seq>` 为事件序号） |
+| `conversation-history-failures` | 消息元数据读取失败数 |
 | `decision-<id>-option-<n>`、`decision-<id>-submit`、`decision-confirm` | 选项、提交和确认答复 |
 | `bot-search`、`bot-add`、`bot-edit` | 搜索、新建和修改 bot |
 | `bot-name`、`bot-role`、`bot-studio`、`bot-brief` | bot 名称、类型、工作目录和说明 |
@@ -66,6 +68,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | `bot-executor-<n>-up`、`bot-executor-<n>-down`、`bot-executor-<n>-remove`、`bot-executor-add` | 调整执行者顺序、移除和添加 |
 | `bot-cancel`、`bot-save` | 取消、保存或重试原请求 |
 | `work-section`、`work-refresh`、`work-view-toggle` | 进入活与看板、刷新、切换看板和详情 |
+| `work-task-failures` | 活列表读取失败数 |
 | `work-task-<id>`、`work-card-<id>` | 活列表项、看板卡片 |
 | `work-handoff-<run id>-<sha256>`、`work-review-<review id>-notes`、`work-evidence-<sha256>` | 打开交回、验收记录和证据 |
 | `work-content-close` | 关闭内容窗口 |

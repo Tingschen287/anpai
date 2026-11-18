@@ -2,6 +2,17 @@ import Foundation
 import Testing
 @testable import AnpaiShell
 
+private struct ReadinessTransport: APITransport {
+    let botsResponse: String
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try #require(request.url)
+        let body = url.path == "/v1/status"
+            ? #"{"service":"anpai","contract_version":"fixture","connectors":[],"plugins":[],"tripped":false}"# : botsResponse
+        return (Data(body.utf8), try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+}
+
 struct LocalServiceTests {
     @Test func configurationUsesTheSameDataDirectoryAndPort() {
         let home = URL(fileURLWithPath: "/tmp/anpai-test-home", isDirectory: true)
@@ -18,6 +29,17 @@ struct LocalServiceTests {
         #expect(isolated.endpoint.port == 21555)
     }
 
+    @Test @MainActor func readinessChecksBackendEnvelopeDespiteBrokenBot() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only".utf8).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        for (response, ready) in [(#"{"items":[{}],"next_after":null}"#, true), ("{}", false)] {
+            let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: file,
+                                       transport: ReadinessTransport(botsResponse: response))
+            #expect(await LocalServiceLauncher.backendReady(client) == ready)
+        }
+    }
     @Test @MainActor func missingInterpreterIsShownAsAStartupError() async {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let config = LocalServiceConfiguration(environment: [:], home: home, resources: home)

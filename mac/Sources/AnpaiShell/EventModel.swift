@@ -74,15 +74,18 @@ final class EventModel {
         guard result.body_ref == ref, result.media_type == "text/plain" else { throw APIClientError.invalidResponse }
         return result.text
     }
-    private func history(_ event: AnpaiAPI.Event) async throws -> [AnpaiAPI.Action] {
+    private func history(_ event: AnpaiAPI.Event) async throws -> (actions: [AnpaiAPI.Action], partial: Bool) {
         let linked = Set((event.links ?? []).compactMap(\.action_id))
         var byID: [String: AnpaiAPI.Action] = [:]
-        var after = 0
+        var after = 0, partial = false
         while true {
-            let page = try await client.actionInvocations(eventID: event.id, after: after)
-            for action in page.items {
+            let page = try await client.get(["v1", "action-invocations"],
+                query: ["event_id": event.id, "after": String(after), "limit": "100"], as: AvailablePage<AnpaiAPI.Action>.self)
+            if page.failures > 0 { partial = true }
+            for action in page.values {
                 guard action.event_id == event.id || (action.event_id == nil && linked.contains(action.id)) else {
-                    throw APIClientError.invalidResponse
+                    partial = true
+                    continue
                 }
                 byID[action.id] = action
             }
@@ -92,11 +95,15 @@ final class EventModel {
         }
         // Older actions may have the forward link but no optional event_id.
         for id in linked where byID[id] == nil {
-            let action = try await client.get(["v1", "actions", id], as: AnpaiAPI.Action.self)
-            guard action.id == id, action.event_id == nil || action.event_id == event.id else { throw APIClientError.invalidResponse }
+            guard let action = try? await client.get(["v1", "actions", id], as: AnpaiAPI.Action.self),
+                  action.id == id, action.event_id == nil || action.event_id == event.id else {
+                partial = true
+                continue
+            }
             byID[id] = action
         }
-        return byID.values.sorted { $0.created_at == $1.created_at ? $0.id < $1.id : $0.created_at < $1.created_at }
+        let actions = byID.values.sorted { $0.created_at == $1.created_at ? $0.id < $1.id : $0.created_at < $1.created_at }
+        return (actions, partial)
     }
     private func load(_ event: AnpaiAPI.Event, generation current: Int) async {
         async let rawResult = Result(catching: { try await content(event.raw_ref) })
@@ -107,8 +114,9 @@ final class EventModel {
         switch actionHistory {
         case .failure: actionsError = true
         case .success(let result):
-            actions = result
-            for action in result where action.effect == "external" && action.shadow && !action.executed {
+            actions = result.actions
+            actionsError = result.partial
+            for action in actions where action.effect == "external" && action.shadow && !action.executed {
                 guard let ref = action.output_ref else { continue }
                 let value = try? await content(ref)
                 guard generation == current, selectedID == event.id else { return }

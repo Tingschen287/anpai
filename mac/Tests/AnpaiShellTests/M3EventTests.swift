@@ -94,6 +94,8 @@ private actor Replay: APITransport {
     }
 }
 private actor DetailTransport: APITransport {
+    var brokenActions = false
+    func breakActions() { brokenActions = true }
     var requests: [URLRequest] = []
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
@@ -103,6 +105,10 @@ private actor DetailTransport: APITransport {
         switch url.path {
         case "/v1/action-invocations":
             if query["event_id"] != "e1" { throw APIClientError.invalidRequest }
+            if brokenActions, query["after"] == "0" {
+                value = ["items": [action("a1", draft: true), [:], action("other", eventID: "e2")], "next_after": 2]
+                break
+            }
             value = query["after"] == "0" ? ["items": [action("a1", draft: true)], "next_after": 2]
                                              : ["items": [action("a3")], "next_after": NSNull()]
         case "/v1/actions/a2": value = action("a2", eventID: nil)
@@ -115,13 +121,16 @@ private actor DetailTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
 }
 private actor RacingTransport: APITransport {
+    var firstResponse: CheckedContinuation<Void, Never>?
+    func releaseFirstResponse() { firstResponse?.resume(); firstResponse = nil }
+
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
         let result: Any
         if url.path == "/v1/action-invocations" { result = ["items": [], "next_after": NSNull()] }
         else {
             let first = url.lastPathComponent == rawHash
-            if first { try await Task.sleep(for: .milliseconds(80)) }
+            if first { await withCheckedContinuation { firstResponse = $0 } }
             result = ["body_ref": ["path": first ? "fixture/raw" : "fixture/second", "sha256": url.lastPathComponent],
                       "media_type": "text/plain", "text": first ? "first" : "second"]
         }
@@ -269,17 +278,35 @@ struct M3EventTests {
         #expect(await transport.requests.filter { $0.url?.path == "/v1/action-invocations" }.count == 4)
         #expect(model.items.count == 1 && model.drafts["a1"] != nil)
     }
+    @Test @MainActor func damagedActionsKeepAuthorizedRowsAndRawContent() async throws {
+        let file = try token(); defer { try? FileManager.default.removeItem(at: file) }
+        let transport = DetailTransport()
+        await transport.breakActions()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: file, transport: transport)
+        let model = EventModel(client: client)
+        model.replace([try decode(AnpaiAPI.Event.self, event("e1", links: [["action_id": "a2"]]))])
+        model.select("e1")
+        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(model.actionsError && model.actions.map(\.id) == ["a1", "a2", "a3"])
+        #expect(model.raw == "<script>raw</script>")
+    }
     @Test @MainActor func lateDetailCannotReplaceNewSelection() async throws {
         let file = try token(); defer { try? FileManager.default.removeItem(at: file) }
-        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: file, transport: RacingTransport())
+        let transport = RacingTransport()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: file, transport: transport)
         var second = event("e2")
         second["raw_ref"] = ["path": "fixture/second", "sha256": String(repeating: "c", count: 64)]
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1")), try decode(AnpaiAPI.Event.self, second)])
         model.select("e1")
-        try await Task.sleep(for: .milliseconds(10))
+        for _ in 0..<200 where await transport.firstResponse == nil {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        try #require(await transport.firstResponse != nil)
         model.select("e2")
-        try await Task.sleep(for: .milliseconds(120))
+        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        await transport.releaseFirstResponse()
+        try await Task.sleep(for: .milliseconds(30))
         #expect(model.selectedID == "e2" && model.raw == "second" && !model.loading)
     }
     @Test @MainActor func statusAndExternalTextAreInert() throws {
