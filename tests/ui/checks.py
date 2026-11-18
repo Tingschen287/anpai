@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import core.testing
@@ -102,13 +102,32 @@ class AXTests(unittest.TestCase):
 
 
 class AXBoundaryTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-ax-checks-', dir='/private/tmp')
+        cls.addClassCleanup(tmp.cleanup)
+        cls.binary = Path(tmp.name) / 'ax-checks'
+        harness.compile_helper(cls.binary, checks=True)
+
+    def check_swift(self, check, *args):
+        subprocess.run([str(self.binary), check, *args], check=True, timeout=15)
+
     def test_foreign_elements_and_raw_ax_fields_are_rejected_in_swift(self):
-        with tempfile.TemporaryDirectory(prefix='anpai-ax-checks-', dir='/private/tmp') as tmp:
-            binary = Path(tmp) / 'ax-checks'
-            subprocess.run(['/usr/bin/swiftc', '-module-cache-path', '/private/tmp/anpai-ui-swift-cache',
-                            '-D', 'AX_DRIVER_CHECKS', str(harness.HERE / 'AXDriver.swift'), '-o', str(binary)],
-                           check=True, timeout=90)
-            subprocess.run([str(binary)], check=True, timeout=15)
+        self.check_swift('redaction')
+        dynamic = f"decision-d-{'a' * 32}-option-1"
+        self.assertEqual(evidence.safe_node({'id': dynamic, 'role': 'AXButton'}), {'id': dynamic, 'role': 'AXButton'})
+        for identifier in (dynamic + '\n', dynamic + '٣', 'private id'):
+            self.assertEqual(evidence.safe_node({'id': identifier, 'role': 'AXPrivateRole', 'subrole': 'AXPrivateSubrole'}),
+                             {'id': '[已隐去]', 'id_length': len(identifier), 'role': 'other', 'subrole': 'other'})
+        self.assertEqual(evidence.safe_node({'id': '[已隐去]', 'id_length': 21}),
+                         {'id': '[已隐去]', 'id_length': 21})
+
+    def test_confirmation_reselects_only_marked_new_modals(self):
+        self.check_swift('confirmation')
+
+    def test_bundle_path_and_exited_binding_fail_closed(self):
+        with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
+            self.check_swift('binding', tmp)
 
     def test_recovery_does_not_press_when_there_is_no_known_cancel(self):
         source = (harness.HERE / 'AXDriver.swift').read_text()
@@ -116,7 +135,7 @@ class AXBoundaryTests(unittest.TestCase):
         self.assertIn('["bot-cancel", "work-content-close"]', dismiss)
         self.assertIn('kAXCancelButtonAttribute', dismiss)
         self.assertNotIn('kAXCancelAction', source)
-        self.assertNotIn('dropFirst()', source)
+        self.assertNotIn('dropFirst()', dismiss)
         self.assertNotIn('"title":', dismiss)
         self.assertNotIn('.first', dismiss)
 
@@ -128,31 +147,67 @@ class AXBoundaryTests(unittest.TestCase):
         ax.call.assert_called_once_with('dismiss')
 
     def test_stop_requires_the_current_owned_session_and_turn(self):
+        self.check_swift('turn')
         bot = {'id': 'bot'}
         ax, service = Mock(), Mock()
         ui = runtime.UI(ax, service, bot)
         ui.bot = bot
-        turn = runtime.Turn('bot', 'session', 'turn', 'fixture prompt')
+        turn = runtime.Turn('bot', 'a' * 32, 'b' * 32)
+        identity = {'session_id': turn.session_id, 'turn_id': turn.id}
         with patch.object(ui, 'latest', return_value={'id': turn.session_id}) as latest, \
-             patch.object(ui, 'turn_state', return_value='running'), \
-             patch.object(ui, 'messages', return_value=[{'turn_id': 'other', 'message': {'to': 'bot'}}]) as messages, \
-             patch.object(ui, 'contains', return_value=True) as visible:
-            self.assertFalse(ui.active_owned(turn))
+             patch.object(ui, 'turn_state', return_value='running') as state:
+            self.assertFalse(ui.visible_owned(turn))
             ui.sessions.add(turn.session_id)
-            self.assertFalse(ui.active_owned(turn))
+            self.assertFalse(ui.visible_owned(turn))
             ui.turns[turn.session_id] = turn
-            self.assertFalse(ui.active_owned(turn))
-            messages.return_value[0]['turn_id'] = turn.id
             latest.return_value = {'id': 'other-session'}
-            self.assertFalse(ui.active_owned(turn))
+            self.assertFalse(ui.visible_owned(turn))
             latest.return_value = {'id': turn.session_id}
-            visible.return_value = False
-            self.assertFalse(ui.active_owned(turn))
+            state.return_value = 'succeeded'
+            self.assertFalse(ui.visible_owned(turn))
             ax.call.assert_not_called()
-            visible.return_value = True
-            ax.call.return_value = {'ok': True}
+            state.return_value = 'running'
+            ax.call.return_value = {'ok': False, 'error': 'TURN_IDENTITY_UNVERIFIED'}
+            with self.assertRaisesRegex(runtime.CheckFailed, '核对选中会话'):
+                ui.stop_turn(turn, timeout=0.01)
+            ax.call.assert_called_once_with('check_owned_turn', **identity)
+            ax.call.reset_mock()
+            ax.call.side_effect = [{'ok': True}, {'ok': False, 'error': 'TURN_IDENTITY_UNVERIFIED'}]
+            with self.assertRaisesRegex(runtime.CheckFailed, '打断前无法再核对'):
+                ui.stop_turn(turn)
+            self.assertEqual(ax.call.call_args_list, [call('check_owned_turn', **identity), call('stop_owned_turn', **identity)])
+            ax.call.reset_mock()
+            ax.call.side_effect = [{'ok': True}, {'ok': True}]
             ui.stop_turn(turn)
-            ax.call.assert_called_once_with('stop_owned_turn', visible_prompt=turn.prompt)
+            self.assertEqual(ax.call.call_args_list, [call('check_owned_turn', **identity), call('stop_owned_turn', **identity)])
+
+    def test_ready_waits_for_fake_to_finish_when_stop_identity_is_missing(self):
+        bot = {'id': 'bot'}
+        turn = runtime.Turn('bot', 'a' * 32, 'b' * 32)
+        ax, service = Mock(), Mock()
+        ax.call.return_value = {'ok': False, 'error': 'TURN_IDENTITY_UNVERIFIED'}
+        service.process.poll.return_value = None
+        ui = runtime.UI(ax, service, bot)
+        ui.bot = bot
+        ui.sessions.add(turn.session_id)
+        ui.turns[turn.session_id] = turn
+
+        def probe(action, label, _timeout):
+            if label == '既有会话就绪':
+                raise runtime.CheckFailed(label)
+            return action()
+
+        with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), patch.object(ui, 'lead'), \
+             patch.object(ui, 'latest', return_value={'id': turn.session_id}), \
+             patch.object(ui, 'turn_state', return_value='running'), patch.object(ui, 'element', return_value=True):
+            ui.ready(bot)
+        ax.call.assert_called_once_with('check_owned_turn', session_id=turn.session_id, turn_id=turn.id)
+        streams = [script['steps'] for script in fixture.configuration()['fake']['scripts']
+                   if script['match'] in ('UI持续', 'UI未知')]
+        self.assertEqual(len(streams), 2)
+        for stream, result in streams:
+            self.assertGreater(stream['count'], 0)
+            self.assertEqual(result, {'result': 'success'})
 
     def test_confirmation_distinguishes_missing_modal_from_missing_button(self):
         def probe(action, label, _timeout):
@@ -173,6 +228,35 @@ class AXBoundaryTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_binding_mismatch_only_terminates_the_spawn_handle(self):
+        for bind in ({'ok': True, 'bound_pid': 82}, {'ok': False}):
+            with self.subTest(bind=bind), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                results = Path(tmp)
+                ax, service, process = Mock(), Mock(), Mock(pid=81, returncode=0)
+                ax.call.side_effect = [{'trusted': True}, {'ok': True, 'running': False},
+                                       {'ok': True, 'running': False}, bind]
+                process.poll.side_effect = [None, 0, 0]
+
+                def probe(action, label, _timeout):
+                    if not action():
+                        raise runtime.CheckFailed(label)
+
+                with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                     patch.object(run, 'Gate'), patch.object(run, 'Service', return_value=service), \
+                     patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
+                     patch.object(run, 'wait_for', probe), patch.object(run.subprocess, 'run'), \
+                     patch.object(run.subprocess, 'Popen', return_value=process), \
+                     patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
+                     patch.object(sys, 'argv', ['run.py', '--milestone']), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(runtime.CheckFailed):
+                        run.main()
+                self.assertEqual([item.args[0] for item in ax.call.call_args_list],
+                                 ['trusted', 'running', 'running', 'bind'])
+                process.terminate.assert_called_once_with()
+                process.wait.assert_called_once_with(timeout=20)
+                [tree] = results.glob('*-setup-ax.json')
+                self.assertEqual(json.loads(tree.read_text())['error'], 'NO_APP')
+
     def test_no_permission_exits_before_service_or_app(self):
         class DeniedAX:
             def call(self, command, **_):
@@ -378,7 +462,7 @@ class E1Tests(unittest.TestCase):
                 body.update(mid='ui-check-tool', body_ref=content)
                 status, receipt = service.request('POST', f'/v1/sessions/{sid}/messages', body, headers)
                 self.assertEqual(status, 201)
-                tool_turn = runtime.Turn(bot['id'], sid, receipt['turn']['id'], 'UI外来')
+                tool_turn = runtime.Turn(bot['id'], sid, receipt['turn']['id'])
                 ui = runtime.UI(None, service, bot)
                 ui.tool_receipt(tool_turn, cursor, fixture.FOREIGN)
                 run.wait_for(lambda: ui.turn_state(tool_turn) == 'succeeded', '工具回执回合完成', 15)

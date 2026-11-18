@@ -1,28 +1,35 @@
 """Write failure diagnostics. Only known UI labels and structured log metadata survive."""
 import json
 import os
+from pathlib import Path
 import re
 
-IDENTIFIER = re.compile(
-    r'(?:section-(?:conversation|staff)|rail-logo|decisions|main-title|lead-(?:main|[a-f0-9]{32})|'
-    r'decision-(?:confirm|d-[a-f0-9]{32}-(?:option-\d+|submit))|'
-    r'conversation-(?:start|input|send|stop|resume|confirm-resume)|'
-    r'bot-(?:add|edit|search|name|role(?:-lead|-worker|-reviewer)?|studio|brief|cancel|save|executor-add|'
-    r'executor-\d+-(?:cli|model|effort|up|down|remove))|'
-    r'work-(?:section|refresh|view-toggle|content-close|(?:task|card)-[a-f0-9]{32}|'
-    r'handoff-[a-f0-9]{32}-[a-f0-9]{64}|review-[a-f0-9]{32}-notes|evidence-[a-f0-9]{64}))'
-)
+AX_FIELDS = Path(__file__).with_name('ax-fields.json')
+FIELDS = json.loads(AX_FIELDS.read_text(encoding='utf-8'))
+IDENTIFIER_PATTERN = '|'.join(FIELDS['identifier_patterns'])
+IDENTIFIER = re.compile(IDENTIFIER_PATTERN)
+ROLES = frozenset(FIELDS['roles'])
+SUBROLES = frozenset(FIELDS['subroles'])
+REDACTED = '[已隐去]'
 LOG_EXCEPTIONS = frozenset(('OSError', 'TimeoutError', 'RuntimeError', 'ValueError', 'APIError',
                             'BrokenPipeError', 'ConnectionResetError', 'PermissionError', 'FileNotFoundError'))
 DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'WINDOW_NOT_FOUND', 'NO_FOCUS'))
 
 
 def safe_node(row):
-    identifier = row.get('id', '')
-    safe = {'id': identifier if IDENTIFIER.fullmatch(identifier) else ('[已隐去]' if identifier else '')}
-    for key in ('role', 'subrole'):
-        if re.fullmatch(r'AX[A-Za-z]{1,35}', row.get(key, '')):
-            safe[key] = row[key]
+    safe = {}
+    identifier = row.get('id')
+    if isinstance(identifier, str):
+        if IDENTIFIER.fullmatch(identifier):
+            safe['id'] = identifier
+        else:
+            safe['id'] = REDACTED
+            length = row.get('id_length') if identifier == REDACTED else None
+            safe['id_length'] = length if type(length) is int and length >= 0 else len(identifier)
+    for key, allowed in (('role', ROLES), ('subrole', SUBROLES)):
+        if key in row:
+            value = row[key]
+            safe[key] = value if isinstance(value, str) and value in allowed else 'other'
     for key in ('parent', 'title_length', 'description_length', 'value_length'):
         if type(row.get(key)) is int:
             safe[key] = row[key]

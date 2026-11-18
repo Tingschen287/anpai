@@ -50,7 +50,6 @@ class Turn:
     bot_id: str
     session_id: str
     id: str
-    prompt: str
 
 
 class UI:
@@ -112,7 +111,7 @@ class UI:
                     and self.content(m['message']['body_ref']) == text]
             require(len(rows) <= 1, '同一次发送产生了多个测试回合')
             if rows:
-                return Turn(bot_id, sid, rows[0]['turn_id'], text)
+                return Turn(bot_id, sid, rows[0]['turn_id'])
             return None
 
         turn = wait_for(sent_turn, '服务读回本轮发送')
@@ -159,25 +158,25 @@ class UI:
     def turn_state(self, turn):
         return self.service.get(f'/v1/sessions/{turn.session_id}/turns/{turn.id}')['state']
 
-    def active_owned(self, turn):
+    def running_owned(self, turn):
         if (turn is None or self.bot is None or self.bot['id'] != turn.bot_id
                 or turn.session_id not in self.sessions or self.turns.get(turn.session_id) != turn):
             return False
         current = self.latest(self.bot)
-        if not current or current['id'] != turn.session_id or self.turn_state(turn) != 'running':
-            return False
-        outgoing = next((m for m in reversed(self.messages(turn.session_id))
-                         if m['message']['to'] == turn.bot_id and m.get('turn_id')), None)
-        return bool(outgoing and outgoing['turn_id'] == turn.id and self.contains(turn.prompt, exact=True))
+        return bool(current and current['id'] == turn.session_id and self.turn_state(turn) == 'running')
+
+    def visible_owned(self, turn):
+        return (self.running_owned(turn)
+                and self.ax.call('check_owned_turn', session_id=turn.session_id, turn_id=turn.id).get('ok') is True)
 
     def stop_turn(self, turn, timeout=8):
-        def stop():
-            return (self.active_owned(turn)
-                    and self.ax.call('stop_owned_turn', visible_prompt=turn.prompt).get('ok') is True)
-        wait_for(stop, '仅打断当前界面的本轮会话与回合', timeout)
+        wait_for(lambda: self.visible_owned(turn), '核对选中会话、活动回合与打断按钮的标识', timeout)
+        reply = self.ax.call('stop_owned_turn', session_id=turn.session_id, turn_id=turn.id)
+        require(reply.get('error') != 'TURN_IDENTITY_UNVERIFIED', '打断前无法再核对界面会话与回合标识')
+        require(reply.get('ok') is True, '打断按钮点击失败')
 
     def restart_running_turn(self, turn):
-        wait_for(lambda: self.active_owned(turn), '重启前确认当前界面是本轮会话与回合', 8)
+        wait_for(lambda: self.visible_owned(turn), '重启前核对界面会话与回合标识', 8)
         self.service.stop()
         self.service.start()
 
@@ -199,7 +198,7 @@ class UI:
         except CheckFailed:
             session = self.latest(bot)
             turn = self.turns.get(session['id']) if session else None
-            if self.element('conversation-stop', action='press') and self.active_owned(turn):
+            if self.visible_owned(turn):
                 self.stop_turn(turn)
             state = wait_for(input_state, '会话可写或可新建', 15)
         if state == 'start':
@@ -257,7 +256,7 @@ class UI:
             wait_for(confirmed, '弹层里找不到按钮', 12)
         except CheckFailed:
             if reply.get('error') == 'MODAL_NOT_FOUND':
-                raise CheckFailed('确认按钮点击前弹层已消失') from None
+                raise CheckFailed('确认时找不到匹配的弹层') from None
             if str(reply.get('error', '')).startswith('AX_'):
                 raise CheckFailed('弹层里的确认按钮无法点击') from None
             raise

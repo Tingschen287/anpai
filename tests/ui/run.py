@@ -182,7 +182,7 @@ def main():
                 root, app = Path(tmp), Path(tmp) / 'Anpai.app'
                 subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
                 service = Service(root, app)
-                process, suite, started = None, None, False
+                process, suite, started, binding_verified = None, None, False, False
                 try:
                     service.start()
                     bot = service.seed()
@@ -196,10 +196,13 @@ def main():
                                                    env=service.app_env(), stdin=subprocess.DEVNULL,
                                                    stdout=log, stderr=log)
                     def bound():
+                        nonlocal binding_verified
                         reply = ax.call('bind', bundle=str(app))
                         if not reply.get('ok'):
                             return False
-                        require(reply.get('bound_pid') == process.pid, '辅助程序绑定的进程与本轮启动进程不同')
+                        pid = reply.get('bound_pid')
+                        require(type(pid) is int and pid == process.pid, '辅助程序绑定的进程与本轮启动进程不同')
+                        binding_verified = True
                         return True
 
                     wait_for(bound, '辅助程序绑定本轮测试包与进程', 45)
@@ -209,12 +212,13 @@ def main():
                 except Exception as exc:
                     if started and suite is None:
                         suite = Suite(None, service)
-                        suite.rows.append(suite.failure('setup', '启动或执行', exc, ax=ax))
+                        suite.rows.append(suite.failure('setup', '启动或执行', exc,
+                                                        ax=ax if binding_verified else None))
                     raise
                 finally:
                     if process and process.poll() is None:
                         try:
-                            if not ax.call('quit').get('ok'):
+                            if not binding_verified or not ax.call('quit').get('ok'):
                                 process.terminate()  # App handles SIGTERM as a normal NSApplication quit
                         except Exception:
                             process.terminate()

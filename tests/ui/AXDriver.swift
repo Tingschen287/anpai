@@ -4,21 +4,68 @@ import ApplicationServices
 import Darwin
 import Foundation
 
+// NOTE_EXIT is latched by the kernel even while the driver waits for its next request.
+final class ProcessExit {
+    private let queue: Int32
+    private var alive = true
+
+    init?(_ pid: pid_t) {
+        let fd = kqueue()
+        guard fd >= 0 else { return nil }
+        var watch = kevent(ident: UInt(pid), filter: Int16(EVFILT_PROC), flags: UInt16(EV_ADD | EV_ONESHOT),
+                           fflags: UInt32(NOTE_EXIT), data: 0, udata: nil)
+        guard kevent(fd, &watch, 1, nil, 0, nil) == 0 else {
+            close(fd)
+            return nil
+        }
+        queue = fd
+    }
+
+    deinit { close(queue) }
+
+    func isAlive() -> Bool {
+        guard alive else { return false }
+        var event = kevent()
+        var immediate = timespec()
+        alive = kevent(queue, nil, 0, &event, 1, &immediate) == 0
+        return alive
+    }
+}
+
 struct Target {
     let pid: pid_t
     let parent: pid_t
     let bundle: URL
     let launched: Date
 
-    static func find(_ path: String) -> Target? {
-        let bundle = URL(fileURLWithPath: path, isDirectory: true).resolvingSymlinksInPath()
-        let directory = bundle.deletingLastPathComponent()
+    private static func resolves(_ path: String, to expected: String) -> Bool {
+        guard let resolved = realpath(path, nil) else { return false }
+        defer { free(resolved) }
+        return String(cString: resolved) == expected
+    }
+
+    private static func matchesAppPath(_ url: URL?, _ expected: String) -> Bool {
+        guard let path = url?.path,
+              path == expected || path == String(expected.dropFirst("/private".count)) else { return false }
+        return resolves(path, to: expected)
+    }
+
+    static func bundlePath(_ path: String) -> URL? {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 5, parts[0].isEmpty, parts[1] == "private", parts[2] == "tmp",
+              parts[4] == "Anpai.app",
+              parts[3].range(of: #"\Aanpai-ui-[a-z0-9_]{8}\z"#, options: .regularExpression) != nil else { return nil }
+        let directory = "/private/tmp/" + parts[3]
         var info = stat()
-        guard bundle.path == path, bundle.lastPathComponent == "Anpai.app",
-              directory.deletingLastPathComponent().path == "/private/tmp",
-              directory.lastPathComponent.range(of: #"^anpai-ui-[a-z0-9_]{8}$"#, options: .regularExpression) != nil,
-              lstat(directory.path, &info) == 0, info.st_uid == getuid(),
-              info.st_mode & (S_IFMT | 0o777) == (S_IFDIR | 0o700) else { return nil }
+        guard lstat(directory, &info) == 0, info.st_uid == getuid(),
+              info.st_mode & (S_IFMT | 0o777) == (S_IFDIR | 0o700),
+              lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+              resolves(path, to: path) else { return nil }
+        return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    static func find(_ path: String) -> Target? {
+        guard let bundle = bundlePath(path) else { return nil }
         let parent = getppid()
         let matches = NSRunningApplication.runningApplications(withBundleIdentifier: "app.anpai.mac").compactMap { app -> Target? in
             guard let launched = app.launchDate else { return nil }
@@ -32,8 +79,8 @@ struct Target {
         guard parent > 1, getppid() == parent,
               let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
               app.bundleIdentifier == "app.anpai.mac", app.launchDate == launched,
-              app.bundleURL?.resolvingSymlinksInPath().path == bundle.path,
-              app.executableURL?.resolvingSymlinksInPath().path == bundle.path + "/Contents/MacOS/Anpai" else { return nil }
+              Self.matchesAppPath(app.bundleURL, bundle.path),
+              Self.matchesAppPath(app.executableURL, bundle.path + "/Contents/MacOS/Anpai") else { return nil }
         var query = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
@@ -116,9 +163,12 @@ struct Scope {
         [kAXTitleAttribute, kAXDescriptionAttribute].contains { string(node, $0) == title }
     }
 
+    func visible(_ node: AXUIElement) -> Bool {
+        (attribute(node, "AXHidden") as? Bool) != true && (attribute(node, "AXVisible") as? Bool) != false
+    }
+
     func isModal(_ node: AXUIElement) -> Bool {
-        guard (attribute(node, "AXHidden") as? Bool) != true,
-              (attribute(node, "AXVisible") as? Bool) != false else { return false }
+        guard visible(node) else { return false }
         let role = string(node, kAXRoleAttribute) ?? ""
         let subrole = string(node, kAXSubroleAttribute) ?? ""
         return [kAXSheetRole, kAXPopoverRole, kAXMenuRole, "AXDialog", "AXAlert"].contains(role)
@@ -127,16 +177,19 @@ struct Scope {
     }
 }
 
-let identifierPattern = #"^(?:section-(?:conversation|staff)|rail-logo|decisions|main-title|lead-(?:main|[a-f0-9]{32})|decision-(?:confirm|d-[a-f0-9]{32}-(?:option-[0-9]+|submit))|conversation-(?:start|input|send|stop|resume|confirm-resume)|bot-(?:add|edit|search|name|role(?:-lead|-worker|-reviewer)?|studio|brief|cancel|save|executor-add|executor-[0-9]+-(?:cli|model|effort|up|down|remove))|work-(?:section|refresh|view-toggle|content-close|(?:task|card)-[a-f0-9]{32}|handoff-[a-f0-9]{32}-[a-f0-9]{64}|review-[a-f0-9]{32}-notes|evidence-[a-f0-9]{64}))$"#
-
 func safeTextFields(_ read: (String) -> String?) -> [String: Any] {
     var row: [String: Any] = [:]
     if let id = read("AXIdentifier") {
-        row["id"] = id.range(of: identifierPattern, options: .regularExpression) != nil ? id : "[已隐去]"
+        if allowedIdentifier(id) {
+            row["id"] = id
+        } else {
+            row["id"] = redactedID
+            row["id_length"] = id.count
+        }
     }
-    for (key, name) in [("role", kAXRoleAttribute), ("subrole", kAXSubroleAttribute)] {
-        if let role = read(name), role.range(of: #"^AX[A-Za-z]{1,35}$"#, options: .regularExpression) != nil {
-            row[key] = role
+    for (key, name, allowed) in [("role", kAXRoleAttribute, axRoles), ("subrole", kAXSubroleAttribute, axSubroles)] {
+        if let role = read(name) {
+            row[key] = allowed.contains(role) ? role : "other"
         }
     }
     for (key, name) in [("title_length", kAXTitleAttribute), ("description_length", kAXDescriptionAttribute),
@@ -144,6 +197,10 @@ func safeTextFields(_ read: (String) -> String?) -> [String: Any] {
         if let value = read(name) { row[key] = value.count }
     }
     return row
+}
+
+func allowedIdentifier(_ identifier: String) -> Bool {
+    identifier.range(of: "\\A(?:\(identifierPattern))\\z", options: .regularExpression) != nil
 }
 
 struct Tree {
@@ -225,7 +282,6 @@ struct Confirmation {
     let identifier: String
     let button: String
     let prior: [AXUIElement]
-    var modal: AXUIElement?
 
     init?(trigger: String, prior: [AXUIElement]) {
         switch trigger {
@@ -240,17 +296,16 @@ struct Confirmation {
     }
 
     func known(_ tree: Tree) -> Bool {
-        tree.nodes.contains { tree.scope.matches($0, title, exact: true) }
-            || tree.select(["id": identifier]) != nil
+        tree.nodes.contains { tree.scope.label($0, title) }
+            || tree.select(["id": identifier, "title": button]) != nil
     }
 
-    mutating func locate(in tree: Tree) -> Bool {
-        let candidates = tree.modals.filter { node in !prior.contains(where: { CFEqual($0, node) }) }
-        if let modal { return candidates.contains { CFEqual($0, modal) } }
-        // A native confirmation may expose no heading. Only accept an unambiguous new modal in that case.
-        modal = candidates.last { known(Tree($0, scope: tree.scope)) }
-        if modal == nil && candidates.count == 1 { modal = candidates[0] }
-        return modal != nil
+    func locate(in tree: Tree) -> AXUIElement? {
+        matchingModal(tree.modals) { known(Tree($0, scope: tree.scope)) }
+    }
+
+    func matchingModal(_ candidates: [AXUIElement], known: (AXUIElement) -> Bool) -> AXUIElement? {
+        candidates.last { node in !prior.contains(where: { CFEqual($0, node) }) && known(node) }
     }
 }
 
@@ -278,11 +333,38 @@ func actionReply(_ result: AXError, success: String = "pressed") -> [String: Any
     result == .success ? ["ok": true, "state": success] : error("AX_\(result.rawValue)")
 }
 
+enum Binding {
+    case unbound
+    case bound(Target, ProcessExit)
+    case expired
+}
+
+let stopControlID = "conversation-stop"
+
+func ownedStopID(_ request: [String: Any]) -> String? {
+    guard let session = request["session_id"] as? String, let turn = request["turn_id"] as? String,
+          session.utf8.count == 32, turn.utf8.count == 32 else { return nil }
+    let identifier = "\(stopControlID)-\(session)-\(turn)"
+    return allowedIdentifier(identifier) ? identifier : nil
+}
+
 struct Driver {
-    var target: Target?
+    var binding: Binding = .unbound
     var confirmation: Confirmation?
 
     mutating func response(_ request: [String: Any]) -> [String: Any] {
+        var bound: (Target, NSRunningApplication)?
+        switch binding {
+        case .unbound: break
+        case .expired: return error("INVALID_APP")
+        case let .bound(target, exit):
+            guard exit.isAlive(), let app = target.application() else {
+                binding = .expired
+                confirmation = nil
+                return error("INVALID_APP")
+            }
+            bound = (target, app)
+        }
         let command = request["command"] as? String ?? ""
         guard request["pid"] == nil else { return error("INVALID_REQUEST") }
         if command == "trusted" { return ["ok": true, "trusted": AXIsProcessTrusted()] }
@@ -291,12 +373,12 @@ struct Driver {
         }
         guard AXIsProcessTrusted() else { return error("ACCESSIBILITY_DENIED") }
         if command == "bind" {
-            guard target == nil, let path = request["bundle"] as? String,
-                  let selected = Target.find(path) else { return error("INVALID_APP") }
-            target = selected
+            guard bound == nil, let path = request["bundle"] as? String,
+                  let selected = Target.find(path), let exit = ProcessExit(selected.pid) else { return error("INVALID_APP") }
+            binding = .bound(selected, exit)
             return ["ok": true, "bound_pid": Int(selected.pid)]
         }
-        guard let target, let app = target.application() else { return error("INVALID_APP") }
+        guard let (target, app) = bound else { return error("INVALID_APP") }
         if command == "quit" { return ["ok": app.terminate()] }
 
         let scope = Scope(pid: target.pid)
@@ -323,10 +405,9 @@ struct Driver {
             confirmation = Confirmation(trigger: request["trigger"] as? String ?? "", prior: tree.modals)
             return confirmation == nil ? error("INVALID_REQUEST") : ["ok": true]
         case "modal", "confirm":
-            guard var pending = confirmation, pending.locate(in: tree), let modal = pending.modal else {
+            guard let pending = confirmation, let modal = pending.locate(in: tree) else {
                 return error("MODAL_NOT_FOUND")
             }
-            confirmation = pending
             if command == "modal" { return ["ok": true] }
             let local = Tree(modal, scope: scope)
             guard let button = local.select(["id": pending.identifier, "title": pending.button], action: "press", buttonOnly: true) else {
@@ -344,19 +425,30 @@ struct Driver {
                 return ["ok": true, "matches": texts.map { value == $0 }]
             }
             return ["ok": true, "matches": texts.map { text in tree.nodes.contains { scope.matches($0, text, exact: exact) } }]
-        case "stop_owned_turn":
-            guard let prompt = request["visible_prompt"] as? String, !prompt.isEmpty, tree.modals.isEmpty,
-                  tree.nodes.contains(where: { scope.matches($0, prompt, exact: true) }),
-                  let button = tree.select(["id": "conversation-stop"], action: "press", buttonOnly: true) else {
-                return error("TURN_NOT_VISIBLE")
+        case "check_owned_turn", "stop_owned_turn":
+            // This ID must be provided by the stop button for the selected session and its active turn.
+            guard let identifier = ownedStopID(request), tree.modals.isEmpty,
+                  let window = scope.related(root, kAXFocusedWindowAttribute) ?? scope.related(root, kAXMainWindowAttribute) else {
+                return error("TURN_IDENTITY_UNVERIFIED")
             }
+            let buttons = Tree(window, scope: scope).nodes.filter { node in
+                scope.string(node, "AXIdentifier") == identifier
+                    && scope.string(node, kAXRoleAttribute) == kAXButtonRole && scope.visible(node)
+            }
+            guard buttons.count == 1, let button = buttons.first, scope.pressable(button) else {
+                return error("TURN_IDENTITY_UNVERIFIED")
+            }
+            if command == "check_owned_turn" { return ["ok": true] }
             return actionReply(scope.press(button))
         case "press", "set", "wait":
             let action = command == "wait" ? request["action"] as? String ?? "" : command
             guard let node = tree.select(request, action: action) else { return error("ELEMENT_UNAVAILABLE") }
             if command == "wait" { return ["ok": true, "node": scope.describe(node)] }
             if command == "press" {
-                guard scope.string(node, "AXIdentifier") != "conversation-stop" else { return error("INVALID_REQUEST") }
+                let identifier = scope.string(node, "AXIdentifier") ?? ""
+                guard identifier != stopControlID, !identifier.hasPrefix(stopControlID + "-") else {
+                    return error("INVALID_REQUEST")
+                }
                 return actionReply(scope.press(node))
             }
             guard let value = request["value"] as? String else { return error("MISSING_VALUE") }
@@ -368,20 +460,77 @@ struct Driver {
 }
 
 #if AX_DRIVER_CHECKS
-let scope = Scope(pid: getpid())
-let own = AXUIElementCreateApplication(getpid())
-let foreign = AXUIElementCreateApplication(getppid())
-precondition(scope.owns(own) && !scope.owns(foreign))
-precondition(Tree(foreign, scope: scope).nodes.isEmpty)
-precondition(scope.describe(foreign).isEmpty && scope.press(foreign) == .illegalArgument)
-precondition(scope.set(foreign, "unused") == .illegalArgument && scope.related(foreign, kAXFocusedUIElementAttribute) == nil)
-let fields = safeTextFields { ["AXIdentifier": "private id", kAXRoleAttribute: "AXTextArea",
-    kAXTitleAttribute: "private title", kAXDescriptionAttribute: "private description",
-    kAXValueAttribute: "private body", kAXHelpAttribute: "private help"][$0] }
-let encoded = try JSONSerialization.data(withJSONObject: fields)
-precondition(!String(decoding: encoded, as: UTF8.self).contains("private"))
-precondition(Set(fields.keys) == ["id", "role", "title_length", "description_length", "value_length"])
-precondition(fields["value_length"] as? Int == 12)
+switch CommandLine.arguments.dropFirst().first {
+case "redaction":
+    let scope = Scope(pid: getpid())
+    let own = AXUIElementCreateApplication(getpid())
+    let foreign = AXUIElementCreateApplication(getppid())
+    precondition(scope.owns(own) && !scope.owns(foreign))
+    precondition(Tree(foreign, scope: scope).nodes.isEmpty)
+    precondition(scope.describe(foreign).isEmpty && scope.press(foreign) == .illegalArgument)
+    precondition(scope.set(foreign, "unused") == .illegalArgument && scope.related(foreign, kAXFocusedUIElementAttribute) == nil)
+    let fields = safeTextFields { ["AXIdentifier": "private id", kAXRoleAttribute: "AXTextArea",
+        kAXSubroleAttribute: "AXPrivateSubrole", kAXTitleAttribute: "private title",
+        kAXDescriptionAttribute: "private description", kAXValueAttribute: "private body",
+        kAXHelpAttribute: "private help"][$0] }
+    let encoded = try JSONSerialization.data(withJSONObject: fields)
+    precondition(!String(decoding: encoded, as: UTF8.self).lowercased().contains("private"))
+    precondition(Set(fields.keys) == ["id", "id_length", "role", "subrole", "title_length", "description_length", "value_length"])
+    precondition(fields["value_length"] as? Int == 12 && fields["id_length"] as? Int == 10)
+    precondition(fields["id"] as? String == redactedID && fields["subrole"] as? String == "other")
+    precondition(fields["role"] as? String == "AXTextArea")
+    let id = "decision-d-\(String(repeating: "a", count: 32))-option-1"
+    precondition(safeTextFields { $0 == "AXIdentifier" ? id : nil }["id"] as? String == id)
+    precondition(!allowedIdentifier(id + "\n") && !allowedIdentifier(id + "٣"))
+case "confirmation":
+    // Use opaque AX handles as identities without reading any of their AX attributes.
+    let first = AXUIElementCreateApplication(1)
+    let replacement = AXUIElementCreateApplication(2)
+    let unrelated = AXUIElementCreateApplication(3)
+    let pending = Confirmation(trigger: "decision", prior: [first])!
+    precondition(pending.matchingModal([unrelated]) { _ in false } == nil)
+    precondition(pending.matchingModal([first]) { _ in true } == nil)
+    let fresh = Confirmation(trigger: "decision", prior: [])!
+    precondition(fresh.matchingModal([first, unrelated]) { CFEqual($0, first) }.map { CFEqual($0, first) } == true)
+    precondition(fresh.matchingModal([unrelated, replacement]) { CFEqual($0, replacement) }
+        .map { CFEqual($0, replacement) } == true)
+case "turn":
+    let session = String(repeating: "a", count: 32), turn = String(repeating: "b", count: 32)
+    precondition(ownedStopID(["session_id": session, "turn_id": turn]) == "\(stopControlID)-\(session)-\(turn)")
+    precondition(ownedStopID(["session_id": session]) == nil)
+    precondition(ownedStopID(["session_id": session, "turn_id": String(repeating: "x", count: 32)]) == nil)
+case "binding":
+    let files = FileManager.default
+    let folder = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+    let bundle = folder.appendingPathComponent("Anpai.app", isDirectory: true)
+    try files.createDirectory(at: bundle, withIntermediateDirectories: false)
+    precondition(Target.bundlePath(bundle.path)?.path == bundle.path)
+    precondition(Target.bundlePath(folder.path + "/../" + folder.lastPathComponent + "/Anpai.app") == nil)
+    try files.removeItem(at: bundle)
+    try files.createSymbolicLink(atPath: bundle.path, withDestinationPath: "/")
+    precondition(Target.bundlePath(bundle.path) == nil)
+
+    let child = Process()
+    let input = Pipe()
+    child.executableURL = URL(fileURLWithPath: "/bin/cat")
+    child.standardInput = input
+    try child.run()
+    let exit = ProcessExit(child.processIdentifier)!
+    precondition(exit.isAlive())
+    input.fileHandleForWriting.closeFile()
+    child.waitUntilExit()
+    precondition(!exit.isAlive() && !exit.isAlive())
+    let target = Target(pid: child.processIdentifier, parent: getppid(), bundle: bundle, launched: Date())
+    var driver = Driver(binding: .bound(target, exit), confirmation: Confirmation(trigger: "decision", prior: []))
+    precondition(driver.response(["command": "trusted"])["error"] as? String == "INVALID_APP")
+    if case .expired = driver.binding {} else { preconditionFailure("binding was not retired") }
+    precondition(driver.confirmation == nil)
+    for command in ["bind", "tree", "quit", "running"] {
+        precondition(driver.response(["command": command, "bundle": bundle.path])["error"] as? String == "INVALID_APP")
+    }
+default:
+    preconditionFailure("Missing AX check")
+}
 #else
 var driver = Driver()
 while let line = readLine() {

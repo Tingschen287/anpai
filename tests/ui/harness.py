@@ -19,6 +19,7 @@ import tempfile
 import time
 import uuid
 
+from evidence import AX_FIELDS, IDENTIFIER_PATTERN, REDACTED, ROLES, SUBROLES
 from fake_work import NOTES
 from fixture import CREW, configuration, crew_bot, supervisor
 
@@ -35,9 +36,21 @@ def private_dir(path):
         raise RuntimeError('测试状态目录不安全：' + str(path))
 
 
+def compile_helper(output, *, checks=False):
+    # Embed the same allowlist used by evidence.py without a runtime file dependency.
+    schema = ('let identifierPattern = #' + json.dumps(IDENTIFIER_PATTERN) + '#\n'
+              + 'let axRoles = Set(' + json.dumps(sorted(ROLES)) + ')\n'
+              + 'let axSubroles = Set(' + json.dumps(sorted(SUBROLES)) + ')\n'
+              + 'let redactedID = "' + REDACTED + '"\n')
+    source = schema + (HERE / 'AXDriver.swift').read_text(encoding='utf-8')
+    flags = ['-D', 'AX_DRIVER_CHECKS'] if checks else ['-O']
+    subprocess.run(['/usr/bin/swiftc', '-module-cache-path', '/private/tmp/anpai-ui-swift-cache',
+                    *flags, '-', '-o', str(output)], input=source, encoding='utf-8', check=True, timeout=90)
+
+
 def prepare_helper():
     source = HERE / 'AXDriver.swift'
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    digest = hashlib.sha256(source.read_bytes() + AX_FIELDS.read_bytes()).hexdigest()
     HELPER.parent.mkdir(parents=True, exist_ok=True)
     stamp = HELPER.with_suffix('.sha256')
     if HELPER.is_file() and stamp.is_file() and stamp.read_text().strip() == digest:
@@ -46,8 +59,7 @@ def prepare_helper():
         raise RuntimeError('辅助工具源码已变。请删除 tests/ui/bin 后重新准备，并重新检查授权。')
     tmp = HELPER.with_name('.AnpaiAX-building')
     try:
-        subprocess.run(['/usr/bin/swiftc', '-module-cache-path', '/private/tmp/anpai-ui-swift-cache',
-                        '-O', str(source), '-o', str(tmp)], check=True)
+        compile_helper(tmp)
         subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(tmp)], check=True)
         os.replace(tmp, HELPER)
         stamp.write_text(digest + '\n')
