@@ -1,4 +1,4 @@
-"""Launch the loopback service: ledger backend, Claude connector and the human-proof bridge."""
+"""Launch the loopback service, connector registry and human-proof bridge."""
 import argparse
 import json
 import os
@@ -11,6 +11,7 @@ from core.backend import Backend, ledger, seed
 from core.backend.events import atomic, rows
 from core.backend.registry import LOCAL
 from core.connectors.service import ClaudeCode
+from core.connectors.wiring import production_connectors
 from core.identity import ProofAuthority
 from core.identity.bridge import HumanProofBridge, load_key
 from core.identity.mac_peer import MacSignedPeer
@@ -100,14 +101,15 @@ try:
     runtime = args.runtime_dir or (MAC_RUNTIME if args.data_dir is None and sys.platform == 'darwin'
                                    else service.data_dir / 'run')
     authority = ProofAuthority(store, LOCAL, load_key(runtime))
-    claude = ClaudeCode(store, args.workspace, command=shlex.split(args.claude_command),
-                        allowed_tools=('Bash(anpai:*)',))
-    connectors = {'claude-code': claude}
+    claude_command = shlex.split(args.claude_command)
     if test:
+        connectors = {'claude-code': ClaudeCode(store, args.workspace, command=claude_command,
+                                               allowed_tools=('Bash(anpai:*)',))}
         connectors.update(test.connectors(store, args.workspace, service.data_dir))
-    if test:
         m3_config.update({k: v for k, v in (test.config.get('m3') or {}).items()
                           if k in ('limits', 'timezone')})
+    else:
+        connectors = production_connectors(store, args.workspace, claude_command)
     backend = Backend(store, service.data_dir, connectors, authority,
                       decision_ttl=args.decision_ttl or None, m3_config=m3_config)
     # A supervisor's tool calls reach this service through bin/anpai with these variables.

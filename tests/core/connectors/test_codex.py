@@ -1,4 +1,4 @@
-"""Codex connector tests. ANPAI_CODEX_FAKE=1 runs the synthetic CLI and exits."""
+"""Codex connector tests. Running this file with an exec argument launches the synthetic CLI and exits."""
 import json
 import os
 from pathlib import Path
@@ -106,7 +106,7 @@ def fake_main():
     sys.exit(0)
 
 
-if os.environ.get("ANPAI_CODEX_FAKE") == "1":
+if __name__ == "__main__" and sys.argv[1:2] == ["exec"]:
     try:
         fake_main()
     except Exception as exc:  # noqa: BLE001 - leave a trace the parent test can read
@@ -141,7 +141,6 @@ class CodexTests(unittest.TestCase):
         self.cli = CodexConnector(self.gate, command=(sys.executable, str(Path(__file__))),
                                   model="gpt-6-luna", effort="low", turn_timeout=5, cancel_timeout=.5)
         self.session = self.cli.start("s1", self.tmp.name, **self.lease())
-        self.session.env = {"ANPAI_CODEX_FAKE": "1"}
         self.turns = []
         self.addCleanup(self.stop)
 
@@ -155,7 +154,6 @@ class CodexTests(unittest.TestCase):
                 turn.wait(5)
 
     def send(self, **request):
-        self.session.env.setdefault("ANPAI_CODEX_FAKE", "1")
         turn = self.cli.send(self.session, "t" + str(len(self.turns)),
                              json.dumps(request), **self.lease())
         self.turns.append(turn)
@@ -242,7 +240,6 @@ class CodexTests(unittest.TestCase):
         cli = CodexConnector(self.gate, command=self.cli.command, model="gpt-6-luna", effort="low",
                              turn_timeout=5, cancel_timeout=.5)
         session = cli.start(sid, self.tmp.name, **self.lease())
-        session.env = {"ANPAI_CODEX_FAKE": "1"}
         turn = cli.send(session, sid, json.dumps(request), **self.lease())
         self.turns.append(turn)
         return cli, session, turn
@@ -412,7 +409,6 @@ class CodexTests(unittest.TestCase):
             self.send()
         other = CodexConnector(self.gate, command=self.cli.command, model="gpt-6-luna", effort="low")
         session = other.start("s-other", self.tmp.name, **self.lease())
-        session.env = {"ANPAI_CODEX_FAKE": "1"}
         with self.assertRaises(ConnectorError):
             other.send(session, "other", "{}", **self.lease())
         with self.assertRaises(ConnectorError):

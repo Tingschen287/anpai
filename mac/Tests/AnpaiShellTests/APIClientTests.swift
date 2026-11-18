@@ -132,6 +132,17 @@ private struct SnapshotRowsTransport: APITransport {
 }
 
 struct APIClientTests {
+    @Test func connectorAvailabilityReasonDecodesWhenPresentOrAbsent() throws {
+        let fixtures = try JSONSerialization.jsonObject(with: fixture("http.fixtures")) as? [[String: Any]]
+        let response = try #require(fixtures?.first { $0["path"] as? String == "/v1/connectors" }?["response"])
+        struct Listing: Decodable { let items: [AnpaiAPI.Connector] }
+        let listing = try JSONDecoder().decode(Listing.self, from: JSONSerialization.data(withJSONObject: response))
+        let available = try #require(listing.items.first { $0.id == "claude-code" })
+        let unavailable = try #require(listing.items.first { $0.id == "grok" })
+        #expect(available.unavailable_reason == nil)
+        #expect(unavailable.unavailable_reason == "grok CLI --version exited with status 1")
+    }
+
     @Test func tokenRequiresPrivateRegularOwnedFile() throws {
         let url = try tokenFile(); defer { try? FileManager.default.removeItem(at: url) }
         #expect(try APIClient.readToken(url) == "fixture-only")

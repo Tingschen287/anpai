@@ -9,7 +9,7 @@ import json
 import sys
 import threading
 
-from support import DAYS, Case, uid
+from support import DAYS, REAL, Case, uid
 
 
 def cli_error(text):
@@ -743,12 +743,10 @@ class M2Acceptance(Case):
         self.http('GET', f'/v1/stream/events?after=0&limit=1&epoch={uid()}', expected=410)
 
     def test_18_real_connectors_actually_run(self):
-        listed = [item['id'] for item in self.http('GET', '/v1/connectors')['items']]
-        for name, enabled in (('acp', 'ANPAI_M2_REAL_ACP'), ('codex', 'ANPAI_M2_REAL_CODEX'), ('grok', 'ANPAI_M2_REAL_GROK')):
-            if __import__('os').getenv(enabled) != '1':
-                continue
-            with self.subTest(connector=name):
-                self.fail(f'未实现入口: 真 {name}。connectors={listed} 只表示列表，不是跑通')
+        from connector_service import run_connectors
+        run_connectors(self)
+        self.real_connectors = {}
+        run_connectors(self, {name for name, on in REAL.items() if on})
 
     def test_19_owner_creates_bots_in_the_app(self):
         self.fail('19 必须在 setUp 里跳到 owner 试用')

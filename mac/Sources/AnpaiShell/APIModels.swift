@@ -163,6 +163,7 @@ public enum AnpaiAPI {
         public var id: String
         @Null public var version: String?
         public var capabilities: ConnectorCapabilities
+        public var unavailable_reason: String?
     }
     public struct ConnectorCapabilities: Codable, Sendable, Equatable {
         @Null public var resume: Bool?

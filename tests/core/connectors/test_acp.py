@@ -66,12 +66,12 @@ for line in sys.stdin:
                   params=req.get("params") if method != "session/prompt" else None,
                   response=req.get("result"))) + "\n")
     if method == "initialize":
-        if os.environ.get("FAKE_WAIT"):
+        if Path("fake-wait").exists():
             Path("handshake-ready").touch()
             while not Path("handshake-go").exists():
                 time.sleep(.01)
         reply(req, dict(protocolVersion=1, agentInfo=dict(name="Fake Kimi", version="test"),
-                        agentCapabilities=dict(loadSession=not bool(os.environ.get("FAKE_NO_LOAD")))))
+                        agentCapabilities=dict(loadSession=not bool(Path("fake-no-load").exists()))))
     elif method in ("session/new", "session/load"):
         lock = open("native.lock", "a")
         try:
@@ -82,7 +82,7 @@ for line in sys.stdin:
         if method == "session/load":
             assert req["params"]["sessionId"] == native
             text("OLD REPLAY MUST NOT APPEAR")
-        actual = "wrong-model" if os.environ.get("FAKE_WRONG_MODEL") else model
+        actual = "wrong-model" if Path("fake-wrong-model").exists() else model
         reply(req, dict(sessionId=native, configOptions=[
             dict(id="model", category="model", currentValue=actual),
             dict(id="thinking", category="thought_level", currentValue="high")]))
@@ -437,7 +437,7 @@ class ACPTests(unittest.TestCase):
             self.cli.interrupt(self.session, **self.lease())
 
     def test_12_fence_rechecked_after_handshake(self):
-        self.session.env["FAKE_WAIT"] = "1"
+        Path(self.tmp.name, "fake-wait").touch()
         turn = self.send()
         deadline = time.monotonic() + 3
         while not Path(self.tmp.name, "handshake-ready").exists():
@@ -476,13 +476,14 @@ class ACPTests(unittest.TestCase):
         self.assertIn("override-model", self.calls()[0]["args"])
 
     def test_model_mismatch_and_unavailable_load_do_not_prompt(self):
-        self.session.env["FAKE_WRONG_MODEL"] = "1"
+        Path(self.tmp.name, "fake-wrong-model").touch()
         turn = self.send()
         self.output(turn)
         self.assertEqual(turn.state, "unknown")
         self.assertNotIn("session/prompt", [c["method"] for c in self.calls()])
         self.session = self.cli.resume(self.session, "next", confirmed=True, **self.lease())
-        self.session.env["FAKE_NO_LOAD"] = "1"
+        Path(self.tmp.name, "fake-wrong-model").unlink()
+        Path(self.tmp.name, "fake-no-load").touch()
         turn = self.send()
         self.output(turn)
         self.assertEqual(turn.state, "failed")

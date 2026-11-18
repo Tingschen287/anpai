@@ -19,6 +19,7 @@ import threading
 import time
 from pathlib import Path
 
+from ._environment import child_environment
 from .claude import ConnectorError, LeaseGate, Session, Turn
 
 
@@ -121,7 +122,7 @@ class GrokConnector:
                 argv.append("--trust")
             if session.native_id:
                 argv += ["--session-id" if session.fresh else "--resume", session.native_id]
-            env = {**os.environ, **session.env}
+            env = child_environment("grok", session.env)
             try:
                 # Prompt is a file, never stdin or an argument. Stderr is drained only.
                 turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
