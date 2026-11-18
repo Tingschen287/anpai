@@ -1,11 +1,15 @@
 """Automatic-work admission using the store's atomic quota and route transaction."""
-from datetime import datetime, time, timezone
+import logging
+from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
+
+from ._clock import MAX_CLOCK_SKEW, warn
 
 
 _METRICS = {'bot': ('tokens', 'runs'), 'source': ('wakeups',),
             'thread': ('turns', 'hops'), 'global': ('tokens', 'runs', 'wakeups')}
 _FOREVER = '9999-12-31T23:59:59Z'
+_LOG = logging.getLogger(__name__)
 
 
 def _utc(value):
@@ -48,23 +52,59 @@ class Quota:
                for n in amounts.values()):
             raise ValueError('invalid usage')
         now = at if at is not None else self.clock()
-        _utc(now)
-        day = datetime.combine(now.astimezone(self.zone).date(), time.min, tzinfo=self.zone)
-        starts = {'day': _utc(day), 'thread': _utc(thread_started_at)}
-        if thread_started_at > now:
-            raise ValueError('thread starts in the future')
+        now = datetime.fromisoformat(_utc(now).replace('Z', '+00:00'))
+        started = datetime.fromisoformat(_utc(thread_started_at).replace('Z', '+00:00'))
         keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
+        # Receipts and windows are durable across restarts and manual resets.
+        # Each scope is fenced independently by its own key.
+        ceiling = now + MAX_CLOCK_SKEW
+        latest, outliers = self.store._quota_recorded_times(keys, after=now, ceiling=ceiling)
+        # A conversation's start belongs only to its own lifetime bucket.
+        if started > ceiling or started in outliers.get('thread', ()):
+            outliers.setdefault('thread', set()).add(started)
+        else:
+            latest['thread'] = max(latest.get('thread', started), started)
+        # A bad future start cannot keep the thread in a future lifetime bucket.
+        # Reuse a valid bucket after recovery so subsequent events do not each
+        # create a fresh thread allowance.
+        thread_window = started if started not in outliers.get('thread', ()) else None
+        for row in self.store.list_limits():
+            scope = row['scope']
+            if scope in keys and row['key'] == keys[scope]:
+                recorded = datetime.fromisoformat(row['window_start'].replace('Z', '+00:00')).astimezone(timezone.utc)
+                if recorded > ceiling or recorded in outliers.get(scope, ()):
+                    outliers.setdefault(scope, set()).add(recorded)
+                    continue
+                latest[scope] = max(latest.get(scope, recorded), recorded)
+                if scope == 'thread':
+                    thread_window = max(thread_window, recorded) if thread_window is not None else recorded
+        starts = {}
+        for scope in _METRICS:
+            effective = max(now, latest.get(scope, now))
+            if effective > now or scope in outliers:
+                warn(_LOG, ('quota', str(self.store.path), scope, keys[scope]),
+                     'quota clock rollback detected for %s scope', scope,
+                     ignored_future=scope in outliers)
+            if scope == 'thread':
+                if thread_window is None:
+                    thread_window = now
+                    while thread_window in outliers.get('thread', ()):
+                        thread_window -= timedelta(microseconds=1)
+                starts[scope] = _utc(thread_window)
+            else:
+                day = datetime.combine(effective.astimezone(self.zone).date(), time.min, tzinfo=self.zone)
+                starts[scope] = _utc(day)
         result = []
         for scope, metrics in _METRICS.items():
             for metric in metrics:
                 period = 'thread' if scope == 'thread' else 'day'
                 result.append({'scope': scope, 'key': keys[scope], 'metric': metric,
-                    'period': period, 'timezone': self.zone.key, 'window_start': starts[period],
+                    'period': period, 'timezone': self.zone.key, 'window_start': starts[scope],
                     'maximum': self.limits[scope, metric],
                     'amount': amounts.get(metric, None if allow_unknown else 0)})
         return result
 
-    def _charges(self, buckets, *, replay=False):
+    def _charges(self, buckets, *, replay=False, at=None):
         """When a zero-usage dimension is exhausted, probe it without charging it."""
         rows = self.store.list_limits()
         identity = lambda row: tuple(row[k] for k in ('scope', 'key', 'metric', 'period', 'timezone', 'window_start'))
@@ -80,8 +120,15 @@ class Quota:
                 charges.append({**item, 'amount': 1})
         # Trips remain latched for each identity until the owner resets them.
         if not replay:
+            current = (at if at is not None else self.clock()).astimezone(timezone.utc)
+            ceiling = current + MAX_CLOCK_SKEW
+            keys = {bucket['scope']: bucket['key'] for bucket in buckets}
+            _, outliers = self.store._quota_recorded_times(keys, after=current, ceiling=ceiling)
             for row in rows:
-                if (row['tripped'] and row['key'] == next(b['key'] for b in buckets if b['scope'] == row['scope'])
+                recorded = datetime.fromisoformat(row['window_start'].replace('Z', '+00:00')).astimezone(timezone.utc)
+                valid = recorded <= ceiling and recorded not in outliers.get(row['scope'], ())
+                if (row['tripped'] and valid
+                        and row['key'] == next(b['key'] for b in buckets if b['scope'] == row['scope'])
                         and identity(row) not in {identity(c) for c in charges}):
                     charges.append({k: row[k] for k in ('scope', 'key', 'metric', 'period', 'timezone', 'window_start', 'maximum')} | {'amount': 1})
         if not charges:
@@ -90,25 +137,39 @@ class Quota:
 
     def status(self):
         rows = self.store.list_limits()
-        return {'tripped': any(row['scope'] == 'global' and row['tripped'] for row in rows), 'limits': rows}
+        now = self.clock().astimezone(timezone.utc)
+        ceiling = now + MAX_CLOCK_SKEW
+        _, outliers = self.store._quota_recorded_times({'global': '*'}, after=now, ceiling=ceiling)
+        return {'tripped': any(row['scope'] == 'global' and row['tripped']
+                    and datetime.fromisoformat(row['window_start'].replace('Z', '+00:00')) <= ceiling
+                    and datetime.fromisoformat(row['window_start'].replace('Z', '+00:00')) not in outliers.get('global', ())
+                    for row in rows), 'limits': rows}
 
     def _boundary(self, name):
         if self.probe is not None:
             self.probe.reached(name)
 
-    def _once(self, event_id, charge_id, kind, request, operation):
+    def _once(self, event_id, charge_id, kind, request, operation, *, at=None, not_before=None):
         """Keep the original admission response even after clocks or other trips change."""
         if self.probe is not None and self.store._conn.in_transaction:
             raise RuntimeError('fault probes require the outermost transaction')
+        current = at if at is not None else self.clock()
+        recorded_at = _utc(current)
+        if not_before is not None:
+            _utc(not_before)
         fresh = False
         def apply():
             nonlocal fresh
-            result = operation()
+            result = operation(current)
+            # Private ledger metadata; never change the response returned to callers.
+            result['_quota_decision_at'] = _utc(current)
             fresh = True
             self._boundary('quota_before_commit')
             return 200, result
         _, result = self.store.execute_idempotent('@anpai-quota', 'INTERNAL',
-            '/quota/' + kind + '/' + event_id, charge_id, request, apply, expires_at=_FOREVER)
+            '/quota/' + kind + '/' + event_id, charge_id, request, apply,
+            created_at=recorded_at, expires_at=_FOREVER)
+        result.pop('_quota_decision_at', None)
         if fresh:
             self._boundary('quota_committed')
         return result
@@ -126,11 +187,11 @@ class Quota:
         request = {'route': route, 'bot': bot, 'thread': thread, 'thread_started_at': _utc(thread_started_at),
                    'amounts': amounts, 'links': list(links), 'processing': processing,
                    'at': _utc(at) if at is not None else None}
-        def apply():
+        def apply(current):
             event = self.store.get_event(event_id)
             buckets = self.buckets(bot=bot, source=event['source'], thread=thread,
-                thread_started_at=thread_started_at, amounts=amounts, at=at)
-            charges = self._charges(buckets, replay=event['route'] is not None)
+                thread_started_at=thread_started_at, amounts=amounts, at=current)
+            charges = self._charges(buckets, replay=event['route'] is not None, at=current)
             result = self.store.admit_event_route(event_id, charge_id, charges, route,
                                                   links=request['links'], processing=processing)
             # Persist every bucket, not just the positive admission charges. The
@@ -138,7 +199,7 @@ class Quota:
             result['usage_buckets'] = buckets
             return result
         # execute_idempotent holds the store transaction across breaker check and routing.
-        return self._once(event_id, charge_id, 'route', request, apply)
+        return self._once(event_id, charge_id, 'route', request, apply, at=at, not_before=thread_started_at)
 
     def commit_usage(self, event_id, charge_id, *, bot, source, thread, thread_started_at,
                      amounts, at=None, automatic=True, snapshot=None):
@@ -149,13 +210,13 @@ class Quota:
                    'amounts': amounts, 'at': _utc(at) if at is not None else None}
         if snapshot is not None:
             request['snapshot'] = snapshot
-        def apply():
+        def apply(current):
             event = self.store.get_event(event_id)
             if event['source'] != source:
                 raise ValueError('source mismatch')
             if snapshot is None:
                 buckets = self.buckets(bot=bot, source=source, thread=thread,
-                    thread_started_at=thread_started_at, amounts=amounts, at=at, allow_unknown=True)
+                    thread_started_at=thread_started_at, amounts=amounts, at=current, allow_unknown=True)
             else:
                 keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
                 expected = {(scope, metric) for scope, metrics in _METRICS.items() for metric in metrics}
@@ -167,7 +228,7 @@ class Quota:
                     raise ValueError('invalid usage snapshot')
                 buckets = [{**b, 'amount': amounts.get(b['metric'])} for b in snapshot]
             return self.store.record_event_usage(event_id, charge_id, buckets)
-        return self._once(event_id, charge_id, 'usage', request, apply)
+        return self._once(event_id, charge_id, 'usage', request, apply, at=at, not_before=thread_started_at)
 
     def queued_snapshot(self, event, bot, admission):
         """Recheck an already charged wake against current limits before starting it.
@@ -186,7 +247,13 @@ class Quota:
         if not isinstance(original, list) or {identity(b) for b in original} != {identity(b) for b in current}:
             return None
         rows = self.store.list_limits()
-        if any(b['scope'] == 'global' and b['tripped'] for b in rows):
+        now = self.clock().astimezone(timezone.utc)
+        ceiling = now + MAX_CLOCK_SKEW
+        _, outliers = self.store._quota_recorded_times({'global': '*'}, after=now, ceiling=ceiling)
+        if any(b['scope'] == 'global' and b['tripped']
+               and datetime.fromisoformat(b['window_start'].replace('Z', '+00:00')) <= ceiling
+               and datetime.fromisoformat(b['window_start'].replace('Z', '+00:00')) not in outliers.get('global', ())
+               for b in rows):
             return None
         if any(self.store.limits_reset_after(b['scope'], b['key'], event['received_at']) for b in current):
             return None  # old reservations were cleared; never start them for free

@@ -995,6 +995,7 @@ class ClaudeTests(unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.send()
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:00Z')
     def test_11_store_lease_adapter_rejects_other_holder_and_revoked_handle(self):
         from core.store import Store
         with Store(Path(self.tmp.name, "ledger.db")) as store:
@@ -1006,7 +1007,7 @@ class ClaudeTests(unittest.TestCase):
             gate = LeaseGate(store.lease_status)
             self.assertIs(gate.lock, store._lock)
             cli = ClaudeConnector(gate, command=self.cli.command)
-            terminal = store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
+            terminal = store.acquire_lease("r", "owner", "terminal", "2026-11-11T00:00:00Z")
             with self.assertRaises(ConnectorError):
                 cli.start("dbs", self.tmp.name, lease_id="window", generation=1, principal="owner")
             lease = {k: terminal[k] for k in ("lease_id", "generation", "principal")}

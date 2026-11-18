@@ -46,13 +46,20 @@ def product_scan():
 
 
 def parse_config(value):
-    if not isinstance(value, dict) or set(value) - {'timezone', 'limits', 'triage', 'rules'}:
+    if not isinstance(value, dict) or set(value) - {'timezone', 'limits', 'triage', 'rules', 'clock'}:
         raise ValueError('test config: unknown m3 field')
     if 'timezone' in value:
         ZoneInfo(value['timezone'])
     if 'limits' in value:
         from core.limits import Quota
         Quota(None, value['limits'], tz=value.get('timezone', 'UTC'))
+    if 'clock' in value:
+        try:
+            at = datetime.fromisoformat(value['clock'])
+            if at.utcoffset() is None:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError('clock needs timezone') from None
     if 'triage' in value:
         spec = value['triage']
         if (not isinstance(spec, dict) or set(spec) - {'mode', 'result'}
@@ -78,6 +85,7 @@ class M3:
         self.release.set()
         self.records = {}
         self.saved = {}
+        self.record_event_saved = None
 
     def bind(self):
         self.root = self.tm.state / 'm3'
@@ -116,6 +124,9 @@ class M3:
             b.action_gate.catalog = copy.deepcopy(b.action_gate.catalog)
             for name, value in self.saved.items():
                 setattr(self.tm.backend.intake, name, value)
+            if self.record_event_saved is not None:
+                b.store.record_event = self.record_event_saved
+                self.record_event_saved = None
 
     def runtime(self):
         rt = getattr(self.tm.backend, 'm3', None)
@@ -276,9 +287,17 @@ class M3:
             b.quota.limits, b.quota.zone = q.limits, q.zone
         if 'clock' in r:
             at = datetime.fromisoformat(r['clock'])
-            if at.tzinfo is None:
+            if at.utcoffset() is None:
                 raise ValueError('clock needs timezone')
             b.quota.clock = lambda: at
+            if self.record_event_saved is None:
+                # The F4 clock is also the receipt clock, without changing lease
+                # or other service clocks. This wrapper exists only in test mode.
+                self.record_event_saved = b.store.record_event
+                def record_event(*args, **kwargs):
+                    kwargs.setdefault('received_at', b.quota.clock().isoformat())
+                    return self.record_event_saved(*args, **kwargs)
+                b.store.record_event = record_event
         if 'rules' in r:
             for rule in r['rules']:
                 b.action_gate.set_outcome(tuple(rule['key']), rule['outcome'])

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,12 +58,13 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(self.send(request | {'answer': 'no'})['code'], 'CONFLICT')
         self.assertNotEqual(self.send(request | {'request_id': 'b' * 32})['proof'], issued['proof'])
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:00Z')
     def test_resume_proof_binds_session_and_lease_handle(self):
         self.store.create_bot('b', 'Bot', {})
         self.store.create_session('s', 'b', 'claude', 'human', '/w', cli_session_id='native')
         self.store.register_input_resource('r', 'claude', 'native')
         self.store.link_session_resource('s', 'r')
-        lease = self.store.acquire_lease('r', 'owner', 'window', '2099-01-01T00:00:00Z')
+        lease = self.store.acquire_lease('r', 'owner', 'window', '2026-11-11T00:00:00Z')
         self.start(lambda connection: b'verified-peer')
         request = {'type': 'issue_resume', 'request_id': 'c' * 32, 'session_id': 's',
                    'lease_id': lease['lease_id'], 'generation': lease['generation']}
