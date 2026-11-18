@@ -118,6 +118,7 @@ if os.environ.get("ANPAI_CODEX_FAKE") == "1":
 from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from core.connectors import ConnectorError, LeaseGate, Session
 from core.connectors.codex import BYPASS, CodexConnector
@@ -449,6 +450,7 @@ class CodexTests(unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.send()
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:00Z')
     def test_11_store_lease_adapter(self):
         from core.store import Store
         with Store(Path(self.tmp.name, "ledger.db")) as store:
@@ -459,7 +461,7 @@ class CodexTests(unittest.TestCase):
             store.register_principal("owner", "human", "mac_signed")
             gate = LeaseGate(store.lease_status)
             cli = CodexConnector(gate, command=self.cli.command, model="gpt-6-luna", effort="low")
-            terminal = store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
+            terminal = store.acquire_lease("r", "owner", "terminal", "2026-11-11T00:00:00Z")
             with self.assertRaises(ConnectorError):
                 cli.start("dbs", self.tmp.name, lease_id="window", generation=1, principal="owner")
             lease = {k: terminal[k] for k in ("lease_id", "generation", "principal")}

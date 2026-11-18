@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from core.store import Store, StoreError
+from core.store import Store, StoreError, TerminalLeaseUnconfirmed
 
 
 class StoreTests(unittest.TestCase):
@@ -192,31 +192,36 @@ class StoreTests(unittest.TestCase):
         self.assert_code("CURSOR_EXPIRED", self.store.stream_events, epoch="old")
         self.assert_code("INVALID_REQUEST", self.store.stream_events, after=4)
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:00Z')
     def test_lease_acquire_renew_release_and_stale_fence(self):
-        first = self.store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
+        first = self.store.acquire_lease("r", "owner", "terminal", "2026-11-11T00:00:00Z")
         self.assertEqual(first["generation"], 1)
         self.assertTrue(self.store.lease_status("s", lease_id=first["lease_id"], generation=1, now="2026-11-10T00:00:00Z")["can_write"])
         self.assertFalse(self.store.lease_status("s", now="2026-11-10T00:00:00Z")["can_write"])
-        renewed = self.store.renew_lease("r", first["lease_id"], 1, "2099-01-02T00:00:00Z", now="2026-11-10T00:00:00Z")
-        self.assertEqual(renewed["expires_at"], "2099-01-02T00:00:00Z")
+        renewed = self.store.renew_lease("r", first["lease_id"], 1, "2026-11-12T00:00:00Z", now="2026-11-10T00:00:00Z")
+        self.assertEqual(renewed["expires_at"], "2026-11-12T00:00:00Z")
         self.store.release_lease("r", first["lease_id"], 1)
-        second = self.store.acquire_lease("r", "owner", "window", "2099-01-01T00:00:00Z")
+        second = self.store.acquire_lease("r", "owner", "window", "2026-11-11T00:00:00Z")
         self.assertEqual(second["generation"], 2)
-        self.assert_code("CONFLICT", self.store.renew_lease, "r", first["lease_id"], 1, "2099-01-03T00:00:00Z")
+        self.assert_code("CONFLICT", self.store.renew_lease, "r", first["lease_id"], 1, "2026-11-13T00:00:00Z")
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:02Z')
     def test_expired_lease_cannot_write_or_silently_transfer(self):
         lease = self.store.acquire_lease("r", "owner", "terminal", "2026-11-10T00:00:01Z")
         status = self.store.lease_status("s", lease_id=lease["lease_id"], generation=1, now="2026-11-10T00:00:02Z")
         self.assertFalse(status["can_write"])
-        self.assert_code("CONFLICT", self.store.acquire_lease, "r", "owner", "window", "2099-01-01T00:00:00Z")
+        with self.assertRaises(TerminalLeaseUnconfirmed) as caught:
+            self.store.acquire_lease("r", "owner", "window", "2026-11-11T00:00:00Z")
+        self.assertEqual(caught.exception.code, "CONFLICT")
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:00Z')
     def test_concurrent_lease_acquisition_has_one_winner(self):
         barrier = threading.Barrier(2)
         results = []
         def acquire(holder):
             barrier.wait()
             try:
-                self.store.acquire_lease("r", "owner", holder, "2099-01-01T00:00:00Z")
+                self.store.acquire_lease("r", "owner", holder, "2026-11-11T00:00:00Z")
                 results.append("won")
             except StoreError as error:
                 results.append(error.code)
@@ -309,6 +314,7 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(sorted(results, key=str), [(200, "answered"), "CONFLICT"])
         self.assertEqual(self.store.get_decision("d")["answer"], "yes")
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:00Z')
     def test_restart_retains_ledger_and_marks_active_unknown(self):
         self.store.transition_session("s", "idle")
         self.store.transition_session("s", "busy")
@@ -317,7 +323,7 @@ class StoreTests(unittest.TestCase):
         self.decision("answered")
         self.store.answer_decision("answered", "yes", "owner", "mac_signed")
         self.store.create_turn("active", "s")
-        lease = self.store.acquire_lease("r", "owner", "terminal", "2099-01-01T00:00:00Z")
+        lease = self.store.acquire_lease("r", "owner", "terminal", "2026-11-11T00:00:00Z")
         self.reopen()
         recovered = self.store.recover_interrupted()
         self.assertEqual((recovered["sessions"], recovered["turns"], recovered["leases"]), (1, 1, 1))

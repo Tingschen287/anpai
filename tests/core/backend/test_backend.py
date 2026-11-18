@@ -495,10 +495,11 @@ class BackendTests(unittest.TestCase):
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'blocked'), new, id=s['id'])
         self.assertEqual(self.state(s, receipt), 'unknown')
 
+    @patch('core.store.sqlite._now', new=lambda: '2026-11-10T00:00:00Z')
     def test_foreign_principal_cannot_use_even_a_matching_lease_handle(self):
         s = self.session()
         resource = self.store.lease_status(s['id'])['resource_id']
-        lease = self.store.acquire_lease(resource, 'other-principal', 'window', '2099-01-01T00:00:00Z')
+        lease = self.store.acquire_lease(resource, 'other-principal', 'window', '2026-11-11T00:00:00Z')
         handle = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
         self.fails(409, 'CONFLICT', 'post_sessions_id_messages', self.message(s, 'foreign'), handle, id=s['id'])
         view = self.call('get_session_lease', headers=handle, id=s['id'])[1]

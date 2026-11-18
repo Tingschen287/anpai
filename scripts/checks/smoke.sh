@@ -108,15 +108,80 @@ else
   (
     cd "$ROOT/mac"
     frameworks=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
+    # Every Swift suite must be reviewed as headless or explicitly excluded.
+    suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
+      M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
+      QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests)
+    excluded_suites=(InteractionTests)
+    "$PY" - "${suites[*]}" "${excluded_suites[*]}" <<'PY_SWIFT_SUITES'
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+allowed, excluded = (set(arg.split()) for arg in sys.argv[1:])
+if allowed & excluded:
+    sys.exit('smoke: Swift 测试类同时位于运行及排除名单: ' + ', '.join(sorted(allowed & excluded)))
+
+found = set()
+types = {'struct_decl', 'class_decl', 'enum_decl', 'actor_decl', 'extension_decl'}
+node = re.compile(r'^( *)(?:\(([a-z_]+))')
+name = re.compile(r'range=\[.*?\] (?:unbound )?"([^"]+)"')
+for path in sorted(Path('Tests').rglob('*.swift')):
+    parsed = subprocess.run(['swiftc', '-frontend', '-dump-parse', str(path)],
+                            capture_output=True, text=True)
+    if parsed.returncode:
+        sys.stderr.write(parsed.stderr)
+        sys.exit('smoke: 无法检查 Swift 测试类: ' + str(path))
+    stack = []
+    classes = set()
+    for line in parsed.stdout.splitlines():
+        match = node.match(line)
+        if not match:
+            continue
+        indent, kind = len(match[1]), match[2]
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        item_name = None
+        if kind in types or kind == 'func_decl':
+            declaration = name.search(line)
+            if declaration:
+                item_name = declaration[1]
+        parent = next((entry for entry in reversed(stack) if entry[1] in types), None)
+        if kind in types and item_name:
+            if parent and kind != 'extension_decl':
+                item_name = parent[2] + '.' + item_name
+            if item_name.endswith('Tests'):
+                found.add(item_name)
+            if kind == 'class_decl':
+                classes.add(item_name)
+        if kind == 'func_decl' and item_name and item_name.startswith('test') and parent and parent[1] == 'class_decl':
+            found.add(parent[2])
+        if kind in ('type_unqualified_ident', 'type_qualified_ident') and stack and stack[-1][1] == 'custom_attr':
+            attribute = re.search(r'id="(Test|Suite)"', line)
+            owner = next((entry for entry in reversed(stack) if entry[1].endswith('_decl')), None)
+            if attribute and owner:
+                if attribute[1] == 'Suite' and owner[1] in types:
+                    found.add(owner[2])
+                elif attribute[1] == 'Test' and owner[1] == 'func_decl':
+                    found.add(parent[2] if parent else '<top-level @Test ' + owner[2] + '>')
+        stack.append((indent, kind, item_name))
+    # XCTest subclasses can inherit test methods without declaring any themselves.
+    source = path.read_text(encoding='utf-8')
+    for declared in re.findall(r'\bclass\s+(\w+)\s*:\s*(?:\w+\.)?XCTestCase\b', source):
+        found.update(value for value in classes if value.split('.')[-1] == declared)
+
+unknown = found - allowed - excluded
+if unknown:
+    sys.exit('smoke: 未分类的 Swift 测试类: ' + ', '.join(sorted(unknown)))
+PY_SWIFT_SUITES
+
     swift build --disable-automatic-resolution --build-tests --disable-keychain --disable-netrc \
       -Xswiftc -F -Xswiftc "$frameworks" \
       -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
       -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
 
-    # Explicit allowlist: never execute InteractionTests, even if window tests are enabled outside smoke.
-    suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
-      M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
-      QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests)
+    # Never execute InteractionTests, even if window tests are enabled outside smoke.
     suite_pattern="$(IFS='|'; echo "${suites[*]}")"
     swift_log="$(mktemp)"
     trap 'rm -f "$swift_log"' EXIT
