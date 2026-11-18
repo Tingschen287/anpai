@@ -1,0 +1,372 @@
+"""Regressions for the shared interrupt lifecycle, including Claude parity."""
+import os
+import errno
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from core.connectors.claude import ClaudeConnector, ConnectorError, LeaseGate
+from core.connectors.codex import CodexConnector
+from core.connectors.grok import GrokConnector, GrokLeaseGate
+
+
+FAKE = r'''import os, signal, sys, time
+from pathlib import Path
+family = sys.argv[1]
+signal.signal(signal.SIGINT, lambda *_: sys.exit(130 if family == "grok" else 1))
+if family == "grok":
+    args = sys.argv[2:]
+    with open(args[args.index("--prompt-file") + 1], "rb") as stream:
+        stream.read()
+else:
+    sys.stdin.buffer.read()
+Path("ready").touch()
+while True:
+    time.sleep(.02)
+'''
+
+DELIVERY_FAKE = r'''import json, os, signal, sys
+from pathlib import Path
+family, args = sys.argv[1], sys.argv[2:]
+signal.signal(signal.SIGINT, lambda *_: sys.exit(130 if family == "grok" else 1))
+def emit(event):
+    os.write(1, (json.dumps(event) + "\n").encode())
+if family == "grok":
+    sid = args[args.index("--resume") + 1] if "--resume" in args else args[args.index("--session-id") + 1]
+    stream = open(args[args.index("--prompt-file") + 1], "rb")
+    emit(dict(type="text", data="ready"))
+else:
+    stream = sys.stdin.buffer
+    emit(dict(type="thread.started", thread_id="synthetic-native"))
+Path("delivery-ready").touch()
+stream.read()
+if family == "grok":
+    emit(dict(type="end", sessionId=sid, stopReason="end_turn"))
+else:
+    emit(dict(type="turn.completed"))
+'''
+
+
+class SharedExceptionParityTests(unittest.TestCase):
+    lease = dict(lease_id="window", generation=1, principal="owner")
+
+    def families(self):
+        if os.environ.get("ANPAI_ONLY_BASELINE_CLAUDE") == "1":
+            return (("claude", ClaudeConnector, LeaseGate),)
+        return (("claude", ClaudeConnector, LeaseGate),
+                ("codex", CodexConnector, LeaseGate),
+                ("grok", GrokConnector, GrokLeaseGate))
+
+    def start_turn(self, family, cls, gate_cls):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake = Path(tmp.name, "fake_cli.py")
+        fake.write_text(FAKE)
+        gate = gate_cls(lambda *_args, **_kwargs: dict(resource_id="r", can_write=True))
+        kwargs = dict(command=(sys.executable, str(fake), family), model="test-model",
+                      turn_timeout=8, cancel_timeout=2)
+        if family == "codex":
+            kwargs["effort"] = "low"
+        cli = cls(gate, **kwargs)
+        session = cli.start("s", tmp.name, **self.lease)
+        turn = cli.send(session, "t", "synthetic input", **self.lease)
+        self.addCleanup(self.stop_turn, cli, turn)
+        deadline = time.monotonic() + 4
+        while not Path(tmp.name, "ready").exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(Path(tmp.name, "ready").exists(), family)
+        return cli, session, turn
+
+    @staticmethod
+    def stop_turn(cli, turn):
+        if not turn.drained.is_set():
+            cli._kill(turn)
+            turn.wait(5)
+
+    def test_snapshot_runtime_error_propagates_before_signal(self):
+        for family, cls, gate_cls in self.families():
+            with self.subTest(family=family):
+                cli, session, turn = self.start_turn(family, cls, gate_cls)
+                with patch.object(cli, "_descendant_groups", side_effect=RuntimeError("snapshot")), \
+                     patch.object(cli.gate, "signal") as send_signal:
+                    with self.assertRaisesRegex(RuntimeError, "snapshot"):
+                        cli.interrupt(session, **self.lease)
+                    send_signal.assert_not_called()
+                    self.assertEqual((turn.state, session.state), ("running", "busy"))
+                    self.assertIsNone(turn.cancel_at)
+                cli.interrupt(session, **self.lease)
+                turn.wait(5)
+
+    def test_unknown_raising_preserves_cancel_pending_and_busy(self):
+        for family, cls, gate_cls in self.families():
+            with self.subTest(family=family):
+                cli, session, turn = self.start_turn(family, cls, gate_cls)
+                with patch.object(cli, "_cleanup_descendants", side_effect=RuntimeError("cleanup")), \
+                     patch.object(cli, "_unknown", side_effect=RuntimeError("unknown")), \
+                     patch("threading.excepthook"):
+                    cli.interrupt(session, **self.lease)
+                    self.assertEqual(turn.wait(5), "cancel_pending")
+                    self.assertEqual(session.state, "busy")
+                    self.assertTrue(turn.drained.is_set())
+                    self.assertFalse(turn.stopped)
+                    with self.assertRaises(ConnectorError):
+                        cli.send(session, "next", "synthetic", **self.lease)
+
+
+class PrivateSessionIdentityTests(unittest.TestCase):
+    def test_other_uid_unreadable_child_does_not_disappear_from_snapshot(self):
+        from core.connectors._process import ProcessLifecycle, _Process
+        from core.connectors.claude import Session, Turn
+
+        root = _Process(720001, 100, 720001, 720001, 501, (100,))
+        child = _Process(720002, root.pid, 720002, root.session, 502, (101,))
+        table = {root.pid: (root.parent, root.group, root.uid, "S"),
+                 child.pid: (child.parent, child.group, child.uid, "S")}
+        turn = Turn("t", Session("s", "/private/tmp", "r", state="busy"))
+        turn.root_identity = root
+        turn.process = unittest.mock.Mock(pid=root.pid)
+        lifecycle = ProcessLifecycle()
+
+        def inspect(pid):
+            if pid == root.pid:
+                return root
+            raise PermissionError()
+
+        with patch.object(lifecycle, "_process_table", return_value=table), \
+             patch.object(lifecycle, "_verify_root"), \
+             patch.object(lifecycle, "_process_info", side_effect=inspect), \
+             patch("os.getsid", return_value=root.session):
+            self.assertIsNotNone(lifecycle._descendant_groups(turn))
+        self.assertIn(child.pid, turn.unverified_processes)
+        self.assertEqual(turn.observation_error, "background_permission_denied")
+
+    def test_other_uid_unreadable_at_snapshot_blocks_all_three_connectors(self):
+        from core.connectors._process import _Process
+        from core.connectors.claude import Session, Turn
+
+        root = _Process(720001, 100, 720001, 720001, 501, (100,))
+        orphan = _Process(720002, 1, 720002, 720001, 502, (101,))
+        table = {root.pid: (root.parent, root.group, root.uid, "S"),
+                 orphan.pid: (orphan.parent, orphan.group, orphan.uid, "S")}
+        for family, cls, gate_cls in (("claude", ClaudeConnector, LeaseGate),
+                                      ("codex", CodexConnector, LeaseGate),
+                                      ("grok", GrokConnector, GrokLeaseGate)):
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as tmp:
+                gate = gate_cls(lambda *_args, **_kwargs: dict(resource_id="r", can_write=True))
+                options = dict(model="test-model")
+                if family == "codex":
+                    options["effort"] = "low"
+                cli = cls(gate, **options)
+                session = Session("s", tmp, "r", state="busy")
+                turn = Turn("t", session, state="cancel_pending")
+                turn.root_identity = root
+                turn.process = unittest.mock.Mock(pid=root.pid, returncode=130)
+                session.turn = turn
+                gate.turns["r"] = turn
+                with patch.object(cli, "_sample_descendants", return_value=(table, {root.pid: root})), \
+                     patch.object(cli, "_process_info", side_effect=PermissionError()), \
+                     patch("os.getsid", return_value=root.session):
+                    self.assertIsNotNone(cli._descendant_groups(turn))
+                self.assertIn(orphan.pid, turn.unverified_processes)
+                self.assertEqual(turn.observation_error, "background_permission_denied")
+                turn.cancel_at, turn.exited_before_cleanup = 1, True
+                cli._settle_lifecycle(turn, None)
+                self.assertEqual((turn.state, session.state), ("unknown", "unknown"))
+                with self.assertRaises(ConnectorError):
+                    cli.send(session, "next", "synthetic", lease_id="w", generation=1,
+                             principal="owner")
+
+    def test_other_uid_orphan_is_included_and_permission_denial_is_unknown(self):
+        from core.connectors._process import ProcessLifecycle, _Process, _process_key
+        from core.connectors.claude import Session, Turn
+
+        lifecycle = ProcessLifecycle()
+        session = Session("s", "/private/tmp", "r", state="busy")
+        turn = Turn("t", session)
+        root = _Process(720001, 100, 720001, 720001, 501, (100,))
+        orphan = _Process(720002, 1, 720002, 720001, 502, (101,))
+        turn.root_identity = root
+        turn.process = unittest.mock.Mock(pid=root.pid, returncode=130)
+        table = {root.pid: (root.parent, root.group, root.uid, "S"),
+                 orphan.pid: (orphan.parent, orphan.group, orphan.uid, "S")}
+        with patch.object(lifecycle, "_sample_descendants", return_value=(table, {root.pid: root})), \
+             patch.object(lifecycle, "_process_info", return_value=orphan), \
+             patch("os.getsid", return_value=root.session):
+            self.assertIsNotNone(lifecycle._descendant_groups(turn))
+        self.assertIn(_process_key(orphan), turn.cancel_snapshot)
+
+        def inspect(pid):
+            if pid == root.pid:
+                raise ProcessLookupError(errno.ESRCH, "exited")
+            raise PermissionError()
+
+        turn.cancel_at = 1
+        with patch.object(lifecycle, "_process_table", return_value={orphan.pid: table[orphan.pid]}), \
+             patch.object(lifecycle, "_process_info", side_effect=inspect), \
+             patch("os.getsid", return_value=root.session):
+            _alive, issue = lifecycle._inspect_cancelled(turn)
+        self.assertEqual(issue, "background_permission_denied")
+
+    def test_session_id_unreadable_is_not_treated_as_stopped(self):
+        from core.connectors._process import ProcessLifecycle
+
+        table = {720002: (1, 720002, 502, "S")}
+        with patch("os.getsid", side_effect=PermissionError()):
+            self.assertIsNone(ProcessLifecycle._session_processes({720001}, table))
+
+
+class DeliveryRaceTests(unittest.TestCase):
+    lease = dict(lease_id="window", generation=1, principal="owner")
+
+    def test_partial_fifo_with_live_reader_cannot_settle_success(self):
+        from core.connectors.claude import Session, Turn
+        from core.connectors.grok import _Prompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp, "input"))
+            os.mkfifo(path, 0o600)
+            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            cli = GrokConnector(GrokLeaseGate(lambda *_args, **_kwargs:
+                dict(resource_id="r", can_write=True)), model="test-model")
+            session = Session("s", tmp, "r", state="idle")
+            turn = Turn("t", session, state="succeeded", stopped=True)
+            turn.process = unittest.mock.Mock(returncode=0)
+            prompt = _Prompt(path, tmp, b"incomplete input", fd=writer, sent=5)
+            try:
+                os.write(writer, b"incom")
+                cli._discard_after_exit(turn, prompt)
+                self.assertEqual((turn.state, session.state, turn.stopped),
+                                 ("unknown", "unknown", False))
+                self.assertEqual(os.read(reader, 5), b"incom")
+                with self.assertRaises(BlockingIOError):
+                    os.read(reader, 1)
+                os.close(reader)
+                reader = None
+                with cli.gate.lock:
+                    cli._retire_pending_prompts()
+                self.assertEqual(cli._pending_prompts, [])
+            finally:
+                if reader is not None:
+                    os.close(reader)
+                try:
+                    os.close(writer)
+                except OSError:
+                    pass
+
+    def test_interrupt_during_second_write_drains_and_allows_next_turn(self):
+        for family, cls, gate_cls in (("codex", CodexConnector, LeaseGate),
+                                      ("grok", GrokConnector, GrokLeaseGate)):
+            with self.subTest(family=family), tempfile.TemporaryDirectory() as tmp:
+                fake = Path(tmp, "delivery.py")
+                fake.write_text(DELIVERY_FAKE)
+                gate = gate_cls(lambda *_args, **_kwargs: dict(resource_id="r", can_write=True))
+                kwargs = dict(command=(sys.executable, str(fake), family), model="test-model",
+                              turn_timeout=8, cancel_timeout=3)
+                if family == "codex":
+                    kwargs["effort"] = "low"
+                cli = cls(gate, **kwargs)
+                session = cli.start("s", tmp, **self.lease)
+                blocked, release = threading.Event(), threading.Event()
+                writes = []
+                original = gate.write
+
+                def paused_write(turn, fd, data, **options):
+                    writes.append(len(data))
+                    if len(writes) == 1:
+                        return original(turn, fd, data[:5], **options)
+                    if len(writes) == 2:
+                        blocked.set()
+                        if not release.wait(5):
+                            raise RuntimeError("test did not release write")
+                    return original(turn, fd, data, **options)
+
+                try:
+                    with patch.object(gate, "write", side_effect=paused_write), \
+                         patch.object(cli, "_all_stopped", return_value=True), \
+                         patch.object(cli, "_cleanup_descendants", return_value=None):
+                        turn = cli.send(session, "first", "x" * 1000, **self.lease)
+                        self.assertTrue(blocked.wait(4))
+                        deadline = time.monotonic() + 4
+                        while not Path(tmp, "delivery-ready").exists() and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        self.assertTrue(Path(tmp, "delivery-ready").exists())
+                        cli.interrupt(session, **self.lease)
+                        deadline = time.monotonic() + 4
+                        while cli._poll(turn) is None and time.monotonic() < deadline:
+                            time.sleep(.01)
+                        self.assertIsNotNone(turn.process.returncode)
+                        release.set()
+                        self.assertEqual(turn.wait(5), "interrupted")
+                        self.assertTrue(turn.stopped)
+                        self.assertEqual(len(writes), 2)
+                    next_turn = cli.send(session, "second", "next", **self.lease)
+                    self.assertEqual(next_turn.wait(8), "succeeded")
+                finally:
+                    release.set()
+                    if session.turn and not session.turn.drained.is_set():
+                        cli._kill(session.turn)
+                        session.turn.wait(5)
+
+    def test_partial_fifo_stays_open_for_live_reader_after_root_exit(self):
+        from core.connectors.claude import Session, Turn
+        from core.connectors.grok import _Prompt
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp, "input"))
+            os.mkfifo(path, 0o600)
+            reader_fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            writer_fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+            marker = str(Path(tmp, "delivered"))
+            code = ("import os,sys,time\n"
+                    "fd=int(sys.argv[1]); data=b''\n"
+                    "while True:\n"
+                    " try: part=os.read(fd, 4096)\n"
+                    " except BlockingIOError: time.sleep(.01); continue\n"
+                    " if not part: open(sys.argv[2], 'wb').write(data); break\n"
+                    " data+=part\n")
+            reader = subprocess.Popen([sys.executable, "-c", code, str(reader_fd), marker],
+                                      pass_fds=(reader_fd,), stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+            os.close(reader_fd)
+            gate = GrokLeaseGate(lambda *_args, **_kwargs: dict(resource_id="r", can_write=True))
+            cli = GrokConnector(gate, model="test-model")
+            session = Session("s", tmp, "r", state="unknown")
+            turn = Turn("t", session, state="unknown", cancel_at=1, stopped=False)
+            turn.process = unittest.mock.Mock(returncode=130)
+            turn.process.poll.return_value = 130
+            prompt = _Prompt(path, tmp, b"incomplete input", fd=writer_fd, sent=5)
+            try:
+                os.write(writer_fd, b"incom")
+                cli._discard_after_exit(turn, prompt)
+                time.sleep(.2)
+                self.assertIsNone(reader.poll())
+                self.assertFalse(Path(marker).exists())
+                self.assertEqual(len(cli._pending_prompts), 1)
+                reader.terminate()
+                reader.wait(timeout=3)
+                with gate.lock, patch.object(cli, "_inspect_cancelled", return_value=(set(), None)), \
+                     patch.object(cli, "_stopped", return_value=True):
+                    cli._retire_pending_prompts()
+                self.assertEqual(cli._pending_prompts, [])
+                with self.assertRaises(OSError):
+                    os.fstat(writer_fd)
+                self.assertFalse(Path(marker).exists())
+            finally:
+                if reader.poll() is None:
+                    reader.kill()
+                    reader.wait(timeout=3)
+                try:
+                    os.close(writer_fd)
+                except OSError:
+                    pass
+
+
+if __name__ == "__main__":
+    unittest.main()

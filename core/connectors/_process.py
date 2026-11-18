@@ -36,14 +36,14 @@ class ProcessLifecycle:
         proc, anchor = turn.process, turn.root_identity
         if anchor is None or proc.poll() is not None:
             raise ProcessLookupError(errno.ESRCH, 'root unavailable or already reaped')
-        current = self._process_info(proc.pid)
-        if (current.pid, current.started, current.uid, current.group, current.session) != (
-                anchor.pid, anchor.started, anchor.uid, anchor.group, anchor.session):
-            raise ProcessLookupError(errno.ESRCH, 'root identity changed')
         if (anchor.pid != proc.pid or anchor.group != proc.pid or anchor.session != proc.pid
                 or anchor.group <= 1 or anchor.session <= 1
                 or anchor.group == os.getpgrp() or anchor.session == os.getsid(0)):
             raise PermissionError(errno.EPERM, 'unsafe root process group or session')
+        current = self._process_info(proc.pid)
+        if (current.pid, current.started, current.uid, current.group, current.session) != (
+                anchor.pid, anchor.started, anchor.uid, anchor.group, anchor.session):
+            raise ProcessLookupError(errno.ESRCH, 'root identity changed')
 
     def _kill(self, turn):
         from .claude import Turn
@@ -136,14 +136,33 @@ class ProcessLifecycle:
         """Find live members of the private sessions, including reparented children."""
         members = set()
         try:
-            for pid, (_, _, uid, state) in table.items():
-                if uid != os.getuid() or state.startswith('Z'):
+            for pid, (_, _, _, state) in table.items():
+                if state.startswith('Z'):
                     continue
                 try:
                     if os.getsid(pid) in sessions:
                         members.add(pid)
                 except ProcessLookupError:
-                    continue
+                    # A hidden process can also appear absent to getsid.
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    except PermissionError:
+                        pass
+                    # An extant process may have become a zombie since ps.
+                    refreshed = cls._process_table()
+                    if refreshed is None:
+                        return None
+                    entry = refreshed.get(pid)
+                    if entry is not None and entry[3].startswith('Z'):
+                        continue
+                    if entry is None:
+                        try:
+                            os.kill(pid, 0)
+                        except ProcessLookupError:
+                            continue
+                    return None
             return members
         except OSError:
             return None
@@ -198,11 +217,20 @@ class ProcessLifecycle:
                     break
                 for pid in children:
                     pending.remove(pid)
-                    info = inspect(pid)
+                    try:
+                        info = inspect(pid)
+                    except (OSError, ValueError, IndexError):
+                        if table[pid][2] == root_info.uid:
+                            raise
+                        # An unreadable child owned by another user may still
+                        # belong to the turn. Do not signal it by numeric PID.
+                        turn.observation_error = (turn.observation_error or
+                                                  'background_snapshot_unavailable')
+                        continue
                     if info is None:
                         continue
                     parent = snapshot[info.parent]
-                    if info.uid != root_info.uid or info.started < parent.started:
+                    if info.started < parent.started:
                         turn.observation_error = 'background_ancestry_unverified'
                         continue
                     snapshot[pid] = info
@@ -229,13 +257,22 @@ class ProcessLifecycle:
             if root_members is None:
                 return None
             for pid in root_members - {info.pid for info in snapshot.values()}:
+                parent, group, uid, state = table[pid]
                 try:
                     info = self._process_info(pid)
-                except ProcessLookupError:
+                except OSError as error:
+                    if uid == root_info.uid:
+                        if isinstance(error, ProcessLookupError):
+                            continue
+                        raise
+                    # Keep the session member unverified. The root may still
+                    # receive SIGINT, but the turn cannot settle interrupted.
+                    turn.observation_error = ('background_permission_denied'
+                                              if isinstance(error, PermissionError)
+                                              else 'background_snapshot_unavailable')
                     continue
-                parent, group, uid, state = table[pid]
                 if (state.startswith('Z') or info.session != root_info.session or
-                        info.uid != root_info.uid or uid != info.uid or
+                        uid != info.uid or
                         info.group != group or info.started < root_info.started):
                     return None
                 snapshot[_process_key(info)] = info
@@ -334,8 +371,8 @@ class ProcessLifecycle:
                     issue = issue or 'process_exit_unconfirmed'
                     continue
                 try:
-                    current = self._process_info(pid)
                     old = turn.cancel_snapshot[identity]
+                    current = self._process_info(pid)
                     if current.started != old.started or current.uid != old.uid:
                         issue = issue or 'background_identity_changed'
                         continue
@@ -469,23 +506,19 @@ class ProcessLifecycle:
         except Exception:
             turn.stopped = False
             with self.gate.lock:
-                try:
-                    self._unknown(turn, 'process_cleanup_unconfirmed')
-                except Exception:
-                    turn.state = turn.session.state = 'unknown'
+                self._unknown(turn, 'process_cleanup_unconfirmed')
         finally:
-            if after_exit is not None:
-                try:
-                    after_exit()
-                except Exception:
-                    turn.stopped = False
-                    with self.gate.lock:
-                        try:
+            try:
+                if after_exit is not None:
+                    try:
+                        after_exit()
+                    except Exception:
+                        turn.stopped = False
+                        with self.gate.lock:
                             self._unknown(turn, 'process_cleanup_unconfirmed')
-                        except Exception:
-                            turn.state = turn.session.state = 'unknown'
-            turn.drained.set()
-            turn.events.put(None)
+            finally:
+                turn.drained.set()
+                turn.events.put(None)
 
     def _settle_lifecycle(self, turn, failure):
         proc = turn.process
@@ -518,13 +551,10 @@ class ProcessLifecycle:
             groups = None
             # A short-lived child may exit while the process table is being
             # read. Retry before signalling, never after the snapshot.
-            try:
-                for _ in range(3):
-                    groups = self._descendant_groups(turn)
-                    if groups is not None:
-                        break
-            except Exception:
-                raise ConnectorError("SIGNAL_FAILED") from None
+            for _ in range(3):
+                groups = self._descendant_groups(turn)
+                if groups is not None:
+                    break
             if groups is None:
                 raise ConnectorError("SIGNAL_FAILED")
             try:

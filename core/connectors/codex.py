@@ -348,6 +348,12 @@ class CodexConnector(ProcessLifecycle):
                             try:
                                 sent += self.gate.write(turn, stream.fileno(), prompt[sent:sent + 65536],
                                                         check_running=True)
+                            except ConnectorError as error:
+                                if error.code != "INPUT_CANCELLED" or turn.cancel_at is None:
+                                    raise
+                                # Stop delivery, but keep draining until stop is verified.
+                                selector.unregister(stream)
+                                continue
                             except BrokenPipeError:
                                 sent = len(prompt)
                             if sent == len(prompt):

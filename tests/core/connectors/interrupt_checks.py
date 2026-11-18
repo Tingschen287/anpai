@@ -143,12 +143,13 @@ class InterruptChecks:
         with self.assertRaises(ConnectorError):
             self.send()
 
-    def test_terminal_exception_still_drains_as_unknown(self):
+    def test_terminal_exception_retains_state_if_unknown_also_raises(self):
         with patch.object(self.cli, '_settle_lifecycle', side_effect=RuntimeError('synthetic')), \
-             patch.object(self.cli, '_unknown', side_effect=RuntimeError('synthetic')):
+             patch.object(self.cli, '_unknown', side_effect=RuntimeError('synthetic')), \
+             patch('threading.excepthook'):
             turn = self.send()
             self.output(turn)
-        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertEqual((turn.state, self.session.state), ('running', 'busy'))
         self.assertTrue(turn.drained.is_set())
         self.assertFalse(turn.stopped)
 

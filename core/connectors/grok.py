@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 from .claude import ConnectorError, LeaseGate, Session, Turn
 from ._process import ProcessLifecycle
@@ -62,6 +63,7 @@ class GrokConnector(ProcessLifecycle):
         # may grant it; the service must not flip this for an unknown checkout.
         self.trust_folder = bool(trust_folder)
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+        self._pending_prompts = []
 
     def start(self, session_id, workdir, *, lease_id, generation, principal):
         with self.gate.hold(session_id, lease_id, generation, principal) as resource:
@@ -87,11 +89,31 @@ class GrokConnector(ProcessLifecycle):
             raise
         return _Prompt(path, directory, data)
 
+    @staticmethod
+    def _session_created(session):
+        """Grok's native per-workdir journal proves this UUID exists."""
+        try:
+            if str(uuid.UUID(session.native_id)) != session.native_id:
+                return False
+            home = session.env.get("GROK_HOME", os.environ.get("GROK_HOME"))
+            if not home:
+                user_home = session.env.get("HOME", os.environ.get("HOME", str(Path.home())))
+                home = str(Path(user_home) / ".grok")
+            directory = Path(home) / "sessions" / quote(session.workdir, safe="") / session.native_id
+            for name in ("events.jsonl", "updates.jsonl", "chat_history.jsonl"):
+                journal = directory / name
+                if journal.is_file() and journal.stat().st_size > 0:
+                    return True
+            return False
+        except (OSError, TypeError, ValueError):
+            return False
+
     def send(self, session, turn_id, text, *, lease_id, generation, principal):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         prompt = None
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
+            self._retire_pending_prompts()
             self._check(session, resource)
             old = self.gate.turns.get(resource)
             if (session.state != "idle" or
@@ -99,6 +121,11 @@ class GrokConnector(ProcessLifecycle):
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
+            if old and session.fresh:
+                if not self._session_created(session):
+                    # The UUID may exist even if its confirmation is unavailable.
+                    raise ConnectorError("SESSION_START_UNCONFIRMED")
+                session.fresh = False
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
@@ -292,24 +319,59 @@ class GrokConnector(ProcessLifecycle):
         except OSError:
             pass
 
-    def _discard_after_exit(self, proc, prompt):
-        # Closing a partially written FIFO while Grok is alive would deliver a
-        # truncated prompt as if it were complete. Keep it open until exit.
-        if proc.returncode is not None:
-            self._discard(prompt)
-            return
-
-        def retire():
+    def _retire_pending_prompts(self):
+        # Called under the gate lock. Uncertain readers keep their descriptor.
+        pending = []
+        for turn, prompt in self._pending_prompts:
             try:
-                while True:
-                    with self.gate.lock:
-                        if proc.poll() is not None:
-                            break
-                    time.sleep(.1)
-                self._discard(prompt)
+                if self._no_fifo_readers(prompt):
+                    self._discard(prompt)
+                    continue
+                if turn.cancel_at is not None and turn.process.poll() is not None:
+                    alive, issue = self._inspect_cancelled(turn)
+                    if not alive and issue is None and self._stopped(turn):
+                        self._discard(prompt)
+                        continue
             except Exception:
                 pass
-        threading.Thread(target=retire, daemon=True).start()
+            pending.append((turn, prompt))
+        self._pending_prompts = pending
+
+    @staticmethod
+    def _no_fifo_readers(prompt):
+        try:
+            # An empty write cannot deliver another byte. EPIPE proves that
+            # all FIFO readers have closed; a successful write proves nothing.
+            os.write(prompt.fd, b"")
+        except BrokenPipeError:
+            return True
+        except OSError:
+            pass
+        return False
+
+    def _discard_after_exit(self, turn, prompt):
+        # The root can exit while a descendant still holds the read end. EOF
+        # would make the prefix look like a complete prompt to that reader.
+        if (prompt.fd is None or (turn.cancel_at is not None and turn.stopped)
+                or self._no_fifo_readers(prompt)):
+            self._discard(prompt)
+            return
+        with self.gate.lock:
+            self._pending_prompts.append((turn, prompt))
+            # Even a successful root exit is insufficient when a partial
+            # prompt may still be held by an inherited reader.
+            turn.stopped = False
+            self._unknown(turn, "prompt_delivery_unconfirmed")
+
+        def retire_briefly():
+            for _ in range(40):
+                time.sleep(.05)
+                with self.gate.lock:
+                    self._retire_pending_prompts()
+                    if not any(item[1] is prompt for item in self._pending_prompts):
+                        return
+
+        threading.Thread(target=retire_briefly, daemon=True).start()
 
     def _run(self, turn, prompt):
         proc, pending = turn.process, bytearray()
@@ -317,6 +379,7 @@ class GrokConnector(ProcessLifecycle):
         failure = None
         cleaned, cleanup_time = False, 0.0
         next_sample, detached = started + 1.0, set()
+        delivery_cancelled = False
         try:
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdout, proc.stderr):
@@ -332,7 +395,9 @@ class GrokConnector(ProcessLifecycle):
                             turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout):
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
-                    if prompt.sent < len(prompt.data):
+                    if turn.cancel_at is not None:
+                        delivery_cancelled = True
+                    if not delivery_cancelled and prompt.sent < len(prompt.data):
                         if prompt.fd is None:
                             try:
                                 prompt.fd = os.open(prompt.path, os.O_WRONLY | os.O_NONBLOCK)
@@ -343,6 +408,10 @@ class GrokConnector(ProcessLifecycle):
                             try:
                                 prompt.sent += self.gate.write(turn, prompt.fd,
                                     prompt.data[prompt.sent:prompt.sent + 65536], check_running=True)
+                            except ConnectorError as error:
+                                if error.code != "INPUT_CANCELLED" or turn.cancel_at is None:
+                                    raise
+                                delivery_cancelled = True
                             except BlockingIOError:
                                 pass
                             if prompt.sent == len(prompt.data):
@@ -379,4 +448,4 @@ class GrokConnector(ProcessLifecycle):
             failure = "invalid_stream"
         finally:
             self._finish_lifecycle(turn, (proc.stdout, proc.stderr), failure, cleaned, detached,
-                                   after_exit=lambda: self._discard_after_exit(proc, prompt))
+                                   after_exit=lambda: self._discard_after_exit(turn, prompt))

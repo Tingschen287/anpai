@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import uuid
+from urllib.parse import quote
 
 from core.connectors import ConnectorError, Session
 from core.connectors.grok import GrokConnector, GrokLeaseGate
@@ -271,6 +272,32 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.output(self.send(recall=True))
         self.assertIn("--resume", self.calls()[1]["args"])
         self.assertIn(native, self.calls()[1]["args"])
+
+    def test_early_interrupted_session_uses_own_journal_or_blocks(self):
+        from core.connectors.claude import Turn
+
+        native = str(uuid.uuid4())
+        self.session.native_id, self.session.fresh = native, True
+        self.session.env["GROK_HOME"] = self.tmp.name
+        previous = Turn("early", self.session, state="interrupted", stopped=True)
+        previous.drained.set()
+        self.gate.turns[self.session.resource_id] = self.session.turn = previous
+        self.cli._map(previous, dict(type="available_commands", commands=[]))
+        self.assertTrue(self.session.fresh)
+        with self.assertRaises(ConnectorError) as denied:
+            self.send()
+        self.assertEqual(denied.exception.code, "SESSION_START_UNCONFIRMED")
+        self.assertFalse(Path(self.tmp.name, "fake-calls.jsonl").exists())
+
+        journal = Path(self.tmp.name, "sessions", quote(self.session.workdir, safe=""), native, "events.jsonl")
+        journal.parent.mkdir(parents=True)
+        journal.write_text('{"type":"session_created"}\n')
+        turn = self.send()
+        self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        args = self.calls()[-1]["args"]
+        self.assertEqual(args[args.index("--resume") + 1], native)
+        self.assertNotIn("--session-id", args)
 
     def test_08_interrupt_receipt_late_events_and_next_write_blocked(self):
         turn = self.send(mode="cancel")
