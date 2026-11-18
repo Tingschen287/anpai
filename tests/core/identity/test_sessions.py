@@ -1,9 +1,13 @@
 import hashlib
 import json
 import os
+import signal
 import stat
+import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,6 +27,143 @@ def legacy(path, records):
 
 
 class SessionIdentityTests(unittest.TestCase):
+    def test_new_store_requires_durable_marker_before_reclamation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            real_write = identity_store._atomic_write
+            def fail_marker(target, data):
+                if target.name == 'migration-complete':
+                    raise OSError('simulated marker failure')
+                return real_write(target, data)
+            with patch.object(identity_store, '_atomic_write', side_effect=fail_marker):
+                with self.assertLogs('core.identity.sessions', level='WARNING'):
+                    pending = SessionIdentities(path)
+            self.assertFalse(pending.reclamation_ready)
+            ready = SessionIdentities(path)
+            self.assertTrue(ready.marker.is_file())
+            self.assertTrue(ready.reclamation_ready)
+
+    def test_duplicate_legacy_session_uses_last_record_before_publishing(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            old, current = record('same', 'synthetic-old'), record('same', 'synthetic-current')
+            path.write_text('{"version":1,"sessions":{"same":' + json.dumps(old) +
+                            ',"same":' + json.dumps(current) + '}}', encoding='utf-8')
+            path.chmod(0o600)
+            identities = SessionIdentities(path)
+            self.assertTrue(identities.marker.is_file())
+            self.assertIsNone(identities.authenticate(old['token']))
+            self.assertEqual(identities.authenticate(current['token']), current['identity'])
+            self.assertIsNone(SessionIdentities(path).authenticate(old['token']))
+
+    def test_duplicate_legacy_invalid_last_record_never_revives_first(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            old = record('same', 'synthetic-old')
+            path.write_text('{"version":1,"sessions":{"same":' + json.dumps(old) +
+                            ',"same":{"token":"invalid"}}}', encoding='utf-8')
+            path.chmod(0o600)
+            with self.assertLogs('core.identity.sessions', level='WARNING'):
+                identities = SessionIdentities(path)
+            self.assertIsNone(identities.authenticate(old['token']))
+
+    def test_previously_published_superseded_duplicate_is_revoked_during_replay(self):
+        for valid_last in (True, False):
+            with self.subTest(valid_last=valid_last), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'identities.json'
+                old, current = record('same', 'synthetic-old'), record('same', 'synthetic-current')
+                partial = SessionIdentities(path)
+                self.assertTrue(partial._put('same', old))
+                partial.marker.unlink()
+                last = current if valid_last else {'token': 'invalid'}
+                path.write_text('{"version":1,"sessions":{"same":' + json.dumps(old) +
+                                ',"same":' + json.dumps(last) + '}}', encoding='utf-8')
+                path.chmod(0o600)
+                with self.assertLogs('core.identity.sessions', level='WARNING') if not valid_last else \
+                        nullcontext():
+                    recovered = SessionIdentities(path)
+                self.assertIsNone(recovered.authenticate(old['token']))
+                if valid_last:
+                    self.assertEqual(recovered.authenticate(current['token']), current['identity'])
+                    self.assertTrue(recovered.marker.is_file())
+                else:
+                    self.assertFalse(recovered.marker.exists())
+
+    def test_missing_brace_recovers_later_record_but_keeps_migration_pending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            first, last = record('first', 'synthetic-first'), record('last', 'synthetic-last')
+            text = ('{"version":1,"sessions":{"first":' + json.dumps(first) +
+                    ',"broken":{"token":"broken","identity":{"incomplete":true}' +
+                    ',"last":' + json.dumps(last) + '}}')
+            path.write_text(text, encoding='utf-8')
+            path.chmod(0o600)
+            for _ in range(2):
+                with self.assertLogs('core.identity.sessions', level='WARNING') as logs:
+                    identities = SessionIdentities(path)
+                self.assertFalse(identities.marker.exists())
+                self.assertEqual(identities.backup.read_text(encoding='utf-8'), text)
+                self.assertEqual(identities.authenticate(first['token']), first['identity'])
+                self.assertEqual(identities.authenticate(last['token']), last['identity'])
+                self.assertFalse(any('synthetic-' in line for line in logs.output))
+
+    def test_broken_record_does_not_promote_nested_identity_to_session(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            nested = record('nested', 'synthetic-nested')
+            later = record('later', 'synthetic-later')
+            text = ('{"version":1,"sessions":{"broken":{"token":"broken",'
+                    '"identity":{"trap":{"x":0,"nested":' + json.dumps(nested) + '}}' +
+                    ',"later":' + json.dumps(later) + '}}')
+            path.write_text(text, encoding='utf-8')
+            path.chmod(0o600)
+            with self.assertLogs('core.identity.sessions', level='WARNING'):
+                identities = SessionIdentities(path)
+            self.assertFalse(identities.marker.exists())
+            self.assertIsNone(identities.authenticate(nested['token']))
+            self.assertEqual(identities.authenticate(later['token']), later['identity'])
+
+    def test_existing_identity_retry_requires_successful_index_directory_sync(self):
+        with tempfile.TemporaryDirectory() as directory:
+            identities = SessionIdentities(Path(directory) / 'identities.json')
+            sync = identity_store._sync_dir
+            failed = []
+            def fail_index(path):
+                if Path(path) == identities.sessions and not failed:
+                    failed.append(True)
+                    raise OSError('simulated index sync failure')
+                sync(path)
+            with patch.object(identity_store, '_sync_dir', side_effect=fail_index):
+                with self.assertRaises(OSError):
+                    identities.issue('same', 'bot', 'owner')
+            self.assertTrue(failed)
+            with patch.object(identity_store, '_sync_dir', side_effect=OSError('retry failed')):
+                with self.assertRaises(OSError):
+                    identities.issue('same', 'bot', 'owner')
+            with patch.object(identity_store, '_sync_dir', wraps=sync) as synced:
+                token = identities.issue('same', 'bot', 'owner')
+            synced.assert_any_call(identities.sessions)
+            self.assertIsNotNone(identities.authenticate(token))
+
+    def test_recovery_cleans_only_own_private_temporary_shards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            identities = SessionIdentities(path)
+            identities.issue('same', 'bot', 'owner')
+            suffix = '.0123456789abcdef.tmp'
+            names = [identities.records / ('.' + 'a' * 64 + suffix),
+                     identities.sessions / ('.' + 'b' * 64 + suffix),
+                     identities.directory / ('.migration-complete' + suffix)]
+            preserved = [identities.records / ('.' + 'c' * 64 + '.bad.tmp'),
+                         identities.directory / ('.' + 'd' * 64 + suffix),
+                         identities.sessions / ('.' + 'e' * 64 + suffix + '.other')]
+            for item in names + preserved:
+                item.write_text('temporary', encoding='utf-8')
+                item.chmod(0o600)
+            SessionIdentities(path)
+            self.assertTrue(all(not item.exists() for item in names))
+            self.assertTrue(all(item.exists() for item in preserved))
+
     def test_issue_record_and_token_survive_reopen(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'run' / 'session-identities.json'
@@ -194,6 +335,56 @@ class SessionIdentityTests(unittest.TestCase):
                                     for item in records.values()))
                 again = SessionIdentities(path)
                 self.assertTrue(all(again.token(sid) == item['token'] for sid, item in records.items()))
+
+    def test_sigkill_at_each_migration_rename_then_restart_twice(self):
+        crash = r'''
+import os, signal, sys
+from core.identity import sessions
+original = os.replace
+index = int(sys.argv[2])
+calls = 0
+def kill_at_rename(source, target):
+    global calls
+    current = calls
+    calls += 1
+    if index == 8 and current == 1:
+        os.kill(os.getpid(), signal.SIGKILL)  # shard temp exists, rename not yet done
+    original(source, target)
+    if current == index:
+        os.kill(os.getpid(), signal.SIGKILL)
+os.replace = kill_at_rename
+sessions.SessionIdentities(sys.argv[1])
+'''
+        restart = r'''
+import sys
+from core.identity import SessionIdentities
+identities = SessionIdentities(sys.argv[1])
+assert identities.reclamation_ready and identities.marker.is_file()
+for i in range(3):
+    assert identities.token('s' + str(i)) == 'synthetic-' + str(i)
+    assert identities.authenticate('synthetic-' + str(i))['session_id'] == 's' + str(i)
+assert identities.authenticate('synthetic-revoked') is None
+assert len(list(identities.entries())) == 3
+assert not list(identities.records.glob('.*.tmp'))
+assert not list(identities.sessions.glob('.*.tmp'))
+'''
+        for crash_at in range(9):
+            with self.subTest(crash_at=crash_at), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'identities.json'
+                entries = [json.dumps('s0') + ':' + json.dumps(record('s0', 'synthetic-revoked'))]
+                entries += [json.dumps(f's{i}') + ':' + json.dumps(record(f's{i}', f'synthetic-{i}'))
+                            for i in range(3)]
+                path.write_text('{"version":1,"sessions":{' + ','.join(entries) + '}}', encoding='utf-8')
+                path.chmod(0o600)
+                env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': directory,
+                       'TMPDIR': '/private/tmp', 'PYTHONDONTWRITEBYTECODE': '1'}
+                killed = subprocess.run([sys.executable, '-c', crash, str(path), str(crash_at)],
+                                        env=env, capture_output=True, timeout=15)
+                self.assertEqual(killed.returncode, -signal.SIGKILL)
+                for _ in range(2):
+                    result = subprocess.run([sys.executable, '-c', restart, str(path)], env=env,
+                                            capture_output=True, timeout=15)
+                    self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
 
     def test_migration_write_error_does_not_publish_completion_marker(self):
         with tempfile.TemporaryDirectory() as directory:

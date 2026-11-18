@@ -4,7 +4,9 @@
 
 `issue_resume` 绑定 principal、旧会话 id、当前 lease_id 和 generation；只对 unknown/ended、有 native id 且租约仍有效的会话签发。签发、重试、60 秒时效和单次消费规则与答复证明相同，两种证明不能互换。续接 handler 在账本事务内调 `consume_resume`，新会话与证明消费一起提交。
 
-`SessionIdentities` 为本进程建立或续接的每个会话签发一个 `ANPAI_SESSION`，映射到 `{principal: "session:<id>", role, session_id, bot_id}`；role 取 bot 的 trust。值只在内存里，服务重启全部作废。
+`SessionIdentities` 为建立或续接的每个会话签发一个 `ANPAI_SESSION`，映射到 `{principal: "session:<id>", role, session_id, bot_id}`；role 取 bot 的 trust。持久模式使用私有分片，重启时保留；账本与分片共同决定凭证是否有效。旧文件迁移未完成或完成标记未持久化时不回收身份。
+
+独立评审在热缓存下实测，含账本查询的身份校验由约 10.4 微秒增至 136.2 微秒/次。不增加身份缓存，以免撤销后缓存失效遗漏。
 
 `python3.12 -m core.api` 已按下列要求接好：登记 owner、构造 ProofAuthority、按签名配置起桥（不配时拒绝所有对端），后端提供 `local_principal`、`proof_authority`、`authenticate_session` 和 `record_decision_gate`。
 

@@ -24,18 +24,21 @@ class ContentFiles:
                       r'"(?:[^"\\]|\\.)*"', r'\1"[REDACTED]"', text)
         return redact(text)
 
-    def _directory(self, digest):
+    def _directory(self, digest, *, sync_parents=False):
         # Reject symlinks in every content path component, including existing dirs.
         path = self.root
         for name in ('content', digest[:2]):
             path = path / name
+            created = False
             try:
                 path.mkdir(mode=0o700)
-                self._sync(path.parent)
+                created = True
             except FileExistsError:
                 pass
             if not stat.S_ISDIR(path.lstat().st_mode):
                 raise StoreError('CONFLICT')
+            if created or sync_parents:
+                self._sync(path.parent)
         return path
 
     @staticmethod
@@ -49,11 +52,12 @@ class ContentFiles:
     def save(self, text):
         data = self.filter(text).encode('utf-8')
         digest = hashlib.sha256(data).hexdigest()
-        directory = self._directory(digest)
+        directory = self._directory(digest, sync_parents=True)
         ref = {'path': f'content/{digest[:2]}/{digest}.txt', 'sha256': digest}
         path = self.root / ref['path']
         if path.exists() or path.is_symlink():
             self.read(ref)
+            self._sync(directory)
             return ref
         fd, tmp = tempfile.mkstemp(dir=directory)
         try:

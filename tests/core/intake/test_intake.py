@@ -53,6 +53,42 @@ class IntakeTests(unittest.IsolatedAsyncioTestCase):
         return self.intake.receive(source=source, sender_id='sender', dedupe_key=key,
                                    raw_text=text, principal='p', **kwargs)
 
+    async def test_existing_content_retry_requires_directory_sync(self):
+        files = self.intake.files
+        sync, failed = files._sync, []
+        def fail_after_rename(path):
+            if Path(path).parent.name == 'content' and not failed:
+                failed.append(True)
+                raise OSError('simulated sync failure')
+            sync(path)
+        with patch.object(files, '_sync', side_effect=fail_after_rename):
+            with self.assertRaises(OSError):
+                files.save('synthetic content')
+        self.assertTrue(failed)
+        with patch.object(files, '_sync', side_effect=OSError('retry failed')):
+            with self.assertRaises(OSError):
+                files.save('synthetic content')
+        with patch.object(files, '_sync', wraps=sync) as synced:
+            ref = files.save('synthetic content')
+        synced.assert_any_call((self.root / ref['path']).parent)
+        self.assertEqual(files.read(ref), 'synthetic content')
+
+    async def test_content_retry_syncs_parent_after_directory_creation_failure(self):
+        files = self.intake.files
+        sync, failed = files._sync, []
+        def fail_parent(path):
+            if Path(path) == self.root and not failed:
+                failed.append(True)
+                raise OSError('simulated parent sync failure')
+            sync(path)
+        with patch.object(files, '_sync', side_effect=fail_parent):
+            with self.assertRaises(OSError):
+                files.save('synthetic content')
+        self.assertTrue(failed)
+        with patch.object(files, '_sync', wraps=sync) as synced:
+            files.save('synthetic content')
+        synced.assert_any_call(self.root)
+
     async def test_receive_filter_commit_and_triage_order(self):
         hits = []
         self.intake.probe = SimpleNamespace(reached=hits.append)

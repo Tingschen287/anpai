@@ -28,6 +28,7 @@ HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume')
 # The loopback bearer holder (window). The bearer alone never proves a human: answers and
 # resumes also need a signed proof bound to this principal, the registered owner.
 LOCAL = 'local'
+_TIMESTAMP = re.compile(r'^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:[.,](\d+))?(Z|[+-]\d{2}:\d{2})$')
 TYPES = {'object': dict, 'array': list, 'string': str, 'integer': int, 'number': (int, float),
          'boolean': bool, 'null': type(None)}
 
@@ -38,6 +39,25 @@ def discover():
     for info in sorted(pkgutil.iter_modules(package.__path__), key=lambda item: item.name):
         if not info.name.startswith('_') and info.name not in ('registry', 'events', 'gate'):
             yield importlib.import_module(f'{__package__}.{info.name}')
+
+
+def _unexpired(value, now):
+    """Compare all fractional digits; malformed or ambiguous timestamps retain access."""
+    try:
+        match = _TIMESTAMP.fullmatch(value)
+        if not match:
+            return True
+        date, clock, fraction, zone = match.groups()
+        instant = datetime.fromisoformat(date + 'T' + clock + zone.replace('Z', '+00:00'))
+        instant = instant.astimezone(timezone.utc)
+        current = now.astimezone(timezone.utc).replace(microsecond=0)
+        if instant != current:
+            return instant > current
+        digits = fraction or ''
+        width = max(len(digits), 6)
+        return digits.ljust(width, '0') > f'{now.microsecond:06d}'.ljust(width, '0')
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return True
 
 
 class Backend:
@@ -84,7 +104,8 @@ class Backend:
         Hold the ledger lock through removal so an uncommitted session is never mistaken
         for an orphan. Unknown sessions stay available for explicit recovery.
         """
-        if not hasattr(self.identities, 'entries') or not hasattr(self.identities, 'discard'):
+        if (not hasattr(self.identities, 'entries') or not hasattr(self.identities, 'discard')
+                or not getattr(self.identities, 'reclamation_ready', False)):
             return
         for sid, digest in self.identities.entries():
             if self.closing.is_set():
@@ -92,14 +113,20 @@ class Backend:
             with self.store._lock:
                 try:
                     ended = self.store.get_session(sid)['state'] == 'ended'
-                    now = datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
-                    retained = ended and rows(self.store,
-                        "SELECT 1 FROM idempotency WHERE principal=? AND "
-                        "(julianday(expires_at) IS NULL OR julianday(expires_at)>julianday(?)) LIMIT 1",
-                        'session:' + sid, now)
-                    expired = ended and not retained
+                    unstopped = ended and rows(self.store,
+                        "SELECT 1 FROM session_turns t WHERE t.session_id=? AND "
+                        "(t.state IN ('running','cancel_pending') OR (t.state='unknown' AND "
+                        "NOT EXISTS (SELECT 1 FROM turn_stop_evidence e WHERE e.turn_id=t.id))) LIMIT 1", sid)
+                    receipts = rows(self.store, "SELECT expires_at FROM idempotency WHERE principal=?",
+                                    'session:' + sid) if ended and not unstopped else []
+                    now = datetime.now(timezone.utc)
+                    retained = any(_unexpired(row['expires_at'], now) for row in receipts)
+                    expired = ended and not unstopped and not retained
                 except StoreError as exc:
                     expired = exc.code == 'NOT_FOUND'
+                except Exception:  # A failed read must leave identities intact and not prevent startup.
+                    logging.getLogger(__name__).warning('Session identity cleanup could not finish')
+                    return
                 if expired:
                     self.identities.discard(sid, digest)
 

@@ -1,14 +1,22 @@
 """Recovery, lifetime and collection of synthetic session identities."""
 import http.client
 import json
+import os
+import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.api import LocalService
 from core.backend import Backend, ledger
+from core.backend import registry
+from core.identity import sessions as identity_store
 
 
 def legacy(path, records):
@@ -37,6 +45,154 @@ class IdentityLifecycleTests(unittest.TestCase):
 
     def create(self, sid, bot='bot'):
         self.store.create_session(sid, bot, 'fake', 'human', 'workspace')
+
+    def test_failed_marker_sync_blocks_collection_until_durable_and_prevents_resurrection(self):
+        self.store.create_bot('bot', 'synthetic', {})
+        self.create('ended')
+        self.store.transition_session('ended', 'ended')
+        path = self.root / 'run' / 'session-identities.json'
+        item = record('ended', 'synthetic-old', 'bot')
+        legacy(path, {'ended': item})
+        real_sync = identity_store._sync_dir
+        marker = path.with_name(path.name + '.d') / 'migration-complete'
+        def failed_marker_sync(directory):
+            if Path(directory) == marker.parent and marker.exists():
+                raise OSError('simulated marker sync failure')
+            real_sync(directory)
+        for _ in range(2):
+            with patch.object(identity_store, '_sync_dir', side_effect=failed_marker_sync):
+                with self.assertLogs('core.identity.sessions', level='WARNING'):
+                    backend = self.backend()
+                backend._prune_identities()
+                self.assertIsNotNone(backend.identities.authenticate(item['token']))
+        backend = self.backend()
+        backend._prune_identities()
+        self.assertIsNone(backend.identities.authenticate(item['token']))
+        self.assertIsNone(self.backend().identities.authenticate(item['token']))
+
+    def test_http_backend_is_unavailable_during_startup_recovery(self):
+        # Run the real entry point; make an authenticated request inside Backend.start().
+        probe = self.root / 'probe.json'
+        code = r'''
+import http.client, json, runpy, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+from core.backend import Backend
+probe, data_dir = sys.argv[1:]
+real_start = Backend.start
+def start(backend):
+    backend.store.create_bot('synthetic-bot', 'synthetic', {})
+    backend.store.create_session('synthetic-session', 'synthetic-bot', 'fake', 'human', 'workspace')
+    token = backend.identities.issue('synthetic-session', 'synthetic-bot', 'owner')
+    address = urlsplit(backend.callback['ANPAI_BASE_URL'])
+    bearer = Path(backend.callback['ANPAI_TOKEN_FILE']).read_text().strip()
+    connection = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
+    connection.request('GET', '/v1/status', headers={'Authorization': 'Bearer ' + bearer,
+                                                      'X-Anpai-Session': token})
+    response = connection.getresponse()
+    status = response.status
+    response.read()
+    connection.close()
+    Path(probe).write_text(json.dumps({'status': status, 'port': address.port,
+                                       'bearer': bearer, 'session': token}))
+    return real_start(backend)
+Backend.start = start
+sys.argv = ['core.api', '--data-dir', data_dir, '--workspace', data_dir, '--port', '0']
+runpy.run_module('core.api', run_name='__main__')
+'''
+        env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(self.root),
+               'TMPDIR': '/private/tmp', 'PYTHONDONTWRITEBYTECODE': '1'}
+        process = subprocess.Popen([sys.executable, '-c', code, str(probe), str(self.root / 'service')],
+                                   env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 15
+            while not probe.exists() and process.poll() is None and time.monotonic() < deadline:
+                time.sleep(.02)
+            if not probe.exists() and process.poll() is not None:
+                self.fail('service did not reach the startup probe: ' + process.stderr.read())
+            self.assertTrue(probe.exists(), 'service did not reach the startup probe')
+            data = json.loads(probe.read_text())
+            self.assertEqual(data['status'], 403)
+            status = None
+            while time.monotonic() < deadline:
+                conn = http.client.HTTPConnection('127.0.0.1', data['port'], timeout=2)
+                try:
+                    conn.request('GET', '/v1/status', headers={'Authorization': 'Bearer ' + data['bearer'],
+                                                               'X-Anpai-Session': data['session']})
+                    response = conn.getresponse()
+                    status = response.status
+                    response.read()
+                finally:
+                    conn.close()
+                if status == 200:
+                    break
+                time.sleep(.02)
+            self.assertEqual(status, 200)
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.communicate(timeout=10)
+
+    def test_ended_sessions_with_unstopped_turns_are_retained(self):
+        self.store.create_bot('bot', 'synthetic', {})
+        backend = self.backend()
+        for state in ('running', 'cancel_pending', 'unknown', 'succeeded'):
+            self.create(state)
+            self.store.register_input_resource('resource-' + state, 'fake', 'native-' + state)
+            self.store.link_session_resource(state, 'resource-' + state)
+            self.store.create_turn('turn-' + state, state)
+            if state != 'running':
+                self.store.transition_turn('turn-' + state, state)
+            backend.identities.issue(state, 'bot', 'owner')
+            self.store.transition_session(state, 'ended')
+        backend._prune_identities()
+        for state in ('running', 'cancel_pending', 'unknown'):
+            self.assertIsNotNone(backend.identities.token(state), state)
+        self.assertIsNone(backend.identities.token('succeeded'))
+        self.store.add_turn_stop_evidence('turn-unknown', 'execution_stopped',
+                                          {'path': 'synthetic/stop', 'sha256': '0' * 64})
+        backend._prune_identities()
+        self.assertIsNone(backend.identities.token('unknown'))
+
+    def test_idempotency_expiry_uses_full_precision_and_timezone(self):
+        now = datetime(2030, 1, 1, 0, 0, 0, 123000, tzinfo=timezone.utc)
+        self.store.create_bot('bot', 'synthetic', {})
+        backend = self.backend()
+        for sid, expiry in (('future', (now + timedelta(microseconds=100)).isoformat()),
+                            ('past', (now - timedelta(microseconds=100)).isoformat()),
+                            ('offset', (now + timedelta(microseconds=100)).astimezone(timezone(timedelta(hours=8))).isoformat()),
+                            ('nanosecond', '2030-01-01T00:00:00.1230001Z'),
+                            ('invalid', 'not-a-time')):
+            self.create(sid)
+            backend.identities.issue(sid, 'bot', 'owner')
+            self.store.execute_idempotent('session:' + sid, 'POST', '/test', 'key', {},
+                                          lambda: (201, {}), expires_at=expiry)
+            self.store.transition_session(sid, 'ended')
+        with patch.object(registry, 'datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            backend._prune_identities()
+        self.assertIsNotNone(backend.identities.token('future'))
+        self.assertIsNotNone(backend.identities.token('offset'))
+        self.assertIsNotNone(backend.identities.token('nanosecond'))
+        self.assertIsNotNone(backend.identities.token('invalid'))
+        self.assertIsNone(backend.identities.token('past'))
+
+    def test_collection_operational_error_warns_and_startup_continues(self):
+        self.store.create_bot('bot', 'synthetic', {})
+        self.create('ended')
+        backend = self.backend()
+        token = backend.identities.issue('ended', 'bot', 'owner')
+        self.store.transition_session('ended', 'ended')
+        original = registry.rows
+        def query(store, sql, *args):
+            if 'idempotency' in sql or 'session_turns' in sql:
+                raise sqlite3.OperationalError('synthetic query failure')
+            return original(store, sql, *args)
+        with patch.object(registry, 'rows', side_effect=query):
+            with self.assertLogs('core.backend.registry', level='WARNING') as logs:
+                backend.start()
+        self.assertIsNotNone(backend.identities.authenticate(token))
+        self.assertFalse(any('synthetic query failure' in line for line in logs.output))
 
     def test_service_starts_with_five_mib_legacy_and_all_identities(self):
         service = LocalService(self.root, port=0).start()
@@ -117,7 +273,7 @@ class IdentityLifecycleTests(unittest.TestCase):
                 backend._prune_identities()
         self.assertLess(peak, 50000)
         self.assertEqual(len(list(backend.identities.entries())), 0)
-        self.assertEqual(sum(p.stat().st_size for p in backend.identities.directory.rglob('*') if p.is_file()), 0)
+        self.assertEqual(sum(p.stat().st_size for p in backend.identities.directory.rglob('*') if p.is_file()), 1)
 
     def test_background_collection_removes_ended_session(self):
         self.store.create_bot('bot', 'synthetic', {})
