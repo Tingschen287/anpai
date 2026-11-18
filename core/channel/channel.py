@@ -11,6 +11,7 @@ nothing is delivered and one "要你定" decision is opened for the owner; the c
 never decides to continue on its own.
 """
 import json
+import logging
 import re
 import secrets
 import threading
@@ -29,6 +30,7 @@ INTERNAL = '@anpai-channel'
 _MESSAGE_PATH = '/channel/message'
 _WAKE_PATH = '/channel/wake/'
 _WAKE_DECISION_PATH = '/channel/wake-decision'
+_LOG = logging.getLogger(__name__)
 
 # Mirrors contracts/message.schema.json: local relative path, lowercase sha256.
 _PATH = re.compile(r'^(?!/)(?!.*(?:^|/)\.\.(?:/|$))(?![A-Za-z]:)(?!.*\\).+$')
@@ -208,7 +210,7 @@ class Channel:
         def operation():
             ran.append(True)
             if auto_wake:
-                window = self._window()
+                window, at = self._window(pair)
                 used = self._wake_used(pair, window)
                 if used >= self.wake_limit.maximum:
                     refusal.update(pair=pair, window_start=window, used=used,
@@ -216,7 +218,7 @@ class Channel:
                     raise _Refuse()
             stored = self.store.append_message(session['id'], envelope)
             if auto_wake:
-                self._record_wake(pair, window, used + 1, envelope)
+                self._record_wake(pair, window, used + 1, envelope, at)
             return 201, {'message': envelope, 'session_id': session['id'], 'seq': stored['seq']}
 
         request = {**envelope, 'session_id': session['id'], 'auto_wake': bool(auto_wake)}
@@ -300,10 +302,19 @@ class Channel:
                 'from': actor.bot_id, 'trust': trust, 'hop': hop}
 
     # -- anti-loop ledger -------------------------------------------------------
-    def _window(self):
+    def _window(self, pair):
         seconds = self.wake_limit.window_seconds
-        start = int(_now_utc(self.clock).timestamp()) // seconds * seconds
-        return _stamp(datetime.fromtimestamp(start, timezone.utc))
+        now = _now_utc(self.clock)
+        records = _select(self.store, "SELECT response FROM idempotency WHERE principal=? AND method='INTERNAL' AND path=?",
+                          INTERNAL, _WAKE_PATH + pair)
+        if records:
+            latest = max(datetime.fromisoformat(json.loads(row['response'])['at'].replace('Z', '+00:00'))
+                         for row in records)
+            if latest > now:
+                _LOG.warning('channel clock rollback detected for wake pair')
+                now = latest
+        start = int(now.timestamp()) // seconds * seconds
+        return _stamp(datetime.fromtimestamp(start, timezone.utc)), _stamp(now)
 
     def _internal(self, path, key, operation=None):
         """Internal rows in the store's idempotency table (same pattern as
@@ -325,10 +336,10 @@ class Channel:
             used += 1
         return used
 
-    def _record_wake(self, pair, window, number, envelope):
+    def _record_wake(self, pair, window, number, envelope, at):
         record = {'pair': pair, 'window_start': window, 'number': number,
                   'mid': envelope['mid'], 'from': envelope['from'], 'to': envelope['to'],
-                  'at': _stamp(_now_utc(self.clock))}
+                  'at': at}
         self._internal(_WAKE_PATH + pair, f'{window}|{number}', lambda: (201, record))
 
     def _wake_decision(self, refusal, envelope):

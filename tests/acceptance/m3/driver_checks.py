@@ -51,6 +51,11 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
             M3(SimpleNamespace(backend=SimpleNamespace())).handle({'cmd': 'f6'})
         with self.assertRaises(ValueError):
             parse_config({'unknown': True})
+        self.assertEqual(parse_config({'clock': '2026-11-11T12:00:00+00:00'})['clock'],
+                         '2026-11-11T12:00:00+00:00')
+        for clock in ('not-a-date', '2026-11-11T12:00:00', None):
+            with self.subTest(clock=clock), self.assertRaises(ValueError):
+                parse_config({'clock': clock})
 
     async def test_no_real_connector_even_with_ambient_opt_in(self):
         with tempfile.TemporaryDirectory() as root:

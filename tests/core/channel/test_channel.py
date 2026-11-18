@@ -281,6 +281,36 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(refused.details['used'], 0)
         self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['h1'])
 
+    def test_auto_wake_clock_rollback_keeps_pair_window_after_restart(self):
+        limit = WakeLimit(maximum=2, window_seconds=60)
+        self.channel = Channel(self.store, clock=self.clock, wake_limit=limit)
+        self.channel.deliver(self.body(mid='first'), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        self.clock.advance(-61)
+        self.store.close()
+        self.store = Store(self.path, epoch='channel-test')
+        self.channel = Channel(self.store, clock=self.clock, wake_limit=limit)
+        with self.assertLogs('core.channel', level='WARNING'):
+            self.channel.deliver(self.body(mid='rollback'), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        with self.assertLogs('core.channel', level='WARNING'):
+            refused = self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid='blocked'),
+                                 actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        self.assertEqual((refused.details['used'], refused.details['window_start']),
+                         (2, '2026-11-10T09:00:00Z'))
+        self.clock.advance(122)
+        self.assertTrue(self.channel.deliver(self.body(mid='next'), actor=self.owner(),
+                                             session_id=self.s_worker, auto_wake=True)['fresh'])
+
+    def test_auto_wake_clock_rollback_during_delivery_cannot_open_old_window(self):
+        instants = iter([START, START - timedelta(seconds=61), START - timedelta(seconds=61)])
+        self.channel = Channel(self.store, clock=lambda: next(instants),
+                               wake_limit=WakeLimit(maximum=1, window_seconds=60))
+        self.channel.deliver(self.body(mid='first'), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        with self.assertLogs('core.channel', level='WARNING'):
+            refused = self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid='blocked'),
+                                 actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        self.assertEqual((refused.details['used'], refused.details['window_start']),
+                         (1, '2026-11-10T09:00:00Z'))
+
     def test_failed_delivery_does_not_consume_the_auto_wake_allowance(self):
         self.channel = Channel(self.store, clock=self.clock,
                                wake_limit=WakeLimit(maximum=1, window_seconds=60))

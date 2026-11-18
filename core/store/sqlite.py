@@ -901,6 +901,38 @@ class Store:
             row["tripped"] = bool(row["tripped"])
         return result
 
+    def _quota_recorded_times(self, keys, *, after=None):
+        """Existing quota receipts and resets provide per-key clock floors.
+
+        Older receipts cannot raise a clock floor; filter them before expanding
+        their bucket JSON. SQLite's millisecond comparison may include a few
+        extra rows, which are compared at full precision below.
+        """
+        time_filter = " AND julianday(i.created_at)>=julianday(?)" if after is not None else ""
+        reset_filter = " AND julianday(json_extract(i.response,'$.reset_at'))>=julianday(?)" if after is not None else ""
+        params = (after.isoformat(),) * 3 if after is not None else ()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT i.created_at, json_extract(b.value,'$.scope') AS scope, "
+                "json_extract(b.value,'$.key') AS bucket_key FROM idempotency i, "
+                "json_each(i.response,'$.usage_buckets') b WHERE i.principal='@anpai-quota' "
+                "AND i.method='INTERNAL' AND i.path GLOB '/quota/route/*'" + time_filter + " "
+                "UNION ALL SELECT i.created_at, json_extract(b.value,'$.scope'), "
+                "json_extract(b.value,'$.key') FROM idempotency i, json_each(i.response,'$.charges') b "
+                "WHERE i.principal='@anpai-quota' AND i.method='INTERNAL' AND i.path GLOB '/quota/usage/*'" + time_filter + " "
+                "UNION ALL SELECT json_extract(i.response,'$.reset_at'), json_extract(i.response,'$.scope'), "
+                "json_extract(i.response,'$.key') FROM idempotency i WHERE i.principal='@anpai-limits' "
+                "AND i.method='INTERNAL' AND i.path='/limits/reset'" + reset_filter,
+                params,
+            )
+            latest = {}
+            for row in rows:
+                scope = row['scope']
+                if scope in keys and row['bucket_key'] == keys[scope]:
+                    recorded = _parse_time(row['created_at']).astimezone(timezone.utc)
+                    latest[scope] = max(latest.get(scope, recorded), recorded)
+            return latest
+
     def configure_limits(self, limits):
         """Apply trusted startup maxima without clearing usage or latched trips."""
         with self._write():

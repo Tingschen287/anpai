@@ -157,6 +157,45 @@ class IntakeTests(unittest.IsolatedAsyncioTestCase):
             result = await self.intake.process(event['id'], 'lead', retry=True)
             self.assertEqual(result['route'], 'list')
 
+    async def test_same_thread_clock_rollback_routes_without_failure_or_extra_quota(self):
+        from datetime import datetime, timedelta, timezone
+        from core.backend._external import EventStore
+        from core.limits import Quota
+
+        first_at = datetime(2026, 11, 13, 0, 1, tzinfo=timezone.utc)
+        clock = [first_at]
+        limits = {'bot': {'tokens': 10, 'runs': 10}, 'source': {'wakeups': 2},
+                  'thread': {'turns': 8, 'hops': 8}, 'global': {'tokens': 10, 'runs': 10, 'wakeups': 10}}
+        runtime = SimpleNamespace(backend=SimpleNamespace(store=self.store),
+                                  quota=Quota(self.store, limits, clock=lambda: clock[0]))
+        self.listen('wake')
+        self.intake.store = EventStore(runtime)
+        self.intake.quota = lambda event, bot: ('wake', {'event_id': event['id'], 'bot': bot})
+        record = self.store.record_event
+        def record_at_clock(*args, **kwargs):
+            return record(*args, **kwargs, received_at=clock[0].isoformat())
+        async def receive_and_process(key):
+            event = self.receive(key, group_id='group', thread_id='conversation')
+            return await self.intake.process(event['id'], 'lead')
+        with patch.object(self.store, 'record_event', side_effect=record_at_clock):
+            first = await receive_and_process('first')
+            clock[0] = first_at - timedelta(minutes=2)
+            with self.assertLogs('core.limits', level='WARNING'):
+                second = await receive_and_process('rollback')
+            self.assertEqual((first['route'], second['route']), ('wake', 'wake'))
+            self.assertNotEqual(second['processing']['status'], 'failed')
+            rows = self.store.list_limits()
+            source = [r for r in rows if r['scope'] == 'source']
+            self.assertEqual([(r['window_start'], r['used']) for r in source], [('2026-11-13T00:00:00Z', 2)])
+            self.assertEqual({r['used'] for r in rows if r['scope'] == 'thread'}, {2})
+            clock[0] = first_at + timedelta(days=1)
+            restored = await receive_and_process('next-day')
+            self.assertEqual(restored['route'], 'wake')
+            self.assertNotEqual(restored['processing']['status'], 'failed')
+            source = [r for r in self.store.list_limits() if r['scope'] == 'source']
+            self.assertEqual({(r['window_start'], r['used']) for r in source},
+                             {('2026-11-13T00:00:00Z', 2), ('2026-11-14T00:00:00Z', 1)})
+
     async def test_triage_timeout_cancellation_and_unconfigured(self):
         async def wait(data):
             await asyncio.Event().wait()

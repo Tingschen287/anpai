@@ -9,6 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.limits import Quota, load_config
 from core.store import Store, StoreError
@@ -139,6 +140,185 @@ class QuotaTests(unittest.TestCase):
             at=datetime(2026, 3, 9, 4, 1, tzinfo=timezone.utc))
         self.assertEqual(next(r['window_start'] for r in tomorrow if r['scope'] == 'bot'), '2026-03-09T04:00:00Z')
         self.assertEqual(next(r['window_start'] for r in tomorrow if r['scope'] == 'thread'), '2026-03-07T06:59:00Z')
+
+    def test_clock_rollback_keeps_each_window_then_rolls_forward(self):
+        first = datetime(2026, 3, 8, 5, 1, tzinfo=timezone.utc)
+        self.now = first
+        quota = self.quota()
+        for name in ('first', 'rollback', 'next-day'):
+            self.event(name)
+        def admit(name):
+            return quota.admit_event_route(name, 'wake', 'wake', bot='bot', thread='thread',
+                                          thread_started_at=first, amounts=USAGE)
+        self.assertTrue(admit('first')['quota']['accepted'])
+        self.now = first - timedelta(minutes=2)  # previous local day
+        with self.assertLogs('core.limits', level='WARNING') as logs:
+            self.assertTrue(admit('rollback')['quota']['accepted'])
+        self.assertTrue(any('rollback' in line for line in logs.output))
+        self.assertNotIn('filtered', '\n'.join(logs.output))
+        rows = self.store.list_limits()
+        self.assertEqual({r['window_start'] for r in rows if r['period'] == 'day'}, {'2026-03-08T05:00:00Z'})
+        self.assertEqual({r['used'] for r in rows}, {2})
+        self.now = datetime(2026, 3, 9, 4, 0, 1, tzinfo=timezone.utc)
+        self.assertTrue(admit('next-day')['quota']['accepted'])
+        rows = self.store.list_limits()
+        self.assertEqual({r['window_start'] for r in rows if r['scope'] == 'source'},
+                         {'2026-03-08T05:00:00Z', '2026-03-09T04:00:00Z'})
+        self.assertEqual({r['used'] for r in rows if r['scope'] == 'thread'}, {3})
+
+    def test_clock_rollback_cannot_reopen_an_exhausted_scope(self):
+        first = datetime(2026, 3, 8, 5, 1, tzinfo=timezone.utc)
+        for scope, metrics in LIMITS.items():
+            for metric in metrics:
+                with self.subTest(scope=scope, metric=metric), tempfile.TemporaryDirectory() as tmp:
+                    with Store(Path(tmp) / 'db') as store:
+                        store.put_content(self.ref['sha256'], self.ref['path'], 'owner')
+                        for name in ('first', 'rollback'):
+                            store.record_event(name, 'synthetic', 'sender', self.ref, name, 'external')
+                        limits = {s: dict(v) for s, v in LIMITS.items()}
+                        limits[scope][metric] = 1
+                        self.now = first
+                        quota = self.quota(store, limits)
+                        def admit(name):
+                            return quota.admit_event_route(name, 'wake', 'wake', bot='bot', thread='thread',
+                                                          thread_started_at=first, amounts=USAGE)
+                        self.assertTrue(admit('first')['quota']['accepted'])
+                        self.now = first - timedelta(minutes=2)
+                        with self.assertLogs('core.limits', level='WARNING'):
+                            refused = admit('rollback')
+                        self.assertFalse(refused['quota']['accepted'])
+                        self.assertEqual(refused['event']['processing']['status'], 'limited')
+                        rows = [r for r in store.list_limits() if r['scope'] == scope and r['metric'] == metric]
+                        self.assertEqual(len(rows), 1)
+                        self.assertEqual((rows[0]['used'], rows[0]['tripped']), (1, True))
+
+    def test_clock_rollback_during_dst_fold_preserves_thread_and_daily_window(self):
+        first = datetime.fromisoformat('2027-11-07T01:30:00-08:00')
+        earlier_fold = datetime.fromisoformat('2027-11-07T01:30:00-07:00')
+        self.now = first
+        quota = Quota(self.store, LIMITS, tz='America/Los_Angeles', clock=lambda: self.now)
+        for name in ('first', 'rollback', 'restored', 'next-day'):
+            self.event(name)
+        def admit(name):
+            return quota.admit_event_route(name, 'wake', 'wake', bot='bot', thread='thread',
+                                          thread_started_at=first, amounts=USAGE)
+        self.assertTrue(admit('first')['quota']['accepted'])
+        self.now = earlier_fold
+        with self.assertLogs('core.limits', level='WARNING'):
+            self.assertTrue(admit('rollback')['quota']['accepted'])
+        self.now = first
+        self.assertTrue(admit('restored')['quota']['accepted'])
+        self.assertEqual({r['window_start'] for r in self.store.list_limits() if r['scope'] == 'source'},
+                         {'2027-11-07T07:00:00Z'})
+        self.now = datetime.fromisoformat('2027-11-08T00:00:01-08:00')
+        self.assertTrue(admit('next-day')['quota']['accepted'])
+        rows = self.store.list_limits()
+        self.assertEqual({r['window_start'] for r in rows if r['scope'] == 'source'},
+                         {'2027-11-07T07:00:00Z', '2027-11-08T08:00:00Z'})
+        self.assertEqual({r['used'] for r in rows if r['scope'] == 'thread'}, {4})
+
+    def test_clock_fences_are_scoped_to_each_key(self):
+        first = datetime(2026, 3, 8, 5, 1, tzinfo=timezone.utc)
+        self.now = first
+        self.event('first')
+        quota = self.quota()
+        quota.admit_event_route('first', 'wake', 'wake', bot='bot', thread='thread',
+                                thread_started_at=first, amounts=USAGE)
+        self.now -= timedelta(minutes=2)
+        with self.assertLogs('core.limits', level='WARNING'):
+            buckets = quota.buckets(bot='other-bot', source='other-source', thread='other-thread',
+                                    thread_started_at=self.now, amounts=USAGE)
+        starts = {b['scope']: b['window_start'] for b in buckets}
+        self.assertEqual(starts['bot'], '2026-03-07T05:00:00Z')
+        self.assertEqual(starts['source'], '2026-03-07T05:00:00Z')
+        self.assertEqual(starts['global'], '2026-03-08T05:00:00Z')
+
+    def test_last_decision_time_survives_restart_and_same_day_rollback(self):
+        first = datetime(2026, 3, 8, 12, tzinfo=timezone.utc)
+        self.now = first
+        self.event('first')
+        quota = self.quota()
+        self.assertTrue(quota.admit_event_route('first', 'wake', 'wake', bot='bot', thread='thread',
+                        thread_started_at=first, amounts=USAGE)['quota']['accepted'])
+        self.store.close()
+        self.store = Store(self.db)
+        self.now -= timedelta(hours=1)
+        quota = self.quota()
+        self.event('second')
+        with self.assertLogs('core.limits', level='WARNING') as logs:
+            result = quota.admit_event_route('second', 'wake', 'wake', bot='bot', thread='new-thread',
+                                             thread_started_at=self.now, amounts=USAGE)
+        self.assertTrue(result['quota']['accepted'])
+        for scope in ('bot', 'source', 'global'):
+            self.assertTrue(any(scope + ' scope' in line for line in logs.output))
+        recorded = self.store._quota_recorded_times({'bot': 'bot', 'source': 'synthetic',
+                                                     'thread': 'thread', 'global': '*'})
+        self.assertEqual(set(recorded.values()), {first})
+
+    def test_usage_receipt_fences_submillisecond_clock_rollback(self):
+        first = datetime(2026, 3, 8, 12, tzinfo=timezone.utc)
+        self.now = first
+        self.event('first')
+        quota = self.quota()
+        admission = quota.admit_event_route('first', 'wake', 'wake', bot='bot', thread='thread',
+                                            thread_started_at=first, amounts=USAGE)
+        self.now = first + timedelta(hours=1, microseconds=456)
+        quota.commit_usage('first', 'actual', bot='bot', source='synthetic', thread='thread',
+                           thread_started_at=first, amounts={'tokens': 1}, snapshot=admission['usage_buckets'])
+        last_count = self.now
+        self.now -= timedelta(microseconds=1)
+        with self.assertLogs('core.limits', level='WARNING') as logs:
+            quota.buckets(bot='bot', source='synthetic', thread='thread', thread_started_at=first, amounts=USAGE)
+        self.assertTrue(all(any(scope + ' scope' in line for line in logs.output)
+                            for scope in ('bot', 'source', 'thread', 'global')))
+        times = self.store._quota_recorded_times({'bot': 'bot', 'source': 'synthetic',
+                                                  'thread': 'thread', 'global': '*'}, after=self.now)
+        self.assertEqual(set(times.values()), {last_count})
+
+    def test_manual_reset_then_rollback_cannot_reopen_old_daily_window(self):
+        first = datetime(2026, 3, 8, 4, 59, tzinfo=timezone.utc)
+        reset_at = first + timedelta(minutes=2)
+        self.now = first
+        limits = {scope: dict(values) for scope, values in LIMITS.items()}
+        limits['source']['wakeups'] = 1
+        quota = self.quota(limits=limits)
+        for name in ('first', 'trip', 'rollback', 'restored'):
+            self.event(name)
+        def admit(name):
+            return quota.admit_event_route(name, 'wake', 'wake', bot='bot', thread='thread',
+                                          thread_started_at=first, amounts=USAGE)
+        self.assertTrue(admit('first')['quota']['accepted'])
+        self.assertFalse(admit('trip')['quota']['accepted'])
+        with patch('core.store.sqlite._now', return_value=reset_at.isoformat()):
+            self.store.reset_limits('source', 'synthetic', {'wakeups': 1}, 'owner')
+        with self.assertLogs('core.limits', level='WARNING'):
+            self.assertTrue(admit('rollback')['quota']['accepted'])
+        rows = [r for r in self.store.list_limits() if r['scope'] == 'source']
+        self.assertEqual({(r['window_start'], r['used']) for r in rows},
+                         {('2026-03-07T05:00:00Z', 0), ('2026-03-08T05:00:00Z', 1)})
+        self.now = reset_at
+        self.assertFalse(admit('restored')['quota']['accepted'])
+
+    def test_rollback_before_first_admission_uses_received_day(self):
+        received_at = datetime(2026, 3, 8, 5, 1, tzinfo=timezone.utc)
+        self.now = received_at - timedelta(minutes=2)
+        limits = {scope: dict(values) for scope, values in LIMITS.items()}
+        limits['source']['wakeups'] = 1
+        quota = self.quota(limits=limits)
+        for name in ('first', 'restored'):
+            self.event(name)
+        def admit(name):
+            return quota.admit_event_route(name, 'wake', 'wake', bot='bot', thread='thread',
+                                          thread_started_at=received_at, amounts=USAGE)
+        with self.assertLogs('core.limits', level='WARNING') as logs:
+            self.assertTrue(admit('first')['quota']['accepted'])
+        self.assertTrue(all(any(scope + ' scope' in line for line in logs.output)
+                            for scope in ('bot', 'source', 'thread', 'global')))
+        source = [r for r in self.store.list_limits() if r['scope'] == 'source']
+        self.assertEqual([(r['window_start'], r['used']) for r in source], [('2026-03-08T05:00:00Z', 1)])
+        self.now = received_at
+        self.assertFalse(admit('restored')['quota']['accepted'])
+        self.assertEqual(len([r for r in self.store.list_limits() if r['scope'] == 'source']), 1)
 
     def test_global_trip_remains_visible_across_midnight_restart_and_human_work(self):
         limits = {s: dict(v) for s, v in LIMITS.items()}
