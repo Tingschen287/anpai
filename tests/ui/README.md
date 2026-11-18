@@ -28,7 +28,7 @@ ANPAI_LIANG_PATH=/path/to/liang-pin ~/.local/bin/python3.12 tests/ui/run.py --mi
 
 脚本先拒绝 CI 和已运行的 Anpai App，然后持锁检查冷却时间，构建临时签名包，启动独立 E1 服务并确认控制口，最后只启动一次 App。测试过程中仅重启隔离服务，不重启 App。测试结果写入 `tests/ui/results/LAST-RUN.md`，可用的窗口截图写入同目录。返回码 0 表示已执行的步骤没有失败；“部分通过”和“未执行”仍需人工审阅，不能当作完整验收通过。
 
-冷却从 **App 退出时**开始，至少 10 分钟；未到时间拒绝运行。工作区的 `tests/ui/.state/` 和本机用户专用 `/private/tmp/anpai-ui-automation-<uid>/` 都记录时间，本机不同工作树共享锁和冷却记录。不要删除记录、改系统时钟或换工作区来绕过限制。如果脚本中断，记录会保留为未完成状态并拒绝重跑；确认没有 Anpai App 窗口和进程后执行：
+冷却从 **App 退出时**开始，至少 10 分钟；未到时间拒绝运行。工作区的 `tests/ui/.state/` 和本机用户专用 `/private/tmp/anpai-ui-automation-<uid>/` 都记录时间，本机不同工作树共享锁和冷却记录。不要删除记录、改系统时钟或换工作区来绕过限制。建包和验签发生在记录启动之前，此时失败不会计入冷却。从记录启动到确认 App 退出之间，如果脚本中断，记录会保留为未完成状态并拒绝重跑；确认没有 Anpai App 窗口和进程后执行：
 
 ```sh
 ~/.local/bin/python3.12 tests/ui/run.py --recover-after-crash
@@ -43,6 +43,8 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 ```
 
 测试安全门、授权缺失时不启动、隔离环境和 E1 fake 对话及服务重启。用上面的命令准备好 AnpaiAX 后，检查还会验证独立启动和回退启动都能应答 `trusted`。它不启动 App；E1 检查需要本机 loopback 权限。文件名有意不用 `test*.py`，避免被仓库的自动测试发现机制收进 smoke。
+
+默认还会用最小签名包走一遍里程碑的验签逻辑。它验证允许生成 Python 字节码时签名包仍可通过严格验签，并检查验签失败时是否报告受影响的资源。这个夹具无需构建 Swift。
 
 注意：现有 `mac/Tests/AnpaiShellTests/InteractionTests.swift` 会在 `swift test` 中显示合成 `NSWindow`，不属于无界面检查。开发期间不要反复运行它；也不要用其他测试绕过单窗口和冷却规则。
 

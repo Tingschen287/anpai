@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -137,6 +139,41 @@ class PreflightTests(unittest.TestCase):
         suite.run('first', 'first', lambda: (_ for _ in ()).throw(AssertionError('no')))
         suite.run('next', 'next', lambda: self.fail('must not run'), ('first',))
         self.assertEqual([row[2] for row in suite.rows], ['失败', '未执行'])
+
+
+class BundleSigningTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-ui-signing-', dir='/private/tmp')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.app = root / 'Anpai.app'
+        contents = self.app / 'Contents'
+        self.resources = contents / 'Resources'
+        self.resources.mkdir(parents=True)
+        (contents / 'MacOS').mkdir()
+        shutil.copyfile(harness.ROOT / 'mac/Resources/Info.plist', contents / 'Info.plist')
+        shutil.copyfile(harness.ROOT / 'mac/Resources/service-launch.py', self.resources / 'service-launch.py')
+        shutil.copy('/usr/bin/true', contents / 'MacOS/Anpai')
+        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(self.app)],
+                       check=True, capture_output=True)
+        self.service = harness.Service(root, self.app)
+        self.addCleanup(self.service.close)
+
+    def test_signing_does_not_write_bytecode_to_bundle(self):
+        # The documented checks command disables bytecode; a manual milestone need not.
+        with patch.object(sys, 'dont_write_bytecode', False):
+            args = self.service.signing()
+        self.assertEqual(args[:3], ['--signer-bundle-id', 'app.anpai.mac', '--signer-test-anchor'])
+        self.assertRegex(args[3], r'^adhoc:[0-9a-fA-F]{40}$')
+        self.assertFalse((self.resources / '__pycache__').exists())
+        subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(self.app)], check=True)
+
+    def test_signing_failure_reports_invalid_resource(self):
+        unsealed = self.resources / 'added-after-signing.txt'
+        unsealed.touch()
+        with self.assertRaises(RuntimeError) as failure:
+            self.service.signing()
+        self.assertIn(str(unsealed), str(failure.exception))
 
 
 class E1Tests(unittest.TestCase):
