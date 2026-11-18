@@ -5,6 +5,7 @@ import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.channel import (KINDS, Actor, Channel, ChannelError, WakeLimit, pair_id)
 from core.store import Store
@@ -289,11 +290,16 @@ class ChannelTests(unittest.TestCase):
         self.store.close()
         self.store = Store(self.path, epoch='channel-test')
         self.channel = Channel(self.store, clock=self.clock, wake_limit=limit)
-        with self.assertLogs('core.channel', level='WARNING'):
-            self.channel.deliver(self.body(mid='rollback'), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
-        with self.assertLogs('core.channel', level='WARNING'):
-            refused = self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid='blocked'),
-                                 actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        with patch('core.limits._clock.monotonic', return_value=100):
+            with self.assertLogs('core.channel', level='WARNING'):
+                self.channel.deliver(self.body(mid='rollback'), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+            with self.assertNoLogs('core.channel', level='WARNING'):
+                refused = self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid='blocked'),
+                                     actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        with patch('core.limits._clock.monotonic', return_value=700):
+            with self.assertLogs('core.channel', level='WARNING') as logs:
+                self.channel._window(pair_id(self.lead, self.worker))
+            self.assertIn('suppressed=1', logs.output[0])
         self.assertEqual((refused.details['used'], refused.details['window_start']),
                          (2, '2026-11-10T09:00:00Z'))
         self.clock.advance(122)
@@ -310,6 +316,72 @@ class ChannelTests(unittest.TestCase):
                                  actor=self.owner(), session_id=self.s_worker, auto_wake=True)
         self.assertEqual((refused.details['used'], refused.details['window_start']),
                          (1, '2026-11-10T09:00:00Z'))
+
+    def test_legacy_wake_receipt_uses_charged_window_not_write_time(self):
+        self.channel = Channel(self.store, clock=self.clock,
+                               wake_limit=WakeLimit(maximum=1, window_seconds=60))
+        self.channel.deliver(self.body(mid='legacy'), actor=self.owner(),
+                             session_id=self.s_worker, auto_wake=True)
+        pair = pair_id(self.lead, self.worker)
+        with self.assertLogs('core.channel', level='WARNING'):
+            for index, written in enumerate(('2026-11-10T08:59:30Z', '2026-11-10T09:01:30Z')):
+                with self.subTest(written=written):
+                    with self.store._write():
+                        self.store._conn.execute("UPDATE idempotency SET response=json_set(response,'$.at',?) "
+                            "WHERE principal='@anpai-channel' AND path=?", (written, '/channel/wake/' + pair))
+                    self.clock.value = START - timedelta(seconds=45)
+                    window, _ = self.channel._window(pair)
+                    self.assertEqual(window, '2026-11-10T09:00:00Z')
+                    self.assertEqual(self.channel._wake_used(pair, window), 1)
+                    refused = self.fails('RATE_LIMITED', self.channel.deliver,
+                        self.body(mid=f'legacy-blocked-{index}'), actor=self.owner(),
+                        session_id=self.s_worker, auto_wake=True)
+                    self.assertEqual((refused.details['used'], refused.details['window_start']), (1, window))
+
+    def test_far_future_wake_receipt_does_not_lock_pair(self):
+        self.channel = Channel(self.store, clock=self.clock,
+                               wake_limit=WakeLimit(maximum=1, window_seconds=60))
+        self.clock.value = datetime(2037, 11, 10, 9, tzinfo=timezone.utc)
+        self.channel.deliver(self.body(mid='future'), actor=self.owner(),
+                             session_id=self.s_worker, auto_wake=True)
+        self.clock.value = START
+        with self.assertLogs('core.channel', level='WARNING') as logs:
+            try:
+                result = self.channel.deliver(self.body(mid='current'), actor=self.owner(),
+                                              session_id=self.s_worker, auto_wake=True)
+            except ChannelError as error:
+                self.fail(f'future wake receipt blocked the current window: {error.code}')
+        self.assertTrue(result['fresh'])
+        self.assertTrue(any('future' in line for line in logs.output))
+
+    def test_wake_rollback_tolerance_24_25_and_26_hours(self):
+        self.channel = Channel(self.store, clock=self.clock,
+                               wake_limit=WakeLimit(maximum=2, window_seconds=60))
+        self.channel.deliver(self.body(mid='first'), actor=self.owner(),
+                             session_id=self.s_worker, auto_wake=True)
+        pair = pair_id(self.lead, self.worker)
+        for hours in (24, 25, 26):
+            with self.subTest(hours=hours):
+                self.clock.value = START - timedelta(hours=hours)
+                window, _ = self.channel._window(pair)
+                expected = START if hours <= 25 else self.clock.value
+                self.assertEqual(window, expected.isoformat().replace('+00:00', 'Z'))
+
+    def test_wake_rollback_warnings_are_rate_limited_per_pair(self):
+        self.channel.deliver(self.body(mid='first'), actor=self.owner(),
+                             session_id=self.s_worker, auto_wake=True)
+        self.clock.advance(-61)
+        pair = pair_id(self.lead, self.worker)
+        with patch('core.limits._clock.monotonic', return_value=100):
+            with self.assertLogs('core.channel', level='WARNING') as logs:
+                for _ in range(100):
+                    self.channel._window(pair)
+            self.assertEqual(len(logs.output), 1)
+        with patch('core.limits._clock.monotonic', return_value=700):
+            with self.assertLogs('core.channel', level='WARNING') as logs:
+                self.channel._window(pair)
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn('suppressed=99', logs.output[0])
 
     def test_failed_delivery_does_not_consume_the_auto_wake_allowance(self):
         self.channel = Channel(self.store, clock=self.clock,

@@ -9,6 +9,7 @@ import threading
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from .backup import daily as copy_ledger
 
@@ -901,37 +902,59 @@ class Store:
             row["tripped"] = bool(row["tripped"])
         return result
 
-    def _quota_recorded_times(self, keys, *, after=None):
-        """Existing quota receipts and resets provide per-key clock floors.
+    def _quota_recorded_times(self, keys, *, after=None, ceiling=None):
+        """Read clock floors from the charged windows, never legacy write times.
 
-        Older receipts cannot raise a clock floor; filter them before expanding
-        their bucket JSON. SQLite's millisecond comparison may include a few
-        extra rows, which are compared at full precision below.
+        New receipts may also carry a decision time, but it is usable only for
+        a bucket in the same window. Old rows need no migration or backfill.
         """
-        time_filter = " AND julianday(i.created_at)>=julianday(?)" if after is not None else ""
-        reset_filter = " AND julianday(json_extract(i.response,'$.reset_at'))>=julianday(?)" if after is not None else ""
-        params = (after.isoformat(),) * 3 if after is not None else ()
+        bucket_filter = (" AND (julianday(json_extract(b.value,'$.window_start'))>=julianday(:after) "
+                         "OR julianday(json_extract(i.response,'$._quota_decision_at'))>=julianday(:after))"
+                         if after is not None else "")
+        reset_filter = (" AND julianday(json_extract(i.response,'$.reset_at'))>=julianday(:after)"
+                        if after is not None else "")
+        params = {'after': after.isoformat()} if after is not None else {}
         with self._lock:
             rows = self._conn.execute(
-                "SELECT i.created_at, json_extract(b.value,'$.scope') AS scope, "
-                "json_extract(b.value,'$.key') AS bucket_key FROM idempotency i, "
+                "SELECT b.value AS bucket, json_extract(i.response,'$._quota_decision_at') AS decision_at "
+                "FROM idempotency i, "
                 "json_each(i.response,'$.usage_buckets') b WHERE i.principal='@anpai-quota' "
-                "AND i.method='INTERNAL' AND i.path GLOB '/quota/route/*'" + time_filter + " "
-                "UNION ALL SELECT i.created_at, json_extract(b.value,'$.scope'), "
-                "json_extract(b.value,'$.key') FROM idempotency i, json_each(i.response,'$.charges') b "
-                "WHERE i.principal='@anpai-quota' AND i.method='INTERNAL' AND i.path GLOB '/quota/usage/*'" + time_filter + " "
-                "UNION ALL SELECT json_extract(i.response,'$.reset_at'), json_extract(i.response,'$.scope'), "
-                "json_extract(i.response,'$.key') FROM idempotency i WHERE i.principal='@anpai-limits' "
-                "AND i.method='INTERNAL' AND i.path='/limits/reset'" + reset_filter,
-                params,
+                "AND i.method='INTERNAL' AND i.path GLOB '/quota/route/*'" + bucket_filter + " "
+                "UNION ALL SELECT b.value, json_extract(i.response,'$._quota_decision_at') "
+                "FROM idempotency i, json_each(i.response,'$.charges') b "
+                "WHERE i.principal='@anpai-quota' AND i.method='INTERNAL' AND i.path GLOB '/quota/usage/*'" + bucket_filter + " "
+                "UNION ALL SELECT json_object('scope',json_extract(i.response,'$.scope'), "
+                "'key',json_extract(i.response,'$.key'),'window_start',json_extract(i.response,'$.reset_at')), NULL "
+                "FROM idempotency i WHERE i.principal='@anpai-limits' "
+                "AND i.method='INTERNAL' AND i.path='/limits/reset'" + reset_filter, params
             )
-            latest = {}
+            candidates_by_scope, outliers = {}, {}
             for row in rows:
-                scope = row['scope']
-                if scope in keys and row['bucket_key'] == keys[scope]:
-                    recorded = _parse_time(row['created_at']).astimezone(timezone.utc)
+                bucket = json.loads(row['bucket'])
+                scope = bucket.get('scope')
+                if scope not in keys or bucket.get('key') != keys[scope]:
+                    continue
+                start = _parse_time(bucket['window_start']).astimezone(timezone.utc)
+                candidates = [start]
+                if row['decision_at'] is not None:
+                    decision = _parse_time(row['decision_at']).astimezone(timezone.utc)
+                    if bucket.get('period') == 'thread':
+                        same_window = decision >= start
+                    else:
+                        zone = ZoneInfo(bucket['timezone'])
+                        same_window = decision.astimezone(zone).date() == start.astimezone(zone).date()
+                    if same_window:
+                        candidates.append(decision)
+                if ceiling is not None and any(recorded > ceiling for recorded in candidates):
+                    outliers.setdefault(scope, set()).add(start)
+                candidates_by_scope.setdefault(scope, []).extend((start, recorded) for recorded in candidates)
+            latest = {}
+            for scope, candidates in candidates_by_scope.items():
+                for start, recorded in candidates:
+                    if start in outliers.get(scope, ()) or after is not None and recorded < after:
+                        continue
                     latest[scope] = max(latest.get(scope, recorded), recorded)
-            return latest
+            return (latest, outliers) if ceiling is not None else latest
 
     def configure_limits(self, limits):
         """Apply trusted startup maxima without clearing usage or latched trips."""

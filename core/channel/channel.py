@@ -16,8 +16,9 @@ import re
 import secrets
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from core.limits._clock import MAX_CLOCK_SKEW, warn
 from core.store import StoreError
 
 KINDS = ('dispatch', 'handoff', 'notice', 'question', 'receipt')
@@ -308,10 +309,23 @@ class Channel:
         records = _select(self.store, "SELECT response FROM idempotency WHERE principal=? AND method='INTERNAL' AND path=?",
                           INTERNAL, _WAKE_PATH + pair)
         if records:
-            latest = max(datetime.fromisoformat(json.loads(row['response'])['at'].replace('Z', '+00:00'))
-                         for row in records)
-            if latest > now:
-                _LOG.warning('channel clock rollback detected for wake pair')
+            ceiling = now + MAX_CLOCK_SKEW
+            latest, outlier = now, False
+            for row in records:
+                receipt = json.loads(row['response'])
+                start = datetime.fromisoformat(receipt['window_start'].replace('Z', '+00:00'))
+                written = datetime.fromisoformat(receipt['at'].replace('Z', '+00:00'))
+                candidates = [start]
+                # Legacy writers could read the clock again after choosing a window.
+                if start <= written < start + timedelta(seconds=seconds):
+                    candidates.append(written)
+                if any(recorded > ceiling for recorded in candidates):
+                    outlier = True
+                    continue
+                latest = max(latest, *candidates)
+            if latest > now or outlier:
+                warn(_LOG, ('channel', str(self.store.path), pair),
+                     'channel clock rollback detected for wake pair', ignored_future=outlier)
                 now = latest
         start = int(now.timestamp()) // seconds * seconds
         return _stamp(datetime.fromtimestamp(start, timezone.utc)), _stamp(now)
