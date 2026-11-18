@@ -3,17 +3,6 @@ import json
 import os
 import re
 
-# AXTitle and AXDescription can contain transcript text, just like AXValue.
-TITLES = frozenset((
-    '安排', '对话', '员工', '主管', '要你定', '按这个办', '确认提交所选答复？', '确认答复',
-    '确认续接这个会话？', '确认续接', '取消', 'Cancel', '关闭', 'Close', '搜索 bot', '添加 bot',
-    '新建 bot', '修改 bot', '名称', '类型', '执行', '验收', '工作目录', '说明', '执行者',
-    '模型', '思考程度', '执行者顺序', '添加执行者', '保存', '重试原请求', '发送', '打断',
-    '启动会话', '新建会话', '续接', '已连接', '已验证', '状态未知', '活与看板', '活', '看板',
-    '待开始', '进行中', '等待中', '已完成', '已取消', '刷新', '查看详情', '交回', '验收',
-    '暂无验收', '查看', '证据', '换人原因', '上次执行错误', '额度用尽', '未提供', '已结束',
-    '待验收', '返工', '通过', '失败', '保存失败 · INVALID_REQUEST', '保存失败 · UNAVAILABLE',
-))
 IDENTIFIER = re.compile(
     r'(?:section-(?:conversation|staff)|rail-logo|decisions|main-title|lead-(?:main|[a-f0-9]{32})|'
     r'decision-(?:confirm|d-[a-f0-9]{32}-(?:option-\d+|submit))|'
@@ -30,13 +19,16 @@ DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'WINDOW_NO
 
 def safe_node(row):
     identifier = row.get('id', '')
-    title = row.get('title') or row.get('description') or ''
-    role = row.get('role', '')
-    value = row.get('value')
-    return {'parent': row.get('parent'), 'role': role if re.fullmatch(r'AX[A-Za-z]{1,35}', role) else '',
-            'id': identifier if IDENTIFIER.fullmatch(identifier) else ('[已隐去]' if identifier else ''),
-            'title': title if title in TITLES else (f'[已隐去，{len(title)} 字符]' if title else ''),
-            'enabled': row.get('enabled'), 'value_length': len(value) if isinstance(value, str) else None}
+    safe = {'id': identifier if IDENTIFIER.fullmatch(identifier) else ('[已隐去]' if identifier else '')}
+    for key in ('role', 'subrole'):
+        if re.fullmatch(r'AX[A-Za-z]{1,35}', row.get(key, '')):
+            safe[key] = row[key]
+    for key in ('parent', 'title_length', 'description_length', 'value_length'):
+        if type(row.get(key)) is int:
+            safe[key] = row[key]
+    if type(row.get('enabled')) is bool:
+        safe['enabled'] = row['enabled']
+    return safe
 
 
 def tail(path, size=32768):
@@ -81,13 +73,13 @@ def service_tail(root):
     return '\n'.join(output) + '\n'
 
 
-def record(results, run_id, step, service, ax=None, pid=None):
+def record(results, run_id, step, service, ax=None):
     names = []
     prefix = f'{run_id}-{step}'
-    if ax is not None and pid is not None:
+    if ax is not None:
         try:
-            reply = ax.call('tree', pid=pid)
-            focus = ax.call('focus', pid=pid) if reply.get('ok') else {}
+            reply = ax.call('tree')
+            focus = ax.call('focus') if reply.get('ok') else {}
             tree = {'nodes': [safe_node(row) for row in reply.get('nodes', [])],
                     'focus': safe_node(focus['node']) if focus.get('ok') else None}
             if not reply.get('ok'):

@@ -12,7 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import core.testing
@@ -93,6 +93,84 @@ class AXTests(unittest.TestCase):
         self.assertFalse(ax.uses_own_identity)
         self.assertIn('按启动它的终端', output)
 
+    def test_request_cannot_supply_pid_or_echo_text(self):
+        ax = harness.AX()
+        self.addCleanup(ax.close)
+        ax.stdin.write('{"command":"trusted","pid":1,"request":"private body"}\n')
+        ax.stdin.flush()
+        self.assertEqual(json.loads(ax.stdout.readline()), {'ok': False, 'error': 'INVALID_REQUEST'})
+
+
+class AXBoundaryTests(unittest.TestCase):
+    def test_foreign_elements_and_raw_ax_fields_are_rejected_in_swift(self):
+        with tempfile.TemporaryDirectory(prefix='anpai-ax-checks-', dir='/private/tmp') as tmp:
+            binary = Path(tmp) / 'ax-checks'
+            subprocess.run(['/usr/bin/swiftc', '-module-cache-path', '/private/tmp/anpai-ui-swift-cache',
+                            '-D', 'AX_DRIVER_CHECKS', str(harness.HERE / 'AXDriver.swift'), '-o', str(binary)],
+                           check=True, timeout=90)
+            subprocess.run([str(binary)], check=True, timeout=15)
+
+    def test_recovery_does_not_press_when_there_is_no_known_cancel(self):
+        source = (harness.HERE / 'AXDriver.swift').read_text()
+        dismiss = source.split('func dismiss(', 1)[1].split('func error(', 1)[0]
+        self.assertIn('["bot-cancel", "work-content-close"]', dismiss)
+        self.assertIn('kAXCancelButtonAttribute', dismiss)
+        self.assertNotIn('kAXCancelAction', source)
+        self.assertNotIn('dropFirst()', source)
+        self.assertNotIn('"title":', dismiss)
+        self.assertNotIn('.first', dismiss)
+
+        ax = Mock()
+        ax.call.return_value = {'ok': False, 'error': 'MODAL_UNCLOSABLE'}
+        ui = runtime.UI(ax, None, {'id': 'supervisor'})
+        with self.assertRaisesRegex(runtime.CheckFailed, '缺少已知的取消或关闭控件'):
+            ui.recover()
+        ax.call.assert_called_once_with('dismiss')
+
+    def test_stop_requires_the_current_owned_session_and_turn(self):
+        bot = {'id': 'bot'}
+        ax, service = Mock(), Mock()
+        ui = runtime.UI(ax, service, bot)
+        ui.bot = bot
+        turn = runtime.Turn('bot', 'session', 'turn', 'fixture prompt')
+        with patch.object(ui, 'latest', return_value={'id': turn.session_id}) as latest, \
+             patch.object(ui, 'turn_state', return_value='running'), \
+             patch.object(ui, 'messages', return_value=[{'turn_id': 'other', 'message': {'to': 'bot'}}]) as messages, \
+             patch.object(ui, 'contains', return_value=True) as visible:
+            self.assertFalse(ui.active_owned(turn))
+            ui.sessions.add(turn.session_id)
+            self.assertFalse(ui.active_owned(turn))
+            ui.turns[turn.session_id] = turn
+            self.assertFalse(ui.active_owned(turn))
+            messages.return_value[0]['turn_id'] = turn.id
+            latest.return_value = {'id': 'other-session'}
+            self.assertFalse(ui.active_owned(turn))
+            latest.return_value = {'id': turn.session_id}
+            visible.return_value = False
+            self.assertFalse(ui.active_owned(turn))
+            ax.call.assert_not_called()
+            visible.return_value = True
+            ax.call.return_value = {'ok': True}
+            ui.stop_turn(turn)
+            ax.call.assert_called_once_with('stop_owned_turn', visible_prompt=turn.prompt)
+
+    def test_confirmation_distinguishes_missing_modal_from_missing_button(self):
+        def probe(action, label, _timeout):
+            if not action():
+                raise runtime.CheckFailed(label)
+
+        for modal in (False, True):
+            with self.subTest(modal=modal):
+                ax = Mock()
+                ax.call.side_effect = [{'ok': True}, {'ok': modal}, {'ok': False}]
+                ui = runtime.UI(ax, None, {})
+                with patch.object(ui, 'press'), patch.object(runtime, 'wait_for', probe):
+                    reason = '弹层里找不到按钮' if modal else '提交后没出现弹层'
+                    with self.assertRaisesRegex(runtime.CheckFailed, reason):
+                        ui.confirm('resume', 'conversation-resume')
+                self.assertEqual([call.args[0] for call in ax.call.call_args_list],
+                                 ['arm_confirmation', 'modal', 'confirm'] if modal else ['arm_confirmation', 'modal'])
+
 
 class PreflightTests(unittest.TestCase):
     def test_no_permission_exits_before_service_or_app(self):
@@ -156,6 +234,8 @@ class ResultTests(unittest.TestCase):
         product = {re.sub(r'\\\([^)]*\)', '*', selector) for selector in product}
         prefixes = ('bot-', 'conversation-', 'decision-', 'lead-', 'section-', 'work-')
         selectors = {'decisions'}
+        helper = (harness.HERE / 'AXDriver.swift').read_text()
+        selectors.update(re.findall(r'"((?:bot|work|conversation|decision)-[a-z][a-z-]+)"', helper))
         for filename in ('runtime.py', 'milestones.py', 'run.py'):
             tree = ast.parse((harness.HERE / filename).read_text())
             parts = {piece for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for piece in node.values}
@@ -178,20 +258,19 @@ class ResultTests(unittest.TestCase):
 
     def test_failure_saves_redacted_artifacts_before_recovery_and_runs_independent_steps(self):
         class App:
-            run_id, pid = 'safe', 1
+            run_id = 'safe'
 
             def __init__(self):
                 self.ax = self
                 self.recovered = False
+                self.notes = []
 
             def call(self, command, **_):
                 assert not self.recovered
                 row = {'role': 'AXTextField', 'id': 'conversation-input', 'title': 'SECRET TITLE',
-                       'description': 'SECRET DESCRIPTION', 'value': 'SECRET BODY', 'enabled': True}
+                       'description': 'SECRET DESCRIPTION', 'value': 'SECRET BODY', 'enabled': True,
+                       'title_length': 12, 'description_length': 18, 'value_length': 11}
                 return {'ok': True, 'nodes': [row], 'node': row}
-
-            def screenshot(self, _):
-                return '未授权屏幕录制'
 
             def recover(self):
                 self.recovered = True
@@ -205,12 +284,17 @@ class ResultTests(unittest.TestCase):
                     'next': ('依赖样例', ('m1-4',)),
             }):
                 suite = runtime.Suite(app, service)
-                suite.run('m1-4', lambda: runtime.require(False, '固定失败提示'))
+                def fail():
+                    app.notes.append('AX 已接受点击')
+                    runtime.require(False, '固定失败提示')
+
+                suite.run('m1-4', fail)
                 suite.run('next', lambda: self.fail('blocked step ran'))
                 suite.run('m1-5', lambda: '独立执行' if app.recovered else self.fail('not recovered'))
                 suite.report(True)
             report = (root / 'LAST-RUN.md').read_text()
-            self.assertIn('| 编号 | 内容 | 结果 | 证据与限制 | 截图 | 失败现场 |', report)
+            self.assertIn('| 编号 | 内容 | 结果 | 证据与限制 | 界面证据 | 失败现场 |', report)
+            self.assertIn('AX 已接受点击', report)
             self.assertIn('safe-m1-4-ax.json，safe-m1-4-service.log', report)
             self.assertTrue(all(len(line.split('|')) == 8 for line in report.splitlines() if line.startswith('|')))
             self.assertEqual([row[2] for row in suite.rows], ['失败', '未执行', '通过'])
@@ -288,12 +372,22 @@ class E1Tests(unittest.TestCase):
                 self.assertEqual(result['state'], 'succeeded')
                 audit = (service.data / 'run/test/audit.jsonl').read_text()
                 self.assertIn('"event": "start"', audit)
+                cursor = service.get('/v1/snapshot')
+                status, content = service.request('POST', '/v1/content', {'text': 'UI外来', 'media_type': 'text/plain'})
+                self.assertEqual(status, 201)
+                body.update(mid='ui-check-tool', body_ref=content)
+                status, receipt = service.request('POST', f'/v1/sessions/{sid}/messages', body, headers)
+                self.assertEqual(status, 201)
+                tool_turn = runtime.Turn(bot['id'], sid, receipt['turn']['id'], 'UI外来')
+                ui = runtime.UI(None, service, bot)
+                ui.tool_receipt(tool_turn, cursor, fixture.FOREIGN)
+                run.wait_for(lambda: ui.turn_state(tool_turn) == 'succeeded', '工具回执回合完成', 15)
                 status, content = service.request('POST', '/v1/content', {'text': 'UI未知', 'media_type': 'text/plain'})
                 self.assertEqual(status, 201)
                 body.update(mid='ui-check-running', body_ref=content)
                 status, receipt = service.request('POST', f'/v1/sessions/{sid}/messages', body, headers)
                 self.assertEqual(status, 201)
-                run.wait_for(lambda: (service.data / 'run/test/audit.jsonl').read_text().count('"event": "start"') >= 2,
+                run.wait_for(lambda: (service.data / 'run/test/audit.jsonl').read_text().count('"event": "start"') >= 3,
                              '持续 fake 已启动', 10)
                 service.stop()
                 service.start()

@@ -7,7 +7,7 @@ import subprocess
 import sys
 import tempfile
 
-from fixture import MARKER
+from fixture import MARKER, RESUMED_MARKER, SECOND_MARKER
 from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper
 from milestones import MISSING_STAFF, MISSING_WORK, m2_staff, m2_work
 from runtime import RESULTS, Suite, UI, require, wait_for
@@ -27,49 +27,45 @@ def scenarios(ui, bot):
         ui.ready(bot)
         ui.send('UI首轮：请输出标记')
         def first_chunk():
-            values = [text for row in ui.nodes() for text in ui.texts(row)]
-            if any('中文第一行' in text for text in values):
-                require(not any('第二行🙂' in text for text in values), '未观察到分段输出')
+            first, second = ui.matches('中文第一行', '第二行🙂')
+            if first:
+                require(not second, '未观察到分段输出')
                 return True
             return False
 
         wait_for(first_chunk, '第一段流式文本')
         ui.wait_text('第二行🙂')
         ui.wait_text(MARKER)
-        before = ui.count(MARKER)
-        ui.send('UI上一轮的标记是什么？')
-        wait_for(lambda: ui.count(MARKER) > before, '第二轮标记')
-        ui.reply(bot, 'UI上一轮的标记是什么？', MARKER)
+        turn = ui.send('UI上一轮的标记是什么？')
+        ui.wait_text(SECOND_MARKER, label='第二轮标记')
+        ui.reply(turn, SECOND_MARKER)
         return '观察到两次分段、中文和 emoji；第二轮为 fake 固定答复。'
 
     def signed_answer():
         ui.ready(bot)
-        ui.send('UI要你定')
+        cursor = service.get('/v1/snapshot')
+        turn = ui.send('UI要你定')
         context = 'UI签名问题：先做 A 还是 B'
         decision = wait_for(lambda: ui.decision(context), '主管发起决定')
         require(sum(d['context'] == context for d in service.get('/v1/decisions')['items']) == 1, '决定应只创建一次')
         ui.answer(decision, 1)
         answered = ui.decision(context)
         require(answered['answer'] == 'B' and answered.get('answered_via') == 'mac_signed' and answered.get('answered_by'), '保存 B 与签名来源')
-        ui.lead(bot)
-        ui.wait_text('UI主管收到：B', timeout=50)
+        ui.tool_receipt(turn, cursor, 'UI主管收到：B')
         return 'fake 经 anpai ask/wait；B 经签名确认后由 wait 收到。'
 
     def interrupt():
         ui.ready(bot)
-        ui.send('UI持续')
+        turn = ui.send('UI持续')
         ui.wait_text('旧轮')
-        sid = ui.latest(bot)['id']
-        turn = next(row['turn_id'] for row in reversed(ui.messages(sid))
-                    if row['message']['to'] == bot['id'] and ui.content(row['message']['body_ref']) == 'UI持续')
-        ui.press('conversation-stop')
-        wait_for(lambda: service.get(f'/v1/sessions/{sid}/turns/{turn}')['state'] in ('interrupted', 'failed'),
+        ui.stop_turn(turn)
+        wait_for(lambda: ui.turn_state(turn) in ('interrupted', 'failed'),
                  '旧轮打断后以非成功结清')
         wait_for(lambda: ui.contains('已打断') or ui.contains('失败'), '界面显示已打断或失败')
         ui.send('UI下一轮')
         ui.wait_text('UI-OK')
         def history():
-            messages = ui.messages(sid)
+            messages = ui.messages(turn.session_id)
             contents = [(m['message']['to'], ui.content(m['message']['body_ref']))
                         for m in messages]
             outgoing = [i for i, (_, text) in enumerate(contents) if text == 'UI下一轮']
@@ -107,39 +103,29 @@ def scenarios(ui, bot):
 
     def resume():
         ui.ready(bot)
-        ui.send('UI首轮：续接夹具')
-        ui.reply(bot, 'UI首轮：续接夹具', MARKER)
-        ui.send('UI未知')
+        setup = ui.send('UI首轮：续接夹具')
+        ui.reply(setup, MARKER)
+        turn = ui.send('UI未知')
         ui.wait_text('等待重启')
-        previous = {s['id'] for s in service.get('/v1/sessions')['items'] if s['bot_id'] == bot['id']}
-        interrupted_session = ui.latest(bot)['id']
-        service.stop()
-        service.start()
-        wait_for(lambda: any(s['state'] == 'unknown' and s['id'] == interrupted_session
-                             for s in service.get('/v1/sessions')['items']), '重启后状态未知')
+        ui.restart_running_turn(turn)
+        wait_for(lambda: any(s['state'] == 'unknown' and s['id'] == turn.session_id
+                             for s in ui.bot_sessions(bot)), '重启后状态未知')
         ui.wait_text('状态未知', 40)
-        ui.press('conversation-resume')
-        ui.press('conversation-confirm-resume', title='确认续接')
-        wait_for(lambda: any(s['bot_id'] == bot['id'] and s['id'] not in previous for s in service.get('/v1/sessions')['items']), '续接创建会话')
-        before = ui.count(MARKER)
-        ui.send('UI续接：最初的标记？')
-        wait_for(lambda: ui.count(MARKER) > before, '续接后的标记')
-        ui.reply(bot, 'UI续接：最初的标记？', MARKER)
+        ui.open_session(bot, lambda: ui.confirm('resume', 'conversation-resume'))
+        resumed = ui.send('UI续接：最初的标记？')
+        ui.wait_text(RESUMED_MARKER, label='续接后的标记')
+        ui.reply(resumed, RESUMED_MARKER)
         return '部分：同一窗口重启服务并签名续接；fake 固定答复不验证真实上下文记忆。'
 
     def new_session():
         ui.ready(bot)
-        ui.send('UI未知：再开新会话')
+        turn = ui.send('UI未知：再开新会话')
         ui.wait_text('等待重启')
-        previous = {s['id'] for s in service.get('/v1/sessions')['items'] if s['bot_id'] == bot['id']}
-        interrupted_session = ui.latest(bot)['id']
-        service.stop()
-        service.start()
-        wait_for(lambda: ui.latest(bot)['id'] == interrupted_session and ui.latest(bot)['state'] == 'unknown',
+        ui.restart_running_turn(turn)
+        wait_for(lambda: any(s['id'] == turn.session_id and s['state'] == 'unknown' for s in ui.bot_sessions(bot)),
                  '新建前旧会话在服务重启后状态未知')
         ui.wait_text('状态未知', 40)
-        ui.press('conversation-start')
-        wait_for(lambda: any(s['bot_id'] == bot['id'] and s['id'] not in previous for s in service.get('/v1/sessions')['items']), '新建会话')
+        ui.open_session(bot, lambda: ui.press('conversation-start'))
         return '从状态未知的新建会话按钮建立新会话。'
 
     suite.run('m1-2', default_bot)
@@ -176,9 +162,9 @@ def main():
         if not args.milestone and not args.recover_after_crash:
             raise RuntimeError('仅手动里程碑验收可运行；请明确指定 --milestone')
         running = ax.call('running')
-        if not running.get('ok') or running.get('pids') is None:
+        if not running.get('ok') or type(running.get('running')) is not bool:
             raise RuntimeError('无法检查是否已有 Anpai App')
-        if running['pids']:
+        if running['running']:
             raise RuntimeError('已有 Anpai App 运行，拒绝启动测试')
         shared = Path('/private/tmp') / f'anpai-ui-automation-{os.getuid()}'
         with Gate(HERE / '.state', shared) as gate:
@@ -201,7 +187,7 @@ def main():
                     service.start()
                     bot = service.seed()
                     running = ax.call('running')
-                    if not running.get('ok') or running.get('pids') is None or running['pids']:
+                    if not running.get('ok') or running.get('running') is not False:
                         raise RuntimeError('已有 Anpai App 运行，拒绝启动测试')
                     gate.record('active')
                     started = True
@@ -209,19 +195,26 @@ def main():
                         process = subprocess.Popen([str(app / 'Contents/MacOS/Anpai')], cwd=ROOT,
                                                    env=service.app_env(), stdin=subprocess.DEVNULL,
                                                    stdout=log, stderr=log)
-                    ui = UI(ax, process.pid, service, bot)
+                    def bound():
+                        reply = ax.call('bind', bundle=str(app))
+                        if not reply.get('ok'):
+                            return False
+                        require(reply.get('bound_pid') == process.pid, '辅助程序绑定的进程与本轮启动进程不同')
+                        return True
+
+                    wait_for(bound, '辅助程序绑定本轮测试包与进程', 45)
+                    ui = UI(ax, service, bot)
                     wait_for(lambda: ui.nodes(), '窗口就绪', timeout=45)
                     suite = scenarios(ui, bot)
                 except Exception as exc:
                     if started and suite is None:
                         suite = Suite(None, service)
-                        suite.rows.append(suite.failure('setup', '启动或执行', exc, ax=ax,
-                                                        pid=process.pid if process else None))
+                        suite.rows.append(suite.failure('setup', '启动或执行', exc, ax=ax))
                     raise
                 finally:
                     if process and process.poll() is None:
                         try:
-                            if not ax.call('quit', pid=process.pid).get('ok'):
+                            if not ax.call('quit').get('ok'):
                                 process.terminate()  # App handles SIGTERM as a normal NSApplication quit
                         except Exception:
                             process.terminate()

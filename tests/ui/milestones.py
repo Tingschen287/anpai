@@ -42,8 +42,19 @@ def m2_staff(ui):
             ui.set('bot-executor-1-model', 'fixture-fallback')
             ui.set('bot-executor-1-effort', 'low')
         ui.press('bot-save')
-        # A second press is attempted only while the same form is still present.
-        ui.ax.call('press', pid=ui.pid, id='bot-save')
+        attempt = '新建' + label + '第二次保存：'
+        try:
+            second = ui.press_once('bot-save')
+        except (OSError, RuntimeError):
+            ui.notes.append(attempt + 'AX 请求无回执')
+            raise
+        if second.get('ok'):
+            click = 'AX 已接受点击'
+        elif second.get('error') == 'ELEMENT_UNAVAILABLE':
+            click = '保存控件已关闭或禁用'
+        else:
+            click = 'AX 点击失败'
+        ui.notes.append(attempt + click)
         saved = wait_for(lambda: named_bot(service, name), 'HTTP 读回新建 bot')
         require(saved['type'] == role and saved['version'] == 1 and saved['studio'] == 'ui'
                 and saved['brief'] == 'ui/brief.md', '新建 bot 类型、版本、工作目录和说明')
@@ -57,7 +68,17 @@ def m2_staff(ui):
 
     original = created['worker']
     ui.ready(original)
-    previous = ui.latest(original)
+    old_turn = ui.send('UI编辑前执行')
+    ui.reply(old_turn, 'UI-OK')
+    wait_for(lambda: ui.turn_state(old_turn) == 'succeeded', '编辑前 fake 回合实际运行并成功')
+
+    def old_binding():
+        session = next((s for s in ui.bot_sessions(original) if s['id'] == old_turn.session_id), None)
+        require(session is not None and session['bot_version'] == original['version']
+                and session['cli'] == 'fake' and ui.turn_state(old_turn) == 'succeeded',
+                '实际执行的旧会话仍绑定原 bot 版本')
+
+    old_binding()
     ui.press('bot-edit')
     ui.wait_text('修改 bot', label='修改 bot 表单')
     ui.set('bot-name', 'UI改名执行')
@@ -67,52 +88,54 @@ def m2_staff(ui):
     expected = {**original, 'name': 'UI改名执行', 'version': original['version'] + 1,
                 'executors': [{**original['executors'][0], 'effort': 'medium'}, *original['executors'][1:]]}
     require(edited == expected, '仅名称、首执行者的思考程度及版本可变')
-    require(ui.latest(original)['id'] == previous['id'] and ui.latest(original)['bot_version'] == original['version'],
-            '修改前会话仍绑定原 bot 版本')
+    old_binding()
     wait_for(lambda: not ui.element('bot-save'), '修改表单关闭')
 
     service.stop()
     service.start()
     for bot in (created['lead'], edited, created['reviewer']):
         require(service.get('/v1/bots/' + bot['id']) == bot, '重启后端后 bot 完整回读一致')
+    old_binding()
     ui.lead(edited)
     ui.wait_text(edited['name'], label='重启后改名仍显示')
     ui.press('bot-edit')
     wait_for(lambda: ui.element('bot-name', action='set'), '重启后重新打开设置')
     for field, key in BOT_FIELDS.items():
-        node = ui.element(field, action='set')
-        value = node.get('value', '') if node else ''
-        require(value == edited[key] or (key == 'studio' and value.endswith('/' + edited[key])),
-                '重启后字段读回一致：' + field)
+        values = [edited[key]]
+        if key == 'studio':
+            values.append(str(service.workspace / edited[key]))
+        require(ui.value_is(field, *values), '重启后字段读回一致：' + field)
     for index, executor in enumerate(edited['executors']):
         for field in EDITABLE_EXECUTOR_FIELDS:
-            node = ui.element(f'bot-executor-{index}-{field}', action='set')
-            require(node is not None and node.get('value') == executor[field], '重启后执行者各字段及顺序一致')
+            require(ui.value_is(f'bot-executor-{index}-{field}', executor[field]), '重启后执行者各字段及顺序一致')
 
     # Syntactically valid CLI name with no configured connector. Never launch it.
-    ui.set('bot-executor-0-cli', 'anpai-ui-unavailable')
+    invalid = 'anpai-ui-unavailable'
+    ui.set('bot-executor-0-cli', invalid)
     ui.press('bot-save')
 
     def invalid_outcome():
         if service.get('/v1/bots/' + edited['id']) != edited:
             return 'saved'
-        if ui.contains('保存失败') and (ui.contains('UNAVAILABLE') or ui.contains('执行者不可用')):
+        if ui.element('bot-save') and ui.contains(f'执行者 {invalid} 未注册'):
             return 'rejected'
         return None
 
     outcome = wait_for(invalid_outcome, '保存不可用执行器后出现具体原因或写入被发现')
     require(outcome == 'rejected', '已验证对话栏创建、修改、保留字段及服务重启；产品保存了未配置的执行器')
     ui.press('bot-cancel')
-    return '部分：对话栏验证三种角色创建、去重、版本、字段保留及服务重启；已显示不可用原因。App 重开由 owner 试用。'
+    require(service.get('/v1/bots/' + edited['id']) == edited, '拒绝后 bot 版本及完整配置保持不变')
+    return '部分：对话栏验证三种角色创建与去重、实跑旧会话的版本、字段保留及服务重启；未注册执行者保存被拒且版本与配置保持。App 重开由 owner 试用。'
 
 
 def board_state(ui, tasks):
     """Match each card to its status heading by parent or horizontal position."""
-    rows = ui.nodes()
+    labels = list(BOARD_LABELS.values())
+    rows = ui.nodes(labels)
     for task in tasks:
         card = next((row for row in rows if row.get('id') == 'work-card-' + task['id']), None)
-        heading = BOARD_LABELS[task['state']]
-        headings = [row for row in rows if heading in ui.texts(row)]
+        index = labels.index(BOARD_LABELS[task['state']])
+        headings = [row for row in rows if row['matches'][index]]
         if card is None:
             return False
         x = card.get('x')
@@ -123,7 +146,7 @@ def board_state(ui, tasks):
             # A flattened parent has several headings, so shared ancestry does not identify the column.
             parent = card.get('parent')
             siblings = [row for row in rows if row.get('parent') == parent
-                        and any(label in ui.texts(row) for label in BOARD_LABELS.values())]
+                        and any(row['matches'])]
             matches = parent is not None and len(siblings) == 1 and siblings[0] in headings
         if not matches:
             return False
@@ -147,7 +170,7 @@ def m2_work(ui, bot):
 
     def show_board(expected, label):
         ui.press('work-section')
-        if not any('看板' in ui.texts(row) for row in ui.nodes()):
+        if not ui.contains('看板', exact=True):
             ui.press('work-view-toggle')
         wait_for(lambda: board_state(ui, expected), label, 18)
 
@@ -199,7 +222,7 @@ def m2_work(ui, bot):
                     if row.get('turn_id') == run['id'] and row['message']['kind'] == 'handoff']
         require(len(handoffs) == 1, '每件活只产生一笔可追溯的交回')
         wait_for(lambda: ui.element(f"work-task-{task['id']}"), '活列表有 HTTP 对应的活')
-        if not any('看板' in ui.texts(row) for row in ui.nodes()):
+        if not ui.contains('看板', exact=True):
             ui.press('work-view-toggle')
         ui.press(f"work-card-{task['id']}")
         ui.wait_text(executor['name'], label='详情显示 HTTP 对应的执行者')
