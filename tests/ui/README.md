@@ -57,6 +57,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | `lead-main`、`lead-<id>`、`decisions` | 主管／bot 列表和要你定 |
 | `conversation-resume`、`conversation-confirm-resume`、`conversation-start` | 续接、确认续接和启动会话 |
 | `conversation-input`、`conversation-stop`、`conversation-send` | 输入、打断和发送 |
+| `conversation-retry-body-<id>`、`conversation-stream-gap-<seq>` | 重试单条正文、实时更新缺失标记（`<seq>` 为事件序号） |
 | `decision-<id>-option-<n>`、`decision-<id>-submit`、`decision-confirm` | 选项、提交和确认答复 |
 | `bot-search`、`bot-add`、`bot-edit` | 搜索、新建和修改 bot |
 | `bot-name`、`bot-role`、`bot-studio`、`bot-brief` | bot 名称、类型、工作目录和说明 |

@@ -26,19 +26,35 @@ private final class Applied: @unchecked Sendable {
 }
 private actor FakeSocket: APIEventSocket {
     var frames: [AnpaiAPI.StreamEvent]
-    init(_ frames: [AnpaiAPI.StreamEvent]) { self.frames = frames }
+    let malformedSource: MalformedSource?
+    init(_ frames: [AnpaiAPI.StreamEvent], malformedSource: MalformedSource? = nil) {
+        self.frames = frames; self.malformedSource = malformedSource
+    }
     func receive() async throws -> Data {
         guard !frames.isEmpty else { throw URLError(.networkConnectionLost) }
-        return try JSONEncoder().encode(frames.removeFirst())
+        let frame = frames.removeFirst()
+        if frame.seq == 7 && malformedSource == .socket {
+            return try JSONSerialization.data(withJSONObject: malformed(frame))
+        }
+        if frame.seq == 7 && malformedSource == .invalidSocketFrame { return Data("{".utf8) }
+        return try JSONEncoder().encode(frame)
     }
     nonisolated func close() {}
 }
+private func malformed(_ event: AnpaiAPI.StreamEvent) -> [String: Any] {
+    ["version": 1, "epoch": event.epoch, "seq": event.seq, "type": "session.output",
+     "data": ["session_id": "fixture", "turn_id": "turn", "offset": "invalid"]]
+}
+private enum MalformedSource: CaseIterable { case http, httpWithoutCheckpoint, socket, invalidSocketFrame }
 private actor ReplayTransport: APITransport {
     let events: [AnpaiAPI.StreamEvent]
     var requests: [URLRequest] = []
     var connects = 0
     var expired = false
-    init() throws { events = try eventFixtures() }
+    let malformedSource: MalformedSource?
+    init(malformedSource: MalformedSource? = nil) throws {
+        events = try eventFixtures(); self.malformedSource = malformedSource
+    }
     func data(for r: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(r)
         let parts = URLComponents(url: r.url!, resolvingAgainstBaseURL: false)!
@@ -61,17 +77,48 @@ private actor ReplayTransport: APITransport {
             case (1, 2): range = 2..<4; next = 4
             case (1, 4): range = 4..<5; next = nil
             case (1, 5): range = 5..<6; next = nil
+            case (2, 6) where malformedSource == .invalidSocketFrame: range = 6..<8; next = nil
             default: range = 0..<0; next = nil
             }
             let encoded = try JSONEncoder().encode(Array(events[range]))
-            object = ["items": try JSONSerialization.jsonObject(with: encoded), "next_after": next as Any? ?? NSNull()]
+            var items = try JSONSerialization.jsonObject(with: encoded) as! [[String: Any]]
+            if range.contains(1) {
+                if malformedSource == .http { items[1 - range.lowerBound] = malformed(events[1]) }
+                if malformedSource == .httpWithoutCheckpoint { items[1 - range.lowerBound] = [:] }
+            }
+            if malformedSource == .invalidSocketFrame, range.contains(6) {
+                items[6 - range.lowerBound] = malformed(events[6])
+            }
+            object = ["items": items, "next_after": next as Any? ?? NSNull()]
         }
         return (try JSONSerialization.data(withJSONObject: object), HTTPURLResponse(url: r.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
     }
     func socket(for r: URLRequest) async throws -> any APIEventSocket {
         requests.append(r); connects += 1
-        return FakeSocket(connects == 1 ? [events[1], events[4]] : [events[5], events[6], events[7]])
+        let frames = connects == 1 ? [events[1], events[4]]
+            : malformedSource == .socket ? [events[5], events[6], events[6], events[7]]
+            : [events[5], events[6], events[7]]
+        return FakeSocket(frames, malformedSource: malformedSource)
     }
+}
+
+private struct SnapshotRowsTransport: APITransport {
+    let body: Data
+    init() throws {
+        let fixtures = try JSONSerialization.jsonObject(with: fixture("http.fixtures")) as! [[String: Any]]
+        var objects: [String: Any] = ["sessions": [], "decisions": []]
+        for name in ["bots", "tasks", "events"] {
+            let page = fixtures.first { $0["path"] as? String == "/v1/" + name && $0["method"] as? String == "get" }!
+            let rows = (page["response"] as! [String: Any])["items"] as! [[String: Any]]
+            objects[name] = [[:], rows[0]]
+        }
+        body = try JSONSerialization.data(withJSONObject: ["epoch": "fixture", "high_watermark": 0, "objects": objects])
+    }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        #expect(request.url?.path == "/v1/snapshot")
+        return (body, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw Stop() }
 }
 
 struct APIClientTests {
@@ -146,6 +193,44 @@ struct APIClientTests {
             let requests = await transport.requests
             #expect(requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-only" })
             #expect(requests.filter { $0.url!.scheme == "ws" }.last!.url!.query!.contains("after=6"))
+        }
+    }
+    @Test(arguments: MalformedSource.allCases) fileprivate func malformedEventDoesNotBlockLaterEvents(_ source: MalformedSource) async throws {
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        let transport = try ReplayTransport(malformedSource: source)
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let stream = APIStream(client: client, restoredCursor: .init(epoch: "fixture", seq: 0))
+        let applied = Applied(), skipped = Applied()
+        let skippedSeq = (source == .http || source == .httpWithoutCheckpoint) ? 2 : 7
+        do {
+            try await stream.run(retryDelay: .zero) { update, cursor in
+                if case .event = update { applied.add(cursor.seq) }
+                if case .skipped(let checkpoint, _, _) = update {
+                    #expect(checkpoint == cursor)
+                    skipped.add(cursor.seq)
+                }
+                if cursor.seq == 8 { throw Stop() }
+            }
+        } catch is Stop {}
+        #expect(applied.all == (1...8).filter { $0 != skippedSeq })
+        #expect(skipped.all == [skippedSeq])
+        #expect(await stream.cursor?.seq == 7)
+        #expect(await transport.connects == 2)
+    }
+    @Test func liveSnapshotKeepsGoodBotTaskAndEventRows() async throws {
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        let transport = try SnapshotRowsTransport()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let stream = APIStream(client: client)
+        await #expect(throws: Stop.self) {
+            try await stream.run { update, _ in
+                if case .snapshot(let snapshot) = update {
+                    #expect(snapshot.objects.bots.count == 1)
+                    #expect(snapshot.objects.tasks.count == 1)
+                    #expect(snapshot.objects.events?.count == 1)
+                } else { Issue.record("expected the initial snapshot") }
+                throw Stop()
+            }
         }
     }
     @Test func mockHTTPModelsWritesCookieAndPlainText() async throws {

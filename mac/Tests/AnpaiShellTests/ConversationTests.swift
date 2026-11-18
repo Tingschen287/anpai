@@ -69,6 +69,11 @@ private actor ConversationTransport: APITransport {
     var turnState = "succeeded"
     var historyWithTurns = false
     var newHistory = false
+    var failFirstBody = false
+    var paginateHistory = false
+    var calibrationState: String?
+    func failNextBody() { failFirstBody = true; paginateHistory = true }
+    func prepareCalibration() { calibrationState = "busy"; snapshotWatermark = 4; historyWithTurns = true }
     func includeTurns() { historyWithTurns = true }
     func appendHistory() { newHistory = true }
     var ownLease = false
@@ -153,7 +158,8 @@ private actor ConversationTransport: APITransport {
         switch (path, post) {
         case ("/v1/snapshot", false):
             object = ["epoch": "e", "high_watermark": snapshotWatermark,
-                      "objects": ["bots": [], "sessions": [], "tasks": [], "decisions": []]]
+                      "objects": ["bots": [], "sessions": calibrationState.map { [session(state: $0)] } ?? [],
+                                  "tasks": [], "decisions": []]]
         case ("/v1/stream/events", false):
             let after = Int(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value ?? "0") ?? 0
             let first = after == 0 && !catchupHasGap
@@ -176,11 +182,19 @@ private actor ConversationTransport: APITransport {
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
             object = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
         case ("/v1/sessions/s1/messages", false):
-            object = ["items": [["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z", "turn_id": historyWithTurns ? "unresolved" as Any : NSNull(), "message": msg("m1", from: "human", to: "bot", body: "a")],
-                                ["seq": 2, "session_id": "s1", "created_at": "2026-11-09T00:00:01Z", "message": msg("m2", from: "bot", to: "human", body: "b")]], "next_after": NSNull()] as [String: Any]
+            let rows: [[String: Any]] = [
+                ["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z", "turn_id": historyWithTurns ? "unresolved" as Any : NSNull(), "message": msg("m1", from: "human", to: "bot", body: "a")],
+                ["seq": 2, "session_id": "s1", "created_at": "2026-11-09T00:00:01Z", "message": msg("m2", from: "bot", to: "human", body: "b")]
+            ]
+            let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value
+            let firstPage = paginateHistory && after == "0"
+            let items = paginateHistory ? [rows[firstPage ? 0 : 1]] : rows
+            object = ["items": items, "next_after": firstPage ? 1 as Any : NSNull()]
         case ("/v1/sessions/s2/messages", false):
             object = ["items": newHistory ? [["seq": 3, "session_id": "s2", "created_at": "2026-11-09T00:00:02Z", "message": msg("m3", from: "human", to: "bot", body: "a")]] : [], "next_after": NSNull()] as [String: Any]
-        case ("/v1/content/" + String(repeating: "a", count: 64), false): object = ["body_ref": ref("a"), "text": "中文🙂\n第一轮", "media_type": "text/plain"]
+        case ("/v1/content/" + String(repeating: "a", count: 64), false):
+            if failFirstBody { failFirstBody = false; throw APIClientError.remote(status: 404, code: "NOT_FOUND") }
+            object = ["body_ref": ref("a"), "text": "中文🙂\n第一轮", "media_type": "text/plain"]
         case ("/v1/content/" + String(repeating: "b", count: 64), false): object = ["body_ref": ref("b"), "text": "回复🙂", "media_type": "text/plain"]
         case ("/v1/sessions/s1/turns/unresolved", false):
             object = ["id": "unresolved", "session_id": "s1", "state": "unknown", "started_at": "2026-11-09T00:00:00Z"]
@@ -235,6 +249,50 @@ private actor ConversationTransport: APITransport {
         #expect(send.value(forHTTPHeaderField: "Idempotency-Key") != nil)
         #expect(model.history.map(\.text) == ["中文🙂\n第一轮", "回复🙂"])
         #expect(model.history.map(\.outgoing) == [true, false])
+    }
+    @Test func unreadableBodyKeepsHistoryOrder() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.failNextBody()
+        await model.loadHistory("s1")
+        #expect(model.history.map(\.id) == ["m1", "m2"])
+        #expect(model.history.first?.failedBody?.sha256 == String(repeating: "a", count: 64))
+        #expect(model.history.last?.text == "回复🙂")
+        #expect(model.message == nil)
+        let before = await transport.requests
+        #expect(before.filter { $0.url?.path.hasSuffix("/messages") == true }.count == 2)
+        let ids = model.timeline.map(\.id)
+        await model.retryHistoryBody("m1")
+        let retry = await transport.requests.dropFirst(before.count)
+        #expect(retry.map { $0.url?.path } == ["/v1/content/" + String(repeating: "a", count: 64)])
+        #expect(model.history.map(\.text) == ["中文🙂\n第一轮", "回复🙂"])
+        #expect(model.history.allSatisfy { $0.failedBody == nil })
+        #expect(model.timeline.map(\.id) == ids)
+    }
+    @Test func skippedEventMarksItsTurnAndCalibratesOnce() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareCalibration()
+        model.history = [.init(id: "m1", text: "先", outgoing: true, turnID: "unresolved")]
+        model.applyTurnState(session: "s1", turn: "unresolved", state: "running")
+        let update = APIStream.Update.skipped(.init(epoch: "e", seq: 2), sessionID: "s1", turnID: "unresolved")
+        model.apply(update)
+        model.apply(update)
+        #expect(model.timeline.map(\.id) == ["message-m1", "turn-unresolved", "gap-e:2"])
+        for _ in 0..<100 {
+            if model.history.count == 2 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.selectedSession?.state == "busy")
+        #expect(model.currentTurns.first?.state == "unknown")
+        #expect(model.timeline.map(\.id) == ["message-m1", "turn-unresolved", "gap-e:2", "message-m2"])
+        let requests = await transport.requests
+        #expect(requests.filter { $0.url?.path == "/v1/snapshot" }.count == 1)
+        #expect(requests.filter { $0.url?.path == "/v1/sessions/s1/messages" }.count == 1)
+        for seq in [3, 5] {
+            let event = try decoded(AnpaiAPI.StreamEvent.self, ["version": 1, "epoch": "e", "seq": seq,
+                "type": "session.state", "data": session(state: "starting")])
+            model.apply(.event(event))
+            #expect(model.selectedSession?.state == (seq == 3 ? "busy" : "starting"))
+        }
     }
     @Test func outputBelongsToItsTurnAndServerCompletionIsAuthoritative() throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
