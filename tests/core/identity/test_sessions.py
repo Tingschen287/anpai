@@ -22,7 +22,11 @@ def record(sid, token, bot='bot'):
 
 def legacy(path, records):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({'version': 1, 'sessions': records}, sort_keys=True), encoding='utf-8')
+    write_legacy(path, json.dumps({'version': 1, 'sessions': records}, sort_keys=True))
+
+
+def write_legacy(path, text):
+    path.write_text(text, encoding='utf-8')
     path.chmod(0o600)
 
 
@@ -55,6 +59,71 @@ class SessionIdentityTests(unittest.TestCase):
             self.assertIsNone(identities.authenticate(old['token']))
             self.assertEqual(identities.authenticate(current['token']), current['identity'])
             self.assertIsNone(SessionIdentities(path).authenticate(old['token']))
+
+    def test_legacy_duplicate_fields_use_the_same_json_load_as_the_old_store(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            old = record('old', 'synthetic-old')
+            current = record('current', 'synthetic-current')
+            final = json.dumps({'current': current}).replace(
+                '"token": "synthetic-current"', '"token": "synthetic-ignored", "token": "synthetic-current"')
+            for index, sessions in enumerate((final, '{}')):
+                with self.subTest(index=index):
+                    source = path.with_name(f'identities-{index}.json')
+                    raw = '{"version":1,"sessions":' + json.dumps({'old': old}) + ',"sessions":' + sessions + '}'
+                    write_legacy(source, raw)
+                    expected = json.loads(raw.encode('utf-8').decode('utf-8'))['sessions']
+                    identities = SessionIdentities(source)
+                    self.assertTrue(identities.reclamation_ready)
+                    self.assertIsNone(identities.authenticate(old['token']))
+                    self.assertIsNone(identities.authenticate('synthetic-ignored'))
+                    self.assertEqual(identities.authenticate(current['token']),
+                                     current['identity'] if 'current' in expected else None)
+
+    def test_empty_primary_and_nonempty_backup_are_a_conflict(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            current = record('old', 'synthetic-old')
+            partial = SessionIdentities(path)
+            self.assertTrue(partial._put('old', current))
+            partial.marker.unlink()
+            legacy(path, {})
+            legacy(partial.backup, {'old': current})
+            original, backup = path.read_bytes(), partial.backup.read_bytes()
+            for _ in range(2):
+                with self.assertLogs('core.identity.sessions', level='WARNING') as logs:
+                    pending = SessionIdentities(path)
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(str(path), logs.output[0])
+                self.assertIn(str(partial.backup), logs.output[0])
+                self.assertIn('core/identity/README.md', logs.output[0])
+                self.assertIsNone(pending.authenticate(current['token']))
+                self.assertFalse(pending.marker.exists())
+                self.assertFalse(pending.reclamation_ready)
+                self.assertEqual(path.read_bytes(), original)
+                self.assertEqual(partial.backup.read_bytes(), backup)
+            fresh = pending.issue('new', 'bot', 'owner')
+            with self.assertLogs('core.identity.sessions', level='WARNING'):
+                self.assertIsNotNone(SessionIdentities(path).authenticate(fresh))
+            partial.backup.rename(partial.backup.with_suffix('.quarantined'))
+            ready = SessionIdentities(path)
+            self.assertTrue(ready.reclamation_ready)
+            self.assertIsNone(ready.authenticate(current['token']))
+            self.assertIsNotNone(ready.authenticate(fresh))
+
+    def test_identical_sources_use_only_the_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            backup = path.with_suffix('.json.bak')
+            current = record('same', 'synthetic-current')
+            legacy(path, {'same': current})
+            write_legacy(backup, path.read_text(encoding='utf-8'))
+            with patch.object(identity_store, '_atomic_write', wraps=identity_store._atomic_write) as writes:
+                identities = SessionIdentities(path)
+            self.assertTrue(identities.reclamation_ready)
+            self.assertEqual(identities.authenticate(current['token']), current['identity'])
+            self.assertEqual(writes.call_count, 3)
+            self.assertEqual(path.read_bytes(), backup.read_bytes())
 
     def test_duplicate_legacy_invalid_last_record_never_revives_first(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -89,7 +158,7 @@ class SessionIdentityTests(unittest.TestCase):
                 else:
                     self.assertFalse(recovered.marker.exists())
 
-    def test_missing_brace_recovers_later_record_but_keeps_migration_pending(self):
+    def test_missing_brace_rejects_the_entire_file_and_keeps_migration_pending(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'identities.json'
             first, last = record('first', 'synthetic-first'), record('last', 'synthetic-last')
@@ -102,9 +171,13 @@ class SessionIdentityTests(unittest.TestCase):
                 with self.assertLogs('core.identity.sessions', level='WARNING') as logs:
                     identities = SessionIdentities(path)
                 self.assertFalse(identities.marker.exists())
-                self.assertEqual(identities.backup.read_text(encoding='utf-8'), text)
-                self.assertEqual(identities.authenticate(first['token']), first['identity'])
-                self.assertEqual(identities.authenticate(last['token']), last['identity'])
+                self.assertEqual(path.read_text(encoding='utf-8'), text)
+                self.assertFalse(identities.backup.exists())
+                self.assertIsNone(identities.authenticate(first['token']))
+                self.assertIsNone(identities.authenticate(last['token']))
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn(str(path), logs.output[0])
+                self.assertIn('core/identity/README.md', logs.output[0])
                 self.assertFalse(any('synthetic-' in line for line in logs.output))
 
     def test_broken_record_does_not_promote_nested_identity_to_session(self):
@@ -113,15 +186,107 @@ class SessionIdentityTests(unittest.TestCase):
             nested = record('nested', 'synthetic-nested')
             later = record('later', 'synthetic-later')
             text = ('{"version":1,"sessions":{"broken":{"token":"broken",'
-                    '"identity":{"trap":{"x":0,"nested":' + json.dumps(nested) + '}}' +
-                    ',"later":' + json.dumps(later) + '}}')
+                    '"nested":' + json.dumps(nested) + ',"later":' + json.dumps(later) + '}}')
             path.write_text(text, encoding='utf-8')
             path.chmod(0o600)
             with self.assertLogs('core.identity.sessions', level='WARNING'):
                 identities = SessionIdentities(path)
             self.assertFalse(identities.marker.exists())
             self.assertIsNone(identities.authenticate(nested['token']))
-            self.assertEqual(identities.authenticate(later['token']), later['identity'])
+            self.assertIsNone(identities.authenticate(later['token']))
+
+    def test_identical_duplicates_replay_never_removes_a_matching_index(self):
+        for fail_sync in (False, True):
+            with self.subTest(fail_sync=fail_sync), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'identities.json'
+                current = record('same', 'synthetic-current')
+                partial = SessionIdentities(path)
+                self.assertTrue(partial._put('same', current))
+                partial.marker.unlink()
+                index = partial.sessions / identity_store._key('same')
+                entry = '"same":' + json.dumps(current)
+                write_legacy(path, '{"version":1,"sessions":{' + entry + ',' + entry + '}}')
+                sync = identity_store._sync_dir
+                original = index.stat().st_ino
+
+                def interrupted(target):
+                    if fail_sync and target == partial.sessions:
+                        raise OSError('simulated index sync failure')
+                    sync(target)
+
+                with patch.object(identity_store, '_sync_dir', side_effect=interrupted):
+                    with self.assertLogs('core.identity.sessions', level='WARNING') if fail_sync else nullcontext():
+                        pending = SessionIdentities(path)
+                self.assertEqual(pending.authenticate(current['token']), current['identity'])
+                self.assertEqual(pending.reclamation_ready, not fail_sync)
+                self.assertEqual(index.stat().st_ino, original)
+                self.assertEqual(SessionIdentities(path).authenticate(current['token']), current['identity'])
+                self.assertEqual(index.stat().st_ino, original)
+
+    def test_superseded_identity_stays_denied_when_replacement_write_or_sync_fails(self):
+        for failure in ('before cleanup', 'record write', 'pointer write', 'pointer sync', 'cleanup sync'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / 'identities.json'
+                old = record('same', 'synthetic-old')
+                current = record('same', 'synthetic-current')
+                partial = SessionIdentities(path)
+                self.assertTrue(partial._put('same', old))
+                partial.marker.unlink()
+                old_shard = partial.records / identity_store._key(old['token'])
+                index = partial.sessions / identity_store._key('same')
+                unrelated = '"unrelated":' + json.dumps(record('unrelated', 'synthetic-unrelated')) + ','
+                write_legacy(path, '{"version":1,"sessions":{' + unrelated + '"same":' + json.dumps(old)
+                             + ',"same":' + json.dumps(current) + '}}')
+                sync, write = identity_store._sync_dir, identity_store._atomic_write
+
+                def interrupted_write(target, data):
+                    if ((failure == 'before cleanup' and target.name == identity_store._key('synthetic-unrelated'))
+                            or (failure == 'record write' and target.name == identity_store._key(current['token']))
+                            or (failure == 'pointer write' and target == index)):
+                        raise OSError('simulated write failure')
+                    write(target, data)
+
+                def interrupted_sync(target):
+                    if ((failure == 'pointer sync' and target == partial.sessions
+                         and index.read_bytes() == identity_store._key(current['token']).encode('ascii'))
+                            or (failure == 'cleanup sync' and target == partial.records and not old_shard.exists())):
+                        raise OSError('simulated sync failure')
+                    sync(target)
+
+                for _ in range(2):
+                    with patch.object(identity_store, '_atomic_write', side_effect=interrupted_write), \
+                            patch.object(identity_store, '_sync_dir', side_effect=interrupted_sync):
+                        with self.assertLogs('core.identity.sessions', level='WARNING'):
+                            pending = SessionIdentities(path)
+                    self.assertIsNone(pending.authenticate(old['token']))
+                    if failure in ('before cleanup', 'record write', 'pointer write'):
+                        self.assertIsNone(pending.token('same'))
+                    self.assertEqual(pending.authenticate(current['token']),
+                                     current['identity'] if failure in ('pointer sync', 'cleanup sync') else None)
+                recovered = SessionIdentities(path)
+                self.assertTrue(recovered.reclamation_ready)
+                self.assertIsNone(recovered.authenticate(old['token']))
+                self.assertEqual(recovered.authenticate(current['token']), current['identity'])
+
+    def test_fifo_completion_marker_does_not_block_startup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'identities.json'
+            first = SessionIdentities(path)
+            first.marker.unlink()
+            os.mkfifo(first.marker, 0o600)
+            probe = '''
+import sys
+from core.identity import SessionIdentities
+identities = SessionIdentities(sys.argv[1])
+assert not identities.reclamation_ready
+assert identities.authenticate(identities.issue('new', 'bot', 'owner'))
+'''
+            result = subprocess.run([sys.executable, '-c', probe, str(path)], capture_output=True,
+                                    text=True, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(result.stderr.splitlines()), 1)
+            self.assertIn(str(first.marker), result.stderr)
+            self.assertTrue(stat.S_ISFIFO(first.marker.lstat().st_mode))
 
     def test_existing_identity_retry_requires_successful_index_directory_sync(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -211,7 +376,7 @@ class SessionIdentityTests(unittest.TestCase):
             self.assertTrue(all(stat.S_IMODE(p.stat().st_mode) == 0o600
                                 for p in first.directory.rglob('*') if p.is_file()))
 
-    def test_bad_and_truncated_legacy_records_are_isolated_and_warning_is_sanitized(self):
+    def test_bad_legacy_records_reject_the_whole_file_with_one_sanitized_warning(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'identities.json'
             one, two = record('one', 'synthetic-secret-one'), record('two', 'synthetic-secret-two')
@@ -219,18 +384,23 @@ class SessionIdentityTests(unittest.TestCase):
                 json.dumps('one') + ':' + json.dumps(one),
                 json.dumps('bad') + ':' + json.dumps({'token': 'synthetic-secret-bad'}),
                 json.dumps('two') + ':' + json.dumps(two),
-            ]) + ',"truncated":{"token":"synthetic-secret-truncated'
+                json.dumps('duplicate') + ':' + json.dumps(record('duplicate', one['token'])),
+            ]) + '}}'
             path.write_text(prefix, encoding='utf-8')
             path.chmod(0o600)
             with self.assertLogs('core.identity.sessions', level='WARNING') as logs:
                 identities = SessionIdentities(path)
-            self.assertTrue(identities.authenticate(one['token']) == one['identity'])
-            self.assertTrue(identities.authenticate(two['token']) == two['identity'])
+            self.assertIsNone(identities.authenticate(one['token']))
+            self.assertIsNone(identities.authenticate(two['token']))
             self.assertIsNone(identities.authenticate('synthetic-secret-bad'))
             self.assertFalse(any('synthetic-secret' in message for message in logs.output))
-            self.assertTrue(identities.backup.is_file())
+            self.assertEqual(len(logs.output), 1)
+            self.assertIn('2 条坏记录', logs.output[0])
+            self.assertEqual(path.read_text(encoding='utf-8'), prefix)
+            self.assertFalse(identities.backup.exists())
+            self.assertFalse(identities.marker.exists())
 
-    def test_syntactically_bad_legacy_record_does_not_hide_the_next_one(self):
+    def test_syntactically_bad_legacy_record_rejects_the_whole_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'identities.json'
             first = record('first', 'synthetic-first')
@@ -241,8 +411,8 @@ class SessionIdentityTests(unittest.TestCase):
             path.chmod(0o600)
             with self.assertLogs('core.identity.sessions', level='WARNING') as logs:
                 identities = SessionIdentities(path)
-            self.assertTrue(identities.authenticate(first['token']) == first['identity'])
-            self.assertTrue(identities.authenticate(last['token']) == last['identity'])
+            self.assertIsNone(identities.authenticate(first['token']))
+            self.assertIsNone(identities.authenticate(last['token']))
             self.assertFalse(any('synthetic-' in message for message in logs.output))
 
     def test_invalid_unicode_credential_does_not_escape_in_an_error(self):
@@ -255,7 +425,7 @@ class SessionIdentityTests(unittest.TestCase):
                 identities.issue('session', malformed, 'owner')
             self.assertFalse('synthetic-private' in str(caught.exception))
 
-    def test_truncated_utf8_and_missing_closing_braces_keep_complete_records(self):
+    def test_truncated_utf8_and_missing_closing_braces_reject_complete_records(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             good = record('good', 'synthetic-good')
@@ -267,7 +437,7 @@ class SessionIdentityTests(unittest.TestCase):
                     path.chmod(0o600)
                     with self.assertLogs('core.identity.sessions', level='WARNING'):
                         identities = SessionIdentities(path)
-                    self.assertTrue(identities.authenticate(good['token']) == good['identity'])
+                    self.assertIsNone(identities.authenticate(good['token']))
 
     def test_bad_shard_does_not_block_other_records(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -297,7 +467,7 @@ class SessionIdentityTests(unittest.TestCase):
                 second = SessionIdentities(path)
             self.assertIsNone(second.token('one'))
 
-    def test_unsupported_legacy_version_never_issues_an_identity(self):
+    def test_legacy_version_uses_the_old_stores_equality_rule(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'identities.json'
             for version in (2, True, 1.0):
@@ -306,9 +476,11 @@ class SessionIdentityTests(unittest.TestCase):
                     other.write_text(json.dumps({'version': version,
                         'sessions': {'one': record('one', 'synthetic-token')}}), encoding='utf-8')
                     other.chmod(0o600)
-                    with self.assertLogs('core.identity.sessions', level='WARNING'):
+                    with self.assertLogs('core.identity.sessions', level='WARNING') if version != 1 else nullcontext():
                         identities = SessionIdentities(other)
-                    self.assertIsNone(identities.authenticate('synthetic-token'))
+                    self.assertEqual(identities.reclamation_ready, version == 1)
+                    self.assertEqual(identities.authenticate('synthetic-token'),
+                                     record('one', 'synthetic-token')['identity'] if version == 1 else None)
 
     def test_migration_restarts_after_each_interrupted_publication(self):
         class SimulatedCrash(BaseException):

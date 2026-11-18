@@ -49,7 +49,8 @@ def _mkdir(path):
 
 
 def _open_private(path):
-    fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0))
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_CLOEXEC', 0)
+    fd = os.open(path, flags)
     info = os.fstat(fd)
     if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
             or info.st_uid != os.geteuid() or info.st_nlink != 1):
@@ -93,180 +94,17 @@ def _valid(sid, record):
     return True
 
 
-class _Incomplete(Exception):
-    pass
-
-
-class _JSONStream:
-    """Decode one legacy JSON value at a time, without loading the complete file."""
-    def __init__(self, source):
-        self.source, self.buffer, self.pos, self.eof = source, '', 0, False
-        self.decoder = json.JSONDecoder()
-
-    def more(self):
-        self.buffer = self.buffer[self.pos:]
-        self.pos = 0
-        chunk = self.source.read(256 * 1024)
-        self.buffer += chunk
-        self.eof = not chunk
-
-    def peek(self):
-        while True:
-            while self.pos < len(self.buffer) and self.buffer[self.pos].isspace():
-                self.pos += 1
-            if self.pos < len(self.buffer):
-                return self.buffer[self.pos]
-            if self.eof:
-                return ''
-            self.more()
-
-    def expect(self, character):
-        if self.peek() != character:
-            raise _Incomplete()
-        self.pos += 1
-
-    def value(self):
-        self.peek()
-        while True:
-            try:
-                value, end = self.decoder.raw_decode(self.buffer, self.pos)
-                self.pos = end
-                return value
-            except json.JSONDecodeError:
-                if self.eof:
-                    raise _Incomplete() from None
-                self.more()
-
-    def record(self):
-        """Find the next record boundary even when its JSON contents are invalid."""
-        self.peek()
-        chunks, start, depth, quoted, escaped = [], self.pos, 0, False, False
-        while True:
-            if self.pos == len(self.buffer):
-                chunks.append(self.buffer[start:self.pos])
-                if self.eof:
-                    text = ''.join(chunks)
-                    try:
-                        return json.loads(text), text
-                    except (ValueError, RecursionError):
-                        return None, text
-                self.more()
-                start = 0
-                continue
-            char = self.buffer[self.pos]
-            if not quoted and depth == 0 and char in ',}':
-                chunks.append(self.buffer[start:self.pos])
-                text = ''.join(chunks)
-                try:
-                    return json.loads(text), text
-                except (ValueError, RecursionError):
-                    return None, text
-            if quoted:
-                if escaped:
-                    escaped = False
-                elif char == '\\':
-                    escaped = True
-                elif char == '"':
-                    quoted = False
-            elif char == '"':
-                quoted = True
-            elif char in '{[':
-                depth += 1
-            elif char in '}]':
-                depth -= 1
-            self.pos += 1
-
-
-def _later_records(text):
-    """Recover valid-looking members swallowed by a broken record, without declaring it complete."""
-    decoder = json.JSONDecoder()
-    quoted = escaped = False
-    depth = 0
-    pos = 0
-    while pos < len(text):
-        char = text[pos]
-        if quoted:
-            if escaped:
-                escaped = False
-            elif char == '\\':
-                escaped = True
-            elif char == '"':
-                quoted = False
-        elif char == '"':
-            quoted = True
-        elif char in '{[':
-            depth += 1
-        elif char in '}]':
-            depth -= 1
-        elif char == ',' and depth == 1:
-            try:
-                start = pos + 1
-                while start < len(text) and text[start].isspace():
-                    start += 1
-                sid, end = decoder.raw_decode(text, start)
-                while end < len(text) and text[end].isspace():
-                    end += 1
-                if end >= len(text) or text[end] != ':':
-                    raise ValueError()
-                start = end + 1
-                while start < len(text) and text[start].isspace():
-                    start += 1
-                record, end = decoder.raw_decode(text, start)
-                boundary = end
-                while boundary < len(text) and text[boundary].isspace():
-                    boundary += 1
-                if boundary < len(text) and text[boundary] in ',}' and _valid(sid, record):
-                    yield sid, record
-                    pos = end - 1
-            except (ValueError, RecursionError):
-                pass
-        pos += 1
-
-
-def _legacy(path, consume):
-    """Return (version, sessions seen, complete); consume each complete record."""
-    version, seen, complete, uncertain = None, False, False, False
-    with _open_private(path) as raw:
-        import io
-        source = io.TextIOWrapper(raw, encoding='utf-8', errors='surrogateescape')
-        reader = _JSONStream(source)
-        try:
-            reader.expect('{')
-            while reader.peek() and reader.peek() != '}':
-                name = reader.value()
-                reader.expect(':')
-                if name == 'sessions':
-                    seen = True
-                    reader.expect('{')
-                    while reader.peek() and reader.peek() != '}':
-                        sid = reader.value()
-                        reader.expect(':')
-                        record, text = reader.record()
-                        consume(sid, record)
-                        if not _valid(sid, record):
-                            uncertain = True
-                            for later_sid, later_record in _later_records(text):
-                                consume(later_sid, later_record)
-                        if reader.peek() != '}':
-                            reader.expect(',')
-                    reader.expect('}')
-                else:
-                    value = reader.value()
-                    if name == 'version':
-                        version = value
-                if reader.peek() != '}':
-                    reader.expect(',')
-            reader.expect('}')
-            complete = not reader.peek() and not uncertain
-        except (_Incomplete, UnicodeError, RecursionError):
-            pass  # Earlier complete entries remain recoverable.
-    return version, seen, complete
+def _check_directory(directory):
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('unsafe identity directory')
 
 
 class SessionIdentities:
     def __init__(self, path=None):
         self._lock = threading.Lock()
         self._tokens, self._identities = {}, {}  # only used by the in-memory variant
+        self._migration_records = None
         self.path = Path(path) if path is not None else None
         self.reclamation_ready = self.path is None
         if self.path is not None:
@@ -283,17 +121,13 @@ class SessionIdentities:
         _sync_dir(self.path.parent.parent)
         for directory in (self.directory, self.records, self.sessions):
             _mkdir(directory)
-            info = directory.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                raise ValueError('unsafe identity directory')
+            _check_directory(directory)
             _sync_dir(directory.parent)
 
     def _read(self, path):
         try:
             for directory in (self.directory, path.parent):
-                info = directory.lstat()
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                    raise ValueError('unsafe identity directory')
+                _check_directory(directory)
             with _open_private(path) as source:
                 return source.read()
         except FileNotFoundError:
@@ -321,16 +155,24 @@ class SessionIdentities:
             return None
         try:
             record = json.loads(raw)
-            identity = record.get('identity') if isinstance(record, dict) else None
+            body = record
+            if isinstance(record, dict) and record.get('issued') is True:
+                body = {key: value for key, value in record.items() if key != 'issued'}
+            identity = body.get('identity') if isinstance(body, dict) else None
             sid = identity.get('session_id') if isinstance(identity, dict) else None
-            if not _valid(sid, record) or _key(record['token']) != digest:
+            if not _valid(sid, body) or _key(body['token']) != digest:
                 raise ValueError('invalid identity')
             return record
         except (ValueError, TypeError, UnicodeError, RecursionError):
             _warn()
             return None
 
-    def _put(self, sid, record):
+    def _verified(self, record):
+        if self._migration_records is None or record.get('issued') is True:
+            return True
+        return self._migration_records.get(record['identity']['session_id']) == record
+
+    def _put(self, sid, record, *, migrating=False):
         """Record first, index second: incomplete writes never authenticate."""
         self._prepare()
         digest = _key(record['token'])
@@ -339,16 +181,16 @@ class SessionIdentities:
         if current is None and os.path.lexists(pointer_path):
             _warn()
             return False
-        if current is not None and current != digest:
+        if not migrating and current is not None and current != digest:
             _warn()
             return False
         record_path = self.records / digest
         existing = self._record(digest)
-        if existing is not None and existing != record:
+        if existing is not None and existing != record and (not migrating or existing.get('issued') is True):
             _warn()
             return False
-        if existing is None:
-            if os.path.lexists(record_path):
+        if existing != record:
+            if existing is None and os.path.lexists(record_path):
                 _warn()
                 return False
             data = json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
@@ -356,7 +198,7 @@ class SessionIdentities:
         else:
             # A previous rename may have succeeded before its directory fsync failed.
             _sync_dir(self.records)
-        if current is None:
+        if current != digest:
             _atomic_write(pointer_path, digest.encode('ascii'))
         else:
             _sync_dir(self.sessions)
@@ -379,84 +221,82 @@ class SessionIdentities:
                 _sync_dir(directory)
 
     def _migrate(self):
-        """Keep the old file as a backup; replay individual records until a durable marker."""
+        """Validate one complete legacy snapshot before publishing any of it."""
+        has_primary = os.path.lexists(self.path)
+        has_backup = os.path.lexists(self.backup)
+        source = self.backup if has_backup else self.path
+        if has_primary or has_backup:
+            # Shards from an interrupted older migration must prove they came from this snapshot.
+            self._migration_records = {}
+        location = str(source)
+        reason = '读写或同步失败，坏记录数未知'
         try:
-            if os.path.lexists(self.directory):
+            if os.path.lexists(self.marker):
+                location = str(self.marker)
+                reason = '完成标记不可用，坏记录数未知'
+                _check_directory(self.directory)
+                with _open_private(self.marker) as marker:
+                    if marker.read(2) != b'1':
+                        raise ValueError('invalid migration marker')
+                self._migration_records = None
                 self._prepare()
                 self._clean_temporary()
-            if self.marker.exists():
-                if self._read(self.marker) != b'1':
-                    raise ValueError('invalid migration marker')
                 # The prior rename may have completed before its directory sync failed.
                 _sync_dir(self.directory)
                 return True
-            if os.path.lexists(self.path) and not os.path.lexists(self.backup):
-                # Validate before renaming; the backup remains private and is never overwritten.
-                with _open_private(self.path):
-                    pass
-                _sync_dir(self.path.parent.parent)
-                os.replace(self.path, self.backup)
-                _sync_dir(self.path.parent)
-            sources = [p for p in (self.backup, self.path) if os.path.lexists(p)]
-            if not sources:
-                self._prepare()
-                _atomic_write(self.marker, b'1')
-                return True
+
+            if self._migration_records is not None:
+                if has_primary and has_backup:
+                    location = f'{self.path} 与 {self.backup}'
+                    reason = '旧文件来源冲突或无法核对，坏记录数未知'
+                with _open_private(source) as old:
+                    raw = old.read()
+                if has_primary and has_backup:
+                    with _open_private(self.path) as primary:
+                        if primary.read() != raw:
+                            raise ValueError('conflicting migration sources')
+                location = str(source)
+                reason = '旧文件无法整份读取，坏记录数未知'
+                data = json.loads(raw.decode('utf-8'))
+                records = data.get('sessions') if isinstance(data, dict) and data.get('version') == 1 else None
+                if not isinstance(records, dict):
+                    raise ValueError('invalid legacy file')
+                seen, bad = set(), 0
+                for sid, record in records.items():
+                    if not _valid(sid, record) or _key(record['token']) in seen:
+                        bad += 1
+                    else:
+                        seen.add(_key(record['token']))
+                if bad:
+                    reason = f'{bad} 条坏记录'
+                    raise ValueError('invalid legacy records')
+                self._migration_records = records
+
+            reason = '写入或同步失败，0 条坏记录'
             self._prepare()
-            pending, last, counts, metadata = False, {}, [], []
-            for source in sources:
-                local_last, count = {}, [0]
-                def remember(sid, record):
-                    if isinstance(sid, str):
-                        local_last[sid] = count[0]
-                    count[0] += 1
-                version, seen, complete = _legacy(source, remember)
-                if ((version is not None and (type(version) is not int or version != 1))
-                        or not seen or (complete and version is None)):
-                    _warn()
-                    pending = True
-                    metadata.append(None)
-                    counts.append(count[0])
-                    continue
-                if not complete:
-                    _warn()
-                    pending = True
-                metadata.append((version, seen, complete))
-                counts.append(count[0])
-                last.update({sid: (len(metadata) - 1, index) for sid, index in local_last.items()})
-            for source_index, source in enumerate(sources):
-                if metadata[source_index] is None:
-                    continue
-                position = [0]
-                def recover(sid, record):
-                    nonlocal pending
-                    index = position[0]
-                    position[0] += 1
-                    if not isinstance(sid, str):
-                        return
-                    if last.get(sid) != (source_index, index):
-                        # An interrupted older migration may have published an earlier duplicate.
-                        # Revoke its index before publishing the winner, even if the winner is bad.
-                        if _valid(sid, record):
-                            digest = _key(record['token'])
-                            if self._pointer(sid) == digest:
-                                (self.sessions / _key(sid)).unlink(missing_ok=True)
-                                _sync_dir(self.sessions)
-                                (self.records / digest).unlink(missing_ok=True)
-                                _sync_dir(self.records)
-                        return
-                    if not _valid(sid, record) or not self._put(sid, record):
-                        _warn()
-                        pending = True
-                if _legacy(source, recover) != metadata[source_index] or position[0] != counts[source_index]:
-                    raise ValueError('identity migration source changed')
-            if pending:
-                return False
+            self._clean_temporary()
+            if self._migration_records is not None:
+                if not has_backup:
+                    os.replace(self.path, self.backup)
+                    location = str(self.backup)
+                _sync_dir(self.path.parent)
+                for sid, record in self._migration_records.items():
+                    if not self._put(sid, record, migrating=True):
+                        raise ValueError('could not publish legacy identity')
+                # Remove only unverified leftovers, after the winning indices are in place.
+                for shard in self.records.iterdir():
+                    if _DIGEST.fullmatch(shard.name):
+                        record = self._record(shard.name)
+                        if record and not self._verified(record):
+                            self._discard_record(record['identity']['session_id'], shard.name)
+                _sync_dir(self.sessions)
+                _sync_dir(self.records)
             _atomic_write(self.marker, b'1')
+            self._migration_records = None
             return True
-        except (OSError, ValueError, UnicodeError):
-            # Leave the backup and any completed records for a retry on the next start.
-            _warn()
+        except (OSError, ValueError, RecursionError):
+            LOG.warning('会话身份待迁移（%s）：%s。见 core/identity/README.md「迁移停在待迁移时怎么办」',
+                        reason, location)
             return False
 
     def issue(self, session_id, bot_id, role):
@@ -482,7 +322,7 @@ class SessionIdentities:
             digest = self._pointer(session_id)
             if digest is not None:
                 record = self._record(digest)
-                if record and record['identity']['session_id'] == session_id:
+                if record and record['identity']['session_id'] == session_id and self._verified(record):
                     _sync_dir(self.records)
                     _sync_dir(self.sessions)
                     return record['token']
@@ -492,6 +332,9 @@ class SessionIdentities:
             token = secrets.token_urlsafe(32)
             record = {'token': token, 'identity': {'principal': 'session:' + session_id, 'role': role,
                                                     'session_id': session_id, 'bot_id': bot_id}}
+            if self._migration_records is not None:
+                # Keep identities newly issued during recovery distinguishable on the next restart.
+                record['issued'] = True
             if not self._put(session_id, record):
                 raise ValueError('unreadable session identity')
             return token
@@ -510,7 +353,9 @@ class SessionIdentities:
             record = self._record(digest) if digest else None
             if digest and not record:
                 _warn()
-            return record['token'] if record and record['identity']['session_id'] == session_id else None
+            if record and record['identity']['session_id'] == session_id and self._verified(record):
+                return record['token']
+            return None
 
     def authenticate(self, token):
         if not isinstance(token, str) or not token:
@@ -524,7 +369,7 @@ class SessionIdentities:
                 identity = self._identities.get(digest)
             else:
                 record = self._record(digest)
-                identity = record['identity'] if record else None
+                identity = record['identity'] if record and self._verified(record) else None
                 if identity and self._pointer(identity['session_id']) != digest:
                     _warn()
                     identity = None
@@ -565,8 +410,11 @@ class SessionIdentities:
             record = self._record(digest)
             if not record or record['identity']['session_id'] != sid:
                 return
-            if self._pointer(sid) == digest:
-                (self.sessions / _key(sid)).unlink(missing_ok=True)
-                _sync_dir(self.sessions)
-            (self.records / digest).unlink(missing_ok=True)
-            _sync_dir(self.records)
+            self._discard_record(sid, digest)
+
+    def _discard_record(self, sid, digest):
+        if self._pointer(sid) == digest:
+            (self.sessions / _key(sid)).unlink(missing_ok=True)
+            _sync_dir(self.sessions)
+        (self.records / digest).unlink(missing_ok=True)
+        _sync_dir(self.records)
