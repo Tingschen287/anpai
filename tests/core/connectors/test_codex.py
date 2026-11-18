@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 
@@ -16,7 +17,7 @@ def fake_main():
         Path("fake-error.txt").write_text(repr(exc), encoding="utf-8")
         raise
     mode = request.get("mode", "basic")
-    native = args[-2] if "resume" in args and args[-1] == "-" else "synthetic-native"
+    native = args[-2] if "resume" in args and args[-1] == "-" else request.get("native", "synthetic-native")
     with open("fake-calls.jsonl", "a", encoding="utf-8") as log:
         log.write(json.dumps(dict(args=args, session=os.environ.get("ANPAI_SESSION"),
                                   env={k: v for k, v in os.environ.items()
@@ -39,6 +40,14 @@ def fake_main():
         emit(body)
 
     def cancel(signum, frame):
+        if mode == "no_receipt":
+            return  # A CLI that ignores SIGINT cannot be confirmed stopped.
+        if mode in ("real_command", "real_delayed"):
+            if mode == "real_delayed":
+                time.sleep(.6)
+            emit(dict(type="item.started", item=dict(id="cmd", type="command_execution",
+                                                     command="sleep", status="in_progress")))
+            sys.exit(1)  # Observed Codex: no turn.failed or turn.completed.
         text("item_late", "回执前🙂")
         if mode == "cancel_success":
             finish()
@@ -66,6 +75,16 @@ def fake_main():
         os.write(2, b"synthetic-private-diagnostic" * 1000)
     if mode not in ("snapshot", "blocks"):
         text("item_ready", "就绪")
+    if mode in ("real_command", "real_delayed", "natural_child"):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+        Path(request.get("tag", "child") + ".pid").write_text(str(child.pid))
+        if mode == "natural_child":
+            finish()
+            sys.exit(0)
+        while True:
+            time.sleep(.05)
     if mode in ("cancel", "cancel_success", "no_receipt", "stall"):
         while True:
             time.sleep(.05)
@@ -132,7 +151,10 @@ class LeaseStatus:
                     lease_id == self.handle and generation == self.generation and principal == "owner")
 
 
-class CodexTests(unittest.TestCase):
+from interrupt_checks import InterruptChecks
+
+
+class CodexTests(InterruptChecks, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -310,14 +332,14 @@ class CodexTests(unittest.TestCase):
         _, nxt = self.output(self.send())
         self.assertNotIn("回执", "".join(e["chunk"] for e in nxt))
 
-    def test_08_success_result_is_not_cancel_receipt(self):
+    def test_08_success_result_uses_stop_evidence_not_cancel_receipt(self):
         turn = self.send(mode="cancel_success")
         self.ready(turn)
         self.cli.interrupt(self.session, **self.lease())
         self.output(turn)
-        self.assertEqual(turn.state, "unknown")
-        with self.assertRaises(ConnectorError):
-            self.send()
+        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
 
     def test_08_no_cancel_receipt_is_unknown(self):
         turn = self.send(mode="no_receipt")

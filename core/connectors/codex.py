@@ -1,5 +1,6 @@
 """Codex exec adapter; no authentication or ~/.codex configuration access."""
 from core.connectors.claude import ConnectorError, LeaseGate, Session, Turn
+from ._process import ProcessLifecycle
 import errno
 import json
 import os
@@ -26,7 +27,7 @@ BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-ho
           "--approve-for-me", "--full-auto", "--yolo")
 
 
-class CodexConnector:
+class CodexConnector(ProcessLifecycle):
     external_isolation = 'none'
     """One `codex exec --json` process per turn. The service owns leases and the ledger.
 
@@ -111,6 +112,10 @@ class CodexConnector:
                 turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE, start_new_session=True)
+                try:
+                    turn.root_identity = self._process_info(turn.process.pid)
+                except Exception:
+                    turn.root_identity = None
             except OSError:
                 self._unknown(turn, "spawn_failed")
                 turn.stopped = True
@@ -126,15 +131,7 @@ class CodexConnector:
             turn = session.turn
             if not turn or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
-            if turn.cancel_at is None:
-                try:
-                    self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
-                except ProcessLookupError:
-                    raise ConnectorError("CONFLICT") from None
-                except OSError:
-                    raise ConnectorError("SIGNAL_FAILED") from None
-                turn.cancel_at = time.monotonic()
-                turn.state = "cancel_pending"
+            self._interrupt_process(turn, (lease_id, generation, principal))
             return turn
 
     def resume(self, previous, session_id, *, lease_id, generation, principal,
@@ -170,9 +167,10 @@ class CodexConnector:
         turn.events.put(dict(type=event_type, data=data))
 
     def _unknown(self, turn, reason):
-        if turn.state != "unknown":
+        if not turn.unknown_reported:
             self._emit(turn, "error", dict(code=reason, state="unknown"))
-            turn.state = turn.session.state = "unknown"
+            turn.unknown_reported = True
+        turn.state = turn.session.state = "unknown"
 
     def _native(self, turn, native):
         if not isinstance(native, str) or not native:
@@ -278,13 +276,17 @@ class CodexConnector:
         state = ("interrupted" if failed else "unknown") if turn.cancel_at else (
             "failed" if failed else "succeeded")
         if turn.result_seen or turn.state == "unknown":
-            state = turn.state
+            state = (turn.result_state if turn.cancel_at is None and turn.result_state
+                     else turn.state)
         payload = dict(state=state, permission_denials=list(seen["denials"]))
         if message:
             payload["message"] = message
         self._emit(turn, "done" if state == "succeeded" else "error", payload)
         if not turn.result_seen and turn.state != "unknown":
-            turn.state = state
+            if turn.cancel_at is None:
+                turn.result_state = state
+            else:
+                turn.state = state
         turn.result_seen = True
 
     def _map(self, turn, raw, seen):
@@ -319,34 +321,25 @@ class CodexConnector:
         elif kind not in ("thread.started", "turn.started", None):
             return
 
-    @staticmethod
-    def _kill(turn):
-        try:
-            os.killpg(turn.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-
-    @staticmethod
-    def _stopped(turn):
-        try:
-            os.killpg(turn.process.pid, 0)
-        except OSError as error:
-            return error.errno == errno.ESRCH
-        return False
-
     def _run(self, turn, prompt):
         proc, pending, seen = turn.process, bytearray(), {"text": {}, "tools": set(), "denials": []}
         started, failure = time.monotonic(), None
+        cleaned, cleanup_time = False, 0.0
+        next_sample, detached = started + 1.0, set()
         try:
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     os.set_blocking(stream.fileno(), False)
                     selector.register(stream, selectors.EVENT_WRITE if stream is proc.stdin else selectors.EVENT_READ)
                 sent = 0
-                while selector.get_map() or proc.poll() is None:
+                while selector.get_map() or self._poll(turn) is None:
+                    finished, cleaned, cleanup_time, next_sample = self._advance_lifecycle(
+                        turn, selector, cleaned, cleanup_time, next_sample, detached)
+                    if finished:
+                        break
                     now = time.monotonic()
                     if now - started > self.turn_timeout or (
-                            turn.cancel_at is not None and now - turn.cancel_at > self.cancel_timeout):
+                            turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout):
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
                     for key, _ in selector.select(.05):
@@ -383,25 +376,8 @@ class CodexConnector:
                         self._map(turn, json.loads(pending), seen)
         except ConnectorError as error:
             failure = error.code
-        except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError):
+        except Exception:
             failure = "invalid_stream"
         finally:
-            self._kill(turn)
-            proc.wait()
-            for stream in (proc.stdin, proc.stdout, proc.stderr):
-                stream.close()
-            with self.gate.lock:
-                turn.stopped = self._stopped(turn)
-                # A failure receipt can explain a normal nonzero exit. Signals
-                # and nonzero exits after success leave the execution unknown.
-                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
-                                    turn.state == "failed")
-                abnormal_exit = proc.returncode != 0 and not reported_failure
-                if failure or abnormal_exit or not turn.result_seen or not turn.stopped:
-                    self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_result"))
-                elif turn.state == "unknown":
-                    turn.session.state = "unknown"
-                else:
-                    turn.session.state = "idle"
-                turn.drained.set()
-                turn.events.put(None)
+            self._finish_lifecycle(turn, (proc.stdin, proc.stdout, proc.stderr),
+                                   failure, cleaned, detached)

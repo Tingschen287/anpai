@@ -1,0 +1,190 @@
+"""Shared interruption regressions for Codex and Grok's real-CLI event shapes."""
+from dataclasses import replace
+import errno
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+from unittest.mock import patch
+
+from core.connectors import ConnectorError
+from core.connectors._process import _process_key
+from core.connectors.codex import CodexConnector
+
+
+class InterruptChecks:
+    def child_identity(self, tag):
+        marker = Path(self.tmp.name, tag + '.pid')
+        deadline = time.monotonic() + 4
+        while not marker.exists() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(marker.exists(), tag)
+        pid = int(marker.read_text())
+        identity = _process_key(self.cli._process_info(pid))
+
+        def clean():
+            try:
+                if _process_key(self.cli._process_info(pid)) == identity:
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        self.addCleanup(clean)
+        return identity
+
+    def alive(self, identity):
+        pid = identity[0]
+        try:
+            current = self.cli._process_info(pid)
+            entry = self.cli._process_table().get(pid)
+            return _process_key(current) == identity and entry is not None and not entry[3].startswith('Z')
+        except OSError:
+            return False
+
+    def assert_stopped(self, identity):
+        deadline = time.monotonic() + 3
+        while self.alive(identity) and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertFalse(self.alive(identity))
+
+    def test_real_cli_exit_without_receipt_stops_descendants_and_allows_next_turn(self):
+        turn = self.send(mode='real_command', tag='real')
+        self.ready(turn)
+        child = self.child_identity('real')
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.process.returncode, 1 if isinstance(self.cli, CodexConnector) else 130)
+        self.assertEqual((turn.state, self.session.state), ('interrupted', 'idle'))
+        self.assertEqual(turn.stop_kind, 'execution_stopped')
+        self.assertTrue(turn.stopped and turn.drained.is_set())
+        self.assertIn(child[0], turn.cancel_processes)
+        self.assert_stopped(child)
+        native = self.session.native_id
+        nxt = self.send()
+        self.output(nxt)
+        self.assertEqual(nxt.state, 'succeeded')
+        self.assertEqual(self.session.native_id, native)
+        if not isinstance(self.cli, CodexConnector):
+            self.assertIn('--resume', self.calls()[-1]['args'])
+
+    def test_natural_success_does_not_cleanup_live_descendant(self):
+        with patch.object(self.cli, '_cleanup_descendants', wraps=self.cli._cleanup_descendants) as cleanup, \
+             patch.object(self.cli, '_kill', wraps=self.cli._kill) as kill:
+            turn = self.send(mode='natural_child', tag='natural')
+            self.output(turn)
+        child = self.child_identity('natural')
+        self.assertEqual(turn.state, 'succeeded')
+        self.assertTrue(self.alive(child))
+        cleanup.assert_not_called()
+        kill.assert_not_called()
+
+    def test_root_pid_reuse_refuses_all_signals_and_keeps_running(self):
+        turn = self.send(mode='real_command', tag='reuse')
+        self.ready(turn)
+        self.child_identity('reuse')
+        anchor = turn.root_identity
+        self.assertIsNotNone(anchor)
+        try:
+            turn.root_identity = replace(anchor, started=(*anchor.started, 1))
+            with patch('os.kill') as kill, patch('os.killpg') as killpg:
+                with self.assertRaises(ConnectorError):
+                    self.cli.interrupt(self.session, **self.lease())
+                self.cli._kill(turn)
+                kill.assert_not_called()
+                killpg.assert_not_called()
+                self.assertEqual(turn.state, 'running')
+                self.assertIsNone(turn.cancel_at)
+        finally:
+            turn.root_identity = anchor
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, 'interrupted')
+
+    def test_identity_read_error_before_signal_keeps_running(self):
+        turn = self.send(mode='real_command', tag='read-before')
+        self.ready(turn)
+        self.child_identity('read-before')
+        with patch.object(self.cli, '_process_info', side_effect=OSError(errno.EIO, 'synthetic')), \
+             patch('os.killpg') as killpg:
+            with self.assertRaises(ConnectorError):
+                self.cli.interrupt(self.session, **self.lease())
+            killpg.assert_not_called()
+            self.assertEqual(turn.state, 'running')
+            self.assertIsNone(turn.cancel_at)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual(turn.state, 'interrupted')
+
+    def test_identity_read_error_after_signal_drains_unknown(self):
+        turn = self.send(mode='real_delayed', tag='read-after')
+        self.ready(turn)
+        child = self.child_identity('read-after')
+        self.cli.interrupt(self.session, **self.lease())
+        with patch.object(self.cli, '_process_info', side_effect=OSError(errno.EIO, 'synthetic')):
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertTrue(turn.drained.is_set())
+        self.assertFalse(turn.stopped)
+        self.assertTrue(self.alive(child))
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_cleanup_exception_drains_unknown_and_blocks_next_write(self):
+        turn = self.send(mode='real_delayed', tag='exception')
+        self.ready(turn)
+        self.child_identity('exception')
+        with patch.object(self.cli, '_cleanup_descendants', side_effect=RuntimeError('synthetic')):
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertTrue(turn.drained.is_set())
+        self.assertFalse(turn.stopped)
+        with self.assertRaises(ConnectorError):
+            self.send()
+
+    def test_terminal_exception_still_drains_as_unknown(self):
+        with patch.object(self.cli, '_settle_lifecycle', side_effect=RuntimeError('synthetic')), \
+             patch.object(self.cli, '_unknown', side_effect=RuntimeError('synthetic')):
+            turn = self.send()
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertTrue(turn.drained.is_set())
+        self.assertFalse(turn.stopped)
+
+    def test_interrupt_does_not_touch_other_turns_bots_or_unrelated_process(self):
+        # Distinct resources share the same service gate, just as separate bots do.
+        def status(sid, **_):
+            return dict(resource_id=sid, can_write=True)
+        gate = type(self.gate)(status)
+        clients, turns, children = [], [], []
+        outside = subprocess.Popen(['/bin/sleep', '60'], start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (outside.terminate(), outside.wait(timeout=3)) if outside.poll() is None else None)
+        for tag in ('target', 'other-turn', 'other-bot'):
+            kwargs = dict(command=self.cli.command, model=self.cli.model, turn_timeout=8, cancel_timeout=1)
+            if isinstance(self.cli, CodexConnector):
+                kwargs['effort'] = 'low'
+            cli = type(self.cli)(gate, **kwargs)
+            session = cli.start(tag, self.tmp.name, **self.lease())
+            if isinstance(cli, CodexConnector):
+                session.env['ANPAI_CODEX_FAKE'] = '1'
+            turn = cli.send(session, tag, json.dumps(dict(mode='real_command', tag=tag, native=tag)), **self.lease())
+            clients.append((cli, session))
+            turns.append(turn)
+            children.append(self.child_identity(tag))
+            self.addCleanup(lambda cli=cli, turn=turn: cli._kill(turn) if not turn.drained.is_set() else None)
+        clients[0][0].interrupt(clients[0][1], **self.lease())
+        turns[0].wait(8)
+        self.assertEqual(turns[0].state, 'interrupted')
+        self.assert_stopped(children[0])
+        self.assertIsNone(outside.poll())
+        for turn, child in zip(turns[1:], children[1:]):
+            self.assertEqual(turn.state, 'running')
+            self.assertTrue(self.alive(child))
+        for (cli, session), turn, child in zip(clients[1:], turns[1:], children[1:]):
+            cli.interrupt(session, **self.lease())
+            turn.wait(8)
+            self.assertEqual(turn.state, 'interrupted')
+            self.assert_stopped(child)

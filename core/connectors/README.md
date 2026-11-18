@@ -149,7 +149,7 @@ sandbox 声明 unknown：不传 `-s`，也不传任何跳过确认的参数
 | `command_execution`、`file_change`、`mcp_tool_call`、`web_search`、`collab_tool_call`、`todo_list` | tool_call，完成时再 tool_result；`declined` 记入终态 permission_denials |
 | `turn.completed` | usage，然后 done / succeeded |
 | `turn.failed` | usage（没有则为 null），然后 error / failed |
-| 取消之后的 `turn.completed` | 不是取消回执，结论 unknown |
+| 取消之后的 `turn.completed` | 不是取消回执；等待停稳证据 |
 | 取消之后的 `turn.failed` | interrupted 回执 |
 
 用量按计费口径，事件里只有本轮四个契约字段：
@@ -160,9 +160,11 @@ sandbox 声明 unknown：不传 `-s`，也不传任何跳过确认的参数
 - CLI 给的是这条线程的累计快照。同一进程里按 native id 减上一笔，事件报本轮增量。
   进程重启后没有基线，下一笔按全量报，宁高勿低。
 
-SIGINT 打到独立进程组，先标 cancel_pending。取消请求之后的事件 `late=true`，仍归这一轮。
-没有 `turn.completed` / `turn.failed`、协议损坏、启动失败、超时强杀，都是 unknown。
-收到终态也要等进程组消失。原 unknown 会话不因 `resume` 改判；`resume` 不调用 CLI。
+SIGINT 打到独立进程组后标 cancel_pending。取消请求之后的事件 `late=true`，仍归这一轮。
+已送出打断且根进程在收尾前已退出时，按上文 Claude 的身份复核和后代收尾确认停稳；
+全部确认结束记 interrupted，即使 CLI 未给取消回执或以非零码退出。无法确认则 unknown。
+打断未送出仍保持 running。自然结束不收尾后代；无人打断时协议损坏、缺终态或异常退出仍为 unknown。
+原 unknown 会话不因 `resume` 改判；`resume` 不调用 CLI。
 
 ```sh
 python3.12 -m unittest discover -s tests/core/connectors -v
@@ -174,3 +176,13 @@ ANPAI_REAL_CODEX=1 python3.12 -m unittest discover -s tests/core/connectors -v
 覆盖 M2 测试点 11（用量口径）和 18（Codex 事件与续接；真机两次调用默认不跑），
 以及连接器侧与 M1 03、08、09、10、11、20 相同的流、回执、unknown、续接和租约。
 不代替服务接线后的整单验收。
+
+## Grok CLI 连接器
+
+`GrokConnector` 使用同一套进程身份、每秒后代采样、私有系统会话兜底和停止确认代码。
+每次信号前复核身份；只有打断已送出、CLI 自行退出且可观察到的后代全部停止，才记 interrupted。
+异常、超时或无法确认时收束为 unknown；打断未送出保持 running，自然结束不清理后代。
+相同的采样盲区和多轮扫描开销见上文 Claude 的已知局限。
+
+首轮由连接器选定原生会话 ID 并传给 CLI。Grok 出现模型或工具事件后，即使被打断时没有
+`end` 回执，该 ID 仍用于下一轮 `--resume`；不修改 CLI 全局配置。

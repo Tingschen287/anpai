@@ -16,6 +16,7 @@ FAKE = r'''import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import time
 
@@ -67,6 +68,13 @@ def end(stop="end_turn", sid=native, usage=DEFAULT_USAGE):
     emit(record)
 
 def cancel(signum, frame):
+    if mode == "no_receipt":
+        return  # A CLI that ignores SIGINT cannot be confirmed stopped.
+    if mode in ("real_command", "real_delayed"):
+        if mode == "real_delayed":
+            time.sleep(.6)
+        text("late")
+        sys.exit(130)  # Observed Grok: no end.cancelled.
     text("回执前🙂")
     if mode == "cancel_success":
         end("end_turn")
@@ -102,6 +110,17 @@ if mode == "no_usage":
 if mode == "stderr":
     os.write(2, b"synthetic-private-diagnostic" * 10000)
 text("就绪")
+if mode in ("real_command", "real_delayed", "natural_child"):
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+    Path(prompt.get("tag", "child") + ".pid").write_text(str(child.pid))
+    if mode == "natural_child":
+        end()
+        sys.exit(0)
+    emit(dict(type="tool_call", toolCallId="cmd", toolName="bash", status="in_progress"))
+    while True:
+        time.sleep(.05)
 if mode in ("cancel", "cancel_success", "cancel_error", "no_receipt", "stall"):
     while True:
         time.sleep(.05)
@@ -137,7 +156,10 @@ class LeaseStatus:
                     lease_id == self.handle and generation == self.generation and principal == "owner")
 
 
-class GrokTests(unittest.TestCase):
+from interrupt_checks import InterruptChecks
+
+
+class GrokTests(InterruptChecks, unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -187,7 +209,7 @@ class GrokTests(unittest.TestCase):
         turn = self.send()
         events, outputs = self.output(turn)
         self.assertEqual(turn.state, "succeeded")
-        self.assertEqual(self.session.native_id, "synthetic-native")
+        self.assertEqual(str(uuid.UUID(self.session.native_id)), self.session.native_id)
         self.assertEqual("".join(o["chunk"] for o in outputs), "就绪中文\n第二行🙂")
         offset = 0
         for out in outputs:
@@ -242,12 +264,13 @@ class GrokTests(unittest.TestCase):
         self.assertTrue(all(c["args"][c["args"].index("--reasoning-effort") + 1] == "high"
                             for c in calls))
 
-    def test_03_second_turn_learns_cli_chosen_native_id(self):
+    def test_03_first_turn_names_native_id_then_resumes(self):
         self.output(self.send(remember="cli-native"))
-        self.assertEqual(self.session.native_id, "synthetic-native")
+        native = self.session.native_id
+        self.assertEqual(str(uuid.UUID(native)), native)
         self.output(self.send(recall=True))
         self.assertIn("--resume", self.calls()[1]["args"])
-        self.assertIn("synthetic-native", self.calls()[1]["args"])
+        self.assertIn(native, self.calls()[1]["args"])
 
     def test_08_interrupt_receipt_late_events_and_next_write_blocked(self):
         turn = self.send(mode="cancel")
@@ -266,14 +289,14 @@ class GrokTests(unittest.TestCase):
         _, next_output = self.output(self.send())
         self.assertNotIn("回执", "".join(e["chunk"] for e in next_output))
 
-    def test_08_success_end_is_not_cancel_receipt(self):
+    def test_08_success_end_uses_stop_evidence_not_cancel_receipt(self):
         turn = self.send(mode="cancel_success")
         self.ready(turn)
         self.cli.interrupt(self.session, **self.lease())
         self.output(turn)
-        self.assertEqual(turn.state, "unknown")
-        with self.assertRaises(ConnectorError):
-            self.send()
+        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
 
     def test_sigkill_after_success_receipt_is_unknown(self):
         self._abnormal_after_success_receipt("receipt_kill", -9)

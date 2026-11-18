@@ -454,6 +454,58 @@ class LeaseWriteTests(unittest.TestCase):
                 self.assertIn('LEASE_REVOKED', errors)
                 self.assertFalse(Path(tmp, 'delivered').exists())
 
+    def test_grok_partial_fifo_waits_for_unconfirmed_process_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            valid, chunks = [True], [0]
+            def status(_sid, **_):
+                return {'resource_id': 'r', 'can_write': valid[0]}
+            gate = LeaseGate(status)
+            cli = GrokConnector(gate, command=(sys.executable, '-u', '-c', GROK_FAKE),
+                                model='test-model', turn_timeout=5)
+            lease = dict(lease_id='window', generation=1, principal='owner')
+            session = cli.start('s', tmp, **lease)
+            selected, resume, write = threading.Event(), threading.Event(), gate.write
+            prompts, create = [], cli._write_prompt
+
+            def capture(text):
+                prompt = create(text)
+                prompts.append(prompt)
+                return prompt
+
+            def partial(turn, fd, data, **kwargs):
+                if kwargs.get('check_running'):
+                    chunks[0] += 1
+                    if chunks[0] == 1:
+                        return write(turn, fd, data[:5], **kwargs)
+                    selected.set()
+                    if not resume.wait(5):
+                        raise TimeoutError('partial input boundary was not released')
+                return write(turn, fd, data, **kwargs)
+
+            with patch.object(gate, 'write', side_effect=partial), \
+                 patch.object(cli, '_write_prompt', side_effect=capture), \
+                 patch.object(cli, '_kill', side_effect=PermissionError('synthetic')):
+                turn = cli.send(session, 'turn', 'input which must remain incomplete', **lease)
+                try:
+                    self.assertTrue(selected.wait(5))
+                    with gate.lock:
+                        valid[0] = False
+                    resume.set()
+                    self.assertEqual(turn.wait(5), 'unknown')
+                    self.assertIsNone(turn.process.poll())
+                    self.assertFalse(Path(tmp, 'delivered').exists())
+                    self.assertTrue(Path(prompts[0].path).exists())
+                finally:
+                    resume.set()
+                    if turn.process.poll() is None:
+                        turn.process.kill()
+                    turn.process.wait(timeout=3)
+            deadline = time.monotonic() + 3
+            while Path(prompts[0].path).exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(Path(prompts[0].path).exists())
+            self.assertFalse(Path(tmp, 'delivered').exists())
+
     def test_signal_interrupt_rechecks_after_acceptance(self):
         for name in ('claude', 'codex', 'grok'):
             with self.subTest(connector=name), tempfile.TemporaryDirectory() as tmp:
