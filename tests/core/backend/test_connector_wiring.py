@@ -1,14 +1,16 @@
 """Availability, configuration and external-event isolation of the production registry."""
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from core.api import APIError
 from core.backend import Backend, ledger, seed
 from core.backend.events import rows
+from core.connectors._environment import child_environment
 from core.connectors.wiring import production_connectors
 
 
@@ -27,9 +29,9 @@ class ConnectorWiringTests(unittest.TestCase):
                                production_connectors(self.store, root, [str(self.bin / 'claude')]))
         self.addCleanup(self.backend.close)
 
-    def install(self, name):
+    def install(self, name, script='[ "$1" = "--version" ] && printf "fixture-version\\n"'):
         path = self.bin / name
-        path.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
+        path.write_text(f'#!/bin/sh\n{script}\n', encoding='utf-8')
         path.chmod(0o700)
 
     def call(self, op, body=None, headers=None, **params):
@@ -79,6 +81,78 @@ class ConnectorWiringTests(unittest.TestCase):
                                          'bot_version': worker['version'], 'task_revision': task['revision']}, reason)
         self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
         self.assertEqual(rows(self.store, 'SELECT id FROM session_turns'), [])
+
+    def test_resume_after_executor_change_uses_the_session_bot_version(self):
+        self.install('kimi')
+        self.backend.proofs = Mock()
+        self.backend.proofs.consume_resume.return_value = 'local'
+        definition = {**seed.DEFAULT, 'executors': [{'cli': 'acp', 'model': 'original', 'effort': 'low'}]}
+        bot = self.call('post_bots', definition)
+        sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})['id']
+        native = 'acp-native-fixture'
+        self.store.bind_native_session(sid, native)
+        self.store.transition_session(sid, 'ended')
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
+        request = {key: lease[key] for key in ('lease_id', 'generation')}
+        request.update(confirm=True, proof='p' * 32)
+        self.call('put_bots_id', {**definition, 'executors': [
+            {'cli': 'grok', 'model': 'replacement', 'effort': 'default'}]},
+            id=bot['id'], headers={'If-Match': '"1"'})
+
+        (self.bin / 'kimi').unlink()
+        self.assert_conflict('post_session_resume', request, 'kimi CLI executable not found or not executable', id=sid)
+        request['proof'] = 'q' * 32
+        self.install('kimi')
+        status, resumed = self.backend.handle('post_session_resume', {'id': sid}, {}, request,
+                                              {'Idempotency-Key': uuid.uuid4().hex})
+        self.assertEqual(status, 201)
+        self.assertEqual((resumed['cli'], resumed['bot_version'], resumed['cli_session_id']), ('acp', 1, native))
+        prepared = self.backend.connectors['acp'].sessions[resumed['id']]
+        self.assertEqual((prepared.native_id, prepared.model, prepared.fresh), (native, 'original', False))
+        self.assertEqual(self.store.lease_status(resumed['id'])['resource_id'],
+                         self.store.lease_status(sid)['resource_id'])
+        new = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})
+        self.assertEqual((new['cli'], new['bot_version']), ('grok', 2))
+        self.assertEqual(self.backend.connectors['grok'].sessions[new['id']].model, 'replacement')
+
+    def test_broken_executable_and_probe_cache(self):
+        self.install('grok', 'exit 99')
+        reason = 'grok CLI --version exited with status 99'
+        driver = self.backend.connectors['grok']
+        with patch.object(driver.probe, '_probe', wraps=driver.probe._probe) as probe:
+            self.assertEqual(driver.unavailable_reason(), reason)
+            self.assertEqual(driver.unavailable_reason(), reason)
+            probe.assert_called_once()
+        item = next(c for c in self.call('get_connectors')['items'] if c['id'] == 'grok')
+        self.assertEqual(item['unavailable_reason'], reason)
+        self.install('grok', 'exit 0')
+        self.assertEqual(driver.unavailable_reason(), 'grok CLI --version produced no version output')
+        self.install('grok')
+        self.assertIsNone(driver.unavailable_reason())
+
+    def test_version_probe_times_out_with_an_explicit_reason(self):
+        driver = self.backend.connectors['grok']
+        with patch('core.connectors.service.subprocess.run',
+                   side_effect=subprocess.TimeoutExpired(['grok'], 2)) as run:
+            self.assertEqual(driver.unavailable_reason(), 'grok CLI --version timed out')
+        self.assertEqual(run.call_args.args[0][-1], '--version')
+        self.assertEqual(run.call_args.kwargs['timeout'], 2)
+        self.assertNotIn('ANPAI_SESSION', run.call_args.kwargs['env'])
+
+    def test_native_child_environment_only_accepts_fixed_names(self):
+        for cli, home in [('acp', 'KIMI_CODE_HOME'), ('codex', 'CODEX_HOME'), ('grok', 'GROK_HOME')]:
+            with self.subTest(cli=cli):
+                parent = {home: '/config', 'HTTPS_PROXY': 'proxy', 'https_proxy': 'proxy',
+                          'SSL_CERT_FILE': '/cert', 'LC_CTYPE': 'C', 'FAKE': 'no', 'SAMPLE_KEY': 'no',
+                          'SAMPLE_TOKEN': 'no', 'SAMPLE_SECRET': 'no', 'SAMPLE_PASSWORD': 'no',
+                          'LC_SECRET': 'no', 'ANPAI_SESSION': 'wrong-session'}
+                callback = {'ANPAI_SESSION': 'test-session', 'ANPAI_TOKEN_FILE': '/fixture/token',
+                            'ANPAI_BASE_URL': 'http://127.0.0.1:8080', 'ANPAI_PYTHON': '/bin/python',
+                            'PATH': '/fixture/bin'}
+                with patch.dict(os.environ, parent, clear=True):
+                    env = child_environment(cli, {**callback, 'SAMPLE_TOKEN': 'no', 'HOME': '/ignored'})
+                self.assertEqual(env, {**callback, **{k: parent[k] for k in
+                                 (home, 'HTTPS_PROXY', 'https_proxy', 'SSL_CERT_FILE', 'LC_CTYPE')}})
 
     def test_grok_effort_cannot_supply_cli_flags(self):
         definition = {**seed.DEFAULT,

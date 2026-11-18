@@ -281,7 +281,7 @@ class SchemaTests(unittest.TestCase):
         validate({'$ref':'#/components/schemas/Action'}, local)
         with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/ActionInput'}, {'target':{'kind':'core','plugin_id':'forged'},'action':'init','arguments':{}})
         connectors = next(f for f in FIXTURES if f['path']=='/v1/connectors')['response']['items']
-        claude, kimi = [x['capabilities'] for x in connectors]
+        claude, kimi = [x['capabilities'] for x in connectors[:2]]
         self.assertFalse(claude['native_resume_exclusive'])
         self.assertTrue(kimi['native_resume_exclusive'])
         self.assertFalse(kimi['plan_mode_read_only'])
@@ -292,6 +292,17 @@ class SchemaTests(unittest.TestCase):
         usage = {'input_tokens':None,'output_tokens':None,'context_used':161,'context_size':1048576}
         validate({'$ref':'#/components/schemas/Usage'}, usage)
         with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Usage'}, dict(usage,input_tokens=-1))
+
+    def test_connector_availability_reason_is_an_optional_string(self):
+        fixture = next(f for f in FIXTURES if f['path'] == '/v1/connectors')
+        schema = API['paths']['/v1/connectors']['get']['responses']['200']['content']['application/json']['schema']
+        validate(schema, fixture['response'])
+        present = [item for item in fixture['response']['items'] if 'unavailable_reason' in item]
+        self.assertEqual(len(present), 1)
+        self.assertTrue(any('unavailable_reason' not in item for item in fixture['response']['items']))
+        for invalid in (None, 1):
+            with self.assertRaises(ValidationError):
+                validate(schema, {'items': [{**present[0], 'unavailable_reason': invalid}]})
 
     def test_resume_requires_bound_human_proof(self):
         request = {'lease_id':'lease-1','generation':1,'confirm':True,'proof':'x'*32}

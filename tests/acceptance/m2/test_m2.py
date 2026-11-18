@@ -744,11 +744,9 @@ class M2Acceptance(Case):
 
     def test_18_real_connectors_actually_run(self):
         from connector_service import run_connectors
-        run_connectors(self, [])
-        enabled = [name for name, on in REAL.items() if on]
-        if not enabled:
-            self.skipTest('正常服务 fake ACP/Codex/Grok 均已执行。真 CLI 默认关闭。')
-        run_connectors(self, enabled)
+        run_connectors(self)
+        self.real_connectors = {}
+        run_connectors(self, {name for name, on in REAL.items() if on})
 
     def test_19_owner_creates_bots_in_the_app(self):
         self.fail('19 必须在 setUp 里跳到 owner 试用')

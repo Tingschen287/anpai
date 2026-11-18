@@ -300,6 +300,8 @@ class GateTests(Base):
         self.assertNotIn('test_mode', status)
         self.assertEqual([c['id'] for c in status['connectors']], ['acp', 'claude-code', 'codex', 'grok'])
         listing = self.req('GET', '/v1/connectors')
+        schema = API['paths']['/v1/connectors']['get']['responses']['200']['content']['application/json']['schema']
+        strict(listing, schema)
         claude = next(item for item in listing['items'] if item['id'] == 'claude-code')
         self.assertEqual(claude['unavailable_reason'], 'claude CLI executable not found or not executable')
         self.assertFalse(self.service.state.exists())

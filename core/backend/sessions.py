@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from core.api.events import APIError
 from core.store import TerminalLeaseUnconfirmed
 
+from . import seed
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
 from .redact import redact, split_stream
@@ -622,6 +623,32 @@ def interrupt(backend, params, query, body, headers):
     return status, result
 
 
+def _resume_executor(store, session, current):
+    version = session['bot_version']
+    if current['version'] == version:
+        definition = current['definition']
+    else:
+        # The ledger's bot_versions table keeps hashes. Bot write receipts keep definitions.
+        bot_id = session['bot_id']
+        receipts = rows(store, "SELECT response FROM idempotency WHERE "
+                        "((method='POST' AND path='/v1/bots') OR (method='PUT' AND path=?)) "
+                        "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
+                        f'/v1/bots/{bot_id}', bot_id, version)
+        if receipts:
+            definition = json.loads(receipts[0]['response'])
+        else:
+            # The default supervisor was seeded directly, without an HTTP write receipt.
+            seeded = json.dumps(seed.DEFAULT, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+            digest = hashlib.sha256(seeded.encode('utf-8')).hexdigest()
+            if version != 1 or store.get_bot(bot_id, version)['content_hash'] != digest:
+                raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
+            definition = seed.DEFAULT
+    for executor in definition['executors']:
+        if executor['cli'] == session['cli']:
+            return executor
+    raise APIError(409, 'CONFLICT', 'Original bot version has no matching executor')
+
+
 def resume(backend, params, query, body, headers):
     """Explicit owner resume: a new Session on the same native resource; old records stay."""
     validate('ResumeInput', body)
@@ -644,20 +671,20 @@ def resume(backend, params, query, body, headers):
         for t in turns:
             if not t['resolved']:
                 store.resolve_unknown_turn(t['id'], owner)
-        executors = store.get_bot(old['bot_id'])['definition']['executors']
-        executor = next((e for e in executors if e['cli'] == old['cli']), {'cli': old['cli']})
-        sid = uuid.uuid4().hex
         driver = connector(backend, old['cli'])
         reason = connector_unavailable(driver, old['cli'])
         if reason:
             raise APIError(409, 'CONFLICT', reason)
+        bot = store.get_bot(old['bot_id'])
+        executor = _resume_executor(store, old, bot)
+        sid = uuid.uuid4().hex
         try:
             driver.resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
         except ConnectorError as exc:
             raise APIError(409, 'CONFLICT', str(exc)) from None
         store.create_session(sid, old['bot_id'], old['cli'], 'human', old['workdir'],
                              bot_version=old['bot_version'], cli_session_id=old['cli_session_id'])
-        issue_identity(backend, sid, store.get_bot(old['bot_id']))
+        issue_identity(backend, sid, bot)
         store.link_session_resource(sid, resource)
         return 201, set_state(store, sid, 'idle')
     return backend.once('post_session_resume', params, headers, body, run)[:2]

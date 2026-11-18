@@ -14,7 +14,7 @@ from .claude import ConnectorError, LeaseGate, Session
 from .codex import CodexConnector, EFFORTS as CODEX_EFFORTS
 from .grok import GrokConnector, GrokLeaseGate
 from .policy import account_home
-from .service import ClaudeCode, missing_executable, workspace_directory
+from .service import CLIProbe, ClaudeCode, workspace_directory
 
 
 def _command(executable, directory):
@@ -28,13 +28,14 @@ class NativeCLI(Connector):
     external_isolation = 'none'
 
     def __init__(self, cli, executable, driver, workspace):
-        self.cli, self.executable, self.driver = cli, executable, driver
+        self.cli, self.driver = cli, driver
+        self.probe = CLIProbe(cli, executable)
         self.workspace = Path(workspace).resolve()
         self.capabilities = dict(driver.capabilities)
         self.sessions = {}
 
     def unavailable_reason(self):
-        return missing_executable(self.driver.command, self.executable)
+        return self.probe.unavailable_reason(self.driver.command)
 
     def executor_error(self, executor):
         model, effort = executor.get('model', ''), executor.get('effort')

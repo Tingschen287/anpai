@@ -19,6 +19,8 @@ def main():
             parent = getattr(test, 'test_case', test)
             point = parent._testMethodName.split('_')[1]
             entry = results.setdefault(point, {'status': status, 'reasons': []})
+            if point == '18':
+                entry['real_connectors'] = getattr(parent, 'real_connectors', {})
             if rank[status] > rank[entry['status']]:
                 entry['status'] = status
             if reason and reason not in entry['reasons']:

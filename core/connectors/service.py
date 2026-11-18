@@ -4,7 +4,9 @@ The backend owns turn ids, leases, history and every state. This adapter only tr
 ClaudeConnector events -> Turn.output/event, its final state -> Turn.finish/stopped."""
 import re
 import shutil
+import subprocess
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -12,6 +14,7 @@ from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
 from core.backend.sessions import InterruptNotDispatched, record_process, session_view
 
+from ._environment import child_environment
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 from .policy import account_home, verified_external_directory
 
@@ -21,6 +24,49 @@ EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
 def missing_executable(command, executable):
     if not command or not shutil.which(command[0]):
         return f'{executable} CLI executable not found or not executable'
+
+
+class CLIProbe:
+    """Check whether a native CLI can start without making a model call."""
+
+    def __init__(self, cli, executable):
+        self.cli, self.executable = cli, executable
+        self.lock = threading.Lock()
+        self.cached = None
+        self.timeout = 2
+
+    def unavailable_reason(self, command):
+        found = shutil.which(command[0])
+        try:
+            stat = Path(found).stat() if found else None
+        except OSError:
+            stat = None
+        if stat is None:
+            return f'{self.executable} CLI executable not found or not executable'
+        fingerprint = (found, command, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+        with self.lock:
+            if self.cached is not None:
+                previous, expires, reason = self.cached
+                if previous == fingerprint and time.monotonic() < expires:
+                    return reason
+            reason = self._probe([found, *command[1:], '--version'])
+            self.cached = (fingerprint, time.monotonic() + 60, reason)
+            return reason
+
+    def _probe(self, argv):
+        prefix = f'{self.executable} CLI --version'
+        try:
+            result = subprocess.run(argv, env=child_environment(self.cli), timeout=self.timeout,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired:
+            return f'{prefix} timed out'
+        except (OSError, ValueError):
+            return f'{prefix} could not start'
+        if result.returncode:
+            return f'{prefix} exited with status {result.returncode}'
+        if not result.stdout.strip():
+            return f'{prefix} produced no version output'
 
 
 def workspace_directory(workspace, workdir):
