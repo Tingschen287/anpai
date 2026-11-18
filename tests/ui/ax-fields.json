@@ -1,0 +1,22 @@
+{
+  "identifier_patterns": [
+    "section-(?:conversation|staff)|rail-logo|decisions|main-title|lead-(?:main|[a-f0-9]{32})",
+    "decision-(?:confirm|d-[a-f0-9]{32}-(?:option-[0-9]+|submit))",
+    "conversation-(?:start|input|send|stop|resume|confirm-resume|stop-[a-f0-9]{32}-[a-f0-9]{32})",
+    "bot-(?:add|edit|search|name|role(?:-lead|-worker|-reviewer)?|studio|brief|cancel|save|executor-add|executor-[0-9]+-(?:cli|model|effort|up|down|remove))",
+    "work-(?:section|refresh|view-toggle|content-close|(?:task|card)-[a-f0-9]{32}|handoff-[a-f0-9]{32}-[a-f0-9]{64}|review-[a-f0-9]{32}-notes|evidence-[a-f0-9]{64})"
+  ],
+  "roles": [
+    "AXApplication", "AXWindow", "AXSheet", "AXPopover", "AXDialog", "AXAlert",
+    "AXGroup", "AXSplitGroup", "AXSplitter", "AXScrollArea", "AXScrollBar", "AXToolbar",
+    "AXList", "AXOutline", "AXTable", "AXRow", "AXColumn", "AXCell", "AXDisclosureTriangle",
+    "AXStaticText", "AXHeading", "AXTextField", "AXTextArea", "AXComboBox", "AXLink", "AXImage",
+    "AXButton", "AXCheckBox", "AXRadioButton", "AXRadioGroup", "AXPopUpButton", "AXMenuButton",
+    "AXMenu", "AXMenuItem", "AXTabGroup", "AXProgressIndicator", "AXValueIndicator", "AXSlider"
+  ],
+  "subroles": [
+    "AXStandardWindow", "AXDialog", "AXSystemDialog", "AXFloatingWindow", "AXStandardButton",
+    "AXCloseButton", "AXMinimizeButton", "AXZoomButton", "AXFullScreenButton", "AXSearchField",
+    "AXSecureTextField", "AXOutlineRow", "AXTableRow", "AXToggle", "AXSwitch"
+  ]
+}

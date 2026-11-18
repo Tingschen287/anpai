@@ -1,0 +1,267 @@
+"""M2 assertions through the single window and read-back through isolated HTTP."""
+from fake_work import ARTIFACT, HANDOFFS, NOTES, TITLES
+from runtime import require, wait_for
+
+BOT_FIELDS = {'bot-name': 'name', 'bot-studio': 'studio', 'bot-brief': 'brief'}
+EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
+BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'waiting': '等待中', 'done': '已完成',
+                'unknown': '状态未知', 'dropped': '已取消'}
+MISSING_STAFF = '界面没有这个入口：员工页新建及编辑 bot'
+MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
+
+
+def named_bot(service, name):
+    matches = [bot for bot in service.get('/v1/bots')['items'] if bot['name'] == name]
+    require(len(matches) <= 1, '重复保存生成了多个同名 bot')
+    return matches[0] if matches else None
+
+
+def m2_staff(ui):
+    service = ui.service
+    ui.press('section-staff')
+    ui.wait_text('员工', label='员工页标题')
+    ui.press('section-conversation')
+    created = {}
+    for role, label in (('lead', '主管'), ('worker', '执行'), ('reviewer', '验收')):
+        ui.press('bot-add')
+        # Form headings lack identifiers; field actions use their identifiers.
+        ui.wait_text('新建 bot', label='新建 bot 表单')
+        if role != 'lead':
+            ui.press('bot-role')
+            ui.press(f'bot-role-{role}', title=label)
+        name = 'UI新建' + label
+        ui.set('bot-name', name)
+        ui.set('bot-brief', 'ui/brief.md')
+        ui.set('bot-studio', 'ui')
+        ui.set('bot-executor-0-cli', 'fake')
+        ui.set('bot-executor-0-model', 'fixture')
+        ui.set('bot-executor-0-effort', 'low')
+        if role == 'worker':
+            ui.press('bot-executor-add')
+            ui.set('bot-executor-1-cli', 'fake')
+            ui.set('bot-executor-1-model', 'fixture-fallback')
+            ui.set('bot-executor-1-effort', 'low')
+        ui.press('bot-save')
+        attempt = '新建' + label + '第二次保存：'
+        try:
+            second = ui.press_once('bot-save')
+        except (OSError, RuntimeError):
+            ui.notes.append(attempt + 'AX 请求无回执')
+            raise
+        if second.get('ok'):
+            click = 'AX 已接受点击'
+        elif second.get('error') == 'ELEMENT_UNAVAILABLE':
+            click = '保存控件已关闭或禁用'
+        else:
+            click = 'AX 点击失败'
+        ui.notes.append(attempt + click)
+        saved = wait_for(lambda: named_bot(service, name), 'HTTP 读回新建 bot')
+        require(saved['type'] == role and saved['version'] == 1 and saved['studio'] == 'ui'
+                and saved['brief'] == 'ui/brief.md', '新建 bot 类型、版本、工作目录和说明')
+        expected = [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]
+        if role == 'worker':
+            expected.append({'cli': 'fake', 'model': 'fixture-fallback', 'effort': 'low'})
+        require(saved['executors'] == expected, '新建 bot 执行者和顺序')
+        wait_for(lambda: not ui.element('bot-save'), '新建表单关闭')
+        wait_for(lambda: ui.element('lead-' + saved['id']), '新建 bot 在对话栏可见')
+        created[role] = saved
+
+    original = created['worker']
+    ui.ready(original)
+    old_turn = ui.send('UI编辑前执行')
+    ui.reply(old_turn, 'UI-OK')
+    wait_for(lambda: ui.turn_state(old_turn) == 'succeeded', '编辑前 fake 回合实际运行并成功')
+
+    def old_binding():
+        session = next((s for s in ui.bot_sessions(original) if s['id'] == old_turn.session_id), None)
+        require(session is not None and session['bot_version'] == original['version']
+                and session['cli'] == 'fake' and ui.turn_state(old_turn) == 'succeeded',
+                '实际执行的旧会话仍绑定原 bot 版本')
+
+    old_binding()
+    ui.press('bot-edit')
+    ui.wait_text('修改 bot', label='修改 bot 表单')
+    ui.set('bot-name', 'UI改名执行')
+    ui.set('bot-executor-0-effort', 'medium')
+    ui.press('bot-save')
+    edited = wait_for(lambda: named_bot(service, 'UI改名执行'), 'HTTP 读回改名后的 bot')
+    expected = {**original, 'name': 'UI改名执行', 'version': original['version'] + 1,
+                'executors': [{**original['executors'][0], 'effort': 'medium'}, *original['executors'][1:]]}
+    require(edited == expected, '仅名称、首执行者的思考程度及版本可变')
+    old_binding()
+    wait_for(lambda: not ui.element('bot-save'), '修改表单关闭')
+
+    service.stop()
+    service.start()
+    for bot in (created['lead'], edited, created['reviewer']):
+        require(service.get('/v1/bots/' + bot['id']) == bot, '重启后端后 bot 完整回读一致')
+    old_binding()
+    ui.lead(edited)
+    ui.wait_text(edited['name'], label='重启后改名仍显示')
+    ui.press('bot-edit')
+    wait_for(lambda: ui.element('bot-name', action='set'), '重启后重新打开设置')
+    for field, key in BOT_FIELDS.items():
+        values = [edited[key]]
+        if key == 'studio':
+            values.append(str(service.workspace / edited[key]))
+        require(ui.value_is(field, *values), '重启后字段读回一致：' + field)
+    for index, executor in enumerate(edited['executors']):
+        for field in EDITABLE_EXECUTOR_FIELDS:
+            require(ui.value_is(f'bot-executor-{index}-{field}', executor[field]), '重启后执行者各字段及顺序一致')
+
+    # Syntactically valid CLI name with no configured connector. Never launch it.
+    invalid = 'anpai-ui-unavailable'
+    ui.set('bot-executor-0-cli', invalid)
+    ui.press('bot-save')
+
+    def invalid_outcome():
+        if service.get('/v1/bots/' + edited['id']) != edited:
+            return 'saved'
+        if ui.element('bot-save') and ui.contains(f'执行者 {invalid} 未注册'):
+            return 'rejected'
+        return None
+
+    outcome = wait_for(invalid_outcome, '保存不可用执行器后出现具体原因或写入被发现')
+    require(outcome == 'rejected', '已验证对话栏创建、修改、保留字段及服务重启；产品保存了未配置的执行器')
+    ui.press('bot-cancel')
+    require(service.get('/v1/bots/' + edited['id']) == edited, '拒绝后 bot 版本及完整配置保持不变')
+    return '部分：对话栏验证三种角色创建与去重、实跑旧会话的版本、字段保留及服务重启；未注册执行者保存被拒且版本与配置保持。App 重开由 owner 试用。'
+
+
+def board_state(ui, tasks):
+    """Match each card to its status heading by parent or horizontal position."""
+    labels = list(BOARD_LABELS.values())
+    rows = ui.nodes(labels)
+    for task in tasks:
+        card = next((row for row in rows if row.get('id') == 'work-card-' + task['id']), None)
+        index = labels.index(BOARD_LABELS[task['state']])
+        headings = [row for row in rows if row['matches'][index]]
+        if card is None:
+            return False
+        x = card.get('x')
+        positions = [row['x'] for row in headings if 'x' in row]
+        if x is not None and positions:
+            matches = any(abs(x - position) < 55 for position in positions)
+        else:
+            # A flattened parent has several headings, so shared ancestry does not identify the column.
+            parent = card.get('parent')
+            siblings = [row for row in rows if row.get('parent') == parent
+                        and any(row['matches'])]
+            matches = parent is not None and len(siblings) == 1 and siblings[0] in headings
+        if not matches:
+            return False
+    return True
+
+
+def m2_work(ui, bot):
+    service = ui.service
+    ui.ready(bot)
+    crew = service.seed_crew(bot)
+
+    def tasks():
+        matches = {task['title']: task for task in service.get('/v1/tasks')['items'] if task['title'] in TITLES.values()}
+        return [matches[title] for title in TITLES.values()] if len(matches) == len(TITLES) else None
+
+    def runs(task):
+        return service.get(f"/v1/tasks/{task['id']}/runs")['items']
+
+    def reviews(task):
+        return service.get(f"/v1/tasks/{task['id']}/reviews")['items']
+
+    def show_board(expected, label):
+        ui.press('work-section')
+        if not ui.contains('看板', exact=True):
+            ui.press('work-view-toggle')
+        wait_for(lambda: board_state(ui, expected), label, 18)
+
+    def open_content(identifier, ref, marker):
+        ui.press(identifier)
+        expected = ui.content(ref)
+        require(marker in expected, 'HTTP 内容缺少对应夹具标记')
+        ui.wait_text(marker, label='弹层显示 HTTP 内容标记')
+        ui.wait_text(ref['sha256'][:12], label='弹层显示相同内容哈希')
+        ui.press('work-content-close')
+
+    try:
+        ui.send('UI派活')
+        changed, checked = wait_for(tasks, '主管经 CLI 派两件活')
+        require(changed['change'] and not checked['change'] and all(t['owner_bot'] == bot['id'] for t in (changed, checked)),
+                'Task 的改动类型和主管身份')
+        active = wait_for(lambda: (current if (current := tasks()) and all(
+            t['state'] == 'running' and any(r['status'] == 'running' for r in runs(t)) for t in current) else None),
+            '两件活各有运行中的 fake 执行', 20)
+        show_board(active, 'HTTP 与看板的两张进行中卡片')
+    finally:
+        (service.root / 'release').touch()
+
+    def settled():
+        histories = [runs(task) for task in (changed, checked)]
+        if len(histories[0]) == 2 and len(histories[1]) == 1 and all(
+                rs[-1]['status'] == 'done' for rs in histories):
+            return histories
+        return None
+
+    change_runs, check_runs = wait_for(settled, '两件活完成执行，改动活换人一次', 25)
+    require([(r['executor'], r['status']) for r in change_runs] ==
+            [(crew['quota']['id'], 'failed'), (crew['change']['id'], 'done')]
+            and check_runs[0]['executor'] == crew['read']['id'], '额度故障后的换人、只查活执行人')
+    require((service.workspace / 'change' / ARTIFACT).read_text().strip() == HANDOFFS[True]
+            and not (service.workspace / 'read' / ARTIFACT).exists(), '改动执行留下产物，只查执行未写该产物')
+
+    ui.ready(bot)
+    ui.send('UI整理交回')
+    changed, checked = wait_for(lambda: (current if (current := tasks())
+                                         and [t['state'] for t in current] == ['waiting', 'done'] else None),
+                                '改动待验收、只查完成')
+    require(not reviews(changed) and not reviews(checked), '待验收期间与只查活均无验收记录')
+    show_board((changed, checked), '待验收和只查完成分别归入等待与完成列')
+
+    for task, run, executor, marker in ((changed, change_runs[-1], crew['change'], HANDOFFS[True]),
+                                        (checked, check_runs[-1], crew['read'], HANDOFFS[False])):
+        handoffs = [row['message']['body_ref'] for row in ui.messages(run['session_id'])
+                    if row.get('turn_id') == run['id'] and row['message']['kind'] == 'handoff']
+        require(len(handoffs) == 1, '每件活只产生一笔可追溯的交回')
+        wait_for(lambda: ui.element(f"work-task-{task['id']}"), '活列表有 HTTP 对应的活')
+        if not ui.contains('看板', exact=True):
+            ui.press('work-view-toggle')
+        ui.press(f"work-card-{task['id']}")
+        ui.wait_text(executor['name'], label='详情显示 HTTP 对应的执行者')
+        ui.wait_text(run['model'], label='详情显示 HTTP 对应的模型')
+        ui.wait_text(run['effort'], label='详情显示 HTTP 对应的思考程度')
+        ui.wait_text(f"v{run['bot_version']}", label='详情显示 HTTP 对应的 bot 版本')
+        ui.wait_text('已结束', label='详情显示已结束的执行')
+        ui.wait_text('暂无验收', label='详情显示暂无验收')
+        if task['change']:
+            ui.wait_text(crew['quota']['name'], label='详情保留额度耗尽的执行者')
+            ui.wait_text('额度用尽', label='详情显示上次执行错误')
+        ref = handoffs[0]
+        open_content(f"work-handoff-{run['id']}-{ref['sha256']}", ref, marker)
+        if task['change']:
+            require(task['evidence'] == [ref], 'HTTP 证据指向该交回')
+            open_content(f"work-evidence-{ref['sha256']}", ref, marker)
+
+    # The board has a read-only review history. Use the fake independent reviewer
+    # from its conversation to exercise that history, without claiming board writes.
+    reviewer = crew['reviewer']
+    for verdict, label in (('rework', '返工'), ('pass', '通过')):
+        ui.ready(reviewer)
+        ui.send('UI验收' + label)
+        review = wait_for(lambda: next((r for r in reviews(changed) if r['verdict'] == verdict), None),
+                          'HTTP 独立验收记录')
+        require(review['reviewer_bot'] == reviewer['id'] and review['revision'] == changed['revision'],
+                '验收者和活版本与 HTTP 一致')
+        changed, checked = tasks()
+        require(changed['state'] == 'waiting', '验收后、收尾前改动活仍在等待')
+        show_board((changed, checked), '返工或尚未收尾均留在等待列')
+        ui.press(f"work-card-{changed['id']}")
+        ui.wait_text(reviewer['name'], label='详情显示 HTTP 对应的验收者')
+        ui.wait_text(label, label='详情显示 HTTP 对应的验收结论')
+        open_content(f"work-review-{review['id']}-notes", review['notes_ref'], NOTES[verdict])
+
+    ui.ready(bot)
+    ui.send('UI收尾')
+    finished = wait_for(lambda: (current if (current := tasks()) and all(t['state'] == 'done' for t in current) else None),
+                        '独立验收通过后主管收尾')
+    show_board(finished, '两张完成卡片与 HTTP 一致')
+    return ('部分：已从窗口派两类活，核对看板、额度换人、交回、证据、返工与通过记录。'
+            '返工为验收记录，同一交回未重做。unknown、App 重开及真模型未覆盖。')
