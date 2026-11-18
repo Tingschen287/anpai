@@ -1,9 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -60,6 +65,37 @@ class ClaudeTests(unittest.TestCase):
             event = turn.events.get(timeout=3)
         self.assertEqual(event["type"], "session.output")
         self.assertIn(event["data"]["chunk"], ("就绪", "后台任务已开始。"))
+
+    @staticmethod
+    def process_identity(pid):
+        # Cleanup only the process created by this fixture, never a reused PID.
+        result = subprocess.run(["ps", "-p", str(pid), "-o", "lstart=", "-o", "command="],
+                                capture_output=True, text=True, timeout=2)
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    def owned_child(self, marker):
+        pid = int(Path(self.tmp.name, marker).read_text())
+        identity = self.process_identity(pid)
+        self.assertTrue(identity)
+
+        def cleanup():
+            if self.process_identity(pid) == identity:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+        self.addCleanup(cleanup)
+        return pid
+
+    def assert_process_gone(self, pid, timeout=3):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(.01)
+        self.fail(f"fixture process {pid} is still present")
 
     def test_03_utf8_offsets_snapshot_dedup_and_contract_events(self):
         turn = self.send()
@@ -206,6 +242,606 @@ class ClaudeTests(unittest.TestCase):
         self.cli.interrupt(self.session, **self.lease())
         self.output(turn)
         self.assertEqual(turn.state, 'unknown')
+
+    def test_background_interrupt_without_receipt_confirms_exit_and_can_continue(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.cli.interrupt(self.session, **self.lease())
+        events, _ = self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertTrue(turn.exited_before_cleanup and turn.stopped)
+        self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.assertFalse(any(e["data"].get("late") for e in events))
+        self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
+
+    def test_background_child_holding_pipes_is_cleaned_after_cli_exit(self):
+        turn = self.send(mode="two_stage_child_holds_group")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("child-ready")
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertTrue(turn.exited_before_cleanup and turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assert_process_gone(child)
+
+    def test_detached_descendant_group_is_cleaned_after_interrupt(self):
+        turn = self.send(mode="two_stage_detached_child")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("detached-child")
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertIn(child, turn.cancel_groups)
+        self.assertTrue(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assert_process_gone(child)
+
+    def test_descendant_changing_group_after_signal_is_cleaned_by_identity(self):
+        turn = self.send(mode="two_stage_escape_after_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("escaping-child")
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertTrue(Path(self.tmp.name, "child-escaped").exists())
+        self.assertIn(child, turn.cancel_processes)
+        self.assertNotIn(child, turn.cancel_groups)
+        self.assertTrue(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assert_process_gone(child)
+
+    def test_interrupt_cleans_own_sleep_but_not_unrelated_same_name(self):
+        unrelated = subprocess.Popen(["/bin/sleep", "30"], start_new_session=True,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def reap_unrelated():
+            if unrelated.poll() is None:
+                unrelated.terminate()
+            unrelated.wait(timeout=3)
+        self.addCleanup(reap_unrelated)
+        turn = self.send(mode="two_stage_separate_group")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("separate-group-child")
+        self.assertEqual(os.getpgid(child), child)
+        self.assertEqual(os.getsid(child), turn.process.pid)
+        self.assertNotEqual(os.getsid(unrelated.pid), turn.process.pid)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assertTrue(turn.stopped)
+        self.assert_process_gone(child)
+        self.assertIsNone(unrelated.poll(), "another session's same-name process was killed")
+        self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
+
+    def test_complex_background_command_with_identified_descendant_is_cleaned(self):
+        turn = self.send(mode="two_stage_complex_group")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("separate-group-child")
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertIn(child, turn.cancel_processes)
+        self.assertTrue(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assert_process_gone(child)
+
+    def test_cleanup_permission_denied_keeps_turn_unknown_and_reports_reason(self):
+        turn = self.send(mode="two_stage_separate_group")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("separate-group-child")
+        original_kill, original_killpg = os.kill, os.killpg
+        denied = []
+
+        def deny_child_signal(original, pid, signum):
+            if pid == child and signum in (signal.SIGTERM, signal.SIGKILL):
+                denied.append(signum)
+                raise PermissionError(errno.EPERM, "synthetic permission denial")
+            return original(pid, signum)
+
+        with patch("core.connectors.claude.os.kill", side_effect=lambda p, s: deny_child_signal(original_kill, p, s)), \
+             patch("core.connectors.claude.os.killpg", side_effect=lambda p, s: deny_child_signal(original_killpg, p, s)):
+            self.cli.interrupt(self.session, **self.lease())
+            events, _ = self.output(turn)
+        self.assertTrue(denied, "cleanup never attempted to signal the known descendant")
+        self.assertFalse(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        errors = [event["data"]["payload"] for event in events if event["data"].get("kind") == "error"]
+        self.assertIn("background_permission_denied", [error.get("code") for error in errors])
+        os.kill(child, 0)  # The fixture cleans this child after the assertions.
+
+    def test_cleanup_escalates_term_to_kill_for_stubborn_child(self):
+        turn = self.send(mode="two_stage_ignores_term")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("ignored-term-child")
+        original_kill, original_killpg = os.kill, os.killpg
+        sent = []
+
+        def record_child_signal(original, pid, signum):
+            if pid == child and signum in (signal.SIGTERM, signal.SIGKILL):
+                sent.append(signum)
+            return original(pid, signum)
+
+        with patch("core.connectors.claude.os.kill", side_effect=lambda p, s: record_child_signal(original_kill, p, s)), \
+             patch("core.connectors.claude.os.killpg", side_effect=lambda p, s: record_child_signal(original_killpg, p, s)):
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assertIn(signal.SIGTERM, sent)
+        self.assertIn(signal.SIGKILL, sent)
+        self.assertLess(sent.index(signal.SIGTERM), sent.index(signal.SIGKILL))
+        self.assert_process_gone(child)
+
+    def test_reused_pid_identity_is_never_signalled_and_stays_unknown(self):
+        turn = self.send(mode="two_stage_separate_group")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("separate-group-child")
+        original_info = self.cli._process_info
+
+        def altered_info(pid):
+            info = original_info(pid)
+            if pid == child and turn.cancel_at is not None:
+                return replace(info, started=(*info.started, 1))
+            return info
+
+        with patch.object(self.cli, "_process_info", side_effect=altered_info):
+            self.cli.interrupt(self.session, **self.lease())
+            events, _ = self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        errors = [event["data"]["payload"].get("code") for event in events if event["data"].get("kind") == "error"]
+        self.assertIn("background_identity_changed", errors)
+        os.kill(child, 0)  # An identity mismatch must prevent signalling.
+
+    def test_reused_or_reaped_root_never_receives_any_signal(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with self.gate.lock:
+            anchor = turn.root_identity
+            self.assertIsNotNone(anchor)
+            with patch("core.connectors.claude.os.kill") as kill, \
+                    patch("core.connectors.claude.os.killpg") as killpg:
+                turn.root_identity = replace(anchor, started=(*anchor.started, 1))
+                with self.assertRaises(ConnectorError):
+                    self.cli.interrupt(self.session, **self.lease())
+                # Even a stale/incorrect snapshot cannot bypass the final
+                # identity check immediately before the group signal.
+                with patch.object(self.cli, "_descendant_groups",
+                                  return_value=(frozenset({anchor.group}), frozenset({anchor.pid}))):
+                    with self.assertRaises(ConnectorError):
+                        self.cli.interrupt(self.session, **self.lease())
+                self.cli._kill(turn)
+                turn.root_identity = anchor
+                with patch.object(turn.process, "poll", return_value=0):
+                    with self.assertRaises(ConnectorError):
+                        self.cli.interrupt(self.session, **self.lease())
+                    self.cli._kill(turn)
+                kill.assert_not_called()
+                killpg.assert_not_called()
+        self.assertIsNone(turn.cancel_at)
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+
+    def test_root_group_and_session_safety_checked_before_timeout_kill(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        with self.gate.lock:
+            anchor = turn.root_identity
+            for group, session in ((0, anchor.session), (1, anchor.session),
+                                   (os.getpgrp(), anchor.session), (anchor.group, 0),
+                                   (anchor.group, 1), (anchor.group, os.getsid(0))):
+                unsafe = replace(anchor, group=group, session=session)
+                turn.root_identity = unsafe
+                with patch.object(self.cli, "_process_info", return_value=unsafe), \
+                        patch("core.connectors.claude.os.killpg") as killpg:
+                    with self.assertRaises(PermissionError):
+                        self.cli._kill(turn)
+                    killpg.assert_not_called()
+            turn.root_identity = anchor
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+
+    def test_root_signal_and_reaping_are_serialized(self):
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        signalling, release, polling, finished = (threading.Event() for _ in range(4))
+
+        def hold_signal(*args):
+            signalling.set()
+            self.assertTrue(release.wait(3))
+
+        def poll():
+            polling.set()
+            self.cli._poll(turn)
+            finished.set()
+
+        with patch("core.connectors.claude.os.killpg", side_effect=hold_signal):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                signal_future = pool.submit(self.cli._kill, turn)
+                self.assertTrue(signalling.wait(3))
+                poll_future = pool.submit(poll)
+                self.assertTrue(polling.wait(3))
+                self.assertFalse(finished.wait(.1))
+                release.set()
+                signal_future.result(3)
+                poll_future.result(3)
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+
+    def test_sampling_keeps_distinct_identities_when_descendant_pid_is_reused(self):
+        from core.connectors.claude import _Process, _process_key
+
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with self.gate.lock:
+            root = turn.root_identity
+            old = _Process(2147483000, root.pid, root.group, root.session, root.uid,
+                           (root.started[0] + 1, *root.started[1:]))
+            new = replace(old, started=(root.started[0] + 2, *root.started[1:]))
+            table = {root.pid: (root.parent, root.group, root.uid, 'S'),
+                     old.pid: (root.pid, root.group, root.uid, 'S')}
+            turn.observed_descendants[_process_key(old)] = old
+            with patch.object(self.cli, '_process_table', return_value=table), \
+                    patch.object(self.cli, '_process_info', side_effect=lambda pid: root if pid == root.pid else new):
+                self.assertIsNotNone(self.cli._sample_descendants(turn))
+            self.assertIn(_process_key(old), turn.observed_descendants)
+            self.assertIn(_process_key(new), turn.observed_descendants)
+            turn.cancel_snapshot = dict(turn.observed_descendants)
+            with patch.object(self.cli, '_process_table', return_value={old.pid: table[old.pid]}), \
+                    patch.object(self.cli, '_process_info', return_value=new), \
+                    patch.object(self.cli, '_session_processes', return_value={old.pid}):
+                alive, issue = self.cli._inspect_cancelled(turn)
+            self.assertEqual(alive, {_process_key(new)})
+            self.assertEqual(issue, 'background_identity_changed')
+            with patch.object(self.cli, '_inspect_cancelled',
+                              side_effect=[(alive, issue), (set(), issue)]), \
+                    patch.object(self.cli, '_process_info', return_value=new), \
+                    patch('core.connectors.claude.os.kill') as kill:
+                self.assertEqual(self.cli._cleanup_descendants(turn), issue)
+                kill.assert_called_once_with(new.pid, signal.SIGTERM)
+            turn.cancel_snapshot = None
+            turn.observed_descendants.clear()
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+
+    def test_missing_process_table_entry_with_unreadable_identity_is_unknown(self):
+        from core.connectors.claude import _Process, _process_key
+
+        turn = self.send(mode='two_stage_exit_on_interrupt')
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with self.gate.lock:
+            root = turn.root_identity
+            child = _Process(2147483000, root.pid, root.group, root.session, root.uid,
+                             (root.started[0] + 1, *root.started[1:]))
+            turn.cancel_snapshot = {_process_key(child): child}
+            turn.cancel_at = time.monotonic()
+            with patch.object(self.cli, '_process_table', return_value={}), \
+                    patch.object(self.cli, '_process_info', side_effect=PermissionError(errno.EPERM, 'synthetic')), \
+                    patch.object(self.cli, '_session_processes', return_value=set()), \
+                    patch.object(self.cli, '_stopped', return_value=True):
+                self.assertFalse(self.cli._all_stopped(turn))
+            self.assertEqual(turn.cleanup_error, 'background_permission_denied')
+            turn.cleanup_error = None
+            with patch.object(self.cli, '_process_table', return_value={}), \
+                    patch.object(self.cli, '_process_info', side_effect=ProcessLookupError(errno.ESRCH, 'masked')), \
+                    patch.object(self.cli, '_session_processes', return_value=set()), \
+                    patch.object(self.cli, '_stopped', return_value=True), \
+                    patch('core.connectors.claude.os.kill') as probe:
+                self.assertFalse(self.cli._all_stopped(turn))
+                probe.assert_called_once_with(child.pid, 0)
+            self.assertEqual(turn.cleanup_error, 'background_snapshot_unavailable')
+            turn.cancel_snapshot = None
+            turn.cancel_at = None
+            turn.cleanup_error = None
+        Path(self.tmp.name, 'continue-two-stage').touch()
+        self.output(turn)
+
+    def _cleanup_identity_failure_settles_unknown(self, missing_anchor):
+        self.cli.turn_timeout = 1
+        turn = self.send(mode='two_stage_exit_on_interrupt')
+        deadline = time.monotonic() + .8
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        if missing_anchor:
+            turn.root_identity = None
+        try:
+            with patch.object(self.cli, '_process_info', side_effect=OSError(errno.EIO, 'synthetic')):
+                events, _ = self.output(turn)
+            self.assertIsNone(turn.process.returncode)
+            self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+            self.assertTrue(turn.drained.is_set())
+            self.assertFalse(turn.stopped)
+            self.assertTrue(all(stream.closed for stream in
+                                (turn.process.stdin, turn.process.stdout, turn.process.stderr)))
+            self.assertTrue(any(e['data'].get('kind') == 'error' for e in events))
+            with self.assertRaises(ConnectorError):
+                self.send()
+        finally:
+            if turn.process.poll() is None:
+                turn.process.kill()
+            turn.process.wait(timeout=3)
+
+    def test_missing_root_identity_and_wait_timeout_drains_unknown(self):
+        self._cleanup_identity_failure_settles_unknown(True)
+
+    def test_cleanup_root_identity_eio_and_wait_timeout_drains_unknown(self):
+        self._cleanup_identity_failure_settles_unknown(False)
+
+    def test_unexpected_stop_verification_exception_drains_unknown(self):
+        with patch.object(self.cli, '_all_stopped', side_effect=RuntimeError('synthetic')):
+            turn = self.send()
+            events, _ = self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertFalse(turn.stopped)
+        self.assertTrue(any(e['data'].get('kind') == 'error' for e in events))
+
+    def test_sampled_foreground_daemon_is_cleaned_before_interrupted(self):
+        turn = self.send(mode="two_stage_foreground_daemon")
+        deadline = time.monotonic() + 4
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("foreground-daemon")
+        self.assertIn(child, {info.pid for info in turn.observed_descendants.values()})
+        self.assertNotEqual(self.cli._process_info(child).parent, turn.process.pid)
+        writes = Path(self.tmp.name, "daemon-writes")
+        self.assertTrue(writes.stat().st_size)
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assert_process_gone(child)
+        size = writes.stat().st_size
+        time.sleep(.15)
+        self.assertEqual(writes.stat().st_size, size)
+
+    def test_sampled_foreground_daemon_cleanup_failure_blocks_next_turn(self):
+        turn = self.send(mode="two_stage_foreground_daemon")
+        deadline = time.monotonic() + 4
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("foreground-daemon")
+        self.assertIn(child, {info.pid for info in turn.observed_descendants.values()})
+        real_kill = os.kill
+
+        def deny_child(pid, signum):
+            if pid == child and signum in (signal.SIGTERM, signal.SIGKILL):
+                raise PermissionError(errno.EPERM, "synthetic")
+            return real_kill(pid, signum)
+
+        with patch("core.connectors.claude.os.kill", side_effect=deny_child):
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        self.assertFalse(turn.stopped)
+        with self.assertRaises(ConnectorError) as error:
+            self.send()
+        self.assertEqual(error.exception.code, "TURN_STOP_UNCONFIRMED")
+        os.kill(child, 0)
+
+    def test_periodic_sampling_stops_when_turn_finishes(self):
+        with patch.object(self.cli, '_sample_descendants', wraps=self.cli._sample_descendants) as sample:
+            turn = self.send(mode='two_stage_exit_on_interrupt')
+            deadline = time.monotonic() + 3
+            while sample.call_count == 0 and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertGreater(sample.call_count, 0)
+            Path(self.tmp.name, 'continue-two-stage').touch()
+            self.output(turn)
+            count = sample.call_count
+            time.sleep(1.1)
+            self.assertEqual(sample.call_count, count)
+            self.assertEqual(turn.state, 'succeeded')
+
+    def test_normal_completion_does_not_kill_background_sleep(self):
+        turn = self.send(mode="two_stage_separate_group", duration=2)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("separate-group-child")
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("succeeded", "idle"))
+        os.kill(child, 0)  # Still running after the CLI's normal exit.
+        self.assert_process_gone(child)  # Completes naturally without a signal.
+
+    def test_normal_completion_does_not_kill_same_group_background_sleep(self):
+        turn = self.send(mode="two_stage_same_group", duration=2)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("same-group-child")
+        self.assertEqual(os.getpgid(child), turn.process.pid)
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("succeeded", "idle"))
+        os.kill(child, 0)
+        self.assert_process_gone(child)
+
+    def test_normal_completion_with_inherited_pipes_settles_without_killing_child(self):
+        turn = self.send(mode="two_stage_same_group_held_pipe", duration=4)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("same-group-pipe-child")
+        self.assertEqual(os.getpgid(child), turn.process.pid)
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.assertTrue(turn.drained.wait(1.5), "normal completion waited for inherited pipes to close")
+        self.assertEqual((turn.state, self.session.state), ("succeeded", "idle"))
+        os.kill(child, 0)  # CLI exit must not terminate the normal background task.
+        self.assert_process_gone(child, timeout=6)
+
+    def test_linux_process_identity_parses_comm_and_start_time(self):
+        fields = ["S", "321", "456", "789"] + [str(n) for n in range(100, 115)] + ["123456789"]
+        proc_stat = "731 (worker ) child (round)) " + " ".join(fields) + "\n"
+        with patch("core.connectors.claude.sys.platform", "linux"), \
+             patch("core.connectors.claude.Path.read_text", return_value=proc_stat) as read, \
+             patch("core.connectors.claude.os.stat") as stat:
+            stat.return_value.st_uid = 4321
+            info = self.cli._process_info(731)
+        read.assert_called_once_with()
+        stat.assert_called_once_with("/proc/731")
+        self.assertEqual((info.pid, info.parent, info.group, info.session, info.uid, info.started),
+                         (731, 321, 456, 789, 4321, (123456789,)))
+
+    def test_darwin_process_info_without_errno_does_not_claim_process_exited(self):
+        with patch('core.connectors.claude.sys.platform', 'darwin'), \
+                patch('core.connectors.claude.ctypes.CDLL') as library, \
+                patch('core.connectors.claude.ctypes.get_errno', return_value=0):
+            library.return_value.proc_pidinfo.return_value = 0
+            with self.assertRaises(OSError) as error:
+                self.cli._process_info(731)
+        self.assertEqual(error.exception.errno, errno.EIO)
+
+    def test_unsent_interrupt_keeps_turn_running_and_background_untouched(self):
+        turn = self.send(mode="two_stage_separate_group", duration=2)
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("separate-group-child")
+        with patch.object(self.gate, "signal", side_effect=PermissionError(errno.EPERM, "synthetic")):
+            with self.assertRaises(ConnectorError) as error:
+                self.cli.interrupt(self.session, **self.lease())
+        self.assertEqual(error.exception.code, "SIGNAL_FAILED")
+        self.assertIsNone(turn.cancel_at)
+        self.assertEqual((turn.state, self.session.state), ("running", "busy"))
+        os.kill(child, 0)
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("succeeded", "idle"))
+        self.assert_process_gone(child)
+
+    def test_known_limit_instant_orphan_with_new_session_is_not_observable(self):
+        turn = self.send(mode="two_stage_orphan_before_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("early-orphan")
+        known = self.owned_child("known-child")
+        self.assertNotEqual(os.getsid(child), turn.root_identity.session)
+        self.assertNotEqual(self.cli._process_info(child).parent, turn.process.pid)
+        # Known limitation: the daemon detached and created a session within
+        # one sampling interval, before it could be observed.
+        time.sleep(1.2)
+        self.assertNotIn(child, {info.pid for info in turn.observed_descendants.values()})
+        self.assertIn(known, {info.pid for info in turn.observed_descendants.values()})
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        os.kill(child, 0)
+        self.assert_process_gone(known)
+        self.assertNotIn(child, turn.cancel_processes)
+        self.assertTrue(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        writes = Path(self.tmp.name, "early-orphan-writes")
+        size = writes.stat().st_size
+        time.sleep(.15)
+        self.assertGreater(writes.stat().st_size, size)
+
+    def test_reparented_same_session_process_is_cleaned_before_interrupted(self):
+        turn = self.send(mode="two_stage_session_orphan")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        child = self.owned_child("session-orphan")
+        self.assertEqual(os.getsid(child), turn.process.pid)
+        self.assertNotIn(child, {info.pid for info in turn.observed_descendants.values()})
+        self.cli.interrupt(self.session, **self.lease())
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("interrupted", "idle"))
+        self.assertTrue(turn.stopped)
+        self.assertIn(child, turn.cancel_processes)
+        self.assert_process_gone(child)
+
+    def test_child_started_after_signal_in_same_session_blocks_stop(self):
+        turn = self.send(mode="two_stage_orphan_after_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        self.cli.interrupt(self.session, **self.lease())
+        events, _ = self.output(turn)
+        child = self.owned_child("late-orphan")
+        self.assertNotIn(child, turn.cancel_processes)
+        self.assertEqual(os.getsid(child), turn.process.pid)
+        self.assertFalse(turn.stopped)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        errors = [event["data"]["payload"].get("code") for event in events if event["data"].get("kind") == "error"]
+        self.assertIn("background_new_descendant", errors)
+
+    def test_failed_descendant_inspection_does_not_send_interrupt(self):
+        from unittest.mock import patch
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with patch.object(self.cli, "_descendant_groups", return_value=None), \
+                patch("core.connectors.claude.os.killpg") as killpg:
+            with self.assertRaises(ConnectorError) as error:
+                self.cli.interrupt(self.session, **self.lease())
+            self.assertEqual(error.exception.code, "SIGNAL_FAILED")
+            killpg.assert_not_called()
+        self.assertIsNone(turn.cancel_at)
+        self.assertEqual((turn.state, self.session.state), ("running", "busy"))
+        Path(self.tmp.name, "continue-two-stage").touch()
+        self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+
+    def test_unconfirmed_process_group_remains_unknown(self):
+        from unittest.mock import patch
+        turn = self.send(mode="two_stage_exit_on_interrupt")
+        deadline = time.monotonic() + 3
+        while not turn.result_seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(turn.result_seen)
+        with patch.object(self.cli, "_stopped", return_value=False):
+            self.cli.interrupt(self.session, **self.lease())
+            self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
 
     def test_sigkill_after_intermediate_result_is_unknown(self):
         self._abnormal_after_intermediate_result('two_stage_kill', -9)

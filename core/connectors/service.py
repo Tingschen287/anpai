@@ -143,8 +143,19 @@ class ClaudeCode(Connector):
             state, final = 'unknown', {'code': 'CONNECTOR_ERROR'}
         process = handle.process
         evidence = {'pid': getattr(process, 'pid', None), 'returncode': getattr(process, 'returncode', None),
-                    'state': state}
-        if state == 'interrupted' and turn.stopped('cancel_receipt', {**evidence, **final}):
+                    'state': state, 'interrupt_dispatched': handle.cancel_at is not None,
+                    'exited_before_cleanup': handle.exited_before_cleanup,
+                    'process_group_stopped': handle.stopped,
+                    'observed_pids': sorted(handle.cancel_processes or ()),
+                    'observed_groups': sorted(handle.cancel_groups or ()),
+                    'process_snapshot': [
+                        {'pid': info.pid, 'ppid': info.parent, 'pgid': info.group,
+                         'session': info.session, 'started': list(info.started)}
+                        for info in sorted((handle.cancel_snapshot or {}).values(), key=lambda item: item.pid)
+                    ],
+                    'cleanup_error': handle.cleanup_error}
+        if (state == 'interrupted' and handle.stopped and
+                turn.stopped(handle.stop_kind, {**final, **evidence})):
             return
         turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
         if handle.stopped:  # the process group is gone: the turn can be resolved by the owner

@@ -1,0 +1,181 @@
+{
+  "limit": 16,
+  "calls": [
+    {
+      "event": "start",
+      "call": 1,
+      "phase": "before",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 1,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 2,
+      "phase": "before",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 2,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 3,
+      "phase": "before2",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 3,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 4,
+      "phase": "after",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 4,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 5,
+      "phase": "after",
+      "scenario": "continuation"
+    },
+    {
+      "event": "exit",
+      "call": 5,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 6,
+      "phase": "after",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 6,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 7,
+      "phase": "final",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 7,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 8,
+      "phase": "final",
+      "scenario": "continuation"
+    },
+    {
+      "event": "exit",
+      "call": 8,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 9,
+      "phase": "final",
+      "scenario": "natural"
+    },
+    {
+      "event": "start",
+      "call": 10,
+      "phase": "final",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 10,
+      "returncode": 0
+    },
+    {
+      "event": "exit",
+      "call": 9,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 11,
+      "phase": "final2",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 11,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 12,
+      "phase": "final2",
+      "scenario": "continuation"
+    },
+    {
+      "event": "exit",
+      "call": 12,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 13,
+      "phase": "final2",
+      "scenario": "natural"
+    },
+    {
+      "event": "exit",
+      "call": 13,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 14,
+      "phase": "final2",
+      "scenario": "foreground"
+    },
+    {
+      "event": "exit",
+      "call": 14,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 15,
+      "phase": "final3",
+      "scenario": "background"
+    },
+    {
+      "event": "exit",
+      "call": 15,
+      "returncode": 0
+    },
+    {
+      "event": "start",
+      "call": 16,
+      "phase": "final3",
+      "scenario": "continuation"
+    },
+    {
+      "event": "exit",
+      "call": 16,
+      "returncode": 0
+    }
+  ]
+}
