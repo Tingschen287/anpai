@@ -66,6 +66,7 @@ class BackendTests(unittest.TestCase):
         self.store = ledger(self.dir)
         self.addCleanup(self.store.close)
         self.backend = Backend(self.store, self.dir, {'script': self.script}, Proofs()).start()
+        self.addCleanup(self.backend.close)
 
     def call(self, op, body=None, headers=None, query=None, key=None, **params):
         headers = {'Idempotency-Key': key or uuid.uuid4().hex, **(headers or {})}
@@ -587,6 +588,7 @@ class BackendTests(unittest.TestCase):
         s = self.session()
         receipt = self.send(s, self.lease(s), 'persist me')
         before, epoch, sent = self.history(s), self.backend.events.snapshot()['epoch'], len(self.script.sent)
+        self.backend.close()
         self.store.close()
         self.open()
         self.assertEqual({stat.S_IMODE(p.stat().st_mode) for p in self.dir.glob('ledger.sqlite3*')}, {0o600})
@@ -605,6 +607,7 @@ class BackendTests(unittest.TestCase):
         with patch('core.backend.sessions.observe_process', return_value=identity):
             self.assertTrue(record_process(self.backend, receipt['turn']['id'], process))
         sent = len(self.script.sent)
+        self.backend.close()
         self.store.close()
         with patch('core.backend.sessions.process_running', return_value=alive) as check:
             self.open()
@@ -665,6 +668,7 @@ class BackendTests(unittest.TestCase):
             with self.subTest(after=after, epoch=epoch), self.assertRaises(APIError) as caught:
                 self.backend.events.page(after, 10, epoch)
             self.assertEqual(caught.exception.status, status)
+        self.backend.close()
         self.store.close()
         for path in self.dir.glob('ledger.sqlite3*'):
             path.unlink()
