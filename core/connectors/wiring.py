@@ -17,13 +17,13 @@ from .policy import account_home
 from .service import CLIProbe, ClaudeCode, workspace_directory
 
 
-def _search_path(directory):
-    return os.pathsep.join((os.environ.get('PATH', os.defpath), str(account_home() / directory),
-                            '/opt/homebrew/bin', '/usr/local/bin'))
+def _search_directories(directory):
+    return (*os.environ.get('PATH', os.defpath).split(os.pathsep), str(account_home() / directory),
+            '/opt/homebrew/bin', '/usr/local/bin')
 
 
 def _command(executable, directory):
-    found = shutil.which(executable, path=_search_path(directory))
+    found = shutil.which(executable, path=os.pathsep.join(_search_directories(directory)))
     return (os.path.abspath(found),) if found else (executable,)
 
 
@@ -32,7 +32,7 @@ class NativeCLI(Connector):
 
     def __init__(self, cli, executable, driver, workspace, *, directory):
         self.cli, self.driver = cli, driver
-        self.probe = CLIProbe(cli, executable, _search_path(directory))
+        self.probe = CLIProbe(cli, executable, _search_directories(directory))
         self.workspace = Path(workspace).resolve()
         self.capabilities = dict(driver.capabilities)
         self.sessions = {}

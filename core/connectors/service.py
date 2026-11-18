@@ -5,6 +5,7 @@ ClaudeConnector events -> Turn.output/event, its final state -> Turn.finish/stop
 import os
 import re
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -30,30 +31,52 @@ def missing_executable(command, executable):
 class CLIProbe:
     """Check whether a native CLI can start without making a model call."""
 
-    def __init__(self, cli, executable, search_path):
+    def __init__(self, cli, executable, search_directories):
         self.cli, self.executable = cli, executable
-        # Snapshot the service's PATH, including the meaning of relative entries.
-        self.search_path = os.pathsep.join(os.path.abspath(path) for path in search_path.split(os.pathsep))
-        self.resolved = shutil.which(executable, path=self.search_path)
+        # Keep entries separate: the startup directory itself may contain a PATH separator.
+        startup_directory = os.getcwd()
+        self.search_directories = tuple(os.path.normpath(os.path.join(startup_directory, path))
+                                        for path in search_directories)
+        self.resolved = None
         self.lock = threading.Lock()
         self.cached = None
         self.timeout = 2
 
+    @staticmethod
+    def _executable_stat(path):
+        try:
+            info = os.stat(path)
+        except OSError:
+            return None
+        if stat.S_ISREG(info.st_mode) and os.access(path, os.X_OK):
+            return info
+
+    def _find(self):
+        for directory in self.search_directories:
+            path = os.path.join(directory, self.executable)
+            info = self._executable_stat(path)
+            if info is not None:
+                return path, info
+        return None, None
+
     def check(self):
         """Return the command and its probe result for discovery and for launching."""
         with self.lock:
-            if not self.resolved or not shutil.which(self.resolved):
-                self.resolved = shutil.which(self.executable, path=self.search_path)
+            if self.cached is not None:
+                previous, expires, reason = self.cached
+                if previous is None and time.monotonic() < expires:
+                    return None, reason
             found = self.resolved
-            try:
-                stat = Path(found).stat() if found else None
-            except OSError:
-                stat = None
-            if stat is None:
-                self.resolved = self.cached = None
-                return None, f'{self.executable} CLI executable not found or not executable'
+            info = self._executable_stat(found) if found else None
+            if info is None:
+                found, info = self._find()
+                self.resolved = found
+            if info is None:
+                reason = f'{self.executable} CLI executable not found or not executable'
+                self.cached = (None, time.monotonic() + 60, reason)
+                return None, reason
             command = (found,)
-            fingerprint = (found, stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns)
+            fingerprint = (found, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)
             if self.cached is not None:
                 previous, expires, reason = self.cached
                 if previous == fingerprint and time.monotonic() < expires:

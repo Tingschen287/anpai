@@ -1,8 +1,11 @@
 """Availability, configuration and external-event isolation of the production registry."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import chdir
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -102,11 +105,14 @@ class ConnectorWiringTests(unittest.TestCase):
             id=bot['id'], headers={'If-Match': '"1"'})
 
         (self.bin / 'kimi').unlink()
-        self.assert_conflict('post_session_resume', request, 'kimi CLI executable not found or not executable', id=sid)
-        request['proof'] = 'q' * 32
-        self.install('kimi')
-        status, resumed = self.backend.handle('post_session_resume', {'id': sid}, {}, request,
-                                              {'Idempotency-Key': uuid.uuid4().hex})
+        with patch('core.connectors.service.time') as clock:
+            clock.monotonic.return_value = 0
+            self.assert_conflict('post_session_resume', request, 'kimi CLI executable not found or not executable', id=sid)
+            request['proof'] = 'q' * 32
+            self.install('kimi')
+            clock.monotonic.return_value = 60
+            status, resumed = self.backend.handle('post_session_resume', {'id': sid}, {}, request,
+                                                  {'Idempotency-Key': uuid.uuid4().hex})
         self.assertEqual(status, 201)
         self.assertEqual((resumed['cli'], resumed['bot_version'], resumed['cli_session_id']), ('acp', 1, native))
         prepared = self.backend.connectors['acp'].sessions[resumed['id']]
@@ -148,12 +154,15 @@ class ConnectorWiringTests(unittest.TestCase):
         def availability():
             return next(item for item in self.call('get_connectors')['items'] if item['id'] == 'acp')
 
-        self.assertEqual(availability()['unavailable_reason'], 'kimi CLI executable not found or not executable')
-        install_dir = self.root / '.kimi-code' / 'bin'
-        install_dir.mkdir(parents=True)
-        self.install('kimi')
-        installed = self.bin.joinpath('kimi').rename(install_dir / 'kimi')
-        self.assertNotIn('unavailable_reason', availability())
+        with patch('core.connectors.service.time') as clock:
+            clock.monotonic.return_value = 0
+            self.assertEqual(availability()['unavailable_reason'], 'kimi CLI executable not found or not executable')
+            install_dir = self.root / '.kimi-code' / 'bin'
+            install_dir.mkdir(parents=True)
+            self.install('kimi')
+            installed = self.bin.joinpath('kimi').rename(install_dir / 'kimi')
+            clock.monotonic.return_value = 60
+            self.assertNotIn('unavailable_reason', availability())
         definition = {**seed.DEFAULT,
                       'executors': [{'cli': 'acp', 'model': 'fixture', 'effort': 'default'}]}
         bot = self.call('post_bots', definition)
@@ -181,6 +190,89 @@ class ConnectorWiringTests(unittest.TestCase):
                 adapter.send(turn, 'fixture')
             send.assert_called_once()
         self.assertEqual(adapter.driver.command, (str(replacement),))
+
+    def test_relative_path_is_anchored_to_startup_directory_when_launching(self):
+        startup = self.root / 'service:startup'
+        workdir = self.root / 'session'
+        script = ('#!/bin/sh\nif [ "$1" = "--version" ]; then printf "fixture-version\\n";\n'
+                  'else printf "%s\\n" "$0" > launched-kimi; fi\n')
+        for directory in (startup / 'relative-bin', workdir / 'relative-bin', self.bin):
+            directory.mkdir(parents=True, exist_ok=True)
+            executable = directory / 'kimi'
+            executable.write_text(script, encoding='utf-8')
+            executable.chmod(0o700)
+        with chdir(startup), patch.dict(os.environ, {'PATH': f'relative-bin{os.pathsep}{self.bin}'}):
+            adapter = production_connectors(self.store, self.root, ['claude'])['acp']
+        spec = {'id': 'fixture-session', 'origin': 'human', 'workdir': workdir.name}
+        adapter.driver.gate.status = Mock(return_value={'resource_id': 'fixture-resource', 'can_write': True})
+        turn = Mock(id='fixture-turn', session=spec, handle=('fixture-lease', 1), principal='local')
+        turn.environment.return_value = {}
+        finished = threading.Event()
+        turn.finish.side_effect = lambda *_: finished.set()
+        with chdir(workdir), patch.dict(os.environ, {'PATH': 'relative-bin'}):
+            adapter.start(spec, {'model': 'fixture', 'effort': 'default'})
+            with patch('core.connectors.wiring.record_process'):
+                adapter.send(turn, 'fixture')
+            self.assertTrue(finished.wait(5), 'fake CLI did not exit')
+        expected = str(startup.resolve() / 'relative-bin' / 'kimi')
+        self.assertEqual((workdir / 'launched-kimi').read_text().strip(), expected)
+        self.assertEqual(adapter.driver.command, (expected,))
+
+    def test_skips_non_regular_and_non_executable_cli_candidates(self):
+        for kind in ('fifo', 'directory', 'device', 'non-executable', 'valid-link'):
+            (self.root / kind).mkdir()
+        os.mkfifo(self.root / 'fifo' / 'kimi', 0o700)
+        (self.root / 'directory' / 'kimi').mkdir()
+        (self.root / 'device' / 'kimi').symlink_to(os.devnull)
+        blocked = self.root / 'non-executable' / 'kimi'
+        blocked.touch()
+        blocked.chmod(0o600)
+        self.install('kimi')
+        linked = self.root / 'valid-link' / 'kimi'
+        linked.symlink_to(self.bin / 'kimi')
+        path = os.pathsep.join(str(self.root / kind) for kind in
+                               ('fifo', 'directory', 'device', 'non-executable', 'valid-link'))
+        with patch.dict(os.environ, {'PATH': path}):
+            adapter = production_connectors(self.store, self.root, ['claude'])['acp']
+        self.assertEqual(adapter.probe.check(), ((str(linked),), None))
+
+    def test_missing_cli_lookup_is_cached_for_concurrent_requests_until_expiry(self):
+        probe = self.backend.connectors['acp'].probe
+        candidate = self.bin / 'kimi'
+        missing = (None, 'kimi CLI executable not found or not executable')
+        stat = os.stat
+        visits = []
+
+        def inspect(path, *args, **kwargs):
+            if path == str(candidate):
+                visits.append(path)
+            return stat(path, *args, **kwargs)
+
+        def request_batch():
+            barrier = threading.Barrier(8, timeout=5)
+
+            def check(_):
+                barrier.wait()
+                return probe.check()
+
+            with ThreadPoolExecutor(max_workers=8) as executor:
+                return list(executor.map(check, range(8)))
+
+        with patch('core.connectors.service.time') as clock, patch('os.stat', side_effect=inspect):
+            clock.monotonic.return_value = 0
+            self.assertEqual(request_batch(), [missing] * 8)
+            self.assertEqual(len(visits), 1)
+            clock.monotonic.return_value = 59
+            self.assertEqual(request_batch(), [missing] * 8)
+            self.assertEqual(len(visits), 1)
+            clock.monotonic.return_value = 60
+            self.assertEqual(request_batch(), [missing] * 8)
+            self.assertEqual(len(visits), 2)
+            self.install('kimi')
+            clock.monotonic.return_value = 119
+            self.assertEqual(probe.check(), missing)
+            clock.monotonic.return_value = 120
+            self.assertEqual(probe.check(), ((str(candidate),), None))
 
     def test_broken_executable_and_probe_cache(self):
         self.install('grok', 'exit 99')
