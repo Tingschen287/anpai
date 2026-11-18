@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import tempfile
 import unittest
@@ -70,7 +71,7 @@ def end(stop="end_turn", sid=native, usage=DEFAULT_USAGE):
 
 def cancel(signum, frame):
     if mode == "no_receipt":
-        return  # A CLI that ignores SIGINT cannot be confirmed stopped.
+        return  # Exercise escalation when the CLI ignores SIGINT.
     if mode in ("real_command", "real_delayed"):
         if mode == "real_delayed":
             time.sleep(.6)
@@ -111,6 +112,12 @@ if mode == "no_usage":
 if mode == "stderr":
     os.write(2, b"synthetic-private-diagnostic" * 10000)
 text("就绪")
+if mode == "crash_child":
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    Path(prompt.get("tag", "child") + ".pid").write_text(str(child.pid))
+    sys.exit(42)
 if mode in ("real_command", "real_delayed", "natural_child"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -299,6 +306,43 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.assertEqual(args[args.index("--resume") + 1], native)
         self.assertNotIn("--session-id", args)
 
+    def test_session_journal_rejects_links_to_another_session(self):
+        native, other = str(uuid.uuid4()), str(uuid.uuid4())
+        self.session.native_id, self.session.fresh = native, True
+        self.session.env["GROK_HOME"] = self.tmp.name
+        base = Path(self.tmp.name, "sessions", quote(self.session.workdir, safe=""))
+        foreign = base / other
+        foreign.mkdir(parents=True)
+        (foreign / "events.jsonl").write_text('{"type":"session_created"}\n')
+        own = base / native
+        own.symlink_to(foreign, target_is_directory=True)
+        self.assertFalse(self.cli._session_created(self.session))
+        own.unlink()
+        own.mkdir()
+        (own / "events.jsonl").symlink_to(foreign / "events.jsonl")
+        self.assertFalse(self.cli._session_created(self.session))
+        (own / "events.jsonl").unlink()
+        os.link(foreign / "events.jsonl", own / "events.jsonl")
+        self.assertFalse(self.cli._session_created(self.session))
+        (own / "events.jsonl").unlink()
+        (own / "events.jsonl").write_text('{"type":"session_created"}\n')
+        self.assertTrue(self.cli._session_created(self.session))
+
+    def test_event_with_other_session_id_cannot_confirm_resume(self):
+        from core.connectors.claude import Turn
+
+        native, other = str(uuid.uuid4()), str(uuid.uuid4())
+        self.session.native_id, self.session.fresh = native, True
+        turn = Turn("early", self.session)
+        for kind in ("text", "thought", "tool_call", "usage"):
+            for key in ("sessionId", "session_id"):
+                with self.subTest(kind=kind, key=key):
+                    with self.assertRaises(ValueError):
+                        self.cli._map(turn, {"type": kind, "data": "x", key: other})
+                    self.assertTrue(self.session.fresh)
+        self.cli._map(turn, {"type": "text", "data": "ok", "sessionId": native})
+        self.assertFalse(self.session.fresh)
+
     def test_08_interrupt_receipt_late_events_and_next_write_blocked(self):
         turn = self.send(mode="cancel")
         self.ready(turn)
@@ -350,12 +394,17 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.assertEqual(turn.state, "interrupted")
         self.assertTrue(all(e["data"]["late"] for e in events))
 
-    def test_08_no_cancel_receipt_is_unknown(self):
+    def test_08_ignored_interrupt_force_killed_and_confirmed_stopped(self):
         turn = self.send(mode="no_receipt")
         self.ready(turn)
         self.cli.interrupt(self.session, **self.lease())
         self.output(turn)
-        self.assertEqual(turn.state, "unknown")
+        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.process.returncode, -signal.SIGKILL)
+        self.assertTrue(turn.stopped)
+        self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.output(self.send())
+        self.assertEqual(self.session.turn.state, "succeeded")
 
     def test_09_exit_zero_without_end_is_unknown_and_blocks_next_write(self):
         for mode in ("missing_end", "die"):

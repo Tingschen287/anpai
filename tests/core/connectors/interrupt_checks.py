@@ -18,10 +18,17 @@ class InterruptChecks:
     def child_identity(self, tag):
         marker = Path(self.tmp.name, tag + '.pid')
         deadline = time.monotonic() + 4
-        while not marker.exists() and time.monotonic() < deadline:
+        value = ''
+        while time.monotonic() < deadline:
+            try:
+                value = marker.read_text().strip()
+            except FileNotFoundError:
+                pass
+            if value.isdigit():
+                break
             time.sleep(.01)
-        self.assertTrue(marker.exists(), tag)
-        pid = int(marker.read_text())
+        self.assertTrue(value.isdigit(), tag)
+        pid = int(value)
         identity = _process_key(self.cli._process_info(pid))
 
         def clean():
@@ -113,8 +120,21 @@ class InterruptChecks:
             self.assertEqual(turn.state, 'running')
             self.assertIsNone(turn.cancel_at)
         self.cli.interrupt(self.session, **self.lease())
-        self.output(turn)
-        self.assertEqual(turn.state, 'interrupted')
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, 'interrupted', {
+            'returncode': turn.process.returncode,
+            'cancel_at': turn.cancel_at,
+            'exited_before_cleanup': turn.exited_before_cleanup,
+            'observation_error': turn.observation_error,
+            'snapshot_error': turn.snapshot_error,
+            'cleanup_error': turn.cleanup_error,
+            'stopped': turn.stopped,
+            'unverified_processes': turn.unverified_processes,
+            'observed_count': len(turn.observed_descendants),
+            'snapshot_count': len(turn.cancel_snapshot or {}),
+            'errors': [event['data'].get('payload') for event in events
+                       if event['data'].get('kind') == 'error'],
+        })
 
     def test_identity_read_error_after_signal_drains_unknown(self):
         turn = self.send(mode='real_delayed', tag='read-after')
@@ -129,6 +149,18 @@ class InterruptChecks:
         self.assertTrue(self.alive(child))
         with self.assertRaises(ConnectorError):
             self.send()
+
+    def test_crashed_cli_with_live_group_child_blocks_explicit_resume(self):
+        turn = self.send(mode='crash_child', tag='crash-child')
+        child = self.child_identity('crash-child')
+        self.output(turn)
+        self.assertEqual(turn.process.returncode, 42)
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
+        self.assertTrue(self.alive(child))
+        self.assertFalse(turn.stopped)
+        with self.assertRaises(ConnectorError) as denied:
+            self.cli.resume(self.session, 'after-crash', confirmed=True, **self.lease())
+        self.assertEqual(denied.exception.code, 'TURN_STOP_UNCONFIRMED')
 
     def test_cleanup_exception_drains_unknown_and_blocks_next_write(self):
         turn = self.send(mode='real_delayed', tag='exception')

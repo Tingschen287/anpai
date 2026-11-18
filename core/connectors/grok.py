@@ -44,6 +44,8 @@ class _Prompt:
 
 
 class GrokConnector(ProcessLifecycle):
+    confirm_forced_interrupt = True
+    verify_abnormal_descendants = True
     external_isolation = 'none'
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
@@ -99,11 +101,16 @@ class GrokConnector(ProcessLifecycle):
             if not home:
                 user_home = session.env.get("HOME", os.environ.get("HOME", str(Path.home())))
                 home = str(Path(user_home) / ".grok")
-            directory = Path(home) / "sessions" / quote(session.workdir, safe="") / session.native_id
+            workspace = Path(home) / "sessions" / quote(session.workdir, safe="")
+            directory = workspace / session.native_id
+            if workspace.is_symlink() or directory.is_symlink():
+                return False
             for name in ("events.jsonl", "updates.jsonl", "chat_history.jsonl"):
                 journal = directory / name
-                if journal.is_file() and journal.stat().st_size > 0:
-                    return True
+                if not journal.is_symlink() and journal.is_file():
+                    info = journal.stat()
+                    if info.st_nlink == 1 and info.st_size > 0:
+                        return True
             return False
         except (OSError, TypeError, ValueError):
             return False
@@ -243,6 +250,9 @@ class GrokConnector(ProcessLifecycle):
         if not isinstance(raw, dict):
             raise ValueError("invalid record")
         kind = raw.get("type")
+        for key in ("sessionId", "session_id"):
+            if key in raw and turn.session.native_id and raw[key] != turn.session.native_id:
+                raise ValueError("native id changed")
         # A model/tool event proves the explicitly named session accepted this
         # prompt, even if SIGINT prevents Grok from emitting its final end line.
         # The next turn must resume that session instead of creating it again.

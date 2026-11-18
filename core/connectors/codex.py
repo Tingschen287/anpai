@@ -28,6 +28,8 @@ BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-ho
 
 
 class CodexConnector(ProcessLifecycle):
+    confirm_forced_interrupt = True
+    verify_abnormal_descendants = True
     external_isolation = 'none'
     """One `codex exec --json` process per turn. The service owns leases and the ledger.
 

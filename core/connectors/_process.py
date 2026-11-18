@@ -26,6 +26,10 @@ def _process_key(info):
     return info.pid, info.started, info.uid
 
 
+class _ProcessTable(dict):
+    sessions = None
+
+
 class ProcessLifecycle:
     def _poll(self, turn):
         with self.gate.lock:
@@ -81,19 +85,30 @@ class ProcessLifecycle:
             group == turn.process.pid and not state.startswith('Z')
             for _, group, _, state in table.values())
 
-    @staticmethod
-    def _process_table():
+    @classmethod
+    def _process_table(cls):
         """Read ancestry and groups without using executable names as identity."""
         try:
-            proc = run_process(['ps', '-axo', 'pid=,ppid=,pgid=,uid=,stat='],
+            fields = 'pid=,ppid=,pgid=,uid=,stat='
+            with_sessions = sys.platform.startswith('linux')
+            if with_sessions:
+                fields += ',sess='
+            proc = run_process(['ps', '-axo', fields],
                                   capture_output=True, text=True, check=True, timeout=2,
                                   env={**os.environ, 'LC_ALL': 'C'})
-            table = {}
+            table = _ProcessTable() if with_sessions else {}
+            if with_sessions:
+                table.sessions = {}
             for line in proc.stdout.splitlines():
-                pid, parent, group, uid, state = line.split()
+                if with_sessions:
+                    pid, parent, group, uid, state, session = line.split()
+                else:
+                    pid, parent, group, uid, state = line.split()
                 table[int(pid)] = (int(parent), int(group), int(uid), state)
+                if with_sessions:
+                    table.sessions[int(pid)] = int(session)
             return table
-        except (OSError, SubprocessError, ValueError):
+        except (OSError, SubprocessError, ValueError, IndexError):
             return None
 
     @staticmethod
@@ -134,6 +149,12 @@ class ProcessLifecycle:
     @classmethod
     def _session_processes(cls, sessions, table):
         """Find live members of the private sessions, including reparented children."""
+        snapshot = getattr(table, 'sessions', None)
+        if snapshot is not None:
+            if set(snapshot) != set(table):
+                return None
+            return {pid for pid, (_, _, _, state) in table.items()
+                    if not state.startswith('Z') and snapshot.get(pid) in sessions}
         members = set()
         try:
             for pid, (_, _, _, state) in table.items():
@@ -398,7 +419,39 @@ class ProcessLifecycle:
 
     def _all_stopped(self, turn):
         if turn.cancel_at is None:
-            return self._poll(turn) is not None
+            if self._poll(turn) is None:
+                return False
+            if (not getattr(self, 'verify_abnormal_descendants', False) or
+                    (turn.process.returncode == 0 and turn.result_seen)):
+                return True
+            # A crashed CLI can leave both group members and previously seen
+            # detached descendants alive. Neither is safe to resume over.
+            if not self._stopped(turn):
+                return False
+            table = self._process_table()
+            if table is None:
+                return False
+            for identity, previous in turn.observed_descendants.items():
+                entry = table.get(previous.pid)
+                if entry is not None and entry[3].startswith('Z'):
+                    continue
+                try:
+                    current = self._process_info(previous.pid)
+                except ProcessLookupError:
+                    if entry is not None:
+                        return False
+                    try:
+                        os.kill(previous.pid, 0)
+                    except ProcessLookupError:
+                        continue
+                    except OSError:
+                        return False
+                    return False
+                except (OSError, ValueError, IndexError):
+                    return False
+                if _process_key(current) == identity:
+                    return False
+            return True
         if not self._stopped(turn) or turn.cleanup_error:
             return False
         alive, issue = self._inspect_cancelled(turn)
@@ -493,11 +546,17 @@ class ProcessLifecycle:
                         failure = failure or 'process_cleanup_unconfirmed'
             try:
                 turn.stopped = proc.returncode is not None and self._all_stopped(turn)
-                if turn.cancel_at is not None and turn.exited_before_cleanup and not failure:
+                forced_interrupt = (getattr(self, 'confirm_forced_interrupt', False) and
+                                    cancelled and proc.returncode == -signal.SIGKILL and
+                                    failure in ('receipt_timeout', 'drain_timeout'))
+                if turn.cancel_at is not None and ((turn.exited_before_cleanup and not failure)
+                                                   or forced_interrupt):
                     deadline = time.monotonic() + .5
                     while not turn.stopped and time.monotonic() < deadline:
                         time.sleep(.01)
                         turn.stopped = self._all_stopped(turn)
+                if forced_interrupt and turn.stopped:
+                    failure = None
             except Exception:
                 turn.stopped = False
                 failure = failure or 'process_cleanup_unconfirmed'
@@ -526,7 +585,10 @@ class ProcessLifecycle:
         reported_failure = (proc.returncode is not None and proc.returncode > 0 and
                             turn.cancel_at is None and turn.result_state == "failed")
         abnormal_exit = proc.returncode != 0 and not reported_failure
-        if (turn.cancel_at is not None and turn.exited_before_cleanup
+        stopped_by_interrupt = (turn.exited_before_cleanup or
+                                (getattr(self, 'confirm_forced_interrupt', False) and
+                                 proc.returncode == -signal.SIGKILL))
+        if (turn.cancel_at is not None and stopped_by_interrupt
                 and not failure and turn.stopped):
             turn.stop_kind = "cancel_receipt" if turn.state == "interrupted" else "execution_stopped"
             turn.state, turn.session.state = "interrupted", "idle"

@@ -41,7 +41,7 @@ def fake_main():
 
     def cancel(signum, frame):
         if mode == "no_receipt":
-            return  # A CLI that ignores SIGINT cannot be confirmed stopped.
+            return  # Exercise escalation when the CLI ignores SIGINT.
         if mode in ("real_command", "real_delayed"):
             if mode == "real_delayed":
                 time.sleep(.6)
@@ -75,6 +75,12 @@ def fake_main():
         os.write(2, b"synthetic-private-diagnostic" * 1000)
     if mode not in ("snapshot", "blocks"):
         text("item_ready", "就绪")
+    if mode == "crash_child":
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        Path(request.get("tag", "child") + ".pid").write_text(str(child.pid))
+        sys.exit(42)
     if mode in ("real_command", "real_delayed", "natural_child"):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -341,12 +347,16 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         self.assertEqual(turn.stop_kind, "execution_stopped")
         self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
 
-    def test_08_no_cancel_receipt_is_unknown(self):
+    def test_08_ignored_interrupt_force_killed_and_confirmed_stopped(self):
         turn = self.send(mode="no_receipt")
         self.ready(turn)
         self.cli.interrupt(self.session, **self.lease())
         self.output(turn)
-        self.assertEqual(turn.state, "unknown")
+        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.process.returncode, -signal.SIGKILL)
+        self.assertTrue(turn.stopped)
+        self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
 
     def test_sigkill_after_success_receipt_is_unknown(self):
         self._abnormal_after_success_receipt("receipt_kill", -9)
