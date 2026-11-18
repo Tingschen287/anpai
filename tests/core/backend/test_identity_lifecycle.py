@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -46,6 +47,75 @@ class IdentityLifecycleTests(unittest.TestCase):
     def create(self, sid, bot='bot'):
         self.store.create_session(sid, bot, 'fake', 'human', 'workspace')
 
+    def test_old_completion_marker_does_not_restore_superseded_http_credentials(self):
+        for case in ('conflicting_sources', 'last_sessions_empty'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                path = root / 'run' / 'session-identities.json'
+                shards = path.with_name(path.name + '.d')
+                path.parent.mkdir(mode=0o700)
+                shards.mkdir(mode=0o700)
+                (shards / 'records').mkdir(mode=0o700)
+                (shards / 'sessions').mkdir(mode=0o700)
+                item = record('old', 'synthetic-old', 'bot')
+                digest = identity_store._key(item['token'])
+                identity_store._atomic_write(shards / 'records' / digest, json.dumps(item).encode())
+                identity_store._atomic_write(shards / 'sessions' / identity_store._key('old'), digest.encode())
+                old_marker = shards / 'migration-complete'
+                new_marker = shards / 'migration-complete-v2'
+                identity_store._atomic_write(old_marker, b'1')
+                backup = path.with_name(path.name + '.bak')
+                if case == 'conflicting_sources':
+                    legacy(path, {})
+                    legacy(backup, {'old': item})
+                else:
+                    backup.write_text('{"version":1,"sessions":' + json.dumps({'old': item}) +
+                                      ',"sessions":{}}', encoding='utf-8')
+                    backup.chmod(0o600)
+                store = ledger(root)
+                try:
+                    store.create_bot('bot', 'synthetic', {})
+                    store.create_session('old', 'bot', 'fake', 'human', 'workspace')
+                    statuses, markers = [], []
+                    open_private = identity_store._open_private
+                    def checked_open(target):
+                        if target == old_marker:
+                            raise AssertionError('old completion marker was opened')
+                        return open_private(target)
+                    for _ in range(2):
+                        with patch.object(identity_store, '_open_private', side_effect=checked_open):
+                            with self.assertLogs('core.identity.sessions', level='WARNING') \
+                                    if case == 'conflicting_sources' else nullcontext() as logs:
+                                backend = Backend(store, root).start()
+                        if case == 'conflicting_sources':
+                            self.assertEqual(len(logs.output), 1)
+                            self.assertIn('已忽略旧完成标记', logs.output[0])
+                        try:
+                            service = LocalService(root, port=0).start()
+                            try:
+                                service.backend, service.events = backend, backend.events
+                                connection = http.client.HTTPConnection(*service.address, timeout=5)
+                                try:
+                                    connection.request('GET', '/v1/status', headers={
+                                        'Authorization': 'Bearer ' + service.token,
+                                        'X-Anpai-Session': item['token']})
+                                    response = connection.getresponse()
+                                    statuses.append(response.status)
+                                    response.read()
+                                finally:
+                                    connection.close()
+                                markers.append(new_marker.exists())
+                            finally:
+                                service.close()
+                        finally:
+                            backend.close()
+                    self.assertEqual(statuses, [403, 403])
+                    # A valid single source completes after removing unverified leftovers.
+                    self.assertEqual(markers, [case == 'last_sessions_empty'] * 2)
+                    self.assertEqual(old_marker.read_bytes(), b'1')
+                finally:
+                    store.close()
+
     def test_failed_marker_sync_blocks_collection_until_durable_and_prevents_resurrection(self):
         self.store.create_bot('bot', 'synthetic', {})
         self.create('ended')
@@ -54,7 +124,7 @@ class IdentityLifecycleTests(unittest.TestCase):
         item = record('ended', 'synthetic-old', 'bot')
         legacy(path, {'ended': item})
         real_sync = identity_store._sync_dir
-        marker = path.with_name(path.name + '.d') / 'migration-complete'
+        marker = path.with_name(path.name + '.d') / 'migration-complete-v2'
         def failed_marker_sync(directory):
             if Path(directory) == marker.parent and marker.exists():
                 raise OSError('simulated marker sync failure')

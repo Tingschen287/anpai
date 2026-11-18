@@ -13,7 +13,7 @@ from pathlib import Path
 LOG = logging.getLogger(__name__)
 _DIGEST = re.compile(r'^[0-9a-f]{64}$')
 _TEMP_SHARD = re.compile(r'^\.[0-9a-f]{64}\.[0-9a-f]{16}\.tmp$')
-_TEMP_MARKER = re.compile(r'^\.migration-complete\.[0-9a-f]{16}\.tmp$')
+_TEMP_MARKER = re.compile(r'^\.migration-complete(?:-v2)?\.[0-9a-f]{16}\.tmp$')
 
 
 def _key(value):
@@ -112,7 +112,7 @@ class SessionIdentities:
             self.records = self.directory / 'records'
             self.sessions = self.directory / 'sessions'
             self.backup = self.path.with_name(self.path.name + '.bak')
-            self.marker = self.directory / 'migration-complete'
+            self.marker = self.directory / 'migration-complete-v2'
             with self._lock:
                 self.reclamation_ready = self._migrate()
 
@@ -295,6 +295,8 @@ class SessionIdentities:
             self._migration_records = None
             return True
         except (OSError, ValueError, RecursionError):
+            if os.path.lexists(self.directory / 'migration-complete'):
+                reason += '；已忽略旧完成标记'
             LOG.warning('会话身份待迁移（%s）：%s。见 core/identity/README.md「迁移停在待迁移时怎么办」',
                         reason, location)
             return False

@@ -36,7 +36,7 @@ class SessionIdentityTests(unittest.TestCase):
             path = Path(directory) / 'identities.json'
             real_write = identity_store._atomic_write
             def fail_marker(target, data):
-                if target.name == 'migration-complete':
+                if target.name == 'migration-complete-v2':
                     raise OSError('simulated marker failure')
                 return real_write(target, data)
             with patch.object(identity_store, '_atomic_write', side_effect=fail_marker):
@@ -56,6 +56,7 @@ class SessionIdentityTests(unittest.TestCase):
             path.chmod(0o600)
             identities = SessionIdentities(path)
             self.assertTrue(identities.marker.is_file())
+            self.assertEqual(identities.marker.name, 'migration-complete-v2')
             self.assertIsNone(identities.authenticate(old['token']))
             self.assertEqual(identities.authenticate(current['token']), current['identity'])
             self.assertIsNone(SessionIdentities(path).authenticate(old['token']))
@@ -318,7 +319,8 @@ assert identities.authenticate(identities.issue('new', 'bot', 'owner'))
             suffix = '.0123456789abcdef.tmp'
             names = [identities.records / ('.' + 'a' * 64 + suffix),
                      identities.sessions / ('.' + 'b' * 64 + suffix),
-                     identities.directory / ('.migration-complete' + suffix)]
+                     identities.directory / ('.migration-complete' + suffix),
+                     identities.directory / ('.migration-complete-v2' + suffix)]
             preserved = [identities.records / ('.' + 'c' * 64 + '.bad.tmp'),
                          identities.directory / ('.' + 'd' * 64 + suffix),
                          identities.sessions / ('.' + 'e' * 64 + suffix + '.other')]
@@ -603,7 +605,7 @@ assert not list(identities.sessions.glob('.*.tmp'))
                     real_sync(target)
 
                 def write(target, data):
-                    if Path(target).name == 'migration-complete':
+                    if Path(target).name == 'migration-complete-v2':
                         events.append(('marker', 'begin'))
                     real_write(target, data)
 
