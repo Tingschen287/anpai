@@ -186,10 +186,23 @@ struct ConversationView: View {
                       case .message(let row):
                         HStack {
                             if row.outgoing { Spacer(minLength: 60) }
-                            PlainExternalText(value: row.text).padding(Space.s).frame(maxWidth: geometry.size.width * 0.78, alignment: .leading)
+                            Group {
+                                if row.failedBody != nil {
+                                    HStack {
+                                        Text("读取失败")
+                                        Button("重试") { Task { await model.retryHistoryBody(row.id) } }
+                                            .accessibilityIdentifier("conversation-retry-body-\(row.id)")
+                                    }.font(.system(size: 12)).foregroundStyle(.secondary)
+                                } else {
+                                    PlainExternalText(value: row.text)
+                                }
+                            }.padding(Space.s).frame(maxWidth: geometry.size.width * 0.78, alignment: .leading)
                                 .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                             if !row.outgoing { Spacer(minLength: 60) }
                         }
+                      case .gap(let gap):
+                        Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                            .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
                       case .turn(let turn):
                         let persisted = model.outputIsInHistory(turn)
                         if !turn.text.isEmpty && !persisted { PlainExternalText(value: turn.text).padding(Space.s) }
@@ -212,8 +225,12 @@ struct ConversationView: View {
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
                }
                .onChange(of: model.currentTurns) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
-               .onChange(of: model.history) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
+               .onChange(of: model.history.map(\.id)) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
               }
+            }
+            if model.unreadableMessages > 0 {
+                Text("消息读取失败：\(model.unreadableMessages)").font(.caption).foregroundStyle(.red)
+                    .accessibilityIdentifier("conversation-history-failures")
             }
             if let message = model.message {
                 HStack {

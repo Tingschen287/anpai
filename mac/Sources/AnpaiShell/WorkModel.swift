@@ -13,6 +13,7 @@ final class WorkModel {
     var handoffs: [String: [AnpaiAPI.Ref]] = [:]
     var handoffFailures: Set<String> = []
     var error: String?
+    var unreadableTasks = 0
     var content: AnpaiAPI.Content?
     var contentError: String?
     var projection: Projection?
@@ -81,7 +82,18 @@ final class WorkModel {
         guard !loading else { return }
         loading = true; defer { loading = false }
         do {
-            tasks = try await pages(["v1", "tasks"], as: AnpaiAPI.Task.self)
+            var after = 0, items: [AnpaiAPI.Task] = [], failures = 0
+            while true {
+                let page = try await client.get(["v1", "tasks"], query: ["after": String(after), "limit": "100"],
+                                                as: AvailablePage<AnpaiAPI.Task>.self)
+                items += page.values
+                failures += page.failures
+                guard let next = page.next_after else { break }
+                guard next > after else { throw APIClientError.invalidResponse }
+                after = next
+            }
+            tasks = items
+            unreadableTasks = failures
             var projected: [String: Projection] = [:]
             for task in tasks where task.graph_ref != nil {
                 projected[task.id] = try? await client.get(["v1", "tasks", task.id, "projection"], as: Projection.self)

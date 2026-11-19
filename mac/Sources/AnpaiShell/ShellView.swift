@@ -91,6 +91,13 @@ public struct ShellView: View {
                     .offset(x: layout.rail + 24, y: -80)
                 }
             }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if conversation.unreadableSnapshotRows > 0 {
+                    Text("快照读取失败：\(conversation.unreadableSnapshotRows)").font(.caption)
+                        .foregroundStyle(.red).padding(.vertical, Space.xs)
+                        .accessibilityIdentifier("shell-snapshot-failures")
+                }
+            }
             .background(ShellPalette.background(dark))
             .foregroundStyle(ShellPalette.text(dark))
             // Hovering a ring shows its system tooltip and nothing else; a press
