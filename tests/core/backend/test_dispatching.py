@@ -230,6 +230,34 @@ class DispatchingTests(TaskFixture):
         self.assertTrue(rows(self.store, 'SELECT turn_id FROM turn_stop_evidence WHERE turn_id=?', run['id']))
         self.assertFalse(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
 
+    def test_a07_interrupted_handoff_write_error_keeps_stop_evidence(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        held[0].output('打断前的输出\n')
+        self.store.transition_turn(run['id'], 'cancel_pending')
+        events = [{'type': 'session.turn_event', 'data': {'kind': 'error', 'payload': {'receipt': 'confirmed'}}}]
+        handle = SimpleNamespace(read=lambda: iter(events), wait=lambda: 'interrupted',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=1, exited_before_cleanup=True,
+            stopped=True, stop_kind='cancel_receipt', cancel_processes=None, cancel_groups=None,
+            cancel_snapshot=None, cleanup_error=None)
+        with patch('core.backend.sessions.save_handoff', side_effect=session_backend.HandoffWriteError):
+            ClaudeCode._pump(held[0], handle)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertEqual(json.loads(errors[-1]['payload'])['code'], 'HANDOFF_WRITE_FAILED')
+        evidence = rows(self.store, 'SELECT kind,evidence_ref FROM turn_stop_evidence WHERE turn_id=?', run['id'])
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]['kind'], 'cancel_receipt')
+        ref = json.loads(evidence[0]['evidence_ref'])
+        recorded = json.loads((self.directory / ref['path']).read_text())
+        self.assertEqual((recorded['receipt'], recorded['returncode'], recorded['process_group_stopped']),
+                         ('confirmed', 0, True))
+        self.assertFalse(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
     def test_a07_unrelated_oserror_is_not_misreported_as_handoff_write_failure(self):
         owner, worker = self.bot('owner'), self.bot('worker')
         session, _ = self.session(worker)

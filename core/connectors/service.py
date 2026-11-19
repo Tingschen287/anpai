@@ -255,13 +255,18 @@ class ClaudeCode(Connector):
                         for info in sorted((handle.cancel_snapshot or {}).values(), key=lambda item: item.pid)
                     ],
                     'cleanup_error': handle.cleanup_error}
-        if (state == 'interrupted' and handle.stopped and
-                turn.stopped(handle.stop_kind, {**final, **evidence})):
-            return
         try:
+            if (state == 'interrupted' and handle.stopped and
+                    turn.stopped(handle.stop_kind, {**final, **evidence})):
+                return
             turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
         except HandoffWriteError:
-            turn.message = None  # Do not retry the failed handoff write while settling.
-            turn.finish('unknown', {'code': 'HANDOFF_WRITE_FAILED', 'reason': '交回正文写入失败，请人工确认'})
+            with turn.lock, atomic(turn.backend.store):
+                turn.message = None  # Do not retry the failed handoff write while settling.
+                turn.finish('unknown', {'code': 'HANDOFF_WRITE_FAILED', 'reason': '交回正文写入失败，请人工确认'})
+                if handle.stopped:
+                    kind = handle.stop_kind if state == 'interrupted' else 'execution_stopped'
+                    turn.stopped(kind, {**final, **evidence} if state == 'interrupted' else evidence)
+            return
         if handle.stopped:  # the process group is gone: the turn can be resolved by the owner
             turn.stopped('execution_stopped', evidence)
