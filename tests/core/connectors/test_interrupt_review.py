@@ -425,7 +425,7 @@ class DeliveryRaceTests(unittest.TestCase):
             session = Session("s", tmp, "r", state="idle")
             turn = Turn("t", session, state="succeeded", stopped=True)
             turn.process = unittest.mock.Mock(returncode=0)
-            prompt = _Prompt(path, tmp, b"incomplete input", fd=writer, sent=5)
+            prompt = _Prompt(path, b"incomplete input", None, fd=writer, sent=5)
             try:
                 os.write(writer, b"incom")
                 cli._discard_after_exit(turn, prompt)
@@ -528,7 +528,7 @@ class DeliveryRaceTests(unittest.TestCase):
             turn = Turn("t", session, state="unknown", cancel_at=1, stopped=False)
             turn.process = unittest.mock.Mock(returncode=130)
             turn.process.poll.return_value = 130
-            prompt = _Prompt(path, tmp, b"incomplete input", fd=writer_fd, sent=5)
+            prompt = _Prompt(path, b"incomplete input", None, fd=writer_fd, sent=5)
             try:
                 os.write(writer_fd, b"incom")
                 cli._discard_after_exit(turn, prompt)

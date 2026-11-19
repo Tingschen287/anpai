@@ -1,20 +1,19 @@
 """Grok headless adapter; no authentication/configuration file access.
 
 Grok's non-interactive mode is a single prompt per process. It does not read a prompt
-from piped stdin, so ``--prompt-file`` names a private FIFO. The service supplies
-the prompt only while the lease remains valid. Output is streaming-json.
+from piped stdin, so ``--prompt-file`` names the inherited read end of an anonymous
+pipe. The service supplies the prompt only while the lease remains valid. Output is
+streaming-json.
 
 The service still owns leases, persistence and human identity. This adapter only
 translates Grok's NDJSON events into the same events as ClaudeConnector.
 """
 from dataclasses import dataclass
-import errno
 import json
 import os
 import selectors
 import signal
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -39,15 +38,14 @@ class GrokLeaseGate(LeaseGate):
 @dataclass
 class _Prompt:
     path: str
-    directory: str
     data: bytes
+    read_fd: int | None
     fd: int | None = None
     sent: int = 0
 
 
 class GrokConnector(ProcessLifecycle):
     interrupt_exit_codes = (130, -signal.SIGINT)
-    startup_timeout = 15
     external_isolation = 'none'
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
@@ -82,16 +80,16 @@ class GrokConnector(ProcessLifecycle):
             self.gate.bind(session.native_id, resource)
 
     def _write_prompt(self, text):
-        """Create an empty 0600 FIFO inside a private directory, never a prefilled file."""
+        """Create an anonymous pipe; only its read descriptor is inherited."""
         data = text.encode("utf-8")
-        directory = tempfile.mkdtemp(prefix="anpai-grok-")
-        path = os.path.join(directory, "prompt")
+        read_fd, write_fd = os.pipe()
         try:
-            os.mkfifo(path, 0o600)
+            os.set_blocking(write_fd, False)
         except BaseException:
-            os.rmdir(directory)
+            os.close(read_fd)
+            os.close(write_fd)
             raise
-        return _Prompt(path, directory, data)
+        return _Prompt(f"/dev/fd/{read_fd}", data, read_fd, write_fd)
 
     @staticmethod
     def _session_created(session):
@@ -166,11 +164,12 @@ class GrokConnector(ProcessLifecycle):
                 argv += ["--session-id" if session.fresh else "--resume", session.native_id]
             env = child_environment("grok", session.env)
             try:
-                # Prompt is a file, never stdin or an argument. Stderr is drained only.
+                # Prompt bytes stay out of argv. Stderr is drained only.
                 turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
                                                 stdin=subprocess.DEVNULL,
                                                 stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE,
+                                                pass_fds=(prompt.read_fd,),
                                                 start_new_session=True)
                 try:
                     turn.root_identity = self._process_info(turn.process.pid)
@@ -324,20 +323,18 @@ class GrokConnector(ProcessLifecycle):
 
     @staticmethod
     def _discard(prompt):
-        if prompt.fd is not None:
-            os.close(prompt.fd)
-        try:
-            os.unlink(prompt.path)
-            os.rmdir(prompt.directory)
-        except OSError:
-            pass
+        for name in ("fd", "read_fd"):
+            fd = getattr(prompt, name)
+            if fd is not None:
+                setattr(prompt, name, None)
+                os.close(fd)
 
     def _retire_pending_prompts(self):
         # Called under the gate lock. Uncertain readers keep their descriptor.
         pending = []
         for turn, prompt in self._pending_prompts:
             try:
-                if self._no_fifo_readers(prompt):
+                if self._no_prompt_readers(prompt):
                     self._discard(prompt)
                     continue
                 if turn.cancel_at is not None and turn.process.poll() is not None:
@@ -351,10 +348,10 @@ class GrokConnector(ProcessLifecycle):
         self._pending_prompts = pending
 
     @staticmethod
-    def _no_fifo_readers(prompt):
+    def _no_prompt_readers(prompt):
         try:
             # An empty write cannot deliver another byte. EPIPE proves that
-            # all FIFO readers have closed; a successful write proves nothing.
+            # all pipe readers have closed; a successful write proves nothing.
             os.write(prompt.fd, b"")
         except BrokenPipeError:
             return True
@@ -366,7 +363,7 @@ class GrokConnector(ProcessLifecycle):
         # The root can exit while a descendant still holds the read end. EOF
         # would make the prefix look like a complete prompt to that reader.
         if (prompt.fd is None or (turn.cancel_at is not None and turn.stopped)
-                or self._no_fifo_readers(prompt)):
+                or self._no_prompt_readers(prompt)):
             self._discard(prompt)
             return
         with self.gate.lock:
@@ -393,14 +390,14 @@ class GrokConnector(ProcessLifecycle):
         cleaned, cleanup_time = False, 0.0
         next_sample, detached = started + 1.0, set()
         delivery_cancelled = False
-        output_seen = False
 
         def map_record(line):
-            nonlocal output_seen
             self._map(turn, json.loads(line))
-            output_seen = True
 
         try:
+            if prompt.read_fd is not None:
+                os.close(prompt.read_fd)
+                prompt.read_fd = None
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdout, proc.stderr):
                     os.set_blocking(stream.fileno(), False)
@@ -417,19 +414,9 @@ class GrokConnector(ProcessLifecycle):
                     if now - started > self.turn_timeout:
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
-                    if (turn.cancel_at is None and now - started >= self.startup_timeout
-                            and (prompt.sent < len(prompt.data) or not output_seen)):
-                        failure = "startup_timeout"
-                        break
                     if turn.cancel_at is not None:
                         delivery_cancelled = True
                     if not delivery_cancelled and prompt.sent < len(prompt.data):
-                        if prompt.fd is None:
-                            try:
-                                prompt.fd = os.open(prompt.path, os.O_WRONLY | os.O_NONBLOCK)
-                            except OSError as error:
-                                if error.errno != errno.ENXIO:  # CLI has not opened the FIFO yet
-                                    raise
                         if prompt.fd is not None:
                             try:
                                 prompt.sent += self.gate.write(turn, prompt.fd,

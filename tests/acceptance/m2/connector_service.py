@@ -52,8 +52,8 @@ def _fake_cli(destination, family):
             source = source.replace('json.loads(req["params"]["prompt"][0]["text"])',
                                     'request_body(req["params"]["prompt"][0]["text"])')
         else:
-            source = source.replace('json.loads(read_prompt(prompt_path))',
-                                    'request_body(read_prompt(prompt_path))')
+            source = source.replace('json.loads(Path(prompt_path).read_text(encoding="utf-8"))',
+                                    'request_body(Path(prompt_path).read_text(encoding="utf-8"))')
     _write_cli(destination, f'''import json
 import os
 import sys

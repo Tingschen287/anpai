@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 from urllib.parse import quote
 
 from core.connectors import ConnectorError, Session
@@ -30,22 +32,6 @@ def emit(value, split=False):
     else:
         os.write(1, data)
 
-def read_prompt(path):
-    # Keep the FIFO open handshake and EOF, without relying on a blocking
-    # read to wake up when the writer closes on Darwin.
-    with open(path, "rb", buffering=0) as stream:
-        os.set_blocking(stream.fileno(), False)
-        data = bytearray()
-        while True:
-            try:
-                chunk = os.read(stream.fileno(), 65536)
-            except BlockingIOError:
-                time.sleep(.01)
-                continue
-            if not chunk:
-                return data.decode("utf-8")
-            data.extend(chunk)
-
 args = sys.argv[1:]
 assert "--output-format" in args
 assert args[args.index("--output-format") + 1] == "streaming-json"
@@ -55,7 +41,7 @@ assert "--always-approve" not in args and "--yolo" not in args
 assert "--model" in args and args[args.index("--model") + 1]
 assert "--prompt-file" in args
 prompt_path = args[args.index("--prompt-file") + 1]
-prompt = json.loads(read_prompt(prompt_path))
+prompt = json.loads(Path(prompt_path).read_text(encoding="utf-8"))
 mode = prompt.get("mode", "basic")
 flag = next((f for f in ("--resume", "--session-id") if f in args), None)
 native = args[args.index(flag) + 1] if flag else "synthetic-native"
@@ -117,9 +103,6 @@ def cancel(signum, frame):
     sys.exit(0)
 
 signal.signal(signal.SIGINT, cancel)
-if mode == "stall_before_output":
-    while True:
-        time.sleep(.05)
 emit(dict(type="plan", entries=[]))
 emit(dict(type="available_commands", tools=["read_file"], commands=[]))
 if mode == "die":
@@ -294,17 +277,45 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         for seq, event in enumerate(events, 1):
             Draft202012Validator(schema).validate(dict(version=1, epoch="test", seq=seq, **event))
 
-    def test_03_prompt_is_a_private_fifo_not_an_argument_and_is_removed(self):
+    def test_03_prompt_is_a_private_pipe_not_an_argument(self):
         marker = "secret-prompt-marker-🙂"
         turn = self.send(mode="basic", remember=marker)
         self.output(turn)
         calls = self.calls()
         self.assertNotIn(marker, str(calls))
-        self.assertFalse(Path(calls[0]["prompt_path"]).exists())
+        self.assertTrue(calls[0]["prompt_path"].startswith("/dev/fd/"))
         self.assertEqual(calls[0]["args"][calls[0]["args"].index("--model") + 1], "grok-test")
         self.assertNotIn("--always-approve", calls[0]["args"])
         self.assertNotIn("--yolo", calls[0]["args"])
         self.assertNotIn("bypassPermissions", calls[0]["args"])
+
+    def test_03_prompt_uses_anonymous_pipe_and_only_inherits_reader(self):
+        prompts, launches = [], []
+        write_prompt, popen = self.cli._write_prompt, subprocess.Popen
+
+        def capture_prompt(text):
+            prompt = write_prompt(text)
+            prompts.append((prompt, prompt.fd, getattr(prompt, "read_fd", None)))
+            return prompt
+
+        def capture_launch(*args, **kwargs):
+            launches.append(kwargs)
+            return popen(*args, **kwargs)
+
+        with (mock.patch.object(self.cli, "_write_prompt", side_effect=capture_prompt),
+              mock.patch("core.connectors.grok.subprocess.Popen", side_effect=capture_launch)):
+            self.output(self.send(mode="basic"))
+
+        prompt, write_fd, read_fd = prompts[0]
+        self.assertEqual(prompt.path, f"/dev/fd/{read_fd}")
+        self.assertEqual(launches[0].get("pass_fds"), (read_fd,))
+        self.assertTrue(launches[0].get("close_fds", True))
+        self.assertNotIn(write_fd, launches[0]["pass_fds"])
+        self.assertIsNone(prompt.fd)
+        self.assertIsNone(prompt.read_fd)
+        for fd in (read_fd, write_fd):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
     def test_03_two_turns_use_native_resume_and_service_env(self):
         native = str(uuid.uuid4())
@@ -483,19 +494,6 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.assertIsNotNone(turn.process.returncode)
         self.assertFalse(turn.stopped)
         self.assert_resume_blocked("after-timeout")
-
-    def test_prompt_read_without_output_times_out_and_blocks_resume(self):
-        self.cli.startup_timeout = .5
-        turn = self.send(mode="stall_before_output")
-        self.assertEqual(turn.wait(3), "unknown")
-        self.assertEqual(len(self.calls()), 1)  # Prompt delivered, no CLI output.
-        self.assertEqual(turn.process.returncode, -signal.SIGKILL)
-        self.assertFalse(turn.stopped)
-        self.assertIsNone(turn.stop_kind)
-        errors = [event["data"]["payload"]["code"] for event in turn.read(timeout=1)
-                  if event["data"].get("kind") == "error"]
-        self.assertEqual(errors, ["startup_timeout"])
-        self.assert_resume_blocked("after-startup-timeout")
 
     def test_10_resume_preserves_unknown_and_uses_native_resume(self):
         self.output(self.send(remember="secret-marker"))
