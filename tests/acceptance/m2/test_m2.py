@@ -93,6 +93,7 @@ class M2Acceptance(Case):
         owner, _ = self.bot('supervisor', studio='m2/a')
         task = self.task(owner)
         old = self.dispatch_run(task, worker, first)
+        self.assertEqual(self.wait_run(old)['status'], 'done')
         new = self.dispatch_run(task, updated, second)
         self.assertEqual((old['bot_version'], new['bot_version']), (worker['version'], updated['version']))
         other, _ = self.bot('other', studio='m2/c')
@@ -353,7 +354,9 @@ class M2Acceptance(Case):
         reviewer, _ = self.bot('reviewer', studio='m2/d')
         task = self.task(owner)
         done = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
-        self.dispatch_run(task, failed, self.session(failed, 'm2/c'))
+        self.assertEqual(self.wait_run(done)['status'], 'done')
+        prior = self.dispatch_run(task, failed, self.session(failed, 'm2/c'))
+        self.assertEqual(self.wait_run(prior)['status'], 'done')
         notes = self.content('验收意见')
         for actor in (owner, worker, failed):
             with self.subTest(actor=actor['type']):
@@ -385,6 +388,10 @@ class M2Acceptance(Case):
         reviewer, _ = self.bot('reviewer', studio='m2/c')
         token, _ = self.idle(self.session(reviewer, 'm2/c'))
         headers = {'X-Anpai-Session': token}
+        def worker_session():
+            workdir = 'm2/guard-' + uid()
+            (self.root / 'workspace' / workdir).mkdir(parents=True)
+            return self.session(worker, workdir)
         def running_task(change=True):
             task = self.task(owner, change=change)
             return self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'running'}, 200,
@@ -393,7 +400,7 @@ class M2Acceptance(Case):
             with self.subTest(state=state):
                 task = running_task()
                 self.control('fault', scenario='hold_run', status=state)
-                run = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
+                run = self.dispatch_run(task, worker, worker_session())
                 self.assertEqual(self.http('GET', '/v1/runs/' + run['id'])['status'], state)
                 self.http('POST', '/v1/reviews', {
                     'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass',
@@ -401,13 +408,13 @@ class M2Acceptance(Case):
                 self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
                           {'If-Match': f'"{task["revision"]}"'})
                 lookup = running_task(change=False)
-                held = self.dispatch_run(lookup, worker, self.session(worker, 'm2/b'))
+                held = self.dispatch_run(lookup, worker, worker_session())
                 self.assertEqual(held['status'], state)
                 self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, (409, 422),
                           {'If-Match': f'"{lookup["revision"]}"'})
         self.control('fault', scenario='clear')
         task = running_task()
-        self.wait_run(self.dispatch_run(task, worker, self.session(worker, 'm2/b')))
+        self.wait_run(self.dispatch_run(task, worker, worker_session()))
         self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, (409, 422),
                   {'If-Match': f'"{task["revision"]}"'})
         review = {'task_id': task['id'], 'revision': task['revision'],
@@ -421,7 +428,7 @@ class M2Acceptance(Case):
         self.http('PATCH', '/v1/tasks/' + task['id'], {'state': 'done'}, 200,
                   {'If-Match': f'"{task["revision"]}"'})
         lookup = running_task(change=False)
-        self.wait_run(self.dispatch_run(lookup, worker, self.session(worker, 'm2/b')))
+        self.wait_run(self.dispatch_run(lookup, worker, worker_session()))
         self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, 200,
                   {'If-Match': f'"{lookup["revision"]}"'})
         self.control('fault', scenario='hold_run', status='queued')
@@ -431,7 +438,7 @@ class M2Acceptance(Case):
                 if task['change']:
                     self.http('POST', '/v1/reviews', {**review, 'task_id': task['id'],
                               'revision': task['revision']}, 201, headers)
-                body = self.run_body(task, worker, self.session(worker, 'm2/b'))
+                body = self.run_body(task, worker, worker_session())
                 barrier = threading.Barrier(2)
                 def request(which):
                     barrier.wait(timeout=10)
@@ -539,9 +546,9 @@ class M2Acceptance(Case):
         self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), [{'n': 0}])
         left, right = self.session(first, 'm2/a'), self.session(second, 'm2/b')
         one = self.dispatch_run(task, first, left)
+        self.assertEqual(self.wait_run(one)['status'], 'done')
         two = self.dispatch_run(task, second, right)
         self.assertNotEqual(one['out_dir'], two['out_dir'])
-        self.assertEqual(self.wait_run(one)['status'], 'done')
         self.assertEqual(self.wait_run(two)['status'], 'done')
 
     def test_13_late_output_stays_on_the_old_run(self):

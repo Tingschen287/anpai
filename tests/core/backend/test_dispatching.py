@@ -1,11 +1,15 @@
 import time
 import json
+import concurrent.futures
+import threading
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import APIError
-from core.backend import Backend, Connector, ledger
+from core.backend import Backend, Connector, dispatching, ledger
 from core.backend.events import rows
+from core.store import StoreError
 from test_tasks import TaskFixture
 
 
@@ -66,6 +70,247 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
         self.assertEqual(rows(self.store, 'SELECT mid FROM messages'), [])
         self.assertEqual(self.worker.sent, [])
+
+    def test_a01_concurrent_dispatch_and_unknown_retry_guard(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        sessions = [self.session(worker)[0] for _ in range(2)]
+        task = self.task(owner)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        barrier = threading.Barrier(2)
+
+        def submit(index):
+            barrier.wait()
+            try:
+                run = self.make_run(task, sessions[index], key='race-' + str(index))
+                return ('created', index, run)
+            except APIError as error:
+                return ('rejected', index, error.code, error.message)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, range(2)))
+        created = [result for result in results if result[0] == 'created']
+        rejected = [result for result in results if result[0] == 'rejected']
+        self.assertEqual(len(created), 1, results)
+        self.assertEqual(len(rejected), 1, results)
+        self.assertEqual(rejected[0][2], 'CONFLICT')
+        self.assertIn('这件活', rejected[0][3])
+        index, run = created[0][1:]
+        self.assertEqual(self.make_run(task, sessions[index], key='race-' + str(index)), run)
+        self.assertEqual(len(held), 1)
+
+        held[0].finish('unknown', {'code': 'LOST_RESULT'})
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        with self.assertRaises(APIError) as caught:
+            self.make_run(task, sessions[1 - index], key='after-unknown')
+        self.assertEqual(caught.exception.code, 'CONFLICT')
+        self.assertIn('这件活', caught.exception.message)
+        self.store.transition_run(run['id'], 'failed')
+        self.make_run(task, sessions[1 - index], key='after-terminal')
+        self.assertEqual(len(held), 2)
+        held[1].finish('succeeded')
+        self.assertEqual(len(self.wait_for_runs(2)), 2)
+
+    def test_a02_concurrent_symlink_and_nested_workdirs(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        workspace = self.directory / 'workspace'
+        (workspace / 'project' / 'nested').mkdir(parents=True)
+        (workspace / 'alias').symlink_to(workspace / 'project', target_is_directory=True)
+        self.worker.workspace = workspace
+        sessions = [self.call('post_sessions', {'bot_id': worker['id'], 'workdir': directory})[1]
+                    for directory in ('alias', 'project/nested')]
+        tasks = [self.task(owner), self.task(owner)]
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        barrier = threading.Barrier(2)
+
+        def submit(index):
+            barrier.wait()
+            try:
+                run = self.make_run(tasks[index], sessions[index], key='dir-' + str(index))
+                return ('created', index, run)
+            except APIError as error:
+                return ('rejected', index, error.code, error.message)
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, range(2)))
+        created = [result for result in results if result[0] == 'created']
+        rejected = [result for result in results if result[0] == 'rejected']
+        self.assertEqual(len(created), 1, results)
+        self.assertEqual(len(rejected), 1, results)
+        self.assertEqual(rejected[0][2], 'CONFLICT')
+        self.assertIn('工作目录', rejected[0][3])
+        index, run = created[0][1:]
+        held[0].finish('unknown', {'code': 'LOST_RESULT'})
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        with self.assertRaises(APIError) as caught:
+            self.make_run(tasks[1 - index], sessions[1 - index], key='dir-unknown')
+        self.assertEqual(caught.exception.code, 'CONFLICT')
+        self.assertIn('工作目录', caught.exception.message)
+
+        query_task = self.task(owner, change=False)
+        self.make_run(query_task, sessions[1 - index], key='read-only')
+        held[1].finish('succeeded')
+        self.wait_for_runs(2)
+        self.store.transition_run(run['id'], 'failed')
+        self.make_run(tasks[1 - index], sessions[1 - index], key='dir-finished')
+        held[2].finish('succeeded')
+        self.wait_for_runs(3)
+
+    def test_a02_retargeted_symlink_uses_session_actual_workdir(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        workspace = self.directory / 'workspace'
+        (workspace / 'project' / 'nested').mkdir(parents=True)
+        (workspace / 'elsewhere').mkdir()
+        alias = workspace / 'alias'
+        alias.symlink_to(workspace / 'project', target_is_directory=True)
+        self.worker.workspace, self.worker.sessions = workspace, {}
+        original_start = self.worker.start
+
+        def start(session, executor):
+            actual = (workspace / session['workdir']).resolve()
+            self.worker.sessions[session['id']] = SimpleNamespace(workdir=str(actual))
+            return original_start(session, executor)
+
+        self.worker.start = start
+        sessions = [self.call('post_sessions', {'bot_id': worker['id'], 'workdir': directory})[1]
+                    for directory in ('alias', 'project/nested')]
+        tasks = [self.task(owner), self.task(owner)]
+        alias.unlink()
+        alias.symlink_to(workspace / 'elsewhere', target_is_directory=True)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        self.make_run(tasks[0], sessions[0])
+        with self.assertRaises(APIError) as caught:
+            self.make_run(tasks[1], sessions[1])
+        self.assertEqual(caught.exception.code, 'CONFLICT')
+        self.assertIn('工作目录', caught.exception.message)
+        self.assertEqual(len(held), 1)
+        held[0].finish('succeeded')
+        self.wait_for_runs(1)
+
+    def test_a02_missing_unknown_session_directory_is_refused(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        workspace = self.directory / 'workspace'
+        for directory in ('one', 'two'):
+            (workspace / directory).mkdir(parents=True)
+        self.worker.workspace, self.worker.sessions = workspace, {}
+        original_start = self.worker.start
+
+        def start(session, executor):
+            self.worker.sessions[session['id']] = SimpleNamespace(workdir=str(workspace / session['workdir']))
+            return original_start(session, executor)
+
+        self.worker.start = start
+        sessions = [self.call('post_sessions', {'bot_id': worker['id'], 'workdir': directory})[1]
+                    for directory in ('one', 'two')]
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        first = self.make_run(self.task(owner), sessions[0])
+        held[0].finish('unknown', {'code': 'LOST_RESULT'})
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        del self.worker.sessions[first['session_id']]
+        with self.assertRaises(APIError) as caught:
+            self.make_run(self.task(owner), sessions[1])
+        self.assertEqual(caught.exception.code, 'CONFLICT')
+        self.assertIn('WORKDIR_UNCONFIRMED', caught.exception.message)
+        self.assertEqual(len(held), 1)
+
+    def test_a06_dispatch_races_drop_and_unknown_still_blocks(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        task = self.task(owner)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        created, drop_started = threading.Event(), threading.Event()
+        create_run = self.store.create_run
+
+        def delayed_create(*args, **kwargs):
+            run = create_run(*args, **kwargs)
+            created.set()
+            if not drop_started.wait(5):
+                raise AssertionError('drop did not start')
+            return run
+
+        def drop():
+            if not created.wait(5):
+                raise AssertionError('dispatch did not enter its transaction')
+            drop_started.set()
+            try:
+                return self.patch_task(task, {'state': 'dropped'})
+            except APIError as error:
+                return error.code
+
+        with patch.object(self.store, 'create_run', side_effect=delayed_create):
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                run_future = pool.submit(self.make_run, task, session)
+                drop_future = pool.submit(drop)
+                run = run_future.result(timeout=10)
+                drop_result = drop_future.result(timeout=10)
+        self.assertEqual(drop_result, 'TURN_STOP_UNCONFIRMED')
+        self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
+        with self.assertRaises(StoreError) as caught:
+            self.store.update_task(task['id'], {'state': 'dropped'}, task['revision'])
+        self.assertIn('先停止', str(caught.exception))
+
+        held[0].finish('unknown', {'code': 'LOST_RESULT'})
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.error('TURN_STOP_UNCONFIRMED', 'patch_tasks_id', {'state': 'dropped'},
+                                    headers={'If-Match': f'"{task["revision"]}"'}, id=task['id']), 409)
+        self.store.transition_run(run['id'], 'failed')
+        self.assertEqual(self.patch_task(task, {'state': 'dropped'})['state'], 'dropped')
+
+    def test_a11_interrupt_then_late_quota_never_falls_back(self):
+        owner, first, _ = self.bot('owner'), self.bot('first'), self.bot('second')
+        session, _ = self.session(first)
+        task = self.task(owner)
+        pending = []
+        with patch.object(dispatching, '_activate', side_effect=lambda backend, value: pending.append(value)):
+            run = self.make_run(task, session)
+            turn = pending[0]['turn']
+            self.store.transition_turn(run['id'], 'cancel_pending')
+            self.assertFalse(turn.finish('failed', {'code': 'QUOTA_EXHAUSTED'}))
+            self.assertTrue(turn.stopped('execution_stopped', {'stopped': True}))
+            dispatching._watch(self.backend, run['id'], pending[0]['lease'], pending[0]['acquired'])
+            self.assertEqual(self.store.get_turn(run['id'])['state'], 'interrupted')
+            self.assertEqual(self.store.get_run(run['id'])['status'], 'failed')
+            self.assertEqual(len(rows(self.store, 'SELECT id FROM runs')), 1)
+            dispatching._fallback(self.backend, self.store.get_run(run['id']))
+            self.assertEqual(len(rows(self.store, 'SELECT id FROM runs')), 1)
+            self.assertEqual(len(pending), 1)
+
+    def test_a11_existing_handoff_blocks_later_quota_fallback(self):
+        owner, first, _ = self.bot('owner'), self.bot('first'), self.bot('second')
+        sessions = [self.session(first)[0] for _ in range(2)]
+        task = self.task(owner)
+        pending = []
+        with patch.object(dispatching, '_activate', side_effect=lambda backend, value: pending.append(value)):
+            first_run = self.make_run(task, sessions[0])
+            pending[0]['turn'].output('已交回\n')
+            pending[0]['turn'].finish('succeeded')
+            dispatching._watch(self.backend, first_run['id'], pending[0]['lease'], pending[0]['acquired'])
+            self.assertEqual(self.store.get_run(first_run['id'])['status'], 'done')
+            next_run = self.make_run(task, sessions[1])
+            pending[1]['turn'].finish('failed', {'code': 'QUOTA_EXHAUSTED'})
+            dispatching._watch(self.backend, next_run['id'], pending[1]['lease'], pending[1]['acquired'])
+            self.assertEqual(self.store.get_run(next_run['id'])['status'], 'failed')
+            self.assertEqual(len(rows(self.store, 'SELECT id FROM runs')), 2)
+            dispatching._fallback(self.backend, self.store.get_run(next_run['id']))
+            self.assertEqual(len(rows(self.store, 'SELECT id FROM runs')), 2)
+            self.assertEqual(len(pending), 2)
+
+    def test_a11_final_failure_reason_overrules_earlier_quota_event(self):
+        owner, first, _ = self.bot('owner'), self.bot('first'), self.bot('second')
+        session, _ = self.session(first)
+        pending = []
+        with patch.object(dispatching, '_activate', side_effect=lambda backend, value: pending.append(value)):
+            run = self.make_run(self.task(owner), session)
+            turn = pending[0]['turn']
+            turn._event('error', {'code': 'QUOTA_EXHAUSTED'})
+            turn.finish('failed', {'code': 'PERMISSION_DENIED'})
+            dispatching._watch(self.backend, run['id'], pending[0]['lease'], pending[0]['acquired'])
+            self.assertEqual(len(rows(self.store, 'SELECT id FROM runs')), 1)
+            self.assertEqual(len(pending), 1)
 
     def test_dispatch_reclaims_expired_window_and_fences_old_handle(self):  # M2 12
         self.freeze_lease_clock()

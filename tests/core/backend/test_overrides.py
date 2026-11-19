@@ -4,11 +4,13 @@ import json
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, ledger
 from core.backend.events import rows
+from core.store import StoreError
 from core.testing import Probe
 from test_dispatching import Worker
 from test_tasks import TaskFixture
@@ -279,6 +281,47 @@ class OverrideTests(TaskFixture):
         self.assertNotEqual(run['session_id'], session['id'])
         self.assertEqual(run['dispatch_context']['effort_reason'], '复杂 api_key=[REDACTED]')
         self.assertNotIn('effort-secret', '\n'.join(self.store._conn.iterdump()))
+
+    def test_a10_expired_window_effort_races_late_renewal(self):
+        owner, _, session, _, body = self.setup_run(reasoning=True)
+        clock = [datetime(2030, 1, 1, tzinfo=timezone.utc)]
+        format_time = lambda value: value.isoformat().replace('+00:00', 'Z')
+        request = {**body, 'effort': 'high', 'effort_reason': '需要推理'}
+        with patch('core.store.sqlite._now', side_effect=lambda: format_time(clock[0])), \
+                patch('core.backend.sessions.now',
+                      side_effect=lambda seconds=0: format_time(clock[0] + timedelta(seconds=seconds))):
+            old = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+            resource = self.store.lease_status(session['id'])['resource_id']
+            self.error('CONFLICT', 'post_runs', request)
+            clock[0] += timedelta(seconds=30)
+            barrier = threading.Barrier(2)
+
+            def dispatch():
+                barrier.wait()
+                return self.call('post_runs', request)[1]
+
+            def renew():
+                barrier.wait()
+                try:
+                    self.store.renew_lease(resource, old['lease_id'], old['generation'],
+                                           format_time(clock[0] + timedelta(seconds=30)))
+                    return 'renewed'
+                except StoreError as error:
+                    return error.code
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                future = pool.submit(dispatch)
+                renewal = pool.submit(renew)
+                run = future.result(timeout=10)
+                self.assertEqual(renewal.result(timeout=10), 'CONFLICT')
+            self.wait_done(run)
+            self.assertNotEqual(run['session_id'], session['id'])
+            self.assertEqual(run['effort'], 'high')
+            self.store.release_lease(resource, old['lease_id'], old['generation'])
+            self.store.acquire_lease(resource, 'local', 'terminal', format_time(clock[0] + timedelta(seconds=30)))
+            clock[0] += timedelta(seconds=30)
+            next_task = self.task(owner)
+            self.error('CONFLICT', 'post_runs', {**request, 'task_id': next_task['id']})
 
     def test_frontier_unknown_exhausted_do_not_launch_or_fallback(self):
         _, worker, session, _, body = self.setup_run(reasoning=True)

@@ -149,8 +149,10 @@ class Base(unittest.TestCase):
                         'change': True}, 201)
 
     def open_session(self, bot):
-        """No window lease: a dispatch takes the internal lease itself."""
-        return self.req('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'm1'}, 201)
+        """Each independent dispatch gets a separate fixture directory and no window lease."""
+        workdir = 'm1-run-' + uuid.uuid4().hex
+        (self.service.root / 'ws' / workdir).mkdir()
+        return self.req('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': workdir}, 201)
 
     def dispatch(self, task, executor, session):
         spec = executor['executors'][0]
@@ -570,13 +572,13 @@ class FakeConnectorTests(Base):
         self.assertEqual(self.settle(session, receipt), 'interrupted')
 
         owner, worker = self.make_bot('owner'), self.make_bot('worker')
-        marker = self.service.root / 'ws/m1/side-effect.txt'
         for scenario in ('missing_final_receipt', 'hard_timeout', 'side_effect_unbounded'):
             with self.subTest(scenario=scenario):
                 self.service.control(op='fault', scenario='clear')
+                bound = self.open_session(worker)
+                marker = self.service.root / 'ws' / bound['workdir'] / 'side-effect.txt'
                 if scenario == 'side_effect_unbounded':
                     marker.unlink(missing_ok=True)
-                bound = self.open_session(worker)
                 before = len(self.service.started())
                 task = self.make_task(owner)
                 self.service.control(op='fault', scenario=scenario)
