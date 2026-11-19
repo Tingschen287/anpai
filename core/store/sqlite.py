@@ -18,6 +18,20 @@ _FOREVER = "9999-12-31T23:59:59Z"
 _UNSET = object()
 _LOG = logging.getLogger(__name__)
 DEFAULT_STREAM_MAX_EVENTS = 10000
+SUPERVISOR_TYPES = frozenset(("supervisor", "lead"))
+
+# Keep the v1 definition used for seeding and historical hash checks identical.
+_DEFAULT_SUPERVISOR_V1 = {
+    "name": "主管",
+    "avatar": "主",
+    "type": "supervisor",
+    "mode": "resident",
+    "executors": [{"cli": "claude-code", "model": "sonnet", "effort": "low"}],
+    "studio": ".",
+    "brief": "brief.md",
+    "listen": {"version": 1, "rules": []},
+    "trust": "owner",
+}
 
 
 class StoreError(Exception):
@@ -547,6 +561,37 @@ class Store:
             )
             if not self._conn.execute("SELECT 1 FROM content_grants WHERE sha256=? AND principal=?", (sha256, principal_id)).fetchone():
                 raise StoreError("CONFLICT", "unknown content object")
+
+    def require_forward(self, source, body_ref, *, bot_id, principal, target):
+        if target["origin"] == "event":
+            raise StoreError("FORBIDDEN", "不能向外部事件会话转发")
+        target_bot = self.get_bot(target["bot_id"])["definition"]
+        sender = self.get_bot(bot_id)["definition"]
+        participants = (source["from"], source["to"])
+        is_peer = bot_id in participants and target["bot_id"] in participants
+        if (target["bot_id"] != bot_id and not is_peer
+                and (sender.get("trust") != "owner" or target_bot.get("trust") != "owner")):
+            raise StoreError("FORBIDDEN", "这个 bot 无权向目标会话转发")
+        if target["state"] in ("ended", "unknown"):
+            raise StoreError("CONFLICT", "目标会话已结束或状态不明，不能转发")
+        for ref in (source["body_ref"], body_ref):
+            digest = ref["sha256"]
+            content = self._conn.execute(
+                "SELECT path,created_by FROM content_objects WHERE sha256=?", (digest,)).fetchone()
+            if not content or content["path"] != ref["path"]:
+                raise StoreError("INVALID_REQUEST", "转发引用的正文不存在")
+            if content["created_by"] in (bot_id, principal):
+                continue
+            if self._conn.execute(
+                    "SELECT 1 FROM content_grants WHERE sha256=? AND principal=?", (digest, principal)).fetchone():
+                continue
+            if self._conn.execute(
+                    "SELECT 1 FROM messages m WHERE json_extract(m.body_ref,'$.sha256')=? "
+                    "AND (m.\"from\"=? OR (m.\"to\"=? AND EXISTS("
+                    "SELECT 1 FROM session_messages sm JOIN sessions s ON s.id=sm.session_id "
+                    "WHERE sm.mid=m.mid AND s.bot_id=?))) LIMIT 1", (digest, bot_id, bot_id, bot_id)).fetchone():
+                continue
+            raise StoreError("FORBIDDEN", "这个 bot 无权读取要转发的正文")
 
     def append_message(self, session_id, message, *, created_at=None, turn_id=None):
         """turn_id links the message to the turn it started or produced, in the same transaction.
@@ -1107,9 +1152,54 @@ class Store:
             self.append_stream_event("task.updated", task)
             return task
 
-    def update_task(self, task_id, patch, expected_revision):
+    def _session_bot_definition(self, session, bot):
+        bot_id, version = session["bot_id"], session["bot_version"]
+        if version == bot["version"]:
+            return bot["definition"]
+        # Bot versions retain hashes; the HTTP write receipts retain the definitions.
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT response FROM idempotency WHERE "
+                "((method='POST' AND path='/v1/bots') OR (method='PUT' AND path=?)) "
+                "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
+                (f"/v1/bots/{bot_id}", bot_id, version)).fetchone()
+            if row:
+                return json.loads(row["response"])
+            # The first-start supervisor has no HTTP write receipt.
+            if version == 1:
+                digest = hashlib.sha256(_json(_DEFAULT_SUPERVISOR_V1).encode("utf-8")).hexdigest()
+                if self.get_bot(bot_id, version)["content_hash"] == digest:
+                    return _DEFAULT_SUPERVISOR_V1
+        return {}
+
+    def require_task_supervisor(self, task, principal):
+        if principal == "local":
+            return
+        if isinstance(principal, str) and principal.startswith("session:"):
+            session = self.get_session(principal.removeprefix("session:"))
+            if (session["bot_id"] == task["owner_bot"] and session["origin"] != "event"
+                    and session["state"] not in ("unknown", "ended")):
+                bot = self.get_bot(session["bot_id"])
+                if all(definition.get("type") in SUPERVISOR_TYPES and definition.get("trust") == "owner"
+                       for definition in (bot["definition"], self._session_bot_definition(session, bot))):
+                    return
+        raise StoreError("FORBIDDEN", "只有这件活的主管或 owner 能派活、改活")
+
+    def require_dispatch_executor(self, bot_id, session=None):
+        bot = self.get_bot(bot_id)
+        if bot["definition"].get("type") in SUPERVISOR_TYPES:
+            raise StoreError("FORBIDDEN", "主管 bot 不能被选作执行者")
+        if session:
+            locked = self._session_bot_definition(session, bot)
+            if locked.get("type") in SUPERVISOR_TYPES:
+                raise StoreError("FORBIDDEN", "主管会话不能被选作执行者")
+            if session["bot_version"] != bot["version"] and not locked.get("type"):
+                raise StoreError("FORBIDDEN", "无法确认旧会话的执行者角色")
+
+    def update_task(self, task_id, patch, expected_revision, *, principal="local"):
         with self._write():
             old = self.get_task(task_id)
+            self.require_task_supervisor(old, principal)
             if old["revision"] != expected_revision:
                 raise StoreError("CONFLICT")
             evidence = patch.get("evidence", old["evidence"])
@@ -1122,6 +1212,16 @@ class Store:
             # A successful non-terminal update advances the concurrency token. Completion
             # keeps it only if the reviewed evidence is unchanged, so its pass remains valid.
             bump = state != "done" or evidence != old["evidence"]
+            # Dispatch uses ordinary work sessions. Claude's enforced tool policy
+            # is only used for external event turns, which cannot execute a Run.
+            if state == "done" and old["state"] != "done" and not old["change"]:
+                review = self._conn.execute(
+                    "SELECT verdict,run_watermark FROM reviews WHERE task_id=? AND revision=? "
+                    "ORDER BY rowid DESC LIMIT 1", (task_id, old["revision"] + int(bump))).fetchone()
+                watermark = self._conn.execute(
+                    "SELECT COALESCE(max(rowid),0) FROM runs WHERE task_id=?", (task_id,)).fetchone()[0]
+                if not review or review["verdict"] != "pass" or review["run_watermark"] != watermark:
+                    raise StoreError("REVIEW_REQUIRED", "这件活没有按只读策略执行，完成前需要独立验收")
             self._conn.execute("UPDATE tasks SET state=?,evidence=?,revision=? WHERE id=?",
                                (state, _json(evidence), old["revision"] + int(bump), task_id))
             task = self.get_task(task_id)
@@ -1148,9 +1248,11 @@ class Store:
         ).fetchone():
             raise StoreError("CONFLICT", "TASK_RUN_ACTIVE：这件活仍在执行或状态未知，请先停止或处理后再派。")
 
-    def create_run(self, run_id, data, *, status="queued", workspace=None, workdirs=None, tracked_clis=()):
+    def create_run(self, run_id, data, *, status="queued", principal="local",
+                   workspace=None, workdirs=None, tracked_clis=()):
         with self._write():
             task = self.get_task(data["task_id"])
+            self.require_task_supervisor(task, principal)
             session = self.get_session(data["session_id"])
             self._check_task_run_available(task["id"])
             if task["change"]:
@@ -1191,6 +1293,7 @@ class Store:
             if (session["bot_id"] != data["executor"] or session["bot_version"] != data["bot_version"]
                     or session["state"] in ("ended", "unknown") or task["revision"] != data["task_revision"]):
                 raise StoreError("CONFLICT")
+            self.require_dispatch_executor(data["executor"], session)
             self._conn.execute(
                 "INSERT INTO runs(id,task_id,executor,model,effort,status,tokens_in,tokens_out,out_dir,verdict,"
                 "session_id,bot_version,task_revision) VALUES(?,?,?,?,?,?,NULL,NULL,?,'pending',?,?,?)",

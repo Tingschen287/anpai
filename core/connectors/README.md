@@ -99,7 +99,10 @@ SIGINT 发给独立进程组后标记 cancel_pending；最终 error result 是 i
 启动时记录根进程 PID、启动时间、UID、进程组和系统会话；对根进程组发送 SIGINT 或超时强杀前，
 在与 poll/wait 相同的锁内重新核对身份，并拒绝不安全的组或会话。轮次运行时约每秒只读一次
 进程表，累计核实过的后代身份，即使它们后来脱离父子链也可在打断后逐个核实并收尾。
-打断快照还纳入根 CLI 私有系统会话中仍存活的进程；收尾发信号前逐个复核身份。
+Claude 沿用主线的停止路径。它扫描私有系统会话时只纳入当前用户的进程，
+可能漏掉已脱离父子链、换了进程组且属于其他 UID 的同会话孤儿。Codex 和 Grok 扫描所有 UID。
+收尾发信号前逐个复核身份。已知局限：核对身份与实际发信号之间，如果系统恰好复用了进程号，
+仍可能把信号发给新进程；这个间隙的长短也受系统调度影响。
 自然结束不收尾这些后代。采样随轮次结束停止，没有常驻采样线程。
 已知局限：命令在一个采样间隔内脱离父子链并另起系统会话，可能从未被观察到，不能保证发现或结束它。
 这类进程在轮次自然结束时同样会留下、同样不受阻拦，产品从未对它作过保证；契约里的停稳证据针对
@@ -166,7 +169,7 @@ sandbox 声明 unknown：不传 `-s`，也不传任何跳过确认的参数
 | `command_execution`、`file_change`、`mcp_tool_call`、`web_search`、`collab_tool_call`、`todo_list` | tool_call，完成时再 tool_result；`declined` 记入终态 permission_denials |
 | `turn.completed` | usage，然后 done / succeeded |
 | `turn.failed` | usage（没有则为 null），然后 error / failed |
-| 取消之后的 `turn.completed` | 不是取消回执，结论 unknown |
+| 取消之后的 `turn.completed` | 不是取消回执；等待停稳证据 |
 | 取消之后的 `turn.failed` | interrupted 回执 |
 
 用量按计费口径，事件里只有本轮四个契约字段：
@@ -177,9 +180,14 @@ sandbox 声明 unknown：不传 `-s`，也不传任何跳过确认的参数
 - CLI 给的是这条线程的累计快照。同一进程里按 native id 减上一笔，事件报本轮增量。
   进程重启后没有基线，下一笔按全量报，宁高勿低。
 
-SIGINT 打到独立进程组，先标 cancel_pending。取消请求之后的事件 `late=true`，仍归这一轮。
-没有 `turn.completed` / `turn.failed`、协议损坏、启动失败、超时强杀，都是 unknown。
-收到终态也要等进程组消失。原 unknown 会话不因 `resume` 改判；`resume` 不调用 CLI。
+SIGINT 打到独立进程组后标 cancel_pending。取消请求之后的事件 `late=true`，仍归这一轮。
+Codex 和 Grok 共用独立的停止路径。根进程已退出、原私有系统会话和进程组内没有活进程、
+已观察到的后代全部停止、输出解析和收尾均成功时，才给出停稳证据。送出打断后，
+CLI 按预期退出或经身份核验强杀且已确认停稳，记为 interrupted，可继续写入。
+自然超时、异常退出、缺终态、畸形记录（含终态之后的记录）及无法核实的身份均记为 unknown，拦住续写。
+打断未送出仍保持 running。自然结束时仍活着的已知后代会阻止续写，连接器不会清理这些后代。
+Linux 进程快照包含会话编号。macOS 上无关进程的会话编号若不可读，可能阻止打断或导致 unknown。
+原 unknown 会话不因 `resume` 改判，`resume` 不调用 CLI。
 
 ```sh
 python3.12 -m unittest discover -s tests/core/connectors -v
@@ -191,3 +199,20 @@ ANPAI_REAL_CODEX=1 python3.12 -m unittest discover -s tests/core/connectors -v
 覆盖 M2 测试点 11（用量口径）和 18（Codex 事件与续接；真机两次调用默认不跑），
 以及连接器侧与 M1 03、08、09、10、11、20 相同的流、回执、unknown、续接和租约。
 不代替服务接线后的整单验收。
+
+## Grok CLI 连接器
+
+`GrokConnector` 使用与 Codex 相同的采样和停稳规则。两家都受上文所述采样盲区、
+PID 复用窗口和多轮扫描开销影响。复评报告过 Codex 强杀和 Grok 停止测试偶发落入 unknown，
+两条测试均已补充退出码和停稳失败原因。
+macOS 上查询会话号报告进程消失时，若进程表仍列出该 PID，会短暂等待并重新核对。持续无法确认仍会拦住续写。
+
+首轮由连接器选定原生会话 ID 并传给 CLI。Grok 出现模型或工具事件，或该工作目录、该 UUID
+对应的原生会话日志已经建立，即使用 `--resume`。首轮提前结束且两种证据都取不到时，禁止再次
+写入并返回 `SESSION_START_UNCONFIRMED`；需要先人工核实，避免重建已有 ID 或丢失上下文。
+普通日志文件的内容目前未核对会话编号。放在指定 UUID 目录中的其他会话日志仍可能触发续写。
+FIFO 只写入一部分时，直到全部读者确认停止或写端确认没有读者，才关闭写端；无法确认时保留
+写端并标记 unknown。当前回收线程只短时重试：迟退的读者可能留下写端和 FIFO，直到下次发送；
+服务突然退出时写端会关闭，仍在读取的进程可能把半条输入当成完整输入。修复需要服务外的独立
+回收进程持有写端，直到读者全部退出；该进程可能长期存活，本轮按止损要求未引入。连接器不修改
+CLI 全局配置。

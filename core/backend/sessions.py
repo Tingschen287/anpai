@@ -11,7 +11,6 @@ from datetime import datetime, timedelta, timezone
 from core.api.events import APIError
 from core.store import TerminalLeaseUnconfirmed
 
-from . import seed
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
 from .redact import redact, split_stream
@@ -128,12 +127,7 @@ def live(backend):
     return backend.__dict__.setdefault('_turns', {})
 
 
-def scrub(value):
-    if isinstance(value, dict):
-        return {key: scrub(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [scrub(item) for item in value]
-    return redact(value) if isinstance(value, str) else value
+scrub = redact
 
 
 def now(seconds=0):
@@ -143,7 +137,9 @@ def now(seconds=0):
 def save_text(backend, text, owner):
     """Write filtered text to a temp file, fsync, rename into place, fsync the
     directory so the new name survives a crash too, then record the ref."""
-    data = text.encode('utf-8')
+    intake = getattr(backend, 'intake', None)
+    configured = intake.files.secrets if intake is not None else ()
+    data = redact(text, secrets=configured).encode('utf-8')
     digest = hashlib.sha256(data).hexdigest()
     rel = f'content/{digest[:2]}/{digest}.txt'
     path = backend.data_dir / rel
@@ -245,7 +241,7 @@ class Turn:
     its stream event; late reports stay on this turn and can never make it succeed."""
 
     def __init__(self, backend, session, turn_id, handle, message=None, *, principal=None, include_tool_results=False,
-                 artifact_callback=None):
+                 artifact_callback=None, handoff_to=None):
         self.backend, self.session, self.id, self.handle, self.message = backend, session, turn_id, handle, message
         if principal is None and message and message.get('kind') == 'dispatch':
             # Internal dispatch acquired this handle in the same ledger transaction.
@@ -258,6 +254,7 @@ class Turn:
         self.principal = principal
         self.trust = backend.store.get_bot(session['bot_id'])['definition'].get('trust', 'external')
         self.include_tool_results, self.artifact_callback = include_tool_results, artifact_callback
+        self.handoff_to = handoff_to
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
         self.lock = threading.RLock()
 
@@ -299,7 +296,7 @@ class Turn:
         hold(self.backend)
         with self.lock:
             self._flush()
-            self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else scrub(payload))
+            self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload)
 
     def finish(self, state, payload=None):
         """succeeded only for a final non-error result; failed; unknown if it cannot be known."""
@@ -309,7 +306,7 @@ class Turn:
         finished = False
         with self.lock, atomic(self.backend.store):
             self._flush()
-            self._event('done' if state == 'succeeded' else 'error', scrub(payload or {}))
+            self._event('done' if state == 'succeeded' else 'error', payload or {})
             current = self.backend.store.get_turn(self.id)['state']
             if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
                 self._close(state)
@@ -330,7 +327,7 @@ class Turn:
             if current not in ('cancel_pending', 'unknown') or rows(
                     store, 'SELECT 1 FROM turn_stop_evidence WHERE turn_id=?', self.id):
                 return False
-            text = json.dumps(scrub(evidence), ensure_ascii=False, sort_keys=True)
+            text = json.dumps(scrub(evidence, secrets=self.backend.intake.files.secrets), ensure_ascii=False, sort_keys=True)
             store.add_turn_stop_evidence(self.id, kind, save_text(self.backend, text, 'connector'))
             if current == 'cancel_pending':
                 self._close('interrupted')
@@ -345,7 +342,8 @@ class Turn:
             self._text(text)
 
     def _text(self, raw):
-        text, store = redact(raw), self.backend.store
+        text = redact(raw, secrets=self.backend.intake.files.secrets)
+        store = self.backend.store
         with atomic(store):
             late = store.append_turn_event(self.id, 'text', {'chunk': text, 'offset': self.offset})['late']
             store.append_stream_event('session.output', {'session_id': self.session['id'], 'chunk': text,
@@ -355,6 +353,7 @@ class Turn:
         self.offset += len(text.encode('utf-8'))
 
     def _event(self, kind, payload):
+        payload = scrub(payload, secrets=self.backend.intake.files.secrets)
         store = self.backend.store
         with atomic(store):
             late = store.append_turn_event(self.id, kind, payload)['late']
@@ -376,7 +375,7 @@ class Turn:
         if self.reply and self.message:
             ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'])
             store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],
-                                       'from': self.session['bot_id'], 'to': self.message['from'],
+                                       'from': self.session['bot_id'], 'to': self.handoff_to or self.message['from'],
                                        'kind': 'handoff', 'trust': self.trust, 'hop': 0, 'body_ref': ref},
                                  turn_id=self.id)
         if store.get_session(sid)['state'] == 'busy':
@@ -458,11 +457,13 @@ def post_content(backend, params, query, body, headers):
     except (UnicodeError, ValueError):
         raise APIError(400, 'INVALID_REQUEST') from None
     principal = caller(headers)
+    request = {**body, 'text': backend.intake.files.filter(body['text'])}
+
     def run():
         ref = backend.intake.files.save(body['text'])
         backend.store.put_content(ref['sha256'], ref['path'], principal)
         return 201, ref
-    return backend.once('post_v1_content', params, headers, body, run)[:2]
+    return backend.once('post_v1_content', params, headers, request, run)[:2]
 
 
 def get_content(backend, params, query, body, headers):
@@ -516,6 +517,8 @@ def send(backend, params, query, body, headers):
         session = store.get_session(sid)
         if session['origin'] == 'event':
             raise APIError(403, 'FORBIDDEN')
+        if body['to'] != session['bot_id']:
+            raise APIError(403, 'FORBIDDEN', '消息收件 bot 与路径中的会话不一致')
         require_lease(store, sid, handle, principal)
         if session['state'] in ('unknown', 'ended'):
             cli = session['cli']
@@ -628,29 +631,6 @@ def interrupt(backend, params, query, body, headers):
     return status, result
 
 
-def _resume_definition(store, session, current):
-    version = session['bot_version']
-    if current['version'] == version:
-        definition = current['definition']
-    else:
-        # The ledger's bot_versions table keeps hashes. Bot write receipts keep definitions.
-        bot_id = session['bot_id']
-        receipts = rows(store, "SELECT response FROM idempotency WHERE "
-                        "((method='POST' AND path='/v1/bots') OR (method='PUT' AND path=?)) "
-                        "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
-                        f'/v1/bots/{bot_id}', bot_id, version)
-        if receipts:
-            definition = json.loads(receipts[0]['response'])
-        else:
-            # The default supervisor was seeded directly, without an HTTP write receipt.
-            seeded = json.dumps(seed.DEFAULT, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-            digest = hashlib.sha256(seeded.encode('utf-8')).hexdigest()
-            if version != 1 or store.get_bot(bot_id, version)['content_hash'] != digest:
-                raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
-            definition = seed.DEFAULT
-    return definition
-
-
 def resume(backend, params, query, body, headers):
     """Explicit owner resume: a new Session on the same native resource; old records stay."""
     validate('ResumeInput', body)
@@ -680,7 +660,9 @@ def resume(backend, params, query, body, headers):
         if reason:
             raise APIError(409, 'CONFLICT', reason)
         bot = store.get_bot(old['bot_id'])
-        definition = _resume_definition(store, old, bot)
+        definition = store._session_bot_definition(old, bot)
+        if not definition:
+            raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
         executor = next((item for item in definition['executors'] if item['cli'] == old['cli']), None)
         if executor is None:
             raise APIError(409, 'CONFLICT', 'Original bot version has no matching executor')

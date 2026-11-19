@@ -192,6 +192,10 @@ class BackendTests(unittest.TestCase):
         body = {'mid': 'forward-mid', 'thread': sent['message']['thread'], 'to': target['bot_id'],
                 'kind': 'receipt', 'body_ref': sent['message']['body_ref']}
         headers = {'X-Anpai-Session': self.backend.identities.token(sender['id'])}
+        self.fails(403, 'FORBIDDEN', 'post_messages_mid_forward', body, headers,
+                   key='forward-key', mid='source-mid')
+        self.store.register_principal('session:' + sender['id'], 'bot', 'session')
+        self.store.grant_content(sent['message']['body_ref']['sha256'], 'session:' + sender['id'])
         status, first = self.call('post_messages_mid_forward', body, headers,
                                   key='forward-key', mid='source-mid')
         self.assertEqual(status, 201)

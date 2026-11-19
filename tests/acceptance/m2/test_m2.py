@@ -428,15 +428,19 @@ class M2Acceptance(Case):
                   {'If-Match': f'"{task["revision"]}"'})
         lookup = running_task(change=False)
         self.wait_run(self.dispatch_run(lookup, worker, worker_session()))
+        denied = self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, 422,
+                           {'If-Match': f'"{lookup["revision"]}"'})
+        self.assertEqual(denied['error']['code'], 'REVIEW_REQUIRED')
+        self.http('POST', '/v1/reviews', {**review, 'task_id': lookup['id'],
+                  'revision': lookup['revision']}, 201, headers)
         self.http('PATCH', '/v1/tasks/' + lookup['id'], {'state': 'done'}, 200,
                   {'If-Match': f'"{lookup["revision"]}"'})
         self.control('fault', scenario='hold_run', status='queued')
         for round_no in range(40):
             with self.subTest(concurrent_round=round_no):
                 task = running_task(change=round_no % 2 == 0)
-                if task['change']:
-                    self.http('POST', '/v1/reviews', {**review, 'task_id': task['id'],
-                              'revision': task['revision']}, 201, headers)
+                self.http('POST', '/v1/reviews', {**review, 'task_id': task['id'],
+                          'revision': task['revision']}, 201, headers)
                 body = self.run_body(task, worker, worker_session())
                 barrier = threading.Barrier(2)
                 def request(which):
@@ -610,9 +614,15 @@ class M2Acceptance(Case):
         body = {'mid': uid(), 'thread': session['id'], 'to': other['id'], 'kind': 'receipt',
                 'body_ref': self.content('回执循环')}
         path = f'/v1/sessions/{session["id"]}/messages'
-        saved = self.http('POST', path, body, 201, self.fence(lease), key)
-        self.assertEqual(self.http('POST', path, body, 201, self.fence(lease), key)['message']['mid'], saved['message']['mid'])
-        self.http('POST', path, {**body, 'body_ref': self.content('换正文')}, 409, self.fence(lease), key)
+        refused = self.http('POST', path, body, 403, self.fence(lease), key)
+        self.assertEqual(refused['error']['code'], 'FORBIDDEN')
+        target_session = self.session(other, 'm2/c')
+        target_fence = self.fence(self.lease(target_session))
+        path = f'/v1/sessions/{target_session["id"]}/messages'
+        saved = self.http('POST', path, body, 201, target_fence, key)
+        self.assertEqual(self.http('POST', path, body, 201, target_fence, key)['message']['mid'],
+                         saved['message']['mid'])
+        self.http('POST', path, {**body, 'body_ref': self.content('换正文')}, 409, target_fence, key)
         third, _ = self.bot('third', studio='m2/d')
         participants = [worker, other, third]
         tokens = [self.idle(self.session(bot, bot['studio']))[0] for bot in participants]

@@ -10,21 +10,9 @@ core/store only; the bot starts at version 1, like POST /v1/bots does.
 """
 import uuid
 
-from .events import atomic, rows
+from core.store.sqlite import _DEFAULT_SUPERVISOR_V1 as DEFAULT
 
-# claude-code with the connector's own defaults: Sonnet, low effort. studio '.' is the
-# workspace itself, which every start has; brief is a placeholder until M2 edits bots.
-DEFAULT = {
-    'name': '主管',
-    'avatar': '主',
-    'type': 'supervisor',
-    'mode': 'resident',
-    'executors': [{'cli': 'claude-code', 'model': 'sonnet', 'effort': 'low'}],
-    'studio': '.',
-    'brief': 'brief.md',
-    'listen': {'version': 1, 'rules': []},
-    'trust': 'owner',
-}
+from .events import atomic, rows
 
 
 def ensure(store):

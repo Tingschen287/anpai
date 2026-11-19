@@ -18,11 +18,7 @@ class ContentFiles:
     def filter(self, text):
         if not isinstance(text, str) or len(text) > 1048576:
             raise StoreError('INVALID_REQUEST')
-        for secret in self.secrets:
-            text = text.replace(secret, '[REDACTED]')
-        text = re.sub(r'(?i)("(?:password|passwd|api[_-]?key|secret|token)"\s*:\s*)'
-                      r'"(?:[^"\\]|\\.)*"', r'\1"[REDACTED]"', text)
-        return redact(text)
+        return redact(text, secrets=self.secrets)
 
     def _directory(self, digest, *, sync_parents=False):
         # Reject symlinks in every content path component, including existing dirs.

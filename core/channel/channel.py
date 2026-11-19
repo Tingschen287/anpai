@@ -175,15 +175,22 @@ class Channel:
     def forward(self, source_mid, body, *, actor, session_id=None, bot_id=None, auto_wake=True):
         """Forward a stored message: hop + 1, trust never raised, the 9th hop is refused."""
         try:
-            actor = self._actor(actor)
-            source = self._message(source_mid)
-            session = self._target(session_id, bot_id)
+            with self._lock, self.store._write():
+                try:
+                    return self._forward(source_mid, body, actor, session_id, bot_id, auto_wake)
+                except ChannelError as error:
+                    if error.details.get('reason') != 'WAKE_LIMIT':
+                        raise
+                    refusal = error  # Commit the existing wake-limit decision.
         except StoreError as error:
             raise ChannelError(error.code, str(error)) from None
+        raise refusal
+
+    def _forward(self, source_mid, body, actor, session_id, bot_id, auto_wake):
+        actor = self._actor(actor)
+        source = self._message(source_mid)
+        session = self._target(session_id, bot_id, for_forward=True)
         hop = source['hop'] + 1
-        if hop > MAX_HOP:
-            raise ChannelError('RATE_LIMITED', 'hop limit reached', reason='HOP_LIMIT',
-                               source_mid=source_mid, hop=hop, maximum=MAX_HOP)
         trust = TRUST[min(TRUST.index(actor.trust), TRUST.index(source['trust']))]
         if not isinstance(body, dict):
             raise ChannelError('INVALID_REQUEST', 'body must be an object')
@@ -198,6 +205,12 @@ class Channel:
                                    'to': body.get('to', session['bot_id']),
                                    'body_ref': body.get('body_ref')},
                                   actor, session, hop=hop, trust=trust)
+        principal = 'session:' + actor.session_id if actor.session_id else actor.bot_id
+        self.store.require_forward(source, envelope['body_ref'], bot_id=actor.bot_id,
+                                   principal=principal, target=session)
+        if hop > MAX_HOP:
+            raise ChannelError('RATE_LIMITED', 'hop limit reached', reason='HOP_LIMIT',
+                               source_mid=source_mid, hop=hop, maximum=MAX_HOP)
         return self._deliver(session, envelope, actor, auto_wake)
 
     # -- ledger -----------------------------------------------------------------
@@ -243,16 +256,17 @@ class Channel:
         item['body_ref'] = json.loads(item['body_ref'])
         return item
 
-    def _target(self, session_id, bot_id):
+    def _target(self, session_id, bot_id, *, for_forward=False):
         if (session_id is None) == (bot_id is None):
             raise ChannelError('INVALID_REQUEST', 'give exactly one of session_id or bot_id')
         if session_id is not None:
             return self.store.get_session(session_id)
         self.store.get_bot(bot_id)  # NOT_FOUND for an unknown bot before looking at sessions
+        # With only event sessions, let require_forward return the same 403 as an explicit target.
         found = _select(self.store,
-                        "SELECT id,bot_id,state FROM sessions WHERE bot_id=? AND state!='ended'"
-                        " ORDER BY CASE state WHEN 'idle' THEN 0 WHEN 'busy' THEN 1"
-                        " WHEN 'starting' THEN 2 ELSE 3 END, rowid DESC LIMIT 1", bot_id)
+                        "SELECT id,bot_id,state,origin FROM sessions WHERE bot_id=? AND state!='ended'"
+                        " ORDER BY (? AND origin='event'), CASE state WHEN 'idle' THEN 0 WHEN 'busy' THEN 1"
+                        " WHEN 'starting' THEN 2 ELSE 3 END, rowid DESC LIMIT 1", bot_id, for_forward)
         if not found:
             raise ChannelError('NOT_FOUND', 'target bot has no live session', bot_id=bot_id)
         return found[0]
@@ -260,6 +274,8 @@ class Channel:
     def _actor(self, actor):
         if not isinstance(actor, Actor):
             raise ChannelError('INVALID_REQUEST', 'actor must be an authenticated Actor')
+        if actor == Actor('local', 'owner'):
+            return actor
         self.store.get_bot(actor.bot_id)
         if actor.session_id is not None:
             session = self.store.get_session(actor.session_id)

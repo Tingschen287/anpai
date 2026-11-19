@@ -532,7 +532,7 @@ class DispatchingTests(TaskFixture):
 
     def test_dispatch_reclaims_expired_window_and_fences_old_handle(self):  # M2 12
         self.freeze_lease_clock()
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.bot('owner', kind='lead'), self.bot('worker')
         _, owner_headers = self.session(owner)
         session, _ = self.session(worker)
         task = self.task(owner, headers=owner_headers)
@@ -563,7 +563,7 @@ class DispatchingTests(TaskFixture):
 
     def test_dispatch_rejects_unexpired_foreign_window_lease(self):  # M2 12
         self.freeze_lease_clock()
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.bot('owner', kind='lead'), self.bot('worker')
         _, owner_headers = self.session(owner)
         session, _ = self.session(worker)
         task = self.task(owner, headers=owner_headers)
@@ -573,7 +573,7 @@ class DispatchingTests(TaskFixture):
 
     def test_dispatch_rejects_expired_unconfirmed_terminal_lease(self):  # M2 12
         self.freeze_lease_clock()
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.bot('owner', kind='lead'), self.bot('worker')
         _, owner_headers = self.session(owner)
         session, _ = self.session(worker)
         task = self.task(owner, headers=owner_headers)
@@ -585,7 +585,7 @@ class DispatchingTests(TaskFixture):
 
     def test_dispatch_does_not_reclaim_while_turn_is_unsettled(self):  # M2 06, 12, 13
         self.freeze_lease_clock()
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.bot('owner', kind='lead'), self.bot('worker')
         _, owner_headers = self.session(owner)
         task = self.task(owner, headers=owner_headers)
         for state in ('running', 'cancel_pending', 'unknown'):
@@ -602,7 +602,7 @@ class DispatchingTests(TaskFixture):
                 self.assert_lease_dispatch_rejected(task, session, owner_headers, old)
 
     def test_dispatch_delivers_finishes_and_replays_without_redo(self):
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.bot('owner', kind='lead'), self.bot('worker')
         session, _ = self.session(worker)
         task = self.task(owner)
         run = self.make_run(task, session, key='once')
@@ -616,7 +616,7 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(self.worker.principals, ['local'])
 
     def test_dispatch_captures_the_authenticated_bot_principal(self):
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.bot('owner', kind='lead'), self.bot('worker')
         _owner_session, headers = self.session(owner)
         session, _ = self.session(worker)
         task = self.task(owner, headers=headers)
@@ -626,7 +626,7 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(self.worker.principals, [identity['principal']])
 
     def test_rule_rejection_keeps_quote_and_masks_credentials(self):
-        owner, worker = self.bot('owner'), self.bot('worker')
+        owner, worker = self.bot('owner', kind='lead'), self.bot('worker')
         session, _ = self.session(worker)
         workspace = self.directory / 'workspace'
         workspace.mkdir()
@@ -644,7 +644,7 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(self.worker.sent, [])
 
     def test_dispatch_uses_frozen_policy_date_and_current_selection(self):
-        owner, first, second = self.bot('owner'), self.bot('first'), self.bot('second')
+        owner, first, second = self.bot('owner', kind='lead'), self.bot('first'), self.bot('second')
         workspace = self.directory / 'workspace'
         workspace.mkdir()
         (workspace / 'test').mkdir()
@@ -663,16 +663,18 @@ class DispatchingTests(TaskFixture):
                 self.wait_for_runs(index)
 
     def test_quota_switches_once_but_unknown_never_does(self):
-        owner, first, second = self.bot('owner'), self.bot('first'), self.bot('second')
+        owner, first, second = self.bot('owner', kind='lead'), self.bot('first'), self.bot('second')
+        owner_session, headers = self.session(owner)
         session, _ = self.session(first)
         self.worker.quota.add(first['id'])
         task = self.task(owner)
-        self.make_run(task, session)
+        self.make_run(task, session, headers=headers)
         runs = self.wait_for_runs(2)
         self.assertEqual([(run['executor'], run['status']) for run in runs],
                          [(first['id'], 'failed'), (second['id'], 'done')])
         self.assertNotEqual(runs[0]['session_id'], runs[1]['session_id'])
         self.assertEqual(len(self.worker.sent), 2)
+        self.assertEqual(self.worker.principals, ['session:' + owner_session['id']] * 2)
 
         other = self.bot('other')
         other_session, _ = self.session(other)
@@ -685,7 +687,7 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(len(self.worker.sent), 3)
 
     def test_restart_preserves_identity_for_idempotent_retry_only(self):
-        owner = self.bot('owner')
+        owner = self.bot('owner', kind='lead')
         _session, headers = self.session(owner)
         token = headers['X-Anpai-Session']
         body = {'title': 'persisted', 'owner_bot': owner['id'], 'change': True}

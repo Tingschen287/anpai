@@ -49,8 +49,8 @@ class TaskFixture(unittest.TestCase):
         self.assertEqual(cm.exception.code, code)
         return cm.exception.status
 
-    def bot(self, name, trust='owner'):
-        data = {'name': name, 'avatar': 'A', 'type': 'lead', 'mode': 'resident',
+    def bot(self, name, trust='owner', *, kind='worker'):
+        data = {'name': name, 'avatar': 'A', 'type': kind, 'mode': 'resident',
                 'executors': [{'cli': 'fake', 'model': 'm1', 'effort': 'low'}],
                 'studio': 'test', 'brief': 'test/brief.md',
                 'listen': {'version': 1, 'rules': []}, 'trust': trust}

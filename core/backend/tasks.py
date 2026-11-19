@@ -28,12 +28,12 @@ def identity(backend, headers, *, write=False, review=False):
             who.get(k) for k in ('principal', 'bot_id', 'session_id')):
         raise APIError(403, 'FORBIDDEN')
     session = backend.store.get_session(who['session_id'])
-    if session['bot_id'] != who['bot_id']:
-        raise APIError(403, 'FORBIDDEN')
+    if session['bot_id'] != who['bot_id'] or who['principal'] != 'session:' + session['id']:
+        raise APIError(403, 'FORBIDDEN', '调用身份与已登记的会话不一致')
     if not write and session['state'] in ('ended', 'unknown'):
         raise APIError(409, 'CONFLICT')
     if write and who['role'] != 'owner':
-        raise APIError(403, 'FORBIDDEN')
+        raise APIError(403, 'FORBIDDEN', '外部会话没有这项写入权限')
     return who
 
 
@@ -91,7 +91,7 @@ def patch(backend, params, query, body, headers):
 
     def commit():
         active(backend, who)
-        return 200, backend.store.update_task(task_id, body, revision)
+        return 200, backend.store.update_task(task_id, body, revision, principal=who['principal'])
 
     return once(backend, who, 'PATCH', '/v1/tasks/' + task_id, headers,
                 {'body': body, 'if_match': revision}, commit)
