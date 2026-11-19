@@ -277,12 +277,16 @@ class Turn:
         until its END line, or until the turn flushes.
         """
         hold(self.backend)
+        text = ''
         with self.lock:
+            self.pending += chunk
             if self.closed:
-                return  # A late fragment has no safe boundary after the final flush.
-            text, self.pending = split_stream(self.pending + chunk, secrets=self.backend.intake.files.secrets)
-            published = bool(text) and self._text(text)
-        if published:
+                text, self.pending = self.pending, ''
+            else:
+                text, self.pending = split_stream(self.pending)
+            if text:
+                self._text(text)
+        if text:
             reached(self.backend, 'output_published')
 
     def event(self, kind, payload):
@@ -291,7 +295,7 @@ class Turn:
             raise ValueError(kind)
         hold(self.backend)
         with self.lock:
-            # Non-text reports do not end a pending text fragment.
+            self._flush()
             self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload)
 
     def finish(self, state, payload=None):
@@ -341,18 +345,15 @@ class Turn:
         text = redact(raw, secrets=self.backend.intake.files.secrets)
         store = self.backend.store
         with atomic(store):
-            if store.get_turn(self.id)['state'] not in ('running', 'cancel_pending'):
-                return False
             late = store.append_turn_event(self.id, 'text', {'chunk': text, 'offset': self.offset})['late']
             store.append_stream_event('session.output', {'session_id': self.session['id'], 'chunk': text,
                                                          'offset': self.offset, 'turn_id': self.id, 'late': late})
         if not late:
             self.reply.append(text)
         self.offset += len(text.encode('utf-8'))
-        return True
 
     def _event(self, kind, payload):
-        payload = scrub(payload, secrets=self.backend.intake.files.secrets)
+        payload = scrub(payload, secrets=self.backend.intake.files.secrets, json_strings=kind == 'tool_result')
         store = self.backend.store
         with atomic(store):
             late = store.append_turn_event(self.id, kind, payload)['late']

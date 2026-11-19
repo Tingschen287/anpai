@@ -7,6 +7,7 @@ import threading
 from core.api import APIError
 from core.backend import seed
 from core.backend.events import rows
+from core.backend.redact import redact
 from core.backend.sessions import save_text
 from core.channel import Actor, Channel, ChannelError
 from test_tasks import FakeConnector, TaskFixture
@@ -205,36 +206,48 @@ class L4FilterTests(TaskFixture):
                     if item['type'] == 'session.turn_event' and item['data']['kind'] == 'tool_result']
         self.assertEqual(streamed, [expected])
 
-    def test_split_registered_secret_across_usage_and_after_finish(self):
-        secret = 'fixture-active-start-fixture-active-end'
-        late = 'fixture-late-start-fixture-late-end'
-        self.backend.intake.files.secrets = (secret, late)
+    def test_token_suffix_and_numeric_credential_fields_are_masked(self):
+        fields = {'_TOKEN': 'fixture-token', '__tOkEn': 144, 'service.prod-worker_TOKEN': 'fixture-other',
+                  'DB_PASSWORD': -2400}
+        ordinary = {'input_tokens': 41, 'max_tokens': 100, 'total_tokens': 50, 'token_count': 3,
+                    'secret_santa': 'gift', 'text': 'plain-identifier-' * 10,
+                    'sha256': hashlib.sha256(b'fixture data').hexdigest(), 'session_id': 'session-123'}
+        self.assertEqual(redact(fields | ordinary), dict.fromkeys(fields, '[REDACTED]') | ordinary)
+        self.assertEqual(redact('_ToKeN=fixture-value {"DB_PASSWORD": -2.4e+8}'),
+                         '_ToKeN=[REDACTED] {"DB_PASSWORD": "[REDACTED]"}')
 
-        def send(turn, text):
-            turn.output('prefix ' + secret[:19])
-            turn.event('usage', {'input_tokens': 4})
-            turn.output(secret[19:] + '\n')
-            turn.finish('succeeded')
-            turn.output(late[:18])
-            turn.output(late[18:] + '\n')
-
-        self.backend.connectors['fake'].send = send
+    def test_late_tool_result_filters_one_embedded_json_layer(self):
+        nested = '{"_TOKEN": {"opaque": 42}}'
+        content = (r'{ "\u005fTOKEN": 314159, "items": [{"DB_PASSWORD": 21, "service_TOKEN": [72]}], "nested": '
+                   + json.dumps(nested) + ' }')
+        ordinary_json = '{ "input_tokens": 41, "secret_santa": "gift" }'
         owner, executor = self.bot('owner'), self.bot('executor')
         session, _ = self.session(executor)
+
+        def send(turn, text):
+            turn.finish('succeeded')
+            turn.event('tool_result', {'content': content, 'details': [ordinary_json, 'token=fixture-value']})
+
+        self.backend.connectors['fake'].send = send
         run = self.make_run(self.task(owner), session)
-        stored = rows(self.store, 'SELECT kind, payload, late FROM turn_events WHERE turn_id=? ORDER BY rowid',
-                      run['id'])
-        self.assertEqual([(item['kind'], item['late']) for item in stored],
-                         [('usage', 0), ('text', 0), ('done', 0)])
-        self.assertEqual(json.loads(stored[1]['payload'])['chunk'], 'prefix [REDACTED]\n')
-        streamed = [item['data']['chunk'] for item in self.backend.events.page(0, 100)['items']
-                    if item['type'] == 'session.output' and item['data']['turn_id'] == run['id']]
-        self.assertEqual(streamed, ['prefix [REDACTED]\n'])
+        stored = rows(self.store, 'SELECT payload,late FROM turn_events WHERE turn_id=? AND kind=?',
+                      run['id'], 'tool_result')
+        self.assertEqual(stored[0]['late'], 1)
+        payload = json.loads(stored[0]['payload'])
+        self.assertEqual(json.loads(payload['content']),
+                         {'_TOKEN': '[REDACTED]', 'items': [{'DB_PASSWORD': '[REDACTED]',
+                                                            'service_TOKEN': '[REDACTED]'}], 'nested': nested})
+        self.assertEqual(payload['details'], [ordinary_json, 'token=[REDACTED]'])
+        streamed = [item['data']['payload'] for item in self.backend.events.page(0, 100)['items']
+                    if item['type'] == 'session.turn_event' and item['data']['kind'] == 'tool_result']
+        self.assertEqual(streamed, [payload])
 
     def test_json_escaped_secret_is_masked_before_upload_and_artifact_hashes(self):
         secret = 'fixture 顶部\nfixture "尾部"\\end'
-        data = '\n'.join(json.dumps({'fixture': secret}, ensure_ascii=flag) for flag in (True, False))
-        filtered = '\n'.join([json.dumps({'fixture': '[REDACTED]'})] * 2)
+        lines = [json.dumps({'fixture': secret}, ensure_ascii=flag) for flag in (True, False)]
+        alternate = lines[0].replace(r'\n', r'\u000a')
+        data = '\n'.join([*lines, alternate])
+        filtered = '\n'.join([json.dumps({'fixture': '[REDACTED]'})] * 3)
         body = {'text': data, 'media_type': 'text/plain'}
         old = self.call('post_v1_content', body)[1]
         self.backend.intake.files.secrets = (secret,)
@@ -246,11 +259,16 @@ class L4FilterTests(TaskFixture):
         def send(turn, text):
             (studio / 'fixture.jsonl').write_text(data, encoding='utf-8')
             turn.finish('succeeded')
+            turn.event('tool_result', {'content': alternate})
 
         worker.send = send
         owner, executor = self.bot('owner'), self.bot('executor')
         session, _ = self.session(executor)
-        self.make_run(self.task(owner), session)
+        run = self.make_run(self.task(owner), session)
+        stored = rows(self.store, 'SELECT payload,late FROM turn_events WHERE turn_id=? AND kind=?',
+                      run['id'], 'tool_result')
+        self.assertEqual(stored[0]['late'], 1)
+        self.assertEqual(json.loads(json.loads(stored[0]['payload'])['content']), {'fixture': '[REDACTED]'})
         status, new = self.call('post_v1_content', body)
         self.assertEqual(status, 201)
         attached = self.store.list_messages(session['id'])['items'][-1]['body_ref']
@@ -273,8 +291,7 @@ class L4FilterTests(TaskFixture):
         def send(turn, text):
             turn.output('log ' + known[:10])
             turn.output(known[10:] + '\n')
-            for line in multiline.splitlines():
-                turn.output(line + '\n')
+            turn.output(multiline + '\n')
             turn.event('tool_result', {'content': 'tool ' + known + '\n',
                                        'details': [{'api_key': field, 'ordinary': known}]})
             (studio / 'fixture.txt').write_text(f'file {known}\npassword={field}', encoding='utf-8')

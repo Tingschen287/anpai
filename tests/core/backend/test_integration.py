@@ -140,8 +140,8 @@ class IntegrationTests(unittest.TestCase):
     def assert_background_events(self, turn_id, *, interrupted):
         events = rows(self.store, 'SELECT turn_id,kind,late,payload FROM turn_events WHERE turn_id=? ORDER BY seq', turn_id)
         kinds = [event['kind'] for event in events]
-        self.assertEqual(kinds, ['tool_call', 'tool_result', 'usage'] +
-                         ([] if interrupted else ['error']) + ['usage', 'text'] + ([] if interrupted else ['done']))
+        self.assertEqual(kinds, ['tool_call', 'tool_result', 'text', 'usage'] +
+                         ([] if interrupted else ['error']) + ['text', 'usage'] + ([] if interrupted else ['done']))
         self.assertTrue(all(event['turn_id'] == turn_id for event in events))
         payloads = [json.loads(event['payload']) for event in events]
         self.assertEqual(payloads[0]['input'], {'command': 'sleep 30', 'run_in_background': True})
@@ -361,7 +361,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(self.store.get_session(s['id'])['state'], 'idle')
         events = rows(self.store, 'SELECT kind,payload FROM turn_events WHERE turn_id=? ORDER BY seq',
                       receipt['turn']['id'])
-        self.assertEqual([e['kind'] for e in events], ['tool_call', 'tool_result', 'usage', 'text'])
+        self.assertEqual([e['kind'] for e in events], ['tool_call', 'tool_result', 'text', 'usage'])
         self.assertIn('后台任务已开始', ''.join(json.loads(e['payload']).get('chunk', '') for e in events))
         evidence = rows(self.store, 'SELECT kind,evidence_ref FROM turn_stop_evidence WHERE turn_id=?',
                         receipt['turn']['id'])

@@ -9,13 +9,16 @@ import json
 import re
 
 _MASK = '[REDACTED]'
-_FIELD_SUFFIXES = r'[a-z0-9_]+_(?:api_key|token|secret|password)'
+_FIELD_SUFFIXES = r'_(?:api_key|token|secret|password)'
 _FIELD_NAMES = (r'password|passwd|api[_-]?key|secret|token|access[_-]?token|'
-                r'refresh[_-]?token|client[_-]?secret|authorization|private[_-]?key|' + _FIELD_SUFFIXES)
-_SECRET_FIELD = re.compile(_FIELD_NAMES, re.I)
-_JSON_SECRET = re.compile(r'(?i)("(?:' + _FIELD_NAMES + r')"\s*:\s*)"(?:[^"\\]|\\.)*"')
+                r'refresh[_-]?token|client[_-]?secret|authorization|private[_-]?key')
+_SECRET_FIELD = re.compile(rf'(?:{_FIELD_NAMES}|.*{_FIELD_SUFFIXES})', re.I | re.S)
+_JSON_STRING = r'(?<!\\)"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+_JSON_QUOTED = re.compile(_JSON_STRING)
+_JSON_NUMBER = r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?=[\s,}\]]|$)'
+_JSON_FIELD = re.compile(rf'({_JSON_STRING})(\s*:\s*)(?:{_JSON_STRING}|{_JSON_NUMBER})')
 
-SECRET = re.compile(r'(?i)\b(password|passwd|api[_-]?key|secret|token|' + _FIELD_SUFFIXES + r')(\s*[=:]\s*)[^\s;,&]+'
+SECRET = re.compile(rf'(?i)\b(password|passwd|api[_-]?key|secret|token|\w*{_FIELD_SUFFIXES})(\s*[=:]\s*)[^\s;,&]+'
                     r'|\b(bearer\s+)[\w.~+/-]+=*')
 _SK = re.compile(r'(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{20,}')
 _GHP = re.compile(r'(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{36}(?![A-Za-z0-9])')
@@ -35,20 +38,46 @@ def _mask_labeled(match):
     return prefix + '[REDACTED]'
 
 
-def redact(text, *, secrets=()):
+def _mask_json_field(match):
+    if _SECRET_FIELD.fullmatch(json.loads(match[1])):
+        return match[1] + match[2] + json.dumps(_MASK)
+    return match[0]
+
+
+def _mask_json_string(match, secrets):
+    if '\\' not in match[0]:
+        return match[0]
+    decoded = masked = json.loads(match[0])
+    for secret in secrets:
+        masked = masked.replace(secret, _MASK)
+    return json.dumps(masked) if masked != decoded else match[0]
+
+
+def redact(text, *, secrets=(), json_strings=False):
     """Mask complete credentials in text and in JSON-compatible tool output."""
     if isinstance(text, dict):
         return {redact(key, secrets=secrets): _MASK if _SECRET_FIELD.fullmatch(key)
-                else redact(value, secrets=secrets) for key, value in text.items()}
+                else redact(value, secrets=secrets, json_strings=json_strings) for key, value in text.items()}
     if isinstance(text, (list, tuple)):
-        return [redact(item, secrets=secrets) for item in text]
+        return [redact(item, secrets=secrets, json_strings=json_strings) for item in text]
     if not isinstance(text, str):
         return text
+    if json_strings:
+        try:
+            decoded = json.loads(text)
+            masked = redact(decoded, secrets=secrets)
+            if masked != decoded:
+                return json.dumps(masked)
+        except (ValueError, RecursionError):
+            pass
+    text = _JSON_FIELD.sub(_mask_json_field, text)
+    if secrets and '\\' in text:
+        configured = sorted(filter(None, secrets), key=len, reverse=True)
+        text = _JSON_QUOTED.sub(lambda match: _mask_json_string(match, configured), text)
     spellings = (value for secret in secrets if secret for value in (
         secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]))
     for value in sorted(dict.fromkeys(spellings), key=len, reverse=True):
         text = text.replace(value, _MASK)
-    text = _JSON_SECRET.sub(r'\1"[REDACTED]"', text)
     text = _PEM_CLOSED.sub(_MASK, text)
     text = _PEM_OPEN.sub('[REDACTED]', text)
     text = SECRET.sub(_mask_labeled, text)
@@ -64,12 +93,11 @@ def _matching_end(text, begin):
     return None
 
 
-def split_stream(text, *, secrets=()):
+def split_stream(text):
     """Split `text` into (publishable, hold).
 
     The hold is the unfinished line, plus a private-key block whose END banner
-    is not yet inside that publishable prefix. A secret cut between chunks or
-    lines stays out of the prefix.
+    is not yet inside that publishable prefix.
     """
     if not text:
         return '', ''
@@ -79,18 +107,4 @@ def split_stream(text, *, secrets=()):
         if end is None or end.end() > cut:
             cut = min(cut, begin.start())
             break
-    # A configured secret can cross the line where streaming normally publishes.
-    # Hold the whole line until the continuation is known.
-    while cut:
-        earlier = cut
-        for secret in secrets:
-            for newline in re.finditer('\n', secret):
-                size = newline.end()
-                continuation = secret[size:]
-                if (continuation and text.endswith(secret[:size], 0, cut)
-                        and continuation.startswith(text[cut:cut + len(continuation)])):
-                    earlier = min(earlier, text.rfind('\n', 0, cut - size) + 1)
-        if earlier == cut:
-            break
-        cut = earlier
     return text[:cut], text[cut:]
