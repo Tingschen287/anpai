@@ -148,11 +148,15 @@ class PrivateSessionIdentityTests(unittest.TestCase):
     def test_linux_snapshot_captures_session_ids(self):
         from core.connectors import _process
 
-        result = unittest.mock.Mock(stdout="720001 100 720001 501 S 720001\n"
-                                           "720002 1 720002 502 S 720001\n"
-                                           "730001 1 730001 503 S 730001\n")
+        output = ("720001 100 720001 501 S 720001\n"
+                  "720002 1 720002 502 S 720001\n"
+                  "730001 1 730001 503 S 730001\n"
+                  "730002 100 100 501 R 100\n")
+        process = unittest.mock.MagicMock(pid=730002, returncode=0)
+        process.__enter__.return_value = process
+        process.communicate.return_value = (output, None)
         with patch.object(_process.sys, "platform", "linux"), \
-             patch.object(_process, "run_process", return_value=result):
+             patch.object(_process, "Popen", return_value=process):
             table = CodexConnector._process_table()
         self.assertEqual(table.sessions, {720001: 720001, 720002: 720001, 730001: 730001})
         self.assertEqual(CodexConnector._session_processes({720001}, table), {720001, 720002})
@@ -354,14 +358,46 @@ class PrivateSessionIdentityTests(unittest.TestCase):
         with patch("os.getsid", side_effect=PermissionError()):
             self.assertIsNone(CodexConnector._session_processes({720001}, table))
 
+    def test_stop_rechecks_full_snapshot_when_detached_parent_exits(self):
+        from core.connectors._process import ProcessLifecycle, _Process
+        from core.connectors.claude import Session, Turn
+
+        lifecycle = ProcessLifecycle()
+        root = _Process(720001, 100, 720001, 720001, 501, (100,))
+        turn = Turn("t", Session("s", "/private/tmp", "r"), root_identity=root,
+                    process=unittest.mock.Mock(pid=root.pid, returncode=0))
+        old_table = {720002: (1, 720002, 501, "S")}
+        new_table = {720003: (1, 720002, 501, "S")}
+        for parent_still_exiting in (True, False):
+            with self.subTest(parent_still_exiting=parent_still_exiting), \
+                 patch.object(lifecycle, "_process_table", side_effect=[old_table, new_table]), \
+                 patch.object(lifecycle, "_pid_absent", return_value=not parent_still_exiting), \
+                 patch("os.getsid", side_effect=[ProcessLookupError(), root.session]):
+                self.assertEqual(lifecycle._inspect_stop(turn), (set(), "background_live_process"))
+
+    def test_refreshed_snapshot_tolerates_exits_in_a_group_older_than_the_cli(self):
+        from core.connectors._process import ProcessLifecycle, _Process
+
+        lifecycle = ProcessLifecycle()
+        root = _Process(720001, 100, 720001, 720001, 501, (100,))
+        member = _Process(420002, 1, 420001, 420001, 501, (50,))
+        old = {420010: (member.pid, member.group, 501, "R")}
+        fresh = {member.pid: (1, member.group, 501, "S"), 420011: (member.pid, member.group, 501, "R")}
+        with patch.object(lifecycle, "_process_table", return_value=fresh), \
+             patch.object(lifecycle, "_process_info", return_value=member), \
+             patch("os.getsid", side_effect=[ProcessLookupError(), member.session, ProcessLookupError()]):
+            self.assertEqual(lifecycle._session_snapshot({root.session}, old, root), (fresh, set()))
+
     def test_session_lookup_rechecks_a_process_that_is_exiting(self):
+        from core.connectors._process import ProcessLifecycle
+
+        lifecycle = ProcessLifecycle()
         table = {720002: (1, 720002, 501, "R")}
         exiting = {720002: (1, 720002, 501, "?E")}
-        for gone, expected in ((True, set()), (False, None)):
+        for gone, expected in ((True, ({}, set())), (False, (exiting, None))):
             with self.subTest(gone=gone), patch("os.getsid", side_effect=ProcessLookupError()), \
-                 patch.object(CodexConnector, "_process_table", return_value=exiting), \
-                 patch.object(CodexConnector, "_pid_absent", side_effect=[False, gone]):
-                self.assertEqual(CodexConnector._session_processes({720001}, table), expected)
+                 patch.object(lifecycle, "_process_table", return_value={} if gone else exiting):
+                self.assertEqual(lifecycle._session_snapshot({720001}, table), expected)
 
     def test_claude_keeps_main_session_filter(self):
         uid = os.getuid()
@@ -389,7 +425,7 @@ class DeliveryRaceTests(unittest.TestCase):
             session = Session("s", tmp, "r", state="idle")
             turn = Turn("t", session, state="succeeded", stopped=True)
             turn.process = unittest.mock.Mock(returncode=0)
-            prompt = _Prompt(path, tmp, b"incomplete input", fd=writer, sent=5)
+            prompt = _Prompt(path, b"incomplete input", None, fd=writer, sent=5)
             try:
                 os.write(writer, b"incom")
                 cli._discard_after_exit(turn, prompt)
@@ -492,7 +528,7 @@ class DeliveryRaceTests(unittest.TestCase):
             turn = Turn("t", session, state="unknown", cancel_at=1, stopped=False)
             turn.process = unittest.mock.Mock(returncode=130)
             turn.process.poll.return_value = 130
-            prompt = _Prompt(path, tmp, b"incomplete input", fd=writer_fd, sent=5)
+            prompt = _Prompt(path, b"incomplete input", None, fd=writer_fd, sent=5)
             try:
                 os.write(writer_fd, b"incom")
                 cli._discard_after_exit(turn, prompt)

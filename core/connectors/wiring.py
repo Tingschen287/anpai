@@ -30,12 +30,13 @@ def _command(executable, directory):
 class NativeCLI(Connector):
     external_isolation = 'none'
 
-    def __init__(self, cli, executable, driver, workspace, *, directory):
+    def __init__(self, cli, executable, driver, workspace, *, directory, persist_native):
         self.cli, self.driver = cli, driver
         self.probe = CLIProbe(cli, executable, _search_directories(directory))
         self.workspace = Path(workspace).resolve()
         self.capabilities = dict(driver.capabilities)
         self.sessions = {}
+        self._persist_native = persist_native
 
     def unavailable_reason(self):
         return self.probe.check()[1]
@@ -61,8 +62,10 @@ class NativeCLI(Connector):
         effort = executor['effort']
         if self.cli == 'acp' or effort == 'default':
             effort = None
-        return Session(spec['id'], str(path), resource, native, fresh=fresh,
-                       model=executor['model'], effort=effort)
+        session = Session(spec['id'], str(path), resource, native, fresh=fresh,
+                          model=executor['model'], effort=effort)
+        session._persist_native = self._persist_native
+        return session
 
     def start(self, spec, executor):
         # Grok accepts an explicit fresh id. Publish it only after the CLI confirms it.
@@ -135,9 +138,11 @@ def production_connectors(store, workspace, claude_command):
         'claude-code': ClaudeCode(store, workspace, command=claude_command,
                                  allowed_tools=('Bash(anpai:*)',), check_executable=True),
         'acp': NativeCLI('acp', 'kimi', ACPConnector(LeaseGate(store.lease_status),
-                        model='kimi-code/kimi-for-coding'), workspace, directory='.kimi-code/bin'),
+                        model='kimi-code/kimi-for-coding'), workspace, directory='.kimi-code/bin',
+                         persist_native=store.bind_native_session),
         'codex': NativeCLI('codex', 'codex', CodexConnector(LeaseGate(store.lease_status)),
-                          workspace, directory='.local/bin'),
+                          workspace, directory='.local/bin', persist_native=store.bind_native_session),
         'grok': NativeCLI('grok', 'grok', GrokConnector(GrokLeaseGate(store.lease_status),
-                         model='grok-4.7'), workspace, directory='.grok/bin'),
+                         model='grok-4.7'), workspace, directory='.grok/bin',
+                          persist_native=store.bind_native_session),
     }

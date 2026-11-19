@@ -28,6 +28,7 @@ BLOCKING = """SELECT t.id, t.state,
 FROM session_turns t JOIN session_input_resources l ON l.session_id=t.session_id
 WHERE l.resource_id=? AND t.state IN ('running','cancel_pending','unknown')"""
 PROCESS_AUDIT = ('@anpai-process', 'INTERNAL', '/turns/process')
+NATIVE_STOP_PROOF = frozenset({'acp', 'codex', 'grok'})
 FOREVER = '9999-12-31T23:59:59Z'
 INTERRUPT_AUDIT = '@anpai-interrupt'
 
@@ -655,6 +656,31 @@ def interrupt(backend, params, query, body, headers):
     return status, result
 
 
+def _native_stop_verified(backend, turn_id, cli):
+    evidence = rows(backend.store, 'SELECT evidence_ref FROM turn_stop_evidence WHERE turn_id=?', turn_id)
+    if not evidence:
+        return False
+    try:
+        payload = json.loads(load_text(backend, json.loads(evidence[0]['evidence_ref'])))
+    except (APIError, ValueError, TypeError):
+        return False
+    if not isinstance(payload, dict):
+        return False
+    if payload.get('started') is False:
+        return True
+    if payload.get('process_group_stopped') is not True or payload.get('cleanup_error') is not None:
+        return False
+    if cli != 'acp':
+        return True
+    # Older ACP records only checked the process group. Require the original
+    # private session identity recorded by the stricter stop verifier.
+    pid, snapshot = payload.get('pid'), payload.get('process_snapshot')
+    return type(pid) is int and pid > 1 and isinstance(snapshot, list) and any(
+        isinstance(item, dict) and item.get('pid') == item.get('pgid') == item.get('session') == pid
+        and isinstance(item.get('started'), list) and item['started'] for item in snapshot
+    )
+
+
 def resume(backend, params, query, body, headers):
     """Explicit owner resume: a new Session on the same native resource; old records stay."""
     validate('ResumeInput', body)
@@ -672,6 +698,9 @@ def resume(backend, params, query, body, headers):
         resource = require_lease(store, old_id, handle, principal)['resource_id']
         turns = rows(store, BLOCKING, resource)
         if any(t['state'] != 'unknown' or not t['stopped'] for t in turns):
+            raise APIError(409, 'TURN_STOP_UNCONFIRMED')
+        if old['cli'] in NATIVE_STOP_PROOF and any(
+                not t['resolved'] and not _native_stop_verified(backend, t['id'], old['cli']) for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
         owner = backend.proofs.consume_resume(body['proof'], principal, old_id, *handle)
         settled = False
@@ -787,7 +816,7 @@ def record_process(backend, turn_id, process):
 
 
 def startup(backend):
-    """Recover unknown work without replay; only a verified dead child gets stop evidence."""
+    """Recover unknown work without replay, preserving existing native CLI stop evidence."""
     from .dispatching import TERMINAL, _usage
     store = backend.store
     with atomic(store):
@@ -804,8 +833,9 @@ def startup(backend):
         store.recover_interrupted()
         for row in active:
             store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))
-    audited = rows(store, """SELECT t.id,t.session_id,i.response AS identity
+    audited = rows(store, """SELECT t.id,t.session_id,s.cli,i.response AS identity
         FROM session_turns t JOIN idempotency i ON i.principal=? AND i.method=? AND i.path=? AND i.key=t.id
+        JOIN sessions s ON s.id=t.session_id
         WHERE t.state='unknown' ORDER BY t.rowid""", *PROCESS_AUDIT)
     for row in audited:
         identity = json.loads(row['identity'])
@@ -824,6 +854,8 @@ def startup(backend):
                     'late': True, 'payload': payload,
                 })
                 continue
+            if row['cli'] in NATIVE_STOP_PROOF:
+                continue  # A root PID cannot certify that the native CLI session stopped.
             evidence = {'source': 'process_exited', **identity}
             ref = save_text(backend, json.dumps(evidence, sort_keys=True), 'connector')
             store.add_turn_stop_evidence(row['id'], 'execution_stopped', ref)

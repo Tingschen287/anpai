@@ -15,10 +15,13 @@ import threading
 import time
 
 from ._environment import child_environment
+from ._native import confirm_native
+from ._process import ProcessLifecycle, _process_key
 from .claude import ClaudeConnector, ConnectorError, Turn
 
 
 LIMIT = 1024 * 1024
+_STOP = ProcessLifecycle()
 
 
 @dataclass
@@ -98,6 +101,10 @@ class ACPConnector(ClaudeConnector):
                     [*self.command, "--model", model, "acp"], cwd=session.workdir,
                     env=child_environment("acp", session.env), stdin=subprocess.PIPE,
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                try:
+                    turn.root_identity = self._process_info(turn.process.pid)
+                except (OSError, ValueError, IndexError):
+                    pass
             except (OSError, ValueError):
                 self._usage(turn)
                 self._unknown(turn, "spawn_failed")
@@ -116,11 +123,29 @@ class ACPConnector(ClaudeConnector):
             if not turn or not turn.prompt_sent or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
             if turn.cancel_at is None:
+                for _ in range(3):
+                    groups = _STOP._descendant_groups(turn)
+                    if groups is not None:
+                        break
+                else:
+                    raise ConnectorError("SIGNAL_FAILED")
+                turn.cancel_groups, turn.cancel_processes = groups
                 turn.cancel_at = time.monotonic()
                 turn.state = "cancel_pending"
                 turn.cancel_handle = (lease_id, generation, principal)
             # Only the I/O thread writes stdin, including cancellation.
             return turn
+
+    @staticmethod
+    def _stopped(turn):
+        alive, issue = _STOP._inspect_stop(turn)
+        turn.cleanup_error = issue or ("background_live_process" if alive else None)
+        if turn.cleanup_error:
+            return False
+        if turn.cancel_snapshot is None:
+            root = turn.root_identity
+            turn.cancel_snapshot = {_process_key(root): root}
+        return True
 
     @staticmethod
     def _queue(turn, message, *, handle=None):
@@ -202,6 +227,8 @@ class ACPConnector(ClaudeConnector):
         elif "id" in raw:
             # Client filesystem/terminal/auth requests are not implemented.
             self._queue(turn, dict(id=raw["id"], error=dict(code=-32601, message="Unavailable")))
+            if turn.prompted and method.startswith(("fs/", "terminal/")):
+                turn.permission_denials.append(dict(method=method))
         elif method == "session/update" and turn.prompted:
             update = params["update"]
             kind = update["sessionUpdate"]
@@ -260,7 +287,7 @@ class ACPConnector(ClaudeConnector):
                     turn.session.native_id and native != turn.session.native_id):
                 raise ValueError("invalid native session id")
             self._bind(native, turn.session.resource_id)
-            turn.session.native_id, turn.session.fresh = native, False
+            confirm_native(turn.session, native)
             options = result.get("configOptions", [])
             turn.actual_model = next((o.get("currentValue") for o in options
                                       if o.get("category") == "model" or o.get("id") == "model"), None)
@@ -412,8 +439,13 @@ class ACPConnector(ClaudeConnector):
                     if proc.returncode != 0 and not own_termination and not reported_failure:
                         failure = failure or "abnormal_exit"
                     if failure or not turn.result_seen or not turn.stopped:
-                        self._unknown(turn, failure or "missing_receipt")
+                        self._unknown(turn, failure or turn.cleanup_error or "missing_receipt")
                     else:
+                        if turn.state == "interrupted":
+                            turn.stop_kind = "cancel_receipt"
+                        if turn.state == "succeeded" and (turn.permission_denials or turn.failed_tools):
+                            turn.state = "failed"
+                            turn.receipt_payload.update(state="failed", code="tool_execution_failed")
                         turn.session.state = "unknown" if turn.state == "unknown" else "idle"
                         self._emit(turn, "done" if turn.state == "succeeded" else "error", turn.receipt_payload)
             except Exception:

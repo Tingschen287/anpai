@@ -1,5 +1,6 @@
 """Known CLI input race: a lease can expire after spawn and before stdin is written."""
 import json
+import os
 from pathlib import Path
 import selectors
 import sys
@@ -494,16 +495,17 @@ class LeaseWriteTests(unittest.TestCase):
                     self.assertEqual(turn.wait(5), 'unknown')
                     self.assertIsNone(turn.process.poll())
                     self.assertFalse(Path(tmp, 'delivered').exists())
-                    self.assertTrue(Path(prompts[0].path).exists())
+                    self.assertIsNotNone(prompts[0].fd)
+                    os.fstat(prompts[0].fd)
                 finally:
                     resume.set()
                     if turn.process.poll() is None:
                         turn.process.kill()
                     turn.process.wait(timeout=3)
             deadline = time.monotonic() + 3
-            while Path(prompts[0].path).exists() and time.monotonic() < deadline:
+            while prompts[0].fd is not None and time.monotonic() < deadline:
                 time.sleep(.01)
-            self.assertFalse(Path(prompts[0].path).exists())
+            self.assertIsNone(prompts[0].fd)
             self.assertFalse(Path(tmp, 'delivered').exists())
 
     def test_signal_interrupt_rechecks_after_acceptance(self):

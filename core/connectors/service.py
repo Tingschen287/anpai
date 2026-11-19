@@ -238,8 +238,17 @@ class ClaudeCode(Connector):
                 store = turn.backend.store
                 with atomic(store):
                     session = store.bind_native_session(handle.session.id, handle.session.native_id)
+                    if session is None and turn.session['cli_session_id'] is None:
+                        # The native adapter persisted it while reading the first
+                        # response. Keep the state event at turn completion.
+                        session = store.get_session(handle.session.id)
                     if session is not None:
                         store.append_stream_event('session.state', session_view(store, session))
+            if (bind_native and turn.session['cli'] == 'acp' and state in ('succeeded', 'failed')
+                    and handle.cancel_at is None and turn.backend.store.get_turn(turn.id)['state'] == 'cancel_pending'):
+                # The ACP writer refused the queued cancel. The ledger cannot
+                # return a cancel_pending turn to running or settle it naturally.
+                state, final = 'unknown', {'code': 'INTERRUPT_NOT_DISPATCHED', 'receipt_state': state}
         except Exception:  # noqa: BLE001 - an unreadable outcome is never success
             state, final = 'unknown', {'code': 'CONNECTOR_ERROR'}
         process = handle.process
@@ -255,6 +264,8 @@ class ClaudeCode(Connector):
                         for info in sorted((handle.cancel_snapshot or {}).values(), key=lambda item: item.pid)
                     ],
                     'cleanup_error': handle.cleanup_error}
+        if bind_native and process is None and handle.stopped:
+            evidence['started'] = False
         try:
             if (state == 'interrupted' and handle.stopped and
                     turn.stopped(handle.stop_kind, {**final, **evidence})):
