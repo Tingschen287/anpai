@@ -1173,10 +1173,13 @@ class Store:
         return {}
 
     def require_resume_executor(self, session, executor):
-        # A temporary dispatch override is recorded on the Run, not on the bot version.
+        # The creation event freezes the request; runs.model may later be the actual model.
         with self._lock:
             mismatch = self._conn.execute(
-                "SELECT 1 FROM runs WHERE session_id=? AND (model!=? OR effort!=?) LIMIT 1",
+                "SELECT 1 FROM runs r WHERE r.session_id=? AND NOT EXISTS "
+                "(SELECT 1 FROM lifecycle_events e WHERE e.kind='run.created' "
+                "AND json_extract(e.data,'$.id')=r.id AND json_extract(e.data,'$.model')=? "
+                "AND json_extract(e.data,'$.effort')=?) LIMIT 1",
                 (session['id'], executor['model'], executor['effort'])).fetchone()
         if mismatch:
             raise StoreError('CONFLICT', '会话实际使用的配置与账面版本不一致，请新建会话')

@@ -315,6 +315,23 @@ class OverrideTests(TaskFixture):
         self.assertEqual(rejected.exception.code, 'CONFLICT')
         self.assertIn('配置', rejected.exception.message)
 
+    def test_a18_resume_uses_requested_model_not_reported_actual_model(self):
+        _, _, session, _, body = self.setup_run()
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        self.worker.send = lambda turn, text: turn.finish('succeeded', {'model': 'actual-model'})
+        run = self.call('post_runs', body)[1]
+        self.wait_done(run)
+        self.assertEqual(self.store.get_run(run['id'])['model'], 'actual-model')
+        self.store.transition_session(session['id'], 'ended')
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+        loaded = []
+        self.worker.resume = lambda old, new, executor: loaded.append(executor)
+        resumed = self.call('post_session_resume', {'lease_id': lease['lease_id'],
+            'generation': lease['generation'], 'confirm': True, 'proof': 'p' * 32}, id=session['id'])[1]
+        self.assertEqual((resumed['bot_version'], loaded[0]['model'], loaded[0]['effort']), (1, 'm1', 'low'))
+
     def test_a18_old_version_resume_loads_original_executor(self):
         _, worker, session, _, _ = self.setup_run()
         self.store.register_principal('owner', 'human', 'mac_signed')
