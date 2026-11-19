@@ -413,21 +413,20 @@ class DeliveryRaceTests(unittest.TestCase):
 
     def test_partial_fifo_with_live_reader_cannot_settle_success(self):
         from core.connectors.claude import Session, Turn
-        from core.connectors.grok import _Prompt
 
         with tempfile.TemporaryDirectory() as tmp:
-            path = str(Path(tmp, "input"))
-            os.mkfifo(path, 0o600)
-            reader = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
-            writer = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
             cli = GrokConnector(GrokLeaseGate(lambda *_args, **_kwargs:
                 dict(resource_id="r", can_write=True)), model="test-model")
             session = Session("s", tmp, "r", state="idle")
             turn = Turn("t", session, state="succeeded", stopped=True)
             turn.process = unittest.mock.Mock(returncode=0)
-            prompt = _Prompt(path, b"incomplete input", None, fd=writer, sent=5)
+            # Use the production pipe: Darwin does not report the same poll
+            # events on a named FIFO when its last reader closes.
+            prompt = cli._write_prompt("incomplete input")
+            reader, prompt.read_fd = prompt.read_fd, None
             try:
-                os.write(writer, b"incom")
+                os.set_blocking(reader, False)
+                prompt.sent = os.write(prompt.fd, b"incom")
                 cli._discard_after_exit(turn, prompt)
                 self.assertEqual((turn.state, session.state, turn.stopped),
                                  ("unknown", "unknown", False))
@@ -442,10 +441,8 @@ class DeliveryRaceTests(unittest.TestCase):
             finally:
                 if reader is not None:
                     os.close(reader)
-                try:
-                    os.close(writer)
-                except OSError:
-                    pass
+                with cli.gate.lock:
+                    cli._discard(prompt)
 
     def test_interrupt_during_second_write_drains_and_allows_next_turn(self):
         for family, cls, gate_cls in (("codex", CodexConnector, LeaseGate),
