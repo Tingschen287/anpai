@@ -3,10 +3,12 @@ import json
 import os
 from pathlib import Path
 import signal
+import subprocess
 import sys
 import tempfile
 import unittest
 import uuid
+from unittest import mock
 from urllib.parse import quote
 
 from core.connectors import ConnectorError, Session
@@ -80,11 +82,23 @@ def cancel(signum, frame):
     text("回执前🙂")
     if mode == "cancel_success":
         end("end_turn")
+        end("cancelled")
     elif mode == "cancel_error":
         emit(dict(type="error", message="synthetic transient"))
         end("cancelled")
     elif mode != "no_receipt":
         end("cancelled")
+        if mode in ("cancel_hold", "cancel_partial", "cancel_unread"):
+            if mode == "cancel_partial":
+                os.write(1, b"{broken")
+            if mode == "cancel_unread":
+                while not Path("write-tail").exists():
+                    time.sleep(.01)
+                emit({"type": 7})
+                Path("tail-written").touch()
+            while not Path("release-receipt").exists():
+                time.sleep(.01)
+            sys.exit(0)
         text("回执后")
     sys.exit(0)
 
@@ -112,6 +126,12 @@ if mode == "no_usage":
 if mode == "stderr":
     os.write(2, b"synthetic-private-diagnostic" * 10000)
 text("就绪")
+if mode == "native_only":
+    Path("native-ready").touch()
+    while not Path("finish").exists():
+        time.sleep(.01)
+    end()
+    sys.exit(0)
 if mode in ("crash_child", "crash_detached_group", "clean_terminal_with_child", "malformed_after_terminal"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -135,7 +155,7 @@ if mode in ("real_command", "real_delayed", "natural_child"):
     emit(dict(type="tool_call", toolCallId="cmd", toolName="bash", status="in_progress"))
     while True:
         time.sleep(.05)
-if mode in ("cancel", "cancel_success", "cancel_error", "no_receipt", "stall"):
+if mode.startswith("cancel") or mode in ("no_receipt", "stall"):
     while True:
         time.sleep(.05)
 if mode == "error":
@@ -152,7 +172,9 @@ per_response_usage()
 text(answer, True)
 emit(dict(type="tool_call_update", toolCallId="call-1", status="completed",
           rawOutput={"lines": 42}, content=[], locations=[]))
-end()
+end(stop=prompt.get("stop", "end_turn"))
+for record in prompt.get("after_terminal", []):
+    emit(record)
 if mode == "receipt_kill":
     os.kill(os.getpid(), signal.SIGKILL)
 if mode == "receipt_exit1":
@@ -219,6 +241,13 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         path = Path(self.tmp.name, "fake-calls.jsonl")
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
 
+    def test_a20_unrecognized_stop_reason_blocks_resume(self):
+        turn = self.send(stop="unrecognized-stop-reason")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "unknown", self.stop_diagnostics(turn, events))
+        self.assertFalse(turn.stopped)
+        self.assert_resume_blocked("after-unrecognized-stop-reason")
+
     def test_03_stream_events_utf8_offsets_and_contract_events(self):
         turn = self.send()
         events, outputs = self.output(turn)
@@ -248,17 +277,45 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         for seq, event in enumerate(events, 1):
             Draft202012Validator(schema).validate(dict(version=1, epoch="test", seq=seq, **event))
 
-    def test_03_prompt_is_a_private_fifo_not_an_argument_and_is_removed(self):
+    def test_03_prompt_is_a_private_pipe_not_an_argument(self):
         marker = "secret-prompt-marker-🙂"
         turn = self.send(mode="basic", remember=marker)
         self.output(turn)
         calls = self.calls()
         self.assertNotIn(marker, str(calls))
-        self.assertFalse(Path(calls[0]["prompt_path"]).exists())
+        self.assertTrue(calls[0]["prompt_path"].startswith("/dev/fd/"))
         self.assertEqual(calls[0]["args"][calls[0]["args"].index("--model") + 1], "grok-test")
         self.assertNotIn("--always-approve", calls[0]["args"])
         self.assertNotIn("--yolo", calls[0]["args"])
         self.assertNotIn("bypassPermissions", calls[0]["args"])
+
+    def test_03_prompt_uses_anonymous_pipe_and_only_inherits_reader(self):
+        prompts, launches = [], []
+        write_prompt, popen = self.cli._write_prompt, subprocess.Popen
+
+        def capture_prompt(text):
+            prompt = write_prompt(text)
+            prompts.append((prompt, prompt.fd, getattr(prompt, "read_fd", None)))
+            return prompt
+
+        def capture_launch(*args, **kwargs):
+            launches.append(kwargs)
+            return popen(*args, **kwargs)
+
+        with (mock.patch.object(self.cli, "_write_prompt", side_effect=capture_prompt),
+              mock.patch("core.connectors.grok.subprocess.Popen", side_effect=capture_launch)):
+            self.output(self.send(mode="basic"))
+
+        prompt, write_fd, read_fd = prompts[0]
+        self.assertEqual(prompt.path, f"/dev/fd/{read_fd}")
+        self.assertEqual(launches[0].get("pass_fds"), (read_fd,))
+        self.assertTrue(launches[0].get("close_fds", True))
+        self.assertNotIn(write_fd, launches[0]["pass_fds"])
+        self.assertIsNone(prompt.fd)
+        self.assertIsNone(prompt.read_fd)
+        for fd in (read_fd, write_fd):
+            with self.assertRaises(OSError):
+                os.fstat(fd)
 
     def test_03_two_turns_use_native_resume_and_service_env(self):
         native = str(uuid.uuid4())
@@ -373,6 +430,8 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         events, _ = self.output(turn)
         self.assertEqual(turn.state, "interrupted", self.stop_diagnostics(turn, events))
         self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.assertEqual([e["data"]["payload"]["stop_reason"] for e in events
+                          if e["data"].get("kind") == "error"], ["end_turn", "cancelled"])
         self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
 
     def test_sigkill_after_success_receipt_is_unknown(self):
@@ -569,6 +628,40 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.assertTrue(turn.stopped)
         with self.assertRaises(ConnectorError):
             self.send()
+
+    def test_thread_start_failure_reaps_process_and_closes_prompt(self):
+        prompt = self.cli._write_prompt('{}')
+        fds = (prompt.read_fd, prompt.fd)
+        self.addCleanup(self.cli._discard, prompt)
+        failure = RuntimeError("synthetic thread start failure")
+        with (mock.patch.object(self.cli, "_write_prompt", return_value=prompt),
+              mock.patch("threading.Thread.start", side_effect=failure),
+              self.assertRaises(RuntimeError) as raised):
+            self.send()
+
+        turn = self.session.turn
+        process = turn.process
+
+        def reap_on_failure():
+            with process:
+                if process.poll() is None:
+                    process.kill()
+
+        self.addCleanup(reap_on_failure)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stderr.closed)
+        self.assertIsNone(prompt.fd)
+        self.assertIsNone(prompt.read_fd)
+        for fd in fds:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        self.assertEqual(self.session.state, "unknown")
+        self.assertEqual(turn.wait(0), "unknown")
+        events = list(turn.read(timeout=0))
+        self.assertEqual([e["data"]["payload"] for e in events],
+                         [dict(code="thread_start_failed", state="unknown")])
 
 
 @unittest.skipUnless(os.environ.get("ANPAI_REAL_GROK") == "1",
