@@ -142,6 +142,27 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(self.wait_for_runs(1)[0]['model'], 'actual-model')
         self.assertEqual(self.store.get_run(run['id'])['model'], 'actual-model')
 
+    def test_a19_late_usage_does_not_change_recovery_settlement(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        for run_id, initial in (('with-usage', True), ('late-only', False)):
+            session, _ = self.session(worker)
+            task = self.task(owner, change=False)
+            self.store.create_run(run_id, self.run_input(task, session), status='running',
+                                  workspace=self.directory.parent / 'workspace')
+            self.store.create_turn(run_id, session['id'])
+            if initial:
+                self.store.append_turn_event(run_id, 'usage', {'input_tokens': 3, 'output_tokens': 2})
+            self.store.transition_turn(run_id, 'succeeded')
+            self.assertTrue(self.store.append_turn_event(run_id, 'usage',
+                {'input_tokens': 13, 'output_tokens': 12})['late'])
+        self.backend.close()
+        self.store.close()
+        self.open_backend()
+        self.backend.start()
+        for run_id, expected in (('with-usage', (3, 2)), ('late-only', (None, None))):
+            run = self.store.get_run(run_id)
+            self.assertEqual((run['status'], run['tokens_in'], run['tokens_out']), ('done', *expected))
+
     def test_a25_oversized_combined_artifacts_preserve_success_and_readable_handoff(self):
         owner, worker = self.bot('owner'), self.bot('worker')
         session, _ = self.session(worker)

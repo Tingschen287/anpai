@@ -120,6 +120,8 @@ class CodexConnector(ProcessLifecycle):
                 except Exception:
                     turn.root_identity = None
             except OSError:
+                if session.native_id:
+                    self._usage[session.native_id] = (None, None)
                 self._unknown(turn, "spawn_failed")
                 turn.stopped = True
                 turn.drained.set()
@@ -231,7 +233,7 @@ class CodexConnector(ProcessLifecycle):
         for new, old in zip(current, prev):
             if new is None:
                 delta.append(None)
-                nxt.append(old)
+                nxt.append(None)
             elif old is None or new >= old:
                 delta.append(None if old is None else new - old)
                 nxt.append(new)
@@ -243,11 +245,8 @@ class CodexConnector(ProcessLifecycle):
     def _usage_event(self, turn, raw):
         if not turn.session.native_id:
             raise ValueError("result without native session id")
-        current = self._canonical(raw)
-        if current is None:
-            reported = (None, None)
-        else:
-            reported = self._delta(turn.session.native_id, current)
+        current = self._canonical(raw) or (None, None)
+        reported = self._delta(turn.session.native_id, current)
         self._emit(turn, "usage", dict(input_tokens=reported[0], output_tokens=reported[1],
                                        context_used=None, context_size=None))
 
@@ -393,5 +392,7 @@ class CodexConnector(ProcessLifecycle):
         except Exception:
             failure = "invalid_stream"
         finally:
+            if not turn.result_seen and turn.session.native_id:
+                self._usage[turn.session.native_id] = (None, None)
             self._finish_lifecycle(turn, (proc.stdin, proc.stdout, proc.stderr),
                                    failure, cleaned, detached)

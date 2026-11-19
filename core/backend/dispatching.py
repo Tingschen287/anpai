@@ -370,7 +370,7 @@ def _activate(backend, pending):
 def _usage(store, run_id):
     counter = UsageCounter()
     missing = set()
-    events = rows(store, "SELECT seq,payload FROM turn_events WHERE turn_id=? AND kind='usage' ORDER BY seq", run_id)
+    events = rows(store, "SELECT seq,payload FROM turn_events WHERE turn_id=? AND kind='usage' AND late=0 ORDER BY seq", run_id)
     try:
         for event in events:
             payload = json.loads(event['payload'])
