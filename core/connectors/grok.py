@@ -11,6 +11,7 @@ translates Grok's NDJSON events into the same events as ClaudeConnector.
 from dataclasses import dataclass
 import json
 import os
+import select
 import selectors
 import signal
 import subprocess
@@ -358,15 +359,17 @@ class GrokConnector(ProcessLifecycle):
 
     @staticmethod
     def _no_prompt_readers(prompt):
+        if prompt.fd is None:
+            return False
         try:
-            # An empty write cannot deliver another byte. EPIPE proves that
-            # all pipe readers have closed; a successful write proves nothing.
-            os.write(prompt.fd, b"")
-        except BrokenPipeError:
-            return True
+            poller = select.poll()
+            poller.register(prompt.fd, select.POLLOUT)
+            events = poller.poll(0)
         except OSError:
-            pass
-        return False
+            return False
+        # Linux reports POLLERR and Darwin reports POLLHUP on the write end
+        # of an anonymous pipe after its last reader closes.
+        return bool(events and events[0][1] & (select.POLLERR | select.POLLHUP))
 
     def _discard_after_exit(self, turn, prompt):
         # The root can exit while a descendant still holds the read end. EOF
