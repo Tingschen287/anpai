@@ -30,6 +30,22 @@ def emit(value, split=False):
     else:
         os.write(1, data)
 
+def read_prompt(path):
+    # Keep the FIFO open handshake and EOF, without relying on a blocking
+    # read to wake up when the writer closes on Darwin.
+    with open(path, "rb", buffering=0) as stream:
+        os.set_blocking(stream.fileno(), False)
+        data = bytearray()
+        while True:
+            try:
+                chunk = os.read(stream.fileno(), 65536)
+            except BlockingIOError:
+                time.sleep(.01)
+                continue
+            if not chunk:
+                return data.decode("utf-8")
+            data.extend(chunk)
+
 args = sys.argv[1:]
 assert "--output-format" in args
 assert args[args.index("--output-format") + 1] == "streaming-json"
@@ -39,7 +55,7 @@ assert "--always-approve" not in args and "--yolo" not in args
 assert "--model" in args and args[args.index("--model") + 1]
 assert "--prompt-file" in args
 prompt_path = args[args.index("--prompt-file") + 1]
-prompt = json.loads(Path(prompt_path).read_text(encoding="utf-8"))
+prompt = json.loads(read_prompt(prompt_path))
 mode = prompt.get("mode", "basic")
 flag = next((f for f in ("--resume", "--session-id") if f in args), None)
 native = args[args.index(flag) + 1] if flag else "synthetic-native"
@@ -101,6 +117,9 @@ def cancel(signum, frame):
     sys.exit(0)
 
 signal.signal(signal.SIGINT, cancel)
+if mode == "stall_before_output":
+    while True:
+        time.sleep(.05)
 emit(dict(type="plan", entries=[]))
 emit(dict(type="available_commands", tools=["read_file"], commands=[]))
 if mode == "die":
@@ -464,6 +483,19 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.assertIsNotNone(turn.process.returncode)
         self.assertFalse(turn.stopped)
         self.assert_resume_blocked("after-timeout")
+
+    def test_prompt_read_without_output_times_out_and_blocks_resume(self):
+        self.cli.startup_timeout = .5
+        turn = self.send(mode="stall_before_output")
+        self.assertEqual(turn.wait(3), "unknown")
+        self.assertEqual(len(self.calls()), 1)  # Prompt delivered, no CLI output.
+        self.assertEqual(turn.process.returncode, -signal.SIGKILL)
+        self.assertFalse(turn.stopped)
+        self.assertIsNone(turn.stop_kind)
+        errors = [event["data"]["payload"]["code"] for event in turn.read(timeout=1)
+                  if event["data"].get("kind") == "error"]
+        self.assertEqual(errors, ["startup_timeout"])
+        self.assert_resume_blocked("after-startup-timeout")
 
     def test_10_resume_preserves_unknown_and_uses_native_resume(self):
         self.output(self.send(remember="secret-marker"))

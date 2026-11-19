@@ -47,6 +47,7 @@ class _Prompt:
 
 class GrokConnector(ProcessLifecycle):
     interrupt_exit_codes = (130, -signal.SIGINT)
+    startup_timeout = 15
     external_isolation = 'none'
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
@@ -392,9 +393,12 @@ class GrokConnector(ProcessLifecycle):
         cleaned, cleanup_time = False, 0.0
         next_sample, detached = started + 1.0, set()
         delivery_cancelled = False
+        output_seen = False
 
         def map_record(line):
+            nonlocal output_seen
             self._map(turn, json.loads(line))
+            output_seen = True
 
         try:
             with selectors.DefaultSelector() as selector:
@@ -412,6 +416,10 @@ class GrokConnector(ProcessLifecycle):
                         break
                     if now - started > self.turn_timeout:
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
+                        break
+                    if (turn.cancel_at is None and now - started >= self.startup_timeout
+                            and (prompt.sent < len(prompt.data) or not output_seen)):
+                        failure = "startup_timeout"
                         break
                     if turn.cancel_at is not None:
                         delivery_cancelled = True
