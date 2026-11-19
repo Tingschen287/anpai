@@ -53,23 +53,15 @@ def _mask_json_string(match, secrets):
     return json.dumps(masked) if masked != decoded else match[0]
 
 
-def redact(text, *, secrets=(), json_strings=False):
+def redact(text, *, secrets=()):
     """Mask complete credentials in text and in JSON-compatible tool output."""
     if isinstance(text, dict):
         return {redact(key, secrets=secrets): _MASK if _SECRET_FIELD.fullmatch(key)
-                else redact(value, secrets=secrets, json_strings=json_strings) for key, value in text.items()}
+                else redact(value, secrets=secrets) for key, value in text.items()}
     if isinstance(text, (list, tuple)):
-        return [redact(item, secrets=secrets, json_strings=json_strings) for item in text]
+        return [redact(item, secrets=secrets) for item in text]
     if not isinstance(text, str):
         return text
-    if json_strings:
-        try:
-            decoded = json.loads(text)
-            masked = redact(decoded, secrets=secrets)
-            if masked != decoded:
-                return json.dumps(masked)
-        except (ValueError, RecursionError):
-            pass
     text = _JSON_FIELD.sub(_mask_json_field, text)
     if secrets and '\\' in text:
         configured = sorted(filter(None, secrets), key=len, reverse=True)

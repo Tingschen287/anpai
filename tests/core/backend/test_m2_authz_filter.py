@@ -216,31 +216,27 @@ class L4FilterTests(TaskFixture):
         self.assertEqual(redact('_ToKeN=fixture-value {"DB_PASSWORD": -2.4e+8}'),
                          '_ToKeN=[REDACTED] {"DB_PASSWORD": "[REDACTED]"}')
 
-    def test_late_tool_result_filters_one_embedded_json_layer(self):
-        nested = '{"_TOKEN": {"opaque": 42}}'
-        content = (r'{ "\u005fTOKEN": 314159, "items": [{"DB_PASSWORD": 21, "service_TOKEN": [72]}], "nested": '
-                   + json.dumps(nested) + ' }')
-        ordinary_json = '{ "input_tokens": 41, "secret_santa": "gift" }'
+    def test_late_tool_result_preserves_unmatched_embedded_json_bytes(self):
+        content = ('{ "precision": 0.123456789012345678901, "large": 1e309, '
+                   '"item": 1, "item": 2, "FIXTURE_TOKEN": [42] }')
         owner, executor = self.bot('owner'), self.bot('executor')
         session, _ = self.session(executor)
 
         def send(turn, text):
             turn.finish('succeeded')
-            turn.event('tool_result', {'content': content, 'details': [ordinary_json, 'token=fixture-value']})
+            turn.event('tool_result', {'content': content})
 
         self.backend.connectors['fake'].send = send
         run = self.make_run(self.task(owner), session)
         stored = rows(self.store, 'SELECT payload,late FROM turn_events WHERE turn_id=? AND kind=?',
                       run['id'], 'tool_result')
         self.assertEqual(stored[0]['late'], 1)
-        payload = json.loads(stored[0]['payload'])
-        self.assertEqual(json.loads(payload['content']),
-                         {'_TOKEN': '[REDACTED]', 'items': [{'DB_PASSWORD': '[REDACTED]',
-                                                            'service_TOKEN': '[REDACTED]'}], 'nested': nested})
-        self.assertEqual(payload['details'], [ordinary_json, 'token=[REDACTED]'])
-        streamed = [item['data']['payload'] for item in self.backend.events.page(0, 100)['items']
+        expected = content.encode('utf-8')
+        self.assertEqual(json.loads(stored[0]['payload'])['content'].encode('utf-8'), expected)
+        streamed = [item['data']['payload']['content'].encode('utf-8')
+                    for item in self.backend.events.page(0, 100)['items']
                     if item['type'] == 'session.turn_event' and item['data']['kind'] == 'tool_result']
-        self.assertEqual(streamed, [payload])
+        self.assertEqual(streamed, [expected])
 
     def test_json_escaped_secret_is_masked_before_upload_and_artifact_hashes(self):
         secret = 'fixture 顶部\nfixture "尾部"\\end'

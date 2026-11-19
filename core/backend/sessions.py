@@ -353,7 +353,7 @@ class Turn:
         self.offset += len(text.encode('utf-8'))
 
     def _event(self, kind, payload):
-        payload = scrub(payload, secrets=self.backend.intake.files.secrets, json_strings=kind == 'tool_result')
+        payload = scrub(payload, secrets=self.backend.intake.files.secrets)
         store = self.backend.store
         with atomic(store):
             late = store.append_turn_event(self.id, kind, payload)['late']
