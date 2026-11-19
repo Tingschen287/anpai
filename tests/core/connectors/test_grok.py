@@ -112,11 +112,17 @@ if mode == "no_usage":
 if mode == "stderr":
     os.write(2, b"synthetic-private-diagnostic" * 10000)
 text("就绪")
-if mode == "crash_child":
+if mode in ("crash_child", "crash_detached_group", "clean_terminal_with_child", "malformed_after_terminal"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+                             stderr=subprocess.DEVNULL,
+                             process_group=0 if mode == "crash_detached_group" else None)
     Path(prompt.get("tag", "child") + ".pid").write_text(str(child.pid))
+    if mode in ("clean_terminal_with_child", "malformed_after_terminal"):
+        end()
+        if mode == "malformed_after_terminal":
+            os.write(1, b"{broken}\n")
+        sys.exit(0)
     sys.exit(42)
 if mode in ("real_command", "real_delayed", "natural_child"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
@@ -364,8 +370,8 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         turn = self.send(mode="cancel_success")
         self.ready(turn)
         self.cli.interrupt(self.session, **self.lease())
-        self.output(turn)
-        self.assertEqual(turn.state, "interrupted")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "interrupted", self.stop_diagnostics(turn, events))
         self.assertEqual(turn.stop_kind, "execution_stopped")
         self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
 
@@ -379,7 +385,7 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         turn = self.send(mode=mode)
         events, _ = self.output(turn)
         self.assertTrue(turn.result_seen)
-        self.assertTrue(turn.stopped)
+        self.assertFalse(turn.stopped)
         self.assertEqual(turn.process.returncode, returncode)
         self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
         self.assertEqual(events[-1]["data"]["payload"]["state"], "unknown")
@@ -398,8 +404,8 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         turn = self.send(mode="no_receipt")
         self.ready(turn)
         self.cli.interrupt(self.session, **self.lease())
-        self.output(turn)
-        self.assertEqual(turn.state, "interrupted")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "interrupted", self.stop_diagnostics(turn, events))
         self.assertEqual(turn.process.returncode, -signal.SIGKILL)
         self.assertTrue(turn.stopped)
         self.assertEqual(turn.stop_kind, "execution_stopped")
@@ -407,26 +413,28 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.assertEqual(self.session.turn.state, "succeeded")
 
     def test_09_exit_zero_without_end_is_unknown_and_blocks_next_write(self):
-        for mode in ("missing_end", "die"):
-            with self.subTest(mode=mode):
-                native = str(uuid.uuid4())
-                self.session.native_id, self.session.fresh = native, True
-                turn = self.send(mode=mode)
-                self.output(turn)
-                self.assertEqual(turn.state, "unknown")
-                self.assertEqual(self.session.state, "unknown")
-                self.assertTrue(turn.stopped)
-                with self.assertRaises(ConnectorError):
-                    self.send()
-                self.session = self.cli.resume(self.session, "next-" + mode,
-                                               confirmed=True, **self.lease())
+        self.assert_missing_end_blocks_resume("missing_end")
 
-    def test_09_timeout_is_unknown_and_process_stopped(self):
+    def test_09_self_kill_blocks_resume(self):
+        self.assert_missing_end_blocks_resume("die")
+
+    def assert_missing_end_blocks_resume(self, mode):
+        turn = self.send(mode=mode)
+        self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        self.assertFalse(turn.stopped)
+        with self.assertRaises(ConnectorError):
+            self.send()
+        self.assert_resume_blocked("next-" + mode)
+
+    def test_09_timeout_is_unknown_and_resume_blocked(self):
         self.cli.turn_timeout = .3
         turn = self.send(mode="stall")
         self.output(turn)
         self.assertEqual(turn.state, "unknown")
-        self.assertTrue(turn.stopped)
+        self.assertIsNotNone(turn.process.returncode)
+        self.assertFalse(turn.stopped)
+        self.assert_resume_blocked("after-timeout")
 
     def test_10_resume_preserves_unknown_and_uses_native_resume(self):
         self.output(self.send(remember="secret-marker"))
@@ -435,9 +443,14 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.cli.resume(self.session, "s2", **self.lease())
         previous = self.session
-        self.session = self.cli.resume(previous, "s2", confirmed=True, **self.lease())
+        self.assertFalse(old.stopped)
+        self.assert_resume_blocked("s2")
+        restarted = GrokConnector(GrokLeaseGate(self.authority), command=self.cli.command,
+                                  model=self.cli.model)
+        self.session = restarted.resume(previous, "s2", confirmed=True,
+                                        stop_verified=True, **self.lease())
+        self.cli = restarted
         self.assertEqual(previous.state, "unknown")
-        self.assertEqual(old.state, "unknown")
         _, output = self.output(self.send(recall=True))
         self.assertIn("secret-marker", "".join(e["chunk"] for e in output))
         self.assertIn("--resume", self.calls()[-1]["args"])
@@ -484,28 +497,37 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         with self.assertRaises(ConnectorError):
             other.resume(self.session, "s3", confirmed=True, **self.lease())
 
-    def test_error_event_exit_nonzero_is_failure_and_stderr_is_not_exposed(self):
+    def test_error_event_exit_nonzero_is_unknown(self):
         turn = self.send(mode="error")
         events, _ = self.output(turn)
-        self.assertEqual(turn.state, "failed")
+        self.assertEqual(turn.state, "unknown")
         self.assertEqual(turn.process.returncode, 1)
         self.assertEqual(events[-1]["data"]["kind"], "error")
-        self.assertEqual(events[-1]["data"]["payload"]["state"], "failed")
+        self.assertEqual(events[-1]["data"]["payload"]["state"], "unknown")
+        self.assertFalse(turn.stopped)
+        self.assert_resume_blocked("after-error")
+
+    def test_stderr_is_drained_without_exposing_diagnostics(self):
         turn = self.send(mode="stderr")
         events, _ = self.output(turn)
         self.assertEqual(turn.state, "succeeded")
         self.assertNotIn("synthetic-private-diagnostic", str(events))
 
-    def test_malformed_stream_and_native_id_mismatch_fail_closed(self):
-        for mode in ("invalid", "oversize", "mismatch"):
-            with self.subTest(mode=mode):
-                native = str(uuid.uuid4())
-                self.session.native_id, self.session.fresh = native, True
-                turn = self.send(mode=mode)
-                self.output(turn)
-                self.assertEqual(turn.state, "unknown")
-                self.session = self.cli.resume(self.session, "next-" + mode,
-                                               confirmed=True, **self.lease())
+    def test_malformed_stream_fails_closed(self):
+        self.assert_invalid_stream_blocks_resume("invalid")
+
+    def test_oversize_stream_fails_closed(self):
+        self.assert_invalid_stream_blocks_resume("oversize")
+
+    def test_native_id_mismatch_fails_closed(self):
+        self.assert_invalid_stream_blocks_resume("mismatch")
+
+    def assert_invalid_stream_blocks_resume(self, mode):
+        turn = self.send(mode=mode)
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertFalse(turn.stopped)
+        self.assert_resume_blocked("next-" + mode)
 
     def test_no_usage_receipt_reports_null_not_zero(self):
         turn = self.send(mode="no_usage")

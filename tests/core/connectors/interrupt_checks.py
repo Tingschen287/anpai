@@ -15,6 +15,17 @@ from core.connectors.codex import CodexConnector
 
 
 class InterruptChecks:
+    @staticmethod
+    def stop_diagnostics(turn, events):
+        return {
+            'returncode': turn.process.returncode,
+            'observation_error': turn.observation_error,
+            'cleanup_error': turn.cleanup_error,
+            'stopped': turn.stopped,
+            'errors': [event['data'].get('payload') for event in events
+                       if event['data'].get('kind') == 'error'],
+        }
+
     def child_identity(self, tag):
         marker = Path(self.tmp.name, tag + '.pid')
         deadline = time.monotonic() + 4
@@ -54,6 +65,12 @@ class InterruptChecks:
         while self.alive(identity) and time.monotonic() < deadline:
             time.sleep(.01)
         self.assertFalse(self.alive(identity))
+
+    def assert_resume_blocked(self, session_id):
+        self.assertIsNotNone(self.session.native_id)
+        with self.assertRaises(ConnectorError) as denied:
+            self.cli.resume(self.session, session_id, confirmed=True, **self.lease())
+        self.assertEqual(denied.exception.code, 'TURN_STOP_UNCONFIRMED')
 
     def test_real_cli_exit_without_receipt_stops_descendants_and_allows_next_turn(self):
         turn = self.send(mode='real_command', tag='real')
@@ -162,6 +179,54 @@ class InterruptChecks:
             self.cli.resume(self.session, 'after-crash', confirmed=True, **self.lease())
         self.assertEqual(denied.exception.code, 'TURN_STOP_UNCONFIRMED')
 
+    def test_crashed_cli_with_unsampled_same_session_orphan_blocks_resume(self):
+        with patch.object(self.cli, '_sample_descendants', return_value=True):
+            turn = self.send(mode='crash_detached_group', tag='crash-detached-group')
+            child = self.child_identity('crash-detached-group')
+            self.output(turn)
+        identity = self.cli._process_info(child[0])
+        self.assertEqual(identity.session, turn.process.pid)
+        self.assertNotEqual(identity.group, turn.process.pid)
+        self.assertEqual(turn.observed_descendants, {})
+        self.assertEqual(turn.process.returncode, 42)
+        self.assertEqual(turn.state, 'unknown')
+        self.assertFalse(turn.stopped, turn.cleanup_error)
+        with self.assertRaises(ConnectorError) as denied:
+            self.cli.resume(self.session, 'after-crash', confirmed=True, **self.lease())
+        self.assertEqual(denied.exception.code, 'TURN_STOP_UNCONFIRMED')
+
+    def test_clean_terminal_with_live_group_child_blocks_resume(self):
+        turn = self.send(mode='clean_terminal_with_child', tag='clean-terminal')
+        child = self.child_identity('clean-terminal')
+        self.output(turn)
+        self.assertTrue(self.alive(child))
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertTrue(turn.result_seen)
+        self.assertEqual(turn.state, 'unknown')
+        self.assertFalse(turn.stopped, turn.cleanup_error)
+        self.assert_resume_blocked('after-clean-terminal')
+
+    def test_malformed_record_after_terminal_with_live_group_child_blocks_resume(self):
+        original = self.cli._map
+
+        def map_after_exit(turn, raw, *args):
+            turn.process.wait(timeout=2)
+            return original(turn, raw, *args)
+
+        with patch.object(self.cli, '_map', side_effect=map_after_exit):
+            turn = self.send(mode='malformed_after_terminal', tag='malformed-after-terminal')
+            child = self.child_identity('malformed-after-terminal')
+            events, _ = self.output(turn)
+        self.assertEqual(self.cli._process_info(child[0]).group, turn.process.pid)
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertTrue(turn.result_seen)
+        self.assertEqual(turn.state, 'unknown')
+        self.assertEqual(events[-1]['data']['payload']['code'], 'invalid_stream')
+        self.assertFalse(turn.stopped, self.stop_diagnostics(turn, events))
+        with self.assertRaises(ConnectorError) as denied:
+            self.cli.resume(self.session, 'after-malformed', confirmed=True, **self.lease())
+        self.assertEqual(denied.exception.code, 'TURN_STOP_UNCONFIRMED')
+
     def test_cleanup_exception_drains_unknown_and_blocks_next_write(self):
         turn = self.send(mode='real_delayed', tag='exception')
         self.ready(turn)
@@ -175,15 +240,17 @@ class InterruptChecks:
         with self.assertRaises(ConnectorError):
             self.send()
 
-    def test_terminal_exception_retains_state_if_unknown_also_raises(self):
+    def test_terminal_exception_blocks_write_if_unknown_event_also_raises(self):
         with patch.object(self.cli, '_settle_lifecycle', side_effect=RuntimeError('synthetic')), \
              patch.object(self.cli, '_unknown', side_effect=RuntimeError('synthetic')), \
              patch('threading.excepthook'):
             turn = self.send()
             self.output(turn)
-        self.assertEqual((turn.state, self.session.state), ('running', 'busy'))
+        self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
         self.assertTrue(turn.drained.is_set())
         self.assertFalse(turn.stopped)
+        with self.assertRaises(ConnectorError):
+            self.send()
 
     def test_interrupt_does_not_touch_other_turns_bots_or_unrelated_process(self):
         # Distinct resources share the same service gate, just as separate bots do.

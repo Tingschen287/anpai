@@ -103,7 +103,7 @@ class SharedExceptionParityTests(unittest.TestCase):
                 cli.interrupt(session, **self.lease)
                 turn.wait(5)
 
-    def test_unknown_raising_preserves_cancel_pending_and_busy(self):
+    def test_unknown_raising_preserves_claude_state_and_blocks_codex_grok(self):
         for family, cls, gate_cls in self.families():
             with self.subTest(family=family):
                 cli, session, turn = self.start_turn(family, cls, gate_cls)
@@ -111,12 +111,37 @@ class SharedExceptionParityTests(unittest.TestCase):
                      patch.object(cli, "_unknown", side_effect=RuntimeError("unknown")), \
                      patch("threading.excepthook"):
                     cli.interrupt(session, **self.lease)
-                    self.assertEqual(turn.wait(5), "cancel_pending")
-                    self.assertEqual(session.state, "busy")
+                    self.assertEqual(turn.wait(5), "cancel_pending" if family == "claude" else "unknown")
+                    self.assertEqual(session.state, "busy" if family == "claude" else "unknown")
                     self.assertTrue(turn.drained.is_set())
                     self.assertFalse(turn.stopped)
                     with self.assertRaises(ConnectorError):
                         cli.send(session, "next", "synthetic", **self.lease)
+
+    def test_claude_unreadable_foreign_direct_child_refuses_to_signal(self):
+        cli, session, turn = self.start_turn("claude", ClaudeConnector, LeaseGate)
+        root = turn.root_identity
+        child_pid = root.pid + 1
+        table = {root.pid: (root.parent, root.group, root.uid, "S"),
+                 child_pid: (root.pid, root.group, root.uid + 1, "S")}
+
+        def inspect(pid):
+            if pid == root.pid:
+                return root
+            raise PermissionError(errno.EPERM, "synthetic foreign child")
+
+        service_sid = os.getsid(0)
+        with patch.object(cli, "_process_table", return_value=table), \
+             patch.object(cli, "_process_info", side_effect=inspect), \
+             patch("os.getsid", side_effect=lambda pid: root.session if pid else service_sid), \
+             patch.object(cli.gate, "signal") as send_signal:
+            with self.assertRaises(ConnectorError) as denied:
+                cli.interrupt(session, **self.lease)
+            self.assertEqual(denied.exception.code, "SIGNAL_FAILED")
+            send_signal.assert_not_called()
+            self.assertEqual((turn.state, session.state), ("running", "busy"))
+        cli.interrupt(session, **self.lease)
+        turn.wait(5)
 
 
 class PrivateSessionIdentityTests(unittest.TestCase):
@@ -139,8 +164,7 @@ class PrivateSessionIdentityTests(unittest.TestCase):
         table = Snapshot({720001: (100, 720001, 501, "S"),
                           720002: (1, 720002, 502, "S"),
                           730001: (1, 730001, 503, "S")})
-        for cls, gate_cls in ((ClaudeConnector, LeaseGate), (CodexConnector, LeaseGate),
-                              (GrokConnector, GrokLeaseGate)):
+        for cls, gate_cls in ((CodexConnector, LeaseGate), (GrokConnector, GrokLeaseGate)):
             gate = gate_cls(lambda *_args, **_kwargs: dict(resource_id="r", can_write=True))
             options = dict(model="test-model")
             if cls is CodexConnector:
@@ -160,8 +184,7 @@ class PrivateSessionIdentityTests(unittest.TestCase):
         root = _Process(720001, 100, 720001, 720001, 501, (100,))
         table = Snapshot({root.pid: (root.parent, root.group, root.uid, "S"),
                           730001: (1, 730001, 502, "S")})
-        for cls, gate_cls in ((ClaudeConnector, LeaseGate), (CodexConnector, LeaseGate),
-                              (GrokConnector, GrokLeaseGate)):
+        for cls, gate_cls in ((CodexConnector, LeaseGate), (GrokConnector, GrokLeaseGate)):
             gate = gate_cls(lambda *_args, **_kwargs: dict(resource_id="r", can_write=True))
             opts = dict(model="test-model")
             if cls is CodexConnector:
@@ -179,7 +202,7 @@ class PrivateSessionIdentityTests(unittest.TestCase):
                 remaining.sessions = {730001: 730001}
                 with patch.object(cli, "_process_table", return_value=remaining), \
                      patch.object(cli, "_process_info", side_effect=ProcessLookupError(errno.ESRCH, "exited")):
-                    self.assertEqual(cli._inspect_cancelled(turn), (set(), None))
+                    self.assertEqual(cli._inspect_stop(turn), (set(), None))
 
     def test_natural_crash_requires_observed_detached_child_to_stop(self):
         from core.connectors._process import _Process, _process_key
@@ -189,14 +212,47 @@ class PrivateSessionIdentityTests(unittest.TestCase):
             dict(resource_id="r", can_write=True)), model="test-model", effort="low")
         turn = Turn("t", Session("s", "/private/tmp", "r"))
         turn.process = unittest.mock.Mock(pid=720001, returncode=42)
+        turn.root_identity = _Process(720001, 100, 720001, 720001, 501, (100,))
         child = _Process(720002, 1, 720002, 720002, 501, (101,))
         turn.observed_descendants[_process_key(child)] = child
         table = {child.pid: (child.parent, child.group, child.uid, "S")}
-        with patch.object(cli, "_poll", return_value=42), \
-             patch.object(cli, "_stopped", return_value=True), \
-             patch.object(cli, "_process_table", return_value=table), \
+        with patch.object(cli, "_process_table", return_value=table), \
+             patch("os.getsid", return_value=child.session), \
              patch.object(cli, "_process_info", return_value=child):
-            self.assertFalse(cli._all_stopped(turn))
+            self.assertEqual(cli._inspect_stop(turn), ({_process_key(child)}, None))
+
+    def test_unobserved_live_process_in_original_session_or_group_blocks_stop(self):
+        from core.connectors._process import _Process
+        from core.connectors.claude import Session, Turn
+
+        cli = CodexConnector(LeaseGate(lambda *_a, **_k: {}), model="test-model", effort="low")
+        turn = Turn("t", Session("s", "/private/tmp", "r"))
+        turn.process = unittest.mock.Mock(pid=720001, returncode=0)
+        turn.root_identity = _Process(720001, 100, 720001, 720001, 501, (100,))
+        for group, sid in ((720001, 720002), (720002, 720001)):
+            with self.subTest(group=group, sid=sid), \
+                 patch.object(cli, "_process_table", return_value={720002: (1, group, 501, "S")}), \
+                 patch("os.getsid", return_value=sid):
+                self.assertEqual(cli._inspect_stop(turn), (set(), "background_live_process"))
+
+    def test_child_seen_during_cleanup_blocks_stop_even_in_new_session(self):
+        from core.connectors._process import _Process, _process_key
+        from core.connectors.claude import Session, Turn
+
+        cli = CodexConnector(LeaseGate(lambda *_a, **_k: {}), model="test-model", effort="low")
+        turn = Turn("t", Session("s", "/private/tmp", "r"), cancel_at=1)
+        turn.process = unittest.mock.Mock(pid=720001, returncode=0)
+        root = _Process(720001, 100, 720001, 720001, 501, (100,))
+        parent = _Process(720002, 1, 720002, 720002, 501, (101,))
+        late = _Process(720003, parent.pid, 720003, 720003, 501, (102,))
+        turn.root_identity = root
+        turn.cancel_snapshot = {_process_key(info): info for info in (root, parent)}
+        table = {info.pid: (info.parent, info.group, info.uid, "S") for info in (parent, late)}
+        with patch.object(cli, "_process_table", return_value=table), \
+             patch("os.getsid", side_effect=lambda pid: pid), \
+             patch.object(cli, "_process_info", return_value=parent) as identity:
+            self.assertEqual(cli._inspect_stop(turn), ({_process_key(parent)}, "background_live_process"))
+        identity.assert_called_once_with(parent.pid)
 
     def test_other_uid_unreadable_child_does_not_disappear_from_snapshot(self):
         from core.connectors._process import ProcessLifecycle, _Process
@@ -221,10 +277,11 @@ class PrivateSessionIdentityTests(unittest.TestCase):
              patch.object(lifecycle, "_process_info", side_effect=inspect), \
              patch("os.getsid", return_value=root.session):
             self.assertIsNotNone(lifecycle._descendant_groups(turn))
-        self.assertIn(child.pid, turn.unverified_processes)
+        self.assertNotIn(child.pid, turn.cancel_processes or ())
+        self.assertNotIn(child.pid, {key[0] for key in turn.cancel_snapshot})
         self.assertEqual(turn.observation_error, "background_permission_denied")
 
-    def test_other_uid_unreadable_at_snapshot_blocks_all_three_connectors(self):
+    def test_other_uid_unreadable_at_snapshot_blocks_codex_and_grok(self):
         from core.connectors._process import _Process
         from core.connectors.claude import Session, Turn
 
@@ -232,8 +289,7 @@ class PrivateSessionIdentityTests(unittest.TestCase):
         orphan = _Process(720002, 1, 720002, 720001, 502, (101,))
         table = {root.pid: (root.parent, root.group, root.uid, "S"),
                  orphan.pid: (orphan.parent, orphan.group, orphan.uid, "S")}
-        for family, cls, gate_cls in (("claude", ClaudeConnector, LeaseGate),
-                                      ("codex", CodexConnector, LeaseGate),
+        for family, cls, gate_cls in (("codex", CodexConnector, LeaseGate),
                                       ("grok", GrokConnector, GrokLeaseGate)):
             with self.subTest(family=family), tempfile.TemporaryDirectory() as tmp:
                 gate = gate_cls(lambda *_args, **_kwargs: dict(resource_id="r", can_write=True))
@@ -247,11 +303,12 @@ class PrivateSessionIdentityTests(unittest.TestCase):
                 turn.process = unittest.mock.Mock(pid=root.pid, returncode=130)
                 session.turn = turn
                 gate.turns["r"] = turn
-                with patch.object(cli, "_sample_descendants", return_value=(table, {root.pid: root})), \
+                with patch.object(cli, "_process_table", return_value=table), \
+                     patch.object(cli, "_verify_root"), \
                      patch.object(cli, "_process_info", side_effect=PermissionError()), \
                      patch("os.getsid", return_value=root.session):
                     self.assertIsNotNone(cli._descendant_groups(turn))
-                self.assertIn(orphan.pid, turn.unverified_processes)
+                self.assertNotIn(orphan.pid, {key[0] for key in turn.cancel_snapshot})
                 self.assertEqual(turn.observation_error, "background_permission_denied")
                 turn.cancel_at, turn.exited_before_cleanup = 1, True
                 cli._settle_lifecycle(turn, None)
@@ -273,7 +330,8 @@ class PrivateSessionIdentityTests(unittest.TestCase):
         turn.process = unittest.mock.Mock(pid=root.pid, returncode=130)
         table = {root.pid: (root.parent, root.group, root.uid, "S"),
                  orphan.pid: (orphan.parent, orphan.group, orphan.uid, "S")}
-        with patch.object(lifecycle, "_sample_descendants", return_value=(table, {root.pid: root})), \
+        with patch.object(lifecycle, "_process_table", return_value=table), \
+             patch.object(lifecycle, "_verify_root"), \
              patch.object(lifecycle, "_process_info", return_value=orphan), \
              patch("os.getsid", return_value=root.session):
             self.assertIsNotNone(lifecycle._descendant_groups(turn))
@@ -288,7 +346,7 @@ class PrivateSessionIdentityTests(unittest.TestCase):
         with patch.object(lifecycle, "_process_table", return_value={orphan.pid: table[orphan.pid]}), \
              patch.object(lifecycle, "_process_info", side_effect=inspect), \
              patch("os.getsid", return_value=root.session):
-            _alive, issue = lifecycle._inspect_cancelled(turn)
+            _alive, issue = lifecycle._inspect_stop(turn)
         self.assertEqual(issue, "background_permission_denied")
 
     def test_session_id_unreadable_is_not_treated_as_stopped(self):
@@ -296,13 +354,22 @@ class PrivateSessionIdentityTests(unittest.TestCase):
         with patch("os.getsid", side_effect=PermissionError()):
             self.assertIsNone(CodexConnector._session_processes({720001}, table))
 
-    def test_claude_keeps_prior_foreign_user_session_protection(self):
+    def test_session_lookup_rechecks_a_process_that_is_exiting(self):
+        table = {720002: (1, 720002, 501, "R")}
+        exiting = {720002: (1, 720002, 501, "?E")}
+        for gone, expected in ((True, set()), (False, None)):
+            with self.subTest(gone=gone), patch("os.getsid", side_effect=ProcessLookupError()), \
+                 patch.object(CodexConnector, "_process_table", return_value=exiting), \
+                 patch.object(CodexConnector, "_pid_absent", side_effect=[False, gone]):
+                self.assertEqual(CodexConnector._session_processes({720001}, table), expected)
+
+    def test_claude_keeps_main_session_filter(self):
         uid = os.getuid()
         table = {720001: (1, 720001, uid, "S"),
                  730001: (1, 730001, uid + 1, "S")}
         with patch("os.getsid", return_value=720001) as getsid:
-            self.assertEqual(ClaudeConnector._session_processes({720001}, table), {720001, 730001})
-        self.assertEqual(getsid.call_count, 2)
+            self.assertEqual(ClaudeConnector._session_processes({720001}, table), {720001})
+        getsid.assert_called_once_with(720001)
 
 
 class DeliveryRaceTests(unittest.TestCase):
@@ -373,7 +440,7 @@ class DeliveryRaceTests(unittest.TestCase):
 
                 try:
                     with patch.object(gate, "write", side_effect=paused_write), \
-                         patch.object(cli, "_all_stopped", return_value=True), \
+                         patch.object(cli, "_inspect_stop", return_value=(set(), None)), \
                          patch.object(cli, "_cleanup_descendants", return_value=None):
                         turn = cli.send(session, "first", "x" * 1000, **self.lease)
                         self.assertTrue(blocked.wait(4))
@@ -435,8 +502,7 @@ class DeliveryRaceTests(unittest.TestCase):
                 self.assertEqual(len(cli._pending_prompts), 1)
                 reader.terminate()
                 reader.wait(timeout=3)
-                with gate.lock, patch.object(cli, "_inspect_cancelled", return_value=(set(), None)), \
-                     patch.object(cli, "_stopped", return_value=True):
+                with gate.lock, patch.object(cli, "_inspect_stop", return_value=(set(), None)):
                     cli._retire_pending_prompts()
                 self.assertEqual(cli._pending_prompts, [])
                 with self.assertRaises(OSError):

@@ -2,7 +2,6 @@
 from core.connectors._environment import child_environment
 from core.connectors.claude import ConnectorError, LeaseGate, Session, Turn
 from ._process import ProcessLifecycle
-import errno
 import json
 import os
 from pathlib import Path
@@ -29,8 +28,7 @@ BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-ho
 
 
 class CodexConnector(ProcessLifecycle):
-    confirm_forced_interrupt = True
-    verify_abnormal_descendants = True
+    interrupt_exit_codes = (1, -signal.SIGINT)
     external_isolation = 'none'
     """One `codex exec --json` process per turn. The service owns leases and the ledger.
 
@@ -341,8 +339,10 @@ class CodexConnector(ProcessLifecycle):
                     if finished:
                         break
                     now = time.monotonic()
-                    if now - started > self.turn_timeout or (
-                            turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout):
+                    if turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout:
+                        failure = "interrupt_timeout"
+                        break
+                    if now - started > self.turn_timeout:
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
                     for key, _ in selector.select(.05):

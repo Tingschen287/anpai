@@ -45,8 +45,7 @@ class _Prompt:
 
 
 class GrokConnector(ProcessLifecycle):
-    confirm_forced_interrupt = True
-    verify_abnormal_descendants = True
+    interrupt_exit_codes = (130, -signal.SIGINT)
     external_isolation = 'none'
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
@@ -339,8 +338,8 @@ class GrokConnector(ProcessLifecycle):
                     self._discard(prompt)
                     continue
                 if turn.cancel_at is not None and turn.process.poll() is not None:
-                    alive, issue = self._inspect_cancelled(turn)
-                    if not alive and issue is None and self._stopped(turn):
+                    alive, issue = self._inspect_stop(turn)
+                    if not alive and issue is None:
                         self._discard(prompt)
                         continue
             except Exception:
@@ -402,8 +401,10 @@ class GrokConnector(ProcessLifecycle):
                     if finished:
                         break
                     now = time.monotonic()
-                    if now - started > self.turn_timeout or (
-                            turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout):
+                    if turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout:
+                        failure = "interrupt_timeout"
+                        break
+                    if now - started > self.turn_timeout:
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
                     if turn.cancel_at is not None:

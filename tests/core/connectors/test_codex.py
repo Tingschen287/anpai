@@ -75,11 +75,17 @@ def fake_main():
         os.write(2, b"synthetic-private-diagnostic" * 1000)
     if mode not in ("snapshot", "blocks"):
         text("item_ready", "就绪")
-    if mode == "crash_child":
+    if mode in ("crash_child", "crash_detached_group", "clean_terminal_with_child", "malformed_after_terminal"):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+                                 stderr=subprocess.DEVNULL,
+                                 process_group=0 if mode == "crash_detached_group" else None)
         Path(request.get("tag", "child") + ".pid").write_text(str(child.pid))
+        if mode in ("clean_terminal_with_child", "malformed_after_terminal"):
+            finish()
+            if mode == "malformed_after_terminal":
+                os.write(1, b"{broken}\n")
+            sys.exit(0)
         sys.exit(42)
     if mode in ("real_command", "real_delayed", "natural_child"):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
@@ -348,8 +354,8 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         turn = self.send(mode="no_receipt")
         self.ready(turn)
         self.cli.interrupt(self.session, **self.lease())
-        self.output(turn)
-        self.assertEqual(turn.state, "interrupted")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "interrupted", self.stop_diagnostics(turn, events))
         self.assertEqual(turn.process.returncode, -signal.SIGKILL)
         self.assertTrue(turn.stopped)
         self.assertEqual(turn.stop_kind, "execution_stopped")
@@ -365,35 +371,43 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         turn = self.send(mode=mode)
         events, _ = self.output(turn)
         self.assertTrue(turn.result_seen)
-        self.assertTrue(turn.stopped)
+        self.assertFalse(turn.stopped)
         self.assertEqual(turn.process.returncode, returncode)
         self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
         self.assertEqual(events[-1]["data"]["payload"]["state"], "unknown")
         with self.assertRaises(ConnectorError):
             self.send()
 
-    def test_09_missing_result_kill_and_hang_are_unknown(self):
-        for mode in ("missing_result", "die"):
-            with self.subTest(mode=mode):
-                turn = self.send(mode=mode)
-                self.output(turn)
-                self.assertEqual(turn.state, "unknown")
-                self.assertEqual(self.session.state, "unknown")
-                with self.assertRaises(ConnectorError):
-                    self.send()
-                self.assertEqual(len(self.calls()), len(self.turns))
-                self.session = self.cli.resume(self.session, "next-" + mode, confirmed=True, **self.lease())
-        self.cli.turn_timeout = .4
-        turn = self.send(mode="stall")
+    def test_09_missing_result_blocks_resume(self):
+        self.assert_missing_result_blocks_resume("missing_result")
+
+    def test_09_self_kill_blocks_resume(self):
+        self.assert_missing_result_blocks_resume("die")
+
+    def assert_missing_result_blocks_resume(self, mode):
+        self.output(self.send())
+        turn = self.send(mode=mode)
         self.output(turn)
+        self.assertEqual((turn.state, self.session.state), ("unknown", "unknown"))
+        with self.assertRaises(ConnectorError):
+            self.send()
+        self.assertEqual(len(self.calls()), len(self.turns))
+        self.assert_resume_blocked("next-" + mode)
+
+    def test_09_receipt_timeout_blocks_resume(self):
+        self.assert_timed_out_turn_blocks_resume("stall", .4)
+
+    def test_09_drain_timeout_blocks_resume(self):
+        self.assert_timed_out_turn_blocks_resume("hang", 1)
+
+    def assert_timed_out_turn_blocks_resume(self, mode, timeout):
+        self.cli.turn_timeout = timeout
+        turn = self.send(mode=mode)
+        self.output(turn)
+        self.assertIsNotNone(turn.process.returncode)
         self.assertEqual(turn.state, "unknown")
-        self.assertTrue(turn.stopped)
-        self.session = self.cli.resume(self.session, "next-stall", confirmed=True, **self.lease())
-        self.cli.turn_timeout = 1
-        hung = self.send(mode="hang")
-        self.output(hung)
-        self.assertEqual(hung.state, "unknown")
-        self.assertTrue(hung.stopped)
+        self.assertFalse(turn.stopped)
+        self.assert_resume_blocked("next-" + mode)
 
     def test_10_explicit_resume_preserves_unknown(self):
         self.output(self.send(remember="secret-marker"))
@@ -402,9 +416,14 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.cli.resume(self.session, "s2", **self.lease())
         previous = self.session
-        self.session = self.cli.resume(previous, "s2", confirmed=True, **self.lease())
+        self.assertFalse(old.stopped)
+        self.assert_resume_blocked("s2")
+        restarted = CodexConnector(LeaseGate(self.authority), command=self.cli.command,
+                                   model=self.cli.model, effort=self.cli.effort)
+        self.session = restarted.resume(previous, "s2", confirmed=True,
+                                        stop_verified=True, **self.lease())
+        self.cli = restarted
         self.assertEqual(previous.state, "unknown")
-        self.assertEqual(old.state, "unknown")
         _, output = self.output(self.send(recall=True))
         self.assertIn("secret-marker", "".join(e["chunk"] for e in output))
 
@@ -454,13 +473,22 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         self.assertEqual(events[-1]["data"]["kind"], "error")
         self.assertEqual(events[-1]["data"]["payload"]["state"], "failed")
 
-    def test_malformed_stream_and_native_id_mismatch(self):
-        for mode in ("invalid", "oversize", "mismatch"):
-            with self.subTest(mode=mode):
-                turn = self.send(mode=mode)
-                self.output(turn)
-                self.assertEqual(turn.state, "unknown")
-                self.session = self.cli.resume(self.session, "next-" + mode, confirmed=True, **self.lease())
+    def test_malformed_stream_fails_closed(self):
+        self.assert_invalid_stream_blocks_resume("invalid")
+
+    def test_oversize_stream_fails_closed(self):
+        self.assert_invalid_stream_blocks_resume("oversize")
+
+    def test_native_id_mismatch_fails_closed(self):
+        self.assert_invalid_stream_blocks_resume("mismatch")
+
+    def assert_invalid_stream_blocks_resume(self, mode):
+        self.output(self.send())
+        turn = self.send(mode=mode)
+        self.output(turn)
+        self.assertEqual(turn.state, "unknown")
+        self.assertFalse(turn.stopped)
+        self.assert_resume_blocked("next-" + mode)
 
     def test_stderr_is_drained(self):
         turn = self.send(mode="stderr")
