@@ -10,6 +10,7 @@ from pathlib import Path
 from core.api import APIError
 from core.backend import Backend, Connector, ledger
 from core.backend.registry import validate
+from core.store import StoreError
 
 
 class FakeConnector(Connector):
@@ -144,12 +145,22 @@ class TaskTests(TaskFixture):
         newer = self.make_run(task, second)
         self.assertEqual((original['bot_version'], newer['bot_version']), (1, 2))
         validate('Run', original)
-        for changes in ({'executor': other['id']}, {'bot_version': 2}, {'task_revision': 99}):
-            self.assertEqual(self.error('CONFLICT', 'post_runs', {**self.run_input(task, first), **changes}), 409)
+        self.settle(newer)
+        settled_newer = {**newer, 'status': 'done'}
+        for index, changes in enumerate(({'executor': other['id']}, {'bot_version': 2}, {'task_revision': 99})):
+            with self.subTest(changes=changes):
+                data = {**self.run_input(task, first), **changes}
+                self.assertEqual(self.error('CONFLICT', 'post_runs', data), 409)
+                # The Store must reject the binding itself, before a database constraint does.
+                with self.assertRaises(StoreError) as caught:
+                    self.store.create_run('invalid-binding-' + str(index), data,
+                                          workspace=self.directory.parent / 'workspace')
+                self.assertEqual(caught.exception.code, 'CONFLICT')
+                self.assertIsNone(caught.exception.__cause__)
         running_task = self.patch_task(task, {'state': 'running'})
         self.error('CONFLICT', 'post_runs', self.run_input(task, second))
         self.assertEqual(self.call('get_runs_id', id=original['id'])[1], settled_original)
-        self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [settled_original, newer])
+        self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [settled_original, settled_newer])
         self.assertGreater(running_task['revision'], task['revision'])
 
     def test_graph_owned_task_first_dispatch_preserves_graph_state(self):

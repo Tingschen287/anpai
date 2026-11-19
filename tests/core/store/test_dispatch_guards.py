@@ -1,15 +1,17 @@
 import concurrent.futures
+import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from core.store import Store, StoreError
 
 
 class DispatchGuardStoreTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir='/private/tmp')
+        tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.workspace = root / 'workspace'
@@ -81,6 +83,34 @@ class DispatchGuardStoreTests(unittest.TestCase):
         self.first.create_run('run1', self.run_data('t1', 's1'), status='running', workspace=self.workspace)
         run = self.second.create_run('run2', self.run_data('t2', 's3'), status='running', workspace=self.workspace)
         self.assertEqual(run['status'], 'running')
+
+    def test_a02_same_name_in_different_parents_does_not_overlap(self):
+        for name in ('left', 'right'):
+            (self.workspace / name / 'shared').mkdir(parents=True)
+            self.first.create_session(name, 'lead', 'fake', 'human', name + '/shared')
+        results = self.race(('t1', 't2'), ('left', 'right'))
+        self.assertEqual([item[0] for item in results], ['created', 'created'], results)
+
+    def test_a02_trailing_slash_is_same_directory(self):
+        self.first.create_session('s3', 'lead', 'fake', 'human', 'project')
+        self.first.create_session('s4', 'lead', 'fake', 'human', 'project/')
+        results = self.race(('t1', 't2'), ('s3', 's4'))
+        self.assertEqual(sum(item[0] == 'created' for item in results), 1, results)
+        self.assertIn('WORKDIR_BUSY', next(item[1] for item in results if item[0] != 'created'))
+
+    def test_a02_permission_denied_identifying_directory_is_refused(self):
+        original_stat = Path.stat
+
+        def stat(path, *, follow_symlinks=True):
+            if path == self.workspace:
+                raise PermissionError('directory identity unavailable')
+            return original_stat(path, follow_symlinks=follow_symlinks)
+
+        with patch.object(Path, 'stat', autospec=True, side_effect=stat):
+            with self.assertRaises(StoreError) as caught:
+                self.first.create_run('run1', self.run_data('t1', 's1'), workspace=self.workspace)
+        self.assertIn('WORKDIR_UNCONFIRMED', str(caught.exception))
+        self.assertIsInstance(caught.exception.__cause__, PermissionError)
 
     def test_a02_unresolvable_path_is_refused(self):
         (self.workspace / 'loop').symlink_to('loop')

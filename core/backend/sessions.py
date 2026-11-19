@@ -778,7 +778,10 @@ def startup(backend):
         finished = rows(store, "SELECT r.id,t.state FROM runs r JOIN session_turns t ON t.id=r.id "
                         "WHERE r.status IN ('running','unknown') AND t.state IN ('succeeded','failed','interrupted')")
         for run in finished:
-            tokens_in, tokens_out = _usage(store, run['id'])
+            try:
+                tokens_in, tokens_out = _usage(store, run['id'])
+            except ValueError:
+                tokens_in, tokens_out = None, None
             store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out)
         store.recover_interrupted()
         for row in active:
