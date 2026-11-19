@@ -80,11 +80,23 @@ def cancel(signum, frame):
     text("回执前🙂")
     if mode == "cancel_success":
         end("end_turn")
+        end("cancelled")
     elif mode == "cancel_error":
         emit(dict(type="error", message="synthetic transient"))
         end("cancelled")
     elif mode != "no_receipt":
         end("cancelled")
+        if mode in ("cancel_hold", "cancel_partial", "cancel_unread"):
+            if mode == "cancel_partial":
+                os.write(1, b"{broken")
+            if mode == "cancel_unread":
+                while not Path("write-tail").exists():
+                    time.sleep(.01)
+                emit({"type": 7})
+                Path("tail-written").touch()
+            while not Path("release-receipt").exists():
+                time.sleep(.01)
+            sys.exit(0)
         text("回执后")
     sys.exit(0)
 
@@ -135,7 +147,7 @@ if mode in ("real_command", "real_delayed", "natural_child"):
     emit(dict(type="tool_call", toolCallId="cmd", toolName="bash", status="in_progress"))
     while True:
         time.sleep(.05)
-if mode in ("cancel", "cancel_success", "cancel_error", "no_receipt", "stall"):
+if mode.startswith("cancel") or mode in ("no_receipt", "stall"):
     while True:
         time.sleep(.05)
 if mode == "error":
@@ -153,6 +165,8 @@ text(answer, True)
 emit(dict(type="tool_call_update", toolCallId="call-1", status="completed",
           rawOutput={"lines": 42}, content=[], locations=[]))
 end()
+for record in prompt.get("after_terminal", []):
+    emit(record)
 if mode == "receipt_kill":
     os.kill(os.getpid(), signal.SIGKILL)
 if mode == "receipt_exit1":
@@ -373,6 +387,8 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         events, _ = self.output(turn)
         self.assertEqual(turn.state, "interrupted", self.stop_diagnostics(turn, events))
         self.assertEqual(turn.stop_kind, "execution_stopped")
+        self.assertEqual([e["data"]["payload"]["stop_reason"] for e in events
+                          if e["data"].get("kind") == "error"], ["end_turn", "cancelled"])
         self.assertEqual(self.output(self.send())[0][-1]["data"]["kind"], "done")
 
     def test_sigkill_after_success_receipt_is_unknown(self):

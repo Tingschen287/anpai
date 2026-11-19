@@ -2,8 +2,9 @@
 from contextlib import ExitStack
 import errno
 import os
+import selectors
 import signal
-from subprocess import SubprocessError, TimeoutExpired, run as run_process
+from subprocess import DEVNULL, PIPE, Popen, TimeoutExpired
 import sys
 from threading import Thread
 import time
@@ -48,41 +49,84 @@ class ProcessLifecycle:
             fields += ',sess='
             table.sessions = {}
         try:
-            proc = run_process(['ps', '-axo', fields], capture_output=True, text=True,
-                               check=True, timeout=2, env={**os.environ, 'LC_ALL': 'C'})
-            for line in proc.stdout.splitlines():
+            with Popen(['ps', '-axo', fields], stdout=PIPE, stderr=DEVNULL, text=True,
+                       env={**os.environ, 'LC_ALL': 'C'}) as proc:
+                try:
+                    output, _ = proc.communicate(timeout=2)
+                except TimeoutExpired:
+                    proc.kill()
+                    return None
+                if proc.returncode:
+                    return None
+            for line in output.splitlines():
                 pid, parent, group, uid, state, *session = line.split()
+                if int(pid) == proc.pid:  # The snapshot's own child has already exited.
+                    continue
                 table[int(pid)] = (int(parent), int(group), int(uid), state)
                 if table.sessions is not None:
                     table.sessions[int(pid)] = int(session[0])
             return table
-        except (OSError, SubprocessError, ValueError, IndexError):
+        except (OSError, ValueError, IndexError):
             return None
 
-    @classmethod
-    def _session_processes(cls, sessions, table):
+    @staticmethod
+    def _session_processes(sessions, table, known_foreign_group=None):
         snapshot = getattr(table, 'sessions', None)
         members = set()
-        for pid, (_, _, _, state) in table.items():
+        for pid, (_, group, _, state) in table.items():
             if state.startswith('Z'):
                 continue
             try:
-                sid = snapshot[pid] if snapshot is not None else os.getsid(pid)
+                if snapshot is not None:
+                    sid = snapshot[pid]
+                elif (sys.platform == 'darwin' and (leader := table.get(group))
+                      and leader[1] == group and 's' in leader[3]):
+                    sid = group  # Darwin ps identifies the group's session leader.
+                else:
+                    sid = os.getsid(pid)
             except ProcessLookupError:
-                if cls._pid_absent(pid):
+                if known_foreign_group is not None and group not in sessions and known_foreign_group(group):
                     continue
-                # Darwin can report ESRCH while the PID is still exiting.
-                time.sleep(.05)
-                refreshed = cls._process_table()
-                if refreshed is not None and (pid not in refreshed or refreshed[pid][3].startswith('Z')
-                                              or cls._pid_absent(pid)):
-                    continue
-                return None
+                raise
             except (OSError, KeyError):
                 return None
             if sid in sessions:
                 members.add(pid)
         return members
+
+    def _session_snapshot(self, sessions, table, root=None):
+        def known_foreign_group(group):
+            if root is None:
+                return False
+            for pid, (_, entry_group, _, state) in table.items():
+                if entry_group != group or state.startswith('Z'):
+                    continue
+                try:
+                    member = self._process_info(pid)
+                except (OSError, ValueError, IndexError):
+                    continue
+                # An older member was alive before the private CLI session
+                # existed. It could not have joined that session or one of
+                # its descendants' sessions. A group shares its members' SID.
+                if (member.pid == pid and member.group == group and member.started < root.started
+                        and member.session not in sessions):
+                    return True
+            return False
+
+        for retry in range(6):
+            if retry:
+                time.sleep(.05)
+                refreshed = self._process_table()
+                if refreshed is None:
+                    break
+                table = refreshed
+            try:
+                return table, self._session_processes(sessions, table, known_foreign_group if retry else None)
+            except ProcessLookupError:
+                # A vanishing PID could have forked before exit. Recheck every
+                # member and use the same fresh table for the group checks.
+                continue
+        return table, None
 
     def _sample_descendants(self, turn):
         root, table = turn.root_identity, self._process_table()
@@ -90,7 +134,10 @@ class ProcessLifecycle:
             self._verify_root(turn)
         except (OSError, ValueError, IndexError):
             return False
-        if table is None or (session := self._session_processes({root.session}, table)) is None:
+        if table is None:
+            return False
+        table, session = self._session_snapshot({root.session}, table, root)
+        if session is None:
             return False
         previous = {info.pid: info for info in turn.observed_descendants.values()}
         current = {root.pid: root}
@@ -146,7 +193,8 @@ class ProcessLifecycle:
                 (root.pid, root.group, root.session) != (turn.process.pid,) * 3):
             return set(), 'background_snapshot_unavailable'
         alive, issue = set(), turn.observation_error
-        members = self._session_processes({root.session, *(info.session for info in snapshot.values())}, table)
+        sessions = {root.session, *(info.session for info in snapshot.values())}
+        table, members = self._session_snapshot(sessions, table, root)
         for identity, previous in snapshot.items():
             pid = previous.pid
             entry = table.get(pid)
@@ -219,24 +267,58 @@ class ProcessLifecycle:
             return True, cleaned, cleanup_time, next_sample
         return False, cleaned, cleanup_time, next_sample
 
-    def _finish_lifecycle(self, turn, streams, failure, cleaned, detached, after_exit=None):
+    def _read_output(self, turn, selector, stream, pending, map_record):
+        chunk = os.read(stream.fileno(), 65536)
+        if not chunk:
+            selector.unregister(stream)
+        elif stream is turn.process.stdout:
+            pending.extend(chunk)
+            while (newline := pending.find(b"\n")) != -1:
+                if newline > 1024 * 1024:
+                    raise ValueError("oversize record")
+                line = pending[:newline]
+                del pending[:newline + 1]
+                if line.strip():
+                    with self.gate.lock:
+                        map_record(line)
+            if len(pending) > 1024 * 1024:
+                raise ValueError("oversize record")
+        # Stderr is drained without recording raw diagnostics.
+
+    def _drain_forced_output(self, turn, pending, map_record):
+        deadline = time.monotonic() + 1
+        try:
+            with selectors.DefaultSelector() as selector:
+                for stream in (turn.process.stdout, turn.process.stderr):
+                    selector.register(stream, selectors.EVENT_READ)
+                while selector.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return 'stream_not_drained'
+                    for key, _ in selector.select(remaining):
+                        self._read_output(turn, selector, key.fileobj, pending, map_record)
+        except (OSError, ValueError, ConnectorError):
+            return 'invalid_stream'
+        return 'invalid_stream' if pending.strip() else None
+
+    def _finish_lifecycle(self, turn, streams, failure, cleaned, detached, pending, map_record, after_exit=None):
         proc = turn.process
         try:
-            with ExitStack() as pipes, self.gate.lock:
+            with ExitStack() as pipes:
                 for stream in streams:
                     if stream is not None and stream not in detached:
                         pipes.callback(stream.close)
-                cancelled = turn.cancel_at is not None
-                turn.exited_before_cleanup = proc.poll() is not None
-                forced = not turn.exited_before_cleanup and self._kill(turn)
-                proc.wait(timeout=1)
-            if cancelled and not cleaned:
-                turn.cleanup_error = self._cleanup_descendants(turn)
-            if (cancelled and forced and proc.returncode == -signal.SIGKILL and
-                    failure == 'interrupt_timeout'):
-                failure = None
-            elif proc.returncode != 0 and not (cancelled and proc.returncode in self.interrupt_exit_codes):
-                failure = failure or 'abnormal_exit'
+                with self.gate.lock:
+                    cancelled = turn.cancel_at is not None
+                    turn.exited_before_cleanup = proc.poll() is not None
+                    forced = not turn.exited_before_cleanup and self._kill(turn)
+                    proc.wait(timeout=1)
+                if cancelled and not cleaned:
+                    turn.cleanup_error = self._cleanup_descendants(turn)
+                if cancelled and forced and proc.returncode == -signal.SIGKILL and failure == 'interrupt_timeout':
+                    failure = self._drain_forced_output(turn, pending, map_record)
+                elif proc.returncode != 0 and not (cancelled and proc.returncode in self.interrupt_exit_codes):
+                    failure = failure or 'abnormal_exit'
             if not cancelled and not turn.result_seen:
                 failure = failure or 'missing_result'
             if proc.stdout in detached:
@@ -268,7 +350,7 @@ class ProcessLifecycle:
             self._mark_unknown(turn, failure or turn.cleanup_error or 'process_exit_unconfirmed')
             return
         if turn.cancel_at is not None:
-            turn.stop_kind = 'cancel_receipt' if turn.state == 'interrupted' else 'execution_stopped'
+            turn.stop_kind = 'cancel_receipt' if turn.result_state == 'interrupted' else 'execution_stopped'
             turn.state = 'interrupted'
         else:
             turn.state = turn.result_state
@@ -293,3 +375,4 @@ class ProcessLifecycle:
         turn.cancel_at = time.monotonic()
         turn.state = 'cancel_pending'
         turn.result_seen = False
+        turn.result_state = None

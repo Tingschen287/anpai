@@ -277,26 +277,24 @@ class CodexConnector(ProcessLifecycle):
         state = ("interrupted" if failed else "unknown") if turn.cancel_at else (
             "failed" if failed else "succeeded")
         if turn.result_seen or turn.state == "unknown":
-            state = (turn.result_state if turn.cancel_at is None and turn.result_state
-                     else turn.state)
+            state = turn.result_state or turn.state
         payload = dict(state=state, permission_denials=list(seen["denials"]))
         if message:
             payload["message"] = message
         self._emit(turn, "done" if state == "succeeded" else "error", payload)
         if not turn.result_seen and turn.state != "unknown":
-            if turn.cancel_at is None:
-                turn.result_state = state
-            else:
-                turn.state = state
+            turn.result_state = state
         turn.result_seen = True
 
     def _map(self, turn, raw, seen):
         if not isinstance(raw, dict):
             raise ValueError("invalid event")
+        kind = raw.get("type")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError("invalid event type")
         native = raw.get("thread_id")
         if native:
             self._native(turn, native)
-        kind = raw.get("type")
         if kind in ("item.started", "item.updated", "item.completed"):
             item = raw.get("item")
             if not isinstance(item, dict):
@@ -319,7 +317,7 @@ class CodexConnector(ProcessLifecycle):
             else:
                 err = raw.get("error") if isinstance(raw.get("error"), dict) else {}
                 self._finish(turn, True, seen, err.get("message") or seen.get("error"))
-        elif kind not in ("thread.started", "turn.started", None):
+        elif kind not in ("thread.started", "turn.started"):
             return
 
     def _run(self, turn, prompt):
@@ -327,6 +325,10 @@ class CodexConnector(ProcessLifecycle):
         started, failure = time.monotonic(), None
         cleaned, cleanup_time = False, 0.0
         next_sample, detached = started + 1.0, set()
+
+        def map_record(line):
+            self._map(turn, json.loads(line), seen)
+
         try:
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
@@ -363,30 +365,14 @@ class CodexConnector(ProcessLifecycle):
                                 selector.unregister(stream)
                                 stream.close()
                             continue
-                        chunk = os.read(stream.fileno(), 65536)
-                        if not chunk:
-                            selector.unregister(stream)
-                            continue
-                        if stream is proc.stderr:
-                            continue
-                        pending.extend(chunk)
-                        while b"\n" in pending:
-                            line, _, rest = pending.partition(b"\n")
-                            pending = bytearray(rest)
-                            if len(line) > 1024 * 1024:
-                                raise ValueError("oversize record")
-                            if line.strip():
-                                with self.gate.lock:
-                                    self._map(turn, json.loads(line), seen)
-                        if len(pending) > 1024 * 1024:
-                            raise ValueError("oversize record")
+                        self._read_output(turn, selector, stream, pending, map_record)
                 if pending.strip() and not failure:
                     with self.gate.lock:
-                        self._map(turn, json.loads(pending), seen)
+                        map_record(pending)
         except ConnectorError as error:
             failure = error.code
         except Exception:
             failure = "invalid_stream"
         finally:
             self._finish_lifecycle(turn, (proc.stdin, proc.stdout, proc.stderr),
-                                   failure, cleaned, detached)
+                                   failure, cleaned, detached, pending, map_record)

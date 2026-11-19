@@ -250,6 +250,8 @@ class GrokConnector(ProcessLifecycle):
         if not isinstance(raw, dict):
             raise ValueError("invalid record")
         kind = raw.get("type")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError("invalid record type")
         for key in ("sessionId", "session_id"):
             if key in raw and turn.session.native_id and raw[key] != turn.session.native_id:
                 raise ValueError("native id changed")
@@ -290,7 +292,8 @@ class GrokConnector(ProcessLifecycle):
                 state = "interrupted" if stop == "cancelled" else "unknown"
             else:
                 state = "failed" if stop == "cancelled" else "succeeded"
-            terminal = not turn.result_seen or turn.state == "unknown"
+            terminal = (not turn.result_seen or turn.state == "unknown" or
+                        (turn.cancel_at is not None and turn.result_state == "unknown"))
             payload = dict(state=state, stop_reason=stop,
                            num_turns=raw.get("num_turns"),
                            cache_read_input_tokens=usage["cache_read_input_tokens"],
@@ -299,10 +302,7 @@ class GrokConnector(ProcessLifecycle):
             if terminal:
                 self._emit(turn, "done" if state == "succeeded" else "error", payload)
             if not turn.result_seen and turn.state != "unknown":
-                if turn.cancel_at is None:
-                    turn.result_state = state
-                else:
-                    turn.state = state
+                turn.result_state = state
             turn.result_seen = True
         elif kind == "error":
             if turn.cancel_at:
@@ -390,6 +390,10 @@ class GrokConnector(ProcessLifecycle):
         cleaned, cleanup_time = False, 0.0
         next_sample, detached = started + 1.0, set()
         delivery_cancelled = False
+
+        def map_record(line):
+            self._map(turn, json.loads(line))
+
         try:
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdout, proc.stderr):
@@ -433,31 +437,15 @@ class GrokConnector(ProcessLifecycle):
                         time.sleep(.05)
                         continue
                     for key, _ in selector.select(.05):
-                        stream = key.fileobj
-                        chunk = os.read(stream.fileno(), 65536)
-                        if not chunk:
-                            selector.unregister(stream)
-                            continue
-                        if stream is proc.stderr:
-                            continue  # Drain but never log raw diagnostics/credentials.
-                        pending.extend(chunk)
-                        while b"\n" in pending:
-                            line, _, rest = pending.partition(b"\n")
-                            pending = bytearray(rest)
-                            if len(line) > 1024 * 1024:
-                                raise ValueError("oversize record")
-                            if line.strip():
-                                with self.gate.lock:
-                                    self._map(turn, json.loads(line))
-                        if len(pending) > 1024 * 1024:
-                            raise ValueError("oversize record")
+                        self._read_output(turn, selector, key.fileobj, pending, map_record)
                 if pending.strip() and not failure:
                     with self.gate.lock:
-                        self._map(turn, json.loads(pending))
+                        map_record(pending)
         except ConnectorError as error:
             failure = error.code
         except Exception:
             failure = "invalid_stream"
         finally:
             self._finish_lifecycle(turn, (proc.stdout, proc.stderr), failure, cleaned, detached,
+                                   pending, map_record,
                                    after_exit=lambda: self._discard_after_exit(turn, prompt))

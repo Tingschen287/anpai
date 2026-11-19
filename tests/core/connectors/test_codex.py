@@ -53,6 +53,17 @@ def fake_main():
             finish()
         elif mode != "no_receipt":
             finish(True)
+            if mode in ("cancel_hold", "cancel_partial", "cancel_unread"):
+                if mode == "cancel_partial":
+                    os.write(1, b"{broken")
+                if mode == "cancel_unread":
+                    while not Path("write-tail").exists():
+                        time.sleep(.01)
+                    emit({"type": 7})
+                    Path("tail-written").touch()
+                while not Path("release-receipt").exists():
+                    time.sleep(.01)
+                sys.exit(0)
             text("item_after", "回执后")
             finish()
         sys.exit(0)
@@ -97,7 +108,7 @@ def fake_main():
             sys.exit(0)
         while True:
             time.sleep(.05)
-    if mode in ("cancel", "cancel_success", "no_receipt", "stall"):
+    if mode.startswith("cancel") or mode in ("no_receipt", "stall"):
         while True:
             time.sleep(.05)
     if mode == "missing_result":
@@ -127,6 +138,8 @@ def fake_main():
         finish(True)
     else:
         finish(False)
+    for record in request.get("after_terminal", []):
+        emit(record)
     if mode == "receipt_kill":
         os.kill(os.getpid(), signal.SIGKILL)
     if mode == "receipt_exit1":

@@ -15,6 +15,84 @@ from core.connectors.codex import CodexConnector
 
 
 class InterruptChecks:
+    def test_missing_type_after_terminal_blocks_resume(self):
+        self.assert_invalid_type_after_terminal({})
+
+    def test_non_string_type_after_terminal_blocks_resume(self):
+        self.assert_invalid_type_after_terminal({"type": 7})
+
+    def assert_invalid_type_after_terminal(self, record):
+        original = self.cli._map
+
+        def map_after_exit(turn, raw, *args):
+            turn.process.wait(timeout=2)
+            return original(turn, raw, *args)
+
+        with patch.object(self.cli, "_map", side_effect=map_after_exit):
+            turn = self.send(after_terminal=[record])
+            events, _ = self.output(turn)
+        self.assertTrue(turn.result_seen)
+        self.assertEqual(turn.process.returncode, 0)
+        self.assertEqual(turn.state, "unknown", self.stop_diagnostics(turn, events))
+        self.assertEqual(events[-1]["data"]["payload"]["code"], "invalid_stream")
+        self.assert_resume_blocked("after-invalid-type")
+
+    def test_force_kill_with_partial_record_after_receipt_blocks_resume(self):
+        turn = self.send(mode="cancel_partial")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        events, _ = self.output(turn)
+        self.assertEqual(turn.process.returncode, -signal.SIGKILL)
+        self.assertTrue(turn.result_seen)
+        self.assertEqual(turn.state, "unknown", self.stop_diagnostics(turn, events))
+        self.assert_resume_blocked("after-truncated-cancel")
+
+    def test_force_kill_drains_and_validates_unread_records(self):
+        turn = self.send(mode="cancel_unread")
+        self.ready(turn)
+        kill = self.cli._kill
+        written = Path(self.tmp.name, "tail-written")
+
+        def kill_with_unread_record(turn):
+            Path(self.tmp.name, "write-tail").touch()
+            deadline = time.monotonic() + 2
+            while not written.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            return kill(turn)
+
+        with patch.object(self.cli, "_kill", side_effect=kill_with_unread_record):
+            self.cli.interrupt(self.session, **self.lease())
+            events, _ = self.output(turn)
+        self.assertTrue(written.exists())
+        self.assertEqual(turn.process.returncode, -signal.SIGKILL)
+        self.assertEqual(turn.state, "unknown", self.stop_diagnostics(turn, events))
+        self.assert_resume_blocked("after-unread-record")
+
+    def test_cancel_receipt_stays_pending_while_root_is_live(self):
+        self.cli.cancel_timeout = 3
+        turn = self.send(mode="cancel_hold")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
+        until = time.monotonic() + 2
+        try:
+            while time.monotonic() < until:
+                event = turn.events.get(timeout=max(.01, until - time.monotonic()))
+                if event["data"].get("payload", {}).get("state") == "interrupted":
+                    break
+            else:
+                self.fail("did not receive cancellation receipt")
+            with self.gate.lock:
+                self.assertIsNone(turn.process.poll())
+                self.assertFalse(turn.stopped or turn.drained.is_set())
+                self.assertEqual(turn.state, "cancel_pending")
+                with self.assertRaises(ConnectorError):
+                    self.send()
+        finally:
+            Path(self.tmp.name, "release-receipt").touch()
+            events, _ = self.output(turn)
+        self.assertEqual((turn.state, turn.stop_kind), ("interrupted", "cancel_receipt"),
+                         self.stop_diagnostics(turn, events))
+
     @staticmethod
     def stop_diagnostics(turn, events):
         return {

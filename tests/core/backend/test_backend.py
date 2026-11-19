@@ -62,10 +62,10 @@ class BackendTests(unittest.TestCase):
         self.dir, self.script = Path(tmp.name), Script()
         self.open()
 
-    def open(self):
+    def open(self, cli='script'):
         self.store = ledger(self.dir)
         self.addCleanup(self.store.close)
-        self.backend = Backend(self.store, self.dir, {'script': self.script}, Proofs()).start()
+        self.backend = Backend(self.store, self.dir, {cli: self.script}, Proofs()).start()
         self.addCleanup(self.backend.close)
 
     def call(self, op, body=None, headers=None, query=None, key=None, **params):
@@ -606,24 +606,59 @@ class BackendTests(unittest.TestCase):
         self.assertFalse(self.call('get_session_lease', id=s['id'])[1]['held'])
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages', self.message(s, 'x'), self.lease(s), id=s['id'])
 
-    def restart_with_process(self, alive):
-        s = self.session()
+    def restart_with_process(self, alive, *, cli='script', evidence=None):
+        self.backend.connectors[cli] = self.script
+        bot = self.call('post_bots', {**BOT, 'executors': [{**BOT['executors'][0], 'cli': cli}]})[1]
+        s = self.session(bot)
         receipt = self.send(s, self.lease(s), 'persist me')
         identity = {'pid': 12345, 'pgid': 12345, 'started_at': 'Tue Nov 10 15:19:38 2026'}
         process = type('Process', (), {'pid': identity['pid']})()
         with patch('core.backend.sessions.observe_process', return_value=identity):
             self.assertTrue(record_process(self.backend, receipt['turn']['id'], process))
+        if evidence is not None:
+            turn = self.script.sent[-1][0]
+            turn.finish('unknown')
+            self.assertTrue(turn.stopped('execution_stopped', evidence))
         sent = len(self.script.sent)
         self.backend.close()
         self.store.close()
         with patch('core.backend.sessions.process_running', return_value=alive) as check:
-            self.open()
-        check.assert_called_once_with(identity)
+            self.open(cli)
+        if cli == 'script':
+            check.assert_called_once_with(identity)
         self.assertEqual(len(self.script.sent), sent)
         fence = self.lease(s)
         body = {'lease_id': fence['X-Anpai-Lease'], 'generation': int(fence['X-Anpai-Fence']),
                 'confirm': True, 'proof': 'q' * 32}
         return s, receipt, fence, body
+
+    def test_native_restart_never_infers_stop_from_root_exit(self):
+        for cli in ('codex', 'grok', 'acp'):
+            with self.subTest(cli=cli):
+                s, receipt, _, body = self.restart_with_process(False, cli=cli)
+                self.assertEqual(self.state(s, receipt), 'unknown')
+                self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+                self.assertIsNone(self.store._conn.execute(
+                    'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', (receipt['turn']['id'],),
+                ).fetchone())
+
+    def test_native_restart_does_not_accept_old_root_only_evidence(self):
+        s, receipt, _, body = self.restart_with_process(False, cli='codex', evidence={
+            'source': 'process_exited', 'pid': 12345, 'pgid': 12345,
+            'started_at': 'Tue Nov 10 15:19:38 2026',
+        })
+        self.assertEqual(self.state(s, receipt), 'unknown')
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+
+    def test_native_restart_preserves_persisted_stop_evidence(self):
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        s, receipt, _, body = self.restart_with_process(False, cli='grok', evidence={
+            'process_group_stopped': True, 'cleanup_error': None,
+        })
+        status, resumed = self.call('post_session_resume', {**body, 'proof': 'p' * 32}, id=s['id'])
+        self.assertEqual((status, resumed['cli_session_id']), (201, s['cli_session_id']))
+        self.assertEqual(self.state(s, receipt), 'unknown')
 
     def test_restart_with_exited_process_adds_stop_evidence_before_proof(self):  # 07, 10
         s, receipt, fence, body = self.restart_with_process(False)
