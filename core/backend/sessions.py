@@ -17,6 +17,7 @@ from .redact import redact, split_stream
 from .registry import API, SCHEMAS, caller, listing, page_args, validate
 
 LEASE_SECONDS = 30
+MAX_HANDOFF_BYTES = 4 * 1024 * 1024
 FIELDS = ('mid', 'thread', 'from', 'to', 'kind', 'trust', 'hop', 'body_ref')
 USAGE = ('input_tokens', 'output_tokens', 'context_used', 'context_size')
 CAPABILITIES = {'resume': None, 'stream_json': None, 'interrupt': None, 'json_schema': None,
@@ -134,12 +135,14 @@ def now(seconds=0):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat().replace('+00:00', 'Z')
 
 
-def save_text(backend, text, owner):
+def save_text(backend, text, owner, *, max_bytes=None):
     """Write filtered text to a temp file, fsync, rename into place, fsync the
     directory so the new name survives a crash too, then record the ref."""
     intake = getattr(backend, 'intake', None)
     configured = intake.files.secrets if intake is not None else ()
     data = redact(text, secrets=configured).encode('utf-8')
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError('HANDOFF_TOO_LARGE')
     digest = hashlib.sha256(data).hexdigest()
     rel = f'content/{digest[:2]}/{digest}.txt'
     path = backend.data_dir / rel
@@ -364,7 +367,6 @@ class Turn:
 
     def _close(self, state):
         store, sid = self.backend.store, self.session['id']
-        store.transition_turn(self.id, state)
         if self.artifact_callback is not None:
             try:
                 artifacts = self.artifact_callback()
@@ -372,8 +374,20 @@ class Turn:
                 artifacts = ''
             if artifacts:
                 self.reply.append(artifacts)
+        ref = None
         if self.reply and self.message:
-            ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'])
+            try:
+                ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'],
+                                max_bytes=MAX_HANDOFF_BYTES)
+            except ValueError as exc:
+                if str(exc) != 'HANDOFF_TOO_LARGE':
+                    raise
+                self._event('error', {'code': 'HANDOFF_TOO_LARGE',
+                    'reason': '交回正文超过 4 MiB，未保存交回；请检查原始输出与产物'})
+                if state == 'succeeded':
+                    state = 'failed'
+        store.transition_turn(self.id, state)
+        if ref:
             store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],
                                        'from': self.session['bot_id'], 'to': self.handoff_to or self.message['from'],
                                        'kind': 'handoff', 'trust': self.trust, 'hop': 0, 'body_ref': ref},

@@ -133,6 +133,24 @@ class DispatchingTests(TaskFixture):
     def test_recovery_settles_run_when_usage_is_not_integer(self):
         self.assert_invalid_usage_does_not_block_recovery([{'input_tokens': 2.5, 'output_tokens': 7}])
 
+    def test_a25_oversized_combined_artifacts_are_rejected(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        studio = self.directory.parent / 'workspace' / 'test'
+        def send(turn, text):
+            for number in range(5):
+                (studio / f'artifact-{number}.txt').write_text('x' * 900000, encoding='utf-8')
+            turn.output('已完成\n')
+            turn.finish('succeeded')
+        self.worker.send = send
+        run = self.make_run(self.task(owner), session)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'failed')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'failed')
+        self.assertFalse(any(item['kind'] == 'handoff' for item in self.store.list_messages(session['id'])['items']))
+        events = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertEqual(json.loads(events[-1]['payload'])['code'], 'HANDOFF_TOO_LARGE')
+        self.assertTrue(all((studio / f'artifact-{n}.txt').exists() for n in range(5)))
+
     def test_a07_large_usage_settles_from_persisted_turn(self):
         owner, worker = self.bot('owner'), self.bot('worker')
         session, _ = self.session(worker)
