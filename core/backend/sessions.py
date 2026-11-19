@@ -155,7 +155,9 @@ def save_text(backend, text, owner):
             out.flush()
             os.fsync(out.fileno())
         os.replace(tmp, path)
-        sync_dir(path.parent)
+    sync_dir(path.parent.parent.parent)
+    sync_dir(path.parent.parent)
+    sync_dir(path.parent)
     backend.store.put_content(digest, rel, owner)
     return {'path': rel, 'sha256': digest}
 

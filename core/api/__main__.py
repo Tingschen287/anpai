@@ -119,8 +119,8 @@ try:
                         'PATH': os.pathsep.join([str(ROOT / 'bin'), os.environ.get('PATH', os.defpath)])}
     if test:
         test.attach(backend).prepare()  # test policy and probes before startup recovery
+    backend.start()  # finish restart recovery before accepting session identities over HTTP
     service.backend, service.events = backend, backend.events
-    backend.start()  # restart recovery runs before the address is announced
     if test is None:
         seed.ensure(store)  # a fresh ledger gets one supervisor; test fixtures bring their own bots
     if test:

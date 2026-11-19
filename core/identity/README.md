@@ -4,7 +4,25 @@
 
 `issue_resume` 绑定 principal、旧会话 id、当前 lease_id 和 generation；只对 unknown/ended、有 native id 且租约仍有效的会话签发。签发、重试、60 秒时效和单次消费规则与答复证明相同，两种证明不能互换。续接 handler 在账本事务内调 `consume_resume`，新会话与证明消费一起提交。
 
-`SessionIdentities` 为本进程建立或续接的每个会话签发一个 `ANPAI_SESSION`，映射到 `{principal: "session:<id>", role, session_id, bot_id}`；role 取 bot 的 trust。值只在内存里，服务重启全部作废。
+`SessionIdentities` 为建立或续接的每个会话签发一个 `ANPAI_SESSION`，映射到 `{principal: "session:<id>", role, session_id, bot_id}`；role 取 bot 的 trust。持久模式使用私有分片，重启时保留；账本与分片共同决定凭证是否有效。旧文件迁移未完成或完成标记未持久化时不回收身份。
+
+## 迁移停在待迁移时怎么办
+
+每次启动会有一条「会话身份待迁移」告警，写明原因、坏记录数（可能未知）和路径。服务照常启动。
+在数据目录的 `run/` 下，原文件叫 `session-identities.json`，备份同名加 `.bak`。迁移先校验整份原文件，再改名为备份；改名后只从备份重放。两份都在时，内容必须逐字节相同。
+先停服务，将两份文件留存在仅本人可读的地方。在本机用 `cmp -s` 核对两份内容，用 `python3.12 -m json.tool 文件路径 >/dev/null 2>&1` 检查 JSON 语法，别把内容贴出去。
+确认哪份是最后一份可信旧文件后，把另一份移出 `run/`，保留可信文件的 `0600` 权限后重启。磁盘故障修好后可直接重启重试。保留已有分片和完成标记，别为重试清空它们。
+当前完成标记为 `session-identities.json.d/migration-complete-v2`；旧名 `migration-complete` 不再读取，无需移走。当前标记异常时，只有确认迁移从未完成，才能停服务移走异常标记后重试。
+实在无法恢复时，停服务，把原文件、`.bak` 和 `session-identities.json.d/` 一起移出 `run/` 再启动。移走的分片中的凭据也会失效，对应会话要重新续接才拿到新身份。
+
+### 已知局限
+
+- 磁盘写失败导致分片未落盘时，原本有效的旧身份会被拒绝，直到重试成功。
+- 启动恢复期间 `anpai status` 仍报成功，业务路由报未实现，恢复只占启动的一小段。
+- 清理临时分片时，如果同一用户在程序检查后故意把自己的私有目录换成链接，清理仍可能受到影响。
+- 迁移期间整份 JSON 占用内存，上轮评审 1 万条约 2.7 MiB，本轮用约 1.6 MiB 的 1 万条合成 JSON 测得峰值约 10.1 MiB（Python tracemalloc，跳过分片写入）。
+
+独立评审在热缓存下实测，含账本查询的身份校验由约 10.4 微秒增至 136.2 微秒/次。不增加身份缓存，以免撤销后缓存失效遗漏。
 
 `python3.12 -m core.api` 已按下列要求接好：登记 owner、构造 ProofAuthority、按签名配置起桥（不配时拒绝所有对端），后端提供 `local_principal`、`proof_authority`、`authenticate_session` 和 `record_decision_gate`。
 

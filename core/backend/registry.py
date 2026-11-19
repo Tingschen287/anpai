@@ -1,9 +1,11 @@
 """Operation registry, dispatch and helpers shared by the backend's domain modules."""
 import importlib
 import json
+import logging
 import pkgutil
 import re
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 from core.api.events import APIError
@@ -26,6 +28,7 @@ HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume')
 # The loopback bearer holder (window). The bearer alone never proves a human: answers and
 # resumes also need a signed proof bound to this principal, the registered owner.
 LOCAL = 'local'
+_TIMESTAMP = re.compile(r'^(\d{4}-\d{2}-\d{2})[Tt ](\d{2}:\d{2}:\d{2})(?:[.,](\d+))?(Z|[+-]\d{2}:\d{2})$')
 TYPES = {'object': dict, 'array': list, 'string': str, 'integer': int, 'number': (int, float),
          'boolean': bool, 'null': type(None)}
 
@@ -36,6 +39,25 @@ def discover():
     for info in sorted(pkgutil.iter_modules(package.__path__), key=lambda item: item.name):
         if not info.name.startswith('_') and info.name not in ('registry', 'events', 'gate'):
             yield importlib.import_module(f'{__package__}.{info.name}')
+
+
+def _unexpired(value, now):
+    """Compare all fractional digits; malformed or ambiguous timestamps retain access."""
+    try:
+        match = _TIMESTAMP.fullmatch(value)
+        if not match:
+            return True
+        date, clock, fraction, zone = match.groups()
+        instant = datetime.fromisoformat(date + 'T' + clock + zone.replace('Z', '+00:00'))
+        instant = instant.astimezone(timezone.utc)
+        current = now.astimezone(timezone.utc).replace(microsecond=0)
+        if instant != current:
+            return instant > current
+        digits = fraction or ''
+        width = max(len(digits), 6)
+        return digits.ljust(width, '0') > f'{now.microsecond:06d}'.ljust(width, '0')
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return True
 
 
 class Backend:
@@ -60,6 +82,7 @@ class Backend:
         self.connectors, self.proofs = dict(connectors or {}), proofs
         self.identities = identities or SessionIdentities(self.data_dir / 'run' / 'session-identities.json')
         self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
+        self._identity_reaper = None
         from ._m3_runtime import M3Runtime
         self.m3 = M3Runtime(self, m3_config or {})
         self.intake, self.quota, self.action_gate = self.m3.intake, self.m3.quota, self.m3.action_gate
@@ -75,15 +98,64 @@ class Backend:
                 self._startup.append(module.startup)
         self.events = StoreEvents(store, loaders)
 
+    def _prune_identities(self):
+        """Discard ended identities after their existing idempotency windows, or orphans.
+
+        Hold the ledger lock through removal so an uncommitted session is never mistaken
+        for an orphan. Unknown sessions stay available for explicit recovery.
+        """
+        if (not hasattr(self.identities, 'entries') or not hasattr(self.identities, 'discard')
+                or not getattr(self.identities, 'reclamation_ready', False)):
+            return
+        for sid, digest in self.identities.entries():
+            if self.closing.is_set():
+                break
+            with self.store._lock:
+                try:
+                    ended = self.store.get_session(sid)['state'] == 'ended'
+                    unstopped = ended and rows(self.store,
+                        "SELECT 1 FROM session_turns t WHERE t.session_id=? AND "
+                        "(t.state IN ('running','cancel_pending') OR (t.state='unknown' AND "
+                        "NOT EXISTS (SELECT 1 FROM turn_stop_evidence e WHERE e.turn_id=t.id))) LIMIT 1", sid)
+                    receipts = rows(self.store, "SELECT expires_at FROM idempotency WHERE principal=?",
+                                    'session:' + sid) if ended and not unstopped else []
+                    now = datetime.now(timezone.utc)
+                    retained = any(_unexpired(row['expires_at'], now) for row in receipts)
+                    expired = ended and not unstopped and not retained
+                except StoreError as exc:
+                    expired = exc.code == 'NOT_FOUND'
+                except Exception:  # A failed read must leave identities intact and not prevent startup.
+                    logging.getLogger(__name__).warning('Session identity cleanup could not finish')
+                    return
+                if expired:
+                    self.identities.discard(sid, digest)
+
+    def _reap_identities(self):
+        while not self.closing.wait(1):
+            try:
+                self._prune_identities()
+            except (OSError, ValueError):
+                logging.getLogger(__name__).warning('Session identity cleanup could not finish')
+
     def start(self):
         for hook in self._startup:
             hook(self)
+        try:
+            self._prune_identities()
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning('Session identity cleanup could not finish')
+        if self._identity_reaper is None:
+            self._identity_reaper = threading.Thread(target=self._reap_identities,
+                                                      name='anpai-identity-gc', daemon=True)
+            self._identity_reaper.start()
         self.m3.start()
         return self
 
     def close(self):
         """Stops background work started by startup hooks."""
         self.closing.set()
+        if self._identity_reaper is not None:
+            self._identity_reaper.join(timeout=5)
         self.m3.close()
 
     # Context used by decisions.py: who the bearer is, how answers are proven and gated.

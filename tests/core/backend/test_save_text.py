@@ -43,9 +43,20 @@ class SaveTextTests(unittest.TestCase):
 
     def test_fsyncs_the_file_then_the_directory_after_the_rename(self):
         events, patches = self.traced()
-        with patches[0], patches[1]:
+        real_sync, real_put = __import__('core.backend.sessions', fromlist=['sync_dir']).sync_dir, self.store.put_content
+        def sync(directory):
+            events.append(('sync', Path(directory).relative_to(self.dir).as_posix()))
+            real_sync(directory)
+        def put(*args, **kwargs):
+            events.append('ledger')
+            return real_put(*args, **kwargs)
+        with patches[0], patches[1], patch('core.backend.sessions.sync_dir', side_effect=sync), \
+                patch.object(self.store, 'put_content', side_effect=put):
             ref = save_text(self.backend, "hello", "owner")
-        self.assertEqual(events, ["file", "replace", "dir"])
+        self.assertEqual(events[:6], ['file', 'replace', ('sync', '.'), 'dir', ('sync', 'content'), 'dir'])
+        self.assertEqual(events[6][0], 'sync')
+        self.assertTrue(events[6][1].startswith('content/'))
+        self.assertEqual(events[7:], ['dir', 'ledger'])
         self.assertEqual(load_text(self.backend, ref), "hello")
 
     def test_identical_text_already_stored_is_not_written_again(self):
@@ -53,7 +64,7 @@ class SaveTextTests(unittest.TestCase):
         events, patches = self.traced()
         with patches[0], patches[1]:
             self.assertEqual(save_text(self.backend, "hello", "owner"), ref)
-        self.assertEqual(events, [])
+        self.assertEqual(events, ['dir', 'dir', 'dir'])
 
 
 if __name__ == "__main__":
