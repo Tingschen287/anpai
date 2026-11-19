@@ -123,8 +123,11 @@ class ACPConnector(ClaudeConnector):
             if not turn or not turn.prompt_sent or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
             if turn.cancel_at is None:
-                groups = _STOP._descendant_groups(turn)
-                if groups is None:
+                for _ in range(3):
+                    groups = _STOP._descendant_groups(turn)
+                    if groups is not None:
+                        break
+                else:
                     raise ConnectorError("SIGNAL_FAILED")
                 turn.cancel_groups, turn.cancel_processes = groups
                 turn.cancel_at = time.monotonic()
