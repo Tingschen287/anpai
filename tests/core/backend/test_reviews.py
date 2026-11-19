@@ -20,6 +20,35 @@ class ReviewTests(TaskFixture):
         sessions = [self.session(bot) for bot in (owner, worker, failed, reviewer)]
         return (owner, worker, failed, reviewer), sessions
 
+    def test_a16_review_rejects_missing_or_corrupt_notes_and_evidence(self):
+        owner, reviewer = self.bot('owner'), self.bot('reviewer')
+        _, headers = self.session(reviewer)
+        task = self.task(owner)
+        def submit(notes):
+            return self.call('post_reviews', {'task_id': task['id'], 'revision': task['revision'],
+                'verdict': 'pass', 'notes_ref': notes}, headers=headers)
+        missing = {'path': 'reviews/missing', 'sha256': 'a' * 64}
+        with self.assertRaises(APIError) as rejected:
+            submit(missing)
+        self.assertEqual(rejected.exception.code, 'CONFLICT')
+        notes = self.call('post_v1_content', {'text': '真实验收说明', 'media_type': 'text/plain'})[1]
+        path = self.directory / notes['path']
+        original = path.read_bytes()
+        path.write_bytes(b'corrupt')
+        with self.assertRaises(APIError) as rejected:
+            submit(notes)
+        self.assertEqual(rejected.exception.code, 'CONFLICT')
+        path.unlink()
+        with self.assertRaises(APIError):
+            submit(notes)
+        path.write_bytes(original)
+        task = self.patch_task(task, {'evidence': [missing]})
+        with self.assertRaises(APIError):
+            submit(notes)
+        evidence = self.call('post_v1_content', {'text': '真实产物', 'media_type': 'text/plain'})[1]
+        task = self.patch_task(task, {'evidence': [evidence]})
+        self.assertEqual(submit(notes)[0], 201)
+
     def test_self_review_is_forbidden_for_owner_and_every_prior_executor(self):
         (owner, worker, failed, reviewer), sessions = self.participants()
         task = self.task(owner)
@@ -72,7 +101,7 @@ class ReviewTests(TaskFixture):
         done()
         self.review(task, sessions[3][1])
         old_task = task
-        task = self.patch_task(task, {'evidence': [{'path': 'out/file', 'sha256': 'b' * 64}]})
+        task = self.patch_task(task, {'evidence': [self.content('产物')]})
         done()
         self.error('CONFLICT', 'post_reviews', {'task_id': task['id'], 'revision': old_task['revision'],
                    'verdict': 'pass', 'notes_ref': {'path': 'n', 'sha256': 'a' * 64}}, headers=sessions[3][1])
@@ -188,9 +217,10 @@ class ReviewTests(TaskFixture):
     def test_process_death_after_review_commit_preserves_review(self):
         (owner, _, _, reviewer), sessions = self.participants()
         task = self.task(owner)
+        notes = self.content()
         self.store.close()
         program = '''
-import os, sys
+import json, os, sys
 from core.backend import Backend, ledger
 store = ledger(sys.argv[1])
 backend = Backend(store, sys.argv[1])
@@ -201,12 +231,12 @@ class Crash:
             os._exit(86)
 backend.probe = Crash()
 body = {'task_id': sys.argv[4], 'revision': 1, 'verdict': 'pass',
-        'notes_ref': {'path': 'reviews/n', 'sha256': 'a' * 64}}
+        'notes_ref': json.loads(sys.argv[5])}
 backend.handle('post_reviews', {}, {}, body,
                {'Idempotency-Key': 'crash-review', 'X-Anpai-Session': token})
 '''
         child = subprocess.run([sys.executable, '-c', program, str(self.directory), sessions[3][0]['id'],
-                                reviewer['id'], task['id']], timeout=15, capture_output=True)
+                                reviewer['id'], task['id'], json.dumps(notes)], timeout=15, capture_output=True)
         self.assertEqual(child.returncode, 86, child.stderr.decode())
         self.open_backend()
         self.store.recover_interrupted()
@@ -258,7 +288,7 @@ backend.handle('post_reviews', {}, {}, body,
         self.assertEqual(status, 201)
         self.settle(run, 'failed')
         body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass',
-                'notes_ref': {'path': 'reviews/n', 'sha256': 'a' * 64}}
+                'notes_ref': self.content()}
         status, review = request('POST', '/v1/reviews', body, sessions[3][1])
         self.assertEqual(status, 201)
         status, replay = request('GET', f'/v1/stream/events?after={snapshot["high_watermark"]}')

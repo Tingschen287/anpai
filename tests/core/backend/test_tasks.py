@@ -87,9 +87,12 @@ class TaskFixture(unittest.TestCase):
         self.store.transition_session(run['session_id'], 'unknown' if status == 'unknown' else 'idle')
         return result
 
+    def content(self, text='验收说明'):
+        return self.call('post_v1_content', {'text': text, 'media_type': 'text/plain'})[1]
+
     def review(self, task, headers, verdict='pass', key=None):
         body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': verdict,
-                'notes_ref': {'path': 'reviews/notes.md', 'sha256': 'a' * 64}}
+                'notes_ref': self.content()}
         return self.call('post_reviews', body, headers=headers, key=key)[1]
 
 

@@ -1387,6 +1387,17 @@ class Store:
             self._conn.execute("INSERT INTO reviews VALUES(?,?,?,?,?,?,?)",
                                (review_id, data["task_id"], data["revision"], reviewer_bot,
                                 data["verdict"], _json(data["notes_ref"]), watermark))
+            # Validate exactly what the content reader can open, within this transaction.
+            from core.intake.content import ContentFiles
+            for ref in [data["notes_ref"], *task["evidence"]]:
+                try:
+                    self._check_content_ref(ref)
+                    directory = self.path.parent / 'content' / ref['sha256'][:2]
+                    if not directory.is_dir():
+                        raise StoreError('CONFLICT')
+                    ContentFiles(self.path.parent).read(ref)
+                except (StoreError, OSError, TypeError, KeyError):
+                    raise StoreError('CONFLICT', '验收说明或产物不存在、已损坏或无法读取') from None
             review = self.get_review(review_id)
             # The frozen stream schema has no review event; this invalidates task views.
             self.append_stream_event("task.updated", task)
