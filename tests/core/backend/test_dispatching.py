@@ -9,6 +9,7 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, Connector, dispatching, ledger, sessions as session_backend
 from core.backend.events import rows
+from core.connectors.service import ClaudeCode
 from core.store import StoreError
 from test_backend import Proofs
 from test_tasks import TaskFixture
@@ -179,6 +180,53 @@ class DispatchingTests(TaskFixture):
         settled = self.wait_for_runs(1)[0]
         self.assertEqual((settled['status'], settled['tokens_in'], settled['tokens_out']), ('done', None, 3))
         self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+        self.assertTrue(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def test_a07_handoff_write_error_settles_run_unknown(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        events = [{'type': 'session.output', 'data': {'chunk': '交回完成\n'}},
+                  {'type': 'session.turn_event', 'data': {'kind': 'done', 'payload': {}}}]
+        handle = SimpleNamespace(read=lambda: iter(events), wait=lambda: 'succeeded',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=None, exited_before_cleanup=True,
+            stopped=True, cancel_processes=None, cancel_groups=None, cancel_snapshot=None, cleanup_error=None)
+        save = session_backend.save_text
+        calls = []
+        def fail_first(*args, **kwargs):
+            calls.append(True)
+            if len(calls) == 1:
+                raise OSError('synthetic handoff write failure')
+            return save(*args, **kwargs)
+        with patch('core.backend.sessions.save_text', side_effect=fail_first):
+            ClaudeCode._pump(held[0], handle)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertEqual(json.loads(errors[-1]['payload'])['code'], 'HANDOFF_WRITE_FAILED')
+        self.assertTrue(rows(self.store, 'SELECT turn_id FROM turn_stop_evidence WHERE turn_id=?', run['id']))
+        self.assertFalse(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def test_a07_unrelated_oserror_is_not_misreported_as_handoff_write_failure(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        events = [{'type': 'session.output', 'data': {'chunk': '正常交回\n'}},
+                  {'type': 'session.turn_event', 'data': {'kind': 'done', 'payload': {}}}]
+        handle = SimpleNamespace(read=lambda: iter(events), wait=lambda: 'succeeded',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=None, exited_before_cleanup=True,
+            stopped=False, cancel_processes=None, cancel_groups=None, cancel_snapshot=None, cleanup_error=None)
+        with patch.object(self.backend.m3, 'turn_finished', side_effect=OSError('synthetic notification failure')):
+            with self.assertRaises(OSError):
+                ClaudeCode._pump(held[0], handle)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'done')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertFalse(any(json.loads(e['payload']).get('code') == 'HANDOFF_WRITE_FAILED' for e in errors))
         self.assertTrue(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
 
     def test_a07_settlement_exception_marks_run_unknown(self):

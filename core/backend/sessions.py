@@ -36,6 +36,10 @@ class ConnectorError(Exception):
     """A connector refuses to start or resume; the request fails with 409."""
 
 
+class HandoffWriteError(OSError):
+    """Writing the turn's handoff body failed."""
+
+
 class InterruptNotDispatched(Exception):
     """The connector can prove that no interrupt reached the CLI."""
 
@@ -168,6 +172,13 @@ def sync_dir(directory):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def save_handoff(*args, **kwargs):
+    try:
+        return save_text(*args, **kwargs)
+    except OSError as exc:
+        raise HandoffWriteError from exc
 
 
 def load_text(backend, ref):
@@ -377,14 +388,14 @@ class Turn:
         ref = None
         if self.reply and self.message:
             try:
-                ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'],
-                                max_bytes=MAX_HANDOFF_BYTES)
+                ref = save_handoff(self.backend, ''.join(self.reply), self.session['bot_id'],
+                                   max_bytes=MAX_HANDOFF_BYTES)
             except ValueError as exc:
                 if str(exc) != 'HANDOFF_TOO_LARGE':
                     raise
                 reason = '交回正文过大未保存（超过 4 MiB）；请检查原始输出与工作目录中的产物'
                 self._event('error', {'code': 'HANDOFF_TOO_LARGE', 'reason': reason})
-                ref = save_text(self.backend, reason, self.session['bot_id'])
+                ref = save_handoff(self.backend, reason, self.session['bot_id'])
         store.transition_turn(self.id, state)
         if ref:
             store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
-from core.backend.sessions import InterruptNotDispatched, record_process, session_view
+from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, session_view
 
 from ._environment import child_environment
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
@@ -258,6 +258,10 @@ class ClaudeCode(Connector):
         if (state == 'interrupted' and handle.stopped and
                 turn.stopped(handle.stop_kind, {**final, **evidence})):
             return
-        turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
+        try:
+            turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
+        except HandoffWriteError:
+            turn.message = None  # Do not retry the failed handoff write while settling.
+            turn.finish('unknown', {'code': 'HANDOFF_WRITE_FAILED', 'reason': '交回正文写入失败，请人工确认'})
         if handle.stopped:  # the process group is gone: the turn can be resolved by the owner
             turn.stopped('execution_stopped', evidence)
