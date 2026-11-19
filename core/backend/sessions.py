@@ -674,11 +674,13 @@ def resume(backend, params, query, body, headers):
         if any(t['state'] != 'unknown' or not t['stopped'] for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
         owner = backend.proofs.consume_resume(body['proof'], principal, old_id, *handle)
+        settled = False
         for t in turns:
             if not t['resolved']:
                 store.resolve_unknown_turn(t['id'], owner)
             for run in rows(store, "SELECT id FROM runs WHERE id=? AND status IN ('queued','running','unknown')", t['id']):
                 store.transition_run(run['id'], 'failed')
+                settled = True
         driver = connector(backend, old['cli'])
         reason = connector_unavailable(driver, old['cli'])
         if reason:
@@ -693,6 +695,8 @@ def resume(backend, params, query, body, headers):
         try:
             store.require_resume_executor(old, executor)
         except StoreError as exc:
+            if not settled:
+                raise APIError(409, exc.code, str(exc)) from None
             return 409, {'code': exc.code, 'message': str(exc)}
         sid = uuid.uuid4().hex
         try:

@@ -10,6 +10,7 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, ledger
 from core.backend.events import rows
+from core.identity import ProofAuthority
 from core.store import StoreError
 from core.testing import Probe
 from test_dispatching import Worker
@@ -369,6 +370,64 @@ class OverrideTests(TaskFixture):
                     held[-1].finish('succeeded')
                     self.wait_done(replacement)
                 self.assertEqual(self.patch_task(task, {'state': 'dropped'})['state'], 'dropped')
+
+    def test_a18_mismatch_with_terminal_run_does_not_consume_resume_proof(self):
+        _, _, _, _, body = self.setup_run(reasoning=True)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_owner('local')
+        authority = self.backend.proofs = ProofAuthority(self.store, 'local', b'x' * 32)
+        run = self.call('post_runs', {**body, 'effort': 'high', 'effort_reason': '需要推理'})[1]
+        self.wait_done(run)
+        sid = run['session_id']
+        self.store.transition_session(sid, 'ended')
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)[1]
+        proof = authority.issue_resume(b'fixture-peer', uuid.uuid4().hex, sid,
+                                       lease['lease_id'], lease['generation'])['proof']
+        request = {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                   'confirm': True, 'proof': proof}
+        before = len(rows(self.store, 'SELECT key FROM idempotency'))
+        for _ in range(2):
+            with self.assertRaises(APIError) as rejected:
+                self.call('post_session_resume', request, id=sid, key='terminal-mismatch')
+            self.assertEqual((rejected.exception.status, rejected.exception.code), (409, 'CONFLICT'))
+            self.assertIn('配置', rejected.exception.message)
+            self.assertEqual(len(rows(self.store, 'SELECT key FROM idempotency')), before)
+            self.assertEqual(self.store.get_run(run['id'])['status'], 'done')
+        with patch.object(self.store, 'require_resume_executor'):
+            status, resumed = self.call('post_session_resume', request, id=sid, key='terminal-mismatch')
+        self.assertEqual(status, 201)
+        self.assertNotEqual(resumed['id'], sid)
+        self.error('HUMAN_PROOF_REQUIRED', 'post_session_resume', request, id=sid)
+
+    def test_a18_mismatch_rolls_back_unknown_turn_if_run_already_terminal(self):
+        _, _, _, _, body = self.setup_run(reasoning=True)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_owner('local')
+        authority = self.backend.proofs = ProofAuthority(self.store, 'local', b'x' * 32)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.call('post_runs', {**body, 'effort': 'high', 'effort_reason': '需要推理'})[1]
+        held[0].finish('unknown', {'code': 'LOST_RESULT'})
+        deadline = time.monotonic() + 5
+        while self.store.get_run(run['id'])['status'] != 'unknown' and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+        self.assertTrue(held[0].stopped('execution_stopped', {'process': 'exited'}))
+        self.store.transition_run(run['id'], 'failed')
+        sid = run['session_id']
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)[1]
+        proof = authority.issue_resume(b'fixture-peer', uuid.uuid4().hex, sid,
+                                       lease['lease_id'], lease['generation'])['proof']
+        request = {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                   'confirm': True, 'proof': proof}
+        before = len(rows(self.store, 'SELECT key FROM idempotency'))
+        self.assertEqual(self.error('CONFLICT', 'post_session_resume', request, id=sid), 409)
+        self.assertEqual(len(rows(self.store, 'SELECT key FROM idempotency')), before)
+        self.assertEqual(rows(self.store, 'SELECT turn_id FROM turn_unknown_resolutions WHERE turn_id=?', run['id']), [])
+        with patch.object(self.store, 'require_resume_executor'):
+            self.assertEqual(self.call('post_session_resume', request, id=sid)[0], 201)
+        self.assertEqual(len(rows(self.store, 'SELECT turn_id FROM turn_unknown_resolutions WHERE turn_id=?',
+                                  run['id'])), 1)
 
     def test_a18_old_version_resume_loads_original_executor(self):
         _, worker, session, _, _ = self.setup_run()
