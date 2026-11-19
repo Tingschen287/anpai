@@ -72,6 +72,12 @@ def fake_main():
     if mode == "die":
         os.kill(os.getpid(), signal.SIGKILL)
     emit(dict(type="thread.started", thread_id=native))
+    if mode == "native_only":
+        Path("native-ready").touch()
+        while not Path("finish").exists():
+            time.sleep(.01)
+        finish()
+        return
     emit(dict(type="turn.started"))
     if mode == "invalid":
         os.write(1, b"{broken}\n")

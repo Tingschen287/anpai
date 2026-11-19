@@ -650,6 +650,13 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.state(s, receipt), 'unknown')
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
 
+    def test_a09_acp_restart_rejects_legacy_group_only_evidence(self):
+        s, receipt, _, body = self.restart_with_process(False, cli='acp', evidence={
+            'pid': 12345, 'process_group_stopped': True, 'cleanup_error': None, 'process_snapshot': [],
+        })
+        self.assertEqual(self.state(s, receipt), 'unknown')
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
+
     def test_native_restart_preserves_persisted_stop_evidence(self):
         self.store.register_principal('owner', 'human', 'mac_signed')
         self.store.register_owner('owner')

@@ -632,7 +632,7 @@ def interrupt(backend, params, query, body, headers):
     return status, result
 
 
-def _native_stop_verified(backend, turn_id):
+def _native_stop_verified(backend, turn_id, cli):
     evidence = rows(backend.store, 'SELECT evidence_ref FROM turn_stop_evidence WHERE turn_id=?', turn_id)
     if not evidence:
         return False
@@ -640,8 +640,21 @@ def _native_stop_verified(backend, turn_id):
         payload = json.loads(load_text(backend, json.loads(evidence[0]['evidence_ref'])))
     except (APIError, ValueError, TypeError):
         return False
-    return isinstance(payload, dict) and (payload.get('started') is False or (
-        payload.get('process_group_stopped') is True and payload.get('cleanup_error') is None))
+    if not isinstance(payload, dict):
+        return False
+    if payload.get('started') is False:
+        return True
+    if payload.get('process_group_stopped') is not True or payload.get('cleanup_error') is not None:
+        return False
+    if cli != 'acp':
+        return True
+    # Older ACP records only checked the process group. Require the original
+    # private session identity recorded by the stricter stop verifier.
+    pid, snapshot = payload.get('pid'), payload.get('process_snapshot')
+    return type(pid) is int and pid > 1 and isinstance(snapshot, list) and any(
+        isinstance(item, dict) and item.get('pid') == item.get('pgid') == item.get('session') == pid
+        and isinstance(item.get('started'), list) and item['started'] for item in snapshot
+    )
 
 
 def resume(backend, params, query, body, headers):
@@ -662,7 +675,8 @@ def resume(backend, params, query, body, headers):
         turns = rows(store, BLOCKING, resource)
         if any(t['state'] != 'unknown' or not t['stopped'] for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
-        if old['cli'] in NATIVE_STOP_PROOF and any(not _native_stop_verified(backend, t['id']) for t in turns):
+        if old['cli'] in NATIVE_STOP_PROOF and any(
+                not _native_stop_verified(backend, t['id'], old['cli']) for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
         owner = backend.proofs.consume_resume(body['proof'], principal, old_id, *handle)
         for t in turns:

@@ -24,6 +24,7 @@ from urllib.parse import quote
 from ._environment import child_environment
 from .claude import ConnectorError, LeaseGate, Session, Turn
 from ._process import ProcessLifecycle
+from ._native import confirm_native
 
 
 class GrokLeaseGate(LeaseGate):
@@ -132,7 +133,7 @@ class GrokConnector(ProcessLifecycle):
                 if not self._session_created(session):
                     # The UUID may exist even if its confirmation is unavailable.
                     raise ConnectorError("SESSION_START_UNCONFIRMED")
-                session.fresh = False
+                confirm_native(session, session.native_id)
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
@@ -255,17 +256,16 @@ class GrokConnector(ProcessLifecycle):
         for key in ("sessionId", "session_id"):
             if key in raw and turn.session.native_id and raw[key] != turn.session.native_id:
                 raise ValueError("native id changed")
+        if kind == "text" and not isinstance(raw.get("data"), str):
+            raise ValueError("invalid text")
         # A model/tool event proves the explicitly named session accepted this
         # prompt, even if SIGINT prevents Grok from emitting its final end line.
         # The next turn must resume that session instead of creating it again.
         if (turn.session.native_id and turn.session.fresh and
                 kind in ("text", "thought", "tool_call", "usage")):
-            turn.session.fresh = False
+            confirm_native(turn.session, turn.session.native_id)
         if kind == "text":
-            data = raw.get("data")
-            if not isinstance(data, str):
-                raise ValueError("invalid text")
-            self._emit(turn, "text", data)
+            self._emit(turn, "text", raw["data"])
         elif kind == "tool_call":
             self._emit(turn, "tool_call", raw)
         elif kind == "tool_call_update":
@@ -278,7 +278,7 @@ class GrokConnector(ProcessLifecycle):
             if turn.session.native_id and native != turn.session.native_id:
                 raise ValueError("native id changed")
             self.gate.bind(native, turn.session.resource_id)
-            turn.session.native_id, turn.session.fresh = native, False
+            confirm_native(turn.session, native)
             stop = raw.get("stopReason")
             if not isinstance(stop, str) or not stop:
                 raise ValueError("end without stop reason")
@@ -288,6 +288,8 @@ class GrokConnector(ProcessLifecycle):
             self._emit(turn, "usage", dict(input_tokens=usage["input_tokens"],
                                            output_tokens=usage["output_tokens"],
                                            context_used=None, context_size=None))
+            if stop not in ("end_turn", "cancelled"):
+                raise ConnectorError("unknown_stop_reason")
             if turn.cancel_at:
                 state = "interrupted" if stop == "cancelled" else "unknown"
             else:

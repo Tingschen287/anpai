@@ -124,6 +124,12 @@ if mode == "no_usage":
 if mode == "stderr":
     os.write(2, b"synthetic-private-diagnostic" * 10000)
 text("就绪")
+if mode == "native_only":
+    Path("native-ready").touch()
+    while not Path("finish").exists():
+        time.sleep(.01)
+    end()
+    sys.exit(0)
 if mode in ("crash_child", "crash_detached_group", "clean_terminal_with_child", "malformed_after_terminal"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -164,7 +170,7 @@ per_response_usage()
 text(answer, True)
 emit(dict(type="tool_call_update", toolCallId="call-1", status="completed",
           rawOutput={"lines": 42}, content=[], locations=[]))
-end()
+end(stop=prompt.get("stop", "end_turn"))
 for record in prompt.get("after_terminal", []):
     emit(record)
 if mode == "receipt_kill":
@@ -232,6 +238,13 @@ class GrokTests(InterruptChecks, unittest.TestCase):
     def calls(self):
         path = Path(self.tmp.name, "fake-calls.jsonl")
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def test_a20_unrecognized_stop_reason_blocks_resume(self):
+        turn = self.send(stop="unrecognized-stop-reason")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "unknown", self.stop_diagnostics(turn, events))
+        self.assertFalse(turn.stopped)
+        self.assert_resume_blocked("after-unrecognized-stop-reason")
 
     def test_03_stream_events_utf8_offsets_and_contract_events(self):
         turn = self.send()

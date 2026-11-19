@@ -88,6 +88,10 @@ for line in sys.stdin:
             dict(id="thinking", category="thought_level", currentValue="high")]))
     elif method == "session/set_mode":
         assert req["params"]["modeId"] == "default"
+        if Path("hold-mode").exists():
+            Path("native-ready").touch()
+            while not Path("finish").exists():
+                time.sleep(.01)
         reply(req, {})
     elif method == "session/prompt":
         prompt_request = req
@@ -132,6 +136,10 @@ for line in sys.stdin:
             continue
         if mode == "client_request":
             emit(dict(id="client-1", method="fs/read_text_file", params=dict(path="forbidden")))
+            continue
+        if mode == "late_tool_failure":
+            finish()
+            update("tool_call_update", toolCallId="tool-1", status="failed", rawOutput="denied")
             continue
         update("tool_call_update", toolCallId="tool-1", status="completed", rawOutput="ok")
         update("usage_update", used=161, size=1048576)
@@ -387,15 +395,33 @@ class ACPTests(unittest.TestCase):
 
     def test_18_permission_denied_tool_failure_and_unknown_client_method(self):
         events, _ = self.output(self.send(mode="permission"))
-        done = events[-1]["data"]["payload"]
-        self.assertEqual(done["permission_denials"], [dict(toolCallId="tool-1")])
-        self.assertEqual(done["failed_tool_calls"], ["tool-1"])
+        terminal = events[-1]["data"]["payload"]
+        self.assertEqual(terminal["permission_denials"], [dict(toolCallId="tool-1")])
+        self.assertEqual(terminal["failed_tool_calls"], ["tool-1"])
         self.assertTrue(any(e["data"].get("kind") == "tool_result" and
                             e["data"]["payload"]["status"] == "failed" for e in events))
-        self.assertEqual(self.session.turn.state, "succeeded")  # Model turn, not tool success.
+        self.assertEqual((events[-1]["data"]["kind"], terminal["code"]), ("error", "tool_execution_failed"))
+        self.assertEqual(self.session.turn.state, "failed")
         turn = self.send(mode="client_request")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "failed")
+        self.assertEqual(events[-1]["data"]["payload"]["permission_denials"],
+                         [dict(method="fs/read_text_file")])
+
+    def test_a20_end_turn_with_late_failed_tool_is_failure(self):
+        turn = self.send(mode="late_tool_failure")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "failed")
+        self.assertEqual(events[-1]["data"]["payload"]["failed_tool_calls"], ["tool-1"])
+
+    def test_a21_cancel_receipt_has_stop_evidence_after_draining(self):
+        turn = self.send(mode="cancel")
+        self.ready(turn)
+        self.cli.interrupt(self.session, **self.lease())
         self.output(turn)
-        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual(turn.state, "interrupted")
+        self.assertTrue(turn.drained.is_set() and turn.stopped)
+        self.assertEqual(turn.stop_kind, "cancel_receipt")
 
     def test_rpc_error_exit_zero_is_failure_without_diagnostic_leak(self):
         turn = self.send(mode="rpc_error")

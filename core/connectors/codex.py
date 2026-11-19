@@ -1,6 +1,7 @@
 """Codex exec adapter; no authentication or ~/.codex configuration access."""
 from core.connectors._environment import child_environment
 from core.connectors.claude import ConnectorError, LeaseGate, Session, Turn
+from ._native import confirm_native
 from ._process import ProcessLifecycle
 import json
 import os
@@ -179,7 +180,7 @@ class CodexConnector(ProcessLifecycle):
         if turn.session.native_id and native != turn.session.native_id:
             raise ValueError("native id changed")
         self._bind(native, turn.session.resource_id)
-        turn.session.native_id, turn.session.fresh = native, False
+        confirm_native(turn.session, native)
 
     @staticmethod
     def _count(raw, name):

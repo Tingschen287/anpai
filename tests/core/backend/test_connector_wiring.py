@@ -1,11 +1,15 @@
 """Availability, configuration and external-event isolation of the production registry."""
+import ast
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir
+import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -48,6 +52,122 @@ class ConnectorWiringTests(unittest.TestCase):
             self.call(op, body, **kwargs)
         self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message),
                          (409, 'CONFLICT', reason))
+
+    def install_native_fixture(self, cli, module=None, symbol='FAKE'):
+        executable = self.bin / ('kimi' if cli == 'acp' else cli)
+        source = Path(__file__).resolve().parents[1] / 'connectors' / (module or f'test_{cli}.py')
+        code = source.read_text(encoding='utf-8')
+        if cli != 'codex':
+            fixture = next(node.value for node in ast.parse(code).body if isinstance(node, ast.Assign)
+                           and any(isinstance(target, ast.Name) and target.id == symbol for target in node.targets))
+            code = ast.literal_eval(fixture)
+        executable.write_text(f'#!{sys.executable}\nimport sys\n'
+                              'if sys.argv[1:] == ["--version"]:\n'
+                              '    print("fixture-version")\n    raise SystemExit(0)\n' + code)
+        executable.chmod(0o700)
+        if not (self.bin / 'ps').exists():
+            (self.bin / 'ps').symlink_to('/bin/ps')
+
+    def start_native_turn(self, cli, work, text):
+        executor = {'cli': cli, 'model': 'test-model', 'effort': 'low'}
+        bot = self.call('post_bots', {**seed.DEFAULT, 'executors': [executor]})
+        sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': work.name})['id']
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
+        headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        ref = self.call('post_v1_content', {'text': text, 'media_type': 'text/plain'})
+        receipt = self.call('post_sessions_id_messages', {
+            'mid': uuid.uuid4().hex, 'thread': sid, 'to': bot['id'], 'kind': 'question', 'body_ref': ref,
+        }, headers=headers, id=sid)
+        tid = receipt['turn']['id']
+        handle = self.backend.connectors[cli].sessions[sid].turn
+
+        def cleanup():
+            (work / 'finish').touch()
+            if not handle.drained.wait(2) and handle.process.poll() is None:
+                handle.process.kill()
+            handle.process.wait(timeout=3)
+            handle.drained.wait(3)
+            self.wait_for(lambda: self.store.get_turn(tid)['state'] not in ('running', 'cancel_pending'))
+
+        self.addCleanup(cleanup)
+        return sid, tid, headers, handle
+
+    def wait_for(self, ready):
+        deadline = time.monotonic() + 4
+        while not ready() and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertTrue(ready())
+
+    def test_a21_service_does_not_settle_unsent_cancel_as_interrupted(self):
+        self.install_native_fixture('acp', 'test_lease_write.py', 'ACP_FAKE')
+        work = self.root / 'acp-turn'
+        work.mkdir()
+        sid, tid, headers, handle = self.start_native_turn('acp', work, 'input')
+        self.wait_for(lambda: handle.prompt_sent and (work / 'delivered').exists())
+        gate = self.backend.connectors['acp'].driver.gate
+        write = gate.write
+        lost = threading.Event()
+
+        def reject_cancel(*args, **kwargs):
+            if b'session/cancel' in args[2]:
+                lost.set()
+                raise ConnectorError('LEASE_REVOKED')
+            return write(*args, **kwargs)
+
+        with patch.object(gate, 'write', side_effect=reject_cancel):
+            self.call('post_sessions_id_interrupt', headers=headers, id=sid)
+            self.assertTrue(lost.wait(4))
+            (work / 'finish').touch()
+            self.wait_for(lambda: self.store.get_turn(tid)['state'] not in ('running', 'cancel_pending'))
+        self.assertEqual(handle.state, 'succeeded')
+        self.assertEqual(self.store.get_turn(tid)['state'], 'unknown')
+        self.assertFalse((work / 'cancelled').exists())
+        self.assertTrue(any('INTERRUPT_NOT_DISPATCHED' in e['payload'] for e in rows(
+            self.store, 'SELECT payload FROM turn_events WHERE turn_id=? AND kind=?', tid, 'error')))
+        self.assertEqual(rows(self.store, 'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', tid),
+                         [{'kind': 'execution_stopped'}])
+
+    def test_a21_service_settles_acp_cancel_receipt_with_stop_evidence(self):
+        self.install_native_fixture('acp')
+        work = self.root / 'acp-cancel'
+        work.mkdir()
+        sid, tid, headers, handle = self.start_native_turn('acp', work, '{"mode":"cancel"}')
+        self.wait_for(lambda: handle.prompt_sent and handle.offset > 0)
+        self.call('post_sessions_id_interrupt', headers=headers, id=sid)
+        self.wait_for(lambda: self.store.get_turn(tid)['state'] == 'interrupted')
+        self.assertEqual(rows(self.store, 'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', tid),
+                         [{'kind': 'cancel_receipt'}])
+
+    def test_a22_confirmed_native_id_is_durable_before_first_turn_ends(self):
+        for cli in ('acp', 'codex', 'grok'):
+            with self.subTest(cli=cli):
+                self.install_native_fixture(cli)
+                work = self.root / cli
+                work.mkdir()
+                if cli == 'acp':
+                    (work / 'hold-mode').touch()
+                sid, tid, _, handle = self.start_native_turn(cli, work, '{"mode":"native_only"}')
+                self.wait_for(lambda: (work / 'native-ready').exists() and not handle.session.fresh
+                              and bool(handle.session.native_id))
+                self.assertEqual(self.store.get_turn(tid)['state'], 'running')
+                self.assertFalse(handle.drained.is_set())
+                with ledger(self.root / 'data') as reopened:
+                    self.assertEqual(reopened.get_session(sid)['cli_session_id'], handle.session.native_id)
+                    self.assertEqual(rows(reopened, '''
+                        SELECT r.native_session_id FROM input_resources r
+                        JOIN session_input_resources s ON r.id=s.resource_id WHERE s.session_id=?
+                    ''', sid)[0]['native_session_id'], handle.session.native_id)
+
+                def id_in_state_events():
+                    return [item for item in (
+                        json.loads(row['data']) for row in rows(
+                            self.store, "SELECT data FROM stream_events WHERE type='session.state' ORDER BY seq")
+                    ) if item['id'] == sid and item.get('cli_session_id') == handle.session.native_id]
+
+                self.assertEqual(id_in_state_events(), [])
+                (work / 'finish').touch()
+                self.wait_for(lambda: self.store.get_turn(tid)['state'] == 'succeeded')
+                self.assertEqual([item['state'] for item in id_in_state_events()], ['busy', 'idle'])
 
     def test_normal_registry_and_external_event_boundary(self):
         items = {item['id']: item for item in self.call('get_connectors')['items']}
