@@ -10,6 +10,7 @@ from pathlib import Path
 from core.api import APIError
 from core.backend import Backend, Connector, ledger
 from core.backend.registry import validate
+from core.store import StoreError
 
 
 class FakeConnector(Connector):
@@ -26,8 +27,12 @@ class TaskFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
+        self.directory = Path(tmp.name) / 'data'
+        (self.directory.parent / 'workspace' / 'test').mkdir(parents=True)
         self.open_backend()
+        for connector in self.backend.connectors.values():
+            workspace = getattr(connector, 'workspace', self.directory.parent / 'workspace')
+            (workspace / 'test').mkdir(parents=True, exist_ok=True)
 
     def open_backend(self):
         self.store = ledger(self.directory)
@@ -118,8 +123,9 @@ class TaskTests(TaskFixture):
         session, headers = self.session(external)
         visible, hidden = self.task(owner), self.task(owner)
         self.make_run(visible, session)
-        self.assertEqual(self.call('get_tasks_id', id=visible['id'])[1], visible)
-        self.assertEqual(self.call('get_tasks_id', id=visible['id'], headers=headers)[1], visible)
+        expected = {**visible, 'state': 'running'}
+        self.assertEqual(self.call('get_tasks_id', id=visible['id'])[1], expected)
+        self.assertEqual(self.call('get_tasks_id', id=visible['id'], headers=headers)[1], expected)
         self.error('FORBIDDEN', 'get_tasks_id', id=hidden['id'], headers=headers)
         self.error('NOT_FOUND', 'get_tasks_id', id='missing')
 
@@ -133,16 +139,45 @@ class TaskTests(TaskFixture):
         updated = self.call('put_bots_id', replacement, id=worker['id'],
                             headers={'If-Match': '"1"'})[1]
         second, _ = self.session(updated)
+        self.error('CONFLICT', 'post_runs', self.run_input(task, second))
+        self.settle(original)
+        settled_original = {**original, 'status': 'done'}
         newer = self.make_run(task, second)
         self.assertEqual((original['bot_version'], newer['bot_version']), (1, 2))
         validate('Run', original)
-        for changes in ({'executor': other['id']}, {'bot_version': 2}, {'task_revision': 99}):
-            self.assertEqual(self.error('CONFLICT', 'post_runs', {**self.run_input(task, first), **changes}), 409)
+        self.settle(newer)
+        settled_newer = {**newer, 'status': 'done'}
+        for index, changes in enumerate(({'executor': other['id']}, {'bot_version': 2}, {'task_revision': 99})):
+            with self.subTest(changes=changes):
+                data = {**self.run_input(task, first), **changes}
+                self.assertEqual(self.error('CONFLICT', 'post_runs', data), 409)
+                # The Store must reject the binding itself, before a database constraint does.
+                with self.assertRaises(StoreError) as caught:
+                    self.store.create_run('invalid-binding-' + str(index), data,
+                                          workspace=self.directory.parent / 'workspace')
+                self.assertEqual(caught.exception.code, 'CONFLICT')
+                self.assertIsNone(caught.exception.__cause__)
         running_task = self.patch_task(task, {'state': 'running'})
         self.error('CONFLICT', 'post_runs', self.run_input(task, second))
-        self.assertEqual(self.call('get_runs_id', id=original['id'])[1], original)
-        self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [original, newer])
+        self.assertEqual(self.call('get_runs_id', id=original['id'])[1], settled_original)
+        self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [settled_original, settled_newer])
         self.assertGreater(running_task['revision'], task['revision'])
+
+    def test_graph_owned_task_first_dispatch_preserves_graph_state(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        task = self.call('post_tasks', {'title': 'graph', 'owner_bot': owner['id'], 'change': True,
+                                        'graph_ref': {'project': 'p', 'node': 'n'}})[1]
+        barrier = threading.Barrier(2)
+        def submit(_):
+            barrier.wait()
+            return self.make_run(task, session, key='graph-first')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            runs = list(pool.map(submit, range(2)))
+        self.assertEqual(runs[0], runs[1])
+        self.assertEqual(runs[0]['status'], 'running')
+        self.assertEqual(len(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items']), 1)
+        self.assertEqual(self.call('get_tasks_id', id=task['id'])[1], task)
 
     def test_retry_concurrency_and_restart_do_not_duplicate(self):
         owner, worker = self.bot('owner'), self.bot('worker')

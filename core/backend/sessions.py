@@ -653,6 +653,8 @@ def resume(backend, params, query, body, headers):
         for t in turns:
             if not t['resolved']:
                 store.resolve_unknown_turn(t['id'], owner)
+            for run in rows(store, "SELECT id FROM runs WHERE id=? AND status IN ('queued','running','unknown')", t['id']):
+                store.transition_run(run['id'], 'failed')
         driver = connector(backend, old['cli'])
         reason = connector_unavailable(driver, old['cli'])
         if reason:
@@ -751,9 +753,18 @@ def record_process(backend, turn_id, process):
 
 def startup(backend):
     """Recover unknown work without replay; only a verified dead child gets stop evidence."""
+    from .dispatching import TERMINAL, _usage
     store = backend.store
     with atomic(store):
         active = rows(store, "SELECT id FROM sessions WHERE state IN ('starting','idle','busy') ORDER BY rowid")
+        finished = rows(store, "SELECT r.id,t.state FROM runs r JOIN session_turns t ON t.id=r.id "
+                        "WHERE r.status IN ('running','unknown') AND t.state IN ('succeeded','failed','interrupted')")
+        for run in finished:
+            try:
+                tokens_in, tokens_out = _usage(store, run['id'])
+            except ValueError:
+                tokens_in, tokens_out = None, None
+            store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out)
         store.recover_interrupted()
         for row in active:
             store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))
