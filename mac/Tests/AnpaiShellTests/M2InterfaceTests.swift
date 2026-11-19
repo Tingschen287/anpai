@@ -106,6 +106,81 @@ private func client(unavailableConnector: Bool = false) throws -> (APIClient, M2
 }
 
 @MainActor struct M2InterfaceTests {
+    private func savingCodexExecutors(_ edit: (BotEditorModel) -> Void) async throws -> [[String: Any]] {
+        let (client, transport, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        var fixture = botFixture()
+        fixture["executors"] = [
+            ["cli": "codex", "model": "gpt-6-luna", "effort": "high",
+             "reasoning": ["default": "高", "min": "低", "max": "最高"]],
+            ["cli": "grok", "model": "fixture", "effort": "low",
+             "reasoning": ["default": "中", "min": "中", "max": "更高"]],
+            ["cli": "remove", "model": "fixture", "effort": "low"]
+        ]
+        let editor = BotEditorModel(client: client, bot: try decode(AnpaiAPI.Bot.self, fixture))
+        edit(editor)
+        _ = await editor.save()
+        let request = try #require(await transport.requests.first)
+        #expect(request.httpMethod == "PUT")
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        return try #require(body["executors"] as? [[String: Any]])
+    }
+
+    @Test func changingCodexToACPDoesNotSendOldReasoning() async throws {
+        let executors = try await savingCodexExecutors { editor in
+            editor.executors[0].cli = "acp"
+            editor.executors[0].effort = "default"
+        }
+        let executor = try #require(executors.first)
+        #expect(executor["cli"] as? String == "acp")
+        #expect(executor["model"] as? String == "gpt-6-luna")
+        #expect(executor["effort"] as? String == "default")
+        #expect(executor["reasoning"] == nil)
+    }
+
+    @Test func changingModelDoesNotSendOldReasoning() async throws {
+        let executors = try await savingCodexExecutors { editor in
+            editor.executors[0].model = "different-model"
+        }
+        let executor = try #require(executors.first)
+        #expect(executor["cli"] as? String == "codex")
+        #expect(executor["model"] as? String == "different-model")
+        #expect(executor["reasoning"] == nil)
+    }
+
+    @Test func changingOnlyEffortPreservesReasoning() async throws {
+        let executors = try await savingCodexExecutors { editor in
+            editor.executors[0].effort = "low"
+        }
+        let executor = try #require(executors.first)
+        #expect(executor["effort"] as? String == "low")
+        #expect(executor["reasoning"] as? [String: String] == ["default": "高", "min": "低", "max": "最高"])
+    }
+
+    @Test func restoringOriginalCLIPreservesReasoning() async throws {
+        let executors = try await savingCodexExecutors { editor in
+            editor.executors[0].cli = "acp"
+            editor.executors[0].cli = "codex"
+        }
+        let executor = try #require(executors.first)
+        #expect(executor["cli"] as? String == "codex")
+        #expect(executor["reasoning"] as? [String: String] == ["default": "高", "min": "低", "max": "最高"])
+    }
+
+    @Test func changingOneExecutorAfterReorderingKeepsOtherRowsReasoning() async throws {
+        let executors = try await savingCodexExecutors { editor in
+            editor.executors.swapAt(0, 1)
+            editor.executors[1].cli = "acp"
+            editor.executors[1].effort = "default"
+            editor.executors.remove(at: 2)
+            editor.executors.append(.init(cli: "new", model: "fixture", effort: "low"))
+        }
+        #expect(executors.map { $0["cli"] as? String } == ["grok", "acp", "new"])
+        #expect(executors[0]["reasoning"] as? [String: String] == ["default": "中", "min": "中", "max": "更高"])
+        #expect(executors[1]["reasoning"] == nil)
+        #expect(executors[2]["reasoning"] == nil)
+    }
+
     @Test func editingNamePreservesReasoningAndUneditedContractFields() async throws {
         let (client, transport, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
         let reasoning = ["default": "高", "min": "低", "max": "最高"]

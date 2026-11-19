@@ -40,7 +40,11 @@ final class BotEditorModel {
         var cli: String
         var model: String
         var effort: String
-        var reasoning: AnpaiAPI.Reasoning? = nil
+        var source: AnpaiAPI.Executor? = nil
+        var reasoning: AnpaiAPI.Reasoning? {
+            guard let source, cli == source.cli, model == source.model else { return nil }
+            return source.reasoning
+        }
     }
     private struct Pending {
         let input: AnpaiAPI.BotInput, key: String, botID: String?, version: Int?
@@ -65,7 +69,7 @@ final class BotEditorModel {
         name = bot?.name ?? ""; role = bot?.type ?? "supervisor"
         studio = bot.map { WorkspacePath.display($0.studio) } ?? "~/ai"
         brief = bot?.brief ?? ""
-        executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, reasoning: $0.reasoning) }
+        executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
             ?? [ExecutorRow(cli: "claude-code", model: "sonnet", effort: "high")]
     }
     func save() async -> AnpaiAPI.Bot? {
