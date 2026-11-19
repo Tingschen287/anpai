@@ -355,23 +355,22 @@ class M2Acceptance(Case):
         task = self.task(owner)
         done = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
         self.assertEqual(self.wait_run(done)['status'], 'done')
+        self.control('fault', scenario='claude_logged_out')
         prior = self.dispatch_run(task, failed, self.session(failed, 'm2/c'))
-        self.assertEqual(self.wait_run(prior)['status'], 'done')
+        self.assertEqual(self.wait_run(prior)['status'], 'failed')
+        self.control('fault', scenario='clear')
         notes = self.content('验收意见')
+        review = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes}
         for actor in (owner, worker, failed):
             with self.subTest(actor=actor['type']):
                 token, _ = self.idle(self.session(actor, actor['studio']))
-                status, value = self.raw('POST', '/v1/reviews', {
-                    'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes,
-                    'reviewer_bot': reviewer['id'], 'run_watermark': 99}, {'X-Anpai-Session': token})
-                if status == 501:
-                    self.fail('未实现入口: POST /v1/reviews')
-                self.assertIn(status, (400, 403, 409, 422))
-                self.assertNotIn('id', value)
+                denied = self.http('POST', '/v1/reviews', review, 403, {'X-Anpai-Session': token})
+                self.assertEqual(denied['error']['code'], 'FORBIDDEN')
         token, _ = self.idle(self.session(reviewer, 'm2/d'))
-        accepted = self.http('POST', '/v1/reviews', {
-            'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes},
-            201, {'X-Anpai-Session': token})
+        for field, value in (('reviewer_bot', reviewer['id']), ('run_watermark', 99)):
+            denied = self.http('POST', '/v1/reviews', {**review, field: value}, 400, {'X-Anpai-Session': token})
+            self.assertEqual(denied['error']['code'], 'INVALID_REQUEST')
+        accepted = self.http('POST', '/v1/reviews', review, 201, {'X-Anpai-Session': token})
         self.assertEqual(accepted['reviewer_bot'], reviewer['id'])
         self.assertNotEqual(accepted['reviewer_bot'], done['executor'])
         renamed = self.http('PUT', '/v1/bots/' + worker['id'], {
@@ -541,14 +540,22 @@ class M2Acceptance(Case):
         self.http('POST', f'/v1/sessions/{right["id"]}/messages', {**borrowed, 'mid': uid()}, (400, 403, 409),
                   self.fence(right_lease))
         owner, _ = self.bot('supervisor', studio='m2/d')
-        task = self.task(owner)
+        task = self.http('POST', '/v1/tasks', {**self.task_body(owner), 'title': 'M2_WAIT first'}, 201)
         self.http('POST', '/v1/runs', self.run_body(task, first, left), 409)
         self.assertEqual(self.sql('SELECT COUNT(*) AS n FROM runs;'), [{'n': 0}])
         left, right = self.session(first, 'm2/a'), self.session(second, 'm2/b')
+        other_task = self.http('POST', '/v1/tasks', {**self.task_body(owner), 'title': 'M2_WAIT second'}, 201)
         one = self.dispatch_run(task, first, left)
-        self.assertEqual(self.wait_run(one)['status'], 'done')
-        two = self.dispatch_run(task, second, right)
+        self.wait(lambda: self.starts(left['cli_session_id']) or None, '第一轮连接器启动')
+        two = self.dispatch_run(other_task, second, right)
+        self.wait(lambda: self.starts(right['cli_session_id']) or None, '第二轮连接器启动')
         self.assertNotEqual(one['out_dir'], two['out_dir'])
+        self.assertEqual([self.http('GET', '/v1/runs/' + run['id'])['status'] for run in (one, two)],
+                         ['running', 'running'])
+        for session in (left, right):
+            self.control('fault', scenario='inject', session_id=session['id'],
+                         steps=[{'result': 'success'}, {'exit': 0}])
+        self.assertEqual(self.wait_run(one)['status'], 'done')
         self.assertEqual(self.wait_run(two)['status'], 'done')
 
     def test_13_late_output_stays_on_the_old_run(self):

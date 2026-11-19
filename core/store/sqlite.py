@@ -1142,15 +1142,17 @@ class Store:
                 result['dispatch_context'] = data['dispatch_context']
             return result
 
+    def _check_task_run_available(self, task_id):
+        if self._conn.execute(
+            "SELECT 1 FROM runs WHERE task_id=? AND status NOT IN ('done','failed') LIMIT 1", (task_id,),
+        ).fetchone():
+            raise StoreError("CONFLICT", "TASK_RUN_ACTIVE：这件活仍在执行或状态未知，请先停止或处理后再派。")
+
     def create_run(self, run_id, data, *, status="queued", workspace=None, workdirs=None, tracked_clis=()):
         with self._write():
             task = self.get_task(data["task_id"])
             session = self.get_session(data["session_id"])
-            if self._conn.execute(
-                "SELECT 1 FROM runs WHERE task_id=? AND status NOT IN ('done','failed') LIMIT 1",
-                (task["id"],),
-            ).fetchone():
-                raise StoreError("CONFLICT", "TASK_RUN_ACTIVE：这件活仍在执行或状态未知，请先停止或处理后再派。")
+            self._check_task_run_available(task["id"])
             if task["change"]:
                 occupied = self._conn.execute(
                     "SELECT s.id,s.cli,s.workdir FROM runs r JOIN tasks t ON t.id=r.task_id "
@@ -1170,12 +1172,19 @@ class Store:
                             return resolved
                         if item["cli"] in tracked_clis:
                             raise ValueError("session workdir unavailable")
-                        return (root / item["workdir"]).resolve()
+                        path = (root / item["workdir"]).resolve(strict=True)
+                        if not path.is_dir():
+                            raise ValueError("session workdir unavailable")
+                        return path
 
-                    current = actual_dir(session)
+                    def identities(path):
+                        info = (part.stat() for part in (path, *path.parents))
+                        return [(item.st_dev, item.st_ino) for item in info]
+
+                    current = identities(actual_dir(session))
                     for other in occupied:
-                        previous = actual_dir(other)
-                        if current.is_relative_to(previous) or previous.is_relative_to(current):
+                        previous = identities(actual_dir(other))
+                        if current[0] in previous or previous[0] in current:
                             raise StoreError("CONFLICT", "WORKDIR_BUSY：工作目录与另一件未停稳的改动任务重叠，请先停止或处理。")
                 except (OSError, RuntimeError, TypeError, ValueError) as exc:
                     raise StoreError("CONFLICT", "WORKDIR_UNCONFIRMED：无法确认工作目录，请先检查路径。") from exc
@@ -1187,7 +1196,7 @@ class Store:
                 "session_id,bot_version,task_revision) VALUES(?,?,?,?,?,?,NULL,NULL,?,'pending',?,?,?)",
                 (run_id, data["task_id"], data["executor"], data["model"], data["effort"], status,
                  "runs/" + run_id, data["session_id"], data["bot_version"], data["task_revision"]))
-            if task["state"] == "new":
+            if task["state"] == "new" and task["graph_ref"] is None:
                 self._conn.execute("UPDATE tasks SET state='running' WHERE id=?", (task["id"],))
                 task = self.get_task(task["id"])
                 self._task_lifecycle("task.updated", task)

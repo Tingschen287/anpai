@@ -44,6 +44,21 @@ class OverrideTests(TaskFixture):
                   'quote': 'owner ' + op + ' password=quote-secret'} for op in ops]
         (self.workspace / 'owner-rules.json').write_text(json.dumps({'rules': rules}))
 
+    def test_active_task_effort_rejections_do_not_prepare_orphan_sessions(self):
+        _, worker, _, _, body = self.setup_run(reasoning=True)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        self.call('post_runs', body)
+        idle, _ = self.session(worker)
+        opened = len(self.worker.opened)
+        stored = rows(self.store, 'SELECT id FROM sessions')
+        request = {**body, 'session_id': idle['id'], 'effort': 'high', 'effort_reason': '需要推理'}
+        for _ in range(3):
+            self.error('CONFLICT', 'post_runs', request)
+        self.assertEqual(len(self.worker.opened), opened)
+        self.assertEqual(rows(self.store, 'SELECT id FROM sessions'), stored)
+        held[0].finish('succeeded')
+
     def setup_run(self, reasoning=False):
         owner, worker = self.typed_bot('supervisor'), self.typed_bot('worker')
         if reasoning:

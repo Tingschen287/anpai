@@ -26,8 +26,12 @@ class TaskFixture(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.directory = Path(tmp.name)
+        self.directory = Path(tmp.name) / 'data'
+        (self.directory.parent / 'workspace' / 'test').mkdir(parents=True)
         self.open_backend()
+        for connector in self.backend.connectors.values():
+            workspace = getattr(connector, 'workspace', self.directory.parent / 'workspace')
+            (workspace / 'test').mkdir(parents=True, exist_ok=True)
 
     def open_backend(self):
         self.store = ledger(self.directory)
@@ -118,10 +122,9 @@ class TaskTests(TaskFixture):
         session, headers = self.session(external)
         visible, hidden = self.task(owner), self.task(owner)
         self.make_run(visible, session)
-        visible = self.store.get_task(visible['id'])
-        self.assertEqual(visible['state'], 'running')
-        self.assertEqual(self.call('get_tasks_id', id=visible['id'])[1], visible)
-        self.assertEqual(self.call('get_tasks_id', id=visible['id'], headers=headers)[1], visible)
+        expected = {**visible, 'state': 'running'}
+        self.assertEqual(self.call('get_tasks_id', id=visible['id'])[1], expected)
+        self.assertEqual(self.call('get_tasks_id', id=visible['id'], headers=headers)[1], expected)
         self.error('FORBIDDEN', 'get_tasks_id', id=hidden['id'], headers=headers)
         self.error('NOT_FOUND', 'get_tasks_id', id='missing')
 
@@ -136,7 +139,8 @@ class TaskTests(TaskFixture):
                             headers={'If-Match': '"1"'})[1]
         second, _ = self.session(updated)
         self.error('CONFLICT', 'post_runs', self.run_input(task, second))
-        settled_original = self.settle(original)
+        self.settle(original)
+        settled_original = {**original, 'status': 'done'}
         newer = self.make_run(task, second)
         self.assertEqual((original['bot_version'], newer['bot_version']), (1, 2))
         validate('Run', original)
@@ -147,6 +151,22 @@ class TaskTests(TaskFixture):
         self.assertEqual(self.call('get_runs_id', id=original['id'])[1], settled_original)
         self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [settled_original, newer])
         self.assertGreater(running_task['revision'], task['revision'])
+
+    def test_graph_owned_task_first_dispatch_preserves_graph_state(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        task = self.call('post_tasks', {'title': 'graph', 'owner_bot': owner['id'], 'change': True,
+                                        'graph_ref': {'project': 'p', 'node': 'n'}})[1]
+        barrier = threading.Barrier(2)
+        def submit(_):
+            barrier.wait()
+            return self.make_run(task, session, key='graph-first')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            runs = list(pool.map(submit, range(2)))
+        self.assertEqual(runs[0], runs[1])
+        self.assertEqual(runs[0]['status'], 'running')
+        self.assertEqual(len(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items']), 1)
+        self.assertEqual(self.call('get_tasks_id', id=task['id'])[1], task)
 
     def test_retry_concurrency_and_restart_do_not_duplicate(self):
         owner, worker = self.bot('owner'), self.bot('worker')

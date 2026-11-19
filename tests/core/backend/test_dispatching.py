@@ -7,9 +7,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import APIError
-from core.backend import Backend, Connector, dispatching, ledger
+from core.backend import Backend, Connector, dispatching, ledger, sessions as session_backend
 from core.backend.events import rows
 from core.store import StoreError
+from test_backend import Proofs
 from test_tasks import TaskFixture
 
 
@@ -70,6 +71,81 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
         self.assertEqual(rows(self.store, 'SELECT mid FROM messages'), [])
         self.assertEqual(self.worker.sent, [])
+
+    def test_recovery_settles_terminal_turns_and_keeps_unknown_occupied(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        cases = [('succeeded', 'running', 'done'), ('failed', 'unknown', 'failed'),
+                 ('interrupted', 'running', 'failed'), ('unknown', 'running', 'unknown'),
+                 ('running', 'running', 'unknown')]
+        runs = []
+        for index, (turn_state, run_state, expected) in enumerate(cases):
+            session, _ = self.session(worker)
+            task = self.task(owner, change=index == 0)
+            run_id = 'recovery-' + str(index)
+            self.store.create_run(run_id, self.run_input(task, session), status='running',
+                                  workspace=self.directory.parent / 'workspace')
+            self.store.create_turn(run_id, session['id'])
+            self.store.append_turn_event(run_id, 'usage', {'input_tokens': 7, 'output_tokens': 3})
+            if turn_state == 'interrupted':
+                self.store.transition_turn(run_id, 'cancel_pending')
+                self.store.add_turn_stop_evidence(run_id, 'execution_stopped', {'path': 'proof', 'sha256': 'a' * 64})
+            if turn_state != 'running':
+                self.store.transition_turn(run_id, turn_state)
+            if run_state == 'unknown':
+                self.store.transition_run(run_id, 'unknown')
+            runs.append((run_id, expected))
+        self.backend.close()
+        self.store.close()
+        self.open_backend()
+        self.backend.start()
+        for run_id, expected in runs:
+            with self.subTest(run_id=run_id):
+                self.assertEqual(self.store.get_run(run_id)['status'], expected)
+        completed = self.store.get_run(runs[0][0])
+        self.assertEqual((completed['tokens_in'], completed['tokens_out']), (7, 3))
+        self.assertEqual(self.worker.sent, [])
+
+    def test_verified_resume_settles_unknown_run_but_missing_proof_keeps_guard(self):
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        task, other_task = self.task(owner), self.task(owner)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(task, session)
+        held[0].finish('unknown', {'code': 'LOST_RESULT'})
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        session_backend.startup(self.backend)
+        other_session, _ = self.session(worker)
+        self.error('CONFLICT', 'post_runs', self.run_input(other_task, other_session))
+        self.error('TURN_STOP_UNCONFIRMED', 'patch_tasks_id', {'state': 'dropped'}, id=task['id'],
+                   headers={'If-Match': f'"{task["revision"]}"'})
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+        body = {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                'confirm': True, 'proof': 'p' * 32}
+        self.error('TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=session['id'])
+        self.assertTrue(held[0].stopped('execution_stopped', {'process': 'exited'}))
+        self.error('HUMAN_PROOF_REQUIRED', 'post_session_resume', {**body, 'proof': 'q' * 32}, id=session['id'])
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+        self.error('CONFLICT', 'post_runs', self.run_input(other_task, other_session))
+        with patch.object(self.worker, 'resume', side_effect=session_backend.ConnectorError('unavailable')):
+            self.error('CONFLICT', 'post_session_resume', body, id=session['id'])
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+        self.assertEqual(rows(self.store, 'SELECT turn_id FROM turn_unknown_resolutions'), [])
+        self.backend.proofs = Proofs()
+        resumed = self.call('post_session_resume', body, id=session['id'])[1]
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'failed')
+        self.call('post_session_lease_release', {'lease_id': lease['lease_id'],
+                                                  'generation': lease['generation']}, id=session['id'])
+        self.make_run(task, resumed)
+        held[-1].finish('succeeded')
+        self.assertEqual(self.wait_for_runs(2)[1]['status'], 'done')
+        self.make_run(other_task, other_session)
+        held[-1].finish('succeeded')
+        self.assertEqual(self.wait_for_runs(3)[2]['status'], 'done')
+        self.assertEqual(self.patch_task(task, {'state': 'dropped'})['state'], 'dropped')
 
     def test_a01_concurrent_dispatch_and_unknown_retry_guard(self):
         owner, worker = self.bot('owner'), self.bot('worker')
@@ -429,6 +505,7 @@ class DispatchingTests(TaskFixture):
         owner, first, second = self.bot('owner'), self.bot('first'), self.bot('second')
         workspace = self.directory / 'workspace'
         workspace.mkdir()
+        (workspace / 'test').mkdir()
         self.worker.workspace = workspace
         rules = {'rules': [{'id': 'prefer-second', 'op': 'prefer', 'target': second['id'],
                             'quote': '这两天优先第二位', 'since': '2026-11-04', 'until': '2026-11-12'}]}

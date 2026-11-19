@@ -251,6 +251,10 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
     task = store.get_task(body['task_id'])
     if body['task_revision'] != task['revision'] or task['state'] in ('done', 'dropped'):
         raise APIError(409, 'CONFLICT')
+    try:
+        store._check_task_run_available(task['id'])
+    except StoreError as exc:
+        raise APIError(409, exc.code, str(exc)) from None
     choice = None
     if selected is None:
         _settings, choice = _selection(backend, task, body['executor'], body=body)

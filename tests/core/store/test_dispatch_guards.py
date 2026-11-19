@@ -30,14 +30,14 @@ class DispatchGuardStoreTests(unittest.TestCase):
         return {'task_id': task, 'executor': 'lead', 'model': 'fake', 'effort': 'low',
                 'session_id': session, 'bot_version': 1, 'task_revision': 1}
 
-    def race(self, task_ids):
+    def race(self, task_ids, sessions=('s1', 's2')):
         barrier = threading.Barrier(2)
 
         def create(index):
             barrier.wait()
             try:
                 result = (self.first, self.second)[index].create_run(
-                    'run' + str(index), self.run_data(task_ids[index], 's' + str(index + 1)),
+                    'run' + str(index), self.run_data(task_ids[index], sessions[index]),
                     status='running', workspace=self.workspace)
                 return 'created', result['id']
             except StoreError as error:
@@ -60,6 +60,22 @@ class DispatchGuardStoreTests(unittest.TestCase):
         self.assertEqual(failure[0], 'CONFLICT')
         self.assertIn('WORKDIR_BUSY', failure[1])
 
+    def test_a02_case_alias_serializes_across_database_connections(self):
+        if not (self.workspace / 'PROJECT').is_dir():
+            self.skipTest('filesystem is case-sensitive')
+        self.first.create_session('s3', 'lead', 'fake', 'human', 'PROJECT')
+        results = self.race(('t1', 't2'), ('s1', 's3'))
+        self.assertEqual(sum(item[0] == 'created' for item in results), 1, results)
+        self.assertIn('WORKDIR_BUSY', next(item[1] for item in results if item[0] != 'created'))
+
+    def test_a02_case_alias_nested_serializes_across_database_connections(self):
+        if not (self.workspace / 'PROJECT' / 'NESTED').is_dir():
+            self.skipTest('filesystem is case-sensitive')
+        self.first.create_session('s3', 'lead', 'fake', 'human', 'PROJECT/NESTED')
+        results = self.race(('t1', 't2'), ('s1', 's3'))
+        self.assertEqual(sum(item[0] == 'created' for item in results), 1, results)
+        self.assertIn('WORKDIR_BUSY', next(item[1] for item in results if item[0] != 'created'))
+
     def test_a02_sibling_prefix_does_not_overlap(self):
         self.first.create_session('s3', 'lead', 'fake', 'human', 'project-sibling')
         self.first.create_run('run1', self.run_data('t1', 's1'), status='running', workspace=self.workspace)
@@ -71,6 +87,20 @@ class DispatchGuardStoreTests(unittest.TestCase):
         self.first.create_session('s3', 'lead', 'fake', 'human', 'loop')
         with self.assertRaises(StoreError) as caught:
             self.first.create_run('run1', self.run_data('t1', 's3'), workspace=self.workspace)
+        self.assertIn('WORKDIR_UNCONFIRMED', str(caught.exception))
+
+    def test_a02_missing_directory_identity_is_refused(self):
+        self.first.create_session('s3', 'lead', 'fake', 'human', 'missing')
+        with self.assertRaises(StoreError) as caught:
+            self.first.create_run('run1', self.run_data('t1', 's3'), workspace=self.workspace)
+        self.assertIn('WORKDIR_UNCONFIRMED', str(caught.exception))
+
+    def test_a02_missing_occupied_directory_identity_is_refused(self):
+        self.first.create_session('s3', 'lead', 'fake', 'human', 'project-sibling')
+        self.first.create_run('run1', self.run_data('t1', 's1'), status='running', workspace=self.workspace)
+        (self.workspace / 'alias').unlink()
+        with self.assertRaises(StoreError) as caught:
+            self.second.create_run('run2', self.run_data('t2', 's3'), workspace=self.workspace)
         self.assertIn('WORKDIR_UNCONFIRMED', str(caught.exception))
 
 
