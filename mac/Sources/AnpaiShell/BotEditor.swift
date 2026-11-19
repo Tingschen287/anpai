@@ -40,6 +40,11 @@ final class BotEditorModel {
         var cli: String
         var model: String
         var effort: String
+        var source: AnpaiAPI.Executor? = nil
+        var reasoning: AnpaiAPI.Reasoning? {
+            guard let source, cli == source.cli, model == source.model else { return nil }
+            return source.reasoning
+        }
     }
     private struct Pending {
         let input: AnpaiAPI.BotInput, key: String, botID: String?, version: Int?
@@ -61,10 +66,10 @@ final class BotEditorModel {
 
     init(client: APIClient, bot: AnpaiAPI.Bot?) {
         self.client = client; original = bot
-        name = bot?.name ?? ""; role = bot?.type ?? "lead"
+        name = bot?.name ?? ""; role = bot?.type ?? "supervisor"
         studio = bot.map { WorkspacePath.display($0.studio) } ?? "~/ai"
         brief = bot?.brief ?? ""
-        executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort) }
+        executors = bot?.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
             ?? [ExecutorRow(cli: "claude-code", model: "sonnet", effort: "high")]
     }
     func save() async -> AnpaiAPI.Bot? {
@@ -77,9 +82,9 @@ final class BotEditorModel {
                   !executors.isEmpty, executors.allSatisfy({ !$0.cli.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !$0.effort.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
                 error = "请填写名称、说明、工作目录和执行者；目录须在服务工作区内"; return nil
             }
-            let values = executors.map { AnpaiAPI.Executor(cli: $0.cli.trimmingCharacters(in: .whitespacesAndNewlines), model: $0.model.trimmingCharacters(in: .whitespacesAndNewlines), effort: $0.effort.trimmingCharacters(in: .whitespacesAndNewlines)) }
+            let values = executors.map { AnpaiAPI.Executor(cli: $0.cli.trimmingCharacters(in: .whitespacesAndNewlines), model: $0.model.trimmingCharacters(in: .whitespacesAndNewlines), effort: $0.effort.trimmingCharacters(in: .whitespacesAndNewlines), reasoning: $0.reasoning) }
             let input = AnpaiAPI.BotInput(name: trimmedName, avatar: original?.avatar ?? "circle", type: role,
-                                         mode: original?.mode ?? (role == "lead" ? "resident" : "oneshot"), executors: values,
+                                         mode: original?.mode ?? (role == "supervisor" ? "resident" : "oneshot"), executors: values,
                                          studio: directory, brief: trimmedBrief,
                                          listen: original?.listen ?? .init(version: 1, rules: []), trust: original?.trust ?? "owner")
             pending = Pending(input: input, key: UUID().uuidString, botID: original?.id, version: original?.version)
@@ -149,10 +154,10 @@ struct BotEditor: View {
                 TextField("名称", text: $editor.name)
                     .accessibilityIdentifier("bot-name")
                 Picker("类型", selection: $editor.role) {
-                    Text("主管").tag("lead").accessibilityIdentifier("bot-role-lead")
+                    Text("主管").tag("supervisor").accessibilityIdentifier("bot-role-lead")
                     Text("执行").tag("worker").accessibilityIdentifier("bot-role-worker")
                     Text("验收").tag("reviewer").accessibilityIdentifier("bot-role-reviewer")
-                    if !["lead", "worker", "reviewer"].contains(editor.role) {
+                    if !["supervisor", "worker", "reviewer"].contains(editor.role) {
                         Text(DisplayText.clean(editor.role)).tag(editor.role).accessibilityIdentifier("bot-role-\(editor.role)")
                     }
                 }
@@ -198,8 +203,8 @@ struct BotEditor: View {
         }.padding(Space.l).frame(minWidth: 600, minHeight: 420)
             .onChange(of: editor.role) { old, new in
                 guard editor.original == nil else { return }
-                if old == "lead" && editor.studio == "~/ai" { editor.studio = "" }
-                if new == "lead" && editor.studio.isEmpty { editor.studio = "~/ai" }
+                if old == "supervisor" && editor.studio == "~/ai" { editor.studio = "" }
+                if new == "supervisor" && editor.studio.isEmpty { editor.studio = "~/ai" }
             }
             .interactiveDismissDisabled(editor.busy || editor.retryAvailable)
     }
