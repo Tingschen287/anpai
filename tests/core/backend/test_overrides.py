@@ -332,6 +332,44 @@ class OverrideTests(TaskFixture):
             'generation': lease['generation'], 'confirm': True, 'proof': 'p' * 32}, id=session['id'])[1]
         self.assertEqual((resumed['bot_version'], loaded[0]['model'], loaded[0]['effort']), (1, 'm1', 'low'))
 
+    def test_a18_mismatch_rejection_commits_confirmed_unknown_run_settlement(self):
+        owner, worker, _, _, initial = self.setup_run(reasoning=True)
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        for action in ('cancel', 'redispatch'):
+            with self.subTest(action=action):
+                task = self.store.get_task(initial['task_id']) if action == 'cancel' else self.task(owner)
+                run = self.call('post_runs', {**initial, 'task_id': task['id'],
+                    'effort': 'high', 'effort_reason': '需要推理'})[1]
+                held[-1].finish('unknown', {'code': 'LOST_RESULT'})
+                deadline = time.monotonic() + 5
+                while self.store.get_run(run['id'])['status'] != 'unknown' and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+                self.assertTrue(held[-1].stopped('execution_stopped', {'process': 'exited'}))
+                sid = run['session_id']
+                lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)[1]
+                request = {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                           'confirm': True, 'proof': 'p' * 32}
+                for _ in range(2):
+                    with self.assertRaises(APIError) as rejected:
+                        self.call('post_session_resume', request, id=sid, key='retry-mismatch')
+                    self.assertEqual((rejected.exception.status, rejected.exception.code), (409, 'CONFLICT'))
+                    self.assertIn('配置', rejected.exception.message)
+                    self.assertEqual(self.store.get_run(run['id'])['status'], 'failed')
+                self.assertEqual(len(rows(self.store, 'SELECT turn_id FROM turn_unknown_resolutions WHERE turn_id=?',
+                                          run['id'])), 1)
+                self.call('post_session_lease_release', {k: lease[k] for k in ('lease_id', 'generation')}, id=sid)
+                if action == 'redispatch':
+                    new_session, _ = self.session(worker)
+                    replacement = self.make_run(task, new_session)
+                    held[-1].finish('succeeded')
+                    self.wait_done(replacement)
+                self.assertEqual(self.patch_task(task, {'state': 'dropped'})['state'], 'dropped')
+
     def test_a18_old_version_resume_loads_original_executor(self):
         _, worker, session, _, _ = self.setup_run()
         self.store.register_principal('owner', 'human', 'mac_signed')

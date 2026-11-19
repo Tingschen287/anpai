@@ -682,7 +682,7 @@ def resume(backend, params, query, body, headers):
         try:
             store.require_resume_executor(old, executor)
         except StoreError as exc:
-            raise APIError(409, exc.code, str(exc)) from None
+            return 409, {'code': exc.code, 'message': str(exc)}
         sid = uuid.uuid4().hex
         try:
             driver.resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
@@ -693,7 +693,10 @@ def resume(backend, params, query, body, headers):
         issue_identity(backend, sid, bot, locked_definition=definition)
         store.link_session_resource(sid, resource)
         return 201, set_state(store, sid, 'idle')
-    return backend.once('post_session_resume', params, headers, body, run)[:2]
+    status, result, _ = backend.once('post_session_resume', params, headers, body, run)
+    if status == 409:
+        raise APIError(status, result['code'], result['message'])
+    return status, result
 
 
 def lease_view(store, sid, handle=(None, None), principal=None):
