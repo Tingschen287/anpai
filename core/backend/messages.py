@@ -21,6 +21,8 @@ def forward(backend, params, query, body, headers):
     def commit():
         active(backend, who)
         actor = Actor.from_bot(backend.store, who['bot_id'], who['session_id'])
+        if actor.trust != 'owner':
+            raise APIError(403, 'FORBIDDEN', '这个 bot 已失去转发权限')
         try:
             receipt = Channel(backend.store).forward(
                 params['mid'], body, actor=actor, bot_id=body['to'])
@@ -31,7 +33,7 @@ def forward(backend, params, query, body, headers):
                 # back through the enclosing idempotency transaction.
                 return 429, {'error': {'code': exc.code, 'message': exc.code,
                                        'request_id': secrets.token_hex(16)}}
-            raise APIError(STATUS.get(exc.code, 409), exc.code) from None
+            raise APIError(STATUS.get(exc.code, 409), exc.code, exc.message) from None
         return 201, receipt
 
     return once(backend, who, 'POST', '/v1/messages/' + params['mid'] + '/forward',

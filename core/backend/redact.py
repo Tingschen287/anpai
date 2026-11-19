@@ -7,6 +7,12 @@ not reached its END line.
 """
 import re
 
+_MASK = '[REDACTED]'
+_FIELD_NAMES = (r'password|passwd|api[_-]?key|secret|token|access[_-]?token|'
+                r'refresh[_-]?token|client[_-]?secret|authorization|private[_-]?key')
+_SECRET_FIELD = re.compile(_FIELD_NAMES, re.I)
+_JSON_SECRET = re.compile(r'(?i)("(?:' + _FIELD_NAMES + r')"\s*:\s*)"(?:[^"\\]|\\.)*"')
+
 SECRET = re.compile(r'(?i)\b(password|passwd|api[_-]?key|secret|token)(\s*[=:]\s*)[^\s;,&]+'
                     r'|\b(bearer\s+)[\w.~+/-]+=*')
 _SK = re.compile(r'(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{20,}')
@@ -27,9 +33,20 @@ def _mask_labeled(match):
     return prefix + '[REDACTED]'
 
 
-def redact(text):
-    """Mask every complete credential in `text`, including an unclosed private-key block."""
-    text = _PEM_CLOSED.sub('[REDACTED]', text)
+def redact(text, *, secrets=()):
+    """Mask complete credentials in text and in JSON-compatible tool output."""
+    if isinstance(text, dict):
+        return {redact(key, secrets=secrets): _MASK if _SECRET_FIELD.fullmatch(key)
+                else redact(value, secrets=secrets) for key, value in text.items()}
+    if isinstance(text, (list, tuple)):
+        return [redact(item, secrets=secrets) for item in text]
+    if not isinstance(text, str):
+        return text
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, _MASK)
+    text = _JSON_SECRET.sub(r'\1"[REDACTED]"', text)
+    text = _PEM_CLOSED.sub(_MASK, text)
     text = _PEM_OPEN.sub('[REDACTED]', text)
     text = SECRET.sub(_mask_labeled, text)
     for pattern in _BARE:
@@ -44,7 +61,7 @@ def _matching_end(text, begin):
     return None
 
 
-def split_stream(text):
+def split_stream(text, *, secrets=()):
     """Split `text` into (publishable, hold).
 
     The hold is the unfinished line, plus a private-key block whose END banner
@@ -59,4 +76,18 @@ def split_stream(text):
         if end is None or end.end() > cut:
             cut = min(cut, begin.start())
             break
+    # A configured secret can cross the line where streaming normally publishes.
+    # Hold the whole line until the continuation is known.
+    while cut:
+        earlier = cut
+        for secret in secrets:
+            for newline in re.finditer('\n', secret):
+                size = newline.end()
+                continuation = secret[size:]
+                if (continuation and text.endswith(secret[:size], 0, cut)
+                        and continuation.startswith(text[cut:cut + len(continuation)])):
+                    earlier = min(earlier, text.rfind('\n', 0, cut - size) + 1)
+        if earlier == cut:
+            break
+        cut = earlier
     return text[:cut], text[cut:]

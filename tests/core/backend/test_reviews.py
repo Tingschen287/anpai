@@ -95,13 +95,16 @@ class ReviewTests(TaskFixture):
         self.assertEqual(page1['items'] + page2['items'], all_reviews[:4])
         self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'][0]['status'], 'failed')
 
-    def test_read_only_task_needs_no_review_but_cannot_have_unsettled_work(self):
+    def test_read_only_label_still_needs_review_for_an_unrestricted_run(self):
         (owner, _, _, _), sessions = self.participants()
         task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
         run = self.make_run(task, sessions[1][0])
         self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'],
                    headers={'If-Match': f'"{task["revision"]}"'})
         self.settle(run, 'failed')
+        self.error('REVIEW_REQUIRED', 'patch_tasks_id', {'state': 'done'}, id=task['id'],
+                   headers={'If-Match': f'"{task["revision"]}"'})
+        self.review(task, sessions[3][1])
         self.assertEqual(self.patch_task(task, {'state': 'done'})['state'], 'done')
 
     def test_finished_run_retries_do_not_change_or_duplicate_events(self):

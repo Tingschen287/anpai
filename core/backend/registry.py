@@ -188,7 +188,8 @@ class Backend:
             return handler(self, params, query, body, headers)
         except StoreError as exc:
             code = exc.code if exc.code in STATUS else 'CONFLICT'
-            raise APIError(STATUS[code], code) from None
+            reason = str(exc) if code in ('FORBIDDEN', 'REVIEW_REQUIRED') else None
+            raise APIError(STATUS[code], code, reason) from None
         except ProofError:
             raise APIError(403, 'HUMAN_PROOF_REQUIRED') from None
 

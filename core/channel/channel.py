@@ -175,15 +175,22 @@ class Channel:
     def forward(self, source_mid, body, *, actor, session_id=None, bot_id=None, auto_wake=True):
         """Forward a stored message: hop + 1, trust never raised, the 9th hop is refused."""
         try:
-            actor = self._actor(actor)
-            source = self._message(source_mid)
-            session = self._target(session_id, bot_id)
+            with self._lock, self.store._write():
+                try:
+                    return self._forward(source_mid, body, actor, session_id, bot_id, auto_wake)
+                except ChannelError as error:
+                    if error.details.get('reason') != 'WAKE_LIMIT':
+                        raise
+                    refusal = error  # Commit the existing wake-limit decision.
         except StoreError as error:
             raise ChannelError(error.code, str(error)) from None
+        raise refusal
+
+    def _forward(self, source_mid, body, actor, session_id, bot_id, auto_wake):
+        actor = self._actor(actor)
+        source = self._message(source_mid)
+        session = self._target(session_id, bot_id)
         hop = source['hop'] + 1
-        if hop > MAX_HOP:
-            raise ChannelError('RATE_LIMITED', 'hop limit reached', reason='HOP_LIMIT',
-                               source_mid=source_mid, hop=hop, maximum=MAX_HOP)
         trust = TRUST[min(TRUST.index(actor.trust), TRUST.index(source['trust']))]
         if not isinstance(body, dict):
             raise ChannelError('INVALID_REQUEST', 'body must be an object')
@@ -198,6 +205,12 @@ class Channel:
                                    'to': body.get('to', session['bot_id']),
                                    'body_ref': body.get('body_ref')},
                                   actor, session, hop=hop, trust=trust)
+        principal = 'session:' + actor.session_id if actor.session_id else actor.bot_id
+        self.store.require_forward(source, envelope['body_ref'], bot_id=actor.bot_id,
+                                   principal=principal, target=session)
+        if hop > MAX_HOP:
+            raise ChannelError('RATE_LIMITED', 'hop limit reached', reason='HOP_LIMIT',
+                               source_mid=source_mid, hop=hop, maximum=MAX_HOP)
         return self._deliver(session, envelope, actor, auto_wake)
 
     # -- ledger -----------------------------------------------------------------
@@ -260,6 +273,8 @@ class Channel:
     def _actor(self, actor):
         if not isinstance(actor, Actor):
             raise ChannelError('INVALID_REQUEST', 'actor must be an authenticated Actor')
+        if actor == Actor('local', 'owner'):
+            return actor
         self.store.get_bot(actor.bot_id)
         if actor.session_id is not None:
             session = self.store.get_session(actor.session_id)

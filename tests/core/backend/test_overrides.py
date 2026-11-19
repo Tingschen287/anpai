@@ -155,7 +155,7 @@ class OverrideTests(TaskFixture):
         self.assertEqual(self.call('post_runs', request, headers=headers, key='supervisor-edit')[1], run)
         self.assertEqual(self.worker.sent, [])
 
-    def test_worker_and_reviewer_can_dispatch_normally_after_reason_refusal(self):
+    def test_worker_and_reviewer_cannot_dispatch_without_a_reason_either(self):
         _, _, _, _, body = self.setup_run()
         for kind in ('worker', 'reviewer'):
             caller = self.typed_bot(kind)
@@ -163,8 +163,10 @@ class OverrideTests(TaskFixture):
             request = {**body, 'task_id': self.task(caller)['id']}
             self.assert_reason_denied({**request, 'override_reason': '无权强派'}, headers)
             self.assert_reason_denied({**request, 'effort_reason': '无权调整'}, headers)
-            run = self.call('post_runs', request, headers=headers)[1]
-            self.wait_done(run)
+            self.error('FORBIDDEN', 'post_runs', request, headers=headers)
+        self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
+        run = self.call('post_runs', body)[1]
+        self.wait_done(run)
 
     def test_forged_principal_and_bot_versions_do_not_grant_supervisor_rights(self):
         owner, worker, _, worker_headers, body = self.setup_run()
@@ -325,10 +327,12 @@ class OverrideTests(TaskFixture):
 class CompletionRaceTests(TaskFixture):
     def test_new_run_and_completion_are_serialized_in_the_same_transaction(self):
         owner, worker = self.bot('owner'), self.bot('worker')
+        _, reviewer = self.session(self.bot('reviewer'))
         self.backend.probe = Probe()
         self.backend.probe.hold_status = 'queued'
         for turn in range(40):
             task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
+            self.review(task, reviewer)
             session, _ = self.session(worker)
             barrier = threading.Barrier(2)
             def operation(which):
@@ -350,6 +354,7 @@ class CompletionRaceTests(TaskFixture):
         # Force each ordering as well, independent of the OS scheduler.
         for first in ('run', 'done'):
             task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
+            self.review(task, reviewer)
             session, _ = self.session(worker)
             if first == 'run':
                 self.make_run(task, session)
