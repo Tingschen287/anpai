@@ -297,15 +297,81 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         self.turns.append(turn)
         return cli, session, turn
 
+    def test_a19_resumed_session_without_baseline_reports_unknown_usage(self):
+        session = Session('resumed', self.tmp.name, 'resource', native_id='synthetic-native')
+        turn = self.cli.send(session, 'resumed-1', json.dumps({'usage': {
+            'input_tokens': 180, 'cached_input_tokens': 70, 'output_tokens': 25}}), **self.lease())
+        self.turns.append(turn)
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (None, None))
+        turn = self.cli.send(session, 'resumed-2', json.dumps({'usage': {
+            'input_tokens': 200, 'cached_input_tokens': 75, 'output_tokens': 30}}), **self.lease())
+        self.turns.append(turn)
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (15, 5))
+
+    def test_a19_missing_round_invalidates_session_usage_baseline(self):
+        requests = [dict(input_tokens=10, cached_input_tokens=0, output_tokens=3), None,
+                    dict(input_tokens=40, cached_input_tokens=0, output_tokens=10),
+                    dict(input_tokens=50, cached_input_tokens=0, output_tokens=12)]
+        reported = []
+        for raw in requests:
+            events, _ = self.output(self.send(usage=raw))
+            usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+            reported.append((usage['input_tokens'], usage['output_tokens']))
+        self.assertEqual(reported, [(10, 3), (None, None), (None, None), (10, 2)])
+
+    def test_a19_partial_missing_usage_invalidates_only_that_dimension(self):
+        for missing in ('input', 'output'):
+            with self.subTest(missing=missing):
+                cli, session, first = self._once('partial-' + missing,
+                    usage=dict(input_tokens=10, cached_input_tokens=0, output_tokens=3))
+                self.output(first)
+                partial = {'output_tokens': 5} if missing == 'input' else {
+                    'input_tokens': 20, 'cached_input_tokens': 0}
+                counts = []
+                for index, raw in enumerate((partial, dict(input_tokens=40, cached_input_tokens=0, output_tokens=10),
+                                             dict(input_tokens=50, cached_input_tokens=0, output_tokens=12))):
+                    turn = cli.send(session, f'{missing}-{index}', json.dumps({'usage': raw}), **self.lease())
+                    self.turns.append(turn)
+                    events, _ = self.output(turn)
+                    usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+                    counts.append((usage['input_tokens'], usage['output_tokens']))
+                expected = ([(None, 2), (None, 5), (10, 2)] if missing == 'input'
+                            else [(10, None), (20, None), (10, 2)])
+                self.assertEqual(counts, expected)
+
+    def test_a19_missing_terminal_receipt_invalidates_baseline(self):
+        self.output(self.send(usage=dict(input_tokens=10, cached_input_tokens=0, output_tokens=3)))
+        turn = self.send(mode='missing_result')
+        self.output(turn)
+        self.assertEqual(turn.state, 'unknown')
+        self.assertEqual(self.cli._usage[self.session.native_id], (None, None))
+        self.assertEqual(self.cli._delta(self.session.native_id, (40, 10)), (None, None))
+
+    def test_a19_total_only_usage_does_not_guess_input_and_output(self):
+        _, _, turn = self._once('total-only', usage={'total_tokens': 15})
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (None, None))
+
+    def test_a19_missing_cache_usage_does_not_guess_uncached_input(self):
+        _, _, turn = self._once('missing-cache', usage={'input_tokens': 15, 'output_tokens': 4})
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (None, 4))
+
     def test_11_bare_total_missing_usage_and_cumulative_delta(self):
         _, _, bare = self._once("bare", usage={"total_tokens": 15})
         events, _ = self.output(bare)
         usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
-        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (15, 0))
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (None, None))
         _, _, integer = self._once("integer", usage=21)
         events, _ = self.output(integer)
         usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
-        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (21, 0))
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (None, None))
         _, _, missing = self._once("missing", usage=None)
         events, _ = self.output(missing)
         usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")

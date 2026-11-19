@@ -9,6 +9,7 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, Connector, dispatching, ledger, sessions as session_backend
 from core.backend.events import rows
+from core.connectors.service import ClaudeCode
 from core.store import StoreError
 from test_backend import Proofs
 from test_tasks import TaskFixture
@@ -132,6 +133,253 @@ class DispatchingTests(TaskFixture):
 
     def test_recovery_settles_run_when_usage_is_not_integer(self):
         self.assert_invalid_usage_does_not_block_recovery([{'input_tokens': 2.5, 'output_tokens': 7}])
+
+    def test_a19_reported_actual_model_is_recorded_on_run(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        self.worker.send = lambda turn, text: turn.finish('succeeded', {'model': 'actual-model'})
+        run = self.make_run(self.task(owner), session)
+        self.assertEqual(self.wait_for_runs(1)[0]['model'], 'actual-model')
+        self.assertEqual(self.store.get_run(run['id'])['model'], 'actual-model')
+
+    def test_a19_late_usage_does_not_change_recovery_settlement(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        for run_id, initial in (('with-usage', True), ('late-only', False)):
+            session, _ = self.session(worker)
+            task = self.task(owner, change=False)
+            self.store.create_run(run_id, self.run_input(task, session), status='running',
+                                  workspace=self.directory.parent / 'workspace')
+            self.store.create_turn(run_id, session['id'])
+            if initial:
+                self.store.append_turn_event(run_id, 'usage', {'input_tokens': 3, 'output_tokens': 2})
+            self.store.transition_turn(run_id, 'succeeded')
+            self.assertTrue(self.store.append_turn_event(run_id, 'usage',
+                {'input_tokens': 13, 'output_tokens': 12})['late'])
+        self.backend.close()
+        self.store.close()
+        self.open_backend()
+        self.backend.start()
+        for run_id, expected in (('with-usage', (3, 2)), ('late-only', (None, None))):
+            run = self.store.get_run(run_id)
+            self.assertEqual((run['status'], run['tokens_in'], run['tokens_out']), ('done', *expected))
+
+    def test_a25_oversized_combined_artifacts_preserve_success_and_readable_handoff(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        studio = self.directory.parent / 'workspace' / 'test'
+        def send(turn, text):
+            for number in range(5):
+                (studio / f'artifact-{number}.txt').write_text('x' * 900000, encoding='utf-8')
+            turn.output('已完成\n')
+            turn.finish('succeeded')
+        self.worker.send = send
+        run = self.make_run(self.task(owner), session)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'done')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+        handoffs = [item for item in self.store.list_messages(session['id'])['items'] if item['kind'] == 'handoff']
+        self.assertEqual(len(handoffs), 1)
+        ref = handoffs[0]['body_ref']
+        if isinstance(ref, str):
+            ref = json.loads(ref)
+        status, content = self.call('get_v1_content_sha256', sha256=ref['sha256'])
+        self.assertEqual(status, 200)
+        self.assertIn('正文过大未保存', content['text'])
+        self.assertLess(len(content['text'].encode('utf-8')), 1024)
+        events = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertEqual(json.loads(events[-1]['payload'])['code'], 'HANDOFF_TOO_LARGE')
+        self.assertTrue(all((studio / f'artifact-{n}.txt').exists() for n in range(5)))
+
+    def test_a07_large_usage_settles_from_persisted_turn(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        held[0].event('usage', {'input_tokens': 2 ** 63, 'output_tokens': 3})
+        held[0].output('交回完成\n')
+        held[0].finish('succeeded')
+        settled = self.wait_for_runs(1)[0]
+        self.assertEqual((settled['status'], settled['tokens_in'], settled['tokens_out']), ('done', None, 3))
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+        self.assertTrue(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def test_a07_handoff_write_error_settles_run_unknown(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        events = [{'type': 'session.output', 'data': {'chunk': '交回完成\n'}},
+                  {'type': 'session.turn_event', 'data': {'kind': 'done', 'payload': {}}}]
+        handle = SimpleNamespace(read=lambda: iter(events), wait=lambda: 'succeeded',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=None, exited_before_cleanup=True,
+            stopped=True, cancel_processes=None, cancel_groups=None, cancel_snapshot=None, cleanup_error=None)
+        save = session_backend.save_text
+        calls = []
+        def fail_first(*args, **kwargs):
+            calls.append(True)
+            if len(calls) == 1:
+                raise OSError('synthetic handoff write failure')
+            return save(*args, **kwargs)
+        with patch('core.backend.sessions.save_text', side_effect=fail_first):
+            ClaudeCode._pump(held[0], handle)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertEqual(json.loads(errors[-1]['payload'])['code'], 'HANDOFF_WRITE_FAILED')
+        self.assertTrue(rows(self.store, 'SELECT turn_id FROM turn_stop_evidence WHERE turn_id=?', run['id']))
+        self.assertFalse(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def test_a07_interrupted_handoff_write_error_keeps_stop_evidence(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        held[0].output('打断前的输出\n')
+        self.store.transition_turn(run['id'], 'cancel_pending')
+        events = [{'type': 'session.turn_event', 'data': {'kind': 'error', 'payload': {'receipt': 'confirmed'}}}]
+        handle = SimpleNamespace(read=lambda: iter(events), wait=lambda: 'interrupted',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=1, exited_before_cleanup=True,
+            stopped=True, stop_kind='cancel_receipt', cancel_processes=None, cancel_groups=None,
+            cancel_snapshot=None, cleanup_error=None)
+        with patch('core.backend.sessions.save_handoff', side_effect=session_backend.HandoffWriteError):
+            ClaudeCode._pump(held[0], handle)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertEqual(json.loads(errors[-1]['payload'])['code'], 'HANDOFF_WRITE_FAILED')
+        evidence = rows(self.store, 'SELECT kind,evidence_ref FROM turn_stop_evidence WHERE turn_id=?', run['id'])
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0]['kind'], 'cancel_receipt')
+        ref = json.loads(evidence[0]['evidence_ref'])
+        recorded = json.loads((self.directory / ref['path']).read_text())
+        self.assertEqual((recorded['receipt'], recorded['returncode'], recorded['process_group_stopped']),
+                         ('confirmed', 0, True))
+        self.assertFalse(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def assert_a07_all_content_writes_fail(self, interrupted):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        held[0].output('交回正文\n')
+        if interrupted:
+            self.store.transition_turn(run['id'], 'cancel_pending')
+        events = [{'type': 'session.turn_event', 'data': {'kind': 'error' if interrupted else 'done',
+                                                          'payload': {'receipt': 'confirmed'}}}]
+        handle = SimpleNamespace(read=lambda: iter(events), wait=lambda: 'interrupted' if interrupted else 'succeeded',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=1 if interrupted else None,
+            exited_before_cleanup=True, stopped=True, stop_kind='cancel_receipt', cancel_processes=None,
+            cancel_groups=None, cancel_snapshot=None, cleanup_error=None)
+        with patch('core.backend.sessions.save_text', side_effect=OSError('synthetic content write failure')) as save:
+            ClaudeCode._pump(held[0], handle)
+        self.assertEqual(save.call_count, 1 if interrupted else 2)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        error = json.loads(errors[-1]['payload'])
+        self.assertEqual(error['code'], 'STOP_EVIDENCE_WRITE_FAILED')
+        self.assertIn('停稳证据', error['reason'])
+        self.assertIn('未保存', error['reason'])
+        self.assertFalse(rows(self.store, 'SELECT turn_id FROM turn_stop_evidence WHERE turn_id=?', run['id']))
+        self.assertFalse(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def test_a07_all_content_writes_fail_settles_run_unknown(self):
+        self.assert_a07_all_content_writes_fail(interrupted=False)
+
+    def test_a07_interrupted_all_content_writes_fail_settles_run_unknown(self):
+        self.assert_a07_all_content_writes_fail(interrupted=True)
+
+    def test_a07_interrupted_evidence_fails_after_handoff_failure(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        held[0].output('打断前的输出\n')
+        self.store.transition_turn(run['id'], 'cancel_pending')
+        handle = SimpleNamespace(read=lambda: iter([]), wait=lambda: 'interrupted',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=1, exited_before_cleanup=True,
+            stopped=True, stop_kind='cancel_receipt', cancel_processes=None, cancel_groups=None,
+            cancel_snapshot=None, cleanup_error=None)
+        save = session_backend.save_text
+        calls = []
+        def fail_after_first(*args, **kwargs):
+            calls.append(True)
+            if len(calls) > 1:
+                raise OSError('synthetic content write failure')
+            return save(*args, **kwargs)
+        with patch('core.backend.sessions.save_text', side_effect=fail_after_first):
+            ClaudeCode._pump(held[0], handle)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        error = json.loads(errors[-1]['payload'])
+        self.assertEqual(error['code'], 'STOP_EVIDENCE_WRITE_FAILED')
+        self.assertIn('停稳证据均未保存', error['reason'])
+        self.assertFalse(rows(self.store, 'SELECT turn_id FROM turn_stop_evidence WHERE turn_id=?', run['id']))
+
+    def test_a07_unrelated_fallback_oserror_is_not_suppressed(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        self.make_run(self.task(owner), session)
+        held[0].output('交回正文\n')
+        handle = SimpleNamespace(read=lambda: iter([]), wait=lambda: 'succeeded',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=None, exited_before_cleanup=True,
+            stopped=True, cancel_processes=None, cancel_groups=None, cancel_snapshot=None, cleanup_error=None)
+        finish = held[0].finish
+        calls = []
+        def fail_fallback(*args, **kwargs):
+            calls.append(True)
+            if len(calls) > 1:
+                raise OSError('unrelated fallback failure')
+            return finish(*args, **kwargs)
+        with patch.object(held[0], 'finish', side_effect=fail_fallback), \
+             patch('core.backend.sessions.save_text', side_effect=OSError('synthetic handoff failure')):
+            with self.assertRaisesRegex(OSError, 'unrelated fallback failure'):
+                ClaudeCode._pump(held[0], handle)
+
+    def test_a07_unrelated_oserror_is_not_misreported_as_handoff_write_failure(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        events = [{'type': 'session.output', 'data': {'chunk': '正常交回\n'}},
+                  {'type': 'session.turn_event', 'data': {'kind': 'done', 'payload': {}}}]
+        handle = SimpleNamespace(read=lambda: iter(events), wait=lambda: 'succeeded',
+            process=SimpleNamespace(pid=123, returncode=0), cancel_at=None, exited_before_cleanup=True,
+            stopped=False, cancel_processes=None, cancel_groups=None, cancel_snapshot=None, cleanup_error=None)
+        with patch.object(self.backend.m3, 'turn_finished', side_effect=OSError('synthetic notification failure')):
+            with self.assertRaises(OSError):
+                ClaudeCode._pump(held[0], handle)
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'done')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+        errors = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
+        self.assertFalse(any(json.loads(e['payload']).get('code') == 'HANDOFF_WRITE_FAILED' for e in errors))
+        self.assertTrue(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def test_a07_settlement_exception_marks_run_unknown(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        transition = self.store.transition_run
+        def fail_once(run_id, status, **kwargs):
+            if status == 'done':
+                raise RuntimeError('synthetic settlement failure')
+            return transition(run_id, status, **kwargs)
+        with patch.object(self.store, 'transition_run', side_effect=fail_once):
+            held[0].output('交回完成\n')
+            held[0].finish('succeeded')
+            self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
 
     def test_verified_resume_settles_unknown_run_but_missing_proof_keeps_guard(self):
         self.store.register_principal('owner', 'human', 'mac_signed')

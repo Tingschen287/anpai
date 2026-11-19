@@ -10,9 +10,11 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, ledger
 from core.backend.events import rows
+from core.identity import ProofAuthority
 from core.store import StoreError
 from core.testing import Probe
 from test_dispatching import Worker
+from test_backend import Proofs
 from test_tasks import TaskFixture
 
 
@@ -298,6 +300,150 @@ class OverrideTests(TaskFixture):
         self.assertNotEqual(run['session_id'], session['id'])
         self.assertEqual(run['dispatch_context']['effort_reason'], '复杂 api_key=[REDACTED]')
         self.assertNotIn('effort-secret', '\n'.join(self.store._conn.iterdump()))
+
+    def test_a18_resume_rejects_effort_override_mismatched_to_version(self):
+        _, _, _, _, body = self.setup_run(reasoning=True)
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        run = self.call('post_runs', {**body, 'effort': 'high', 'effort_reason': '需要推理'})[1]
+        self.wait_done(run)
+        self.store.transition_session(run['session_id'], 'ended')
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=run['session_id'])[1]
+        with self.assertRaises(APIError) as rejected:
+            self.call('post_session_resume', {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                'confirm': True, 'proof': 'p' * 32}, id=run['session_id'])
+        self.assertEqual(rejected.exception.code, 'CONFLICT')
+        self.assertIn('配置', rejected.exception.message)
+
+    def test_a18_resume_uses_requested_model_not_reported_actual_model(self):
+        _, _, session, _, body = self.setup_run()
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        self.worker.send = lambda turn, text: turn.finish('succeeded', {'model': 'actual-model'})
+        run = self.call('post_runs', body)[1]
+        self.wait_done(run)
+        self.assertEqual(self.store.get_run(run['id'])['model'], 'actual-model')
+        self.store.transition_session(session['id'], 'ended')
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+        loaded = []
+        self.worker.resume = lambda old, new, executor: loaded.append(executor)
+        resumed = self.call('post_session_resume', {'lease_id': lease['lease_id'],
+            'generation': lease['generation'], 'confirm': True, 'proof': 'p' * 32}, id=session['id'])[1]
+        self.assertEqual((resumed['bot_version'], loaded[0]['model'], loaded[0]['effort']), (1, 'm1', 'low'))
+
+    def test_a18_mismatch_rejection_commits_confirmed_unknown_run_settlement(self):
+        owner, worker, _, _, initial = self.setup_run(reasoning=True)
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        for action in ('cancel', 'redispatch'):
+            with self.subTest(action=action):
+                task = self.store.get_task(initial['task_id']) if action == 'cancel' else self.task(owner)
+                run = self.call('post_runs', {**initial, 'task_id': task['id'],
+                    'effort': 'high', 'effort_reason': '需要推理'})[1]
+                held[-1].finish('unknown', {'code': 'LOST_RESULT'})
+                deadline = time.monotonic() + 5
+                while self.store.get_run(run['id'])['status'] != 'unknown' and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+                self.assertTrue(held[-1].stopped('execution_stopped', {'process': 'exited'}))
+                sid = run['session_id']
+                lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)[1]
+                request = {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                           'confirm': True, 'proof': 'p' * 32}
+                for _ in range(2):
+                    with self.assertRaises(APIError) as rejected:
+                        self.call('post_session_resume', request, id=sid, key='retry-mismatch')
+                    self.assertEqual((rejected.exception.status, rejected.exception.code), (409, 'CONFLICT'))
+                    self.assertIn('配置', rejected.exception.message)
+                    self.assertEqual(self.store.get_run(run['id'])['status'], 'failed')
+                self.assertEqual(len(rows(self.store, 'SELECT turn_id FROM turn_unknown_resolutions WHERE turn_id=?',
+                                          run['id'])), 1)
+                self.call('post_session_lease_release', {k: lease[k] for k in ('lease_id', 'generation')}, id=sid)
+                if action == 'redispatch':
+                    new_session, _ = self.session(worker)
+                    replacement = self.make_run(task, new_session)
+                    held[-1].finish('succeeded')
+                    self.wait_done(replacement)
+                self.assertEqual(self.patch_task(task, {'state': 'dropped'})['state'], 'dropped')
+
+    def test_a18_mismatch_with_terminal_run_does_not_consume_resume_proof(self):
+        _, _, _, _, body = self.setup_run(reasoning=True)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_owner('local')
+        authority = self.backend.proofs = ProofAuthority(self.store, 'local', b'x' * 32)
+        run = self.call('post_runs', {**body, 'effort': 'high', 'effort_reason': '需要推理'})[1]
+        self.wait_done(run)
+        sid = run['session_id']
+        self.store.transition_session(sid, 'ended')
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)[1]
+        proof = authority.issue_resume(b'fixture-peer', uuid.uuid4().hex, sid,
+                                       lease['lease_id'], lease['generation'])['proof']
+        request = {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                   'confirm': True, 'proof': proof}
+        before = len(rows(self.store, 'SELECT key FROM idempotency'))
+        for _ in range(2):
+            with self.assertRaises(APIError) as rejected:
+                self.call('post_session_resume', request, id=sid, key='terminal-mismatch')
+            self.assertEqual((rejected.exception.status, rejected.exception.code), (409, 'CONFLICT'))
+            self.assertIn('配置', rejected.exception.message)
+            self.assertEqual(len(rows(self.store, 'SELECT key FROM idempotency')), before)
+            self.assertEqual(self.store.get_run(run['id'])['status'], 'done')
+        with patch.object(self.store, 'require_resume_executor'):
+            status, resumed = self.call('post_session_resume', request, id=sid, key='terminal-mismatch')
+        self.assertEqual(status, 201)
+        self.assertNotEqual(resumed['id'], sid)
+        self.error('HUMAN_PROOF_REQUIRED', 'post_session_resume', request, id=sid)
+
+    def test_a18_mismatch_rolls_back_unknown_turn_if_run_already_terminal(self):
+        _, _, _, _, body = self.setup_run(reasoning=True)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_owner('local')
+        authority = self.backend.proofs = ProofAuthority(self.store, 'local', b'x' * 32)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.call('post_runs', {**body, 'effort': 'high', 'effort_reason': '需要推理'})[1]
+        held[0].finish('unknown', {'code': 'LOST_RESULT'})
+        deadline = time.monotonic() + 5
+        while self.store.get_run(run['id'])['status'] != 'unknown' and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'unknown')
+        self.assertTrue(held[0].stopped('execution_stopped', {'process': 'exited'}))
+        self.store.transition_run(run['id'], 'failed')
+        sid = run['session_id']
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)[1]
+        proof = authority.issue_resume(b'fixture-peer', uuid.uuid4().hex, sid,
+                                       lease['lease_id'], lease['generation'])['proof']
+        request = {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                   'confirm': True, 'proof': proof}
+        before = len(rows(self.store, 'SELECT key FROM idempotency'))
+        self.assertEqual(self.error('CONFLICT', 'post_session_resume', request, id=sid), 409)
+        self.assertEqual(len(rows(self.store, 'SELECT key FROM idempotency')), before)
+        self.assertEqual(rows(self.store, 'SELECT turn_id FROM turn_unknown_resolutions WHERE turn_id=?', run['id']), [])
+        with patch.object(self.store, 'require_resume_executor'):
+            self.assertEqual(self.call('post_session_resume', request, id=sid)[0], 201)
+        self.assertEqual(len(rows(self.store, 'SELECT turn_id FROM turn_unknown_resolutions WHERE turn_id=?',
+                                  run['id'])), 1)
+
+    def test_a18_old_version_resume_loads_original_executor(self):
+        _, worker, session, _, _ = self.setup_run()
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        self.store.transition_session(session['id'], 'ended')
+        changed = {k: v for k, v in worker.items() if k not in ('id', 'version')}
+        changed['executors'] = [{'cli': 'fake', 'model': 'new-model', 'effort': 'high'}]
+        self.call('put_bots_id', changed, id=worker['id'], headers={'If-Match': '"1"'})
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+        seen = []
+        self.worker.resume = lambda old, new, executor: seen.append(executor)
+        resumed = self.call('post_session_resume', {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+            'confirm': True, 'proof': 'p' * 32}, id=session['id'])[1]
+        self.assertEqual((resumed['bot_version'], seen[0]['model'], seen[0]['effort']), (1, 'm1', 'low'))
 
     def test_a10_expired_window_effort_races_late_renewal(self):
         owner, _, session, _, body = self.setup_run(reasoning=True)

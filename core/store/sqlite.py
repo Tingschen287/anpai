@@ -1172,6 +1172,18 @@ class Store:
                     return _DEFAULT_SUPERVISOR_V1
         return {}
 
+    def require_resume_executor(self, session, executor):
+        # The creation event freezes the request; runs.model may later be the actual model.
+        with self._lock:
+            mismatch = self._conn.execute(
+                "SELECT 1 FROM runs r WHERE r.session_id=? AND NOT EXISTS "
+                "(SELECT 1 FROM lifecycle_events e WHERE e.kind='run.created' "
+                "AND json_extract(e.data,'$.id')=r.id AND json_extract(e.data,'$.model')=? "
+                "AND json_extract(e.data,'$.effort')=?) LIMIT 1",
+                (session['id'], executor['model'], executor['effort'])).fetchone()
+        if mismatch:
+            raise StoreError('CONFLICT', '会话实际使用的配置与账面版本不一致，请新建会话')
+
     def require_task_supervisor(self, task, principal):
         if principal == "local":
             return
@@ -1214,14 +1226,20 @@ class Store:
             bump = state != "done" or evidence != old["evidence"]
             # Dispatch uses ordinary work sessions. Claude's enforced tool policy
             # is only used for external event turns, which cannot execute a Run.
-            if state == "done" and old["state"] != "done" and not old["change"]:
+            if state == "done" and old["state"] != "done":
                 review = self._conn.execute(
-                    "SELECT verdict,run_watermark FROM reviews WHERE task_id=? AND revision=? "
+                    "SELECT verdict,run_watermark,notes_ref FROM reviews WHERE task_id=? AND revision=? "
                     "ORDER BY rowid DESC LIMIT 1", (task_id, old["revision"] + int(bump))).fetchone()
-                watermark = self._conn.execute(
-                    "SELECT COALESCE(max(rowid),0) FROM runs WHERE task_id=?", (task_id,)).fetchone()[0]
-                if not review or review["verdict"] != "pass" or review["run_watermark"] != watermark:
-                    raise StoreError("REVIEW_REQUIRED", "这件活没有按只读策略执行，完成前需要独立验收")
+                if not old["change"]:
+                    watermark = self._conn.execute(
+                        "SELECT COALESCE(max(rowid),0) FROM runs WHERE task_id=?", (task_id,)).fetchone()[0]
+                    if not review or review["verdict"] != "pass" or review["run_watermark"] != watermark:
+                        raise StoreError("REVIEW_REQUIRED", "这件活没有按只读策略执行，完成前需要独立验收")
+                if review and review["verdict"] == "pass":
+                    try:
+                        self._check_review_content([json.loads(review["notes_ref"]), *evidence])
+                    except StoreError:
+                        raise StoreError("REVIEW_REQUIRED", "验收说明或产物不存在或已损坏，请重新验收") from None
             self._conn.execute("UPDATE tasks SET state=?,evidence=?,revision=? WHERE id=?",
                                (state, _json(evidence), old["revision"] + int(bump), task_id))
             task = self.get_task(task_id)
@@ -1344,7 +1362,17 @@ class Store:
                 return None
             return str(payload.get("code") or payload.get("reason") or "").upper() or None
 
-    def transition_run(self, run_id, status, *, tokens_in=_UNSET, tokens_out=_UNSET, out_dir=None, verdict=None):
+    def reported_run_model(self, run_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT json_extract(payload,'$.model') AS model FROM turn_events "
+                "WHERE turn_id=? AND late=0 AND kind IN ('done','error') "
+                "AND json_type(payload,'$.model')='text' AND length(json_extract(payload,'$.model'))>0 "
+                "ORDER BY seq DESC LIMIT 1", (run_id,)).fetchone()
+        return row['model'] if row else None
+
+    def transition_run(self, run_id, status, *, tokens_in=_UNSET, tokens_out=_UNSET, out_dir=None, verdict=None,
+                       model=None):
         """Record a verified execution transition. Unknown is never automatically retried."""
         with self._write():
             old = self.get_run(run_id)
@@ -1352,10 +1380,12 @@ class Store:
                     tokens_in is _UNSET or tokens_in == old["tokens_in"],
                     tokens_out is _UNSET or tokens_out == old["tokens_out"],
                     out_dir is None or out_dir == old["out_dir"],
-                    verdict is None or verdict == old["verdict"])):
+                    verdict is None or verdict == old["verdict"],
+                    model is None or model == old["model"])):
                 return old
-            self._conn.execute("UPDATE runs SET status=?,tokens_in=?,tokens_out=?,out_dir=?,verdict=? WHERE id=?",
-                               (status, old["tokens_in"] if tokens_in is _UNSET else tokens_in,
+            self._conn.execute("UPDATE runs SET status=?,model=?,tokens_in=?,tokens_out=?,out_dir=?,verdict=? WHERE id=?",
+                               (status, model if model is not None else old["model"],
+                                old["tokens_in"] if tokens_in is _UNSET else tokens_in,
                                 old["tokens_out"] if tokens_out is _UNSET else tokens_out,
                                 out_dir if out_dir is not None else old["out_dir"],
                                 verdict if verdict is not None else old["verdict"], run_id))
@@ -1377,6 +1407,19 @@ class Store:
         result["notes_ref"] = json.loads(result["notes_ref"])
         return result
 
+    def _check_review_content(self, refs):
+        # Validate exactly what the content reader can open, within this transaction.
+        from core.intake.content import ContentFiles
+        for ref in refs:
+            try:
+                self._check_content_ref(ref)
+                directory = self.path.parent / 'content' / ref['sha256'][:2]
+                if not directory.is_dir():
+                    raise StoreError('CONFLICT')
+                ContentFiles(self.path.parent).read(ref)
+            except (StoreError, OSError, TypeError, KeyError):
+                raise StoreError('CONFLICT', '验收说明或产物不存在、已损坏或无法读取') from None
+
     def create_review(self, review_id, data, reviewer_bot):
         with self._write():
             task = self.get_task(data["task_id"])
@@ -1387,6 +1430,7 @@ class Store:
             self._conn.execute("INSERT INTO reviews VALUES(?,?,?,?,?,?,?)",
                                (review_id, data["task_id"], data["revision"], reviewer_bot,
                                 data["verdict"], _json(data["notes_ref"]), watermark))
+            self._check_review_content([data["notes_ref"], *task["evidence"]])
             review = self.get_review(review_id)
             # The frozen stream schema has no review event; this invalidates task views.
             self.append_stream_event("task.updated", task)

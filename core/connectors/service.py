@@ -14,7 +14,7 @@ from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
-from core.backend.sessions import InterruptNotDispatched, record_process, session_view
+from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, session_view
 
 from ._environment import child_environment
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
@@ -266,9 +266,28 @@ class ClaudeCode(Connector):
                     'cleanup_error': handle.cleanup_error}
         if bind_native and process is None and handle.stopped:
             evidence['started'] = False
-        if (state == 'interrupted' and handle.stopped and
-                turn.stopped(handle.stop_kind, {**final, **evidence})):
+        attempting_stop = state == 'interrupted' and handle.stopped
+        try:
+            if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
+                return
+            attempting_stop = False
+            turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
+        except OSError as exc:
+            evidence_failed = not isinstance(exc, HandoffWriteError)
+            if evidence_failed and not attempting_stop:
+                raise
+            with turn.lock, atomic(turn.backend.store):
+                turn.message = None  # Do not retry the failed handoff write while settling.
+                reason = '交回正文和停稳证据均未保存，请人工确认' if evidence_failed else '交回正文写入失败，请人工确认'
+                turn.finish('unknown', {'code': 'STOP_EVIDENCE_WRITE_FAILED' if evidence_failed else 'HANDOFF_WRITE_FAILED',
+                                        'reason': reason})
+                if handle.stopped and not evidence_failed:
+                    kind = handle.stop_kind if state == 'interrupted' else 'execution_stopped'
+                    try:
+                        turn.stopped(kind, {**final, **evidence} if state == 'interrupted' else evidence)
+                    except OSError:
+                        turn._event('error', {'code': 'STOP_EVIDENCE_WRITE_FAILED',
+                                              'reason': '交回正文和停稳证据均未保存，请人工确认'})
             return
-        turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
         if handle.stopped:  # the process group is gone: the turn can be resolved by the owner
             turn.stopped('execution_stopped', evidence)

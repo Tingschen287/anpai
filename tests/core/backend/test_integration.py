@@ -151,7 +151,8 @@ class IntegrationTests(unittest.TestCase):
         usage = [(payload['input_tokens'], payload['output_tokens']) for event, payload in zip(events, payloads)
                  if event['kind'] == 'usage']
         self.assertEqual(usage, [(7, 3), (11, 5)])
-        self.assertEqual(_usage(self.store, turn_id), (11, 5))
+        self.assertEqual([bool(e['late']) for e in events if e['kind'] == 'usage'], [False, interrupted])
+        self.assertEqual(_usage(self.store, turn_id), (7, 3) if interrupted else (11, 5))
         evidence = rows(self.store, 'SELECT kind FROM turn_stop_evidence WHERE turn_id=?', turn_id)
         self.assertEqual(evidence, [{'kind': 'cancel_receipt'}] if interrupted else [])
         self.assertEqual(kinds.count('done'), 0 if interrupted else 1)

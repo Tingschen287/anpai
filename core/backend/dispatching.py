@@ -1,5 +1,6 @@
 """Durable task dispatch: select, start one turn, deliver, and account for its result."""
 import json
+import logging
 import os
 import stat
 import threading
@@ -22,6 +23,7 @@ from .tasks import active, header, identity, once
 
 INTERNAL = '@anpai-dispatch'
 TERMINAL = {'succeeded': 'done', 'failed': 'failed', 'interrupted': 'failed', 'unknown': 'unknown'}
+_LOG = logging.getLogger(__name__)
 QUOTA = {'QUOTA', 'QUOTA_EXHAUSTED', 'RATE_LIMIT', 'RATE_LIMITED', 'OVERLOADED', 'NETWORK', 'STUCK'}
 EFFORTS = dict(zip(('low', 'medium', 'high', 'xhigh', 'max'), ('低', '中', '高', '更高', '最高')))
 REASONS = ('override_reason', 'effort_reason')
@@ -352,7 +354,14 @@ def _activate(backend, pending):
         try:
             _watch(backend, run_id, pending['lease'], pending['acquired'])
         except Exception:
-            return
+            _LOG.error('Run %s settlement failed; marking it unknown', run_id)
+            try:
+                with atomic(backend.store):
+                    if backend.store.get_run(run_id)['status'] in ('queued', 'running'):
+                        backend.store.transition_run(run_id, 'unknown', tokens_in=None, tokens_out=None)
+                    _release(backend, run_id, pending['lease'], pending['acquired'])
+            except Exception:
+                _LOG.error('Run %s could not be marked unknown', run_id)
 
     threading.Thread(target=watch, name='anpai-run-' + run_id[:8], daemon=True).start()
     dispatch(backend, pending['turn'], 'send', pending['text'])
@@ -361,15 +370,21 @@ def _activate(backend, pending):
 def _usage(store, run_id):
     counter = UsageCounter()
     missing = set()
-    events = rows(store, "SELECT seq,payload FROM turn_events WHERE turn_id=? AND kind='usage' ORDER BY seq", run_id)
-    for event in events:
-        payload = json.loads(event['payload'])
-        counter.update(str(event['seq']), payload)
-        for name in ('input_tokens', 'output_tokens'):
-            if payload.get(name) is None:
-                missing.add(name)
-    return (None if 'input_tokens' in missing else counter.value.input_tokens,
-            None if 'output_tokens' in missing else counter.value.output_tokens)
+    events = rows(store, "SELECT seq,payload FROM turn_events WHERE turn_id=? AND kind='usage' AND late=0 ORDER BY seq", run_id)
+    try:
+        for event in events:
+            payload = json.loads(event['payload'])
+            counter.update(str(event['seq']), payload)
+            for name in ('input_tokens', 'output_tokens'):
+                if payload.get(name) is None:
+                    missing.add(name)
+    except (ValueError, TypeError, AttributeError):
+        _LOG.warning('Run %s has invalid usage; recording unknown', run_id)
+        return None, None
+    def bounded(name, value):
+        return value if name not in missing and value is not None and value <= 2**63 - 1 else None
+    return (bounded('input_tokens', counter.value.input_tokens),
+            bounded('output_tokens', counter.value.output_tokens))
 
 
 def _quota_failure(store, run_id):
@@ -411,7 +426,8 @@ def _watch(backend, run_id, handle, acquired):
             if run['status'] in ('queued', 'running'):
                 tokens_in, tokens_out = _usage(backend.store, run_id)
                 backend.store.transition_run(run_id, TERMINAL[turn['state']],
-                                             tokens_in=tokens_in, tokens_out=tokens_out)
+                                             tokens_in=tokens_in, tokens_out=tokens_out,
+                                             model=backend.store.reported_run_model(run_id))
             _release(backend, run_id, handle, acquired)
         if backend.probe is not None:
             backend.probe.reached('run_finished')

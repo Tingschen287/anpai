@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from core.api.events import APIError
-from core.store import TerminalLeaseUnconfirmed
+from core.store import StoreError, TerminalLeaseUnconfirmed
 
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
@@ -17,6 +17,7 @@ from .redact import redact, split_stream
 from .registry import API, SCHEMAS, caller, listing, page_args, validate
 
 LEASE_SECONDS = 30
+MAX_HANDOFF_BYTES = 4 * 1024 * 1024
 FIELDS = ('mid', 'thread', 'from', 'to', 'kind', 'trust', 'hop', 'body_ref')
 USAGE = ('input_tokens', 'output_tokens', 'context_used', 'context_size')
 CAPABILITIES = {'resume': None, 'stream_json': None, 'interrupt': None, 'json_schema': None,
@@ -34,6 +35,10 @@ INTERRUPT_AUDIT = '@anpai-interrupt'
 
 class ConnectorError(Exception):
     """A connector refuses to start or resume; the request fails with 409."""
+
+
+class HandoffWriteError(OSError):
+    """Writing the turn's handoff body failed."""
 
 
 class InterruptNotDispatched(Exception):
@@ -135,12 +140,14 @@ def now(seconds=0):
     return (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat().replace('+00:00', 'Z')
 
 
-def save_text(backend, text, owner):
+def save_text(backend, text, owner, *, max_bytes=None):
     """Write filtered text to a temp file, fsync, rename into place, fsync the
     directory so the new name survives a crash too, then record the ref."""
     intake = getattr(backend, 'intake', None)
     configured = intake.files.secrets if intake is not None else ()
     data = redact(text, secrets=configured).encode('utf-8')
+    if max_bytes is not None and len(data) > max_bytes:
+        raise ValueError('HANDOFF_TOO_LARGE')
     digest = hashlib.sha256(data).hexdigest()
     rel = f'content/{digest[:2]}/{digest}.txt'
     path = backend.data_dir / rel
@@ -166,6 +173,13 @@ def sync_dir(directory):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def save_handoff(*args, **kwargs):
+    try:
+        return save_text(*args, **kwargs)
+    except OSError as exc:
+        raise HandoffWriteError from exc
 
 
 def load_text(backend, ref):
@@ -365,7 +379,6 @@ class Turn:
 
     def _close(self, state):
         store, sid = self.backend.store, self.session['id']
-        store.transition_turn(self.id, state)
         if self.artifact_callback is not None:
             try:
                 artifacts = self.artifact_callback()
@@ -373,8 +386,19 @@ class Turn:
                 artifacts = ''
             if artifacts:
                 self.reply.append(artifacts)
+        ref = None
         if self.reply and self.message:
-            ref = save_text(self.backend, ''.join(self.reply), self.session['bot_id'])
+            try:
+                ref = save_handoff(self.backend, ''.join(self.reply), self.session['bot_id'],
+                                   max_bytes=MAX_HANDOFF_BYTES)
+            except ValueError as exc:
+                if str(exc) != 'HANDOFF_TOO_LARGE':
+                    raise
+                reason = '交回正文过大未保存（超过 4 MiB）；请检查原始输出与工作目录中的产物'
+                self._event('error', {'code': 'HANDOFF_TOO_LARGE', 'reason': reason})
+                ref = save_handoff(self.backend, reason, self.session['bot_id'])
+        store.transition_turn(self.id, state)
+        if ref:
             store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],
                                        'from': self.session['bot_id'], 'to': self.handoff_to or self.message['from'],
                                        'kind': 'handoff', 'trust': self.trust, 'hop': 0, 'body_ref': ref},
@@ -679,11 +703,13 @@ def resume(backend, params, query, body, headers):
                 not t['resolved'] and not _native_stop_verified(backend, t['id'], old['cli']) for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
         owner = backend.proofs.consume_resume(body['proof'], principal, old_id, *handle)
+        settled = False
         for t in turns:
             if not t['resolved']:
                 store.resolve_unknown_turn(t['id'], owner)
             for run in rows(store, "SELECT id FROM runs WHERE id=? AND status IN ('queued','running','unknown')", t['id']):
                 store.transition_run(run['id'], 'failed')
+                settled = True
         driver = connector(backend, old['cli'])
         reason = connector_unavailable(driver, old['cli'])
         if reason:
@@ -691,10 +717,16 @@ def resume(backend, params, query, body, headers):
         bot = store.get_bot(old['bot_id'])
         definition = store._session_bot_definition(old, bot)
         if not definition:
-            raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
+            raise APIError(409, 'CONFLICT', '找不到会话原版本的配置，请新建会话')
         executor = next((item for item in definition['executors'] if item['cli'] == old['cli']), None)
         if executor is None:
-            raise APIError(409, 'CONFLICT', 'Original bot version has no matching executor')
+            raise APIError(409, 'CONFLICT', '原版本没有对应的执行配置，请新建会话')
+        try:
+            store.require_resume_executor(old, executor)
+        except StoreError as exc:
+            if not settled:
+                raise APIError(409, exc.code, str(exc)) from None
+            return 409, {'code': exc.code, 'message': str(exc)}
         sid = uuid.uuid4().hex
         try:
             driver.resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
@@ -705,7 +737,10 @@ def resume(backend, params, query, body, headers):
         issue_identity(backend, sid, bot, locked_definition=definition)
         store.link_session_resource(sid, resource)
         return 201, set_state(store, sid, 'idle')
-    return backend.once('post_session_resume', params, headers, body, run)[:2]
+    status, result, _ = backend.once('post_session_resume', params, headers, body, run)
+    if status == 409:
+        raise APIError(status, result['code'], result['message'])
+    return status, result
 
 
 def lease_view(store, sid, handle=(None, None), principal=None):
@@ -793,7 +828,8 @@ def startup(backend):
                 tokens_in, tokens_out = _usage(store, run['id'])
             except ValueError:
                 tokens_in, tokens_out = None, None
-            store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out)
+            store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out,
+                                 model=store.reported_run_model(run['id']))
         store.recover_interrupted()
         for row in active:
             store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))
