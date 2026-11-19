@@ -133,6 +133,37 @@ class DispatchingTests(TaskFixture):
     def test_recovery_settles_run_when_usage_is_not_integer(self):
         self.assert_invalid_usage_does_not_block_recovery([{'input_tokens': 2.5, 'output_tokens': 7}])
 
+    def test_a07_large_usage_settles_from_persisted_turn(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        held[0].event('usage', {'input_tokens': 2 ** 63, 'output_tokens': 3})
+        held[0].output('交回完成\n')
+        held[0].finish('succeeded')
+        settled = self.wait_for_runs(1)[0]
+        self.assertEqual((settled['status'], settled['tokens_in'], settled['tokens_out']), ('done', None, 3))
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+        self.assertTrue(any(m['kind'] == 'handoff' for m in self.store.list_messages(session['id'])['items']))
+
+    def test_a07_settlement_exception_marks_run_unknown(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        held = []
+        self.worker.send = lambda turn, text: held.append(turn)
+        run = self.make_run(self.task(owner), session)
+        transition = self.store.transition_run
+        def fail_once(run_id, status, **kwargs):
+            if status == 'done':
+                raise RuntimeError('synthetic settlement failure')
+            return transition(run_id, status, **kwargs)
+        with patch.object(self.store, 'transition_run', side_effect=fail_once):
+            held[0].output('交回完成\n')
+            held[0].finish('succeeded')
+            self.assertEqual(self.wait_for_runs(1)[0]['status'], 'unknown')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+
     def test_verified_resume_settles_unknown_run_but_missing_proof_keeps_guard(self):
         self.store.register_principal('owner', 'human', 'mac_signed')
         self.store.register_owner('owner')
