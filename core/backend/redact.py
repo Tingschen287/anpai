@@ -5,9 +5,20 @@ private-key blocks are replaced whole. Streaming callers hold a tail that
 could still grow: the unfinished line, and any private-key block that has
 not reached its END line.
 """
+import json
 import re
 
-SECRET = re.compile(r'(?i)\b(password|passwd|api[_-]?key|secret|token)(\s*[=:]\s*)[^\s;,&]+'
+_MASK = '[REDACTED]'
+_FIELD_SUFFIXES = r'_(?:api_key|token|secret|password)'
+_FIELD_NAMES = (r'password|passwd|api[_-]?key|secret|token|access[_-]?token|'
+                r'refresh[_-]?token|client[_-]?secret|authorization|private[_-]?key')
+_SECRET_FIELD = re.compile(rf'(?:{_FIELD_NAMES}|.*{_FIELD_SUFFIXES})', re.I | re.S)
+_JSON_STRING = r'(?<!\\)"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"'
+_JSON_QUOTED = re.compile(_JSON_STRING)
+_JSON_NUMBER = r'-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?(?=[\s,}\]]|$)'
+_JSON_FIELD = re.compile(rf'({_JSON_STRING})(\s*:\s*)(?:{_JSON_STRING}|{_JSON_NUMBER})')
+
+SECRET = re.compile(rf'(?i)\b(password|passwd|api[_-]?key|secret|token|\w*{_FIELD_SUFFIXES})(\s*[=:]\s*)[^\s;,&]+'
                     r'|\b(bearer\s+)[\w.~+/-]+=*')
 _SK = re.compile(r'(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{20,}')
 _GHP = re.compile(r'(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{36}(?![A-Za-z0-9])')
@@ -27,9 +38,39 @@ def _mask_labeled(match):
     return prefix + '[REDACTED]'
 
 
-def redact(text):
-    """Mask every complete credential in `text`, including an unclosed private-key block."""
-    text = _PEM_CLOSED.sub('[REDACTED]', text)
+def _mask_json_field(match):
+    if _SECRET_FIELD.fullmatch(json.loads(match[1])):
+        return match[1] + match[2] + json.dumps(_MASK)
+    return match[0]
+
+
+def _mask_json_string(match, secrets):
+    if '\\' not in match[0]:
+        return match[0]
+    decoded = masked = json.loads(match[0])
+    for secret in secrets:
+        masked = masked.replace(secret, _MASK)
+    return json.dumps(masked) if masked != decoded else match[0]
+
+
+def redact(text, *, secrets=()):
+    """Mask complete credentials in text and in JSON-compatible tool output."""
+    if isinstance(text, dict):
+        return {redact(key, secrets=secrets): _MASK if _SECRET_FIELD.fullmatch(key)
+                else redact(value, secrets=secrets) for key, value in text.items()}
+    if isinstance(text, (list, tuple)):
+        return [redact(item, secrets=secrets) for item in text]
+    if not isinstance(text, str):
+        return text
+    text = _JSON_FIELD.sub(_mask_json_field, text)
+    if secrets and '\\' in text:
+        configured = sorted(filter(None, secrets), key=len, reverse=True)
+        text = _JSON_QUOTED.sub(lambda match: _mask_json_string(match, configured), text)
+    spellings = (value for secret in secrets if secret for value in (
+        secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]))
+    for value in sorted(dict.fromkeys(spellings), key=len, reverse=True):
+        text = text.replace(value, _MASK)
+    text = _PEM_CLOSED.sub(_MASK, text)
     text = _PEM_OPEN.sub('[REDACTED]', text)
     text = SECRET.sub(_mask_labeled, text)
     for pattern in _BARE:
@@ -48,8 +89,7 @@ def split_stream(text):
     """Split `text` into (publishable, hold).
 
     The hold is the unfinished line, plus a private-key block whose END banner
-    is not yet inside that publishable prefix. A secret cut between chunks or
-    lines stays out of the prefix.
+    is not yet inside that publishable prefix.
     """
     if not text:
         return '', ''

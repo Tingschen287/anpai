@@ -64,7 +64,7 @@ class ConnectorWiringTests(unittest.TestCase):
         self.assertNotIn('unavailable_reason', items['grok'])
 
     def test_missing_executable_rejects_create_replace_and_dispatch(self):
-        worker_def = {**seed.DEFAULT, 'name': 'worker',
+        worker_def = {**seed.DEFAULT, 'name': 'worker', 'type': 'worker',
                       'executors': [{'cli': 'grok', 'model': 'fixture', 'effort': 'default'}]}
         owner = self.call('post_bots', seed.DEFAULT)
         worker = self.call('post_bots', worker_def)

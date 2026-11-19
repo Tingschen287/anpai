@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from core.api import APIError
 from core.channel import Actor, Channel
 from core.dispatch import PolicyError, UsageCounter, fallback, import_legacy, select
+from core.store.sqlite import SUPERVISOR_TYPES
 
 from .events import atomic, rows
 from .registry import validate
@@ -68,7 +69,7 @@ def _audit_denial(backend, who, body, headers):
     audit = {'code': 'FORBIDDEN', 'task_id': body['task_id'],
              'executor': body['executor'],
              'caller': {key: who.get(key) for key in ('principal', 'bot_id', 'session_id', 'role')} if who else None,
-             'reasons': {key: redact(body[key]) for key in REASONS if key in body}}
+             'reasons': {key: redact(body[key], secrets=backend.intake.files.secrets) for key in REASONS if key in body}}
     backend.store.execute_idempotent(INTERNAL, 'INTERNAL', '/dispatch/denied', uuid.uuid4().hex,
                                      audit, lambda: (403, audit))
 
@@ -158,10 +159,10 @@ def _rules(backend, owner, candidates, executors):
 
 def _candidates(backend, task, requested):
     found = rows(backend.store, 'SELECT id FROM bots ORDER BY rowid')
-    names = [row['id'] for row in found if row['id'] != task['owner_bot']]
+    names = [row['id'] for row in found if row['id'] != task['owner_bot']
+             and backend.store.get_bot(row['id'])['definition'].get('type') not in SUPERVISOR_TYPES]
     if requested != task['owner_bot'] and requested not in names:
-        backend.store.get_bot(requested)
-        names.insert(0, requested)
+        backend.store.require_dispatch_executor(requested)
     executors = {}
     for name in {*names, requested, task['owner_bot']}:
         bot = backend.store.get_bot(name)
@@ -248,6 +249,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
     active(backend, who)
     store = backend.store
     task = store.get_task(body['task_id'])
+    store.require_task_supervisor(task, who['principal'])
     if body['task_revision'] != task['revision'] or task['state'] in ('done', 'dropped'):
         raise APIError(409, 'CONFLICT')
     choice = None
@@ -293,11 +295,14 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
             'session_id': session['id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
     data['dispatch_context'] = {
         'principal': who['principal'], 'bot_id': who['bot_id'],
-        'override_reason': redact(choice.owner_rule_override) if choice and choice.owner_rule_override else None,
-        'effort_reason': redact(choice.effort['reason']) if choice and choice.effort and choice.effort['reason'] else None,
-        'owner_rules': [{**hit, 'owner_quote': redact(hit['owner_quote'])} for hit in choice.override_hits] if choice else []}
+        **redact({
+            'override_reason': choice.owner_rule_override if choice else None,
+            'effort_reason': choice.effort['reason'] if choice and choice.effort else None,
+            'owner_rules': list(choice.override_hits) if choice else [],
+        }, secrets=backend.intake.files.secrets)}
     held = _held_run(backend)
-    run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running')
+    run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
+                           principal=who['principal'])
     if held == 'unknown':
         run = store.transition_run(run_id, 'unknown')
     if held:  # stuck on purpose: no turn, no connector, no successor
@@ -308,12 +313,14 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
     ref = save_text(backend, text, who['principal'])
     message = {'mid': 'dispatch-' + run_id, 'thread': task['id'], 'to': selected,
                'kind': 'dispatch', 'body_ref': ref}
-    actor = Actor.from_bot(store, task['owner_bot'], who['session_id'] if who['bot_id'] == task['owner_bot'] else None)
+    actor = (Actor.from_bot(store, who['bot_id'], who['session_id']) if who['bot_id']
+             else Actor(who['principal'], 'owner'))
     receipt = Channel(store).deliver(message, actor=actor, session_id=session['id'])
     store.create_turn(run_id, session['id'])
     snapshot = _artifact_snapshot(backend, session)
     turn = Turn(backend, set_state(store, session['id'], 'busy'), run_id, handle, receipt['message'],
-                include_tool_results=True, artifact_callback=lambda: _artifact_text(snapshot))
+                include_tool_results=True, artifact_callback=lambda: _artifact_text(snapshot),
+                handoff_to=task['owner_bot'])
     live(backend)[run_id] = turn
     return {'run': run, 'turn': turn, 'text': text, 'lease': handle, 'acquired': acquired}
 
@@ -420,7 +427,12 @@ def _fallback(backend, old):
         return
     body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
             'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
-    who = {'principal': INTERNAL, 'bot_id': None, 'session_id': None}
+    context = old.get('dispatch_context')
+    if not context:
+        return
+    principal = context['principal']
+    who = {'principal': principal, 'bot_id': context['bot_id'],
+           'session_id': principal.removeprefix('session:') if context['bot_id'] else None}
     pending = []
 
     def commit():
@@ -445,9 +457,11 @@ def create(backend, params, query, body, headers):
             value = _commit(backend, who, body)
             pending.append(value)
             return 201, value['run']
-        result = once(backend, who, 'POST', '/v1/runs', headers, body, commit)
+        request = {**body, **{key: redact(body[key], secrets=backend.intake.files.secrets)
+                              for key in REASONS if key in body}}
+        result = once(backend, who, 'POST', '/v1/runs', headers, request, commit)
     except PolicyError as exc:
-        raise APIError(409, 'CONFLICT', redact(str(exc))) from None
+        raise APIError(409, 'CONFLICT', redact(str(exc), secrets=backend.intake.files.secrets)) from None
     except APIError as exc:
         if exc.code == 'FORBIDDEN' and any(key in body for key in REASONS):
             _audit_denial(backend, who, body, headers)
