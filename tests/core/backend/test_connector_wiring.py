@@ -1,7 +1,8 @@
 """Availability, configuration and external-event isolation of the production registry."""
 import ast
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import chdir
+from contextlib import ExitStack, chdir
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,9 @@ import uuid
 from core.api import APIError
 from core.backend import Backend, ledger, seed
 from core.backend.events import rows
+from core.backend.sessions import record_process
 from core.connectors._environment import child_environment
+from core.connectors._process import ProcessLifecycle, _ProcessTable
 from core.connectors.claude import ConnectorError
 from core.connectors.wiring import production_connectors
 
@@ -53,7 +56,7 @@ class ConnectorWiringTests(unittest.TestCase):
         self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message),
                          (409, 'CONFLICT', reason))
 
-    def install_native_fixture(self, cli, module=None, symbol='FAKE'):
+    def install_native_fixture(self, cli, module=None, symbol='FAKE', prefix=''):
         executable = self.bin / ('kimi' if cli == 'acp' else cli)
         source = Path(__file__).resolve().parents[1] / 'connectors' / (module or f'test_{cli}.py')
         code = source.read_text(encoding='utf-8')
@@ -63,12 +66,12 @@ class ConnectorWiringTests(unittest.TestCase):
             code = ast.literal_eval(fixture)
         executable.write_text(f'#!{sys.executable}\nimport sys\n'
                               'if sys.argv[1:] == ["--version"]:\n'
-                              '    print("fixture-version")\n    raise SystemExit(0)\n' + code)
+                              '    print("fixture-version")\n    raise SystemExit(0)\n' + prefix + code)
         executable.chmod(0o700)
         if not (self.bin / 'ps').exists():
             (self.bin / 'ps').symlink_to('/bin/ps')
 
-    def start_native_turn(self, cli, work, text):
+    def start_native_turn(self, cli, work, text, *, settle=True):
         executor = {'cli': cli, 'model': 'test-model', 'effort': 'low'}
         bot = self.call('post_bots', {**seed.DEFAULT, 'executors': [executor]})
         sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': work.name})['id']
@@ -87,7 +90,8 @@ class ConnectorWiringTests(unittest.TestCase):
                 handle.process.kill()
             handle.process.wait(timeout=3)
             handle.drained.wait(3)
-            self.wait_for(lambda: self.store.get_turn(tid)['state'] not in ('running', 'cancel_pending'))
+            if settle:
+                self.wait_for(lambda: self.store.get_turn(tid)['state'] not in ('running', 'cancel_pending'))
 
         self.addCleanup(cleanup)
         return sid, tid, headers, handle
@@ -168,6 +172,154 @@ class ConnectorWiringTests(unittest.TestCase):
                 (work / 'finish').touch()
                 self.wait_for(lambda: self.store.get_turn(tid)['state'] == 'succeeded')
                 self.assertEqual([item['state'] for item in id_in_state_events()], ['busy', 'idle'])
+
+    def restart_native_fixture(self, cli, *, child_group=None, fault=None):
+        case = Path(tempfile.mkdtemp(prefix=cli, dir=self.root))
+        work, data = case / 'work', case / 'data'
+        work.mkdir()
+        if cli == 'acp':
+            (work / 'hold-mode').touch()
+        prefix = ''
+        if child_group is not None:
+            # The child stays in this fixture's session. It exits on its own
+            # even if the test fails before the cleanup can run.
+            self.addCleanup((work / 'stop-child').touch)
+            child_code = """
+from pathlib import Path
+import time
+
+deadline = time.monotonic() + 10
+while not Path('stop-child').exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+Path('child-exited').touch()
+"""
+            prefix = f"""
+import subprocess
+from pathlib import Path
+child = subprocess.Popen([sys.executable, '-c', {child_code!r}],
+    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+    process_group={child_group!r})
+Path('child.pid').write_text(str(child.pid))
+"""
+        self.install_native_fixture(cli, prefix=prefix)
+
+        def record(backend, turn_id, process, **kwargs):
+            if fault in ('pgid', 'session') and 'identity' in kwargs:
+                kwargs['identity'].pop(fault)
+            return record_process(backend, turn_id, process, **kwargs)
+
+        # Model losing the service before the pump publishes a terminal result.
+        # The actual fixture still launches and persists its native session ID.
+        with ledger(data) as original:
+            original.register_principal('local', 'human', 'mac_signed')
+            original.register_owner('local')
+            backend = Backend(original, data, production_connectors(original, case, [str(self.bin / 'claude')]))
+            try:
+                with patch.object(self, 'backend', backend), patch('core.connectors.wiring.ClaudeCode._pump'), \
+                     patch('core.connectors.wiring.record_process', side_effect=record):
+                    sid, tid, _, handle = self.start_native_turn(cli, work, '{"mode":"native_only"}', settle=False)
+                self.wait_for(lambda: (work / 'native-ready').exists() and not handle.session.fresh
+                              and bool(handle.session.native_id))
+                native = original.get_session(sid)['cli_session_id']
+                root = handle.root_identity
+                if child_group is not None:
+                    child_pid = int((work / 'child.pid').read_text())
+                    self.assertEqual(os.getsid(child_pid), root.session)
+                    self.assertEqual(os.getpgid(child_pid), child_pid if child_group == 0 else root.group)
+                if fault != 'root_alive':
+                    handle.process.kill()
+                    handle.process.wait(timeout=3)
+                    self.assertTrue(handle.drained.wait(4))
+                self.assertEqual(original.get_turn(tid)['state'], 'running')
+                if fault == 'already_unknown':
+                    original.transition_turn(tid, 'unknown')
+            finally:
+                backend.close()
+
+        with ledger(data) as reopened:
+            backend = Backend(reopened, data, production_connectors(reopened, case, [str(self.bin / 'claude')]))
+            try:
+                with ExitStack() as patches:
+                    if fault == 'ps':
+                        patches.enter_context(patch('core.connectors._process.Popen', side_effect=OSError('ps failed')))
+                    if fault in ('reused', 'ambiguous'):
+                        foreign = replace(root, group=root.group + 1, session=root.session + 1,
+                                          started=(*root.started[:-1], root.started[-1] + (fault == 'reused')))
+                        table = _ProcessTable({root.pid: (foreign.parent, foreign.group, foreign.uid, 'S')})
+                        table.sessions = {root.pid: foreign.session}
+                        patches.enter_context(patch.object(ProcessLifecycle, '_process_table', return_value=table))
+                        patches.enter_context(patch.object(ProcessLifecycle, '_pid_absent', return_value=False))
+                        patches.enter_context(patch.object(ProcessLifecycle, '_process_info', return_value=foreign))
+                    backend.start()
+
+                self.assertEqual(reopened.get_turn(tid)['state'], 'unknown')
+                if child_group is not None:
+                    self.assertFalse((work / 'child-exited').exists())
+                backend.proofs = Mock()
+                backend.proofs.consume_resume.return_value = 'local'
+                with patch.object(self, 'backend', backend):
+                    lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
+                    body = {key: lease[key] for key in ('lease_id', 'generation')}
+                    body.update(confirm=True, proof='p' * 32)
+                    evidence = rows(reopened, 'SELECT * FROM turn_stop_evidence WHERE turn_id=?', tid)
+                    if child_group is not None or fault not in (None, 'reused'):
+                        self.assertEqual(evidence, [])
+                        with self.assertRaises(APIError) as caught:
+                            self.call('post_session_resume', body, id=sid)
+                        self.assertEqual((caught.exception.status, caught.exception.code),
+                                         (409, 'TURN_STOP_UNCONFIRMED'))
+                    else:
+                        self.assertEqual([item['kind'] for item in evidence], ['execution_stopped'])
+                        ref = json.loads(evidence[0]['evidence_ref'])
+                        saved = json.loads((data / ref['path']).read_text())
+                        self.assertEqual(saved['source'], 'restart_verified')
+                        self.assertIs(saved['process_group_stopped'], True)
+                        anchor, = saved['process_snapshot']
+                        self.assertEqual((anchor['pid'], anchor['pgid'], anchor['session'], anchor['started']),
+                                         (root.pid, root.group, root.session, list(root.started)))
+                        resumed = self.call('post_session_resume', body, id=sid)
+                        self.assertEqual(resumed['cli_session_id'], native)
+                        (work / 'finish').touch()
+                        headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+                        ref = self.call('post_v1_content', {'text': '{}', 'media_type': 'text/plain'})
+                        receipt = self.call('post_sessions_id_messages', {
+                            'mid': uuid.uuid4().hex, 'thread': resumed['id'], 'to': resumed['bot_id'],
+                            'kind': 'question', 'body_ref': ref,
+                        }, headers=headers, id=resumed['id'])
+                        next_handle = backend.connectors[cli].sessions[resumed['id']].turn
+                        try:
+                            self.wait_for(lambda: reopened.get_turn(receipt['turn']['id'])['state'] == 'succeeded')
+                        finally:
+                            if next_handle.process.poll() is None:
+                                next_handle.process.kill()
+                            next_handle.process.wait(timeout=3)
+                            next_handle.drained.wait(4)
+            finally:
+                backend.close()
+                if child_group is not None:
+                    (work / 'stop-child').touch()
+                    self.wait_for(lambda: (work / 'child-exited').exists())
+
+    def test_restart_verifies_stopped_native_session_and_resumes(self):
+        for cli in ('codex', 'grok', 'acp'):
+            with self.subTest(cli=cli):
+                self.restart_native_fixture(cli)
+
+    def test_restart_blocks_native_session_with_live_child(self):
+        for cli in ('codex', 'grok', 'acp'):
+            for child_group in (-1, 0):
+                with self.subTest(cli=cli, different_group=child_group == 0):
+                    self.restart_native_fixture(cli, child_group=child_group)
+
+    def test_restart_blocks_when_audit_or_process_table_is_unavailable(self):
+        for fault in ('pgid', 'session', 'ps', 'root_alive', 'already_unknown'):
+            with self.subTest(fault=fault):
+                self.restart_native_fixture('codex', fault=fault)
+
+    def test_restart_distinguishes_reused_pid_from_ambiguous_identity(self):
+        for fault in ('reused', 'ambiguous'):
+            with self.subTest(fault=fault):
+                self.restart_native_fixture('codex', fault=fault)
 
     def test_normal_registry_and_external_event_boundary(self):
         items = {item['id']: item for item in self.call('get_connectors')['items']}
