@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from core.api import APIError
 from core.channel import Actor, Channel
 from core.dispatch import PolicyError, UsageCounter, fallback, import_legacy, select
+from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
 from .events import atomic, rows
@@ -252,6 +253,10 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
     store.require_task_supervisor(task, who['principal'])
     if body['task_revision'] != task['revision'] or task['state'] in ('done', 'dropped'):
         raise APIError(409, 'CONFLICT')
+    try:
+        store._check_task_run_available(task['id'])
+    except StoreError as exc:
+        raise APIError(409, exc.code, str(exc)) from None
     choice = None
     if selected is None:
         _settings, choice = _selection(backend, task, body['executor'], body=body)
@@ -283,8 +288,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
         if (body['bot_version'] == current['version'] and choice and choice.effort
                 and spec['effort'] != specs[0]['effort']):
             resource = store.lease_status(session['id'])['resource_id']
-            if rows(store, 'SELECT lease_id FROM input_leases WHERE resource_id=?', resource):
-                raise APIError(409, 'CONFLICT')
+            store.check_lease_available(resource, 'terminal')
             session = _new_session(backend, bot, spec)
     else:
         bot = store.get_bot(selected)
@@ -301,8 +305,22 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
             'owner_rules': list(choice.override_hits) if choice else [],
         }, secrets=backend.intake.files.secrets)}
     held = _held_run(backend)
-    run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
-                           principal=who['principal'])
+    workdirs, tracked_clis = {}, []
+    for cli, driver in backend.connectors.items():
+        sessions = getattr(driver, 'sessions', None)
+        if isinstance(sessions, dict):
+            tracked_clis.append(cli)
+            for sid, native in list(sessions.items()):
+                if getattr(native, 'workdir', None):
+                    workdirs[sid] = native.workdir
+    try:
+        run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
+                               principal=who['principal'], workspace=_workspace(backend),
+                               workdirs=workdirs, tracked_clis=tracked_clis)
+    except StoreError as exc:
+        if str(exc).startswith(('TASK_RUN_ACTIVE：', 'WORKDIR_BUSY：', 'WORKDIR_UNCONFIRMED：')):
+            raise APIError(409, exc.code, str(exc)) from None
+        raise
     if held == 'unknown':
         run = store.transition_run(run_id, 'unknown')
     if held:  # stuck on purpose: no turn, no connector, no successor
@@ -398,7 +416,7 @@ def _watch(backend, run_id, handle, acquired):
         if backend.probe is not None:
             backend.probe.reached('run_finished')
         run = backend.store.get_run(run_id)
-        if run['status'] == 'failed':
+        if run['status'] == 'failed' and turn['state'] == 'failed':
             reason = _quota_failure(backend.store, run_id)
             if reason:
                 _fallback(backend, run)
@@ -406,41 +424,47 @@ def _watch(backend, run_id, handle, acquired):
 
 
 def _fallback(backend, old):
-    # Reasoning runs never silently change executor or effort after a quota failure.
-    bot = backend.store.get_bot(old['executor'])
-    original = _old_spec(backend.store, bot, backend.store.get_session(old['session_id']))
-    if original.get('reasoning'):
-        return
-    task = backend.store.get_task(old['task_id'])
-    attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
-    settings, choice = _selection(backend, task, old['executor'], exhausted=attempted, explicit=False)
-    if not choice.candidates:
-        return
-    name = choice.candidates[0]
-    history = [{'stopped': True, 'state': 'failed', 'final_received': True,
-                'reason': _quota_failure(backend.store, old['id']), 'handoff': False}]
-    if fallback(history, settings.executors[name]) != 'next':
-        return
-    bot = backend.store.get_bot(name)
-    spec = bot['definition']['executors'][0]
-    if executor_error(backend, spec):
-        return
-    body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
-            'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
-    context = old.get('dispatch_context')
-    if not context:
-        return
-    principal = context['principal']
-    who = {'principal': principal, 'bot_id': context['bot_id'],
-           'session_id': principal.removeprefix('session:') if context['bot_id'] else None}
     pending = []
+    with atomic(backend.store):
+        failure = backend.store.confirmed_dispatch_failure(old['id'])
+        if failure not in QUOTA:
+            return
+        reason = {'QUOTA_EXHAUSTED': 'quota', 'RATE_LIMIT': 'rate_limit',
+                  'RATE_LIMITED': 'rate_limit'}.get(failure, failure.lower())
+        # Reasoning runs never silently change executor or effort after a quota failure.
+        bot = backend.store.get_bot(old['executor'])
+        original = _old_spec(backend.store, bot, backend.store.get_session(old['session_id']))
+        if original.get('reasoning'):
+            return
+        task = backend.store.get_task(old['task_id'])
+        attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
+        settings, choice = _selection(backend, task, old['executor'], exhausted=attempted, explicit=False)
+        if not choice.candidates:
+            return
+        name = choice.candidates[0]
+        history = [{'stopped': True, 'state': 'failed', 'final_received': True,
+                    'reason': reason, 'handoff': False}]
+        if fallback(history, settings.executors[name]) != 'next':
+            return
+        bot = backend.store.get_bot(name)
+        spec = bot['definition']['executors'][0]
+        if executor_error(backend, spec):
+            return
+        body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
+                'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
+        context = old.get('dispatch_context')
+        if not context:
+            return
+        principal = context['principal']
+        who = {'principal': principal, 'bot_id': context['bot_id'],
+               'session_id': principal.removeprefix('session:') if context['bot_id'] else None}
 
-    def commit():
-        value = _commit(backend, who, body, selected=name, fresh_session=True)
-        pending.append(value)
-        return 201, value['run']
+        def commit():
+            value = _commit(backend, who, body, selected=name, fresh_session=True)
+            pending.append(value)
+            return 201, value['run']
 
-    backend.store.execute_idempotent(INTERNAL, 'INTERNAL', '/dispatch/fallback/' + old['id'], 'once', body, commit)
+        backend.store.execute_idempotent(INTERNAL, 'INTERNAL', '/dispatch/fallback/' + old['id'], 'once', body, commit)
     if pending:
         _activate(backend, pending[0])
 

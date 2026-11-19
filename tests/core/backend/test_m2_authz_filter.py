@@ -10,6 +10,7 @@ from core.backend.events import rows
 from core.backend.redact import redact
 from core.backend.sessions import save_text
 from core.channel import Actor, Channel, ChannelError
+from core.store import StoreError
 from test_tasks import FakeConnector, TaskFixture
 
 
@@ -24,6 +25,68 @@ class L4PermissionsTests(TaskFixture):
             'executors': [{'cli': 'fake', 'model': 'm1', 'effort': 'low'}],
             'studio': 'test', 'brief': 'test/brief.md',
             'listen': {'version': 1, 'rules': []}, 'trust': trust})[1]
+
+    def test_worker_dispatch_denied_before_active_task_with_free_workdir(self):
+        owner = self.typed('owner', 'supervisor')
+        worker = self.typed('worker', 'worker')
+        _, supervisor_headers = self.session(owner)
+        first, _ = self.session(worker)
+        (self.directory.parent / 'workspace' / 'free').mkdir()
+        second = self.call('post_sessions', {'bot_id': worker['id'], 'workdir': 'free'})[1]
+        worker_headers = {'X-Anpai-Session': self.backend.identities.token(second['id'])}
+        task = self.task(owner)
+        run = self.make_run(task, first, headers=supervisor_headers)
+
+        self.assertEqual(self.error('FORBIDDEN', 'post_runs', self.run_input(task, second),
+                                    headers=worker_headers), 403)
+        with self.assertRaises(StoreError) as caught:
+            self.store.create_run('unauthorized', self.run_input(task, second),
+                                  principal='session:' + second['id'],
+                                  workspace=self.directory.parent / 'workspace')
+        self.assertEqual(caught.exception.code, 'FORBIDDEN')
+        self.assertEqual([item['id'] for item in self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items']],
+                         [run['id']])
+
+    def test_supervisor_dispatch_rejects_occupied_workdir(self):
+        owner = self.typed('owner', 'supervisor')
+        worker = self.typed('worker', 'worker')
+        supervisor, headers = self.session(owner)
+        first, _ = self.session(worker)
+        second, _ = self.session(worker)
+        one, two = self.task(owner), self.task(owner)
+        self.make_run(one, first, headers=headers)
+
+        with self.assertRaises(APIError) as caught:
+            self.make_run(two, second, headers=headers)
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'CONFLICT'))
+        self.assertIn('WORKDIR_BUSY', caught.exception.message)
+        with self.assertRaises(StoreError) as caught:
+            self.store.create_run('busy', self.run_input(two, second),
+                                  principal='session:' + supervisor['id'],
+                                  workspace=self.directory.parent / 'workspace')
+        self.assertIn('WORKDIR_BUSY', str(caught.exception))
+        self.assertEqual(self.call('get_v1_tasks_id_runs', id=two['id'])[1]['items'], [])
+
+    def test_read_only_task_rejects_second_active_run(self):
+        owner = self.typed('owner', 'supervisor')
+        worker = self.typed('worker', 'worker')
+        supervisor, headers = self.session(owner)
+        first, _ = self.session(worker)
+        second, _ = self.session(worker)
+        task = self.task(owner, change=False)
+        run = self.make_run(task, first, headers=headers)
+
+        with self.assertRaises(APIError) as caught:
+            self.make_run(task, second, headers=headers)
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'CONFLICT'))
+        self.assertIn('TASK_RUN_ACTIVE', caught.exception.message)
+        with self.assertRaises(StoreError) as caught:
+            self.store.create_run('read-only-duplicate', self.run_input(task, second),
+                                  principal='session:' + supervisor['id'],
+                                  workspace=self.directory.parent / 'workspace')
+        self.assertIn('TASK_RUN_ACTIVE', str(caught.exception))
+        self.assertEqual([item['id'] for item in self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items']],
+                         [run['id']])
 
     def test_seeded_supervisor_old_session_can_mutate_after_rename(self):
         self.backend.connectors['claude-code'] = FakeConnector()
@@ -92,9 +155,11 @@ class L4PermissionsTests(TaskFixture):
         local = self.make_run(task, worker_session)
         stored = self.store.list_messages(local['session_id'])['items']
         self.assertEqual(stored[-1]['from'], 'local')
+        self.settle(local)
         second, _ = self.session(worker)
         run = self.make_run(task, second, headers=own)
         self.assertEqual(self.store.list_messages(run['session_id'])['items'][-1]['from'], owner['id'])
+        self.settle(run)
         self.assertEqual(self.make_run(self.task(owner), own_session, headers=own)['executor'], worker['id'])
 
     def test_a04_late_run_completion_does_not_create_read_only_exemption(self):

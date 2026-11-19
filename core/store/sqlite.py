@@ -1204,6 +1204,11 @@ class Store:
                 raise StoreError("CONFLICT")
             evidence = patch.get("evidence", old["evidence"])
             state = patch.get("state", old["state"])
+            if state == "dropped" and self._conn.execute(
+                "SELECT 1 FROM runs WHERE task_id=? AND status NOT IN ('done','failed') LIMIT 1",
+                (task_id,),
+            ).fetchone():
+                raise StoreError("TURN_STOP_UNCONFIRMED", "这件活仍在执行或状态未知，请先停止并确认停稳。")
             # A successful non-terminal update advances the concurrency token. Completion
             # keeps it only if the reviewed evidence is unchanged, so its pass remains valid.
             bump = state != "done" or evidence != old["evidence"]
@@ -1237,11 +1242,54 @@ class Store:
                 result['dispatch_context'] = data['dispatch_context']
             return result
 
-    def create_run(self, run_id, data, *, status="queued", principal="local"):
+    def _check_task_run_available(self, task_id):
+        if self._conn.execute(
+            "SELECT 1 FROM runs WHERE task_id=? AND status NOT IN ('done','failed') LIMIT 1", (task_id,),
+        ).fetchone():
+            raise StoreError("CONFLICT", "TASK_RUN_ACTIVE：这件活仍在执行或状态未知，请先停止或处理后再派。")
+
+    def create_run(self, run_id, data, *, status="queued", principal="local",
+                   workspace=None, workdirs=None, tracked_clis=()):
         with self._write():
             task = self.get_task(data["task_id"])
             self.require_task_supervisor(task, principal)
             session = self.get_session(data["session_id"])
+            self._check_task_run_available(task["id"])
+            if task["change"]:
+                occupied = self._conn.execute(
+                    "SELECT s.id,s.cli,s.workdir FROM runs r JOIN tasks t ON t.id=r.task_id "
+                    "JOIN sessions s ON s.id=r.session_id WHERE r.task_id!=? AND t.change=1 "
+                    "AND r.status NOT IN ('done','failed')", (task["id"],),
+                ).fetchall()
+                try:
+                    root = Path(workspace or self.path.parent.parent / "workspace").resolve()
+                    paths = workdirs or {}
+
+                    def actual_dir(item):
+                        if item["id"] in paths:
+                            path = Path(paths[item["id"]])
+                            resolved = path.resolve(strict=True)
+                            if not path.is_absolute() or path != resolved or not resolved.is_dir():
+                                raise ValueError("session workdir changed")
+                            return resolved
+                        if item["cli"] in tracked_clis:
+                            raise ValueError("session workdir unavailable")
+                        path = (root / item["workdir"]).resolve(strict=True)
+                        if not path.is_dir():
+                            raise ValueError("session workdir unavailable")
+                        return path
+
+                    def identities(path):
+                        info = (part.stat() for part in (path, *path.parents))
+                        return [(item.st_dev, item.st_ino) for item in info]
+
+                    current = identities(actual_dir(session))
+                    for other in occupied:
+                        previous = identities(actual_dir(other))
+                        if current[0] in previous or previous[0] in current:
+                            raise StoreError("CONFLICT", "WORKDIR_BUSY：工作目录与另一件未停稳的改动任务重叠，请先停止或处理。")
+                except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                    raise StoreError("CONFLICT", "WORKDIR_UNCONFIRMED：无法确认工作目录，请先检查路径。") from exc
             if (session["bot_id"] != data["executor"] or session["bot_version"] != data["bot_version"]
                     or session["state"] in ("ended", "unknown") or task["revision"] != data["task_revision"]):
                 raise StoreError("CONFLICT")
@@ -1251,6 +1299,10 @@ class Store:
                 "session_id,bot_version,task_revision) VALUES(?,?,?,?,?,?,NULL,NULL,?,'pending',?,?,?)",
                 (run_id, data["task_id"], data["executor"], data["model"], data["effort"], status,
                  "runs/" + run_id, data["session_id"], data["bot_version"], data["task_revision"]))
+            if task["state"] == "new" and task["graph_ref"] is None:
+                self._conn.execute("UPDATE tasks SET state='running' WHERE id=?", (task["id"],))
+                task = self.get_task(task["id"])
+                self._task_lifecycle("task.updated", task)
             run = self.get_run(run_id)
             if 'dispatch_context' in data:
                 run['dispatch_context'] = data['dispatch_context']
@@ -1259,6 +1311,38 @@ class Store:
                 self._task_lifecycle("run.started", run)
             self.append_stream_event("task.updated", task)
             return run
+
+    def confirmed_dispatch_failure(self, run_id):
+        """Return this Run's terminal failure code only while retry is still safe."""
+        with self._write():
+            run = self._conn.execute(
+                "SELECT r.rowid AS position,r.task_id,r.status,t.state FROM runs r "
+                "LEFT JOIN session_turns t ON t.id=r.id WHERE r.id=?", (run_id,),
+            ).fetchone()
+            if not run or run["status"] != "failed" or run["state"] != "failed":
+                return None
+            if self._conn.execute(
+                "SELECT 1 FROM runs r LEFT JOIN session_turns t ON t.id=r.id "
+                "WHERE r.task_id=? AND (r.rowid>? OR r.status='unknown' "
+                "OR t.state IN ('cancel_pending','interrupted','unknown') "
+                "OR EXISTS(SELECT 1 FROM turn_stop_evidence e WHERE e.turn_id=r.id)) LIMIT 1",
+                (run["task_id"], run["position"]),
+            ).fetchone():
+                return None
+            if self._conn.execute(
+                "SELECT 1 FROM messages WHERE thread=? AND kind='handoff' LIMIT 1", (run["task_id"],),
+            ).fetchone():
+                return None
+            event = self._conn.execute(
+                "SELECT kind,payload FROM turn_events WHERE turn_id=? AND late=0 ORDER BY seq DESC LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if not event or event["kind"] != "error":
+                return None
+            payload = json.loads(event["payload"])
+            if not isinstance(payload, dict):
+                return None
+            return str(payload.get("code") or payload.get("reason") or "").upper() or None
 
     def transition_run(self, run_id, status, *, tokens_in=_UNSET, tokens_out=_UNSET, out_dir=None, verdict=None):
         """Record a verified execution transition. Unknown is never automatically retried."""
@@ -1440,10 +1524,10 @@ class Store:
         with self._write():
             self._conn.execute("INSERT INTO session_input_resources VALUES(?,?)", (session_id, resource_id))
 
-    def acquire_lease(self, resource_id, principal, holder, expires_at):
+    def check_lease_available(self, resource_id, holder):
+        """Apply the same reclaim checks before acquiring or replacing a session."""
         with self._write():
-            resource = self._conn.execute("SELECT generation FROM input_resources WHERE id=?", (resource_id,)).fetchone()
-            if not resource:
+            if not self._conn.execute("SELECT 1 FROM input_resources WHERE id=?", (resource_id,)).fetchone():
                 raise StoreError("NOT_FOUND")
             previous = self._conn.execute("SELECT holder,expires_at FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone()
             if previous:
@@ -1456,6 +1540,14 @@ class Store:
                     "WHERE s.resource_id=? AND t.state IN ('running','cancel_pending') LIMIT 1", (resource_id,)
                 ).fetchone():
                     raise StoreError("CONFLICT", "terminal takeover requires the running turn to stop")
+            return bool(previous)
+
+    def acquire_lease(self, resource_id, principal, holder, expires_at):
+        with self._write():
+            resource = self._conn.execute("SELECT generation FROM input_resources WHERE id=?", (resource_id,)).fetchone()
+            if not resource:
+                raise StoreError("NOT_FOUND")
+            if self.check_lease_available(resource_id, holder):
                 # Window writes are fenced by the same lock at every actual CLI write.
                 # Delete and advance the fence within this transaction; turn gates are unchanged.
                 self._conn.execute("DELETE FROM input_leases WHERE resource_id=?", (resource_id,))

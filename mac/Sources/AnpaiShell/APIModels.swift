@@ -23,14 +23,21 @@ public enum AnpaiAPI {
             self.sha256 = sha256
         }
     }
+    public struct Reasoning: Codable, Sendable, Equatable {
+        public var `default`: String
+        public var min: String
+        public var max: String
+    }
     public struct Executor: Codable, Sendable, Equatable {
         public var cli: String
         public var model: String
         public var effort: String
-        public init(cli: String, model: String, effort: String) {
+        public var reasoning: Reasoning?
+        public init(cli: String, model: String, effort: String, reasoning: Reasoning? = nil) {
             self.cli = cli
             self.model = model
             self.effort = effort
+            self.reasoning = reasoning
         }
     }
     public struct BotInput: Codable, Sendable, Equatable {
