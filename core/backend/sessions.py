@@ -676,7 +676,7 @@ def resume(backend, params, query, body, headers):
         if any(t['state'] != 'unknown' or not t['stopped'] for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
         if old['cli'] in NATIVE_STOP_PROOF and any(
-                not _native_stop_verified(backend, t['id'], old['cli']) for t in turns):
+                not t['resolved'] and not _native_stop_verified(backend, t['id'], old['cli']) for t in turns):
             raise APIError(409, 'TURN_STOP_UNCONFIRMED')
         owner = backend.proofs.consume_resume(body['proof'], principal, old_id, *handle)
         for t in turns:

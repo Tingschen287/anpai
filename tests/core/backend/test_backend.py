@@ -657,6 +657,29 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.state(s, receipt), 'unknown')
         self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_session_resume', body, id=s['id'])
 
+    def test_native_restart_resumes_with_resolved_legacy_stop_evidence(self):
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        # Use the pre-upgrade startup and resume behavior to record and resolve the old turn.
+        with patch('core.backend.sessions.NATIVE_STOP_PROOF', frozenset()):
+            original, _, _, body = self.restart_with_process(False, cli='codex')
+            status, resumed = self.call('post_session_resume', {**body, 'proof': 'p' * 32}, id=original['id'])
+        self.assertEqual((status, resumed['cli_session_id']), (201, original['cli_session_id']))
+
+        self.backend.close()
+        self.store.close()
+        with patch('core.backend.sessions.process_running', return_value=False):
+            self.open('codex')
+        fence = self.lease(resumed)
+        body = {'lease_id': fence['X-Anpai-Lease'], 'generation': int(fence['X-Anpai-Fence']),
+                'confirm': True, 'proof': 'p' * 32}
+        status, continued = self.call('post_session_resume', body, id=resumed['id'])
+        self.assertEqual((status, continued['state'], continued['cli_session_id']),
+                         (201, 'idle', original['cli_session_id']))
+        self.assertNotEqual(continued['id'], resumed['id'])
+        self.send(continued, fence, 'continue')
+        self.assertEqual(self.script.sent[-1][0].session['id'], continued['id'])
+
     def test_native_restart_preserves_persisted_stop_evidence(self):
         self.store.register_principal('owner', 'human', 'mac_signed')
         self.store.register_owner('owner')
