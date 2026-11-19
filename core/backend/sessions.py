@@ -766,10 +766,10 @@ def sessions_index(backend, params, query, body, headers):
                    lambda store, sid: session_view(store, store.get_session(sid)), 'bot_id')
 
 
-def record_process(backend, turn_id, process):
+def record_process(backend, turn_id, process, *, identity=None):
     """Persist the child identity before its outcome can be lost with this service process."""
     try:
-        identity = observe_process(getattr(process, 'pid', None))
+        identity = identity if identity is not None else observe_process(getattr(process, 'pid', None))
     except (OSError, ValueError):
         return False
     if identity is None:
@@ -782,6 +782,7 @@ def record_process(backend, turn_id, process):
 
 def startup(backend):
     """Recover unknown work without replay, preserving existing native CLI stop evidence."""
+    from core.connectors._process import ProcessLifecycle
     from .dispatching import TERMINAL, _usage
     store = backend.store
     with atomic(store):
@@ -794,6 +795,9 @@ def startup(backend):
             except ValueError:
                 tokens_in, tokens_out = None, None
             store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out)
+        recovering = {row['id'] for row in rows(store, """
+            SELECT t.id FROM session_turns t WHERE t.state IN ('running','cancel_pending')
+            AND NOT EXISTS (SELECT 1 FROM turn_stop_evidence e WHERE e.turn_id=t.id)""")}
         store.recover_interrupted()
         for row in active:
             store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))
@@ -803,7 +807,10 @@ def startup(backend):
         WHERE t.state='unknown' ORDER BY t.rowid""", *PROCESS_AUDIT)
     for row in audited:
         identity = json.loads(row['identity'])
-        running = process_running(identity)
+        native = row['cli'] in NATIVE_STOP_PROOF
+        if native and (row['id'] not in recovering or not ProcessLifecycle()._restart_stopped(identity)):
+            continue
+        running = False if native else process_running(identity)
         if running is None:
             continue
         with atomic(store):
@@ -818,9 +825,10 @@ def startup(backend):
                     'late': True, 'payload': payload,
                 })
                 continue
-            if row['cli'] in NATIVE_STOP_PROOF:
-                continue  # A root PID cannot certify that the native CLI session stopped.
             evidence = {'source': 'process_exited', **identity}
+            if native:
+                evidence.update(source='restart_verified', process_group_stopped=True, cleanup_error=None,
+                                process_snapshot=[identity])
             ref = save_text(backend, json.dumps(evidence, sort_keys=True), 'connector')
             store.add_turn_stop_evidence(row['id'], 'execution_stopped', ref)
 

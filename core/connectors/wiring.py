@@ -111,7 +111,10 @@ class NativeCLI(Connector):
                 return turn.finish('failed', {'code': exc.code})
             except ValueError:
                 return turn.finish('failed', {'code': 'INVALID_REQUEST'})
-        record_process(turn.backend, turn.id, handle.process)
+        if root := handle.root_identity:
+            record_process(turn.backend, turn.id, handle.process, identity={
+                'pid': root.pid, 'ppid': root.parent, 'pgid': root.group, 'session': root.session,
+                'uid': root.uid, 'started': list(root.started)})
         threading.Thread(target=partial(ClaudeCode._pump, bind_native=True),
                          args=(turn, handle), daemon=True).start()
 

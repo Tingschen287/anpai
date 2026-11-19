@@ -186,6 +186,35 @@ class ProcessLifecycle:
             return isinstance(error, ProcessLookupError)
         return False
 
+    def _stop_members(self, root, table, sessions):
+        table, members = self._session_snapshot(sessions, table, root)
+        if members is not None:
+            members.update(pid for pid, (_, group, _, state) in table.items()
+                           if group == root.group and not state.startswith('Z'))
+        return table, members
+
+    def _restart_stopped(self, identity):
+        try:
+            pid, group, session = (identity[key] for key in ('pid', 'pgid', 'session'))
+            started = tuple(identity['started'])
+            if (any(type(number) is not int or number <= 1 for number in (pid, group, session))
+                    or pid != group or pid != session or len(started) != (2 if sys.platform == 'darwin' else 1)
+                    or any(type(part) is not int or part < 0 for part in started)):
+                return False
+            root = _Process(pid, identity['ppid'], group, session, identity['uid'], started)
+            if not self._pid_absent(pid):
+                current = self._process_info(pid)
+                if (current.pid != pid or current.started <= started or
+                        current.group == group or current.session == session):
+                    return False
+            # Sample only after the old root can no longer fork.
+            if table := self._process_table():
+                table, members = self._stop_members(root, table, {session})
+                return bool(table) and members == set()
+        except (OSError, ValueError, TypeError, KeyError, IndexError):
+            pass
+        return False
+
     def _inspect_stop(self, turn):
         snapshot = turn.cancel_snapshot if turn.cancel_at is not None else turn.observed_descendants
         table, root = self._process_table(), turn.root_identity
@@ -194,7 +223,7 @@ class ProcessLifecycle:
             return set(), 'background_snapshot_unavailable'
         alive, issue = set(), turn.observation_error
         sessions = {root.session, *(info.session for info in snapshot.values())}
-        table, members = self._session_snapshot(sessions, table, root)
+        table, members = self._stop_members(root, table, sessions)
         for identity, previous in snapshot.items():
             pid = previous.pid
             entry = table.get(pid)
@@ -214,8 +243,8 @@ class ProcessLifecycle:
         if members is None:
             return alive, issue or 'background_snapshot_unavailable'
         owned = {pid for pid, _, _ in alive}
-        members |= {pid for pid, (parent, group, _, state) in table.items()
-                    if (group == root.group or parent in owned) and not state.startswith('Z')}
+        members |= {pid for pid, (parent, _, _, state) in table.items()
+                    if parent in owned and not state.startswith('Z')}
         if members - owned:
             issue = issue or 'background_live_process'
         return alive, issue
