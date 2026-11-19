@@ -7,6 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from core.plugin_host import Authorization, PluginHost
@@ -51,6 +52,16 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
             M3(SimpleNamespace(backend=SimpleNamespace())).handle({'cmd': 'f6'})
         with self.assertRaises(ValueError):
             parse_config({'unknown': True})
+
+    async def test_point_14_clock_is_scoped_and_validated(self):
+        with tempfile.TemporaryDirectory(prefix='m3c-', dir='/private/tmp' if sys.platform == 'darwin' else None) as root:
+            with patch.dict(os.environ, {'ANPAI_M3_POINT14_CLOCK': '2027-11-18T12:00:00+00:00'}):
+                fixture = configure(Path(root) / '14', '14')
+                self.assertEqual(fixture['point14_clock'], '2027-11-18T12:00:00+00:00')
+                self.assertNotIn('point14_clock', configure(Path(root) / '13', '13'))
+            with patch.dict(os.environ, {'ANPAI_M3_POINT14_CLOCK': '2027-11-18T12:00:00'}):
+                with self.assertRaisesRegex(ValueError, 'needs a timezone'):
+                    configure(Path(root) / 'invalid', '14')
 
     async def test_no_real_connector_even_with_ambient_opt_in(self):
         with tempfile.TemporaryDirectory() as root:

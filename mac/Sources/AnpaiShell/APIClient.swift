@@ -3,7 +3,7 @@ import Darwin
 
 public enum APIClientError: Error, Equatable {
     case invalidEndpoint, insecureToken, invalidResponse, invalidRequest
-    case remote(status: Int, code: String), streamAlreadyRunning
+    case remote(status: Int, code: String), streamAlreadyRunning, unverifiedStreamStart
 }
 
 public protocol APIEventSocket: Sendable {

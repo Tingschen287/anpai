@@ -43,11 +43,15 @@ public final class LocalServiceLauncher {
     public init(configuration: LocalServiceConfiguration) { self.configuration = configuration }
 
     private func ready() async -> Bool {
+        guard let client = try? APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile) else { return false }
+        return await Self.backendReady(client)
+    }
+
+    static func backendReady(_ client: APIClient) async -> Bool {
         do {
-            let client = try APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile)
             guard try await client.status().service == "anpai" else { return false }
             // Status is available before the backend is installed; require a real backend too.
-            _ = try await client.get(["v1", "bots"], as: AnpaiAPI.Page<AnpaiAPI.Bot>.self)
+            _ = try await client.get(["v1", "bots"], as: AvailablePage<AnpaiAPI.Bot>.self)
             return true
         } catch { return false }
     }

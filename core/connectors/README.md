@@ -15,6 +15,23 @@
 
 Python 3.12 标准库，POSIX 进程后端。没有 Windows 原生后端。
 
+## 正常服务的执行器
+
+正常启动额外注册 ACP（`kimi`）、Codex（`codex exec --json`）和 Grok（`grok`）。服务先查 PATH，再查各 CLI 的常用安装目录。服务对这三家执行带超时的 `--version`，按可执行文件和 60 秒有效期缓存结果。找不到、无法启动、超时、非零退出或没有版本输出均有明确原因。CLI 在会话中使用已有登录。
+符号链接可指向查找目录清单之外，可被他人写入的目录中的 CLI 也可能被替换，这些属于本机同用户运行范围内的风险。
+
+OpenAPI 为 `GET /v1/connectors` 的不可用记录声明了可选字符串 `unavailable_reason`，能力标为未知。`GET /v1/status` 沿用原有字段。保存 Bot、建 Session、派 Run 或续接遇到不可用执行器时，返回 HTTP 409，`error.code` 为 `CONFLICT`，`error.message` 带原因，另有 `error.request_id`。已有会话若已接收消息再发现 CLI 不可用，`GET /v1/stream/events` 会读到该轮 `session.turn_event`，其 `kind` 为 `error`，`payload` 含 `CONNECTOR_NOT_CONFIGURED`、`cli` 和 `reason`。
+
+ACP 按配置传模型，`effort: default` 和旧配置中的 `low` 都使用 CLI 默认思考程度。Codex 按配置传模型和支持的思考程度。Grok 的 `default` 使用 CLI 默认思考程度。适配器在原生会话确认后将其 id 绑定到服务会话和输入资源。同一服务会话的下一轮沿用该 id。显式续接从会话锁定的 Bot 版本取执行器配置。外部事件会话只支持 Claude Code 的 `tool_policy`。
+
+### 原生 CLI 子进程环境
+
+- 运行环境：`HOME`、`PATH`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`LANG`、`TERM`。
+- locale：`LC_ALL`、`LC_ADDRESS`、`LC_COLLATE`、`LC_CTYPE`、`LC_IDENTIFICATION`、`LC_MEASUREMENT`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NAME`、`LC_NUMERIC`、`LC_PAPER`、`LC_TELEPHONE`、`LC_TIME`。
+- 出网：`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和对应小写变量，及 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`。
+- CLI 路径：Kimi `KIMI_CODE_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`；Codex `CODEX_HOME`；Grok `GROK_HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`。变量名经本机 CLI 实现核对。Kimi 的 `doctor config --help`、Codex 的 `--config` 帮助和 Grok 的 `du --help` 分别说明默认配置或数据目录的用途。
+- 会话回调另由本轮服务传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_TOKEN_FILE`（路径）、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。探测没有会话回调。CLI 登录使用原有本机认证，白名单无 CLI 密钥变量。
+
 ## 接口
 
 ```python

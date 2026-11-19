@@ -332,6 +332,8 @@ class ResultTests(unittest.TestCase):
                     continue
                 if selector.startswith(prefixes) and re.fullmatch(r'[a-z0-9*-]+', selector):
                     selectors.add(selector + '*' if selector.endswith('-') else selector)
+        selectors.remove('conversation-stop')  # AXDriver uses the literal as a prefix.
+        selectors.add('conversation-stop-*-*')
         for selector in sorted(selectors):
             actual = re.sub(r'(?<=-)\d+(?=-|$)', '*', selector)
             if actual == 'bot-executor-*-*':

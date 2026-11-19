@@ -115,7 +115,10 @@ struct EventCenterView: View {
                             }
                         }.padding(Space.s).background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    if model.actionsError { Text("动作记录读取失败").foregroundStyle(.red).accessibilityIdentifier("event-actions-error") }
+                    if model.actionsError || model.unreadableActions > 0 {
+                        Text(model.actionsError ? "动作记录读取失败" : "动作记录读取失败：\(model.unreadableActions)")
+                            .foregroundStyle(.red).accessibilityIdentifier("event-actions-error")
+                    }
                     ForEach(model.decisionIDs(decisions), id: \.self) { id in
                         Button { openDecision(id) } label: {
                             HStack { Label("要你定", systemImage: "tray"); Spacer(); EventValue(value: id); Image(systemName: "chevron.right") }

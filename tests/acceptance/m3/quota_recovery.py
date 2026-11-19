@@ -34,6 +34,7 @@ def check_quota_crashes(case, phases=('route', 'usage'), boundaries=('quota_befo
                     actual = next(r for r in rows if all(r[k] == old[k] for k in identity))
                     case.assertGreaterEqual(actual['used'], old['used'], '产品缺陷: 崩溃重启额度少扣')
                 event = next(e for e in case.events() if e['dedupe_key'] == body['dedupe_key'])
+                case.assertEqual(event['received_at'], case.cfg['point14_clock'])
                 try:
                     case.wait(lambda: case.http('GET', '/v1/action-invocations?event_id=' + event['id'])['items'],
                               '额度崩溃后恢复草稿')

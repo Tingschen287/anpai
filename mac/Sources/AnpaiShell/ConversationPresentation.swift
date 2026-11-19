@@ -36,13 +36,18 @@ struct ToolActivity: Identifiable, Equatable {
 enum ConversationRow: Identifiable, Equatable {
     case message(ConversationModel.History)
     case turn(ConversationModel.Turn)
+    case gap(ConversationModel.StreamGap)
     var id: String {
-        switch self { case .message(let value): "message-" + value.id; case .turn(let value): "turn-" + value.id }
+        switch self {
+        case .message(let value): "message-" + value.id
+        case .turn(let value): "turn-" + value.id
+        case .gap(let value): "gap-" + value.id
+        }
     }
 }
 
 extension ConversationModel {
-    var timeline: [ConversationRow] {
+    var conversationRows: [ConversationRow] {
         var rows: [ConversationRow] = [], used: Set<String> = []
         for message in history {
             rows.append(.message(message))
@@ -54,6 +59,17 @@ extension ConversationModel {
         // Unlinked legacy events cannot safely be assigned to a later message.
         let unlinked = currentTurns.filter { !used.contains($0.id) }.map(ConversationRow.turn)
         return unlinked + rows
+    }
+    var timeline: [ConversationRow] {
+        let rows = conversationRows
+        let ids = Set(rows.map(\.id))
+        let markers = Dictionary(grouping: currentStreamGaps) { gap -> String? in
+            if let turn = gap.turnID, ids.contains("turn-" + turn) { return "turn-" + turn }
+            return gap.anchor.flatMap { ids.contains($0) ? $0 : nil }
+        }
+        return (markers[nil] ?? []).map(ConversationRow.gap) + rows.flatMap { row in
+            [row] + (markers[row.id] ?? []).map(ConversationRow.gap)
+        }
     }
 }
 

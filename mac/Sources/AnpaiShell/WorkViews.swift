@@ -60,6 +60,10 @@ struct WorkView: View {
                     .accessibilityIdentifier("work-view-toggle")
             }.padding(.horizontal, Space.m).frame(height: Metrics.header).overlay(alignment: .bottom) { Hairline() }
             if let error = model.error { Text(error).foregroundStyle(.red).padding(Space.s) }
+            if model.unreadableTasks > 0 {
+                Text("活读取失败：\(model.unreadableTasks)").font(.caption).foregroundStyle(.red)
+                    .accessibilityIdentifier("work-task-failures")
+            }
             if board {
                 ScrollView(.horizontal) {
                     HStack(alignment: .top, spacing: Space.s) {
