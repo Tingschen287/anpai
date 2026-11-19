@@ -9,7 +9,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from core.api.events import APIError
-from core.store import TerminalLeaseUnconfirmed
+from core.store import StoreError, TerminalLeaseUnconfirmed
 
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
@@ -662,10 +662,14 @@ def resume(backend, params, query, body, headers):
         bot = store.get_bot(old['bot_id'])
         definition = store._session_bot_definition(old, bot)
         if not definition:
-            raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
+            raise APIError(409, 'CONFLICT', '找不到会话原版本的配置，请新建会话')
         executor = next((item for item in definition['executors'] if item['cli'] == old['cli']), None)
         if executor is None:
-            raise APIError(409, 'CONFLICT', 'Original bot version has no matching executor')
+            raise APIError(409, 'CONFLICT', '原版本没有对应的执行配置，请新建会话')
+        try:
+            store.require_resume_executor(old, executor)
+        except StoreError as exc:
+            raise APIError(409, exc.code, str(exc)) from None
         sid = uuid.uuid4().hex
         try:
             driver.resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)

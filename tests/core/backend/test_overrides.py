@@ -13,6 +13,7 @@ from core.backend.events import rows
 from core.store import StoreError
 from core.testing import Probe
 from test_dispatching import Worker
+from test_backend import Proofs
 from test_tasks import TaskFixture
 
 
@@ -298,6 +299,37 @@ class OverrideTests(TaskFixture):
         self.assertNotEqual(run['session_id'], session['id'])
         self.assertEqual(run['dispatch_context']['effort_reason'], '复杂 api_key=[REDACTED]')
         self.assertNotIn('effort-secret', '\n'.join(self.store._conn.iterdump()))
+
+    def test_a18_resume_rejects_effort_override_mismatched_to_version(self):
+        _, _, _, _, body = self.setup_run(reasoning=True)
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        run = self.call('post_runs', {**body, 'effort': 'high', 'effort_reason': '需要推理'})[1]
+        self.wait_done(run)
+        self.store.transition_session(run['session_id'], 'ended')
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=run['session_id'])[1]
+        with self.assertRaises(APIError) as rejected:
+            self.call('post_session_resume', {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+                'confirm': True, 'proof': 'p' * 32}, id=run['session_id'])
+        self.assertEqual(rejected.exception.code, 'CONFLICT')
+        self.assertIn('配置', rejected.exception.message)
+
+    def test_a18_old_version_resume_loads_original_executor(self):
+        _, worker, session, _, _ = self.setup_run()
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_owner('owner')
+        self.backend.proofs = Proofs()
+        self.store.transition_session(session['id'], 'ended')
+        changed = {k: v for k, v in worker.items() if k not in ('id', 'version')}
+        changed['executors'] = [{'cli': 'fake', 'model': 'new-model', 'effort': 'high'}]
+        self.call('put_bots_id', changed, id=worker['id'], headers={'If-Match': '"1"'})
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=session['id'])[1]
+        seen = []
+        self.worker.resume = lambda old, new, executor: seen.append(executor)
+        resumed = self.call('post_session_resume', {'lease_id': lease['lease_id'], 'generation': lease['generation'],
+            'confirm': True, 'proof': 'p' * 32}, id=session['id'])[1]
+        self.assertEqual((resumed['bot_version'], seen[0]['model'], seen[0]['effort']), (1, 'm1', 'low'))
 
     def test_a10_expired_window_effort_races_late_renewal(self):
         owner, _, session, _, body = self.setup_run(reasoning=True)

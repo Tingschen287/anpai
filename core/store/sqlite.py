@@ -1172,6 +1172,15 @@ class Store:
                     return _DEFAULT_SUPERVISOR_V1
         return {}
 
+    def require_resume_executor(self, session, executor):
+        # A temporary dispatch override is recorded on the Run, not on the bot version.
+        with self._lock:
+            mismatch = self._conn.execute(
+                "SELECT 1 FROM runs WHERE session_id=? AND (model!=? OR effort!=?) LIMIT 1",
+                (session['id'], executor['model'], executor['effort'])).fetchone()
+        if mismatch:
+            raise StoreError('CONFLICT', '会话实际使用的配置与账面版本不一致，请新建会话')
+
     def require_task_supervisor(self, task, principal):
         if principal == "local":
             return
