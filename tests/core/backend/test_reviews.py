@@ -7,6 +7,7 @@ import struct
 import subprocess
 import sys
 import threading
+from unittest.mock import patch
 
 from core.api import APIError, LocalService
 from core.backend.registry import validate
@@ -48,6 +49,55 @@ class ReviewTests(TaskFixture):
         evidence = self.call('post_v1_content', {'text': '真实产物', 'media_type': 'text/plain'})[1]
         task = self.patch_task(task, {'evidence': [evidence]})
         self.assertEqual(submit(notes)[0], 201)
+
+    def test_a16_completion_rejects_legacy_missing_notes_until_reviewed_again(self):
+        owner, reviewer = self.bot('owner'), self.bot('reviewer')
+        _, headers = self.session(reviewer)
+        missing = {'path': 'reviews/legacy-missing', 'sha256': 'a' * 64}
+        (self.directory / 'content' / 'aa').mkdir(parents=True, exist_ok=True)
+        for change in (True, False):
+            with self.subTest(change=change):
+                task = self.patch_task(self.task(owner, change=change), {'state': 'running'})
+                # Simulate an old version that allowed an unregistered, nonexistent reference.
+                with patch.object(self.store, '_check_content_ref'), \
+                        patch('core.intake.content.ContentFiles.read', return_value='legacy'):
+                    self.call('post_reviews', {'task_id': task['id'], 'revision': task['revision'],
+                        'verdict': 'pass', 'notes_ref': missing}, headers=headers)
+                with self.assertRaises(APIError) as rejected:
+                    self.patch_task(task, {'state': 'done'})
+                self.assertEqual((rejected.exception.status, rejected.exception.code), (422, 'REVIEW_REQUIRED'))
+                self.assertIn('重新验收', rejected.exception.message)
+                self.assertEqual(self.store.get_task(task['id'])['state'], 'running')
+                self.review(task, headers)
+                self.assertEqual(self.patch_task(task, {'state': 'done'})['state'], 'done')
+
+    def test_a16_completion_rechecks_notes_and_evidence_files(self):
+        owner, reviewer = self.bot('owner'), self.bot('reviewer')
+        _, headers = self.session(reviewer)
+        for change in (True, False):
+            for target in ('notes', 'evidence'):
+                for damage in ('missing', 'corrupt'):
+                    with self.subTest(change=change, target=target, damage=damage):
+                        label = f'{change}-{target}-{damage}'
+                        notes, evidence = self.content('notes-' + label), self.content('evidence-' + label)
+                        task = self.patch_task(self.task(owner, change=change),
+                                               {'state': 'running', 'evidence': [evidence]})
+                        self.call('post_reviews', {'task_id': task['id'], 'revision': task['revision'],
+                            'verdict': 'pass', 'notes_ref': notes}, headers=headers)
+                        path = self.directory / (notes if target == 'notes' else evidence)['path']
+                        if damage == 'missing':
+                            path.unlink()
+                        else:
+                            path.write_bytes(b'corrupt')
+                        with self.assertRaises(APIError) as rejected:
+                            self.patch_task(task, {'state': 'done'})
+                        self.assertEqual(rejected.exception.code, 'REVIEW_REQUIRED')
+                        self.assertIn('重新验收', rejected.exception.message)
+                        if target == 'evidence':
+                            task = self.patch_task(task, {'evidence': [self.content('replacement-' + label)]})
+                        self.call('post_reviews', {'task_id': task['id'], 'revision': task['revision'],
+                            'verdict': 'pass', 'notes_ref': self.content('new-notes-' + label)}, headers=headers)
+                        self.assertEqual(self.patch_task(task, {'state': 'done'})['state'], 'done')
 
     def test_self_review_is_forbidden_for_owner_and_every_prior_executor(self):
         (owner, worker, failed, reviewer), sessions = self.participants()

@@ -1226,14 +1226,20 @@ class Store:
             bump = state != "done" or evidence != old["evidence"]
             # Dispatch uses ordinary work sessions. Claude's enforced tool policy
             # is only used for external event turns, which cannot execute a Run.
-            if state == "done" and old["state"] != "done" and not old["change"]:
+            if state == "done" and old["state"] != "done":
                 review = self._conn.execute(
-                    "SELECT verdict,run_watermark FROM reviews WHERE task_id=? AND revision=? "
+                    "SELECT verdict,run_watermark,notes_ref FROM reviews WHERE task_id=? AND revision=? "
                     "ORDER BY rowid DESC LIMIT 1", (task_id, old["revision"] + int(bump))).fetchone()
-                watermark = self._conn.execute(
-                    "SELECT COALESCE(max(rowid),0) FROM runs WHERE task_id=?", (task_id,)).fetchone()[0]
-                if not review or review["verdict"] != "pass" or review["run_watermark"] != watermark:
-                    raise StoreError("REVIEW_REQUIRED", "这件活没有按只读策略执行，完成前需要独立验收")
+                if not old["change"]:
+                    watermark = self._conn.execute(
+                        "SELECT COALESCE(max(rowid),0) FROM runs WHERE task_id=?", (task_id,)).fetchone()[0]
+                    if not review or review["verdict"] != "pass" or review["run_watermark"] != watermark:
+                        raise StoreError("REVIEW_REQUIRED", "这件活没有按只读策略执行，完成前需要独立验收")
+                if review and review["verdict"] == "pass":
+                    try:
+                        self._check_review_content([json.loads(review["notes_ref"]), *evidence])
+                    except StoreError:
+                        raise StoreError("REVIEW_REQUIRED", "验收说明或产物不存在或已损坏，请重新验收") from None
             self._conn.execute("UPDATE tasks SET state=?,evidence=?,revision=? WHERE id=?",
                                (state, _json(evidence), old["revision"] + int(bump), task_id))
             task = self.get_task(task_id)
@@ -1401,6 +1407,19 @@ class Store:
         result["notes_ref"] = json.loads(result["notes_ref"])
         return result
 
+    def _check_review_content(self, refs):
+        # Validate exactly what the content reader can open, within this transaction.
+        from core.intake.content import ContentFiles
+        for ref in refs:
+            try:
+                self._check_content_ref(ref)
+                directory = self.path.parent / 'content' / ref['sha256'][:2]
+                if not directory.is_dir():
+                    raise StoreError('CONFLICT')
+                ContentFiles(self.path.parent).read(ref)
+            except (StoreError, OSError, TypeError, KeyError):
+                raise StoreError('CONFLICT', '验收说明或产物不存在、已损坏或无法读取') from None
+
     def create_review(self, review_id, data, reviewer_bot):
         with self._write():
             task = self.get_task(data["task_id"])
@@ -1411,17 +1430,7 @@ class Store:
             self._conn.execute("INSERT INTO reviews VALUES(?,?,?,?,?,?,?)",
                                (review_id, data["task_id"], data["revision"], reviewer_bot,
                                 data["verdict"], _json(data["notes_ref"]), watermark))
-            # Validate exactly what the content reader can open, within this transaction.
-            from core.intake.content import ContentFiles
-            for ref in [data["notes_ref"], *task["evidence"]]:
-                try:
-                    self._check_content_ref(ref)
-                    directory = self.path.parent / 'content' / ref['sha256'][:2]
-                    if not directory.is_dir():
-                        raise StoreError('CONFLICT')
-                    ContentFiles(self.path.parent).read(ref)
-                except (StoreError, OSError, TypeError, KeyError):
-                    raise StoreError('CONFLICT', '验收说明或产物不存在、已损坏或无法读取') from None
+            self._check_review_content([data["notes_ref"], *task["evidence"]])
             review = self.get_review(review_id)
             # The frozen stream schema has no review event; this invalidates task views.
             self.append_stream_event("task.updated", task)
