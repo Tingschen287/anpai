@@ -17,10 +17,13 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
+from urllib.parse import quote
 
 from ._environment import child_environment
 from .claude import ConnectorError, LeaseGate, Session, Turn
+from ._process import ProcessLifecycle
 
 
 class GrokLeaseGate(LeaseGate):
@@ -41,7 +44,8 @@ class _Prompt:
     sent: int = 0
 
 
-class GrokConnector:
+class GrokConnector(ProcessLifecycle):
+    interrupt_exit_codes = (130, -signal.SIGINT)
     external_isolation = 'none'
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
@@ -61,6 +65,7 @@ class GrokConnector:
         # may grant it; the service must not flip this for an unknown checkout.
         self.trust_folder = bool(trust_folder)
         self.turn_timeout, self.cancel_timeout = turn_timeout, cancel_timeout
+        self._pending_prompts = []
 
     def start(self, session_id, workdir, *, lease_id, generation, principal):
         with self.gate.hold(session_id, lease_id, generation, principal) as resource:
@@ -86,11 +91,36 @@ class GrokConnector:
             raise
         return _Prompt(path, directory, data)
 
+    @staticmethod
+    def _session_created(session):
+        """Grok's native per-workdir journal proves this UUID exists."""
+        try:
+            if str(uuid.UUID(session.native_id)) != session.native_id:
+                return False
+            home = session.env.get("GROK_HOME", os.environ.get("GROK_HOME"))
+            if not home:
+                user_home = session.env.get("HOME", os.environ.get("HOME", str(Path.home())))
+                home = str(Path(user_home) / ".grok")
+            workspace = Path(home) / "sessions" / quote(session.workdir, safe="")
+            directory = workspace / session.native_id
+            if workspace.is_symlink() or directory.is_symlink():
+                return False
+            for name in ("events.jsonl", "updates.jsonl", "chat_history.jsonl"):
+                journal = directory / name
+                if not journal.is_symlink() and journal.is_file():
+                    info = journal.stat()
+                    if info.st_nlink == 1 and info.st_size > 0:
+                        return True
+            return False
+        except (OSError, TypeError, ValueError):
+            return False
+
     def send(self, session, turn_id, text, *, lease_id, generation, principal):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         prompt = None
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
+            self._retire_pending_prompts()
             self._check(session, resource)
             old = self.gate.turns.get(resource)
             if (session.state != "idle" or
@@ -98,6 +128,11 @@ class GrokConnector:
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
+            if old and session.fresh:
+                if not self._session_created(session):
+                    # The UUID may exist even if its confirmation is unavailable.
+                    raise ConnectorError("SESSION_START_UNCONFIRMED")
+                session.fresh = False
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
@@ -109,6 +144,11 @@ class GrokConnector:
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
+            # Grok emits its native id only in the final end record, which may
+            # never arrive after an interrupt. Choose it before the first launch.
+            if session.native_id is None:
+                session.native_id, session.fresh = str(uuid.uuid4()), True
+                self.gate.bind(session.native_id, resource)
             # ``--prompt-file`` triggers headless mode just like -p, but keeps the prompt
             # out of argv (visible in ps) and out of shell interpolation.
             argv = [*self.command, "--output-format", "streaming-json",
@@ -130,6 +170,10 @@ class GrokConnector:
                                                 stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE,
                                                 start_new_session=True)
+                try:
+                    turn.root_identity = self._process_info(turn.process.pid)
+                except Exception:
+                    turn.root_identity = None
             except (OSError, ValueError):
                 self._discard(prompt)
                 self._unknown(turn, "spawn_failed")
@@ -146,15 +190,7 @@ class GrokConnector:
             turn = session.turn
             if not turn or turn.state not in ("running", "cancel_pending"):
                 raise ConnectorError("CONFLICT")
-            if turn.cancel_at is None:
-                try:
-                    self.gate.signal(turn, (lease_id, generation, principal), signal.SIGINT)
-                except ProcessLookupError:
-                    raise ConnectorError("CONFLICT") from None
-                except OSError:
-                    raise ConnectorError("SIGNAL_FAILED") from None
-                turn.cancel_at = time.monotonic()
-                turn.state = "cancel_pending"
+            self._interrupt_process(turn, (lease_id, generation, principal))
             return turn
 
     def resume(self, previous, session_id, *, lease_id, generation, principal,
@@ -191,9 +227,10 @@ class GrokConnector:
         turn.events.put(dict(type=event_type, data=data))
 
     def _unknown(self, turn, reason):
-        if turn.state != "unknown":
+        if not turn.unknown_reported:
             self._emit(turn, "error", dict(code=reason, state="unknown"))
-            turn.state = turn.session.state = "unknown"
+            turn.unknown_reported = True
+        turn.state = turn.session.state = "unknown"
 
     @staticmethod
     def _usage(raw):
@@ -213,6 +250,15 @@ class GrokConnector:
         if not isinstance(raw, dict):
             raise ValueError("invalid record")
         kind = raw.get("type")
+        for key in ("sessionId", "session_id"):
+            if key in raw and turn.session.native_id and raw[key] != turn.session.native_id:
+                raise ValueError("native id changed")
+        # A model/tool event proves the explicitly named session accepted this
+        # prompt, even if SIGINT prevents Grok from emitting its final end line.
+        # The next turn must resume that session instead of creating it again.
+        if (turn.session.native_id and turn.session.fresh and
+                kind in ("text", "thought", "tool_call", "usage")):
+            turn.session.fresh = False
         if kind == "text":
             data = raw.get("data")
             if not isinstance(data, str):
@@ -253,7 +299,10 @@ class GrokConnector:
             if terminal:
                 self._emit(turn, "done" if state == "succeeded" else "error", payload)
             if not turn.result_seen and turn.state != "unknown":
-                turn.state = state
+                if turn.cancel_at is None:
+                    turn.result_state = state
+                else:
+                    turn.state = state
             turn.result_seen = True
         elif kind == "error":
             if turn.cancel_at:
@@ -264,7 +313,7 @@ class GrokConnector:
                 state = "failed"
                 terminal = not turn.result_seen or turn.state == "unknown"
                 if not turn.result_seen and turn.state != "unknown":
-                    turn.state = state
+                    turn.result_state = state
                 if terminal:
                     self._emit(turn, "error", dict(state=state, code="grok_error"))
                 turn.result_seen = True
@@ -280,37 +329,87 @@ class GrokConnector:
         except OSError:
             pass
 
-    @staticmethod
-    def _kill(turn):
-        try:
-            os.killpg(turn.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+    def _retire_pending_prompts(self):
+        # Called under the gate lock. Uncertain readers keep their descriptor.
+        pending = []
+        for turn, prompt in self._pending_prompts:
+            try:
+                if self._no_fifo_readers(prompt):
+                    self._discard(prompt)
+                    continue
+                if turn.cancel_at is not None and turn.process.poll() is not None:
+                    alive, issue = self._inspect_stop(turn)
+                    if not alive and issue is None:
+                        self._discard(prompt)
+                        continue
+            except Exception:
+                pass
+            pending.append((turn, prompt))
+        self._pending_prompts = pending
 
     @staticmethod
-    def _stopped(turn):
+    def _no_fifo_readers(prompt):
         try:
-            os.killpg(turn.process.pid, 0)
-        except OSError as error:
-            return error.errno == errno.ESRCH
+            # An empty write cannot deliver another byte. EPIPE proves that
+            # all FIFO readers have closed; a successful write proves nothing.
+            os.write(prompt.fd, b"")
+        except BrokenPipeError:
+            return True
+        except OSError:
+            pass
         return False
+
+    def _discard_after_exit(self, turn, prompt):
+        # The root can exit while a descendant still holds the read end. EOF
+        # would make the prefix look like a complete prompt to that reader.
+        if (prompt.fd is None or (turn.cancel_at is not None and turn.stopped)
+                or self._no_fifo_readers(prompt)):
+            self._discard(prompt)
+            return
+        with self.gate.lock:
+            self._pending_prompts.append((turn, prompt))
+            # Even a successful root exit is insufficient when a partial
+            # prompt may still be held by an inherited reader.
+            turn.stopped = False
+            self._unknown(turn, "prompt_delivery_unconfirmed")
+
+        def retire_briefly():
+            for _ in range(40):
+                time.sleep(.05)
+                with self.gate.lock:
+                    self._retire_pending_prompts()
+                    if not any(item[1] is prompt for item in self._pending_prompts):
+                        return
+
+        threading.Thread(target=retire_briefly, daemon=True).start()
 
     def _run(self, turn, prompt):
         proc, pending = turn.process, bytearray()
         started = time.monotonic()
         failure = None
+        cleaned, cleanup_time = False, 0.0
+        next_sample, detached = started + 1.0, set()
+        delivery_cancelled = False
         try:
             with selectors.DefaultSelector() as selector:
                 for stream in (proc.stdout, proc.stderr):
                     os.set_blocking(stream.fileno(), False)
                     selector.register(stream, selectors.EVENT_READ)
-                while selector.get_map() or proc.poll() is None:
+                while selector.get_map() or self._poll(turn) is None:
+                    finished, cleaned, cleanup_time, next_sample = self._advance_lifecycle(
+                        turn, selector, cleaned, cleanup_time, next_sample, detached)
+                    if finished:
+                        break
                     now = time.monotonic()
-                    if now - started > self.turn_timeout or (
-                            turn.cancel_at is not None and now - turn.cancel_at > self.cancel_timeout):
+                    if turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout:
+                        failure = "interrupt_timeout"
+                        break
+                    if now - started > self.turn_timeout:
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
                         break
-                    if prompt.sent < len(prompt.data):
+                    if turn.cancel_at is not None:
+                        delivery_cancelled = True
+                    if not delivery_cancelled and prompt.sent < len(prompt.data):
                         if prompt.fd is None:
                             try:
                                 prompt.fd = os.open(prompt.path, os.O_WRONLY | os.O_NONBLOCK)
@@ -321,6 +420,10 @@ class GrokConnector:
                             try:
                                 prompt.sent += self.gate.write(turn, prompt.fd,
                                     prompt.data[prompt.sent:prompt.sent + 65536], check_running=True)
+                            except ConnectorError as error:
+                                if error.code != "INPUT_CANCELLED" or turn.cancel_at is None:
+                                    raise
+                                delivery_cancelled = True
                             except BlockingIOError:
                                 pass
                             if prompt.sent == len(prompt.data):
@@ -353,27 +456,8 @@ class GrokConnector:
                         self._map(turn, json.loads(pending))
         except ConnectorError as error:
             failure = error.code
-        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        except Exception:
             failure = "invalid_stream"
         finally:
-            # A receipt does not release the resource while the process can write.
-            self._kill(turn)
-            proc.wait()
-            for stream in (proc.stdout, proc.stderr):
-                stream.close()
-            self._discard(prompt)
-            with self.gate.lock:
-                turn.stopped = self._stopped(turn)
-                # A failure receipt can explain a normal nonzero exit. Signals
-                # and nonzero exits after success leave the execution unknown.
-                reported_failure = (proc.returncode > 0 and turn.cancel_at is None and
-                                    turn.state == "failed")
-                abnormal_exit = proc.returncode != 0 and not reported_failure
-                if failure or abnormal_exit or not turn.result_seen or not turn.stopped:
-                    self._unknown(turn, failure or ("abnormal_exit" if abnormal_exit else "missing_receipt"))
-                elif turn.state == "unknown":
-                    turn.session.state = "unknown"
-                else:
-                    turn.session.state = "idle"
-                turn.drained.set()
-                turn.events.put(None)
+            self._finish_lifecycle(turn, (proc.stdout, proc.stderr), failure, cleaned, detached,
+                                   after_exit=lambda: self._discard_after_exit(turn, prompt))
