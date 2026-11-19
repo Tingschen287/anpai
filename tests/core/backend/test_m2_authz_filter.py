@@ -4,10 +4,16 @@ import hashlib
 import json
 import threading
 
+from core.api import APIError
+from core.backend import seed
 from core.backend.events import rows
 from core.backend.sessions import save_text
-from core.channel import Actor, Channel
-from test_tasks import TaskFixture
+from core.channel import Actor, Channel, ChannelError
+from test_tasks import FakeConnector, TaskFixture
+
+
+class ToolPolicyFake(FakeConnector):
+    external_isolation = 'tool_policy'
 
 
 class L4PermissionsTests(TaskFixture):
@@ -17,6 +23,46 @@ class L4PermissionsTests(TaskFixture):
             'executors': [{'cli': 'fake', 'model': 'm1', 'effort': 'low'}],
             'studio': 'test', 'brief': 'test/brief.md',
             'listen': {'version': 1, 'rules': []}, 'trust': trust})[1]
+
+    def test_seeded_supervisor_old_session_can_mutate_after_rename(self):
+        self.backend.connectors['claude-code'] = FakeConnector()
+        supervisor = seed.ensure(self.store)
+        _, headers = self.session(supervisor)
+        patch_task, dispatch_task = self.task(supervisor), self.task(supervisor)
+        executor, _ = self.session(self.typed('worker', 'worker'))
+        renamed = {**seed.DEFAULT, 'name': 'renamed supervisor'}
+        self.call('put_bots_id', renamed, id=supervisor['id'], headers={'If-Match': '"1"'})
+        barrier = threading.Barrier(2)
+
+        def mutate(operation, body, **kwargs):
+            barrier.wait(timeout=5)
+            try:
+                return self.call(operation, body, **kwargs)[0]
+            except APIError as exc:
+                return exc.status
+
+        with ThreadPoolExecutor(2) as pool:
+            patch = pool.submit(mutate, 'patch_tasks_id', {'state': 'running'},
+                                id=patch_task['id'], headers={**headers, 'If-Match': '"1"'})
+            run = pool.submit(mutate, 'post_runs', self.run_input(dispatch_task, executor),
+                              headers=headers)
+            self.assertEqual([patch.result(), run.result()], [200, 201])
+
+        self.call('put_bots_id', {**renamed, 'type': 'worker'}, id=supervisor['id'],
+                  headers={'If-Match': '"2"'})
+        self.assertEqual(self.error('FORBIDDEN', 'patch_tasks_id', {'state': 'running'},
+                                    id=dispatch_task['id'], headers={**headers, 'If-Match': '"1"'}), 403)
+        self.assertEqual(self.error('FORBIDDEN', 'post_runs', self.run_input(dispatch_task, executor),
+                                    headers=headers), 403)
+
+        other_definition = {**seed.DEFAULT, 'name': 'different bot', 'type': 'worker'}
+        other = self.store.create_bot('other-bot', other_definition['name'], other_definition)
+        _, other_headers = self.session(other)
+        self.call('put_bots_id', {**other_definition, 'type': 'supervisor'}, id=other['id'],
+                  headers={'If-Match': '"1"'})
+        other_task = self.task(other)
+        self.assertEqual(self.error('FORBIDDEN', 'patch_tasks_id', {'state': 'running'},
+                                    id=other_task['id'], headers={**other_headers, 'If-Match': '"1"'}), 403)
 
     def test_a03_concurrent_mutations_require_task_supervisor(self):
         owner = self.typed('owner', 'supervisor')
@@ -53,8 +99,7 @@ class L4PermissionsTests(TaskFixture):
     def test_a04_late_run_completion_does_not_create_read_only_exemption(self):
         owner = self.typed('owner', 'supervisor')
         worker, reviewer = self.typed('worker', 'worker'), self.typed('reviewer', 'worker')
-        driver = self.backend.connectors['fake']
-        driver.external_isolation = 'tool_policy'
+        self.backend.connectors['fake'] = ToolPolicyFake()
         task = self.patch_task(self.task(owner, change=False), {'state': 'running'})
         session, _ = self.session(worker)
         _, reviewer_headers = self.session(reviewer)
@@ -99,8 +144,122 @@ class L4PermissionsTests(TaskFixture):
         self.assertEqual(rows(self.store, 'SELECT mid FROM messages ORDER BY rowid'),
                          [{'mid': 'source'}, {'mid': 'next'}])
 
+    def test_forward_excludes_event_session_even_when_explicit(self):
+        sender = self.typed('sender', 'supervisor')
+        target = self.typed('target', 'worker')
+        session, headers = self.session(sender)
+        channel = Channel(self.store)
+        actor = Actor.from_bot(self.store, sender['id'], session['id'])
+        ref = save_text(self.backend, 'forwarded fixture', sender['id'])
+        body = {'mid': 'forwarded', 'thread': 'channel', 'kind': 'receipt',
+                'to': target['id'], 'body_ref': ref}
+        self.assertEqual(self.error('NOT_FOUND', 'post_messages_mid_forward', body,
+                                    headers=headers, mid='source'), 404)
+        channel.deliver(dict(body, mid='source', to=sender['id']), actor=actor, session_id=session['id'])
+        event = self.store.create_session('event-session', target['id'], 'fake', 'event', 'test')
+        self.store.transition_session(event['id'], 'idle')
+        self.store.transition_session(event['id'], 'busy')
+        self.assertEqual(self.error('FORBIDDEN', 'post_sessions_id_messages', body,
+                                    headers={'X-Anpai-Lease': 'fixture', 'X-Anpai-Fence': '1'},
+                                    id=event['id']), 403)
+        with self.subTest(selection='bot'):
+            self.assertEqual(self.error('FORBIDDEN', 'post_messages_mid_forward', body,
+                                        headers=headers, mid='source'), 403)
+        with self.subTest(selection='session'):
+            with self.assertRaises(ChannelError) as refused:
+                channel.forward('source', dict(body, mid='explicit'), actor=actor, session_id=event['id'])
+            self.assertEqual(refused.exception.code, 'FORBIDDEN')
+        self.assertEqual(self.store.list_messages(event['id'])['items'], [])
+
+        human, _ = self.session(target)
+        self.store.transition_session(human['id'], 'busy')
+        self.store.transition_session(event['id'], 'idle')
+        status, receipt = self.call('post_messages_mid_forward', dict(body, mid='human'),
+                                    headers=headers, mid='source')
+        self.assertEqual((status, receipt['session_id']), (201, human['id']))
+
 
 class L4FilterTests(TaskFixture):
+    def test_late_tool_result_masks_credential_suffixes_and_preserves_counts(self):
+        opaque = {'OPENAI_API_KEY': 'fixture-key-value', 'Ci_Token': 'fixture-token-value',
+                  'service_secret': 'fixture-secret-value', 'DB_PASSWORD': 'fixture-pass-value'}
+        ordinary = {'input_tokens': 41, 'max_tokens': 100, 'text': 'plain-identifier-' * 10,
+                    'sha256': hashlib.sha256(b'irrelevant fixture data').hexdigest()}
+        owner, executor = self.bot('owner'), self.bot('executor')
+        session, _ = self.session(executor)
+        ordinary['session_id'] = session['id']
+
+        def send(turn, text):
+            turn.finish('succeeded')
+            turn.event('tool_result', {'details': [opaque | ordinary], 'content': json.dumps(opaque)})
+
+        self.backend.connectors['fake'].send = send
+        run = self.make_run(self.task(owner), session)
+        masked = dict.fromkeys(opaque, '[REDACTED]')
+        expected = {'details': [masked | ordinary], 'content': json.dumps(masked)}
+        stored = rows(self.store, 'SELECT payload, late FROM turn_events WHERE turn_id=? AND kind=?',
+                      run['id'], 'tool_result')
+        self.assertEqual(stored[0]['late'], 1)
+        self.assertEqual(json.loads(stored[0]['payload']), expected)
+        streamed = [item['data']['payload'] for item in self.backend.events.page(0, 100)['items']
+                    if item['type'] == 'session.turn_event' and item['data']['kind'] == 'tool_result']
+        self.assertEqual(streamed, [expected])
+
+    def test_split_registered_secret_across_usage_and_after_finish(self):
+        secret = 'fixture-active-start-fixture-active-end'
+        late = 'fixture-late-start-fixture-late-end'
+        self.backend.intake.files.secrets = (secret, late)
+
+        def send(turn, text):
+            turn.output('prefix ' + secret[:19])
+            turn.event('usage', {'input_tokens': 4})
+            turn.output(secret[19:] + '\n')
+            turn.finish('succeeded')
+            turn.output(late[:18])
+            turn.output(late[18:] + '\n')
+
+        self.backend.connectors['fake'].send = send
+        owner, executor = self.bot('owner'), self.bot('executor')
+        session, _ = self.session(executor)
+        run = self.make_run(self.task(owner), session)
+        stored = rows(self.store, 'SELECT kind, payload, late FROM turn_events WHERE turn_id=? ORDER BY rowid',
+                      run['id'])
+        self.assertEqual([(item['kind'], item['late']) for item in stored],
+                         [('usage', 0), ('text', 0), ('done', 0)])
+        self.assertEqual(json.loads(stored[1]['payload'])['chunk'], 'prefix [REDACTED]\n')
+        streamed = [item['data']['chunk'] for item in self.backend.events.page(0, 100)['items']
+                    if item['type'] == 'session.output' and item['data']['turn_id'] == run['id']]
+        self.assertEqual(streamed, ['prefix [REDACTED]\n'])
+
+    def test_json_escaped_secret_is_masked_before_upload_and_artifact_hashes(self):
+        secret = 'fixture 顶部\nfixture "尾部"\\end'
+        data = '\n'.join(json.dumps({'fixture': secret}, ensure_ascii=flag) for flag in (True, False))
+        filtered = '\n'.join([json.dumps({'fixture': '[REDACTED]'})] * 2)
+        body = {'text': data, 'media_type': 'text/plain'}
+        old = self.call('post_v1_content', body)[1]
+        self.backend.intake.files.secrets = (secret,)
+        worker = self.backend.connectors['fake']
+        worker.workspace = self.directory / 'workspace'
+        studio = worker.workspace / 'test'
+        studio.mkdir(parents=True)
+
+        def send(turn, text):
+            (studio / 'fixture.jsonl').write_text(data, encoding='utf-8')
+            turn.finish('succeeded')
+
+        worker.send = send
+        owner, executor = self.bot('owner'), self.bot('executor')
+        session, _ = self.session(executor)
+        self.make_run(self.task(owner), session)
+        status, new = self.call('post_v1_content', body)
+        self.assertEqual(status, 201)
+        attached = self.store.list_messages(session['id'])['items'][-1]['body_ref']
+        for ref, expected in ((new, filtered), (attached, '\nArtifact: fixture.jsonl\n' + filtered), (old, data)):
+            with self.subTest(path=ref['path']):
+                self.assertEqual(ref['sha256'], hashlib.sha256(expected.encode()).hexdigest())
+                result = self.call('get_v1_content_sha256', sha256=ref['sha256'])[1]
+                self.assertEqual(result['text'], expected)
+
     def test_a17_filters_structured_stream_and_handoff_before_hashing(self):
         worker = self.backend.connectors['fake']
         worker.workspace = self.directory / 'workspace'

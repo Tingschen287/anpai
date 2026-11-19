@@ -5,15 +5,17 @@ private-key blocks are replaced whole. Streaming callers hold a tail that
 could still grow: the unfinished line, and any private-key block that has
 not reached its END line.
 """
+import json
 import re
 
 _MASK = '[REDACTED]'
+_FIELD_SUFFIXES = r'[a-z0-9_]+_(?:api_key|token|secret|password)'
 _FIELD_NAMES = (r'password|passwd|api[_-]?key|secret|token|access[_-]?token|'
-                r'refresh[_-]?token|client[_-]?secret|authorization|private[_-]?key')
+                r'refresh[_-]?token|client[_-]?secret|authorization|private[_-]?key|' + _FIELD_SUFFIXES)
 _SECRET_FIELD = re.compile(_FIELD_NAMES, re.I)
 _JSON_SECRET = re.compile(r'(?i)("(?:' + _FIELD_NAMES + r')"\s*:\s*)"(?:[^"\\]|\\.)*"')
 
-SECRET = re.compile(r'(?i)\b(password|passwd|api[_-]?key|secret|token)(\s*[=:]\s*)[^\s;,&]+'
+SECRET = re.compile(r'(?i)\b(password|passwd|api[_-]?key|secret|token|' + _FIELD_SUFFIXES + r')(\s*[=:]\s*)[^\s;,&]+'
                     r'|\b(bearer\s+)[\w.~+/-]+=*')
 _SK = re.compile(r'(?<![A-Za-z0-9])sk-(?:ant-)?[A-Za-z0-9_-]{20,}')
 _GHP = re.compile(r'(?<![A-Za-z0-9_])ghp_[A-Za-z0-9]{36}(?![A-Za-z0-9])')
@@ -42,9 +44,10 @@ def redact(text, *, secrets=()):
         return [redact(item, secrets=secrets) for item in text]
     if not isinstance(text, str):
         return text
-    for secret in secrets:
-        if secret:
-            text = text.replace(secret, _MASK)
+    spellings = (value for secret in secrets if secret for value in (
+        secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]))
+    for value in sorted(dict.fromkeys(spellings), key=len, reverse=True):
+        text = text.replace(value, _MASK)
     text = _JSON_SECRET.sub(r'\1"[REDACTED]"', text)
     text = _PEM_CLOSED.sub(_MASK, text)
     text = _PEM_OPEN.sub('[REDACTED]', text)

@@ -11,7 +11,6 @@ from datetime import datetime, timedelta, timezone
 from core.api.events import APIError
 from core.store import TerminalLeaseUnconfirmed
 
-from . import seed
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
 from .redact import redact, split_stream
@@ -278,16 +277,12 @@ class Turn:
         until its END line, or until the turn flushes.
         """
         hold(self.backend)
-        text = ''
         with self.lock:
-            self.pending += chunk
             if self.closed:
-                text, self.pending = self.pending, ''
-            else:
-                text, self.pending = split_stream(self.pending, secrets=self.backend.intake.files.secrets)
-            if text:
-                self._text(text)
-        if text:
+                return  # A late fragment has no safe boundary after the final flush.
+            text, self.pending = split_stream(self.pending + chunk, secrets=self.backend.intake.files.secrets)
+            published = bool(text) and self._text(text)
+        if published:
             reached(self.backend, 'output_published')
 
     def event(self, kind, payload):
@@ -296,7 +291,7 @@ class Turn:
             raise ValueError(kind)
         hold(self.backend)
         with self.lock:
-            self._flush()
+            # Non-text reports do not end a pending text fragment.
             self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload)
 
     def finish(self, state, payload=None):
@@ -346,12 +341,15 @@ class Turn:
         text = redact(raw, secrets=self.backend.intake.files.secrets)
         store = self.backend.store
         with atomic(store):
+            if store.get_turn(self.id)['state'] not in ('running', 'cancel_pending'):
+                return False
             late = store.append_turn_event(self.id, 'text', {'chunk': text, 'offset': self.offset})['late']
             store.append_stream_event('session.output', {'session_id': self.session['id'], 'chunk': text,
                                                          'offset': self.offset, 'turn_id': self.id, 'late': late})
         if not late:
             self.reply.append(text)
         self.offset += len(text.encode('utf-8'))
+        return True
 
     def _event(self, kind, payload):
         payload = scrub(payload, secrets=self.backend.intake.files.secrets)
@@ -632,29 +630,6 @@ def interrupt(backend, params, query, body, headers):
     return status, result
 
 
-def _resume_definition(store, session, current):
-    version = session['bot_version']
-    if current['version'] == version:
-        definition = current['definition']
-    else:
-        # The ledger's bot_versions table keeps hashes. Bot write receipts keep definitions.
-        bot_id = session['bot_id']
-        receipts = rows(store, "SELECT response FROM idempotency WHERE "
-                        "((method='POST' AND path='/v1/bots') OR (method='PUT' AND path=?)) "
-                        "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
-                        f'/v1/bots/{bot_id}', bot_id, version)
-        if receipts:
-            definition = json.loads(receipts[0]['response'])
-        else:
-            # The default supervisor was seeded directly, without an HTTP write receipt.
-            seeded = json.dumps(seed.DEFAULT, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
-            digest = hashlib.sha256(seeded.encode('utf-8')).hexdigest()
-            if version != 1 or store.get_bot(bot_id, version)['content_hash'] != digest:
-                raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
-            definition = seed.DEFAULT
-    return definition
-
-
 def resume(backend, params, query, body, headers):
     """Explicit owner resume: a new Session on the same native resource; old records stay."""
     validate('ResumeInput', body)
@@ -682,7 +657,9 @@ def resume(backend, params, query, body, headers):
         if reason:
             raise APIError(409, 'CONFLICT', reason)
         bot = store.get_bot(old['bot_id'])
-        definition = _resume_definition(store, old, bot)
+        definition = store._session_bot_definition(old, bot)
+        if not definition:
+            raise APIError(409, 'CONFLICT', 'Original bot version configuration is unavailable')
         executor = next((item for item in definition['executors'] if item['cli'] == old['cli']), None)
         if executor is None:
             raise APIError(409, 'CONFLICT', 'Original bot version has no matching executor')

@@ -285,7 +285,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(self.state(s, receipt), 'interrupted')
         turn.output('after receipt')
         mine = [(e['type'], e['data']['late']) for e in self.stream() if e['data'].get('turn_id') == receipt['turn']['id']]
-        self.assertEqual(mine, [('session.output', False), ('session.output', True), ('session.turn_event', True), ('session.output', True)])
+        self.assertEqual(mine, [('session.output', False), ('session.output', True), ('session.turn_event', True)])
         self.fails(409, 'CONFLICT', 'post_sessions_id_interrupt', None, fence, id=s['id'])
         following = self.send(s, fence, 'next')
         self.assertNotEqual(following['turn']['id'], receipt['turn']['id'])

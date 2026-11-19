@@ -189,7 +189,7 @@ class Channel:
     def _forward(self, source_mid, body, actor, session_id, bot_id, auto_wake):
         actor = self._actor(actor)
         source = self._message(source_mid)
-        session = self._target(session_id, bot_id)
+        session = self._target(session_id, bot_id, for_forward=True)
         hop = source['hop'] + 1
         trust = TRUST[min(TRUST.index(actor.trust), TRUST.index(source['trust']))]
         if not isinstance(body, dict):
@@ -256,16 +256,17 @@ class Channel:
         item['body_ref'] = json.loads(item['body_ref'])
         return item
 
-    def _target(self, session_id, bot_id):
+    def _target(self, session_id, bot_id, *, for_forward=False):
         if (session_id is None) == (bot_id is None):
             raise ChannelError('INVALID_REQUEST', 'give exactly one of session_id or bot_id')
         if session_id is not None:
             return self.store.get_session(session_id)
         self.store.get_bot(bot_id)  # NOT_FOUND for an unknown bot before looking at sessions
+        # With only event sessions, let require_forward return the same 403 as an explicit target.
         found = _select(self.store,
-                        "SELECT id,bot_id,state FROM sessions WHERE bot_id=? AND state!='ended'"
-                        " ORDER BY CASE state WHEN 'idle' THEN 0 WHEN 'busy' THEN 1"
-                        " WHEN 'starting' THEN 2 ELSE 3 END, rowid DESC LIMIT 1", bot_id)
+                        "SELECT id,bot_id,state,origin FROM sessions WHERE bot_id=? AND state!='ended'"
+                        " ORDER BY (? AND origin='event'), CASE state WHEN 'idle' THEN 0 WHEN 'busy' THEN 1"
+                        " WHEN 'starting' THEN 2 ELSE 3 END, rowid DESC LIMIT 1", bot_id, for_forward)
         if not found:
             raise ChannelError('NOT_FOUND', 'target bot has no live session', bot_id=bot_id)
         return found[0]

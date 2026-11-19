@@ -20,6 +20,19 @@ _LOG = logging.getLogger(__name__)
 DEFAULT_STREAM_MAX_EVENTS = 10000
 SUPERVISOR_TYPES = frozenset(("supervisor", "lead"))
 
+# Keep the v1 definition used for seeding and historical hash checks identical.
+_DEFAULT_SUPERVISOR_V1 = {
+    "name": "主管",
+    "avatar": "主",
+    "type": "supervisor",
+    "mode": "resident",
+    "executors": [{"cli": "claude-code", "model": "sonnet", "effort": "low"}],
+    "studio": ".",
+    "brief": "brief.md",
+    "listen": {"version": 1, "rules": []},
+    "trust": "owner",
+}
+
 
 class StoreError(Exception):
     def __init__(self, code, message=None):
@@ -550,6 +563,8 @@ class Store:
                 raise StoreError("CONFLICT", "unknown content object")
 
     def require_forward(self, source, body_ref, *, bot_id, principal, target):
+        if target["origin"] == "event":
+            raise StoreError("FORBIDDEN", "不能向外部事件会话转发")
         target_bot = self.get_bot(target["bot_id"])["definition"]
         sender = self.get_bot(bot_id)["definition"]
         participants = (source["from"], source["to"])
@@ -1138,13 +1153,24 @@ class Store:
             return task
 
     def _session_bot_definition(self, session, bot):
-        if session["bot_version"] == bot["version"]:
+        bot_id, version = session["bot_id"], session["bot_version"]
+        if version == bot["version"]:
             return bot["definition"]
-        row = self._conn.execute(
-            "SELECT response FROM idempotency WHERE method IN ('POST','PUT') "
-            "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
-            (session["bot_id"], session["bot_version"])).fetchone()
-        return json.loads(row["response"]) if row else {}
+        # Bot versions retain hashes; the HTTP write receipts retain the definitions.
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT response FROM idempotency WHERE "
+                "((method='POST' AND path='/v1/bots') OR (method='PUT' AND path=?)) "
+                "AND json_extract(response,'$.id')=? AND json_extract(response,'$.version')=?",
+                (f"/v1/bots/{bot_id}", bot_id, version)).fetchone()
+            if row:
+                return json.loads(row["response"])
+            # The first-start supervisor has no HTTP write receipt.
+            if version == 1:
+                digest = hashlib.sha256(_json(_DEFAULT_SUPERVISOR_V1).encode("utf-8")).hexdigest()
+                if self.get_bot(bot_id, version)["content_hash"] == digest:
+                    return _DEFAULT_SUPERVISOR_V1
+        return {}
 
     def require_task_supervisor(self, task, principal):
         if principal == "local":
