@@ -629,6 +629,40 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         with self.assertRaises(ConnectorError):
             self.send()
 
+    def test_thread_start_failure_reaps_process_and_closes_prompt(self):
+        prompt = self.cli._write_prompt('{}')
+        fds = (prompt.read_fd, prompt.fd)
+        self.addCleanup(self.cli._discard, prompt)
+        failure = RuntimeError("synthetic thread start failure")
+        with (mock.patch.object(self.cli, "_write_prompt", return_value=prompt),
+              mock.patch("threading.Thread.start", side_effect=failure),
+              self.assertRaises(RuntimeError) as raised):
+            self.send()
+
+        turn = self.session.turn
+        process = turn.process
+
+        def reap_on_failure():
+            with process:
+                if process.poll() is None:
+                    process.kill()
+
+        self.addCleanup(reap_on_failure)
+        self.assertIs(raised.exception, failure)
+        self.assertEqual(process.returncode, -signal.SIGKILL)
+        self.assertTrue(process.stdout.closed)
+        self.assertTrue(process.stderr.closed)
+        self.assertIsNone(prompt.fd)
+        self.assertIsNone(prompt.read_fd)
+        for fd in fds:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+        self.assertEqual(self.session.state, "unknown")
+        self.assertEqual(turn.wait(0), "unknown")
+        events = list(turn.read(timeout=0))
+        self.assertEqual([e["data"]["payload"] for e in events],
+                         [dict(code="thread_start_failed", state="unknown")])
+
 
 @unittest.skipUnless(os.environ.get("ANPAI_REAL_GROK") == "1",
                      "opt in: ANPAI_REAL_GROK=1 (2 calls)")

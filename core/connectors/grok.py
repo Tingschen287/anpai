@@ -182,7 +182,16 @@ class GrokConnector(ProcessLifecycle):
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
-            threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
+            try:
+                threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
+            except Exception:
+                proc = turn.process
+                self._finish_lifecycle(
+                    turn, (proc.stdout, proc.stderr), "thread_start_failed",
+                    cleaned=False, detached=(), pending=None, map_record=None,
+                    after_exit=lambda: self._discard(prompt),
+                )
+                raise
             return turn
 
     def interrupt(self, session, *, lease_id, generation, principal):
