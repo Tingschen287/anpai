@@ -1353,7 +1353,17 @@ class Store:
                 return None
             return str(payload.get("code") or payload.get("reason") or "").upper() or None
 
-    def transition_run(self, run_id, status, *, tokens_in=_UNSET, tokens_out=_UNSET, out_dir=None, verdict=None):
+    def reported_run_model(self, run_id):
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT json_extract(payload,'$.model') AS model FROM turn_events "
+                "WHERE turn_id=? AND late=0 AND kind IN ('done','error') "
+                "AND json_type(payload,'$.model')='text' AND length(json_extract(payload,'$.model'))>0 "
+                "ORDER BY seq DESC LIMIT 1", (run_id,)).fetchone()
+        return row['model'] if row else None
+
+    def transition_run(self, run_id, status, *, tokens_in=_UNSET, tokens_out=_UNSET, out_dir=None, verdict=None,
+                       model=None):
         """Record a verified execution transition. Unknown is never automatically retried."""
         with self._write():
             old = self.get_run(run_id)
@@ -1361,10 +1371,12 @@ class Store:
                     tokens_in is _UNSET or tokens_in == old["tokens_in"],
                     tokens_out is _UNSET or tokens_out == old["tokens_out"],
                     out_dir is None or out_dir == old["out_dir"],
-                    verdict is None or verdict == old["verdict"])):
+                    verdict is None or verdict == old["verdict"],
+                    model is None or model == old["model"])):
                 return old
-            self._conn.execute("UPDATE runs SET status=?,tokens_in=?,tokens_out=?,out_dir=?,verdict=? WHERE id=?",
-                               (status, old["tokens_in"] if tokens_in is _UNSET else tokens_in,
+            self._conn.execute("UPDATE runs SET status=?,model=?,tokens_in=?,tokens_out=?,out_dir=?,verdict=? WHERE id=?",
+                               (status, model if model is not None else old["model"],
+                                old["tokens_in"] if tokens_in is _UNSET else tokens_in,
                                 old["tokens_out"] if tokens_out is _UNSET else tokens_out,
                                 out_dir if out_dir is not None else old["out_dir"],
                                 verdict if verdict is not None else old["verdict"], run_id))

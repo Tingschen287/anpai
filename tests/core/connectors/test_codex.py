@@ -278,15 +278,42 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         self.turns.append(turn)
         return cli, session, turn
 
+    def test_a19_resumed_session_without_baseline_reports_unknown_usage(self):
+        session = Session('resumed', self.tmp.name, 'resource', native_id='synthetic-native')
+        turn = self.cli.send(session, 'resumed-1', json.dumps({'usage': {
+            'input_tokens': 180, 'cached_input_tokens': 70, 'output_tokens': 25}}), **self.lease())
+        self.turns.append(turn)
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (None, None))
+        turn = self.cli.send(session, 'resumed-2', json.dumps({'usage': {
+            'input_tokens': 200, 'cached_input_tokens': 75, 'output_tokens': 30}}), **self.lease())
+        self.turns.append(turn)
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (15, 5))
+
+    def test_a19_total_only_usage_does_not_guess_input_and_output(self):
+        _, _, turn = self._once('total-only', usage={'total_tokens': 15})
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (None, None))
+
+    def test_a19_missing_cache_usage_does_not_guess_uncached_input(self):
+        _, _, turn = self._once('missing-cache', usage={'input_tokens': 15, 'output_tokens': 4})
+        events, _ = self.output(turn)
+        usage = next(e['data']['payload'] for e in events if e['data'].get('kind') == 'usage')
+        self.assertEqual((usage['input_tokens'], usage['output_tokens']), (None, 4))
+
     def test_11_bare_total_missing_usage_and_cumulative_delta(self):
         _, _, bare = self._once("bare", usage={"total_tokens": 15})
         events, _ = self.output(bare)
         usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
-        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (15, 0))
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (None, None))
         _, _, integer = self._once("integer", usage=21)
         events, _ = self.output(integer)
         usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")
-        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (21, 0))
+        self.assertEqual((usage["input_tokens"], usage["output_tokens"]), (None, None))
         _, _, missing = self._once("missing", usage=None)
         events, _ = self.output(missing)
         usage = next(e["data"]["payload"] for e in events if e["data"].get("kind") == "usage")

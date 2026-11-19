@@ -133,6 +133,14 @@ class DispatchingTests(TaskFixture):
     def test_recovery_settles_run_when_usage_is_not_integer(self):
         self.assert_invalid_usage_does_not_block_recovery([{'input_tokens': 2.5, 'output_tokens': 7}])
 
+    def test_a19_reported_actual_model_is_recorded_on_run(self):
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        self.worker.send = lambda turn, text: turn.finish('succeeded', {'model': 'actual-model'})
+        run = self.make_run(self.task(owner), session)
+        self.assertEqual(self.wait_for_runs(1)[0]['model'], 'actual-model')
+        self.assertEqual(self.store.get_run(run['id'])['model'], 'actual-model')
+
     def test_a25_oversized_combined_artifacts_are_rejected(self):
         owner, worker = self.bot('owner'), self.bot('worker')
         session, _ = self.session(worker)

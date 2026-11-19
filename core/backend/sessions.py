@@ -782,7 +782,8 @@ def startup(backend):
                 tokens_in, tokens_out = _usage(store, run['id'])
             except ValueError:
                 tokens_in, tokens_out = None, None
-            store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out)
+            store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out,
+                                 model=store.reported_run_model(run['id']))
         store.recover_interrupted()
         for row in active:
             store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))

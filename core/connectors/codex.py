@@ -105,6 +105,8 @@ class CodexConnector(ProcessLifecycle):
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
+            if session.native_id and not session.fresh:
+                self._usage.setdefault(session.native_id, (None, None))
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
@@ -194,15 +196,15 @@ class CodexConnector(ProcessLifecycle):
         """Cumulative non-cache input and output. None if this payload reports nothing.
 
         Codex `input_tokens` includes `cached_input_tokens` (OpenAI usage). A bare
-        integer or only `total_tokens` is booked entirely to input. Reasoning tokens
-        are a subset of output and are not added again.
+        integer or only `total_tokens` cannot be split into input and output.
+        Reasoning tokens are a subset of output and are not added again.
         """
         if raw is None:
             return None
         if type(raw) is int:
             if raw < 0:
                 raise ValueError("invalid usage")
-            return (raw, 0)
+            return (None, None)
         if not isinstance(raw, dict):
             raise ValueError("invalid usage")
         inp, out = self._count(raw, "input_tokens"), self._count(raw, "output_tokens")
@@ -210,11 +212,14 @@ class CodexConnector(ProcessLifecycle):
         self._count(raw, "reasoning_output_tokens")
         self._count(raw, "cache_write_input_tokens")
         if inp is None and out is None:
-            return None if total is None else (total, 0)
-        if inp is not None and cached is not None:
-            if cached > inp:
+            return None if total is None else (None, None)
+        if inp is not None:
+            if cached is None:
+                inp = None
+            elif cached > inp:
                 raise ValueError("invalid usage")
-            inp -= cached
+            else:
+                inp -= cached
         return (inp, out)
 
     def _delta(self, native, current):
@@ -228,7 +233,7 @@ class CodexConnector(ProcessLifecycle):
                 delta.append(None)
                 nxt.append(old)
             elif old is None or new >= old:
-                delta.append(new if old is None else new - old)
+                delta.append(None if old is None else new - old)
                 nxt.append(new)
             else:
                 raise ValueError("invalid usage")

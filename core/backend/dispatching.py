@@ -426,7 +426,8 @@ def _watch(backend, run_id, handle, acquired):
             if run['status'] in ('queued', 'running'):
                 tokens_in, tokens_out = _usage(backend.store, run_id)
                 backend.store.transition_run(run_id, TERMINAL[turn['state']],
-                                             tokens_in=tokens_in, tokens_out=tokens_out)
+                                             tokens_in=tokens_in, tokens_out=tokens_out,
+                                             model=backend.store.reported_run_model(run_id))
             _release(backend, run_id, handle, acquired)
         if backend.probe is not None:
             backend.probe.reached('run_finished')
