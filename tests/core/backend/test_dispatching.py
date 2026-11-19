@@ -141,7 +141,7 @@ class DispatchingTests(TaskFixture):
         self.assertEqual(self.wait_for_runs(1)[0]['model'], 'actual-model')
         self.assertEqual(self.store.get_run(run['id'])['model'], 'actual-model')
 
-    def test_a25_oversized_combined_artifacts_are_rejected(self):
+    def test_a25_oversized_combined_artifacts_preserve_success_and_readable_handoff(self):
         owner, worker = self.bot('owner'), self.bot('worker')
         session, _ = self.session(worker)
         studio = self.directory.parent / 'workspace' / 'test'
@@ -152,9 +152,17 @@ class DispatchingTests(TaskFixture):
             turn.finish('succeeded')
         self.worker.send = send
         run = self.make_run(self.task(owner), session)
-        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'failed')
-        self.assertEqual(self.store.get_turn(run['id'])['state'], 'failed')
-        self.assertFalse(any(item['kind'] == 'handoff' for item in self.store.list_messages(session['id'])['items']))
+        self.assertEqual(self.wait_for_runs(1)[0]['status'], 'done')
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'succeeded')
+        handoffs = [item for item in self.store.list_messages(session['id'])['items'] if item['kind'] == 'handoff']
+        self.assertEqual(len(handoffs), 1)
+        ref = handoffs[0]['body_ref']
+        if isinstance(ref, str):
+            ref = json.loads(ref)
+        status, content = self.call('get_v1_content_sha256', sha256=ref['sha256'])
+        self.assertEqual(status, 200)
+        self.assertIn('正文过大未保存', content['text'])
+        self.assertLess(len(content['text'].encode('utf-8')), 1024)
         events = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='error'", run['id'])
         self.assertEqual(json.loads(events[-1]['payload'])['code'], 'HANDOFF_TOO_LARGE')
         self.assertTrue(all((studio / f'artifact-{n}.txt').exists() for n in range(5)))

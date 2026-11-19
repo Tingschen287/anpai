@@ -382,10 +382,9 @@ class Turn:
             except ValueError as exc:
                 if str(exc) != 'HANDOFF_TOO_LARGE':
                     raise
-                self._event('error', {'code': 'HANDOFF_TOO_LARGE',
-                    'reason': '交回正文超过 4 MiB，未保存交回；请检查原始输出与产物'})
-                if state == 'succeeded':
-                    state = 'failed'
+                reason = '交回正文过大未保存（超过 4 MiB）；请检查原始输出与工作目录中的产物'
+                self._event('error', {'code': 'HANDOFF_TOO_LARGE', 'reason': reason})
+                ref = save_text(self.backend, reason, self.session['bot_id'])
         store.transition_turn(self.id, state)
         if ref:
             store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],
