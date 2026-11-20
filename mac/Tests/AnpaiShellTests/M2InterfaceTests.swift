@@ -39,6 +39,16 @@ private actor M2Transport: APITransport {
             if loseFirstWrite { loseFirstWrite = false; throw URLError(.networkConnectionLost) }
             var bot = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             bot["id"] = "b1"; bot["version"] = 4; value = bot
+        } else if path == "/v1/bots" {
+            let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "after" })?.value
+            if after == "0" {
+                value = ["items": [botFixture()], "next_after": 1]
+            } else if after == "1" {
+                let crew = [("b2", "验收者"), ("b3", "执行者")].map { id, name in
+                    botFixture().merging(["id": id, "name": name]) { _, new in new }
+                }
+                value = ["items": crew, "next_after": NSNull()]
+            } else { throw URLError(.badServerResponse) }
         } else if path == "/v1/tasks" {
             let task: [String: Any] = ["id": "t1", "title": "一件活", "owner_bot": "b1", "change": true,
                 "line_id": NSNull(), "graph_ref": NSNull(), "state": "waiting", "evidence": [reference],
@@ -298,6 +308,23 @@ private func client(unavailableConnector: Bool = false) throws -> (APIClient, M2
         model.recordReason(failure)
         #expect(model.reason("r1") == "额度用尽" && model.reason("missing") == "未提供")
     }
+    @Test func workRefreshLoadsNewBotNamesForWorkAndConversation() async throws {
+        struct Proof: HumanProofProviding {
+            func answer(decisionID: String, answer: String) async throws -> String { "" }
+            func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String { "" }
+        }
+        let (client, _, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
+        let conversation = ConversationModel(client: client, proof: Proof())
+        let edited = botFixture().merging(["name": "新主管", "version": 4]) { _, new in new }
+        conversation.bots = [try decode(AnpaiAPI.Bot.self, edited)]
+        let work = conversation.work
+        #expect(work.name("b3") == "b3")
+        await work.refresh()
+        #expect(work.name("b1") == "新主管")
+        #expect(work.name("b2") == "验收者" && work.name("b3") == "执行者")
+        #expect(conversation.bots.map(\.id) == ["b1", "b2", "b3"])
+    }
+
     @Test func graphProjectionCannotMisrepresentAnUnappliedOrMissingState() throws {
         let (client, _, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkModel(client: client)

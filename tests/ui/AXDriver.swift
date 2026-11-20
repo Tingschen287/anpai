@@ -210,6 +210,24 @@ struct Scope {
         return AXUIElementSetAttributeValue(node, kAXValueAttribute as CFString, value as CFString)
     }
 
+    func focusField(_ node: AXUIElement) -> AXError {
+        guard owns(node) else { return .illegalArgument }
+        if (attribute(node, kAXFocusedAttribute) as? Bool) == true { return .success }
+        let result = AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+        guard result == .success else { return result }
+        return (attribute(node, kAXFocusedAttribute) as? Bool) == true ? .success : .failure
+    }
+
+    func edit(_ node: AXUIElement, _ value: String) -> AXError {
+        guard owns(node) else { return .illegalArgument }
+        return replaceFocusedText(value, focus: { focusField(node) }, read: { string(node, kAXValueAttribute) },
+            select: { range in
+                var range = range
+                guard let selection = AXValueCreate(.cfRange, &range) else { return .illegalArgument }
+                return AXUIElementSetAttributeValue(node, kAXSelectedTextRangeAttribute as CFString, selection)
+            }, replace: { AXUIElementSetAttributeValue(node, kAXSelectedTextAttribute as CFString, $0 as CFString) })
+    }
+
     func describe(_ node: AXUIElement) -> [String: Any] {
         guard owns(node) else { return [:] }
         var row = safeTextFields { string(node, $0) }
@@ -244,6 +262,19 @@ struct Scope {
             || ["AXDialog", "AXSystemDialog"].contains(subrole)
             || (attribute(node, kAXModalAttribute) as? Bool) == true
     }
+}
+
+// Replace text through the focused editor instead of setting its display value.
+func replaceFocusedText(_ value: String, focus: () -> AXError, read: () -> String?,
+                        select: (CFRange) -> AXError, replace: (String) -> AXError) -> AXError {
+    let focused = focus()
+    guard focused == .success else { return focused }
+    guard let before = read() else { return .noValue }
+    let selected = select(CFRange(location: 0, length: before.utf16.count))
+    guard selected == .success else { return selected }
+    let replaced = replace(value)
+    guard replaced == .success else { return replaced }
+    return read() == value ? .success : .failure
 }
 
 func safeTextFields(_ read: (String) -> String?) -> [String: Any] {
@@ -517,8 +548,12 @@ struct Driver {
             }
             if command == "check_owned_turn" { return ["ok": true] }
             return actionReply(scope.press(button))
-        case "press", "set", "wait":
-            let action = command == "wait" ? request["action"] as? String ?? "" : command
+        case "press", "set", "wait", "edit", "focus_field":
+            let action = switch command {
+            case "wait": request["action"] as? String ?? ""
+            case "edit", "focus_field": "set"
+            default: command
+            }
             guard let node = tree.select(request, action: action) else { return error("ELEMENT_UNAVAILABLE") }
             if command == "wait" { return ["ok": true, "node": scope.describe(node)] }
             if command == "press" {
@@ -528,7 +563,9 @@ struct Driver {
                 }
                 return actionReply(scope.press(node))
             }
+            if command == "focus_field" { return actionReply(scope.focusField(node), success: "focused") }
             guard let value = request["value"] as? String else { return error("MISSING_VALUE") }
+            if command == "edit" { return actionReply(scope.edit(node, value), success: "edited") }
             return actionReply(scope.set(node, value), success: "set")
         default:
             return error("UNKNOWN_COMMAND")
@@ -546,6 +583,7 @@ case "redaction":
     precondition(Tree(foreign, scope: scope).nodes.isEmpty)
     precondition(scope.describe(foreign).isEmpty && scope.press(foreign) == .illegalArgument)
     precondition(scope.set(foreign, "unused") == .illegalArgument && scope.related(foreign, kAXFocusedUIElementAttribute) == nil)
+    precondition(scope.edit(foreign, "unused") == .illegalArgument && scope.focusField(foreign) == .illegalArgument)
     let fields = safeTextFields { ["AXIdentifier": "private id", kAXRoleAttribute: "AXTextArea",
         kAXSubroleAttribute: "AXPrivateSubrole", kAXTitleAttribute: "private title",
         kAXDescriptionAttribute: "private description", kAXValueAttribute: "private body",
@@ -559,6 +597,25 @@ case "redaction":
     let id = "decision-d-\(String(repeating: "a", count: 32))-option-1"
     precondition(safeTextFields { $0 == "AXIdentifier" ? id : nil }["id"] as? String == id)
     precondition(!allowedIdentifier(id + "\n") && !allowedIdentifier(id + "٣"))
+case "focused-edit":
+    var value = "旧🙂"
+    var actions: [String] = []
+    let result = replaceFocusedText("新🙂", focus: {
+        actions.append("focus"); return .success
+    }, read: {
+        actions.append("read"); return value
+    }, select: { range in
+        precondition(range.location == 0 && range.length == 3)
+        actions.append("select"); return .success
+    }, replace: { text in
+        actions.append("replace"); value = text; return .success
+    })
+    precondition(result == .success && value == "新🙂")
+    precondition(actions == ["focus", "read", "select", "replace", "read"])
+    precondition(replaceFocusedText("未提交", focus: { .success }, read: { value },
+                                    select: { _ in .success }, replace: { _ in .success }) == .failure)
+    precondition(replaceFocusedText("不可聚焦", focus: { .cannotComplete }, read: { preconditionFailure() },
+                                    select: { _ in preconditionFailure() }, replace: { _ in preconditionFailure() }) == .cannotComplete)
 case "confirmation":
     // Use opaque AX handles as identities without reading any of their AX attributes.
     let first = AXUIElementCreateApplication(1)

@@ -4,7 +4,7 @@ import Observation
 @MainActor @Observable
 final class WorkModel {
     let client: APIClient
-    var bots: [AnpaiAPI.Bot] = []
+    var bots: [AnpaiAPI.Bot] = [] { didSet { botDirectoryGeneration += 1 } }
     var tasks: [AnpaiAPI.Task] = []
     var selectedID: String?
     var runs: [AnpaiAPI.Run] = []
@@ -20,6 +20,7 @@ final class WorkModel {
     var projectionUnavailable = false
     var projections: [String: Projection] = [:]
     private var generation = 0
+    private var botDirectoryGeneration = 0
     private var loading = false
 
     struct Projection: Decodable, Sendable {
@@ -52,6 +53,11 @@ final class WorkModel {
         default: return "unknown"
         }
     }
+    func update(_ bot: AnpaiAPI.Bot) {
+        if let i = bots.firstIndex(where: { $0.id == bot.id }) {
+            if bot.version > bots[i].version { bots[i] = bot }
+        } else { bots.append(bot) }
+    }
     func update(_ task: AnpaiAPI.Task) {
         if let i = tasks.firstIndex(where: { $0.id == task.id }) { tasks[i] = task } else { tasks.append(task) }
     }
@@ -81,6 +87,7 @@ final class WorkModel {
     func refresh() async {
         guard !loading else { return }
         loading = true; defer { loading = false }
+        async let botDirectory: Void = refreshBotDirectory()
         do {
             var after = 0, items: [AnpaiAPI.Task] = [], failures = 0
             while true {
@@ -105,6 +112,15 @@ final class WorkModel {
             error = nil
             if selectedID != nil { await refreshDetail() }
         } catch { self.error = "活读取失败" }
+        await botDirectory
+    }
+    private func refreshBotDirectory() async {
+        let current = botDirectoryGeneration
+        // Bot writes do not emit stream events. Refresh names for work and the
+        // conversation list when the board is opened or refreshed.
+        guard let rows = try? await pages(["v1", "bots"], as: AnpaiAPI.Bot.self),
+              !Task.isCancelled, current == botDirectoryGeneration else { return }
+        for bot in rows { update(bot) }
     }
     func refreshDetail() async {
         guard let id = selectedID else { return }

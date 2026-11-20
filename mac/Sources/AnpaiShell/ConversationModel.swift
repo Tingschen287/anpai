@@ -124,7 +124,10 @@ final class ConversationModel {
     private var streamGaps: [StreamGap] = []
     private var streamSessionCursors: [String: AnpaiAPI.Cursor] = [:]
     private var retryingBodies: Set<String> = []
-    var bots: [AnpaiAPI.Bot] = []
+    var bots: [AnpaiAPI.Bot] {
+        get { work.bots }
+        set { work.bots = newValue }
+    }
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
     var focusedDecisionID: String?
@@ -270,7 +273,6 @@ final class ConversationModel {
             replayCursor = cursor
             bots = snapshot.objects.bots
             work.tasks = snapshot.objects.tasks
-            work.bots = bots
             mergeConversationSnapshot(snapshot, cursor: cursor)
             events.replace(snapshot.objects.events ?? [])
             if message == "实时连接失败" { message = nil }
@@ -596,9 +598,7 @@ final class ConversationModel {
         history[index].failedBody = nil
     }
     func savedBot(_ bot: AnpaiAPI.Bot) {
-        if let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index] = bot }
-        else { bots.append(bot) }
-        work.bots = bots
+        work.update(bot)
         selectBot(bot.id)
     }
     private func expiry(_ view: AnpaiAPI.LeaseView) -> Date {
