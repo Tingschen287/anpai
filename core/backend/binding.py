@@ -79,10 +79,13 @@ class ThreadBindings:
             return self.ledger.active_for(event)
 
     def queue_delivery(self, event_id):
-        """Claim the sole delivery. This is the boundary for future busy-worker queuing."""
+        """Record one durable place in line, including when the worker is busy."""
         with atomic(self.store):
             event = self.store.get_event(event_id)
-            if self.ledger.delivery(event_id):
+            prior = self.ledger.delivery(event_id)
+            if prior:
+                if prior['state'] == 'queued':
+                    return True, self.ledger.binding(prior['binding_id']), event
                 return True, None, None
             if (event['route'] is not None or
                     event.get('processing') != {'stage': 'received', 'status': 'pending'}):
@@ -132,30 +135,51 @@ class ThreadBindings:
             self.block_unconfirmed(event_id)
 
     def route_followup(self, event_id):
-        handled, binding, event = self.queue_delivery(event_id)
-        if binding is None:
-            return handled
-        try:
-            envelope = self.prepare_delivery(binding, event)
-            with atomic(self.store):
-                turn, prompt = self.runtime.work.prepare(binding['worker_bot_id'], envelope, direct=True)
-                self.ledger.link_turn(event_id, turn.session['id'], turn.message['mid'], turn.id)
-                turn.binding_id, turn.direct_delivery = binding['id'], True
-            self.runtime.work.launch(turn, prompt)
-        except Exception as exc:
-            # Connector, filesystem and quota exceptions may contain sensitive detail.
-            code = exc.code if isinstance(exc, StoreError) else None
-            denied = code in ('FORBIDDEN', 'RATE_LIMITED')
-            reason = {'FORBIDDEN': 'SOURCE_OR_ISOLATION_DENIED', 'RATE_LIMITED': 'RATE_LIMITED',
-                      'CONFLICT': 'DELIVERY_BLOCKED'}.get(code, 'DELIVERY_UNCONFIRMED')
-            if code == 'CONFLICT' and str(exc) == 'WORKER_BUSY':
-                reason = 'WORKER_BUSY'
-            state = self.store.get_event(event_id)['processing']
-            with atomic(self.store):
-                self.ledger.block(event_id, reason, denied=denied)
-                self.store.set_event_processing(event_id, {
-                    'stage': state['stage'], 'status': 'limited' if denied else 'failed', 'reason': reason})
-        return True
+        handled, binding, _ = self.queue_delivery(event_id)
+        if binding is not None:
+            self.drain(binding['worker_bot_id'])
+        return handled
+
+    def drain(self, bot_id):
+        while True:
+            # Keep the idle check, claim and turn reservation serialized with
+            # other work for this bot. Quota admission commits its own transaction.
+            with self.store._lock:
+                if self.runtime.work.busy(bot_id):
+                    return
+                delivery = self.ledger.claim_next(bot_id)
+                if delivery is None:
+                    return
+                event_id = delivery['event_id']
+                try:
+                    binding = self.ledger.binding(delivery['binding_id'])
+                    envelope = self.prepare_delivery(binding, self.store.get_event(event_id))
+                    with atomic(self.store):
+                        turn, prompt = self.runtime.work.prepare(bot_id, envelope, direct=True)
+                        self.ledger.link_turn(event_id, turn.session['id'], turn.message['mid'], turn.id)
+                        turn.binding_id, turn.direct_delivery = binding['id'], True
+                except Exception as exc:
+                    self.block_delivery(event_id, exc)
+                    continue
+            try:
+                self.runtime.work.launch(turn, prompt)
+            except Exception as exc:
+                self.block_delivery(event_id, exc)
+            return
+
+    def block_delivery(self, event_id, exc):
+        # Connector, filesystem and quota exceptions may contain sensitive detail.
+        code = exc.code if isinstance(exc, StoreError) else None
+        denied = code in ('FORBIDDEN', 'RATE_LIMITED')
+        reason = {'FORBIDDEN': 'SOURCE_OR_ISOLATION_DENIED', 'RATE_LIMITED': 'RATE_LIMITED',
+                  'CONFLICT': 'DELIVERY_BLOCKED'}.get(code, 'DELIVERY_UNCONFIRMED')
+        if code == 'CONFLICT' and str(exc) == 'WORKER_BUSY':
+            reason = 'WORKER_BUSY'
+        with atomic(self.store):
+            self.ledger.block(event_id, reason, denied=denied)
+            stage = self.store.get_event(event_id)['processing']['stage']
+            self.store.set_event_processing(event_id, {
+                'stage': stage, 'status': 'limited' if denied else 'failed', 'reason': reason})
 
 
 def public_binding(binding):

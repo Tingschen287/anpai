@@ -20,6 +20,7 @@ class EventConnector(Connector):
     def __init__(self):
         self.sent = []
         self.acknowledge = True
+        self.hold = False
 
     def start(self, session, executor):
         return uuid.uuid4().hex
@@ -28,8 +29,12 @@ class EventConnector(Connector):
         self.sent.append((turn, text))
         if self.acknowledge:
             turn.confirm_input()
+        if not self.hold:
+            self.complete(turn)
+
+    def complete(self, turn, state='failed'):
         turn.event('usage', {'input_tokens': 1, 'output_tokens': 1})
-        turn.finish('failed')
+        turn.finish(state)
 
 
 class BindingTests(unittest.TestCase):
@@ -96,7 +101,8 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.assign(event_id), (201, binding))
         self.assertEqual(len(self.driver.sent), 1)
         turn, _ = self.driver.sent[0]
-        asyncio.run(self.backend.m3.work.finish(event_id, 'worker', turn.id, drain=False))
+        if not self.driver.hold:
+            asyncio.run(self.backend.m3.work.finish(event_id, 'worker', turn.id, drain=False))
         return event_id, binding
 
     def test_followup_is_confirmed_once_in_a_new_session(self):
@@ -119,6 +125,47 @@ class BindingTests(unittest.TestCase):
         self.assertIn('Initial summary', payload)
         self.assertEqual(self.store.get_event(first)['route'], 'list')
         self.assertIsNone(self.store.get_event(followup)['triage'])
+
+    def test_busy_followups_are_drained_once_in_durable_order(self):
+        self.driver.hold = True
+        first, binding = self.first_assignment()
+        runtime = self.backend.m3
+        events = [self.emit(f'queued-{i}', f'Follow-up {i}') for i in range(3)]
+        for event_id in (*events, events[1]):
+            asyncio.run(runtime.process(event_id))
+
+        before = runtime.bindings.ledger.deliveries(binding['id'], 0, 10)['items']
+        self.assertEqual([row['event_id'] for row in before], events)
+        self.assertEqual([row['state'] for row in before], ['queued'] * 3)
+        self.assertTrue(all('target_session_id' not in row for row in before))
+        self.assertEqual(len(self.driver.sent), 1)
+
+        for count, event_id in enumerate([first, *events], 1):
+            self.assertEqual(len(self.driver.sent), count)
+            turn, _ = self.driver.sent[-1]
+            self.assertEqual(turn.event_id, event_id)
+            self.driver.complete(turn)
+            asyncio.run(runtime.work.finish(event_id, 'worker', turn.id))
+            asyncio.run(runtime.intake.turn_finished('worker'))
+
+        self.assertEqual(len(self.driver.sent), 4)
+        self.assertEqual(len({turn.session['id'] for turn, _ in self.driver.sent}), 4)
+        after = runtime.bindings.ledger.deliveries(binding['id'], 0, 10)['items']
+        self.assertEqual([row['enqueue_seq'] for row in after], [row['enqueue_seq'] for row in before])
+        self.assertEqual([row['state'] for row in after], ['delivered'] * 3)
+
+    def test_unknown_worker_turn_does_not_drain_followups(self):
+        self.driver.hold = True
+        first, _ = self.first_assignment()
+        runtime = self.backend.m3
+        followup = self.emit('queued', 'Follow-up')
+        asyncio.run(runtime.process(followup))
+        turn, _ = self.driver.sent[0]
+        self.driver.complete(turn, 'unknown')
+        asyncio.run(runtime.work.finish(first, 'worker', turn.id))
+        asyncio.run(runtime.process(followup))
+        self.assertEqual(runtime.bindings.ledger.delivery(followup)['state'], 'queued')
+        self.assertEqual(len(self.driver.sent), 1)
 
     def test_launch_without_input_confirmation_stays_blocked(self):
         self.first_assignment()

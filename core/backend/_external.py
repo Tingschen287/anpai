@@ -32,6 +32,10 @@ class ServiceIntake(Intake):
                     and state.get('reason') in self.QUEUE_REASONS and state['reason'] != reason):
                 self._state(event['id'], 'routed', status, reason)
 
+    async def turn_finished(self, bot_id):
+        self.work.runtime.bindings.drain(bot_id)
+        await super().turn_finished(bot_id)
+
     async def drain(self, bot_id):
         if self.work.unrecorded():
             self.mark_queue(bot_id, self.WAIT_USAGE)
@@ -367,6 +371,10 @@ class ExternalWork:
             await self.runtime.intake.turn_finished(bot_id)
             # A failed report blocks all bots, so releasing it must wake every
             # eligible queue, not just the bot that produced the report.
+            bindings = self.runtime.bindings
+            for waiting_bot in bindings.ledger.queued_workers():
+                if waiting_bot != bot_id:
+                    bindings.drain(waiting_bot)
             for event in self.runtime.intake._events():
                 if event['route'] == 'wake' and event.get('processing', {}).get('status') == 'pending':
                     for link in event.get('links', []):

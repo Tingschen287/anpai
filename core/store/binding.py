@@ -105,8 +105,26 @@ class BindingLedger:
 
     def reserve(self, binding_id, event_id):
         with self.store._write():
-            self.db.execute("INSERT INTO thread_deliveries(id,binding_id,event_id,state) VALUES(?,?,?,'starting')",
+            self.db.execute("INSERT INTO thread_deliveries(id,binding_id,event_id,state) VALUES(?,?,?,'queued')",
                             (uuid.uuid4().hex, binding_id, event_id))
+
+    def claim_next(self, bot_id):
+        with self.store._write():
+            delivery = self._one("SELECT d.event_id,d.binding_id FROM thread_deliveries d "
+                                 "JOIN thread_bindings b ON b.id=d.binding_id "
+                                 "WHERE b.worker_bot_id=? AND b.state='active' AND d.state='queued' "
+                                 "ORDER BY d.enqueue_seq LIMIT 1", bot_id)
+            if delivery:
+                self.db.execute("UPDATE thread_deliveries SET state='starting' WHERE event_id=?",
+                                (delivery['event_id'],))
+            return delivery
+
+    def queued_workers(self):
+        with self.store._lock:
+            return [row['worker_bot_id'] for row in self.db.execute(
+                "SELECT b.worker_bot_id FROM thread_deliveries d JOIN thread_bindings b ON b.id=d.binding_id "
+                "WHERE b.state='active' AND d.state='queued' "
+                "GROUP BY b.worker_bot_id ORDER BY MIN(d.enqueue_seq)")]
 
     def link_turn(self, event_id, session_id, message_id, turn_id):
         with self.store._write():
