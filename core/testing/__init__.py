@@ -25,6 +25,7 @@ from core.store import StoreError
 from .control import ControlServer
 from .fake_claude import write_private
 from .m3fix import M3, M3_BOUNDARIES, TEXT, missing, parse_config, product_scan
+from .msfix import MS
 
 ENV = 'ANPAI_TEST_MODE'
 FAKE = Path(__file__).with_name('fake_claude.py')
@@ -36,11 +37,11 @@ BOUNDARY = re.compile(
     + '|'.join(M3_BOUNDARIES) + ')')
 HOLD = ('queued', 'running', 'unknown')
 STEPS = {'text': {'split'}, 'stream': {'count', 'interval'}, 'tool_result': {'is_error'},
-         'run': {'stdin', 'unreachable'}, 'sleep': set(), 'wait': set(), 'result': {'message'},
+         'run': {'stdin', 'unreachable'}, 'sleep': set(), 'wait': set(), 'result': {'message', 'usage'},
          'exit': set(), 'die': set()}
 TYPES = {'text': str, 'stream': str, 'tool_result': str, 'message': str, 'stdin': str, 'split': int, 'count': int,
          'interval': (int, float), 'sleep': (int, float), 'exit': int, 'is_error': bool, 'unreachable': bool,
-         'wait': bool, 'die': bool, 'run': list}
+         'wait': bool, 'die': bool, 'run': list, 'usage': dict}
 RECEIPT = [{'result': 'error'}]  # Claude's answer to SIGINT, then exit 0
 DEFAULT = {'steps': [{'text': 'fake reply\n'}, {'result': 'success'}]}
 ASK = ['anpai', 'ask', '--context', 'fault: service unreachable', '--option', 'yes', '--option', 'no',
@@ -83,6 +84,13 @@ def steps(value):
             raise ValueError('run needs an argv list')
         if 'result' in step and step['result'] not in ('success', 'error'):
             raise ValueError('result is success or error')
+        if 'usage' in step:
+            usage = step['usage']
+            if (set(usage) != {'basis', 'input_tokens', 'output_tokens', 'cached_input_tokens'}
+                    or usage['basis'] != 'cumulative'
+                    or any(type(usage[k]) is not int or usage[k] < 0
+                           for k in ('input_tokens', 'output_tokens', 'cached_input_tokens'))):
+                raise ValueError('invalid cumulative usage')
     return value
 
 
@@ -122,7 +130,7 @@ def load(path):
     """The whole file is checked up front: a typo refuses to start instead of testing less."""
     config = json.loads(Path(path).read_text(encoding='utf-8'))
     fake = config.get('fake', {}) if isinstance(config, dict) else None
-    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3', 'm3_triage'}
+    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3', 'm3_triage', 'ms'}
     if (not isinstance(fake, dict) or set(config) - fields
             or set(fake) - {'scripts', 'default', 'turn_timeout', 'cancel_timeout'}):
         raise ValueError('test config: unknown field')
@@ -141,6 +149,10 @@ def load(path):
         raise ValueError('invalid hold_run')
     usage = config.get('usage_sample', None)
     m3 = config.get('m3', None)
+    ms = config.get('ms')
+    if ms is not None and (not isinstance(ms, dict) or set(ms) != {'fake_external_only'}
+                           or ms['fake_external_only'] is not True):
+        raise ValueError('invalid ms isolation config')
     triage = config.get('m3_triage')
     if triage is not None and (not isinstance(triage, dict) or set(triage) != {'category', 'urgency', 'summary'}
             or any(not isinstance(value, str) or not value for value in triage.values())
@@ -151,7 +163,8 @@ def load(path):
             'recovery_interval': numbers[0], 'turn_timeout': numbers[1], 'cancel_timeout': numbers[2],
             'quota_exhausted': quota, 'hold_run': hold,
             'usage_sample': None if usage is None else usage_spec(usage),
-            'm3': None if m3 is None else parse_config(m3), 'm3_triage': triage}
+            'm3': None if m3 is None else parse_config(m3), 'm3_triage': triage,
+            'ms_fake_external_only': ms is not None}
 
 
 class Probe:
@@ -236,6 +249,7 @@ class TestMode:
         self.backend = self.state = self.server = self.recovery = self.connector_fault = None
         self.commands, self.timeouts, self.fixtures = [], [], {}
         self.m3 = M3(self)
+        self.ms = MS(self)
 
     def connectors(self, store, workspace, data_dir):
         """`fake`: the product's Claude adapter driving fake_claude.py instead of a model."""
@@ -269,7 +283,8 @@ class TestMode:
             if getattr(connector, '_anpai_test_wrapped', False):
                 continue
             original = connector.send
-            connector.send = lambda turn, text, original=original: self._before_send(original, turn, text)
+            connector.send = lambda turn, text, original=original, connector=connector: self.ms.observe(
+                connector, original, turn, text)
             connector._anpai_test_wrapped = True
         for scenario in self.config['faults']:
             self.fault({'scenario': scenario})
@@ -285,6 +300,7 @@ class TestMode:
         if not self.m3.saved:
             self.m3.bind()
             self.backend.m3.set_probe(self.probe)
+        self.ms.bind()
         return self
 
     def start(self):
@@ -294,6 +310,7 @@ class TestMode:
         return self
 
     def close(self):
+        self.ms.release.set()
         if self.server is not None:
             self.server.close()
 
@@ -309,6 +326,8 @@ class TestMode:
             return self.status()
         if op == 'm3':
             return self.m3.handle(request)
+        if op == 'ms':
+            return self.ms.handle(request)
         raise ValueError(f'unknown op {op!r}')
 
     def status(self):

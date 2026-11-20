@@ -33,9 +33,13 @@ class Fake:
         self.state, self.native, self.inbox = state, native, state / f'inject-{native}.json'
         self.on_interrupt, self.interrupted, self.stopping = [{'result': 'error'}], False, False
         self.parent, self.taken, self.waited = os.getppid(), 0, 0
+        self.ms_child_attempted = False
 
     def audit(self, event, **fields):
         record = {'event': event, 'native_id': self.native, 'pid': os.getpid(), 'time': time.time(), **fields}
+        for name, variable in (('turn_id', 'ANPAI_MS_TURN_ID'), ('observation_id', 'ANPAI_MS_OBSERVATION_ID')):
+            if os.environ.get(variable):
+                record[name] = os.environ[variable]
         fd = os.open(self.state / 'audit.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.write(fd, (json.dumps(record, ensure_ascii=False) + '\n').encode())
@@ -51,6 +55,11 @@ class Fake:
             self.finish(141)
 
     def finish(self, code):
+        if not self.ms_child_attempted:
+            try:
+                self.audit('ms_no_child_process_attempt')
+            except OSError:
+                pass  # missing test evidence must not change fake process behavior
         self.audit('exit', code=code)
         os._exit(code)
 
@@ -71,7 +80,10 @@ class Fake:
         self.inbox.unlink()
         self.taken += 1
         self.on_interrupt = payload.get('on_interrupt', self.on_interrupt)
-        self.audit('inject', steps=len(payload.get('steps', [])))
+        audit = {'steps': len(payload.get('steps', []))}
+        if 'inject_id' in payload:
+            audit['inject_id'] = payload['inject_id']
+        self.audit('inject', **audit)
         for step in payload.get('steps', []):
             self.step(step)
 
@@ -112,7 +124,8 @@ class Fake:
             error = step['result'] == 'error'
             self.emit({'type': 'result', 'subtype': 'error_during_execution' if error else 'success',
                        'is_error': error, 'session_id': self.native, 'result': step.get('message', ''),
-                       'usage': {'input_tokens': 1, 'output_tokens': 1}, 'permission_denials': []})
+                       'usage': step.get('usage', {'input_tokens': 1, 'output_tokens': 1}),
+                       'permission_denials': []})
         elif 'exit' in step:
             self.finish(step['exit'])
         elif 'die' in step:
@@ -146,6 +159,14 @@ def main(argv):
     state = Path(argv[argv.index('--state') + 1])
     flag = next((f for f in ('--session-id', '--resume') if f in argv), None)
     fake = Fake(state, argv[argv.index(flag) + 1] if flag else 'fake-native')
+    def observe_child(event, _args):
+        if event in ('subprocess.Popen', 'os.system', 'os.fork', 'os.forkpty', 'os.posix_spawn', 'os.spawn', 'os.exec'):
+            fake.ms_child_attempted = True
+            try:
+                fake.audit('ms_child_process_attempt')
+            except OSError:
+                pass  # do not suppress a real child on an observation failure
+    sys.addaudithook(observe_child)
     signal.signal(signal.SIGINT, lambda *_: setattr(fake, 'interrupted', True))
     text = json.loads(sys.stdin.buffer.readline())['message']['content']
     config = json.loads((state / 'fake.json').read_text(encoding='utf-8'))
@@ -154,8 +175,11 @@ def main(argv):
     except FileNotFoundError:
         script = next((s for s in config['scripts'] if re.search(s['match'], text)), config['default'])
     fake.on_interrupt = script['on_interrupt']
-    fake.audit('start', pgid=os.getpgid(0), script=script['name'], identity=bool(os.environ.get('ANPAI_SESSION')),
-               prompt_sha256=hashlib.sha256(text.encode()).hexdigest(), flags=[a for a in argv if a.startswith('--')])
+    audit = {'pgid': os.getpgid(0), 'script': script['name'], 'identity': bool(os.environ.get('ANPAI_SESSION')),
+             'prompt_sha256': hashlib.sha256(text.encode()).hexdigest(), 'flags': [a for a in argv if a.startswith('--')]}
+    if os.environ.get('ANPAI_MS_TURN_ID'):
+        audit['turn_id'] = os.environ['ANPAI_MS_TURN_ID']
+    fake.audit('start', **audit)
     write_private(state / f'identity-{fake.native}.json',
                   json.dumps({'anpai_session': os.environ.get('ANPAI_SESSION'), 'native_id': fake.native}))
     fake.emit({'type': 'system', 'subtype': 'init', 'session_id': fake.native, 'model': 'fake'})
