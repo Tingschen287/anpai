@@ -19,12 +19,13 @@ from .events import APIError, MemoryEvents
 
 MAX_BODY = 1024 * 1024
 SPEC = Path(__file__).resolve().parents[2] / 'contracts' / 'openapi.json'
+_PAGE = [
+    {'name': 'after', 'in': 'query', 'schema': {'type': 'integer', 'maximum': 2**63 - 1}},
+    {'name': 'limit', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
+]
 SCORECARD_PATHS = {'/v1/runs/{id}/scorecard': {'get': {'operationId': 'get_run_scorecard'}}}
 INBOX_PATHS = {
-    '/v1/inbox/{bot_id}/items': {'get': {'operationId': 'get_inbox_items', 'parameters': [
-        {'name': 'after', 'in': 'query', 'schema': {'type': 'integer', 'maximum': 2**63 - 1}},
-        {'name': 'limit', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
-    ]}},
+    '/v1/inbox/{bot_id}/items': {'get': {'operationId': 'get_inbox_items', 'parameters': _PAGE}},
     '/v1/inbox/{bot_id}/resume': {'post': {'operationId': 'post_inbox_resume',
         'parameters': [{'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': {'minLength': 1}}],
         'requestBody': {'required': True}}},
@@ -32,6 +33,16 @@ INBOX_PATHS = {
 
 
 _IDEMPOTENCY = {'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': {'minLength': 1}}
+_NO_BINDING_WRITE = {method: {'operationId': 'reject_thread_binding_write'}
+                     for method in ('post', 'put', 'patch', 'delete')}
+BINDING_PATHS = {
+    '/v1/events/{id}/assign': {'post': {'operationId': 'post_event_assign',
+        'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
+    '/v1/thread-bindings': _NO_BINDING_WRITE,
+    '/v1/thread-bindings/{id}': {**_NO_BINDING_WRITE, 'get': {'operationId': 'get_thread_binding'}},
+    '/v1/thread-bindings/{id}/deliveries': {**_NO_BINDING_WRITE,
+        'get': {'operationId': 'get_thread_deliveries', 'parameters': _PAGE}},
+}
 RUN_RESOLUTION_PATHS = {
     '/v1/runs/{id}/resolution': {
         'get': {'operationId': 'get_run_resolution'},
@@ -107,7 +118,7 @@ class LocalService:
         paths = self.api['paths']
         if Path(spec_path) == SPEC:
             paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS,
-                     **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS}
+                     **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS, **BINDING_PATHS}
         for path, methods in paths.items():
             fields = re.findall(r'\{([^{}]+)\}', path)
             pattern = re.escape(path)

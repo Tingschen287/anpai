@@ -1,0 +1,210 @@
+"""Assign a triaged event and dispatch trusted follow-ups through external sessions."""
+from core.api import APIError
+from core.intake.intake import external_summary
+from core.store import StoreError
+from core.store.binding import BindingLedger
+
+from .events import atomic
+from .registry import caller, page_args
+from .sessions import now
+
+
+class ThreadBindings:
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.store = runtime.backend.store
+        self.ledger = BindingLedger(self.store)
+
+    def require_source(self, plugin_id, source):
+        connection = self.runtime.host.connections.get(plugin_id)
+        access = self.runtime.authorize(plugin_id)
+        if (connection is None or getattr(connection, 'load_error', False)
+                or source not in connection.manifest['events'] or source not in access.sources
+                or not access.enabled or 'events.emit' not in access.grants):
+            raise StoreError('FORBIDDEN')
+
+    def record_source(self, plugin_id, event, fresh):
+        """Called by intake inside the receive transaction, or to validate a replay."""
+        self.require_source(plugin_id, event['source'])
+        binding = self.ledger.active_for(event)
+        if binding and binding['source_plugin_id'] != plugin_id:
+            raise StoreError('FORBIDDEN')
+        if fresh:
+            self.ledger.record_source(event['id'], plugin_id)
+        elif self.ledger.source_plugin(event['id']) not in (None, plugin_id):
+            raise StoreError('FORBIDDEN')
+
+    def assign(self, event_id, body, principal):
+        """The owner authorizes work, and the service derives every binding field."""
+        event = self.store.get_event(event_id)
+        plugin_id = self.ledger.source_plugin(event_id)
+        if event['trust'] != 'external' or not plugin_id:
+            raise StoreError('FORBIDDEN')
+        self.require_source(plugin_id, event['source'])
+        if self.ledger.active_for(event) or self.ledger.initial(event_id):
+            raise StoreError('CONFLICT')
+        task = self.store.get_task(body['task_id'])
+        self.store.require_task_supervisor(task, principal)
+        if task['revision'] != body['task_revision'] or task['state'] in ('done', 'dropped'):
+            raise StoreError('CONFLICT')
+        if (event['route'] != 'list' or event['triage'] is None
+                or not any(link.get('bot_id') == task['owner_bot'] for link in event.get('links', []))):
+            raise StoreError('FORBIDDEN')
+        worker_id = body['worker_bot_id']
+        self.store.require_dispatch_executor(worker_id)
+        self.store.link_event(event_id, {'bot_id': worker_id}, link_key='thread-assignment')
+        work = self.runtime.work
+        turn, prompt = work.prepare(worker_id, external_summary(event), assigned=True)
+        binding = self.ledger.grant(event, plugin_id, worker_id, principal, task, turn.session['id'], now())
+        turn.binding_id = binding['id']
+        return binding, turn, prompt
+
+    def may_send(self, binding_id, event_id, bot_id):
+        """Recheck the active grant at the connector boundary, including delayed launches."""
+        binding = self.ledger.binding(binding_id)
+        if binding['state'] != 'active' or binding['worker_bot_id'] != bot_id:
+            return False
+        if self.ledger.source_plugin(event_id) != binding['source_plugin_id']:
+            return False
+        try:
+            self.require_source(binding['source_plugin_id'], binding['source'])
+            self.store.require_dispatch_executor(bot_id)
+        except StoreError:
+            return False
+        return True
+
+    def resolve_active_binding(self, event):
+        """Resolve the grant in the same ledger transaction that will claim delivery."""
+        if self.ledger.source_plugin(event['id']):
+            return self.ledger.active_for(event)
+
+    def queue_delivery(self, event_id):
+        """Claim the sole delivery. This is the boundary for future busy-worker queuing."""
+        with atomic(self.store):
+            event = self.store.get_event(event_id)
+            if self.ledger.delivery(event_id):
+                return True, None, None
+            if (event['route'] is not None or
+                    event.get('processing') != {'stage': 'received', 'status': 'pending'}):
+                return False, None, None
+            binding = self.resolve_active_binding(event)
+            if binding is None:
+                return False, None, None
+            self.ledger.reserve(binding['id'], event_id)
+            return True, binding, event
+
+    def prepare_delivery(self, binding, event):
+        """Apply the existing external admission and construct the follow-up envelope."""
+        bot_id, event_id = binding['worker_bot_id'], event['id']
+        if not self.may_send(binding['id'], event_id, bot_id):
+            raise StoreError('FORBIDDEN')
+        if self.runtime.work.busy(bot_id):
+            raise StoreError('CONFLICT', 'WORKER_BUSY')
+        admitted = self.runtime.intake.store.admit_event_route(
+            event_id, 'wake', {'event_id': event_id, 'bot': bot_id}, 'wake',
+            links=[{'bot_id': bot_id}],
+            processing={'stage': 'routed', 'status': 'processing', 'reason': 'DELIVERY_UNCONFIRMED'})
+        if not admitted['quota']['accepted']:
+            raise StoreError('RATE_LIMITED')
+        first = self.store.get_event(binding['initial_event_id'])
+        files = self.runtime.intake.files
+        return {'external': True, 'trust': 'external', 'event_id': event_id,
+                'summary': files.filter(first['triage']['summary']), 'raw_ref': event['raw_ref'],
+                'raw_text': files.read(event['raw_ref'])}
+
+    def confirm(self, event_id, turn_id):
+        with atomic(self.store):
+            if not self.ledger.received(event_id, turn_id):
+                return False
+            self.store.set_event_processing(event_id, {
+                'stage': 'routed', 'status': 'recovered', 'reason': 'DELIVERED'})
+            return True
+
+    def block_unconfirmed(self, event_id):
+        with atomic(self.store):
+            self.ledger.block(event_id, 'START_UNCONFIRMED')
+            stage = self.store.get_event(event_id)['processing']['stage']
+            self.store.set_event_processing(event_id, {
+                'stage': stage, 'status': 'failed', 'reason': 'START_UNCONFIRMED'})
+
+    def recover(self):
+        for event_id in self.ledger.starting():
+            self.block_unconfirmed(event_id)
+
+    def route_followup(self, event_id):
+        handled, binding, event = self.queue_delivery(event_id)
+        if binding is None:
+            return handled
+        try:
+            envelope = self.prepare_delivery(binding, event)
+            with atomic(self.store):
+                turn, prompt = self.runtime.work.prepare(binding['worker_bot_id'], envelope, direct=True)
+                self.ledger.link_turn(event_id, turn.session['id'], turn.message['mid'], turn.id)
+                turn.binding_id, turn.direct_delivery = binding['id'], True
+            self.runtime.work.launch(turn, prompt)
+        except Exception as exc:
+            # Connector, filesystem and quota exceptions may contain sensitive detail.
+            code = exc.code if isinstance(exc, StoreError) else None
+            denied = code in ('FORBIDDEN', 'RATE_LIMITED')
+            reason = {'FORBIDDEN': 'SOURCE_OR_ISOLATION_DENIED', 'RATE_LIMITED': 'RATE_LIMITED',
+                      'CONFLICT': 'DELIVERY_BLOCKED'}.get(code, 'DELIVERY_UNCONFIRMED')
+            if code == 'CONFLICT' and str(exc) == 'WORKER_BUSY':
+                reason = 'WORKER_BUSY'
+            state = self.store.get_event(event_id)['processing']
+            with atomic(self.store):
+                self.ledger.block(event_id, reason, denied=denied)
+                self.store.set_event_processing(event_id, {
+                    'stage': state['stage'], 'status': 'limited' if denied else 'failed', 'reason': reason})
+        return True
+
+
+def public_binding(binding):
+    fields = ('id', 'source', 'group_id', 'thread_id', 'source_plugin_id', 'worker_bot_id', 'grant_id',
+              'initial_session_id', 'state', 'bound_at', 'unbound_at', 'unbind_reason')
+    return {**{key: binding[key] for key in fields if binding[key] is not None},
+            'work_ref': {'kind': 'task', 'id': binding['task_id']}}
+
+
+def assign(backend, params, query, body, headers):
+    principal = caller(headers)
+    fields = ('task_id', 'worker_bot_id')
+    if not isinstance(body, dict):
+        raise APIError(400, 'INVALID_REQUEST')
+    if body.keys() - {*fields, 'task_revision'}:
+        raise APIError(403, 'FORBIDDEN')
+    if (any(not isinstance(body.get(k), str) or not body[k] for k in fields)
+            or type(body.get('task_revision')) is not int or body['task_revision'] < 1):
+        raise APIError(400, 'INVALID_REQUEST')
+    bindings = backend.m3.bindings
+    launch = []
+
+    def commit():
+        binding, turn, prompt = bindings.assign(params['id'], body, principal)
+        launch.append((turn, prompt))
+        return 201, public_binding(binding)
+
+    status, result, fresh = backend.once('post_event_assign', params, headers, body, commit)
+    if fresh:
+        backend.m3.work.launch(*launch[0])
+    return status, result
+
+
+def get(backend, params, query, body, headers):
+    caller(headers)
+    return 200, public_binding(backend.m3.bindings.ledger.binding(params['id']))
+
+
+def deliveries(backend, params, query, body, headers):
+    caller(headers)
+    after, limit = page_args(query)
+    ledger = backend.m3.bindings.ledger
+    ledger.binding(params['id'])
+    return 200, ledger.deliveries(params['id'], after, limit)
+
+
+def reject_write(backend, params, query, body, headers):
+    raise APIError(403, 'FORBIDDEN')
+
+
+OPERATIONS = {'post_event_assign': assign, 'get_thread_binding': get,
+              'get_thread_deliveries': deliveries, 'reject_thread_binding_write': reject_write}

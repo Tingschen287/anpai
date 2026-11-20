@@ -4,6 +4,7 @@ import hashlib
 import json
 import shutil
 import threading
+from functools import partial
 from pathlib import Path
 
 from core.gate import ActionGate, bind_gate
@@ -12,6 +13,7 @@ from core.plugin_host import Authorization, PluginError
 from core.plugin_host.schema import valid
 from core.store import StoreError
 
+from .binding import ThreadBindings
 from .events import rows
 from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
@@ -43,6 +45,7 @@ class M3Runtime:
         self.intake.work = self.work
         self.host = ServicePluginHost(authorize=self.authorize, emit=self.emit, panel=self.panel,
                                       project=self.project, gate=self.action_gate.plugin_gate)
+        self.bindings = ThreadBindings(self)
         self.loop = self.thread = None
         self._loop_lock = threading.Lock()
         self.started = False
@@ -96,6 +99,7 @@ class M3Runtime:
                         self.backend.store.register_principal(principal, 'plugin', 'stdio')
             except StoreError:
                 connection.load_error = True
+        self.bindings.recover()
         pending = self.intake.recover()
         self.started = True
         self.work.recover()
@@ -125,7 +129,10 @@ class M3Runtime:
                 or not {'source', 'sender_id', 'dedupe_key', 'raw_text'} <= params.keys()
                 or set(params) - {'source', 'sender_id', 'dedupe_key', 'raw_text', 'group_id', 'thread_id'}):
             raise StoreError('FORBIDDEN')
-        event = await asyncio.to_thread(self.intake.receive, **params,
+        receipt = None
+        if params.get('group_id') is not None and params.get('thread_id') is not None:
+            receipt = partial(self.bindings.record_source, plugin_id)
+        event = await asyncio.to_thread(self.intake.receive, **params, source_receipt=receipt,
                                         principal='plugin:' + plugin_id, trust=authorization.trust)
         self.schedule(event['id'])
         return {'accepted': True}
@@ -154,7 +161,7 @@ class M3Runtime:
     async def process(self, event_id):
         store = self.backend.store
         event = store.get_event(event_id)
-        if event['route'] is not None:
+        if event['route'] is not None or self.bindings.route_followup(event_id):
             return
         text = self.intake.files.read(event['raw_ref'])
         matched = []

@@ -77,11 +77,12 @@ class Intake:
             raise StoreError('CONFLICT')
 
     def receive(self, *, source, sender_id, dedupe_key, raw_text, principal,
-                trust='external', transaction=None, group_id=None, thread_id=None):
+                trust='external', transaction=None, group_id=None, thread_id=None, source_receipt=None):
         """Auth/source permissions belong to the caller. Return only after commit.
 
         HTTP resolves and authorizes raw_ref first, then supplies its text here;
         plugin event.emit supplies raw_text. Neither can bypass filtering.
+        The service's optional source receipt checks provenance before commit or replay.
         """
         if trust not in ('external', 'colleague', 'owner') or not principal:
             raise StoreError('INVALID_REQUEST')
@@ -101,10 +102,16 @@ class Intake:
         key = hashlib.sha256(json.dumps([source, dedupe_key]).encode()).hexdigest()
         request = {'sender_id': sender_id, 'trust': trust, 'sha256': ref['sha256'], **context}
 
+        ran = False
+
         def commit():
+            nonlocal ran
+            event_id = 'e-' + secrets.token_hex(16)
             self.store.put_content(ref['sha256'], ref['path'], principal, principals=[principal])
-            event = self.store.record_event('e-' + secrets.token_hex(16), source, sender_id,
-                                            ref, dedupe_key, trust, **context)
+            event = self.store.record_event(event_id, source, sender_id, ref, dedupe_key, trust, **context)
+            if source_receipt is not None:
+                source_receipt(event, event['id'] == event_id)
+            ran = True
             return 201, event
 
         self._reached('intake_event_before')
@@ -119,6 +126,8 @@ class Intake:
                     # F injects its HTTP Idempotency-Key transaction. It invokes
                     # commit() inside that transaction and commits before returning.
                     _, result = transaction(commit)
+                if source_receipt is not None and not ran:
+                    source_receipt(result, False)
                 self._outermost()
             except StoreError as error:
                 if transaction is None and error.code == 'IDEMPOTENCY_CONFLICT':

@@ -34,6 +34,7 @@ class FakeCode(ClaudeCode):
         if turn.session.get('origin') != 'event':
             return super().send(turn, text)
         self.external_inputs.append(json.loads(text))
+        turn.confirm_input()
         self.external_environments.append(turn.environment())
         if not self.external_release.is_set():
             self.external_pending.append(turn)
