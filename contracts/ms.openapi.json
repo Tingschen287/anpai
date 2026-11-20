@@ -1,0 +1,1300 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Anpai supervisor (MS) HTTP additions",
+    "version": "1.0.0",
+    "description": "Implemented extensions to openapi.json. The legacy API and WS representations are defined separately."
+  },
+  "security": [{"LocalBearer":[]}],
+  "paths": {
+    "/v1/inbox/{bot_id}/items": {
+      "parameters": [{"name":"bot_id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_inbox_items",
+        "summary": "Read pending-work items and startup receipts.",
+        "description": "The window reads the recipient queue. An authorized session reads only its own bot and conversation.",
+        "parameters": [
+          {
+            "name": "X-Anpai-Session",
+            "in": "header",
+            "required": false,
+            "schema": {"type":"string","minLength":1},
+            "description": "Service-issued token for a registered bot session."
+          },
+          {"name":"after","in":"query","schema":{"type":"integer","minimum":0,"maximum":9223372036854775807}},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":100}}
+        ],
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/InboxPage"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/inbox/{bot_id}/resume": {
+      "parameters": [{"name":"bot_id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "post": {
+        "operationId": "post_inbox_resume",
+        "summary": "Confirm recovery for a recipient queue.",
+        "description": "Requires the verified local owner and a proof scoped to the pending recovery.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Retry the identical request with the same key."
+          }
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/InboxResumeInput"}}}},
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/InboxRecovery"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/tasks/{id}/dispatch": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "post": {
+        "operationId": "post_task_dispatch",
+        "summary": "Select and dispatch an executor by role.",
+        "description": "Authorized task supervisor session. A persisted admission block is an HTTP 409 CONFLICT whose request_id can locate the report.",
+        "parameters": [
+          {
+            "name": "X-Anpai-Session",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Service-issued token for a registered bot session."
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Retry the identical request with the same key."
+          }
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/DispatchInput"}}}},
+        "responses": {
+          "201": {
+            "description": "Created or accepted.",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/DispatchReceipt"}}}
+          },
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/tasks/{id}/dispatch-blocks": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_task_dispatch_blocks",
+        "summary": "Read role-dispatch admission blocks.",
+        "parameters": [
+          {
+            "name": "X-Anpai-Session",
+            "in": "header",
+            "required": false,
+            "schema": {"type":"string","minLength":1},
+            "description": "Service-issued token for a registered bot session."
+          },
+          {"name":"request_id","in":"query","schema":{"type":"string","minLength":1}},
+          {"name":"after","in":"query","schema":{"type":"integer","minimum":0,"maximum":9223372036854775807}},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":100}}
+        ],
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/DispatchBlockPage"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/dispatch/rules": {
+      "get": {
+        "operationId": "get_dispatch_rules",
+        "summary": "Read the current owner dispatch settings.",
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/DispatchRules"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      },
+      "put": {
+        "operationId": "put_dispatch_rules",
+        "summary": "Replace the owner dispatch settings.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Retry the identical request with the same key."
+          },
+          {"name":"If-Match","in":"header","required":true,"schema":{"type":"string","pattern":"^\"(0|[1-9][0-9]{0,17})\"$"}}
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/DispatchRulesInput"}}}},
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/DispatchRules"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/connectors/{id}/supervisor-capability": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_supervisor_capability",
+        "summary": "Read the registered connector's effective supervisor capability.",
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorCapability"}}}
+          },
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/supervisor/tools": {
+      "post": {
+        "operationId": "post_supervisor_tool",
+        "summary": "Invoke one typed supervisor tool.",
+        "description": "Only a permitted supervisor session. No shell commands or generic executable arguments.",
+        "parameters": [
+          {
+            "name": "X-Anpai-Session",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Service-issued token for a registered bot session."
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": false,
+            "schema": {"type":"string","minLength":1},
+            "description": "Required for ask, task and dispatch. Omit for status."
+          }
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/SupervisorToolInput"}}}},
+        "responses": {
+          "200": {
+            "description": "Result of status.",
+            "content": {"application/json":{"schema":{"$ref":"openapi.json#/components/schemas/Status"}}}
+          },
+          "201": {
+            "description": "Result of ask, task, or dispatch.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "oneOf": [
+                    {"$ref":"openapi.json#/components/schemas/Decision"},
+                    {"$ref":"openapi.json#/components/schemas/Task"},
+                    {"$ref":"#/components/schemas/DispatchReceipt"}
+                  ]
+                }
+              }
+            }
+          },
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/events/{id}/assign": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "post": {
+        "operationId": "post_event_assign",
+        "summary": "Assign a triaged event to a worker and bind its thread.",
+        "description": "Local window authority. Source, group, thread, grant and session are derived by the service.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Retry the identical request with the same key."
+          }
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ThreadAssignInput"}}}},
+        "responses": {
+          "201": {
+            "description": "Created or accepted.",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/ThreadBinding"}}}
+          },
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "429": {"$ref":"#/components/responses/HTTP429"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/thread-bindings/{id}": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_thread_binding",
+        "summary": "Read the binding from the local window.",
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ThreadBinding"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/thread-bindings/{id}/deliveries": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_thread_deliveries",
+        "summary": "Read ordered follow-up deliveries from the local window.",
+        "parameters": [
+          {"name":"after","in":"query","schema":{"type":"integer","minimum":0,"maximum":9223372036854775807}},
+          {"name":"limit","in":"query","schema":{"type":"integer","minimum":1,"maximum":100}}
+        ],
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ThreadDeliveryPage"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/thread-bindings/{id}/revoke": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "post": {
+        "operationId": "post_thread_binding_revoke",
+        "summary": "Revoke the binding grant from the local window.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Retry the identical request with the same key."
+          }
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/ThreadRevokeInput"}}}},
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/ThreadBinding"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/runs/{id}/interrupt": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "post": {
+        "operationId": "post_run_interrupt",
+        "summary": "Request cessation of the exact background Run.",
+        "description": "Requires a signed owner proof. cancel_pending records acceptance only.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Retry the identical request with the same key."
+          }
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/RunInterruptInput"}}}},
+        "responses": {
+          "201": {
+            "description": "Created or accepted.",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/RunInterruptReceipt"}}}
+          },
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/runs/{id}/resolution": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_run_resolution",
+        "summary": "Read Run evidence for a verified local owner.",
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/RunResolutionView"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      },
+      "post": {
+        "operationId": "post_run_resolution",
+        "summary": "Record the verified local owner's Run determination.",
+        "description": "Only an unknown Run and its current view. The proof is bound to the exact note and choice.",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {"type":"string","minLength":1},
+            "description": "Retry the identical request with the same key."
+          }
+        ],
+        "requestBody": {"required":true,"content":{"application/json":{"schema":{"$ref":"#/components/schemas/RunResolutionInput"}}}},
+        "responses": {
+          "200": {
+            "description": "OK.",
+            "content": {"application/json":{"schema":{"$ref":"#/components/schemas/RunResolutionReceipt"}}}
+          },
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    },
+    "/v1/runs/{id}/scorecard": {
+      "parameters": [{"name":"id","in":"path","required":true,"schema":{"type":"string","minLength":1}}],
+      "get": {
+        "operationId": "get_run_scorecard",
+        "summary": "Read the evidence-based Run scorecard.",
+        "parameters": [
+          {
+            "name": "X-Anpai-Session",
+            "in": "header",
+            "required": false,
+            "schema": {"type":"string","minLength":1},
+            "description": "Service-issued token for a registered bot session."
+          }
+        ],
+        "responses": {
+          "200": {"description":"OK.","content":{"application/json":{"schema":{"$ref":"#/components/schemas/RunScorecard"}}}},
+          "400": {"$ref":"#/components/responses/HTTP400"},
+          "401": {"$ref":"#/components/responses/HTTP401"},
+          "403": {"$ref":"#/components/responses/HTTP403"},
+          "404": {"$ref":"#/components/responses/HTTP404"},
+          "409": {"$ref":"#/components/responses/HTTP409"},
+          "500": {"$ref":"#/components/responses/HTTP500"},
+          "501": {"$ref":"#/components/responses/HTTP501"}
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {"LocalBearer":{"type":"http","scheme":"bearer"}},
+    "responses": {
+      "HTTP400": {
+        "description": "Invalid input, query or required header.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP401": {
+        "description": "Missing or invalid loopback bearer.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP403": {
+        "description": "Forbidden caller, operation or source, or missing or invalid human proof where required.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP404": {
+        "description": "No matching object or connector.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP409": {
+        "description": "State, revision, lineage or idempotency conflict. See the corresponding operation and MS documentation.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP422": {
+        "description": "Independent review required by the task's completion gate.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP429": {
+        "description": "Rate limited.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP500": {
+        "description": "Unexpected local service error.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      },
+      "HTTP501": {
+        "description": "The service lacks a backend for the operation.",
+        "content": {"application/json":{"schema":{"$ref":"#/components/schemas/MSHttpError"}}}
+      }
+    },
+    "schemas": {
+      "MSHttpError": {
+        "oneOf": [
+          {"$ref":"openapi.json#/components/schemas/Error"},
+          {
+            "type": "object",
+            "properties": {
+              "error": {
+                "type": "object",
+                "properties": {
+                  "code": {"const":"INTERNAL_ERROR"},
+                  "message": {"type":"string","minLength":1},
+                  "request_id": {"type":"string","minLength":1}
+                },
+                "required": ["code","message","request_id"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["error"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "InboxRecovery": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "id": {"type":"string","minLength":1},
+              "recipient_bot_id": {"type":"string","minLength":1},
+              "service_generation": {"type":"string","minLength":1},
+              "state": {"const":"pending"},
+              "confirmed_at": {"type":"null"},
+              "confirmed_by": {"type":"null"}
+            },
+            "required": ["id","recipient_bot_id","service_generation","state","confirmed_at","confirmed_by"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "id": {"type":"string","minLength":1},
+              "recipient_bot_id": {"type":"string","minLength":1},
+              "service_generation": {"type":"string","minLength":1},
+              "state": {"const":"confirmed"},
+              "confirmed_at": {"type":"string","format":"date-time"},
+              "confirmed_by": {"type":"string","minLength":1}
+            },
+            "required": ["id","recipient_bot_id","service_generation","state","confirmed_at","confirmed_by"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "InboxResumeInput": {
+        "type": "object",
+        "properties": {
+          "recovery_id": {"type":"string","minLength":1},
+          "confirm": {"const":true},
+          "proof": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "One-time issue_inbox_resume proof for the pending recovery and service generation."
+          }
+        },
+        "required": ["recovery_id","confirm","proof"],
+        "additionalProperties": false
+      },
+      "InboxReceipt": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "item_id": {"type":"string","minLength":1},
+          "target_session_id": {"type":"string","minLength":1},
+          "message_id": {"type":"string","minLength":1},
+          "turn_id": {"type":"string","minLength":1},
+          "started_at": {"type":"string","format":"date-time"}
+        },
+        "required": ["id","item_id","target_session_id","message_id","turn_id","started_at"],
+        "additionalProperties": false
+      },
+      "InboxStart": {
+        "type": "object",
+        "properties": {
+          "item_id": {"type":"string","minLength":1},
+          "target_session_id": {"type":"string","minLength":1},
+          "message_id": {"type":"string","minLength":1},
+          "turn_id": {"type":"string","minLength":1},
+          "state": {"type":"string","enum":["reserved","started","not_started","unconfirmed"]}
+        },
+        "required": ["item_id","target_session_id","message_id","turn_id","state"],
+        "additionalProperties": false
+      },
+      "InboxItem": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "recipient_bot_id": {"type":"string","minLength":1},
+          "conversation_id": {"type":"string","minLength":1},
+          "origin_session_id": {"type":"string","minLength":1},
+          "origin_turn_id": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "source_kind": {"type":"string","enum":["decision_answer","handoff","run_outcome"]},
+          "source_id": {"type":"string","minLength":1},
+          "enqueue_seq": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+          "state": {"type":"string","enum":["queued","starting","delivered","blocked"]},
+          "blocked_reason": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "created_at": {"type":"string","format":"date-time"},
+          "receipt_id": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "receipt": {"oneOf":[{"$ref":"#/components/schemas/InboxReceipt"},{"type":"null"}]},
+          "display_status": {"const":"待核查"},
+          "start": {"oneOf":[{"$ref":"#/components/schemas/InboxStart"},{"type":"null"}]}
+        },
+        "required": [
+          "id",
+          "recipient_bot_id",
+          "conversation_id",
+          "origin_session_id",
+          "origin_turn_id",
+          "source_kind",
+          "source_id",
+          "enqueue_seq",
+          "state",
+          "blocked_reason",
+          "created_at",
+          "receipt_id",
+          "receipt"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {"properties":{"state":{"const":"delivered"}}},
+            "then": {
+              "properties": {"receipt_id":{"type":"string","minLength":1},"receipt":{"$ref":"#/components/schemas/InboxReceipt"}}
+            },
+            "else": {"properties":{"receipt_id":{"type":"null"},"receipt":{"type":"null"}}}
+          },
+          {
+            "if": {"properties":{"blocked_reason":{"const":"START_UNCONFIRMED"}}},
+            "then": {"required":["display_status","start"],"properties":{"state":{"const":"blocked"}}},
+            "else": {"not":{"anyOf":[{"required":["display_status"]},{"required":["start"]}]}}
+          }
+        ]
+      },
+      "InboxPage": {
+        "type": "object",
+        "properties": {
+          "items": {"type":"array","items":{"$ref":"#/components/schemas/InboxItem"}},
+          "next_after": {"oneOf":[{"type":"integer","minimum":1,"maximum":9223372036854775807},{"type":"null"}]},
+          "recovery": {"oneOf":[{"$ref":"#/components/schemas/InboxRecovery"},{"type":"null"}]}
+        },
+        "required": ["items","next_after","recovery"],
+        "additionalProperties": false
+      },
+      "Role": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"},
+      "DispatchInput": {
+        "type": "object",
+        "properties": {
+          "task_revision": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+          "role": {"$ref":"#/components/schemas/Role"},
+          "override_reason": {"type":"string","pattern":"\\S","description":"Must contain 1–2048 characters after trimming."},
+          "effort_reason": {"type":"string","pattern":"\\S","description":"Must contain 1–2048 characters after trimming."}
+        },
+        "required": ["task_revision","role"],
+        "additionalProperties": false
+      },
+      "DispatchReceipt": {
+        "type": "object",
+        "properties": {"run":{"$ref":"openapi.json#/components/schemas/Run"}},
+        "required": ["run"],
+        "additionalProperties": false
+      },
+      "DispatchBlock": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "task_id": {"type":"string","minLength":1},
+          "task_revision": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+          "role": {"$ref":"#/components/schemas/Role"},
+          "stage": {"type":"string","enum":["selection","session","admission"]},
+          "reason_code": {"type":"string","minLength":1},
+          "summary": {"type":"string","minLength":1},
+          "next_action": {"type":"string","minLength":1},
+          "evidence_refs": {"type":"array","items":{"$ref":"openapi.json#/components/schemas/Ref"},"maxItems":0},
+          "created_at": {"type":"string","format":"date-time"},
+          "request_id": {"type":"string","minLength":1}
+        },
+        "required": [
+          "id",
+          "task_id",
+          "task_revision",
+          "role",
+          "stage",
+          "reason_code",
+          "summary",
+          "next_action",
+          "evidence_refs",
+          "created_at",
+          "request_id"
+        ],
+        "additionalProperties": false
+      },
+      "DispatchBlockPage": {
+        "type": "object",
+        "properties": {
+          "items": {"type":"array","items":{"$ref":"#/components/schemas/DispatchBlock"}},
+          "next_after": {"oneOf":[{"type":"integer","minimum":1,"maximum":9223372036854775807},{"type":"null"}]}
+        },
+        "required": ["items","next_after"],
+        "additionalProperties": false
+      },
+      "RoleCandidates": {
+        "type": "object",
+        "properties": {
+          "primary": {"type":"array","items":{"type":"string","minLength":1}},
+          "executors": {"type":"array","items":{"type":"string","minLength":1}},
+          "overflow": {"type":"array","items":{"type":"string","minLength":1}},
+          "strategy": {"type":"string","enum":["fallback","rotate"]},
+          "capability_tier": {"oneOf":[{"type":"string","enum":["frontier","balanced","economy"]},{"type":"null"}]},
+          "_用途": {"type":"string","minLength":0}
+        },
+        "required": [],
+        "additionalProperties": false,
+        "oneOf": [{"required":["primary"]},{"required":["executors"]}]
+      },
+      "OwnerRule": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "since": {"type":"string","format":"date"},
+          "until": {"oneOf":[{"type":"string","format":"date"},{"type":"null"}]},
+          "owner_quote": {"type":"string","minLength":1},
+          "roles": {"type":"array","items":{"type":"string","minLength":1},"minItems":1},
+          "prefer": {"type":"array","items":{"type":"string","minLength":1}},
+          "demote": {"type":"array","items":{"type":"string","minLength":1}},
+          "disable": {"type":"array","items":{"type":"string","minLength":1}}
+        },
+        "required": ["id","since","owner_quote","roles"],
+        "additionalProperties": false,
+        "anyOf": [
+          {"required":["prefer"],"properties":{"prefer":{"minItems":1}}},
+          {"required":["demote"],"properties":{"demote":{"minItems":1}}},
+          {"required":["disable"],"properties":{"disable":{"minItems":1}}}
+        ]
+      },
+      "DispatchRulesInput": {
+        "type": "object",
+        "properties": {
+          "roles": {
+            "type": "object",
+            "propertyNames": {"$ref":"#/components/schemas/Role"},
+            "additionalProperties": {"$ref":"#/components/schemas/RoleCandidates"}
+          },
+          "rules": {"type":"array","items":{"$ref":"#/components/schemas/OwnerRule"}}
+        },
+        "required": ["roles","rules"],
+        "additionalProperties": false
+      },
+      "DispatchRules": {
+        "type": "object",
+        "properties": {
+          "revision": {"type":"integer","minimum":0,"maximum":9223372036854775807},
+          "roles": {
+            "type": "object",
+            "propertyNames": {"$ref":"#/components/schemas/Role"},
+            "additionalProperties": {"$ref":"#/components/schemas/RoleCandidates"}
+          },
+          "rules": {"type":"array","items":{"$ref":"#/components/schemas/OwnerRule"}}
+        },
+        "required": ["revision","roles","rules"],
+        "additionalProperties": false
+      },
+      "SupervisorCapability": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {
+              "effective": {"const":true},
+              "capabilities": {
+                "type": "array",
+                "items": {"type":"string","enum":["conversation","decision","task","dispatch","ledger_read_once"]},
+                "minItems": 1,
+                "uniqueItems": true
+              }
+            },
+            "required": ["effective","capabilities"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "effective": {"const":false},
+              "capabilities": {
+                "type": "array",
+                "items": {"type":"string","enum":["conversation","decision","task","dispatch","ledger_read_once"]},
+                "maxItems": 0
+              },
+              "reason": {"type":"string","minLength":1}
+            },
+            "required": ["effective","capabilities","reason"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "SupervisorToolInput": {
+        "oneOf": [
+          {"type":"object","properties":{"tool":{"const":"status"}},"required":["tool"],"additionalProperties":false},
+          {
+            "type": "object",
+            "properties": {"tool":{"const":"ask"},"input":{"$ref":"openapi.json#/components/schemas/DecisionInput"}},
+            "required": ["tool","input"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {"tool":{"const":"task"},"input":{"$ref":"openapi.json#/components/schemas/TaskInput"}},
+            "required": ["tool","input"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tool": {"const":"dispatch"},
+              "task_id": {"type":"string","pattern":"^[^/\\u0000]+$"},
+              "input": {"$ref":"#/components/schemas/DispatchInput"}
+            },
+            "required": ["tool","task_id","input"],
+            "additionalProperties": false
+          }
+        ]
+      },
+      "ThreadAssignInput": {
+        "type": "object",
+        "properties": {
+          "task_id": {"type":"string","minLength":1},
+          "task_revision": {"type":"integer","minimum":1},
+          "worker_bot_id": {"type":"string","minLength":1}
+        },
+        "required": ["task_id","task_revision","worker_bot_id"],
+        "additionalProperties": false
+      },
+      "ThreadBinding": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "source": {"type":"string","minLength":1},
+          "group_id": {"type":"string","minLength":1,"maxLength":256},
+          "thread_id": {"type":"string","minLength":1,"maxLength":256},
+          "source_plugin_id": {"type":"string","minLength":1},
+          "worker_bot_id": {"type":"string","minLength":1},
+          "grant_id": {"type":"string","minLength":1},
+          "work_ref": {
+            "type": "object",
+            "properties": {"kind":{"const":"task"},"id":{"type":"string","minLength":1}},
+            "required": ["kind","id"],
+            "additionalProperties": false
+          },
+          "initial_session_id": {"type":"string","minLength":1},
+          "state": {"type":"string","enum":["active","unbound"]},
+          "bound_at": {"type":"string","format":"date-time"},
+          "unbound_at": {"type":"string","format":"date-time"},
+          "unbind_reason": {"type":"string","enum":["TASK_COMPLETED","TASK_DROPPED","SOURCE_REVOKED","WORKER_REVOKED","GRANT_REVOKED"]}
+        },
+        "required": [
+          "id",
+          "source",
+          "group_id",
+          "thread_id",
+          "source_plugin_id",
+          "worker_bot_id",
+          "grant_id",
+          "work_ref",
+          "initial_session_id",
+          "state",
+          "bound_at"
+        ],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {"properties":{"state":{"const":"unbound"}}},
+            "then": {"required":["unbound_at","unbind_reason"]},
+            "else": {"not":{"anyOf":[{"required":["unbound_at"]},{"required":["unbind_reason"]}]}}
+          }
+        ]
+      },
+      "ThreadRevokeInput": {"type":"object","maxProperties":0},
+      "ThreadDelivery": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "binding_id": {"type":"string","minLength":1},
+          "event_id": {"type":"string","minLength":1},
+          "enqueue_seq": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+          "state": {"type":"string","enum":["queued","starting","delivered","blocked","rerouted"]},
+          "target_session_id": {"type":"string","minLength":1},
+          "message_id": {"type":"string","minLength":1},
+          "turn_id": {"type":"string","minLength":1},
+          "final_route": {"type":"string","enum":["direct","triage","denied"]},
+          "reason": {"type":"string","minLength":1}
+        },
+        "required": ["id","binding_id","event_id","enqueue_seq","state"],
+        "additionalProperties": false,
+        "allOf": [
+          {
+            "if": {"properties":{"state":{"const":"delivered"}}},
+            "then": {
+              "required": ["target_session_id","message_id","turn_id","final_route"],
+              "properties": {"final_route":{"const":"direct"}}
+            }
+          },
+          {
+            "if": {"properties":{"state":{"const":"rerouted"}}},
+            "then": {
+              "required": ["final_route","reason"],
+              "properties": {"final_route":{"const":"triage"}},
+              "not": {"anyOf":[{"required":["target_session_id"]},{"required":["message_id"]},{"required":["turn_id"]}]}
+            }
+          },
+          {
+            "if": {"properties":{"state":{"enum":["queued","starting"]}}},
+            "then": {"not":{"required":["final_route"]}}
+          },
+          {
+            "if": {"properties":{"state":{"const":"blocked"}}},
+            "then": {"required":["reason"],"properties":{"final_route":{"const":"denied"}}}
+          }
+        ]
+      },
+      "ThreadDeliveryPage": {
+        "type": "object",
+        "properties": {
+          "items": {"type":"array","items":{"$ref":"#/components/schemas/ThreadDelivery"}},
+          "next_after": {"oneOf":[{"type":"integer","minimum":1,"maximum":9223372036854775807},{"type":"null"}]}
+        },
+        "required": ["items","next_after"],
+        "additionalProperties": false
+      },
+      "RunInterruptInput": {
+        "type": "object",
+        "properties": {
+          "turn_id": {"type":"string","minLength":1,"maxLength":128},
+          "proof": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "One-time issue_run_interrupt proof for this exact Run and Turn."
+          }
+        },
+        "required": ["turn_id","proof"],
+        "additionalProperties": false
+      },
+      "RunInterruptReceipt": {
+        "type": "object",
+        "properties": {
+          "run_id": {"type":"string","minLength":1},
+          "turn_id": {"type":"string","minLength":1},
+          "state": {"const":"cancel_pending"}
+        },
+        "required": ["run_id","turn_id","state"],
+        "additionalProperties": false
+      },
+      "RunResolutionInput": {
+        "type": "object",
+        "properties": {
+          "view_id": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+          "choice": {"type":"string","enum":["done","failed","keep_unknown"]},
+          "note": {"type":"string","pattern":"\\S","description":"Non-blank text, at most 4096 UTF-8 bytes."},
+          "confirm": {"const":true},
+          "proof": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "description": "One-time issue_run_resolution proof for this exact view, choice and note."
+          }
+        },
+        "required": ["view_id","choice","note","confirm","proof"],
+        "additionalProperties": false
+      },
+      "ResolutionTurn": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "session_id": {"type":"string","minLength":1},
+          "state": {"type":"string","enum":["running","cancel_pending","interrupted","succeeded","failed","unknown"]},
+          "started_at": {"type":"string","format":"date-time"}
+        },
+        "required": ["id","session_id","state","started_at"],
+        "additionalProperties": false
+      },
+      "RunProcesses": {
+        "type": "object",
+        "properties": {
+          "main": {
+            "oneOf": [
+              {
+                "oneOf": [
+                  {"$ref":"#/components/schemas/ProcessSnapshot"},
+                  {
+                    "type": "object",
+                    "properties": {
+                      "pid": {"type":"integer","minimum":1},
+                      "pgid": {"type":"integer","minimum":1},
+                      "started_at": {"type":"string","minLength":1}
+                    },
+                    "required": ["pid","pgid","started_at"],
+                    "additionalProperties": false
+                  }
+                ]
+              },
+              {"type":"null"}
+            ]
+          },
+          "descendants": {"type":"array","items":{"$ref":"#/components/schemas/ProcessSnapshot"}},
+          "returncode": {"oneOf":[{"type":"integer"},{"type":"null"}]},
+          "observed_at": {"oneOf":[{"type":"string","format":"date-time"},{"type":"null"}]},
+          "source": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "gap": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]}
+        },
+        "required": ["main","descendants","returncode","observed_at","source","gap"],
+        "additionalProperties": false
+      },
+      "ProcessSnapshot": {
+        "type": "object",
+        "properties": {
+          "pid": {"type":"integer","minimum":1},
+          "ppid": {"type":"integer","minimum":0},
+          "pgid": {"type":"integer","minimum":1},
+          "session": {"type":"integer","minimum":0},
+          "started": {"type":"array","items":{"oneOf":[{"type":"integer"},{"type":"string","minLength":1}]},"minItems":1}
+        },
+        "required": ["pid","ppid","pgid","session","started"],
+        "additionalProperties": false
+      },
+      "StopEvidence": {
+        "type": "object",
+        "properties": {
+          "kind": {"type":"string","enum":["cancel_receipt","execution_stopped","process_observation"]},
+          "ref": {"$ref":"openapi.json#/components/schemas/Ref"},
+          "readable": {"type":"boolean"}
+        },
+        "required": ["kind","ref","readable"],
+        "additionalProperties": false
+      },
+      "RunResolutionView": {
+        "type": "object",
+        "properties": {
+          "run": {"$ref":"openapi.json#/components/schemas/Run"},
+          "task_revision": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+          "workdir": {"type":"string","minLength":1},
+          "session": {
+            "type": "object",
+            "properties": {
+              "id": {"type":"string","minLength":1},
+              "cli": {"type":"string","minLength":1},
+              "cli_session_id": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+              "state": {"type":"string","enum":["starting","idle","busy","ended","unknown"]}
+            },
+            "required": ["id","cli","cli_session_id","state"],
+            "additionalProperties": false
+          },
+          "turn": {"oneOf":[{"$ref":"#/components/schemas/ResolutionTurn"},{"type":"null"}]},
+          "processes": {"$ref":"#/components/schemas/RunProcesses"},
+          "evidence_refs": {"type":"array","items":{"$ref":"#/components/schemas/StopEvidence"}},
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "seq": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+                "code": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,96}$"}
+              },
+              "required": ["seq","code"],
+              "additionalProperties": false
+            }
+          },
+          "handoff_mid": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "handoff": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "mid": {"type":"string","minLength":1},
+                  "ref": {"$ref":"openapi.json#/components/schemas/Ref"},
+                  "readable": {"type":"boolean"}
+                },
+                "required": ["mid","ref","readable"],
+                "additionalProperties": false
+              },
+              {"type":"null"}
+            ]
+          },
+          "artifacts": {"type":"array","items":{"$ref":"openapi.json#/components/schemas/Ref"}},
+          "choices": {"type":"array","items":{"type":"string","enum":["done","failed","keep_unknown"]},"uniqueItems":true,"maxItems":3},
+          "stop_status": {"type":"string","enum":["verified","missing","insufficient"]},
+          "view_id": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+          "resolution": {"oneOf":[{"$ref":"#/components/schemas/RunResolutionRecord"},{"type":"null"}]}
+        },
+        "required": [
+          "run",
+          "task_revision",
+          "workdir",
+          "session",
+          "turn",
+          "processes",
+          "evidence_refs",
+          "errors",
+          "handoff_mid",
+          "handoff",
+          "artifacts",
+          "choices",
+          "stop_status",
+          "view_id",
+          "resolution"
+        ],
+        "additionalProperties": false
+      },
+      "RunResolutionRecord": {
+        "type": "object",
+        "properties": {
+          "id": {"type":"string","minLength":1},
+          "view_id": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+          "note": {"type":"string","minLength":0},
+          "decided_by": {"type":"string","minLength":1},
+          "run_id": {"type":"string","minLength":1},
+          "choice": {"type":"string","enum":["done","failed","keep_unknown"]},
+          "applied_status": {"type":"string","enum":["unknown","failed","done"]},
+          "stop_status": {"type":"string","enum":["verified","missing","insufficient"]},
+          "decided_at": {"type":"string","format":"date-time"},
+          "run": {"$ref":"openapi.json#/components/schemas/Run"},
+          "task_revision": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+          "workdir": {"type":"string","minLength":1},
+          "session": {
+            "type": "object",
+            "properties": {
+              "id": {"type":"string","minLength":1},
+              "cli": {"type":"string","minLength":1},
+              "cli_session_id": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+              "state": {"type":"string","enum":["starting","idle","busy","ended","unknown"]}
+            },
+            "required": ["id","cli","cli_session_id","state"],
+            "additionalProperties": false
+          },
+          "turn": {"oneOf":[{"$ref":"#/components/schemas/ResolutionTurn"},{"type":"null"}]},
+          "processes": {"$ref":"#/components/schemas/RunProcesses"},
+          "evidence_refs": {"type":"array","items":{"$ref":"#/components/schemas/StopEvidence"}},
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "seq": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+                "code": {"type":"string","pattern":"^[A-Za-z0-9_-]{1,96}$"}
+              },
+              "required": ["seq","code"],
+              "additionalProperties": false
+            }
+          },
+          "handoff_mid": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "handoff": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "mid": {"type":"string","minLength":1},
+                  "ref": {"$ref":"openapi.json#/components/schemas/Ref"},
+                  "readable": {"type":"boolean"}
+                },
+                "required": ["mid","ref","readable"],
+                "additionalProperties": false
+              },
+              {"type":"null"}
+            ]
+          },
+          "artifacts": {"type":"array","items":{"$ref":"openapi.json#/components/schemas/Ref"}},
+          "choices": {"type":"array","items":{"type":"string","enum":["done","failed","keep_unknown"]},"uniqueItems":true,"maxItems":3}
+        },
+        "required": [
+          "id",
+          "view_id",
+          "note",
+          "decided_by",
+          "run_id",
+          "choice",
+          "applied_status",
+          "stop_status",
+          "decided_at",
+          "run",
+          "task_revision",
+          "workdir",
+          "session",
+          "turn",
+          "processes",
+          "evidence_refs",
+          "errors",
+          "handoff_mid",
+          "handoff",
+          "artifacts",
+          "choices"
+        ],
+        "additionalProperties": false
+      },
+      "RunResolutionReceipt": {
+        "type": "object",
+        "properties": {
+          "resolution_id": {"type":"string","minLength":1},
+          "run_id": {"type":"string","minLength":1},
+          "choice": {"type":"string","enum":["done","failed","keep_unknown"]},
+          "applied_status": {"type":"string","enum":["unknown","failed","done"]},
+          "stop_status": {"type":"string","enum":["verified","missing","insufficient"]},
+          "decided_at": {"type":"string","format":"date-time"}
+        },
+        "required": ["resolution_id","run_id","choice","applied_status","stop_status","decided_at"],
+        "additionalProperties": false
+      },
+      "EventSequenceRef": {
+        "type": "object",
+        "properties": {
+          "turn_id": {"type":"string","minLength":1},
+          "event_seq": {"type":"integer","minimum":1,"maximum":9223372036854775807}
+        },
+        "required": ["turn_id","event_seq"],
+        "additionalProperties": false
+      },
+      "RunScorecard": {
+        "type": "object",
+        "properties": {
+          "run_id": {"type":"string","minLength":1},
+          "requested_model": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "actual_model": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "actual_model_ref": {"oneOf":[{"$ref":"#/components/schemas/EventSequenceRef"},{"type":"null"}]},
+          "previous_run_id": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "change_reason": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {"const":"automatic"},
+                  "code": {"type":"string","enum":["QUOTA","QUOTA_EXHAUSTED","RATE_LIMIT","RATE_LIMITED","OVERLOADED","NETWORK","STUCK"]},
+                  "evidence_ref": {"$ref":"#/components/schemas/EventSequenceRef"}
+                },
+                "required": ["kind","code","evidence_ref"],
+                "additionalProperties": false
+              },
+              {"type":"null"}
+            ]
+          },
+          "artifact_dir": {"oneOf":[{"type":"string","minLength":1},{"type":"null"}]},
+          "artifacts": {"type":"array","items":{"$ref":"openapi.json#/components/schemas/Ref"}},
+          "usage": {"$ref":"#/components/schemas/ScorecardUsage"}
+        },
+        "required": [
+          "run_id",
+          "requested_model",
+          "actual_model",
+          "actual_model_ref",
+          "previous_run_id",
+          "change_reason",
+          "artifact_dir",
+          "artifacts",
+          "usage"
+        ],
+        "additionalProperties": false
+      },
+      "ScorecardUsage": {
+        "type": "object",
+        "properties": {
+          "basis": {"type":"string","enum":["unknown","delta","cumulative"]},
+          "baseline": {
+            "oneOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "source_session_id": {"type":"string","minLength":1},
+                  "source_turn_id": {"type":"string","minLength":1},
+                  "checkpoint_seq": {"type":"integer","minimum":1,"maximum":9223372036854775807},
+                  "input_tokens": {"oneOf":[{"type":"integer","minimum":0,"maximum":9223372036854775807},{"type":"null"}]},
+                  "output_tokens": {"oneOf":[{"type":"integer","minimum":0,"maximum":9223372036854775807},{"type":"null"}]},
+                  "cached_input_tokens": {"oneOf":[{"type":"integer","minimum":0,"maximum":9223372036854775807},{"type":"null"}]}
+                },
+                "required": ["source_session_id","source_turn_id","checkpoint_seq","input_tokens","output_tokens","cached_input_tokens"],
+                "additionalProperties": false
+              },
+              {"type":"null"}
+            ]
+          },
+          "input": {"$ref":"#/components/schemas/ScorecardCount"},
+          "output": {"$ref":"#/components/schemas/ScorecardCount"},
+          "cached_input": {"$ref":"#/components/schemas/ScorecardCount"}
+        },
+        "required": ["basis","baseline","input","output","cached_input"],
+        "additionalProperties": false
+      },
+      "ScorecardCount": {
+        "oneOf": [
+          {
+            "type": "object",
+            "properties": {"tokens":{"type":"integer","minimum":0,"maximum":9223372036854775807},"reliability":{"const":"verified"}},
+            "required": ["tokens","reliability"],
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "properties": {
+              "tokens": {"type":"null"},
+              "reliability": {"const":"unknown"},
+              "reason_code": {
+                "type": "string",
+                "enum": [
+                  "MISSING_EVIDENCE",
+                  "CONFLICTING_EVENT",
+                  "MISSING_EVENT_ID",
+                  "INVALID_OR_MISSING",
+                  "OVERFLOW",
+                  "COUNTER_DECREASED",
+                  "MISSING_BASELINE"
+                ]
+              }
+            },
+            "required": ["tokens","reliability","reason_code"],
+            "additionalProperties": false
+          }
+        ]
+      }
+    }
+  }
+}

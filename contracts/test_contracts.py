@@ -939,4 +939,13 @@ def sql_negative(sql):
 for idx,sql in enumerate(read('sql.fixtures.json')['negative']):
     setattr(StoreTests,'test_sql_negative_'+str(idx),sql_negative(sql))
 
+def load_tests(loader, tests, pattern):
+    """Run additive MS contracts in the existing smoke entry point."""
+    from contracts import test_ms_contracts
+
+    if pattern is None:  # Discovery also loads test_ms_contracts directly.
+        tests.addTests(loader.loadTestsFromModule(test_ms_contracts))
+    return tests
+
+
 if __name__=='__main__':unittest.main()
