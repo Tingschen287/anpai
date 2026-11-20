@@ -7,8 +7,8 @@ EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
 BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'waiting': '等待中', 'done': '已完成',
                 'unknown': '状态未知', 'dropped': '已取消'}
 BOT_FORM_VALIDATION = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
-MISSING_STAFF = '界面没有这个入口：员工页新建及编辑 bot'
-MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
+MISSING_STAFF = '产品缺口：员工页没有新建及编辑入口。可在对话栏新建和编辑 bot。'
+MISSING_WORK = '产品缺口：活详情只读。提交验收、要求返工及收尾可经会话工具完成。'
 
 
 def named_bot(service, name):
@@ -50,20 +50,25 @@ def m2_staff(ui):
         # Form headings lack identifiers; field actions use their identifiers.
         ui.wait_text('新建 bot', label='新建 bot 表单')
         if role != 'supervisor':
-            ui.press('bot-role')
+            # SwiftUI may expose the selected option's ID on the popup itself.
+            def picker():
+                for identifier in ('bot-role', 'bot-role-lead'):
+                    node = ui.element(identifier, action='press')
+                    if node and node.get('role') == 'AXPopUpButton':
+                        return identifier
+                return None
+
+            ui.press(wait_for(picker, '新建表单的类型选择器'))
             ui.press(f'bot-role-{role}', title=label)
         name = 'UI新建' + label
-        ui.set('bot-name', name)
-        ui.set('bot-brief', 'ui/brief.md')
-        ui.set('bot-studio', 'ui')
-        ui.set('bot-executor-0-cli', 'fake')
-        ui.set('bot-executor-0-model', 'fixture')
-        ui.set('bot-executor-0-effort', 'low')
+        fields = {'bot-name': name, 'bot-brief': 'ui/brief.md', 'bot-studio': 'ui',
+                  'bot-executor-0-cli': 'fake', 'bot-executor-0-model': 'fixture',
+                  'bot-executor-0-effort': 'low'}
         if role == 'worker':
             ui.press('bot-executor-add')
-            ui.set('bot-executor-1-cli', 'fake')
-            ui.set('bot-executor-1-model', 'fixture-fallback')
-            ui.set('bot-executor-1-effort', 'low')
+            fields.update({'bot-executor-1-cli': 'fake', 'bot-executor-1-model': 'fixture-fallback',
+                           'bot-executor-1-effort': 'low'})
+        ui.set_bot_fields(fields)
         ui.press('bot-save')
         attempt = '新建' + label + '第二次保存：'
         try:
@@ -104,8 +109,7 @@ def m2_staff(ui):
     old_binding()
     ui.press('bot-edit')
     ui.wait_text('修改 bot', label='修改 bot 表单')
-    ui.set('bot-name', 'UI改名执行')
-    ui.set('bot-executor-0-effort', 'medium')
+    ui.set_bot_fields({'bot-name': 'UI改名执行', 'bot-executor-0-effort': 'medium'})
     ui.press('bot-save')
     edited = wait_for(lambda: named_bot(service, 'UI改名执行'), 'HTTP 读回改名后的 bot')
     expected = {**original, 'name': 'UI改名执行', 'version': original['version'] + 1,
@@ -134,7 +138,7 @@ def m2_staff(ui):
 
     # Syntactically valid CLI name with no configured connector. Never launch it.
     invalid = 'anpai-ui-unavailable'
-    ui.set('bot-executor-0-cli', invalid)
+    ui.set_bot_fields({'bot-executor-0-cli': invalid})
     ui.press('bot-save')
 
     def invalid_outcome():

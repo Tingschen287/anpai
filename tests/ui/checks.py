@@ -344,6 +344,9 @@ class AXBoundaryTests(unittest.TestCase):
         self.assertEqual(evidence.safe_node({'id': '[已隐去]', 'id_length': 21}),
                          {'id': '[已隐去]', 'id_length': 21})
 
+    def test_focused_text_edits_replace_utf16_selection_and_verify_value(self):
+        self.check_swift('focused-edit')
+
     def test_confirmation_reselects_only_marked_new_modals(self):
         self.check_swift('confirmation')
 
@@ -862,6 +865,39 @@ class BundleSigningTests(unittest.TestCase):
 
 
 class M2StaffTests(unittest.TestCase):
+    def test_bot_fields_edit_in_focus_and_verify_after_blur(self):
+        ax = Mock()
+        fields = {'bot-name': 'UI主管', 'bot-studio': 'ui', 'bot-brief': 'ui/brief.md'}
+        values = {}
+        focused = None
+
+        def reply(command, id, **kwargs):
+            nonlocal focused
+            if command == 'edit':
+                focused = id
+                values[id] = kwargs['value']
+                return {'ok': True}
+            if command == 'focus_field':
+                focused = id
+                return {'ok': True}
+            if command == 'match':
+                self.assertEqual(focused, 'bot-name')
+                return {'ok': True, 'matches': [values.get(id) == kwargs['texts'][0]]}
+            self.fail(command)
+
+        ax.call.side_effect = reply
+        ui = runtime.UI(ax, None, None)
+        with patch.object(runtime, 'wait_for', probe_now):
+            ui.set_bot_fields(fields)
+            self.assertEqual(ax.call.call_args_list[:4], [
+                *(call('edit', id=field, value=value) for field, value in fields.items()),
+                call('focus_field', id='bot-name'),
+            ])
+            self.assertEqual(len(ax.call.call_args_list), 7)
+            with patch.object(ui, 'value_is', return_value=False):
+                with self.assertRaisesRegex(runtime.CheckFailed, 'bot-name'):
+                    ui.set_bot_fields(fields)
+
     def test_m2_staff_reports_sheet_validation_after_accepted_save(self):
         # m2-19: accepted clicks leave an enabled save button and a 28-character
         # static text in the form. The live helper returns only exact-match bits.
@@ -893,6 +929,11 @@ class M2StaffTests(unittest.TestCase):
                     with self.assertRaisesRegex(runtime.CheckFailed, message):
                         milestones.m2_staff(ui)
                 ui.press_once.assert_called_once_with('bot-save')
+                ui.set_bot_fields.assert_called_once_with({
+                    'bot-name': 'UI新建主管', 'bot-brief': 'ui/brief.md', 'bot-studio': 'ui',
+                    'bot-executor-0-cli': 'fake', 'bot-executor-0-model': 'fixture',
+                    'bot-executor-0-effort': 'low',
+                })
                 self.assertEqual(ui.notes, ['新建主管第二次保存：AX 已接受点击'])
 
     def test_m2_staff_reads_back_supervisor_type_before_and_after_restart(self):
@@ -912,7 +953,15 @@ class M2StaffTests(unittest.TestCase):
         ui.send.return_value.session_id = 'old'
         ui.bot_sessions.return_value = [{'id': 'old', 'bot_version': 1, 'cli': 'fake'}]
         ui.turn_state.return_value = 'succeeded'
-        ui.element.side_effect = [False, True] * 3 + [False, True, True]
+        other_elements = iter([False, True] * 3 + [False, True, True])
+
+        def element(identifier, **kwargs):
+            if identifier in ('bot-role', 'bot-role-lead'):
+                self.assertEqual(kwargs, {'action': 'press'})
+                return {'role': 'AXPopUpButton'} if identifier == 'bot-role-lead' else None
+            return next(other_elements)
+
+        ui.element.side_effect = element
         responses = {'/v1/bots': {'items': [supervisor, worker, reviewer, edited]},
                      '/v1/bots/supervisor': supervisor, '/v1/bots/worker': edited, '/v1/bots/reviewer': reviewer}
         ui.service.get.side_effect = responses.__getitem__
@@ -921,6 +970,7 @@ class M2StaffTests(unittest.TestCase):
 
         ui.service.start.assert_called_once_with()
         ui.service.get.assert_any_call('/v1/bots/supervisor')
+        self.assertEqual(ui.press.call_args_list.count(call('bot-role-lead')), 2)
 
 
 class M2WorkNavigationTests(unittest.TestCase):

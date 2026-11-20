@@ -99,6 +99,16 @@ class UI:
             return reply.get('ok') and self.value_is(identifier, text)
         wait_for(applied, identifier + ' 可写且值已更新')
 
+    def set_bot_fields(self, fields):
+        for identifier, text in fields.items():
+            wait_for(lambda: self.ax.call('edit', id=identifier, value=text).get('ok') is True,
+                     identifier + ' 可编辑')
+        # Move focus off the last edited field before pressing the save button.
+        wait_for(lambda: self.ax.call('focus_field', id='bot-name').get('ok') is True,
+                 '保存前名称字段获得焦点')
+        for identifier, text in fields.items():
+            require(self.value_is(identifier, text), '保存前表单字段读回不一致：' + identifier)
+
     def send(self, text):
         require(self.bot is not None, '发送前尚未选择测试 bot')
         session = self.latest(self.bot)
