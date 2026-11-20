@@ -63,7 +63,7 @@ class Quota:
         buckets = self._buckets(**(dimensions | {'thread_started_at': started or check.wall}),
                                 at=check.wall)
         keys = {domain(bucket) for bucket in buckets}
-        starts, unsafe = evidence(check, keys, self.zone, self.store.list_limits())
+        starts, unsafe, latest = evidence(check, keys, self.zone, self.store.list_limits())
         thread = next(key for key in keys if key[0] == 'thread')
         origin = event_id or thread[1]
         if event_id is not None:
@@ -78,12 +78,15 @@ class Quota:
             return None
         if original:
             start = next(iter(original))
-        latest = [max(starts[key]) for key in keys - {thread} if starts[key]]
-        _, gap = check.reference(self._day_ref)
-        # An owner reset after a boot gap only covers the named scope and key.
-        if gap is not None and any(at < gap for at in latest):
+        previous = [max(starts[key]) for key in keys - {thread} if starts[key]]
+        reference = check.reference(self._day_ref)
+        if reference is None:
             return None
-        if check.select(self._day_ref, day_window(self.zone), max(latest, default=None)) is None:
+        _, gap = reference
+        # An owner reset after a boot gap only covers the named scope and key.
+        if gap is not None and any(at < gap for at in previous):
+            return None
+        if check.select(day_window(self.zone), max(previous, default=None), latest, reference) is None:
             return None
         for bucket in buckets:
             if bucket['scope'] == 'thread':
@@ -152,16 +155,17 @@ class Quota:
         with self.store._write():
             check = self._check()
             name = (scope, key, 'day', self.zone.key)
-            starts, unsafe = evidence(check, {name}, self.zone, self.store.list_limits())
+            starts, unsafe, latest = evidence(check, {name}, self.zone, self.store.list_limits())
             previous = max(starts[name], default=None)
             boundary, unverified = None, False
-            if previous is not None and not unsafe:
-                floor, gap = check.reference(self._day_ref)
+            reference = check.reference(self._day_ref)
+            if previous is not None and not unsafe and reference is not None:
+                floor, gap = reference
                 behind_gap = gap is not None and previous < gap
                 day = day_window(self.zone)
                 candidate = day(check.wall)
-                if not behind_gap:
-                    boundary = check.select(self._day_ref, day, previous)
+                if not behind_gap and (floor is not None or candidate == previous):
+                    boundary = check.select(day, previous, latest, reference)
                 if (boundary is None and candidate > previous and (gap is None or candidate >= gap)
                         and (floor is None or (behind_gap and day(floor) == candidate))):
                     # The existing owner reset clears this settled key. Keep a

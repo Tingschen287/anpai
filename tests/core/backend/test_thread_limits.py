@@ -116,13 +116,9 @@ class ThreadLimitsTests(unittest.TestCase):
             self.assertEqual(reset('global', '*', 'same-boot-jump'), 409)
             self.assertEqual(self.store.list_limits(), before)
         with patch('core.store._clock.boot_id', return_value='new-boot'):
-            tick += 120
-            for day in range(3):
-                now += timedelta(days=1)
-                tick += 86400
-                denied = admit(f'post-reboot-{day}')
-                self.assertEqual(denied['event']['processing']['reason'], 'quota window cannot be verified')
-            self.assertEqual(self.store.list_limits(), before)
+            tick = 1
+            # Exercise the owner reset before any new automatic admission
+            # has established a reference point for this boot.
             self.store.set_event_processing('e', {'stage': 'received', 'status': 'failed', 'reason': 'USAGE_UNRECORDED'})
             self.assertEqual(reset('global', '*', 'unknown'), 409)
             self.store.set_event_processing('e', {'stage': 'received', 'status': 'pending'})

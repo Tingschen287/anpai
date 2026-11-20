@@ -167,6 +167,85 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(sum(b['used'] for b in self.store.list_limits()
                              if b['scope'] == 'source'), 4)
 
+    def test_daily_window_recovers_after_reboot_across_midnight(self):
+        self.now = datetime(2026, 3, 8, 23, 59, tzinfo=timezone.utc)
+        quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)
+        self.tick = 5000
+        self.event('old-boot')
+        with patch('core.store._clock.boot_id', return_value='old-boot'):
+            self.assertTrue(self.admit(quota, 'old-boot')['quota']['accepted'])
+        self.store.close()
+        self.store = Store(self.db)
+        quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)
+        self.now += timedelta(minutes=2)
+        self.tick = 1
+        self.event('new-boot')
+        with patch('core.store._clock.boot_id', return_value='new-boot'):
+            result = self.admit(quota, 'new-boot')
+        self.assertTrue(result['quota']['accepted'], result['event']['processing'])
+        self.assertEqual({b['window_start'] for b in result['usage_buckets'] if b['period'] == 'day'},
+                         {'2026-03-09T00:00:00Z'})
+
+    def test_reboot_rollback_inside_paid_day_stays_limited(self):
+        quota = self.quota()
+        self.event('paid')
+        with patch('core.store._clock.boot_id', return_value='old-boot'):
+            self.assertTrue(self.admit(quota, 'paid')['quota']['accepted'])
+        self.now -= timedelta(minutes=1)
+        self.event('rollback')
+        with patch('core.store._clock.boot_id', return_value='new-boot'):
+            result = self.admit(quota, 'rollback')
+            self.assertFalse(result['quota']['accepted'])
+            self.assertEqual(result['event']['processing']['reason'], 'quota window cannot be verified')
+            self.now = NOW
+            self.event('caught-up')
+            self.assertTrue(self.admit(quota, 'caught-up')['quota']['accepted'])
+
+    def test_paid_day_reboot_keeps_future_midnights_available(self):
+        self.now = datetime(2026, 3, 8, 18, tzinfo=timezone.utc)
+        quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)
+        self.event('paid')
+        with patch('core.store._clock.boot_id', return_value='old-boot'):
+            self.assertTrue(self.admit(quota, 'paid')['quota']['accepted'])
+        self.now += timedelta(hours=1)
+        # A missing boot ID uses the per-process fallback.
+        with patch('core.store._clock.boot_id', return_value=None):
+            self.event('new-boot')
+            self.assertTrue(self.admit(quota, 'new-boot')['quota']['accepted'])
+            for day in range(9, 12):
+                with self.subTest(day=day):
+                    midnight = datetime(2026, 3, day, tzinfo=timezone.utc)
+                    self.tick += (midnight - self.now).total_seconds()
+                    self.now = midnight
+                    name = f'midnight-{day}'
+                    self.event(name)
+                    result = self.admit(quota, name)
+                    self.assertTrue(result['quota']['accepted'], result['event']['processing'])
+                    self.assertEqual({b['window_start'] for b in result['usage_buckets']
+                                      if b['period'] == 'day'}, {f'2026-03-{day:02d}T00:00:00Z'})
+
+    def test_malformed_clock_reference_fails_closed(self):
+        quota = self.quota()
+        self.event('paid')
+        with patch('core.store._clock.boot_id', return_value='same-boot'):
+            self.assertTrue(self.admit(quota, 'paid')['quota']['accepted'])
+            original = self.store._conn.execute(
+                "SELECT response FROM idempotency WHERE path='/clock/reference'").fetchone()[0]
+            for index, value in enumerate(([], {}, {'tick': 'invalid'}, {'floor': None},
+                                           {'gap': 'invalid'}, {'gap': []})):
+                with self.subTest(value=value):
+                    malformed = json.loads(original) | value if isinstance(value, dict) and value else value
+                    encoded = json.dumps(malformed)
+                    with self.store._write():
+                        self.store._conn.execute(
+                            "UPDATE idempotency SET response=? WHERE path='/clock/reference'", (encoded,))
+                    event_id = f'malformed-{index}'
+                    self.event(event_id)
+                    result = self.admit(quota, event_id)
+                    self.assertEqual(result['event']['processing']['reason'], 'quota window cannot be verified')
+                    self.assertEqual(self.store._conn.execute(
+                        "SELECT response FROM idempotency WHERE path='/clock/reference'").fetchone()[0], encoded)
+
     def test_suspend_uses_elapsed_boot_clock_for_new_day(self):
         self.now = datetime(2026, 3, 8, 23, 59, tzinfo=timezone.utc)
         quota = Quota(self.store, LIMITS, clock=lambda: self.now)
@@ -288,7 +367,7 @@ class QuotaTests(unittest.TestCase):
     def test_legacy_write_time_crosses_midnight_but_actual_debit_stays_in_original_day(self):
         self.now = datetime(2026, 3, 8, 23, 59, tzinfo=timezone.utc)
         quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)
-        for name in ('legacy', 'wall-only', 'same-day', 'proven-day'):
+        for name in ('legacy', 'same-day', 'proven-day'):
             self.event(name)
         next_day = self.now + timedelta(minutes=2)
         with patch('core.store.sqlite._now', return_value=next_day.isoformat()):
@@ -301,9 +380,7 @@ class QuotaTests(unittest.TestCase):
         self.store.close()
         self.store = Store(self.db)
         quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)
-        self.now = next_day
-        self.assertFalse(self.admit(quota, 'wall-only')['quota']['accepted'])
-        self.now -= timedelta(seconds=90)
+        self.now = next_day - timedelta(seconds=90)
         second = self.admit(quota, 'same-day')
         self.assertTrue(second['quota']['accepted'])
         self.assertEqual([b['window_start'] for b in first['usage_buckets']],
@@ -312,9 +389,7 @@ class QuotaTests(unittest.TestCase):
             "SELECT response FROM idempotency WHERE principal='@anpai-clock' AND key LIKE '%legacy%'"
         ).fetchall()
         self.assertTrue(any(json.loads(row[0])['reason'] == 'invalid time or window' for row in markers))
-        # The legacy receipt can only anchor at midnight. Wait for a whole
-        # verified day in this new process while keeping both clocks aligned.
-        self.tick += 24 * 3600
+        self.tick += (next_day - self.now).total_seconds()
         self.now = next_day
         third = self.admit(quota, 'proven-day')
         self.assertTrue(third['quota']['accepted'])

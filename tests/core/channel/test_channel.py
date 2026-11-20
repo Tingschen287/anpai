@@ -300,25 +300,61 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual([m['mid'] for m in self.messages(self.s_worker)],
                          ['before-reopen', 'after-reopen-40', 'after-reopen-50', 'after-reopen-60'])
 
-    def test_pair_window_stays_limited_after_reboot_without_clock_evidence(self):
-        def deliver(mid):
-            return self.channel.deliver(self.body(mid=mid), actor=self.owner(),
-                                        session_id=self.s_worker, auto_wake=True)
+    def test_pair_window_recovers_after_reboot(self):
+        limit = WakeLimit(maximum=1, window_seconds=600)
 
+        def deliver(mid):
+            channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick, wake_limit=limit)
+            return channel.deliver(self.body(mid=mid), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+
+        self.clock.advance(5500)
         with patch('core.store._clock.boot_id', return_value='old-boot'):
             self.assertTrue(deliver('before-reboot')['fresh'])
         self.store.close()
         self.store = Store(self.path)
-        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick)
-        self.clock.advance(1800)
+        self.clock.value += timedelta(minutes=10)
+        self.clock.tick = 1
         with patch('core.store._clock.boot_id', return_value='new-boot'):
-            for n in range(3):
-                self.clock.advance(600)
-                refusal = self.fails('RATE_LIMITED', deliver, f'after-reboot-{n}')
-                self.assertEqual(str(refusal), 'auto-wake window cannot be verified')
-                self.assertNotIn('used', refusal.details)
-        self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['before-reboot'])
-        self.assertFalse(self.store.list_decisions())
+            self.assertTrue(deliver('after-reboot')['fresh'])
+            refusal = self.fails('RATE_LIMITED', deliver, 'same-window')
+            self.assertEqual(refusal.details['used'], 1)
+            self.clock.advance(500)
+            self.assertTrue(deliver('next-window')['fresh'])
+        self.assertEqual([m['mid'] for m in self.messages(self.s_worker)],
+                         ['before-reboot', 'after-reboot', 'next-window'])
+
+    def test_pair_reboot_rollback_inside_paid_slot_stays_limited(self):
+        def deliver(mid):
+            return self.channel.deliver(self.body(mid=mid), actor=self.owner(),
+                                        session_id=self.s_worker, auto_wake=True)
+
+        self.clock.advance(300)
+        with patch('core.store._clock.boot_id', return_value='old-boot'):
+            self.assertTrue(deliver('paid')['fresh'])
+        self.clock.value -= timedelta(seconds=1)
+        self.clock.tick = 1
+        with patch('core.store._clock.boot_id', return_value='new-boot'):
+            refusal = self.fails('RATE_LIMITED', deliver, 'rollback')
+            self.assertNotIn('used', refusal.details)
+            self.clock.advance(1)
+            self.assertTrue(deliver('caught-up')['fresh'])
+        self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['paid', 'caught-up'])
+
+    def test_legacy_pair_without_reference_accepts_first_wake_in_new_window(self):
+        def deliver(mid):
+            channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick)
+            return channel.deliver(self.body(mid=mid), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+
+        self.assertTrue(deliver('legacy')['fresh'])
+        with self.store._write():
+            self.store._conn.execute("UPDATE idempotency SET response=json_remove(response,'$.window_seconds') "
+                                     "WHERE path LIKE '/channel/wake/%'")
+            self.store._conn.execute("DELETE FROM idempotency WHERE path='/clock/reference'")
+        self.store.close()
+        self.store = Store(self.path)
+        self.clock.advance(600)
+        self.assertTrue(deliver('first-post-upgrade')['fresh'])
+        self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['legacy', 'first-post-upgrade'])
 
     def test_legacy_slot_uses_message_window_when_written_in_next_window(self):
         limit = WakeLimit(maximum=1, window_seconds=60)

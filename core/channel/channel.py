@@ -344,6 +344,7 @@ class Channel:
     def _wake_window(self, pair, check):
         path = _WAKE_PATH + pair
         slots, unsafe = {}, False
+        latest = None
         for row in self.store._conn.execute("""
             SELECT i.key,i.response,m.mid,m."from",m."to" FROM idempotency i
             LEFT JOIN messages m ON m.mid=json_extract(i.response,'$.mid')
@@ -362,11 +363,13 @@ class Channel:
                 unsafe = True
                 continue
             when = parsed(slot.get('at'))
-            check.invalid([INTERNAL, path, row['key'], 'at'], slot.get('at'),
-                          when is not None and self._window(when) == start)
+            bad_time = check.invalid([INTERNAL, path, row['key'], 'at'], slot.get('at'),
+                                     when is not None and self._window(when) == start)
+            accepted_at = start if bad_time else when
+            latest = max(latest or accepted_at, accepted_at)
             slots[start] = max(slots.get(start, 0), number)
-        selected = None if unsafe else check.select(('pair', pair, self.wake_limit.window_seconds),
-                                                     self._window, max(slots, default=None))
+        reference = check.reference(('pair', pair, self.wake_limit.window_seconds))
+        selected = None if unsafe else check.select(self._window, max(slots, default=None), latest, reference)
         return (stamp(selected), slots.get(selected, 0)) if selected is not None else (None, 0)
 
     def _record_wake(self, pair, window, number, envelope, at):

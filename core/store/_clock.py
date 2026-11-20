@@ -1,6 +1,7 @@
 """Clock evidence shared by quota and channel writes."""
 import ctypes
 import json
+import math
 import os
 import sys
 import time
@@ -79,17 +80,29 @@ class WindowCheck:
         return reason is not None
 
     def reference(self, key):
-        """Project the lower bound and retain any unresolved cross-boot boundary."""
+        """Return the projected floor and gap, or None for unusable evidence."""
         row = self.store._conn.execute(
             'SELECT response FROM idempotency WHERE principal=? AND method=? AND path=? AND key=?',
             (*REFERENCES, json.dumps(key))).fetchone()
         if row is None:
             return None, None
-        prior = json.loads(row['response'])
-        gap = parsed(prior.get('gap'))
-        if prior['boot'] != self.boot or self.tick < prior['tick']:
-            return None, gap
-        return parsed(prior['floor']) + timedelta(seconds=self.tick - prior['tick']), gap
+        try:
+            prior = json.loads(row['response'])
+            if not isinstance(prior, dict):
+                return None
+            boot, tick = prior.get('boot'), prior.get('tick')
+            floor, gap = parsed(prior.get('floor')), parsed(prior.get('gap'))
+            if (not isinstance(boot, str) or not boot or type(tick) not in (int, float)
+                    or not math.isfinite(tick) or tick < 0 or floor is None
+                    or 'gap' not in prior or (prior['gap'] is not None and gap is None)):
+                return None
+            if boot != self.boot:
+                return None, gap
+            if self.tick < tick:
+                return None
+            return floor + timedelta(seconds=self.tick - tick), gap
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            return None
 
     def save_reference(self, key, floor, gap):
         record = {'boot': self.boot, 'tick': self.tick, 'floor': stamp(floor),
@@ -101,22 +114,21 @@ class WindowCheck:
               SET created_at=excluded.created_at,response=excluded.response
         """, (*REFERENCES, json.dumps(key), stamp(self.wall), FOREVER, json.dumps(record)))
 
-    def select(self, key, window, previous):
+    def select(self, window, previous, latest, reference):
+        if reference is None:
+            return None
+        floor, gap = reference
         candidate = window(self.wall)
-        floor, gap = self.reference(key)
-        if ((previous is not None and candidate < previous) or (gap is not None and candidate < gap)):
+        if (previous is not None and candidate < previous) or (gap is not None and candidate < gap):
             return None
         if floor is not None:
             return candidate if candidate == window(floor) else None
-        if previous is None:
-            return candidate
-        if candidate == previous:
-            # A legacy receipt or a new boot can only prove the original window.
-            self.save_reference(key, previous, gap)
-            return candidate
-        return None
+        # Across boots only the ledger can rule out a wall clock rollback.
+        return candidate if latest is None or self.wall >= latest else None
 
     def charged(self, key):
-        floor, gap = self.reference(key)
-        if floor is None:
-            self.save_reference(key, self.wall, gap)
+        reference = self.reference(key)
+        if reference is not None:
+            floor, gap = reference
+            if floor is None:
+                self.save_reference(key, self.wall, gap)

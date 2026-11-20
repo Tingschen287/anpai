@@ -33,6 +33,7 @@ def evidence(check, keys, zone, rows):
     starts = {key: set() for key in keys}
     unsafe, matched = set(), set()
     reset = {}
+    latest = None
     day = day_window(zone)
     for order, key, operation, boundary in conn.execute("""
         SELECT rowid, json_array(json_extract(response,'$.scope'),json_extract(response,'$.key')),
@@ -73,11 +74,13 @@ def evidence(check, keys, zone, rows):
         at = parsed(item['window_start'])
         bad = check.invalid([*receipt, 'window'], item['window_start'],
                             at is not None and (key[2] == 'thread' or day(at) == at))
+        decision_at = None
         if row['kind'] == 'quota' and row['receipt'] and key[2] == 'day':
-            decision = row['decision_at'] or row['created_at']
+            decision = row['decision_at'] if row['decision_at'] is not None else row['created_at']
             when = parsed(decision)
-            check.invalid(['admission', row['event_id'], row['operation_key'], key[3], 'decision'],
-                          decision, when is not None and day(when) == at)
+            if not check.invalid(['admission', row['event_id'], row['operation_key'], key[3], 'decision'],
+                                 decision, when is not None and day(when) == at):
+                decision_at = when
         order, through = reset.get(key[:2], (0, None))
         covered = (row['rowid'] <= through if through is not None else
                    row['receipt'] is not None and row['receipt'] < order)
@@ -89,9 +92,12 @@ def evidence(check, keys, zone, rows):
                 unsafe.add(key)
         if not unknown and not bad:
             starts[key].add(at)
+            if key[2] == 'day':
+                accepted_at = decision_at or at
+                latest = max(latest or accepted_at, accepted_at)
 
     for identity, row in ledger.items():
         key = domain(row)
         if key in starts and row['used'] and identity not in matched:
             unsafe.add(key)
-    return starts, unsafe
+    return starts, unsafe, latest
