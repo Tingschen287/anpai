@@ -151,7 +151,7 @@ from core.backend import Backend
 probe, data_dir = sys.argv[1:]
 real_start = Backend.start
 def start(backend):
-    backend.store.create_bot('synthetic-bot', 'synthetic', {})
+    backend.store.create_bot('synthetic-bot', 'synthetic', {'type': 'worker'})
     backend.store.create_session('synthetic-session', 'synthetic-bot', 'fake', 'human', 'workspace')
     token = backend.identities.issue('synthetic-session', 'synthetic-bot', 'owner')
     address = urlsplit(backend.callback['ANPAI_BASE_URL'])

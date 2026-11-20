@@ -15,6 +15,7 @@ ENV_HELP = """
 环境变量（令牌和会话不放进命令参数）：
   ANPAI_SESSION          服务注入的会话值。ask、wait 和写命令必须有。
                          命令把它放进请求头 X-Anpai-Session。
+  ANPAI_SESSION_AUTH     服务给主管会话设为 1，使用会话值认证。
   ANPAI_BASE_URL         本机服务，默认 http://127.0.0.1:18761。
                          只接受 http://127.0.0.1 或 http://localhost，主机必须等于服务监听地址。
   ANPAI_TOKEN_FILE       令牌文件路径。未设置时依次用 ANPAI_DATA_DIR/run/token、
@@ -31,7 +32,7 @@ ENV_HELP = """
 """.strip()
 MAIN_HELP = """
 主管会话调用的本机命令。只通过 HTTP 契约访问 127.0.0.1 上的安排服务：
-读取 0600 令牌，有会话时带 X-Anpai-Session。不写数据库，不读账本文件。
+使用服务签发的会话值或 0600 令牌认证，有会话时带 X-Anpai-Session。不写数据库，不读账本文件。
 """.strip()
 ASK_HELP = """
 创建一条要你定。问题、选项、推荐对应契约 DecisionInput 的 context、options、recommend。
@@ -344,7 +345,10 @@ def build_parser():
 
 
 def endpoint(args):
-    return (*base_endpoint(args.base_url), load_token(token_path(args.token_file)), http_timeout(args.http_timeout))
+    host, port = base_endpoint(args.base_url)
+    token = (session_value(True) if os.environ.get('ANPAI_SESSION_AUTH') == '1'
+             else load_token(token_path(args.token_file)))
+    return host, port, token, http_timeout(args.http_timeout)
 
 
 def cmd_status(args):

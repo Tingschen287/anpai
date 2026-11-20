@@ -64,7 +64,7 @@ class MSFixtureTests(SafeCLI, Base):
 
     def test_missing_product_entries_never_fake_success(self):
         self.assertEqual(self.ms('fault', action='status')['hits'], {})
-        for command in ('supervisor_capability', 'tools', 'lease_provenance'):
+        for command in ('lease_provenance',):
             with self.subTest(command=command):
                 self.denied(command)
         self.denied('proof', use='issue_run_resolution')

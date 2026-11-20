@@ -272,7 +272,8 @@ class InboxTests(unittest.TestCase):
         bot = self.bot()
         first, other = self.session(bot), self.session(bot)
         question, turn = self.ask(first, self.lease(first))
-        unrelated, _ = self.ask(other, self.lease(other), 'ASK_OTHER')
+        other_lease = self.lease(other)
+        unrelated, _ = self.ask(other, other_lease, 'ASK_OTHER')
         age, = self.sql("SELECT (julianday('now')-julianday(created_at))*86400 AS age FROM idempotency "
                         "WHERE path='/decisions/origin' AND key=?", question['id'])
         self.assertGreater(age['age'], 300)
@@ -293,8 +294,15 @@ class InboxTests(unittest.TestCase):
         self.assertEqual(self.sql("SELECT COUNT(*) AS n FROM stream_events WHERE type='decision.answered'"),
                          [{'n': 1}])
         identity = {'X-Anpai-Session': self.identity(other)}
+        self.inbox(bot, headers=identity, expected=403)
+        active = self.send(other, other_lease, 'KEEP_BUSY')
         self.assertEqual(self.inbox(bot, headers=identity)['items'], [])
+        self.inject(other, [])
+        self.end(other, active)
+        active = self.send(other, other_lease, 'KEEP_BUSY')
         self.inbox(self.bot(), headers=identity, expected=403)
+        self.inject(other, [])
+        self.end(other, active)
 
     def recovery(self, bot, record):
         path = f'/v1/inbox/{bot["id"]}/resume'

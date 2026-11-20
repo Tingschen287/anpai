@@ -17,7 +17,8 @@ _CLI = {
     'codex': frozenset({'CODEX_HOME'}),
     'grok': frozenset({'GROK_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'}),
 }
-_CALLBACK = frozenset({'PATH', 'ANPAI_BASE_URL', 'ANPAI_TOKEN_FILE', 'ANPAI_PYTHON', 'ANPAI_SESSION'})
+_CALLBACK = frozenset({'PATH', 'ANPAI_BASE_URL', 'ANPAI_TOKEN_FILE', 'ANPAI_PYTHON',
+                       'ANPAI_SESSION', 'ANPAI_SESSION_AUTH'})
 
 
 def child_environment(cli, callback=None):

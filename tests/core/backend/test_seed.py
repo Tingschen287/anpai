@@ -91,15 +91,16 @@ class ServiceSeedTests(unittest.TestCase):
         proc.terminate()
         self.assertEqual(proc.wait(10), 0)
 
-    def test_fresh_install_talks_to_the_default_supervisor_and_keeps_it_on_restart(self):  # I2
+    def test_fresh_install_keeps_the_default_supervisor_and_checks_its_connector(self):  # I2
         data = self.root / 'data'
         proc, address = self.launch(data, '--claude-command', sys.executable)
         status, found = self.request(data, address, 'GET', '/v1/bots')
         self.assertEqual((status, [b['name'] for b in found['items']]), (200, ['主管']))
-        # The supervisor is immediately usable: its studio is the workspace, a directory that exists.
-        status, session = self.request(data, address, 'POST', '/v1/sessions',
+        # An installed executable is insufficient to certify supervisor restrictions.
+        status, refusal = self.request(data, address, 'POST', '/v1/sessions',
                                        {'bot_id': found['items'][0]['id'], 'workdir': found['items'][0]['studio']})
-        self.assertEqual((status, session['state']), (201, 'idle'))
+        self.assertEqual((status, refusal['error']['code']), (403, 'FORBIDDEN'))
+        self.assertEqual(self.request(data, address, 'GET', '/v1/sessions')[1]['items'], [])
         self.stop(proc)
         proc, address = self.launch(data, '--claude-command', sys.executable)
         status, again = self.request(data, address, 'GET', '/v1/bots')

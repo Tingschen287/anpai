@@ -9,8 +9,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.api.events import APIError
-from core.api.service import DISPATCH_PATHS, INBOX_PATHS, SPEC
+from core.api.service import DISPATCH_PATHS, INBOX_PATHS, SPEC, SUPERVISOR_PATHS
 from core.identity import ProofError, SessionIdentities
+from core.gate.supervisor import SupervisorGate
 from core.store import StoreError
 from core.store.dispatch import DispatchLedger
 
@@ -20,7 +21,8 @@ from .events import StoreEvents, rows
 API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
 SCHEMAS = API['components']['schemas']
 ROUTES = {op['operationId']: (method.upper(), path)
-          for path, methods in {**API['paths'], **INBOX_PATHS, **DISPATCH_PATHS}.items() for method, op in methods.items()}
+          for path, methods in {**API['paths'], **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS}.items()
+          for method, op in methods.items()}
 STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
           'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404, 'CONFLICT': 409,
           'IDEMPOTENCY_CONFLICT': 409, 'GRAPH_OWNED': 409, 'TURN_STOP_UNCONFIRMED': 409,
@@ -81,6 +83,7 @@ class Backend:
                  m3_config=None):
         self.store, self.data_dir = store, Path(data_dir)
         self.connectors, self.proofs = dict(connectors or {}), proofs
+        self.supervisor_gate = SupervisorGate(store, self.connectors)
         self.identities = identities or SessionIdentities(self.data_dir / 'run' / 'session-identities.json')
         self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
         self._identity_reaper = None
@@ -179,18 +182,44 @@ class Backend:
         except StoreError:
             return None
 
+    def authenticate_supervisor(self, token):
+        identity = self.authenticate_session(token)
+        return bool(identity and self.supervisor_gate.applies(self.store.get_session(identity['session_id'])))
+
     def environment(self, session_id):
         """Variables for a CLI child of this session: callback plus its ANPAI_SESSION."""
         token = self.identities.token(session_id)
-        return {**self.callback, **({'ANPAI_SESSION': token} if token else {})}
+        callback = dict(self.callback)
+        if self.supervisor_gate.applies(self.store.get_session(session_id)):
+            callback.pop('ANPAI_TOKEN_FILE', None)
+            callback['ANPAI_SESSION_AUTH'] = '1'
+        if token:
+            callback['ANPAI_SESSION'] = token
+        return callback
 
     def handle(self, operation_id, params, query, body, headers):
-        handler = self.operations.get(operation_id)
-        if handler is None:
-            if operation_id in HUMAN_ONLY:
-                raise APIError(403, 'HUMAN_PROOF_REQUIRED')
-            raise APIError(501, 'NOT_IMPLEMENTED')
         try:
+            from .tasks import header
+            token = header(headers, 'X-Anpai-Session')
+            identity = self.authenticate_session(token) if token else None
+            session = self.store.get_session(identity['session_id']) if identity else None
+            if operation_id == 'post_supervisor_tool':
+                if session is None or not self.supervisor_gate.applies(session):
+                    raise APIError(403, 'FORBIDDEN')
+                operation_id, params, body = self._supervisor_tool(body)
+                query = {}
+            if session:
+                try:
+                    self.supervisor_gate.authorize_request(session, operation_id, headers)
+                except StoreError:
+                    if operation_id == 'post_limits_reset':
+                        self.m3.audit_limit_denial(identity)
+                    raise
+            handler = self.operations.get(operation_id)
+            if handler is None:
+                if operation_id in HUMAN_ONLY:
+                    raise APIError(403, 'HUMAN_PROOF_REQUIRED')
+                raise APIError(501, 'NOT_IMPLEMENTED')
             return handler(self, params, query, body, headers)
         except StoreError as exc:
             code = exc.code if exc.code in STATUS else 'CONFLICT'
@@ -198,6 +227,23 @@ class Backend:
             raise APIError(STATUS[code], code, reason) from None
         except ProofError:
             raise APIError(403, 'HUMAN_PROOF_REQUIRED') from None
+
+    def _supervisor_tool(self, request):
+        """Translate typed tools to existing handlers without command execution."""
+        if not isinstance(request, dict):
+            raise APIError(400, 'INVALID_REQUEST')
+        operation = self.supervisor_gate.tool_operation(request.get('tool'))
+        fields = {'tool'} if operation == 'get_status' else {'tool', 'input'}
+        params = {}
+        if operation == 'post_task_dispatch':
+            fields.add('task_id')
+            task_id = request.get('task_id')
+            if not isinstance(task_id, str) or not task_id or '/' in task_id or '\x00' in task_id:
+                raise APIError(400, 'INVALID_REQUEST')
+            params['id'] = task_id
+        if request.keys() != fields:
+            raise APIError(400, 'INVALID_REQUEST')
+        return operation, params, request.get('input')
 
     def once(self, operation_id, params, headers, request, operation):
         """Run operation() in one ledger transaction keyed by principal, method, canonical path

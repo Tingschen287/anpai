@@ -1,5 +1,6 @@
 """Role dispatch through the backend registry and the real ledger."""
 import time
+import uuid
 from unittest.mock import patch
 
 from core.backend.events import rows
@@ -22,6 +23,15 @@ class RoleDispatchTests(TaskFixture):
         return self.call('post_task_dispatch', request or self.request, headers=self.headers,
                          id=self.task_row['id'], key=key)
 
+    def blocks(self, task, request_id):
+        turn = uuid.uuid4().hex
+        self.store.create_turn(turn, self.session_id['id'])
+        try:
+            return self.call('get_task_dispatch_blocks', id=task['id'], headers=self.headers,
+                             query={'request_id': request_id})[1]['items']
+        finally:
+            self.store.transition_turn(turn, 'succeeded')
+
     def worker(self, name):
         bot = self.bot(name)
         (self.workspace / name).mkdir()
@@ -33,9 +43,7 @@ class RoleDispatchTests(TaskFixture):
         status, denied = self.dispatch(key='same')
         self.assertEqual(status, 409)
         request_id = denied['error']['request_id']
-        _, page = self.call('get_task_dispatch_blocks', id=self.task_row['id'],
-                            headers=self.headers, query={'request_id': request_id})
-        report, = page['items']
+        report, = self.blocks(self.task_row, request_id)
         self.assertEqual((report['request_id'], report['reason_code'], report['stage']),
                          (request_id, 'NO_ELIGIBLE_EXECUTOR', 'selection'))
         self.assertTrue(report['next_action'])
@@ -79,8 +87,7 @@ class RoleDispatchTests(TaskFixture):
         brief.write_text('Changed without a Bot update')
         status, denied = self.call('post_task_dispatch', self.request, id=task['id'], headers=self.headers)
         self.assertEqual(status, 409)
-        report, = self.call('get_task_dispatch_blocks', id=task['id'], headers=self.headers,
-                            query={'request_id': denied['error']['request_id']})[1]['items']
+        report, = self.blocks(task, denied['error']['request_id'])
         self.assertEqual(report['reason_code'], 'BRIEF_UNAVAILABLE')
         self.assertEqual(len(rows(self.store, 'SELECT id FROM runs')), 1)
         self.assertEqual(len(rows(self.store, 'SELECT id FROM sessions WHERE bot_id=?', worker['id'])), 1)
@@ -91,7 +98,7 @@ class RoleDispatchTests(TaskFixture):
         with patch.object(self.store, 'create_turn', side_effect=StoreError('CONFLICT')):
             status, denied = self.dispatch()
         self.assertEqual(status, 409)
-        report, = self.call('get_task_dispatch_blocks', headers=self.headers, id=self.task_row['id'])[1]['items']
+        report, = self.blocks(self.task_row, denied['error']['request_id'])
         self.assertEqual(report['request_id'], denied['error']['request_id'])
         self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
         self.assertEqual(rows(self.store, 'SELECT id FROM sessions WHERE bot_id=?', worker['id']), [])

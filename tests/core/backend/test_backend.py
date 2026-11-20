@@ -27,6 +27,7 @@ BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident',
 class Script(Connector):
     """Test double: keeps each turn so the test itself drives the connector's reports."""
     version, capabilities = 'test', {'interrupt': True}
+    supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
 
     def __init__(self):
         self.sent, self.interrupted = [], []
@@ -159,7 +160,7 @@ class BackendTests(unittest.TestCase):
 
     def test_send_without_connector_fails_visibly_and_delivers_once(self):  # 06, 14
         # A ledger may still have a session created before the executor went away.
-        s = self.session()
+        s = self.session(self.call('post_bots', {**BOT, 'type': 'worker'})[1])
         del self.backend.connectors['script']
         fence, key = self.lease(s), uuid.uuid4().hex
         first = self.send(s, fence, 'hello', key=key, mid='m-1')
@@ -188,7 +189,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(states, ['idle', 'busy', 'idle', 'busy', 'idle'])
 
     def test_bot_forward_uses_channel_identity_hops_and_idempotency(self):  # 07, 14
-        sender = self.session()
+        sender = self.session(self.call('post_bots', {**BOT, 'type': 'worker'})[1])
         source = self.session()
         target = self.session()
         sent = self.send(source, self.lease(source), 'forward me', mid='source-mid')
@@ -781,7 +782,15 @@ class BackendTests(unittest.TestCase):
                 conn.close()
         proc, address = launch()
         self.assertEqual(request('GET', '/v1/status')[1]['service'], 'anpai')
-        configured = {**BOT, 'executors': [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}]}
+        lead = request('GET', '/v1/bots')[1]['items'][0]
+        refusal, reason = request('POST', '/v1/sessions', {'bot_id': lead['id'], 'workdir': 'm1'})
+        self.assertEqual((refusal, reason['error']['code']), (403, 'FORBIDDEN'))
+        self.assertEqual(request('GET', '/v1/sessions')[1]['items'], [])
+        available = request('GET', '/v1/connectors/claude-code/supervisor-capability')[1]
+        self.assertFalse(available['effective'])
+        self.assertNotIn('mapping', available)
+        configured = {**BOT, 'type': 'worker',
+                      'executors': [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}]}
         status, bot = request('POST', '/v1/bots', configured)
         status2, s = request('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'm1'})
         self.assertEqual((status, status2, s['state']), (201, 201, 'idle'))

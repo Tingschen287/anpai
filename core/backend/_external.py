@@ -159,6 +159,10 @@ class ExternalWork:
         return tier
 
     def restriction(self, bot, workspace=None):
+        try:
+            self.backend.supervisor_gate.require_session(bot, bot['definition']['executors'][0])
+        except StoreError as exc:
+            return str(exc)
         tier = self.isolation(bot)
         if tier not in ('tool_policy', 'verified'):
             return '外部会话隔离未就绪，已放入列表'

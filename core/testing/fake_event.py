@@ -10,6 +10,7 @@ from core.connectors.service import ClaudeCode
 class FakeCode(ClaudeCode):
     # This class is imported only after all three test-mode switches are checked.
     external_isolation = 'verified'
+    supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

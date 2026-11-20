@@ -49,7 +49,7 @@ class ExternalWakeTests(unittest.TestCase):
                                m3_config={'triage': triage, 'limits': LIMITS})
         self.addCleanup(self.backend.close)
         self.test.attach(self.backend)
-        definition = dict(seed.DEFAULT)
+        definition = {**seed.DEFAULT, 'type': 'worker'}
         definition['executors'] = [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]
         definition['listen'] = {'version': 1, 'rules': [{'match': {'source': 'synthetic'}, 'route': 'wake'}]}
         self.store.create_bot('bot', 'Bot', definition)
@@ -514,7 +514,7 @@ class ProductionManagedPolicyWakeTests(unittest.TestCase):
                                m3_config={'triage': triage, 'limits': LIMITS})
         self.addCleanup(self.backend.close)
         self.backend.callback = {'ANPAI_SESSION': 'secret', 'ANPAI_TOKEN_FILE': '/secret'}
-        definition = dict(seed.DEFAULT)
+        definition = {**seed.DEFAULT, 'type': 'worker'}
         definition['executors'] = [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}]
         definition['listen'] = {'version': 1, 'rules': [{'match': {'source': 'synthetic'}, 'route': 'wake'}]}
         self.store.create_bot('bot', 'Bot', definition)
