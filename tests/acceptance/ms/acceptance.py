@@ -786,15 +786,19 @@ class Scenarios:
         self.evidence = f"{len(attempts)} 种越界请求被拒、0 副作用，合法查询有收据，重复查询及无证明会话被拒，派工卡点 1 条、Run 0 个"
 
 
-    def plugin(self, plugin_id, sources):
-        result = self.m3("f1", action="install", plugins=[{"id": plugin_id, "events": list(sources)}])
+    def plugin(self, plugin_id, sources, *extra_plugins):
+        descriptions = ((plugin_id, sources), *extra_plugins)
+        result = self.m3("f1", action="install", plugins=[
+            {"id": plugin_id, "events": list(sources)} for plugin_id, sources in descriptions])
         require(result["installed"], "合成来源未安装到临时目录")
-        require(plugin_id in self.m3("f1", action="discover")["ids"], "真实宿主未发现合成来源")
-        route = "/v1/plugins/" + plugin_id
-        saved = self.http("GET", route)
-        self.http("PATCH", route, {"enabled": True, "grants": saved["permissions"]}, 200,
-                  {"If-Match": f'"{saved["revision"]}"'})
-        require(self.m3("f1", action="start", id=plugin_id)["status"]["state"] == "running", "合成来源未启动")
+        discovered = self.m3("f1", action="discover")["ids"]
+        for plugin_id, _ in descriptions:
+            require(plugin_id in discovered, "真实宿主未发现合成来源")
+            route = "/v1/plugins/" + plugin_id
+            saved = self.http("GET", route)
+            self.http("PATCH", route, {"enabled": True, "grants": saved["permissions"]}, 200,
+                      {"If-Match": f'"{saved["revision"]}"'})
+            require(self.m3("f1", action="start", id=plugin_id)["status"]["state"] == "running", "合成来源未启动")
 
     def emit(self, key, text, *, source="S", group="G", thread="T", plugin_id="synth", permitted=True):
         self.serial += 1
@@ -809,6 +813,7 @@ class Scenarios:
                                      if r.get("id") == rpc_id and r["event"] in ("ok", "err")), None), "插件提交回执")
         require(ack["event"] == ("ok" if permitted else "err"), "来源授权的实际回执不符")
         if not permitted:
+            require(ack["code"] == -32003, "插件越权未收到明确的授权拒绝")
             require(not any(e["dedupe_key"] == key for e in self.events()), "未经授权事件被保存")
             return None
         return self.wait(lambda: next((e for e in self.events() if e["source"] == source and e["dedupe_key"] == key), None),
@@ -829,7 +834,7 @@ class Scenarios:
                   "逐事件正常分诊一次")
         require(self.event_launches(event) == [], "正常分诊的列表事件误启动了绑定小弟")
 
-    def binding_setup(self, hold=False):
+    def binding_setup(self, hold=False, extra_plugins=()):
         self.m3("f4", limits=LIMITS)
         self.m3("f2", action="triage", triage={"mode": "fixed", "result": {
             "category": "note", "urgency": "normal", "summary": "合成摘要 " + self.tag}})
@@ -844,7 +849,7 @@ class Scenarios:
         task = self.new_task(bot, supervisor, "合成对话跟进", change=False)
         self.inject(supervisor["id"], turn_end())
         self.finished(supervisor, sent)
-        self.plugin("synth", ("S", "T"))
+        self.plugin("synth", ("S", "T"), *extra_plugins)
         first = self.emit("first", "首条 " + self.tag)
         self.normal_route(first)
         if hold:
@@ -904,7 +909,9 @@ class Scenarios:
         require(self.emit("followup", marker)["id"] == event["id"], "同串重投造出第二条事件")
         self.expect_direct(binding, event, marker)
         self.cycles()
-        require(len(self.event_launches(event)) == 1 and len(self.audit_rows("start", supervisor["cli_session_id"])) == 1,
+        launches = self.ms("launches")["items"]
+        require(len(self.event_launches(event)) == 1
+                and sum(row["bot_id"] == supervisor["bot_id"] for row in launches) == 1,
                 "重投重跑小弟，或跟进叫醒主管")
         self.evidence = "一个授权负责人，跟进重投后只启动 1 个全新隔离轮，主管增量 0"
 
@@ -965,7 +972,7 @@ class Scenarios:
         self.evidence = "正常结束、撤权两种解绑，积压有去向，解绑后直通 0"
 
     def test_unrelated_sources(self):
-        bound, _, _, _ = self.binding_setup()
+        bound, task, _, first = self.binding_setup(extra_plugins=(("other", ("T",)), ("peer", ("S",))))
         cases = (
             {"source": "T"}, {"group": "other-group"}, {"thread": "other-thread"},
             {"thread": None}, {"group": None},
@@ -974,10 +981,17 @@ class Scenarios:
             event = self.emit("unrelated-" + str(index), "普通事件 " + self.tag, **kwargs)
             self.normal_route(event)
             require(self.delivery(bound, event) is None, "别串或无标识事件入了绑定队列")
-        self.plugin("other", ("T",))
         self.emit("unauthorized", "来源越权", plugin_id="other", permitted=False)
-        self.http("POST", "/v1/events", {"source": "S", "sender_id": "synthetic", "dedupe_key": "forged",
-                  "raw_ref": self.content("伪上下文"), "group_id": "G", "thread_id": "T"}, 403)
+        self.emit("other-plugin", "来源所有者不符", plugin_id="peer", permitted=False)
+        posted = {"source": "S", "sender_id": "synthetic", "dedupe_key": "forged", "raw_ref": self.content("伪上下文")}
+        self.http("POST", "/v1/events", {**posted, "group_id": "G", "thread_id": "T"}, 403)
+        raw = self.http("POST", "/v1/events", posted, 201)
+        self.normal_route(raw)
+        assignment = {"task_id": task["id"], "task_revision": task["revision"], "worker_bot_id": bound["worker_bot_id"]}
+        self.http("POST", ASSIGN.format(id=raw["id"]), assignment, 403)
+        self.http("POST", ASSIGN.format(id=first["id"]), {**assignment, "group_id": "G", "thread_id": "T"}, 403)
+        self.http("POST", "/v1/thread-bindings", bound, 403)
+        self.http("PATCH", f'/v1/thread-bindings/{bound["id"]}', {"worker_bot_id": "forged"}, 403)
         self.cycles()
         require(self.deliveries(bound) == [], "边界输入不应出现直通投递")
         self.evidence = "5 个无关或缺标识输入走分诊，插件冒名和伪造 HTTP 被拒，直通 0"

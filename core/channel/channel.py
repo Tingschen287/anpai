@@ -128,8 +128,8 @@ class Channel:
         self._lock = threading.RLock()
 
     # -- delivery ---------------------------------------------------------------
-    def deliver_event(self, event_id, session_id, body_ref):
-        """Trusted intake adapter: summary-only body, external trust, atomic link.
+    def deliver_event(self, event_id, session_id, body_ref, *, assigned=False, turn_id=None):
+        """Delivery from trusted intake or a service-authorized assignment.
 
         Does not start a turn. Intake/E already admitted this event; the M2 pair
         throttle is not a substitute for M3 quotas. Call only after the service
@@ -139,7 +139,8 @@ class Channel:
         def commit():
             event = self.store.get_event(event_id)
             session = self.store.get_session(session_id)
-            if session['origin'] != 'event' or event['route'] != 'wake' or not any(
+            route = 'list' if assigned else 'wake'
+            if session['origin'] != 'event' or event['route'] != route or not any(
                     link.get('bot_id') == session['bot_id'] for link in event.get('links', [])):
                 raise ChannelError('FORBIDDEN')
             # 待 owner 确认：这是本地关联 ID，不推定来源对话或 thread 额度映射。
@@ -147,7 +148,7 @@ class Channel:
             message = {'mid': mid, 'thread': mid, 'kind': 'notice',
                        'from': 'event:' + event_id, 'to': session['bot_id'],
                        'trust': 'external', 'hop': 0, 'body_ref': body_ref}
-            stored = self.store.append_message(session_id, message)
+            stored = self.store.append_message(session_id, message, turn_id=turn_id)
             self.store.link_event(event_id, {'bot_id': session['bot_id'],
                 'session_id': session_id, 'message_id': mid}, link_key='intake-delivery')
             return 201, {'message': message, 'session_id': session_id, 'seq': stored['seq']}

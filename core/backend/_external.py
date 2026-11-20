@@ -106,6 +106,16 @@ class ExternalTurn(Turn):
         super().__init__(*args, **kwargs)
         self.event_id, self.result_text = event_id, ''
         self.policy_refusal = None
+        self.binding_id = None
+        self.direct_delivery = False
+
+    def writable(self):
+        return super().writable() and (self.binding_id is None or self.backend.m3.bindings.may_send(
+            self.binding_id, self.event_id, self.session['bot_id']))
+
+    def confirm_input(self):
+        if self.direct_delivery and not self.input_confirmed:
+            self.input_confirmed = self.backend.m3.bindings.confirm(self.event_id, self.id)
 
     def environment(self):
         return {}  # no callback token, send credentials, or inherited environment
@@ -119,6 +129,8 @@ class ExternalTurn(Turn):
             super().event(kind, payload)
 
     def _close(self, state):
+        if self.direct_delivery and not self.input_confirmed:
+            self.backend.m3.bindings.block_unconfirmed(self.event_id)
         if state == 'succeeded':
             try:
                 result = self.backend.action_gate._filter(structured(self.result_text))
@@ -201,6 +213,27 @@ class ExternalWork:
             "(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) LIMIT 1", bot_id))
 
     async def deliver(self, bot_id, envelope):
+        with atomic(self.backend.store):
+            turn, text = self.prepare(bot_id, envelope)
+        self.launch(turn, text)
+        if turn.policy_refusal:
+            self.deferred[bot_id] = (envelope['event_id'], turn.policy_refusal)
+            raise StoreError('FORBIDDEN')
+
+    def assignment_admission(self, event_id, bot_id):
+        # An owner can assign an already-listed event. Its original route stays in
+        # history, while this separate reservation pays for the isolated turn.
+        store, quota = self.backend.store, self.runtime.quota
+        event = store.get_event(event_id)
+        thread, started = store.event_thread(event_id)
+        buckets = quota.buckets(bot=bot_id, source=event['source'], thread=thread,
+            thread_started_at=timestamp(started),
+            amounts={'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1})
+        result = store.commit_event_quota(event_id, 'thread-assignment', quota._charges(buckets))
+        return {'usage_buckets': buckets} if result['accepted'] else None
+
+    def prepare(self, bot_id, envelope, *, assigned=False, direct=False):
+        """Reserve one fresh external turn inside the caller's ledger transaction."""
         store = self.backend.store
         bot = store.get_bot(bot_id)
         executor = bot['definition']['executors'][0]
@@ -210,8 +243,9 @@ class ExternalWork:
         workspace = base / sid
         reason = self.restriction(bot, workspace)
         if reason:
-            self.deferred[bot_id] = (envelope['event_id'], reason)
-            raise StoreError('FORBIDDEN')
+            if not (assigned or direct):
+                self.deferred[bot_id] = (envelope['event_id'], reason)
+            raise StoreError('FORBIDDEN', reason)
         tier = self.isolation(bot)
         if base.is_symlink():
             raise StoreError('FORBIDDEN')
@@ -221,54 +255,56 @@ class ExternalWork:
         spec = {'id': sid, 'bot_id': bot_id, 'bot_version': bot['version'], 'cli': executor['cli'],
                 'origin': 'event', 'workdir': 'external/' + sid, 'external_policy': policy}
         text = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
-        with atomic(store):
-            # The supervisor can become busy after intake's initial check. Recheck
-            # under the same lock used to create every ordinary human turn.
-            if self.busy(bot_id):
-                self.deferred[bot_id] = (envelope['event_id'], None)
-                raise StoreError('CONFLICT')
-            event_id = envelope['event_id']
-            admission = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-quota' "
-                "AND method='INTERNAL' AND path=? AND key='wake'", '/quota/route/' + event_id)
-            if not admission:
-                self.deferred[bot_id] = (event_id, '缺少原始额度准入记录')
-                raise StoreError('CONFLICT')
-            snapshot = self.runtime.quota.queued_snapshot(store.get_event(event_id), bot_id,
-                                                          json.loads(admission[0]['response']))
-            if snapshot is None:
-                self.deferred[bot_id] = (event_id, '当前额度不足或准入窗口已变化')
-                raise StoreError('CONFLICT')
-            store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/start/' + event_id, 'start',
-                {'event_id': event_id, 'bot': bot_id}, lambda: (200, {'snapshot': snapshot}),
-                expires_at='9999-12-31T23:59:59Z')
-            workspace.mkdir(mode=0o700)  # exclusive: a fresh, empty directory for each event
-            try:
-                # Keep the identity observed immediately after the service creates it.
-                spec['_external_dir_identity'] = external_policy.external_directory_identity(workspace)
-                native = driver.start(spec, executor)
-            except Exception:
-                workspace.rmdir()
-                raise
-            store.create_session(sid, bot_id, executor['cli'], 'event', spec['workdir'],
-                                 bot_version=bot['version'], cli_session_id=native)
-            store.execute_idempotent('@anpai-external', 'INTERNAL', '/session/isolation', sid,
-                {'external_isolation': tier}, lambda: (200, {'external_isolation': tier}),
-                expires_at='9999-12-31T23:59:59Z')
-            store.register_input_resource(resource, executor['cli'], native)
-            store.link_session_resource(sid, resource)
-            lease = store.acquire_lease(resource, 'local', 'window', now(3600))
-            set_state(store, sid, 'idle')
-            ref = save_text(self.backend, text, 'local')
-            message = Channel(store).deliver_event(envelope['event_id'], sid, ref)['message']
-            store.create_turn(turn_id, sid)
-            session = set_state(store, sid, 'busy')
-            turn = ExternalTurn(self.backend, session, turn_id, (lease['lease_id'], lease['generation']),
-                                message, principal='local', event_id=envelope['event_id'])
-            live(self.backend)[turn_id] = turn
+        # Recheck against ordinary human turns and the inbox while holding the ledger lock.
+        event_id = envelope['event_id']
+        if self.busy(bot_id):
+            if not (assigned or direct):
+                self.deferred[bot_id] = (event_id, None)
+            raise StoreError('CONFLICT', 'WORKER_BUSY')
+        if assigned:
+            admission = self.assignment_admission(event_id, bot_id)
+        else:
+            saved = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-quota' "
+                         "AND method='INTERNAL' AND path=? AND key='wake'", '/quota/route/' + event_id)
+            admission = json.loads(saved[0]['response']) if saved else None
+        snapshot = (self.runtime.quota.queued_snapshot(store.get_event(event_id), bot_id, admission)
+                    if admission else None)
+        if snapshot is None:
+            reason = '当前额度不足或准入窗口已变化' if admission else '缺少额度准入记录'
+            if not (assigned or direct):
+                self.deferred[bot_id] = (event_id, reason)
+            raise StoreError('RATE_LIMITED', reason)
+        store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/start/' + event_id, 'start',
+            {'event_id': event_id, 'bot': bot_id}, lambda: (200, {'snapshot': snapshot}),
+            expires_at='9999-12-31T23:59:59Z')
+        workspace.mkdir(mode=0o700)  # exclusive: a fresh, empty directory for each event
+        try:
+            spec['_external_dir_identity'] = external_policy.external_directory_identity(workspace)
+            native = driver.start(spec, executor)
+        except Exception:
+            workspace.rmdir()
+            raise
+        store.create_session(sid, bot_id, executor['cli'], 'event', spec['workdir'],
+                             bot_version=bot['version'], cli_session_id=native)
+        store.execute_idempotent('@anpai-external', 'INTERNAL', '/session/isolation', sid,
+            {'external_isolation': tier}, lambda: (200, {'external_isolation': tier}),
+            expires_at='9999-12-31T23:59:59Z')
+        store.register_input_resource(resource, executor['cli'], native)
+        store.link_session_resource(sid, resource)
+        lease = store.acquire_lease(resource, 'local', 'window', now(3600))
+        set_state(store, sid, 'idle')
+        ref = save_text(self.backend, text, 'local')
+        message = Channel(store).deliver_event(event_id, sid, ref, assigned=assigned,
+                                               turn_id=turn_id if assigned or direct else None)['message']
+        store.create_turn(turn_id, sid)
+        session = set_state(store, sid, 'busy')
+        turn = ExternalTurn(self.backend, session, turn_id, (lease['lease_id'], lease['generation']),
+                            message, principal='local', event_id=event_id)
+        return turn, text
+
+    def launch(self, turn, text):
+        live(self.backend)[turn.id] = turn
         dispatch(self.backend, turn, 'send', text)
-        if turn.policy_refusal:
-            self.deferred[bot_id] = (envelope['event_id'], turn.policy_refusal)
-            raise StoreError('FORBIDDEN')
 
     def completed(self, event_id, bot_id, turn_id):
         if self.runtime.loop and not self.backend.closing.is_set():

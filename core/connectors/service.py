@@ -228,8 +228,8 @@ class ClaudeCode(Connector):
         try:
             for event in handle.read():
                 data = event['data']
-                if getattr(turn, 'inbox_item_id', None) and (event['type'] == 'session.output' or
-                        data.get('kind') in ('tool_call', 'tool_result', 'usage', 'done')):
+                if (getattr(turn, 'inbox_item_id', None) or getattr(turn, 'direct_delivery', False)) and (
+                        event['type'] == 'session.output' or data.get('kind') in ('tool_call', 'tool_result', 'usage', 'done')):
                     # A parsed response for this input proves more than a spawned process.
                     turn.confirm_input()
                 if event['type'] == 'session.output':
