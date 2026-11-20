@@ -345,9 +345,10 @@ def build_parser():
 
 
 def endpoint(args):
+    host, port = base_endpoint(args.base_url)
     token = (session_value(True) if os.environ.get('ANPAI_SESSION_AUTH') == '1'
              else load_token(token_path(args.token_file)))
-    return (*base_endpoint(args.base_url), token, http_timeout(args.http_timeout))
+    return host, port, token, http_timeout(args.http_timeout)
 
 
 def cmd_status(args):
