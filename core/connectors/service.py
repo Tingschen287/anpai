@@ -117,7 +117,8 @@ class ClaudeCode(Connector):
         gate = LeaseGate(store.lease_status)
         # Lease writes hold the store lock, so the check before a spawn cannot race a takeover.
         gate.lock = store._lock
-        self.claude = ClaudeConnector(gate, **options)
+        from .evidence import EvidenceClaudeConnector
+        self.claude = EvidenceClaudeConnector(gate, **options)
         self.capabilities = dict(ClaudeConnector.capabilities)
         self.workspace = Path(workspace).resolve()
         self.data_dir = Path(store.path).parent.resolve()
@@ -275,6 +276,9 @@ class ClaudeCode(Connector):
             if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
                 return
             attempting_stop = False
+            model = getattr(handle, '_a19_actual_model', None)
+            if isinstance(model, str) and model and not final.get('model'):
+                final = {**final, 'model': model}
             turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
         except OSError as exc:
             evidence_failed = not isinstance(exc, HandoffWriteError)

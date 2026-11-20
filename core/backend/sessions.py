@@ -275,6 +275,10 @@ class Turn:
         self.input_confirmed = self.inbox_handoff = False
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
         self.lock = threading.RLock()
+        self.scorecard_snapshot = None
+        if message and message.get('kind') == 'dispatch':
+            from .scorecard import snapshot
+            self.scorecard_snapshot = snapshot(backend, session)
 
     def environment(self):
         if self.session.get('origin') == 'event':
@@ -318,7 +322,12 @@ class Turn:
         hold(self.backend)
         with self.lock:
             self._flush()
-            self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload)
+            extra = None
+            if kind == 'usage' and payload.get('basis') in ('delta', 'cumulative'):
+                sample = {k: payload.get(k) for k in ('basis', 'input_tokens', 'output_tokens',
+                                                        'cached_input_tokens', 'event_id')}
+                extra = {'_a19_usage': sample}
+            self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload, extra=extra)
 
     def finish(self, state, payload=None):
         """succeeded only for a final non-error result; failed; unknown if it cannot be known."""
@@ -329,8 +338,13 @@ class Turn:
         with self.lock, self.backend.store._lock:
             with atomic(self.backend.store):
                 self._flush()
-                self._event('done' if state == 'succeeded' else 'error', payload or {})
                 current = self.backend.store.get_turn(self.id)['state']
+                artifact_evidence = None
+                if current == 'running' and state != 'unknown' and self.scorecard_snapshot is not None:
+                    from .scorecard import capture
+                    artifact_evidence = capture(self.backend, self.scorecard_snapshot)
+                self._event('done' if state == 'succeeded' else 'error', payload or {},
+                            extra={'_a19_artifacts': artifact_evidence} if artifact_evidence else None)
                 if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
                     self._close(state)
                     finished = True
@@ -385,11 +399,16 @@ class Turn:
             self.reply.append(text)
         self.offset += len(text.encode('utf-8'))
 
-    def _event(self, kind, payload):
+    def _event(self, kind, payload, *, extra=None):
         payload = scrub(payload, secrets=self.backend.intake.files.secrets)
+        stored = dict(payload)
+        stored.pop('_a19_usage', None)
+        stored.pop('_a19_artifacts', None)
+        if extra:
+            stored.update(scrub(extra, secrets=self.backend.intake.files.secrets))
         store = self.backend.store
         with atomic(store):
-            late = store.append_turn_event(self.id, kind, payload)['late']
+            late = store.append_turn_event(self.id, kind, stored)['late']
             store.append_stream_event('session.turn_event', {'session_id': self.session['id'], 'turn_id': self.id,
                                                              'kind': kind, 'late': late, 'payload': payload})
         if not late and self.include_tool_results and kind == 'tool_result' and isinstance(payload.get('content'), str):
