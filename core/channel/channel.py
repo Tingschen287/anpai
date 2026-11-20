@@ -156,7 +156,7 @@ class Channel:
             {'session_id': session_id, 'body_ref': body_ref}, commit,
             expires_at='9999-12-31T23:59:59Z')[1]
 
-    def deliver(self, body, *, actor, session_id=None, bot_id=None, auto_wake=False):
+    def deliver(self, body, *, actor, session_id=None, bot_id=None, auto_wake=False, turn_id=None):
         """Put a message into exactly one target session.
 
         ``body`` is MessageInput-shaped (mid/thread/kind/body_ref, optional to); ``to`` is
@@ -170,7 +170,7 @@ class Channel:
             envelope = self._envelope(body, actor, session, hop=0, trust=actor.trust)
         except StoreError as error:
             raise ChannelError(error.code, str(error)) from None
-        return self._deliver(session, envelope, actor, auto_wake)
+        return self._deliver(session, envelope, actor, auto_wake, turn_id=turn_id)
 
     def forward(self, source_mid, body, *, actor, session_id=None, bot_id=None, auto_wake=True):
         """Forward a stored message: hop + 1, trust never raised, the 9th hop is refused."""
@@ -214,7 +214,7 @@ class Channel:
         return self._deliver(session, envelope, actor, auto_wake)
 
     # -- ledger -----------------------------------------------------------------
-    def _deliver(self, session, envelope, actor, auto_wake):
+    def _deliver(self, session, envelope, actor, auto_wake, *, turn_id=None):
         ran, refusal = [], {}
         pair = pair_id(actor.bot_id, session['bot_id'])
 
@@ -227,12 +227,14 @@ class Channel:
                     refusal.update(pair=pair, window_start=window, used=used,
                                    maximum=self.wake_limit.maximum)
                     raise _Refuse()
-            stored = self.store.append_message(session['id'], envelope)
+            stored = self.store.append_message(session['id'], envelope, turn_id=turn_id)
             if auto_wake:
                 self._record_wake(pair, window, used + 1, envelope)
             return 201, {'message': envelope, 'session_id': session['id'], 'seq': stored['seq']}
 
         request = {**envelope, 'session_id': session['id'], 'auto_wake': bool(auto_wake)}
+        if turn_id is not None:
+            request['turn_id'] = turn_id
         try:
             with self._lock:
                 _, receipt = self.store.execute_idempotent(

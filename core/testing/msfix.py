@@ -474,7 +474,7 @@ class MS:
 
     def proof(self, request):
         use = request.get('use')
-        if use not in ('issue', 'issue_resume', 'issue_inbox_resume', 'issue_run_resolution'):
+        if use not in ('issue', 'issue_resume', 'issue_inbox_resume', 'issue_run_resolution', 'issue_run_interrupt'):
             raise ValueError('invalid proof purpose')
         authority = self.tm.backend.proof_authority
         method = getattr(authority, use, None)
@@ -770,9 +770,6 @@ class MS:
             if len(found) > 1:
                 raise ValueError('ambiguous persisted run outcome')
             return {'item': found[0] if found else None}
-        missing_entries = {
-            'lease_provenance': 'Run 内部租约来源持久记录',
-        }
-        if command in missing_entries:
-            missing(missing_entries[command])
+        if command == 'lease_provenance':
+            return {'item': self.tm.backend.run_stops.provenance(request['run_id'])}
         raise ValueError('unknown MS control command')

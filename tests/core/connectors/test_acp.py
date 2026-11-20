@@ -295,6 +295,22 @@ class ACPTests(unittest.TestCase):
         _, out = self.output(self.send())
         self.assertNotIn("回执", str(out))
 
+    def test_run_stop_requires_cancel_frame_delivery_before_acceptance(self):
+        turn = self.send(mode="cancel")
+        self.ready(turn)
+        with patch.object(self.cli.gate, "write", side_effect=BlockingIOError):
+            with self.assertRaises(ConnectorError):
+                self.cli.interrupt(self.session, require_delivery=True, **self.lease())
+        self.assertEqual(turn.state, "running")
+        self.assertIsNone(turn.cancel_at)
+        self.assertEqual(turn.cancel_bytes, 0)
+        self.cli.interrupt(self.session, require_delivery=True, **self.lease())
+        self.assertGreater(turn.cancel_bytes, 0)
+        self.output(turn)
+        self.assertEqual(turn.state, "interrupted")
+        self.assertTrue(turn.stopped)
+        self.assertEqual(sum(c["method"] == "session/cancel" for c in self.calls()), 1)
+
     def test_06_13_no_cancel_receipt_or_late_success_is_unknown(self):
         for mode in ("cancel_success", "no_cancel"):
             turn = self.send(mode=mode)

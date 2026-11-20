@@ -83,6 +83,29 @@ class ProofAuthority:
         return self._issue(peer, request_id, ['resume', session_id, lease_id, generation],
                            self._resume_binding(self.principal, session_id, lease_id, generation), check)
 
+    def issue_run_interrupt(self, peer, request_id, run_id, turn_id):
+        if any(not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', value)
+               for value in (run_id, turn_id)):
+            raise ProofError('INVALID_REQUEST')
+
+        def check():
+            try:
+                run, turn = self.store.get_run(run_id), self.store.get_turn(turn_id)
+            except StoreError:
+                raise ProofError('FORBIDDEN') from None
+            if (run_id != turn_id or run['session_id'] != turn['session_id']
+                    or run['status'] != 'running' or turn['state'] != 'running'):
+                raise ProofError('CONFLICT')
+
+        return self._issue(peer, request_id, ['run-interrupt', run_id, turn_id],
+                           self._run_interrupt_binding(run_id, turn_id), check)
+
+    def _run_interrupt_binding(self, run_id, turn_id):
+        return {'principal': self.principal, 'interrupt_run_id': run_id, 'interrupt_turn_id': turn_id}
+
+    def consume_run_interrupt(self, proof, principal, run_id, turn_id):
+        self._consume(proof, principal, self._run_interrupt_binding(run_id, turn_id), lambda: (200, {}))
+
     def issue_inbox_resume(self, peer, request_id, bot_id, recovery_id, service_generation):
         fields = (bot_id, recovery_id, service_generation)
         if any(not isinstance(field, str) or not field or len(field) > 128 for field in fields):

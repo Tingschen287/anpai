@@ -44,6 +44,11 @@ private actor ProofStub: HumanProofProviding {
         guard allowed else { throw HumanProofError.rejected }
         return String(repeating: "r", count: 32)
     }
+    func interrupt(runID: String, turnID: String) async throws -> String {
+        calls.append("interrupt:\(runID):\(turnID)")
+        guard allowed else { throw HumanProofError.rejected }
+        return String(repeating: "f", count: 64)
+    }
 }
 @MainActor private final class LeaseClock {
     var date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -68,6 +73,7 @@ private actor ConversationTransport: APITransport {
     var catchupHasGap = false
     var turnState = "succeeded"
     var historyWithTurns = false
+    var historyWithBackgroundRun = false
     var newHistory = false
     var failFirstBody = false
     var paginateHistory = false
@@ -89,6 +95,7 @@ private actor ConversationTransport: APITransport {
     func failNextBody() { failFirstBody = true; paginateHistory = true }
     func prepareCalibration(withTurns: Bool = true) { calibrationState = "busy"; snapshotWatermark = 4; historyWithTurns = withTurns }
     func includeTurns() { historyWithTurns = true }
+    func includeBackgroundRun() { historyWithBackgroundRun = true }
     func appendHistory() { newHistory = true }
     var ownLease = false
     var leaseTime: Date?
@@ -153,6 +160,14 @@ private actor ConversationTransport: APITransport {
         if let reply = try leaseReply(request) { return reply }
         let path = request.url!.path
         let post = request.httpMethod == "POST"
+        if post && path == "/v1/runs/t1/interrupt" {
+            if dropInterrupt { dropInterrupt = false; throw URLError(.networkConnectionLost) }
+            turnState = "cancel_pending"
+            let body = try JSONSerialization.data(withJSONObject: [
+                "run_id": "t1", "turn_id": "t1", "state": "cancel_pending",
+            ])
+            return (body, HTTPURLResponse(url: request.url!, statusCode: 201, httpVersion: nil, headerFields: nil)!)
+        }
         if post, path.hasSuffix("/interrupt"), interruptConflicts > 0 {
             interruptConflicts -= 1
             if expireOnInterruptConflict, let date = leaseTime { expires = date.addingTimeInterval(-1) }
@@ -207,6 +222,13 @@ private actor ConversationTransport: APITransport {
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
             object = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
         case ("/v1/sessions/s1/messages", false):
+            if historyWithBackgroundRun {
+                var dispatch = msg("dispatch-t1", from: "supervisor", to: "bot", body: "a")
+                dispatch["kind"] = "dispatch"
+                object = ["items": [["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z",
+                                     "turn_id": "t1", "message": dispatch]], "next_after": NSNull()]
+                break
+            }
             let rows: [[String: Any]] = [
                 ["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z", "turn_id": historyWithTurns ? "unresolved" as Any : NSNull(), "message": msg("m1", from: "human", to: "bot", body: "a")],
                 ["seq": 2, "session_id": "s1", "created_at": "2026-11-09T00:00:01Z", "message": msg("m2", from: "bot", to: "human", body: "b")]
@@ -658,6 +680,32 @@ private actor ConversationTransport: APITransport {
         #expect(model.currentTurns.first?.state == "cancel_pending")
         #expect(model.retryInterruptAvailable && model.message?.contains("未知") == true)
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
+    }
+    @Test func silentBackgroundRunUsesSignedStopAndRetriesSameRequest() async throws {
+        let clock = LeaseClock()
+        let (model, transport, proof, token) = try setup("busy", clock: clock)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.configureLease(at: clock.date, holder: "terminal")
+        await transport.loseInterrupt()
+        await transport.includeBackgroundRun()
+        #expect(await model.loadHistory("s1"))
+        try #require(model.activeTurn?.id == "t1")
+        await model.interrupt()
+        #expect(model.retryInterruptAvailable)
+        #expect(model.activeTurn?.state == "running")
+        await model.retryInterrupt()
+        let requests = await transport.requests
+        let writes = requests.filter { $0.url!.path == "/v1/runs/t1/interrupt" }
+        try #require(writes.count == 2)
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(writes[0].httpBody == writes[1].httpBody)
+        #expect(writes.allSatisfy { $0.value(forHTTPHeaderField: "X-Anpai-Lease") == nil })
+        #expect(!requests.contains { $0.url!.path.contains("/lease/acquire") })
+        let body = try #require(writes.last?.httpBody)
+        let sent = try JSONSerialization.jsonObject(with: body) as? [String: String]
+        #expect(sent == ["turn_id": "t1", "proof": String(repeating: "f", count: 64)])
+        #expect(await proof.calls == ["interrupt:t1:t1"])
+        #expect(!model.retryInterruptAvailable && model.activeTurn?.state == "cancel_pending")
     }
     @Test func resumedSessionRechecksAndReacquiresFenceAfterInterruptConflict() async throws {
         let clock = LeaseClock()

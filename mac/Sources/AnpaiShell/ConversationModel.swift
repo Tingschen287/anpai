@@ -33,6 +33,7 @@ final class ConversationModel {
         var toolEvents: [Int: AnpaiAPI.TurnEvent] = [:]
         var state = "running"
         var inputMID: String?
+        var isBackgroundRun = false
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
     }
     private struct PendingSend {
@@ -56,6 +57,7 @@ final class ConversationModel {
         var baseline: AnpaiAPI.Cursor?
         var mayHaveBeenDispatched = false
         var ambiguousRetry = false
+        var runProof: String?
         var turnKey: TurnKey { .init(sessionID: sessionID, turnID: turnID) }
     }
     private struct InterruptFailure { let reason: String? }
@@ -300,7 +302,8 @@ final class ConversationModel {
                     upsert(session)
                 }
                 if session.state == "unknown" { leases[session.id]?.uncertain = true }
-                if session.id == selectedSessionID, ["idle", "ended", "unknown"].contains(session.state) {
+                if session.id == selectedSessionID,
+                   ["idle", "ended", "unknown"].contains(session.state) || (session.state == "busy" && activeTurn == nil) {
                     Task { await loadHistory(session.id) }
                 }
             case .output(let output):
@@ -546,13 +549,13 @@ final class ConversationModel {
             }
             // Message seq is global and persistent, including across resumed Sessions.
             records.sort { $0.seq < $1.seq }
-            var restored: [AnpaiAPI.SessionTurn] = []
+            var restored: [(AnpaiAPI.SessionTurn, Bool)] = []
             var seen: Set<String> = []
             for record in records {
                 if let turn = record.turn_id, seen.insert(turn).inserted,
                    let status = try? await client.get(["v1", "sessions", record.session_id, "turns", turn], as: AnpaiAPI.SessionTurn.self),
                    status.id == turn, status.session_id == record.session_id {
-                    restored.append(status)
+                    restored.append((status, record.message.kind == "dispatch"))
                 }
             }
             var rows: [History] = []
@@ -566,8 +569,13 @@ final class ConversationModel {
                                     failedBody: text == nil ? ref : nil))
             }
             if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
-                for turn in restored {
+                for (turn, isBackgroundRun) in restored {
                     applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state)
+                    if isBackgroundRun {
+                        let index = turnIndex(turn.id, sessionID: turn.session_id)
+                        turns[index].isBackgroundRun = true
+                        if ["running", "cancel_pending"].contains(turn.state) { poll(turn.session_id, turn.id) }
+                    }
                 }
                 history = rows
                 unreadableMessages = failures
@@ -723,6 +731,10 @@ final class ConversationModel {
         let turnKey = TurnKey(sessionID: id, turnID: turn.id)
         guard pendingInterrupts[turnKey] == nil else { return }
         busy = true; defer { busy = false }
+        if turn.isBackgroundRun {
+            await requestRunInterrupt(turn)
+            return
+        }
         do {
             _ = try await acquire(id)
             guard turns.first(where: { $0.id == turn.id && $0.sessionID == id })?.state == "running" else { return }
@@ -730,13 +742,65 @@ final class ConversationModel {
             pendingInterrupts[turnKey] = pending; setInterruptMessage(pending, nil)
             applyTurnState(session: id, turn: turn.id, state: "cancel_pending")
             await performInterrupt(pending)
-        } catch { if selectedSessionID == id { message = "打断失败 · " + (leaseStatus ?? "服务不可达") } }
+        } catch {
+            guard selectedSessionID == id else { return }
+            if leaseHolder == "terminal",
+               let run = try? await client.get(["v1", "runs", turn.id], as: AnpaiAPI.Run.self),
+               run.id == turn.id, run.session_id == id, run.status == "running" {
+                await requestRunInterrupt(turn)
+            } else if selectedSessionID == id {
+                message = "打断失败 · " + (leaseStatus ?? "服务不可达")
+            }
+        }
     }
     func retryInterrupt() async {
         guard !busy, let turn = activeTurn,
               let pending = pendingInterrupts[.init(sessionID: turn.sessionID, turnID: turn.id)] else { return }
         busy = true; defer { busy = false }
-        await performInterrupt(pending)
+        if pending.runProof != nil { await performRunInterrupt(pending) }
+        else { await performInterrupt(pending) }
+    }
+    private struct RunInterruptInput: Encodable, Sendable {
+        let turn_id: String, proof: String
+    }
+    private struct RunInterruptReceipt: Decodable, Sendable {
+        let run_id: String, turn_id: String, state: String
+    }
+    private func requestRunInterrupt(_ turn: Turn) async {
+        guard selectedSessionID == turn.sessionID, activeTurn?.id == turn.id, activeTurn?.state == "running" else { return }
+        do {
+            let token = try await proof.interrupt(runID: turn.id, turnID: turn.id)
+            guard activeTurn?.id == turn.id, selectedSessionID == turn.sessionID, activeTurn?.state == "running" else { return }
+            let pending = PendingInterrupt(sessionID: turn.sessionID, turnID: turn.id, key: UUID().uuidString, runProof: token)
+            pendingInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, nil)
+            await performRunInterrupt(pending)
+        } catch {
+            if selectedSessionID == turn.sessionID { message = proofFailure(error, action: "打断") }
+        }
+    }
+    private func performRunInterrupt(_ pending: PendingInterrupt) async {
+        guard let token = pending.runProof else { return }
+        interruptInFlight.insert(pending.key)
+        defer { interruptInFlight.remove(pending.key); poll(pending.sessionID, pending.turnID) }
+        do {
+            let input = RunInterruptInput(turn_id: pending.turnID, proof: token)
+            let result = try await client.write(["v1", "runs", pending.turnID, "interrupt"],
+                                                body: input, key: pending.key, as: RunInterruptReceipt.self)
+            guard result.run_id == pending.turnID, result.turn_id == pending.turnID,
+                  result.state == "cancel_pending" else { throw APIClientError.invalidResponse }
+            forgetInterrupt(pending)
+            applyTurnState(session: pending.sessionID, turn: pending.turnID, state: "cancel_pending")
+            setInterruptMessage(pending, nil)
+        } catch let error as APIClientError where rejected(error) {
+            forgetInterrupt(pending)
+            if case .remote(_, "TURN_STOP_UNCONFIRMED") = error {
+                setInterruptMessage(pending, "打断失败 · 无法确认后台活的控制权")
+            } else {
+                setInterruptMessage(pending, "打断失败 · 服务拒绝请求")
+            }
+        } catch {
+            setInterruptMessage(pending, "打断结果未知 · 可重试原请求")
+        }
     }
     private func performInterrupt(_ requested: PendingInterrupt) async {
         guard var pending = pendingInterrupts[requested.turnKey], pending.key == requested.key else { return }
