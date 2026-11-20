@@ -168,11 +168,20 @@ def m2_work(ui, bot):
     def reviews(task):
         return service.get(f"/v1/tasks/{task['id']}/reviews")['items']
 
-    def show_board(expected, label):
-        ui.press('work-section')
+    def ensure_board():
         if not ui.contains('看板', exact=True):
             ui.press('work-view-toggle')
+
+    def show_board(expected, label):
+        ui.press('work-section')
+        ensure_board()
         wait_for(lambda: board_state(ui, expected), label, 18)
+
+    def open_card(task):
+        ensure_board()
+        identifier = f"work-card-{task['id']}"
+        wait_for(lambda: ui.element(identifier), '看板有 HTTP 对应的卡片', 18)
+        ui.press(identifier)
 
     def open_content(identifier, ref, marker):
         ui.press(identifier)
@@ -222,9 +231,7 @@ def m2_work(ui, bot):
                     if row.get('turn_id') == run['id'] and row['message']['kind'] == 'handoff']
         require(len(handoffs) == 1, '每件活只产生一笔可追溯的交回')
         wait_for(lambda: ui.element(f"work-task-{task['id']}"), '活列表有 HTTP 对应的活')
-        if not ui.contains('看板', exact=True):
-            ui.press('work-view-toggle')
-        ui.press(f"work-card-{task['id']}")
+        open_card(task)
         ui.wait_text(executor['name'], label='详情显示 HTTP 对应的执行者')
         ui.wait_text(run['model'], label='详情显示 HTTP 对应的模型')
         ui.wait_text(run['effort'], label='详情显示 HTTP 对应的思考程度')
@@ -260,7 +267,7 @@ def m2_work(ui, bot):
         require(all(t['state'] == 'waiting' for t in (changed, checked)), '验收后、收尾前两件活仍在等待')
         show_board((changed, checked), '返工或尚未收尾均留在等待列')
         for task, review in records:
-            ui.press(f"work-card-{task['id']}")
+            open_card(task)
             ui.wait_text(reviewer['name'], label='详情显示 HTTP 对应的验收者')
             ui.wait_text(label, label='详情显示 HTTP 对应的验收结论')
             open_content(f"work-review-{review['id']}-notes", review['notes_ref'], NOTES[verdict])
