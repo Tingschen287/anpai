@@ -211,10 +211,10 @@ def m2_work(ui, bot):
     ui.ready(bot)
     ui.send('UI整理交回')
     changed, checked = wait_for(lambda: (current if (current := tasks())
-                                         and [t['state'] for t in current] == ['waiting', 'done'] else None),
-                                '改动待验收、只查完成')
-    require(not reviews(changed) and not reviews(checked), '待验收期间与只查活均无验收记录')
-    show_board((changed, checked), '待验收和只查完成分别归入等待与完成列')
+                                         and [t['state'] for t in current] == ['waiting', 'waiting'] else None),
+                                '两件活均待验收')
+    require(not reviews(changed) and not reviews(checked), '待验收期间两件活均无验收记录')
+    show_board((changed, checked), '两件待验收的活均归入等待列')
 
     for task, run, executor, marker in ((changed, change_runs[-1], crew['change'], HANDOFFS[True]),
                                         (checked, check_runs[-1], crew['read'], HANDOFFS[False])):
@@ -246,22 +246,29 @@ def m2_work(ui, bot):
     for verdict, label in (('rework', '返工'), ('pass', '通过')):
         ui.ready(reviewer)
         ui.send('UI验收' + label)
-        review = wait_for(lambda: next((r for r in reviews(changed) if r['verdict'] == verdict), None),
-                          'HTTP 独立验收记录')
-        require(review['reviewer_bot'] == reviewer['id'] and review['revision'] == changed['revision'],
-                '验收者和活版本与 HTTP 一致')
+        targets = (changed, checked) if verdict == 'pass' else (changed,)
+        records = []
+        for task in targets:
+            review = wait_for(lambda: next((r for r in reviews(task) if r['verdict'] == verdict), None),
+                              'HTTP 独立验收记录')
+            require(review['reviewer_bot'] == reviewer['id'] and review['revision'] == task['revision']
+                    and review['reviewer_bot'] != task['owner_bot']
+                    and all(r['executor'] != reviewer['id'] for r in runs(task))
+                    and review['run_watermark'] > 0, '独立验收者、活版本与 Run 水位')
+            records.append((task, review))
         changed, checked = tasks()
-        require(changed['state'] == 'waiting', '验收后、收尾前改动活仍在等待')
+        require(all(t['state'] == 'waiting' for t in (changed, checked)), '验收后、收尾前两件活仍在等待')
         show_board((changed, checked), '返工或尚未收尾均留在等待列')
-        ui.press(f"work-card-{changed['id']}")
-        ui.wait_text(reviewer['name'], label='详情显示 HTTP 对应的验收者')
-        ui.wait_text(label, label='详情显示 HTTP 对应的验收结论')
-        open_content(f"work-review-{review['id']}-notes", review['notes_ref'], NOTES[verdict])
+        for task, review in records:
+            ui.press(f"work-card-{task['id']}")
+            ui.wait_text(reviewer['name'], label='详情显示 HTTP 对应的验收者')
+            ui.wait_text(label, label='详情显示 HTTP 对应的验收结论')
+            open_content(f"work-review-{review['id']}-notes", review['notes_ref'], NOTES[verdict])
 
     ui.ready(bot)
     ui.send('UI收尾')
     finished = wait_for(lambda: (current if (current := tasks()) and all(t['state'] == 'done' for t in current) else None),
                         '独立验收通过后主管收尾')
     show_board(finished, '两张完成卡片与 HTTP 一致')
-    return ('部分：已从窗口派两类活，核对看板、额度换人、交回、证据、返工与通过记录。'
+    return ('部分：已从窗口派两类活，核对看板、额度换人、交回、证据、返工与两件活的通过记录。'
             '返工为验收记录，同一交回未重做。unknown、App 重开及真模型未覆盖。')

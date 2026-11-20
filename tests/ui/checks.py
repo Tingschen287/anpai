@@ -556,16 +556,32 @@ class E1Tests(unittest.TestCase):
                     self.assertIn(HANDOFFS[True], (service.workspace / 'change' / ARTIFACT).read_text())
                     send(first, 'UI整理交回')
                     tool_log = service.root / 'fake-tools.log'
-                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'waiting',
+                    changed, checked = [service.get(f"/v1/tasks/{t['id']}") for t in tasks]
+                    self.assertEqual([t['state'] for t in (changed, checked)], ['waiting', 'waiting'],
                                      tool_log.read_text() if tool_log.exists() else '')
-                    self.assertEqual(service.get(f"/v1/tasks/{checked['id']}")['state'], 'done')
+
+                    def reviews(task):
+                        return service.get(f"/v1/tasks/{task['id']}/reviews")['items']
+
+                    self.assertEqual([reviews(t) for t in (changed, checked)], [[], []])
                     reviewer = open_session(crew['reviewer'])
-                    for title in ('UI验收返工', 'UI验收通过'):
-                        send(reviewer, title)
-                    self.assertEqual([r['verdict'] for r in service.get(f"/v1/tasks/{changed['id']}/reviews")['items']],
-                                     ['rework', 'pass'])
+                    send(reviewer, 'UI验收返工')
+                    self.assertEqual([r['verdict'] for r in reviews(changed)], ['rework'])
+                    self.assertEqual(reviews(checked), [])
+                    send(reviewer, 'UI验收通过')
+                    for task, verdicts in ((changed, ['rework', 'pass']), (checked, ['pass'])):
+                        history = reviews(task)
+                        self.assertEqual([r['verdict'] for r in history], verdicts)
+                        passed = history[-1]
+                        self.assertEqual((passed['task_id'], passed['revision'], passed['reviewer_bot']),
+                                         (task['id'], task['revision'], crew['reviewer']['id']))
+                        self.assertNotEqual(passed['reviewer_bot'], task['owner_bot'])
+                        self.assertNotIn(passed['reviewer_bot'], [r['executor'] for r in runs(task)])
+                        self.assertGreater(passed['run_watermark'], 0)
+                        self.assertEqual(service.get(f"/v1/tasks/{task['id']}")['state'], 'waiting')
                     send(first, 'UI收尾')
-                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'done')
+                    self.assertEqual([service.get(f"/v1/tasks/{t['id']}")['state'] for t in tasks],
+                                     ['done', 'done'], tool_log.read_text() if tool_log.exists() else '')
                 finally:
                     service.close()
 

@@ -92,14 +92,15 @@ def summarize():
     handoff = next(row['message']['body_ref'] for row in messages
                    if row.get('turn_id') == run['id'] and row['message']['kind'] == 'handoff')
     move(changed, 'waiting', evidence=[handoff])
-    move(task_for(False), 'done')
+    move(task_for(False), 'waiting')
 
 
 def review(root, verdict):
-    task = task_for(True)
     notes = json.loads((root / 'crew.json').read_text())['notes']
-    cli('review', task['id'], key='ui-review-' + verdict,
-        body={'revision': task['revision'], 'verdict': verdict, 'notes_ref': notes[verdict]})
+    for change in ((True, False) if verdict == 'pass' else (True,)):
+        task = task_for(change)
+        cli('review', task['id'], key=f'ui-review-{verdict}-{change}',
+            body={'revision': task['revision'], 'verdict': verdict, 'notes_ref': notes[verdict]})
 
 
 def main(root, operation):
@@ -112,7 +113,8 @@ def main(root, operation):
     elif operation in NOTES:
         review(root, operation)
     elif operation == 'finish':
-        move(task_for(True), 'done')
+        for change in (True, False):
+            move(task_for(change), 'done')
     print('UI工具完成')
 
 
