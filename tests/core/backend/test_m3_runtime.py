@@ -1,10 +1,12 @@
 """Exercise the real offline plugin through the service-owned host and ledger."""
 import json
 import os
+import shutil
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from core.backend import Backend, ledger, seed
 from core.backend.sessions import content_ref, load_text
@@ -39,6 +41,24 @@ class RuntimeTests(unittest.TestCase):
                 return value
             time.sleep(.02)
         self.fail('timed out waiting for plugin event')
+
+    def test_source_start_copies_only_plugin_release_files(self):
+        original_copytree = shutil.copytree
+        snapshot = self.root / 'source-with-private-files'
+
+        def copy_with_private_files(source, destination, **kwargs):
+            original_copytree(source, snapshot)
+            (snapshot / 'credentials.json').write_text('{"app_key":"synthetic-key"}')
+            (snapshot / 'm3.json').write_text('{"secrets":["synthetic-key"]}')
+            return original_copytree(snapshot, destination, **kwargs)
+
+        with mock.patch('core.backend._m3_runtime.shutil.copytree', side_effect=copy_with_private_files):
+            self.backend.m3.start()
+        copied = self.root / 'plugins' / 'dingtalk'
+        self.assertEqual({path.name for path in copied.iterdir()},
+                         {'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson'})
+        self.assertFalse((copied / 'credentials.json').exists())
+        self.assertFalse((copied / 'm3.json').exists())
 
     def test_offline_plugin_requires_grant_and_commits_before_cursor(self):
         access = self.store.get_plugin_access('dingtalk')

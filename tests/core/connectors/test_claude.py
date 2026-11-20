@@ -138,15 +138,19 @@ class ClaudeTests(unittest.TestCase):
         parent = {
             'HOME': self.tmp.name, 'PATH': '/parent/bin', 'USER': 'fixture-user',
             'LANG': 'C', 'LC_ALL': 'C', 'HTTPS_PROXY': 'http://proxy.invalid:8080',
-            'CLAUDE_CONFIG_DIR': '/not-inherited', 'ANTHROPIC_API_KEY': 'synthetic-key',
-            'DINGTALK_ACCESS_TOKEN': 'synthetic-token', 'SAMPLE_PASSWORD': 'synthetic-password',
+            'ANPAI_SESSION': 'stale-parent-session', 'ANPAI_SESSION_AUTH': 'stale-parent-auth',
+            'ANPAI_BASE_URL': 'http://parent.invalid:1', 'ANPAI_PYTHON': '/parent/python',
+            'ANPAI_TOKEN_FILE': '/parent/token', 'DINGTALK_ACCESS_TOKEN': 'synthetic-token',
+            'SAMPLE_PASSWORD': 'synthetic-password',
         }
         callback = {
             'ANPAI_SESSION': 'synthetic-session', 'ANPAI_SESSION_AUTH': '1',
             'ANPAI_BASE_URL': 'http://127.0.0.1:18761', 'ANPAI_PYTHON': sys.executable,
             'ANPAI_TOKEN_FILE': '/fixture/agent-token', 'PATH': '/callback/bin',
         }
-        self.session.env = {**callback, 'SAMPLE_SECRET': 'not-inherited'}
+        self.session.env = {**callback, 'SAMPLE_SECRET': 'not-inherited',
+                            'CLAUDE_CONFIG_DIR': '/not-inherited',
+                            'ANTHROPIC_API_KEY': 'synthetic-key'}
         original, observed = subprocess.Popen, {}
 
         def launch(argv, **kwargs):
@@ -162,6 +166,45 @@ class ClaudeTests(unittest.TestCase):
                     ('HOME', 'USER', 'LANG', 'LC_ALL', 'HTTPS_PROXY')}
         expected.update(callback)
         self.assertEqual(observed['env'], expected)
+
+    def test_human_launch_rejects_non_default_claude_authentication(self):
+        message = 'Claude 仅支持默认登录：启动环境不得设置自定义配置目录、网关或环境认证变量'
+        names = ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+                 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_USE_BEDROCK',
+                 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
+        for name in names:
+            for value in ('synthetic-value', ''):
+                with self.subTest(name=name, empty=not value), \
+                        patch.dict(os.environ, {'HOME': self.tmp.name, name: value}, clear=True), \
+                        patch('core.connectors.claude.subprocess.Popen') as spawn:
+                    previous_turns = len(self.turns)
+                    try:
+                        with self.assertRaises(ValueError) as error:
+                            self.send()
+                        self.assertEqual(str(error.exception), message)
+                        spawn.assert_not_called()
+                    finally:
+                        if len(self.turns) > previous_turns:
+                            self.output(self.turns[-1])
+
+    def test_human_launch_drops_unreplaced_parent_callbacks(self):
+        parent = {'HOME': self.tmp.name, 'PATH': '/parent/bin',
+                  'ANPAI_SESSION': 'stale-session', 'ANPAI_SESSION_AUTH': 'stale-auth',
+                  'ANPAI_BASE_URL': 'http://parent.invalid:1', 'ANPAI_PYTHON': '/parent/python',
+                  'ANPAI_TOKEN_FILE': '/parent/token'}
+        self.session.env = {'PATH': '/callback/bin'}
+        original, observed = subprocess.Popen, {}
+
+        def launch(argv, **kwargs):
+            observed.update(kwargs)
+            return original(argv, **kwargs)
+
+        with patch.dict(os.environ, parent, clear=True), \
+                patch('core.connectors.claude.subprocess.Popen', side_effect=launch):
+            turn = self.send()
+            self.output(turn)
+        self.assertEqual(turn.state, 'succeeded')
+        self.assertEqual(observed['env'], {'HOME': self.tmp.name, 'PATH': '/callback/bin'})
 
     def test_external_launch_ignores_host_credentials_and_command_overrides(self):
         from core.connectors import policy

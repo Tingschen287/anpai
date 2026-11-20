@@ -19,6 +19,8 @@ from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
 
+_PLUGIN_RELEASE_FILES = frozenset({'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson'})
+
 
 class _SyncProbe:
     def __init__(self, probe):
@@ -76,7 +78,7 @@ class M3Runtime:
             for source in bundled.iterdir():
                 if source.is_dir() and (source / 'manifest.json').is_file() and not (directory / source.name).exists():
                     shutil.copytree(source, directory / source.name,
-                                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'data'))
+                                    ignore=lambda _path, names: set(names) - _PLUGIN_RELEASE_FILES)
         self.host.discover(directory)
         for plugin_id, connection in self.host.connections.items():
             manifest = connection.cwd / 'manifest.json'

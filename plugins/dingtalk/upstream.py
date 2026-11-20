@@ -9,7 +9,8 @@ MAX_CREDENTIAL_BYTES = 64 * 1024
 
 def load_credentials(path):
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                             getattr(os, 'O_NONBLOCK', 0))
     except OSError:
         raise ValueError('钉钉凭据必须是当前用户可读取的普通文件，拒绝启动') from None
     try:
@@ -20,16 +21,16 @@ def load_credentials(path):
             raise ValueError('钉钉凭据文件权限必须正好为 0600，拒绝启动')
         if info.st_size > MAX_CREDENTIAL_BYTES:
             raise ValueError('钉钉凭据文件过大，拒绝启动')
-        with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
-            descriptor = None
-            text = stream.read(MAX_CREDENTIAL_BYTES + 1)
+        try:
+            with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
+                descriptor = None
+                text = stream.read(MAX_CREDENTIAL_BYTES + 1)
+            credentials = json.loads(text)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            raise ValueError('钉钉凭据必须是可读取的有效 UTF-8 JSON 对象，拒绝启动') from None
     finally:
         if descriptor is not None:
             os.close(descriptor)
-    try:
-        credentials = json.loads(text)
-    except (UnicodeError, json.JSONDecodeError):
-        raise ValueError('钉钉凭据必须是有效的 UTF-8 JSON 对象，拒绝启动') from None
     if not isinstance(credentials, dict) or not credentials or any(
             not isinstance(key, str) or not key or not isinstance(value, str) or not value
             for key, value in credentials.items()):

@@ -31,7 +31,7 @@ ACP 按配置传模型，`effort: default` 和旧配置中的 `low` 都使用 CL
 - locale：`LC_ALL`、`LC_ADDRESS`、`LC_COLLATE`、`LC_CTYPE`、`LC_IDENTIFICATION`、`LC_MEASUREMENT`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NAME`、`LC_NUMERIC`、`LC_PAPER`、`LC_TELEPHONE`、`LC_TIME`。
 - 出网：`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和对应小写变量，及 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`。
 - CLI 路径：Claude 无额外专有变量；Kimi `KIMI_CODE_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`；Codex `CODEX_HOME`；Grok `GROK_HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`。变量名经本机 CLI 实现核对。Kimi 的 `doctor config --help`、Codex 的 `--config` 帮助和 Grok 的 `du --help` 分别说明默认配置或数据目录的用途。
-- 会话回调另由本轮服务传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH` 或 `ANPAI_TOKEN_FILE`（路径）、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。探测没有会话回调。主管只拿绑定会话的代理凭据，不拿窗口 bearer。CLI 登录使用 `HOME` 下原有本机认证，白名单无 CLI 密钥变量，也不传 `CLAUDE_CONFIG_DIR` 或 `ANTHROPIC_API_KEY`。
+- 会话回调另由本轮服务传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH` 或 `ANPAI_TOKEN_FILE`（路径）、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。探测没有会话回调。主管只拿绑定会话的代理凭据，不拿窗口 bearer。Claude 只支持 `HOME` 下原有的默认登录；启动环境设置 `CLAUDE_CONFIG_DIR`、环境认证、替代认证提供方或自定义网关变量时，启动前以固定错误拒绝，不剥离变量后回退到默认账号。其他 CLI 的白名单同样不含密钥变量。
 
 ## 接口
 

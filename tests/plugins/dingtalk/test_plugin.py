@@ -29,6 +29,12 @@ def write_lines(path, records):
     path.write_bytes(b"".join((json.dumps(x, ensure_ascii=False) + "\n").encode() for x in records))
 
 
+def assert_synthetic_values_hidden(test, result, values):
+    for value in values:
+        test.assertNotIn(value, result.stdout)
+        test.assertNotIn(value, result.stderr)
+
+
 def install(root):
     directory = Path(root) / "dingtalk"
     directory.mkdir()
@@ -139,9 +145,33 @@ class MappingTests(unittest.TestCase):
             result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
                                     capture_output=True, text=True, timeout=3, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("真实钉钉上游尚未接入", result.stderr)
+        self.assertEqual(result.stderr, "dingtalk: 真实钉钉上游尚未接入，拒绝启动\n")
         self.assertEqual(result.stdout, "")
-        self.assertNotIn("synthetic-secret", result.stderr)
+        assert_synthetic_values_hidden(self, result, synthetic.values())
+
+    def test_real_adapter_rejects_malformed_utf8_without_echoing_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = install(tmp)
+            path = plugin / "credentials.json"
+            path.write_bytes(b'{"app_key":"synthetic-key","app_secret":"synthetic-secret-\xff"}')
+            path.chmod(0o600)
+            result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
+                                    capture_output=True, text=True, timeout=3, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "dingtalk: 真实钉钉上游尚未接入，拒绝启动\n")
+        self.assertEqual(result.stdout, "")
+        assert_synthetic_values_hidden(self, result, ("synthetic-key", "synthetic-secret-"))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires POSIX FIFO")
+    def test_real_adapter_rejects_fifo_without_blocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = install(tmp)
+            os.mkfifo(plugin / "credentials.json", 0o600)
+            result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
+                                    capture_output=True, text=True, timeout=1, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr, "dingtalk: 真实钉钉上游尚未接入，拒绝启动\n")
+        self.assertEqual(result.stdout, "")
 
     def test_real_adapter_rejects_credentials_without_exact_0600(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -154,10 +184,9 @@ class MappingTests(unittest.TestCase):
                     result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
                                             capture_output=True, text=True, timeout=3, check=False)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn("0600", result.stderr)
-                    self.assertIn("拒绝启动", result.stderr)
+                    self.assertEqual(result.stderr, "dingtalk: 真实钉钉上游尚未接入，拒绝启动\n")
                     self.assertEqual(result.stdout, "")
-                    self.assertNotIn("synthetic-secret", result.stderr)
+                    assert_synthetic_values_hidden(self, result, ("synthetic-key", "synthetic-secret"))
 
     def test_real_adapter_rejects_symlink_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -169,8 +198,9 @@ class MappingTests(unittest.TestCase):
             result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
                                     capture_output=True, text=True, timeout=3, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("普通文件", result.stderr)
-        self.assertNotIn("synthetic-key", result.stderr)
+        self.assertEqual(result.stderr, "dingtalk: 真实钉钉上游尚未接入，拒绝启动\n")
+        self.assertEqual(result.stdout, "")
+        assert_synthetic_values_hidden(self, result, ("synthetic-key",))
 
 
 class DeliveryTests(unittest.TestCase):

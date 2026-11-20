@@ -164,8 +164,8 @@ def main(argv=None):
     if args.adapter == "real":
         try:
             RealUpstream()
-        except (OSError, ValueError, RuntimeError) as exc:
-            sys.stderr.write("dingtalk: " + str(exc) + "\n")
+        except (OSError, ValueError, RuntimeError):
+            sys.stderr.write("dingtalk: 真实钉钉上游尚未接入，拒绝启动\n")
         return 2
 
     cursor_path = Path(args.data_dir) / "cursor.json"

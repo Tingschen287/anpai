@@ -66,6 +66,7 @@ class Service:
             (self.data / 'limits.json').write_text(json.dumps(
                 {k: v for k, v in m3.items() if k in ('limits', 'timezone')}))
             (self.root / 'm3.json').write_text(json.dumps(m3))
+            (self.root / 'm3.json').chmod(0o600)
             argv += ['--m3-config', str(self.root / 'm3.json')]
         self.log = (self.root / 'service.log').open('a+')
         self.proc = subprocess.Popen(argv, cwd=ROOT, env=env, stdout=subprocess.PIPE, stderr=self.log,

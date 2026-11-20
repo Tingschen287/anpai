@@ -47,7 +47,8 @@ def m3_arguments(path):
     if path is None:
         return []
     try:
-        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                             getattr(os, 'O_NONBLOCK', 0))
     except OSError:
         raise ValueError('M3 配置必须是当前用户可读取的普通文件，权限正好为 0600') from None
     try:
