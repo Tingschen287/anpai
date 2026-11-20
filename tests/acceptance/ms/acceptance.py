@@ -1177,9 +1177,9 @@ class Scenarios:
         return self.http("GET", f"/v1/runs/{run_id}/scorecard")
 
     def test_scorecard(self):
-        a, _ = self.bot("worker", executors=[{"cli": "fake", "model": "requested-a", "effort": "low"}], studio="m2/a")
+        a, _ = self.bot("worker", executors=[{"cli": "fake", "model": "requested-a", "effort": "low"}], studio="m2/c")
         b, _ = self.bot("worker", executors=[{"cli": "fake", "model": "requested-b", "effort": "low"}], studio="m2/b")
-        rules = self.role_rules("code", (a["id"], b["id"]))
+        rules = self.role_rules("code", (a["id"], b["id"]), prefer=(a["id"],))
         self.http("PUT", RULES, rules, 200, {"If-Match": '"0"'})
         self.control("fault", scenario="quota_exhausted", bot_id=a["id"])
         self.control("fault", scenario="usage_sample", kind="sample", input_tokens=13, output_tokens=5)

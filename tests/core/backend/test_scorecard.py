@@ -49,6 +49,19 @@ class ScorecardTests(TaskFixture):
         self.wait_run(run)
         return run
 
+    def test_dispatch_and_scorecard_routes_coexist(self):
+        service = LocalService(self.directory, backend=self.backend)
+        routes = (
+            ('get', '/v1/dispatch/rules', 'get_dispatch_rules'),
+            ('put', '/v1/dispatch/rules', 'put_dispatch_rules'),
+            ('post', '/v1/tasks/task-id/dispatch', 'post_task_dispatch'),
+            ('get', '/v1/runs/run-id/scorecard', 'get_run_scorecard'),
+        )
+        for method, path, operation in routes:
+            with self.subTest(path=path, method=method):
+                self.assertEqual(service.route(method, path)[0]['operationId'], operation)
+                self.assertIn(operation, self.backend.operations)
+
     def test_route_projects_actual_files_model_delta_and_restart(self):
         owner, bot = self.bot('owner'), self.bot('worker')
         session, _ = self.session(bot)
