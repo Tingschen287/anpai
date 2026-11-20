@@ -79,6 +79,36 @@ class BindingLedger:
             raise StoreError('NOT_FOUND')
         return result
 
+    def active_bindings(self, *, task_id=None, plugin_id=None):
+        with self.store._lock:
+            return [dict(row) for row in self.db.execute(
+                "SELECT * FROM thread_bindings WHERE state='active' "
+                "AND (? IS NULL OR task_id=?) AND (? IS NULL OR source_plugin_id=?)",
+                (task_id, task_id, plugin_id, plugin_id))]
+
+    def unbind(self, binding_id, at, reason):
+        with self.store._write():
+            return self.db.execute(
+                "UPDATE thread_bindings SET state='unbound',unbound_at=?,unbind_reason=? "
+                "WHERE id=? AND state='active'", (at, reason, binding_id)).rowcount == 1
+
+    def unstarted(self, binding_id):
+        with self.store._lock:
+            return [row['event_id'] for row in self.db.execute(
+                "SELECT d.event_id FROM thread_deliveries d JOIN events e ON e.id=d.event_id "
+                "WHERE d.binding_id=? AND e.route IS NULL AND d.turn_id IS NULL "
+                "AND d.target_session_id IS NULL AND d.message_id IS NULL "
+                "AND (d.state='queued' OR (d.state='blocked' AND d.reason='WORKER_BUSY')) "
+                "ORDER BY d.enqueue_seq", (binding_id,))]
+
+    def set_disposition(self, event_id, reason, *, reroute):
+        state, route = ('rerouted', 'triage') if reroute else ('blocked', 'denied')
+        with self.store._write():
+            self.db.execute(
+                "UPDATE thread_deliveries SET state=?,final_route=?,reason=? "
+                "WHERE event_id=? AND turn_id IS NULL",
+                (state, route, reason, event_id))
+
     def initial(self, event_id):
         return self._one('SELECT id FROM thread_bindings WHERE initial_event_id=?', event_id)
 

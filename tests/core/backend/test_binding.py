@@ -5,6 +5,7 @@ import unittest
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, Connector, ledger, seed
@@ -179,6 +180,87 @@ class BindingTests(unittest.TestCase):
         self.assertIsNone(row['final_route'])
         self.assertEqual(len(self.driver.sent), 2)
 
+    def backlog(self):
+        event_id = self.emit('backlog', 'Pending follow-up')
+        with patch.object(self.backend.m3.work, 'busy', return_value=True):
+            asyncio.run(self.backend.m3.process(event_id))
+        row = self.backend.m3.bindings.ledger.delivery(event_id)
+        self.assertIsNone(row['turn_id'])
+        self.assertIsNone(self.store.get_event(event_id)['route'])
+        return event_id, row
+
+    def test_task_cancel_reroutes_the_original_unstarted_delivery(self):
+        _, binding = self.first_assignment()
+        event_id, original = self.backlog()
+        ledger = self.backend.m3.bindings.ledger
+        with self.assertRaises(APIError) as caught:
+            self.backend.handle('patch_tasks_id', {'id': 'task'}, {}, {'state': 'done'},
+                                {'Idempotency-Key': 'done', 'If-Match': '"1"'})
+        self.assertEqual(caught.exception.code, 'REVIEW_REQUIRED')
+        self.assertEqual(ledger.binding(binding['id'])['state'], 'active')
+        self.assertEqual(ledger.delivery(event_id), original)
+        self.backend.handle('patch_tasks_id', {'id': 'task'}, {}, {'state': 'dropped'},
+                            {'Idempotency-Key': 'drop', 'If-Match': '"1"'})
+        unbound = ledger.binding(binding['id'])
+        self.assertEqual((unbound['state'], unbound['unbind_reason']), ('unbound', 'TASK_DROPPED'))
+        self.assertTrue(unbound['unbound_at'])
+        asyncio.run(self.backend.m3.process(event_id))
+        asyncio.run(self.backend.m3.process(event_id))
+        row = ledger.delivery(event_id)
+        self.assertEqual((row['id'], row['enqueue_seq']), (original['id'], original['enqueue_seq']))
+        self.assertEqual((row['state'], row['final_route'], row['turn_id']), ('rerouted', 'triage', None))
+        self.assertEqual(self.store.get_event(event_id)['route'], 'list')
+        self.assertEqual(len(self.driver.sent), 1)
+
+    def test_revoke_denies_backlog_and_preserves_confirmed_delivery(self):
+        _, binding = self.first_assignment()
+        runtime = self.backend.m3
+        delivered = self.emit('delivered', 'Already delivered')
+        asyncio.run(runtime.process(delivered))
+        confirmed = runtime.bindings.ledger.delivery(delivered)
+        event_id, original = self.backlog()
+        params, headers = {'id': binding['id']}, {'Idempotency-Key': 'revoke'}
+        with self.assertRaises(APIError) as caught:
+            self.backend.handle('post_thread_binding_revoke', params, {}, {},
+                                {**headers, 'X-Anpai-Session': 'synthetic-session'})
+        self.assertEqual(caught.exception.status, 403)
+        status, unbound = self.backend.handle('post_thread_binding_revoke', params, {}, {}, headers)
+        self.assertEqual((status, unbound['state'], unbound['unbind_reason']), (200, 'unbound', 'GRANT_REVOKED'))
+        self.assertEqual(self.backend.handle('post_thread_binding_revoke', params, {}, {}, headers), (200, unbound))
+        row = runtime.bindings.ledger.delivery(event_id)
+        self.assertEqual((row['id'], row['enqueue_seq']), (original['id'], original['enqueue_seq']))
+        self.assertEqual((row['state'], row['final_route'], row['reason'], row['turn_id']),
+                         ('blocked', 'denied', 'GRANT_REVOKED', None))
+        asyncio.run(runtime.process(event_id))
+        self.assertIsNone(self.store.get_event(event_id)['route'])
+        self.assertIsNone(self.store.get_event(event_id)['triage'])
+        self.assertEqual(runtime.bindings.ledger.delivery(delivered), confirmed)
+        self.assertEqual(len(self.driver.sent), 2)
+
+    def test_unbind_distinguishes_queued_from_unconfirmed_start(self):
+        _, binding = self.first_assignment()
+        runtime = self.backend.m3
+        queued = self.emit('queued', 'Still queued')
+        uncertain = self.emit('uncertain', 'Claimed before a possible start')
+        ledger = runtime.bindings.ledger
+        ledger.reserve(binding['id'], uncertain)
+        self.assertEqual(ledger.claim_next('worker')['event_id'], uncertain)
+        ledger.reserve(binding['id'], queued)
+        original = ledger.delivery(queued)
+        self.backend.handle('patch_tasks_id', {'id': 'task'}, {}, {'state': 'dropped'},
+                            {'Idempotency-Key': 'drop', 'If-Match': '"1"'})
+        runtime.bindings.recover()
+        asyncio.run(runtime.process(queued))
+        asyncio.run(runtime.process(uncertain))
+        after = ledger.delivery(queued)
+        self.assertEqual((after['id'], after['final_route']), (original['id'], 'triage'))
+        self.assertEqual(self.store.get_event(queued)['route'], 'list')
+        row = ledger.delivery(uncertain)
+        self.assertEqual((row['state'], row['reason'], row['final_route']),
+                         ('blocked', 'START_UNCONFIRMED', None))
+        self.assertIsNone(self.store.get_event(uncertain)['route'])
+        self.assertEqual(len(self.driver.sent), 1)
+
     def test_source_revoked_between_receive_and_routing_does_not_fall_back(self):
         self.first_assignment()
         followup = self.emit('revoked', 'Public follow-up data')
@@ -186,6 +268,9 @@ class BindingTests(unittest.TestCase):
         asyncio.run(self.backend.m3.process(followup))
         row = self.backend.m3.bindings.ledger.delivery(followup)
         self.assertEqual((row['state'], row['final_route']), ('blocked', 'denied'))
+        binding = self.backend.m3.bindings.ledger.binding(row['binding_id'])
+        self.assertEqual((binding['state'], binding['unbind_reason']), ('unbound', 'SOURCE_REVOKED'))
+        self.assertTrue(binding['unbound_at'])
         self.assertEqual(len(self.driver.sent), 1)
         self.assertIsNone(self.store.get_event(followup)['triage'])
 

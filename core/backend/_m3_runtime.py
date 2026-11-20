@@ -14,7 +14,7 @@ from core.plugin_host.schema import valid
 from core.store import StoreError
 
 from .binding import ThreadBindings
-from .events import rows
+from .events import atomic, rows
 from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
@@ -99,6 +99,8 @@ class M3Runtime:
                         self.backend.store.register_principal(principal, 'plugin', 'stdio')
             except StoreError:
                 connection.load_error = True
+        with atomic(self.backend.store):
+            self.bindings.reconcile()
         self.bindings.recover()
         pending = self.intake.recover()
         self.started = True
@@ -161,7 +163,13 @@ class M3Runtime:
     async def process(self, event_id):
         store = self.backend.store
         event = store.get_event(event_id)
-        if event['route'] is not None or self.bindings.route_followup(event_id):
+        if event['route'] is not None:
+            return
+        delivery = self.bindings.ledger.delivery(event_id)
+        rerouted = delivery and delivery['state'] == 'rerouted'
+        if not rerouted and self.bindings.route_followup(event_id):
+            return
+        if not self.bindings.may_triage(event_id):
             return
         text = self.intake.files.read(event['raw_ref'])
         matched = []
