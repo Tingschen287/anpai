@@ -230,11 +230,20 @@ class UI:
         self.press('section-conversation')
         self.lead(bot)
 
+        def input_ready(session):
+            # AXTextArea can report a settable value without AXEnabled while
+            # the window still shows the composer for a pre-restart session.
+            return (session['id'] in self.sessions and session['state'] == 'idle'
+                    and not self.element('conversation-start')
+                    and self.contains('· 空闲', exact=True)
+                    and self.element('conversation-input', action='set'))
+
         def input_state():
-            if self.element('conversation-start', action='press'):
-                return 'start'
             current = self.latest(bot)
-            if current is not None and current['id'] in self.sessions and self.element('conversation-input', action='set'):
+            if current is None or current['state'] in ('unknown', 'ended'):
+                if self.element('conversation-start', action='press'):
+                    return 'start'
+            elif input_ready(current):
                 return 'ready'
             return None
 
@@ -247,8 +256,13 @@ class UI:
                 self.stop_turn(turn)
             state = wait_for(input_state, '会话可写或可新建', 15)
         if state == 'start':
-            self.open_session(bot, 'conversation-start')
-            wait_for(lambda: self.element('conversation-input', action='set'), '新会话可写', 35)
+            opened = self.open_session(bot, 'conversation-start')
+
+            def opened_input_ready():
+                current = self.latest(bot)
+                return current is not None and current['id'] == opened['id'] and input_ready(current)
+
+            wait_for(opened_input_ready, '新会话可写', 35)
         current = self.latest(bot)
         require(current is not None and current['id'] in self.sessions, '就绪会话不属于本轮')
 
