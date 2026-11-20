@@ -232,9 +232,108 @@ class AXBoundaryTests(unittest.TestCase):
                 with patch.object(ui, 'press'), patch.object(runtime, 'wait_for', probe):
                     reason = '弹层里找不到按钮' if modal else '提交后没出现弹层'
                     with self.assertRaisesRegex(runtime.CheckFailed, reason):
-                        ui.confirm('resume', 'conversation-resume')
+                        ui.confirm('resume', 'conversation-resume', Mock())
                 self.assertEqual([call.args[0] for call in ax.call.call_args_list],
                                  ['arm_confirmation', 'modal', 'confirm'] if modal else ['arm_confirmation', 'modal'])
+
+
+def probe_now(action, label, timeout=30):
+    for _ in range(3):
+        if result := action():
+            return result
+    raise runtime.CheckFailed(label)
+
+
+class ConfirmationReceiptTests(unittest.TestCase):
+    def test_signed_confirmation_uses_matching_receipt_after_ax_error(self):
+        # m1-4/m1-7: the standard window has answer rows and no remaining modal.
+        after = {'nodes': [
+            {'role': 'AXApplication', 'parent': None},
+            {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
+            {'role': 'AXScrollArea', 'parent': 1},
+            *({'role': 'AXStaticText', 'parent': 2, 'value_length': n, 'enabled': True}
+              for n in (3, 1, 3, 5, 10)),
+        ]}
+        decision = {'id': 'fixture-decision', 'context': 'UI问题', 'options': ['A', 'B'], 'state': 'open'}
+        signed = {**decision, 'state': 'answered', 'answer': 'B', 'answered_via': 'mac_signed', 'answered_by': 'fixture'}
+        for changes in ({}, {'id': 'other'}, {'answer': 'A'}, {'answered_via': None}, {'answered_by': None}):
+            with self.subTest(receipt_changes=changes):
+                ax, service = Mock(), Mock()
+                service.get.side_effect = [{'items': [decision]}, {'items': [decision]},
+                                           *[{'items': [{**signed, **changes}]}] * 3]
+                ui = runtime.UI(ax, service, {})
+                nodes = [{'role': 'AXSheet', 'parent': 1}]
+                clicks = []
+
+                def command(cmd, **args):
+                    if cmd in ('arm_confirmation', 'press', 'match'):
+                        return {'ok': True, 'matches': [True]}
+                    if any(node['role'] == 'AXSheet' for node in nodes):
+                        if cmd == 'confirm':
+                            clicks.append(cmd)
+                            nodes[:] = after['nodes']
+                            return {'ok': False, 'error': 'AX_-25204'}
+                        return {'ok': True}
+                    return {'ok': False, 'error': 'MODAL_NOT_FOUND'}
+
+                ax.call.side_effect = command
+                with patch.object(runtime, 'wait_for', probe_now):
+                    if changes:
+                        with self.assertRaisesRegex(runtime.CheckFailed, '服务未确认'):
+                            ui.answer(decision, 1)
+                    else:
+                        ui.answer(decision, 1)
+                self.assertEqual(clicks, ['confirm'])
+                self.assertEqual(ax.call.call_args_list.count(call('confirm')), 1)
+
+    def test_resumed_session_is_registered_before_later_ready_calls(self):
+        # m1-8/new-session/m2-20: picker for multiple sessions, no start
+        # button, and an empty text area without AXEnabled.
+        nodes = [
+            {'role': 'AXApplication', 'parent': None},
+            {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
+            {'role': 'AXPopUpButton', 'parent': 1, 'description_length': 2, 'value_length': 13, 'enabled': True},
+            {'id': 'conversation-input', 'role': 'AXTextArea', 'parent': 1, 'value_length': 0},
+            {'id': 'conversation-send', 'role': 'AXButton', 'parent': 1, 'description_length': 6, 'enabled': False},
+        ]
+        bot = {'id': 'bot'}
+        old = {'id': 'old', 'bot_id': bot['id'], 'state': 'unknown', 'started_at': 1,
+               'cli': 'fake', 'cli_session_id': 'native', 'bot_version': 1, 'origin': 'human', 'workdir': 'ui'}
+        resumed = {**old, 'id': 'resumed', 'state': 'idle', 'started_at': 2}
+        ax, service = Mock(), Mock()
+        service.get.return_value = {'items': [old]}
+        service.process.poll.return_value = None
+        ui = runtime.UI(ax, service, bot)
+        ui.bot = bot
+        ui.sessions.add(old['id'])
+        turn = runtime.Turn(bot['id'], old['id'], 'turn')
+
+        def command(cmd, **args):
+            if cmd == 'confirm':
+                if resumed in service.get.return_value['items']:
+                    return {'ok': False, 'error': 'MODAL_NOT_FOUND'}
+                service.get.return_value['items'].append(resumed)
+                return {'ok': False, 'error': 'AX_-25204'}
+            if cmd == 'wait':
+                row = next((node for node in nodes if node.get('id') == args.get('id')), None)
+                return {'ok': bool(row), 'node': row}
+            return {'ok': True}
+
+        def run_resume(step, action, **_):
+            if step == 'm1-8':
+                action()
+
+        ax.call.side_effect = command
+        # The restart setup is already represented by the old unknown session.
+        with patch.object(runtime, 'wait_for', probe_now), patch.object(run, 'wait_for', probe_now), \
+             patch.object(run, 'Suite') as suite, patch.object(ui, 'ready'), \
+             patch.object(ui, 'send', return_value=turn), patch.object(ui, 'reply'), \
+             patch.object(ui, 'wait_text'), patch.object(ui, 'restart_running_turn'):
+            suite.return_value.run.side_effect = run_resume
+            run.scenarios(ui, bot)
+        self.assertEqual(ui.sessions, {old['id'], resumed['id']})
+        with patch.object(runtime, 'wait_for', probe_now):
+            ui.ready(bot)
 
 
 class RuntimeReadinessTests(unittest.TestCase):
@@ -542,6 +641,39 @@ class BundleSigningTests(unittest.TestCase):
 
 
 class M2StaffTests(unittest.TestCase):
+    def test_m2_staff_reports_sheet_validation_after_accepted_save(self):
+        # m2-19: accepted clicks leave an enabled save button and a 28-character
+        # static text in the form. The live helper returns only exact-match bits.
+        validation = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
+        rows = [
+            {'role': 'AXApplication', 'parent': None},
+            {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
+            {'role': 'AXSheet', 'parent': 1},
+            {'role': 'AXGroup', 'parent': 2},
+            {'id': 'bot-name', 'role': 'AXTextField', 'parent': 3, 'value_length': 6, 'enabled': True},
+            {'id': 'bot-role-lead', 'role': 'AXPopUpButton', 'parent': 3, 'value_length': 2, 'enabled': True},
+            {'id': 'bot-studio', 'role': 'AXTextField', 'parent': 3, 'value_length': 2, 'enabled': True},
+            {'id': 'bot-brief', 'role': 'AXTextField', 'parent': 3, 'value_length': 11, 'enabled': True},
+            {'role': 'AXStaticText', 'parent': 3, 'value_length': 28, 'enabled': True},
+            {'id': 'bot-save', 'role': 'AXButton', 'parent': 3, 'description_length': 2, 'enabled': True},
+        ]
+        for error_parent in (3, 1):
+            with self.subTest(error_parent=error_parent):
+                ui = Mock(notes=[])
+                ui.service.get.return_value = {'items': []}
+                ui.press_once.return_value = {'ok': True}
+                rows[8]['parent'] = error_parent
+                ui.nodes.side_effect = lambda labels: [
+                    {**row, 'matches': [label == validation and i == 8 for label in labels]}
+                    for i, row in enumerate(rows)
+                ]
+                message = '表单校验拒绝保存' if error_parent == 3 else 'HTTP 读回新建 bot'
+                with patch.object(milestones, 'wait_for', probe_now):
+                    with self.assertRaisesRegex(runtime.CheckFailed, message):
+                        milestones.m2_staff(ui)
+                ui.press_once.assert_called_once_with('bot-save')
+                self.assertEqual(ui.notes, ['新建主管第二次保存：AX 已接受点击'])
+
     def test_m2_staff_reads_back_supervisor_type_before_and_after_restart(self):
         executor = {'cli': 'fake', 'model': 'fixture', 'effort': 'low'}
         fallback = {**executor, 'model': 'fixture-fallback'}
