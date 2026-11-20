@@ -602,7 +602,7 @@ class ExitAt:
     def reached(self, name):
         if name == sys.argv[3]: os._exit(86)
 with Store(sys.argv[1]) as store:
-    q = Quota(store, limits, tz='America/New_York', clock=lambda: now, probe=ExitAt())
+    q = Quota(store, limits, tz='America/New_York', clock=lambda: now, probe=ExitAt(), elapsed=lambda: 0)
     q.admit_event_route(sys.argv[2], 'wake', 'wake', bot='bot', thread='thread',
         thread_started_at=now-timedelta(days=1), amounts={'tokens': 1, 'runs': 1,
         'wakeups': 1, 'turns': 1, 'hops': 1}, at=now)

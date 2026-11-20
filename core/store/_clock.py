@@ -1,7 +1,7 @@
 """Clock evidence shared by quota and channel writes."""
+import ctypes
 import json
 import os
-import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -23,9 +23,13 @@ def boot_id():
     if _SUSPEND_CLOCK is not None:
         try:
             if sys.platform == 'darwin':
-                value = subprocess.check_output(('/usr/sbin/sysctl', '-n', 'kern.bootsessionuuid'),
-                                                text=True, stderr=subprocess.DEVNULL, timeout=1)
-                return f'darwin:{UUID(value.strip())}'
+                value = ctypes.create_string_buffer(37)  # UUID and terminating NUL
+                size = ctypes.c_size_t(len(value))
+                sysctl = ctypes.CDLL(None).sysctlbyname
+                sysctl.argtypes = (ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t),
+                                   ctypes.c_void_p, ctypes.c_size_t)
+                if sysctl(b'kern.bootsessionuuid', value, ctypes.byref(size), None, 0) == 0:
+                    return f'darwin:{UUID(value.value.decode("ascii"))}'
             if sys.platform == 'linux':
                 value = Path('/proc/sys/kernel/random/boot_id').read_text()
                 try:
@@ -33,7 +37,7 @@ def boot_id():
                 except FileNotFoundError:
                     offsets = []
                 return f'linux:{UUID(value.strip())}:{",".join(offsets)}'
-        except (OSError, subprocess.SubprocessError, ValueError):
+        except (AttributeError, OSError, ValueError):
             pass
     return None
 

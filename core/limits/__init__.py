@@ -27,8 +27,6 @@ class Quota:
     """
     def __init__(self, store, limits=None, *, tz='UTC', clock=None, probe=None, elapsed=None):
         self.store, self.zone = store, ZoneInfo(tz)
-        self._day = day_window(self.zone)
-        self._day_ref = ('global', '*', 'day', self.zone.key)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.probe, self.elapsed = probe, elapsed
         supplied = {} if limits is None else limits
@@ -44,6 +42,10 @@ class Quota:
                 if type(maximum) is not int or not 0 <= maximum <= 2**63 - 1:
                     raise ValueError('invalid limit configuration')
                 self.limits[scope, metric] = min(maximum, 8) if metric == 'hops' else maximum
+
+    @property
+    def _day_ref(self):
+        return ('global', '*', 'day', self.zone.key)
 
     def _check(self, at=None):
         wall = at if at is not None else self.clock()
@@ -81,7 +83,7 @@ class Quota:
         # An owner reset after a boot gap only covers the named scope and key.
         if gap is not None and any(at < gap for at in latest):
             return None
-        if check.select(self._day_ref, self._day, max(latest, default=None)) is None:
+        if check.select(self._day_ref, day_window(self.zone), max(latest, default=None)) is None:
             return None
         for bucket in buckets:
             if bucket['scope'] == 'thread':
@@ -99,7 +101,7 @@ class Quota:
             raise ValueError('invalid usage')
         now = at if at is not None else self.clock()
         _utc(now)
-        starts = {'day': _utc(self._day(now.astimezone(timezone.utc))),
+        starts = {'day': _utc(day_window(self.zone)(now.astimezone(timezone.utc))),
                   'thread': _utc(thread_started_at)}
         keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
         result = []
@@ -156,11 +158,12 @@ class Quota:
             if previous is not None and not unsafe:
                 floor, gap = check.reference(self._day_ref)
                 behind_gap = gap is not None and previous < gap
-                candidate = self._day(check.wall)
+                day = day_window(self.zone)
+                candidate = day(check.wall)
                 if not behind_gap:
-                    boundary = check.select(self._day_ref, self._day, previous)
+                    boundary = check.select(self._day_ref, day, previous)
                 if (boundary is None and candidate > previous and (gap is None or candidate >= gap)
-                        and (floor is None or (behind_gap and self._day(floor) == candidate))):
+                        and (floor is None or (behind_gap and day(floor) == candidate))):
                     # The existing owner reset clears this settled key. Keep a
                     # fence for other keys whose old charges were not reset.
                     boundary, unverified = candidate, True
