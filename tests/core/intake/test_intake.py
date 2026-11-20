@@ -29,7 +29,7 @@ def quota(event, bot):
 class IntakeTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.root = Path(self.tmp.name)
+        self.root = Path(self.tmp.name).resolve()
         self.store = Store(self.root / 'ledger.sqlite')
         self.store.register_principal('p', 'plugin', 'stdio')
         self.store.register_principal('plugin:fake', 'plugin', 'stdio')

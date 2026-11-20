@@ -664,7 +664,8 @@ class DispatchingTests(TaskFixture):
         original_start = self.worker.start
 
         def start(session, executor):
-            self.worker.sessions[session['id']] = SimpleNamespace(workdir=str(workspace / session['workdir']))
+            self.worker.sessions[session['id']] = SimpleNamespace(
+                workdir=str((workspace / session['workdir']).resolve()))
             return original_start(session, executor)
 
         self.worker.start = start
