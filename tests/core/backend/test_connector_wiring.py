@@ -211,7 +211,7 @@ class ConnectorWiringTests(unittest.TestCase):
         self.install('kimi')
         self.backend.proofs = Mock()
         self.backend.proofs.consume_resume.return_value = 'local'
-        definition = {**seed.DEFAULT, 'executors': [{'cli': 'acp', 'model': 'original', 'effort': 'low'}]}
+        definition = {**seed.DEFAULT, 'type': 'worker', 'executors': [{'cli': 'acp', 'model': 'original', 'effort': 'low'}]}
         bot = self.call('post_bots', definition)
         sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})['id']
         native = 'acp-native-fixture'
@@ -249,7 +249,7 @@ class ConnectorWiringTests(unittest.TestCase):
         self.backend.proofs.consume_resume.return_value = 'local'
         for locked, current in [('external', 'owner'), ('owner', 'external'), ('owner', 'owner')]:
             with self.subTest(locked=locked, current=current):
-                definition = {**seed.DEFAULT, 'trust': locked,
+                definition = {**seed.DEFAULT, 'type': 'worker', 'trust': locked,
                               'executors': [{'cli': 'acp', 'model': 'original', 'effort': 'default'}]}
                 bot = self.call('post_bots', definition)
                 sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})['id']
@@ -283,7 +283,7 @@ class ConnectorWiringTests(unittest.TestCase):
             installed = self.bin.joinpath('kimi').rename(install_dir / 'kimi')
             clock.monotonic.return_value = 60
             self.assertNotIn('unavailable_reason', availability())
-        definition = {**seed.DEFAULT,
+        definition = {**seed.DEFAULT, 'type': 'worker',
                       'executors': [{'cli': 'acp', 'model': 'fixture', 'effort': 'default'}]}
         bot = self.call('post_bots', definition)
         spec = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})

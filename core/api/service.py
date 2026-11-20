@@ -31,6 +31,11 @@ INBOX_PATHS = {
 
 
 _IDEMPOTENCY = {'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': {'minLength': 1}}
+SUPERVISOR_PATHS = {
+    '/v1/supervisor/tools': {'post': {'operationId': 'post_supervisor_tool',
+                                    'requestBody': {'required': True}}},
+    '/v1/connectors/{id}/supervisor-capability': {'get': {'operationId': 'get_supervisor_capability'}},
+}
 DISPATCH_PATHS = {
     '/v1/tasks/{id}/dispatch': {'post': {'operationId': 'post_task_dispatch',
         'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
@@ -91,7 +96,7 @@ class LocalService:
         self._routes = []
         paths = self.api['paths']
         if Path(spec_path) == SPEC:
-            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS}
+            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS}
         for path, methods in paths.items():
             fields = re.findall(r'\{([^{}]+)\}', path)
             pattern = re.escape(path)
@@ -199,9 +204,18 @@ class LocalService:
         if len(auth) > 1:
             raise APIError(401, 'UNAUTHENTICATED')
         if auth:
-            if not hmac.compare_digest(auth[0].encode('latin-1'), ('Bearer ' + self.token).encode('ascii')):
-                raise APIError(401, 'UNAUTHENTICATED')
-            return None
+            authorization = auth[0].encode('latin-1')
+            if hmac.compare_digest(authorization, ('Bearer ' + self.token).encode('ascii')):
+                return None
+            # A session credential is usable only with its matching session
+            # header. Dropping that header cannot acquire window privileges.
+            session = headers.get_all('X-Anpai-Session', [])
+            supervisor = getattr(self.backend, 'authenticate_supervisor', None)
+            if (not is_ws and len(session) == 1 and session[0]
+                    and hmac.compare_digest(authorization, ('Bearer ' + session[0]).encode('latin-1'))
+                    and supervisor and supervisor(session[0])):
+                return None
+            raise APIError(401, 'UNAUTHENTICATED')
         if is_ws and origins == [self.origin]:
             cookie = SimpleCookie()
             try:

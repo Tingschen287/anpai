@@ -79,7 +79,7 @@ class Point16Extra:
 
     def point16_external_trust(self):
         """Test each forbidden field and forward a real, lower-trust event message."""
-        lead, definition = self.bot('supervisor', studio='m2/a')
+        lead, definition = self.bot('worker', studio='m2/a')
         updated = {**definition, 'listen': {'version': 1, 'rules': [
             {'match': {'source': 'S'}, 'route': 'wake'}]}}
         lead = self.http('PUT', '/v1/bots/' + lead['id'], updated, 200,

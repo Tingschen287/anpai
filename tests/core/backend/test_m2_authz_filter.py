@@ -211,7 +211,7 @@ class L4PermissionsTests(TaskFixture):
                          [{'mid': 'source'}, {'mid': 'next'}])
 
     def test_forward_excludes_event_session_even_when_explicit(self):
-        sender = self.typed('sender', 'supervisor')
+        sender = self.typed('sender', 'worker')
         target = self.typed('target', 'worker')
         session, headers = self.session(sender)
         channel = Channel(self.store)

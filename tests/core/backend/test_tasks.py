@@ -15,6 +15,7 @@ from core.store import StoreError
 
 class FakeConnector(Connector):
     version, capabilities = 'test', {}
+    supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
 
     def start(self, session, executor):
         return 'native-' + session['id']

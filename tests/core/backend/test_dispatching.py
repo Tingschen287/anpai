@@ -7,15 +7,15 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import APIError
-from core.backend import Backend, Connector, dispatching, ledger, sessions as session_backend
+from core.backend import Backend, dispatching, ledger, sessions as session_backend
 from core.backend.events import rows
 from core.connectors.service import ClaudeCode
 from core.store import StoreError
 from test_backend import Proofs
-from test_tasks import TaskFixture
+from test_tasks import FakeConnector, TaskFixture
 
 
-class Worker(Connector):
+class Worker(FakeConnector):
     version, capabilities = 'test', {}
 
     def __init__(self):

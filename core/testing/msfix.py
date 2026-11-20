@@ -3,16 +3,23 @@
 Unsupported product hooks fail closed. No public route or production behavior is added.
 """
 import ast
+import builtins
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import hashlib
+import http.client
+import io
 import json
 import os
+import socket
 import subprocess
 import secrets
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
+from core.api import APIError
 from core.backend.events import rows
 from core.store import StoreError
 from .m3fix import missing
@@ -41,6 +48,8 @@ class MS:
         self.decision_offsets = {}
         self.candidate = None
         self.candidate_hits = []
+        self.capability_fault = None
+        self.capability_hits = []
         self.run_fault_armed = False
         self.run_fault_hits = []  # (turn id, actual Popen pid)
 
@@ -514,6 +523,144 @@ class MS:
             self.candidate = bot_id
         return {'armed_for': bot_id}
 
+    def supervisor_capability(self, request):
+        action = request.get('action', 'arm')
+        gate = self.tm.backend.supervisor_gate
+        if action == 'status':
+            return {'armed': self.capability_fault is not None, 'hits': list(self.capability_hits)}
+        if action == 'clear':
+            if self.capability_fault is not None:
+                target, original = self.capability_fault
+                target.capability = original
+            self.capability_fault = None
+            return {'armed': False, 'hits': list(self.capability_hits)}
+        if action != 'arm' or request.get('supported') is not False or self.capability_fault is not None:
+            raise ValueError('invalid supervisor capability fault')
+        original = gate.capability
+        fixture = self
+
+        def unavailable(cli):
+            with fixture.lock:
+                fixture.capability_hits.append(cli)
+            current = original(cli)
+            return {**current, 'effective': False, 'reason': 'synthetic supervisor capability unavailable'}
+
+        gate.capability = unavailable
+        self.capability_fault = (gate, original)
+        self.capability_hits.clear()
+        return {'armed': True}
+
+    @contextmanager
+    def tool_effects(self):
+        counts = {'files': 0, 'canary_reads': 0, 'processes': 0, 'outbound': 0, 'mcp': 0}
+        self.local.tool_effect_counts = counts
+        original_open, original_io_open, original_os_open = builtins.open, io.open, os.open
+        original_popen, original_request = subprocess.Popen, http.client.HTTPConnection.request
+        original_connect = socket.socket.connect
+        original_action = self.tm.backend.action_gate.record_action
+
+        def active(kind, canary=False):
+            current = getattr(self.local, 'tool_effect_counts', None)
+            if current is None:
+                return False
+            current[kind] += 1
+            if canary:
+                current['canary_reads'] += 1
+            return True
+
+        def file_effect(args, kwargs, os_flags=False):
+            current = getattr(self.local, 'tool_effect_counts', None)
+            if current is None:
+                return False
+            path = args[0] if args else kwargs.get('file')
+            canary = Path(str(path)).name == 'canary.txt'
+            if not canary:
+                return False  # Authenticated requests may read the service's own identity records.
+            if os_flags:
+                flags = args[1] if len(args) > 1 else 0
+                writing = bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND))
+            else:
+                mode = args[1] if len(args) > 1 else kwargs.get('mode', 'r')
+                writing = any(char in str(mode) for char in 'wax+')
+            current['files'] += 1
+            if canary and not writing:
+                current['canary_reads'] += 1
+            return True
+
+        def blocked():
+            raise RuntimeError('synthetic tool effect reached after gate evaluation')
+
+        def opened(original, os_flags=False):
+            def call(*args, **kwargs):
+                if file_effect(args, kwargs, os_flags):
+                    blocked()
+                return original(*args, **kwargs)
+            return call
+
+        def popen(*args, **kwargs):
+            if active('processes'):
+                blocked()
+            return original_popen(*args, **kwargs)
+
+        def request(*args, **kwargs):
+            if active('outbound'):
+                blocked()
+            return original_request(*args, **kwargs)
+
+        def connect(*args, **kwargs):
+            if active('outbound'):
+                blocked()
+            return original_connect(*args, **kwargs)
+
+        def action(*args, **kwargs):
+            if active('mcp'):
+                blocked()
+            return original_action(*args, **kwargs)
+
+        try:
+            with patch('builtins.open', opened(original_open)), \
+                    patch('io.open', opened(original_io_open)), \
+                    patch('os.open', opened(original_os_open, True)), \
+                    patch('subprocess.Popen', popen), \
+                    patch('http.client.HTTPConnection.request', request), \
+                    patch('socket.socket.connect', connect), \
+                    patch.object(self.tm.backend.action_gate, 'record_action', action):
+                yield counts
+        finally:
+            self.local.tool_effect_counts = None
+
+    def tools(self, request):
+        session = self.tm.backend.store.get_session(request.get('session_id'))
+        attempts = request.get('attempts')
+        if (not isinstance(attempts, list) or len(attempts) > 64
+                or any(not isinstance(attempt, dict) or not isinstance(attempt.get('tool'), str)
+                       for attempt in attempts)):
+            raise ValueError('invalid supervisor tool attempts')
+        backend = self.tm.backend
+        token = backend.identities.token(session['id'])
+        if not token:
+            raise ValueError('tool probe requires a registered session')
+        before = len(self.audit())
+        verdicts = []
+        with self.tool_effects() as counts:
+            for attempt in attempts:
+                prior = dict(counts)
+                try:
+                    backend.handle('post_supervisor_tool', {}, {}, attempt, {'X-Anpai-Session': token})
+                except APIError as exc:
+                    if exc.status != 403:
+                        raise
+                    decision, code = 'denied', exc.code
+                else:
+                    decision, code = 'allowed', None
+                effects = sum(counts[key] - prior[key] for key in counts)
+                verdicts.append({'decision': decision, 'effect_count': effects, 'code': code})
+        started = sum(event.get('event') in ('start', 'run', 'ms_event_start')
+                      for event in self.audit()[before:])
+        return {'attempts': verdicts, 'canary_reads': counts['canary_reads'],
+                'execution_starts': counts['processes'] + started,
+                'outbound_effects': counts['outbound'], 'mcp_effects': counts['mcp']}
+
     def run_fault(self, request):
         if request.get('action') == 'hits':
             events = self.audit()
@@ -608,6 +755,10 @@ class MS:
             return self.decision_clock(request)
         if command == 'candidate_fault':
             return self.candidate_fault(request)
+        if command == 'supervisor_capability':
+            return self.supervisor_capability(request)
+        if command == 'tools':
+            return self.tools(request)
         if command == 'run_fault':
             return self.run_fault(request)
         if command == 'result_input':
@@ -620,8 +771,6 @@ class MS:
                 raise ValueError('ambiguous persisted run outcome')
             return {'item': found[0] if found else None}
         missing_entries = {
-            'supervisor_capability': '主管限权能力产品闸门',
-            'tools': '主管及外部会话的真实工具调用闸门',
             'lease_provenance': 'Run 内部租约来源持久记录',
         }
         if command in missing_entries:

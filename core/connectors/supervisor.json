@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "capabilities": {
+    "conversation": [],
+    "decision": ["post_decisions"],
+    "task": ["post_tasks", "patch_tasks_id"],
+    "dispatch": ["post_task_dispatch", "post_runs"],
+    "ledger_read_once": [
+      "get_status", "get_decisions", "get_tasks", "get_tasks_id", "get_runs_id",
+      "get_v1_tasks_id_runs", "get_task_projection", "get_task_dispatch_blocks", "get_inbox_items"
+    ]
+  },
+  "tools": {
+    "status": "get_status",
+    "ask": "post_decisions",
+    "task": "post_tasks",
+    "dispatch": "post_task_dispatch"
+  },
+  "connectors": {
+    "claude-code": {
+      "reason": "Claude Code 尚未证明可以对主管会话强制执行工具白名单。",
+      "mapping": {"current": "allowedTools", "required": ["--tools", "--strict-mcp-config", "--disable-slash-commands"], "session_adapter": "claude.py"}
+    },
+    "acp": {
+      "reason": "Kimi ACP 尚未证明可以对主管会话关闭执行工具并只启用指定能力。",
+      "mapping": {"current": ["session/set_mode", "mcpServers: []"], "required": "每会话的 MCP 与原生工具白名单"}
+    },
+    "codex": {
+      "reason": "Codex exec 尚未证明可以对主管会话关闭执行工具并只启用指定能力。",
+      "mapping": {"current": "codex exec --json", "required": "可验证的原生工具禁用和独立的指定工具入口"}
+    },
+    "grok": {
+      "reason": "Grok 尚未证明权限规则能在执行前封住 shell 语法及所有配置来源。",
+      "mapping": {"candidate": ["--tools", "--permission-mode", "--allow", "--deny"], "required": "在 shell 之外提供指定工具，并验证其他工具、设置和钩子无法绕过限制"}
+    }
+  }
+}

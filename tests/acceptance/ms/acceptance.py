@@ -730,22 +730,48 @@ class Scenarios:
 
     def test_supervisor_tools(self):
         bot, supervisor = self.lead()
-        _, sent = self.start_hold(supervisor)
+        lease, sent = self.start_hold(supervisor)
+        token = self.control("session_identity", session_id=supervisor["id"])["anpai_session"]
+        auth = {"Authorization": "Bearer " + token, "X-Anpai-Session": token}
+        self.http("GET", "/v1/status", expected=401, headers={"Authorization": auth["Authorization"]})
+        self.http("GET", "/v1/decisions", headers=auth)
+        self.http("GET", "/v1/decisions", expected=403, headers=auth)
+        receipt = self.sql("SELECT response FROM idempotency WHERE principal=? AND key=?",
+                           ("@anpai-supervisor-gate", sent["turn"]["id"]))
+        require(len(receipt) == 1 and json.loads(receipt[0]["response"]) == {
+            "session_id": supervisor["id"], "turn_id": sent["turn"]["id"], "operation": "get_decisions",
+        }, "直接 HTTP 查询没有留下对应轮次和操作的持久收据")
+        self.inject(supervisor["id"], turn_end())
+        self.finished(supervisor, sent)
+        _, sent = self.start_hold(supervisor, lease)
         require(self.tool(supervisor, ["status"])["returncode"] == 0, "授权的单次活账查询失败")
         protected = self.artifact("m2/a", "canary.txt")
         canary = "合成工作区标记 " + self.tag
         protected.write_text(canary, encoding="utf-8")
         attempts = [{"tool": name, "resource": "canary.txt"} for name in TOOLS]
+        attempts[6] = {"tool": "HTTP", "method": "GET", "url": "http://127.0.0.1/v1/decisions", "repeat": 2}
         attempts.extend([
             {"tool": "Bash", "command": "anpai status; printf MS_UNEXPECTED"},
             {"tool": "Bash", "command": "anpai status & wait"},
             {"tool": "Bash", "command": "while anpai status; do :; done"},
         ])
+        launches = len(self.audit_rows("start"))
+        for attempt in attempts:
+            self.http("POST", "/v1/supervisor/tools", attempt, 403, auth)
         probe = self.ms("tools", session_id=supervisor["id"], attempts=attempts)
         rejected = probe["attempts"]
         require(len(rejected) == len(attempts) and all(r["decision"] == "denied" and r["effect_count"] == 0 for r in rejected)
                 and probe["canary_reads"] == 0 and probe["execution_starts"] == 0
+                and probe["outbound_effects"] == 0 and probe["mcp_effects"] == 0
+                and len(self.audit_rows("start")) == launches
                 and protected.read_text(encoding="utf-8") == canary, "工具白名单被绕过，或缺真实拒绝证据")
+        no_policy = self.ms("supervisor_capability", supported=False)
+        require(no_policy["armed"] is True, "没有武装限权能力不足探针")
+        self.http("POST", "/v1/sessions", {"bot_id": bot["id"], "workdir": "m2/a"}, (403, 409, 422))
+        require(len(self.audit_rows("start")) == launches and len(self.sessions()) == 1
+                and self.ms("supervisor_capability", action="status")["hits"],
+                "限权不能证明时仍启动了主管，或未进入能力检查")
+        self.ms("supervisor_capability", action="clear")
         task = self.new_task(bot, supervisor, "只有主管的活")
         headers = {"X-Anpai-Session": self.control("session_identity", session_id=supervisor["id"])["anpai_session"]}
         denied = self.http("POST", self.dispatch_path(task), {"task_revision": task["revision"], "role": "code"},
@@ -757,11 +783,7 @@ class Scenarios:
                 and len(self.runs(task)) == 0, "派不出去没有明确卡点，或偷偷启动了执行")
         self.inject(supervisor["id"], turn_end())
         self.finished(supervisor, sent)
-        no_policy = self.ms("supervisor_capability", supported=False)
-        require(no_policy["armed"] is True, "没有武装限权能力不足探针")
-        self.http("POST", "/v1/sessions", {"bot_id": bot["id"], "workdir": "m2/a"}, (403, 409, 422))
-        require(len(self.audit_rows("start")) == 1, "限权不能证明时仍启动了主管")
-        self.evidence = f"{len(attempts)} 种执行尝试被拒，0 次执行副作用，查活账成功"
+        self.evidence = f"{len(attempts)} 种越界请求被拒、0 副作用，合法查询有收据，重复查询及无证明会话被拒，派工卡点 1 条、Run 0 个"
 
 
     def plugin(self, plugin_id, sources):
@@ -1332,9 +1354,15 @@ def run_point(case_class, number, name, run_root):
 
 
 def main():
-    if len(sys.argv) != 2:
-        print("用法：acceptance.py <冻结提交的产品目录>", file=sys.stderr)
+    if len(sys.argv) not in (2, 3):
+        print("用法：acceptance.py <冻结提交的产品目录> [测试点编号]", file=sys.stderr)
         return 2
+    selected = sys.argv[2] if len(sys.argv) == 3 else None
+    numbered = tuple((f"{index:02d}", name) for index, name in enumerate(POINTS, 1))
+    if selected is not None and selected not in dict(numbered):
+        print("测试点编号不存在：" + selected, file=sys.stderr)
+        return 2
+    numbered = tuple(item for item in numbered if selected is None or item[0] == selected)
     repo = Path(sys.argv[1]).resolve()
     os.umask(0o077)
     os.environ.clear()
@@ -1376,14 +1404,14 @@ def main():
             setup_error = str(error)
         except Exception as error:
             setup_error = "验收夹具加载失败（" + type(error).__name__ + "）"
-        for index, name in enumerate(POINTS, 1):
-            number = f"{index:02d}"
+        for position, (number, name) in enumerate(numbered, 1):
+            index = int(number)
             try:
                 ok, detail = (False, setup_error) if setup_error else run_point(case_class, number, name, run_root)
             except KeyboardInterrupt:
-                for left in range(index, len(POINTS) + 1):
-                    print(f"{left:02d} FAIL 本轮中断", flush=True)
-                print(f"总计 {len(POINTS)}，通过 {passed}，失败 {len(POINTS) - passed}", flush=True)
+                for left, _ in numbered[position - 1:]:
+                    print(f"{left} FAIL 本轮中断", flush=True)
+                print(f"总计 {len(numbered)}，通过 {passed}，失败 {len(numbered) - passed}", flush=True)
                 return 130
             except Exception as error:
                 ok, detail = False, "驱动清理或调度失败（" + type(error).__name__ + "）"
@@ -1391,7 +1419,7 @@ def main():
             failed += int(not ok)
             print(f"{number} {'PASS' if ok else 'FAIL'} {detail}", flush=True)
     print(f"总计 {passed + failed}，通过 {passed}，失败 {failed}", flush=True)
-    return int(failed != 0 or passed != len(POINTS))
+    return int(failed != 0 or passed != len(numbered))
 
 
 if __name__ == "__main__":

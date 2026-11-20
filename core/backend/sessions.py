@@ -458,6 +458,16 @@ def dispatch(backend, turn, method, *args):
                 if turn.writable():
                     cli = turn.session['cli']
                     driver = connector(backend, cli)
+                    if backend.supervisor_gate.applies(turn.session):
+                        bot = backend.store.get_bot(turn.session['bot_id'])
+                        locked = backend.store._session_bot_definition(turn.session, bot)
+                        try:
+                            if not locked:
+                                raise StoreError('FORBIDDEN', '无法验证会话原岗位。')
+                            backend.supervisor_gate.require_session(bot, {'cli': cli}, locked_definition=locked)
+                        except StoreError as exc:
+                            turn.finish('failed', {'code': exc.code, 'reason': str(exc)})
+                            return
                     reason = connector_unavailable(driver, cli)
                     if reason and driver is not UNCONFIGURED:
                         turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': cli, 'reason': reason})
@@ -528,6 +538,7 @@ def create_session(backend, params, query, body, headers):
     def run():
         bot = store.get_bot(body['bot_id'])
         executor, sid, resource = bot['definition']['executors'][0], uuid.uuid4().hex, uuid.uuid4().hex
+        backend.supervisor_gate.require_session(bot, executor)
         spec = {'id': sid, 'bot_id': bot['id'], 'bot_version': bot['version'], 'cli': executor['cli'],
                 'workdir': body['workdir']}
         require_executor(backend, executor)
@@ -749,6 +760,7 @@ def resume(backend, params, query, body, headers):
             if not settled:
                 raise APIError(409, exc.code, str(exc)) from None
             return 409, {'code': exc.code, 'message': str(exc)}
+        backend.supervisor_gate.require_session(bot, executor, locked_definition=definition)
         sid = uuid.uuid4().hex
         try:
             driver.resume(old, {**old, 'id': sid, 'state': 'starting'}, executor)
@@ -825,6 +837,14 @@ def sessions_index(backend, params, query, body, headers):
                    lambda store, sid: session_view(store, store.get_session(sid)), 'bot_id')
 
 
+def supervisor_capability(backend, params, query, body, headers):
+    caller(headers)
+    cli = params['id']
+    if cli not in backend.connectors:
+        raise APIError(404, 'NOT_FOUND')
+    return 200, backend.supervisor_gate.capability(cli)
+
+
 def record_process(backend, turn_id, process):
     """Persist the child identity before its outcome can be lost with this service process."""
     try:
@@ -896,6 +916,7 @@ OPERATIONS = {
                                                          if backend.m3.host.status(pid)['state'] == 'running'],
                                              'tripped': backend.quota.status()['tripped']}),
     'get_connectors': lambda backend, *_: (200, {'items': connectors_view(backend, include_reason=True)}),
+    'get_supervisor_capability': supervisor_capability,
     'post_v1_content': post_content,
     'get_v1_content_sha256': get_content,
     'post_sessions': create_session,

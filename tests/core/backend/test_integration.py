@@ -52,10 +52,12 @@ class IntegrationTests(unittest.TestCase):
         authority = ProofAuthority(self.store, LOCAL, load_key(run))
         claude = ClaudeCode(self.store, self.root / 'ws', allowed_tools=('Bash(anpai:*)',), turn_timeout=10,
                             cancel_timeout=2, command=(sys.executable, str(ROOT / 'tests/core/connectors/fake_cli.py')))
+        claude.supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
         self.backend = Backend(self.store, self.service.data_dir, {'claude-code': claude}, authority)
         self.addCleanup(self.backend.close)
         self.backend.callback = {'ANPAI_BASE_URL': 'http://%s:%d' % self.service.address,
                                  'ANPAI_TOKEN_FILE': str(run / 'token'),
+                                 'ANPAI_PYTHON': sys.executable,
                                  'PATH': os.pathsep.join([str(ROOT / 'bin'), os.environ['PATH']])}
         self.service.backend, self.service.events = self.backend, self.backend.events
         self.backend.start()
@@ -217,7 +219,10 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual([h.get('turn_id') for h in history], [first['turn']['id']] * 2 + [second['turn']['id']] * 2)
         env, token = calls[0]['env'], calls[0]['session']
         self.assertEqual((calls[1]['session'], env['ANPAI_BASE_URL']), (token, 'http://%s:%d' % self.service.address))
+        self.assertEqual(env['ANPAI_SESSION_AUTH'], '1')
+        self.assertNotIn('ANPAI_TOKEN_FILE', env)
         self.assertEqual(shutil.which('anpai', path=env['PATH']), str(ROOT / 'bin/anpai'))
+        active = self.send(s, fence, {'mode': 'cancel'})
         # What the supervisor's tool call runs: bin/anpai with only the injected variables.
         child = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')} | env
         run = subprocess.run(['anpai', 'ask', '--context', 'from-cli', '--option', 'a', '--option', 'b',
@@ -226,12 +231,24 @@ class IntegrationTests(unittest.TestCase):
         asked, bot = json.loads(run.stdout), {'X-Anpai-Session': token}
         d = self.http('POST', '/v1/decisions', ASK, 201, bot)
         self.assertEqual(self.http('GET', '/v1/decisions', headers=bot)['items'], [asked, d])
+        self.http('GET', '/v1/decisions', expected=403, headers=bot)
+        self.http('POST', f'/v1/sessions/{s["id"]}/interrupt', None, 201, fence)
+        self.assertEqual(self.settle(s, active), 'interrupted')
         for path in ('/v1/snapshot', '/v1/sessions', '/v1/stream/events'):
             self.http('GET', path, expected=403, headers=bot)
         self.http('GET', '/v1/status', expected=403, headers={'X-Anpai-Session': 'forged'})
-        other, _ = self.session()
+        other, other_fence = self.session()
+        active = self.send(other, other_fence, {'mode': 'cancel'})
         self.assertEqual(self.http('GET', '/v1/decisions', headers={'X-Anpai-Session': self.backend.identities.token(
             other['id'])})['items'], [])
+        native = self.backend.connectors['claude-code'].sessions[other['id']]
+        for _ in range(100):
+            if native.turn and native.turn.offset:
+                break
+            time.sleep(.01)
+        self.assertTrue(native.turn and native.turn.offset)
+        self.http('POST', f'/v1/sessions/{other["id"]}/interrupt', None, 201, other_fence)
+        self.assertEqual(self.settle(other, active), 'interrupted')
         answer = {'answer': 'yes', 'proof': self.proof(type='issue', decision_id=d['id'], answer='yes')['proof']}
         self.http('POST', f'/v1/decisions/{d["id"]}/answer', answer, 403, bot)
         self.http('POST', f'/v1/decisions/{d["id"]}/answer', answer | {'answer': 'no'}, 403)
