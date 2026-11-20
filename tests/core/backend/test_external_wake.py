@@ -114,8 +114,9 @@ class ExternalWakeTests(unittest.TestCase):
         self.assertTrue(all(s['external_isolation'] == 'verified' for s in states))
 
     def test_production_policy_refuses_a_data_dir_under_home_ai(self):
+        from core.connectors.policy import account_home
         self.backend.connectors['fake'] = ClaudeCode(self.store, self.root)
-        self.backend.data_dir = Path.home() / 'ai' / 'not-created'
+        self.backend.data_dir = account_home() / 'ai' / 'not-created'
         self.assertEqual(self.backend.m3.work.isolation(self.store.get_bot('bot')), 'none')
 
     def test_busy_queue_drains_once_after_human_turn(self):
