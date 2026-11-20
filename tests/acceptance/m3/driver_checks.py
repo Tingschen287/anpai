@@ -1,5 +1,6 @@
 """Headless fixture self-checks; these are not numbered product acceptance."""
 import asyncio
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from core.plugin_host import Authorization, PluginHost
@@ -81,6 +83,64 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
                     os.environ.pop('ANPAI_M1_REAL_CLAUDE', None)
                 else:
                     os.environ['ANPAI_M1_REAL_CLAUDE'] = old
+
+    async def test_clocked_service_restores_simulated_clock_and_scopes_reset(self):
+        from clocked_service import install
+        from core.store import sqlite
+        real_now = sqlite._now
+        at = datetime.fromisoformat('2026-11-11T23:59:59+00:00')
+        resets = []
+
+        class Quota:
+            def __init__(self):
+                self.limits, self.zone = {}, ZoneInfo('UTC')
+                self.clock = lambda: datetime.now(timezone.utc)
+
+        class Store:
+            def record_event(self, *args, **kwargs):
+                resets.append(('record', kwargs.get('received_at')))
+                return kwargs
+
+            def reset_limits(self, *args, **kwargs):
+                resets.append(('reset_at', sqlite._now()))
+                return kwargs
+
+        def stub_f4(r):
+            bound['f4'] = r
+            return {'retry': False}
+
+        class M3Stub:
+            @staticmethod
+            def bind(target):
+                bound['saved'] = ({}, quota.zone, quota.clock, {})
+                target.policy_saved = bound['saved']
+
+            def f4(self, r):
+                return stub_f4(r)
+
+        quota = Quota()
+        backend = SimpleNamespace(quota=quota, store=Store(), intake=SimpleNamespace())
+        fixture = SimpleNamespace(tm=SimpleNamespace(backend=backend), policy_saved=None,
+                                  f4=stub_f4)
+        bound = {}
+
+        stub = M3Stub()
+        install(stub, at)
+        stub.bind(fixture)  # the service start path calls the wrapped bind
+
+        self.assertEqual(quota.clock(), at)
+        self.assertIs(fixture.policy_saved[2], quota.clock,
+                      '驱动缺陷: 夹具恢复基准不是模拟时钟')
+        # F4 advancing the clock must move both the live clock and the baseline.
+        fixture.f4({'clock': '2026-11-12T00:00:01+00:00', 'limits': {'source': {'wakeups': 1}}})
+        self.assertEqual(bound['f4']['clock'], '2026-11-12T00:00:01+00:00')
+        self.assertEqual(quota.clock(), datetime.fromisoformat('2026-11-12T00:00:01+00:00'))
+        backend.store.record_event('e', source='S', sender_id='U', raw_ref={},
+                                   dedupe_key='k', trust='external')
+        self.assertEqual(resets[0], ('record', '2026-11-12T00:00:01+00:00'))
+        backend.store.reset_limits('source', 'S', {}, 'tester')
+        self.assertEqual(resets[1], ('reset_at', '2026-11-12T00:00:01Z'))
+        self.assertIs(sqlite._now, real_now, '驱动缺陷: reset_limits 之外 sqlite._now 未还原真实时钟')
 
 
 if __name__ == '__main__':

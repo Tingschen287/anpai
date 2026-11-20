@@ -263,6 +263,40 @@ class WakeCases:
         self.assertEqual(observed['external_inputs'], [])
         self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
 
+        # 同日对照：同样排队-复核机制，时钟仍在同一窗口内推进，必须放行。
+        # 先红后绿：若产品把窗口未变化的排队事件一并拒绝，下面 external_starts 断言即失败。
+        self.fresh_wake()
+        bot = self.wake_setup()
+        self.m3('f2', action='delivery', paused=True)
+        self.m3('f4', clock='2026-11-11T12:00:00+00:00')
+        control, _ = self.post_event('same-day', 'admit and advance within one day')
+        self.assertEqual(control['received_at'], '2026-11-11T12:00:00+00:00')
+        self.wait(lambda: next(e for e in self.events() if e['id'] == control['id'])
+                  ['processing'].get('reason') == 'QUEUED', '同日对照: 午夜前完成额度准入')
+        self.m3('f4', clock='2026-11-11T23:59:59+00:00')
+        self.m3('f2', action='delivery', paused=False)
+        self.m3('f2', action='drain', bot_id=bot['id'])
+        allowed = self.settled_event(control['id'])
+        self.assertNotEqual(allowed['processing'].get('status'), 'limited',
+                            '产品缺陷: 同一窗口内的排队事件被误拒')
+        self.assertEqual(len(self.observe()['external_starts']), 1,
+                         '产品缺陷: 同日排队事件未按原准入启动轮次')
+        self.wait(lambda: self.http('GET', '/v1/action-invocations')['items'], '同日对照完成草稿')
+        same_day = self.http('GET', '/v1/limits')['items']
+        control_windows = {r['window_start'] for r in same_day if r['period'] == 'day'}
+        self.assertEqual(control_windows, {'2026-11-11T00:00:00Z'},
+                         '产品缺陷: 同日用量未记入当日窗口')
+        control_threads = {r['window_start'] for r in same_day if r['period'] == 'thread'}
+        self.assertEqual(control_threads, {'2026-11-11T12:00:00Z'},
+                         '产品缺陷: 同日事件的 thread 窗口起点不正确')
+        control_used = {(r['scope'], r['metric']): (r['used'], r['tripped']) for r in same_day}
+        self.assertEqual(control_used, {('bot', 'tokens'): (5, False), ('bot', 'runs'): (1, False),
+                                        ('source', 'wakeups'): (1, False), ('thread', 'turns'): (1, False),
+                                        ('thread', 'hops'): (1, False), ('global', 'tokens'): (5, False),
+                                        ('global', 'runs'): (1, False), ('global', 'wakeups'): (1, False)},
+                         '产品缺陷: 同日放行后的完整额度账目不正确')
+
+        # 跨 UTC 午夜：午夜前准入并排队，跨日后复核拒绝，原扣账留在旧窗口。
         self.fresh_wake()
         bot = self.wake_setup()
         self.m3('f2', action='delivery', paused=True)
@@ -271,6 +305,10 @@ class WakeCases:
         self.assertEqual(event['received_at'], '2026-11-11T23:59:59+00:00')
         self.wait(lambda: next(e for e in self.events() if e['id'] == event['id'])
                   ['processing'].get('reason') == 'QUEUED', '午夜前完成额度准入')
+        before = self.http('GET', '/v1/limits')['items']
+        account = lambda rows: sorted((r['scope'], r['key'], r['metric'], r['period'],
+                                       r['timezone'], r['window_start'], r['maximum'], r['used'], r['tripped'])
+                                      for r in rows)
         self.m3('f4', clock='2026-11-12T00:00:01+00:00')
         self.m3('f2', action='delivery', paused=False)
         self.m3('f2', action='drain', bot_id=bot['id'])
@@ -279,9 +317,11 @@ class WakeCases:
         self.assertEqual(blocked['processing']['reason'], '当前额度不足或准入窗口已变化')
         self.assertEqual(self.observe()['external_starts'], [])
         self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
-        source_rows = [r for r in self.http('GET', '/v1/limits')['items']
-                       if r['scope'] == 'source' and r['metric'] == 'wakeups']
-        self.assertEqual([(r['window_start'], r['used']) for r in source_rows],
+        after = self.http('GET', '/v1/limits')['items']
+        self.assertEqual(account(after), account(before),
+                         '产品缺陷: 跨日复核改变了完整额度账目（所有桶）')
+        self.assertEqual([(r['window_start'], r['used']) for r in after
+                          if r['scope'] == 'source' and r['metric'] == 'wakeups'],
                          [('2026-11-11T00:00:00Z', 1)],
                          '跨日复核不得把原准入扣账移到新窗口')
 
