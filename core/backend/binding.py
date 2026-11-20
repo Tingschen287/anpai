@@ -1,6 +1,6 @@
 """Assign a triaged event and dispatch trusted follow-ups through external sessions."""
 from core.api import APIError
-from core.intake.intake import external_summary
+from core.intake.intake import external_summary, match_route
 from core.store import StoreError
 from core.store.binding import BindingLedger
 
@@ -165,24 +165,79 @@ class ThreadBindings:
             self.ledger.reserve(binding['id'], event_id)
             return True, binding, event
 
+    def check_followup_policy(self, binding, event, bot):
+        if (event['trust'] != 'external'
+                or any(event.get(field) != binding[field] for field in ('source', 'group_id', 'thread_id'))):
+            raise StoreError('FORBIDDEN')
+        files = self.runtime.intake.files
+        raw = files.read(event['raw_ref'])
+        text = files.filter(raw)
+        listen = bot['definition']['listen']
+        # An explicit grant covers workers without their own listener. A
+        # configured listener still controls whether this input may wake them.
+        if listen['rules'] and match_route(listen, event, text) != 'wake':
+            raise StoreError('FORBIDDEN')
+        return raw, text
+
+    def check_delivery_start(self, turn):
+        """Recheck mutable policy immediately before a prepared turn can send."""
+        event = self.store.get_event(turn.event_id)
+        bot_id = turn.session['bot_id']
+        bot = self.store.get_bot(bot_id)
+        intake = self.runtime.intake
+        envelope = turn.admission_envelope
+        if turn.direct_delivery:
+            binding = self.ledger.binding(turn.binding_id)
+            _, text = self.check_followup_policy(binding, event, bot)
+            first = self.store.get_event(binding['initial_event_id'])
+            if envelope['raw_text'] != text or envelope['summary'] != intake.files.filter(first['triage']['summary']):
+                raise StoreError('FORBIDDEN')
+        else:
+            self.require_source(self.ledger.source_plugin(turn.event_id), event['source'])
+            text = intake.event_text(event)
+            if (event['trust'] != 'external' or match_route(bot['definition']['listen'], event, text) != 'wake'
+                    or intake.files.read(envelope['raw_ref']) != text
+                    or envelope['summary'] != intake.files.filter(event['triage']['summary'])):
+                raise StoreError('FORBIDDEN')
+        workspace = self.runtime.backend.data_dir / turn.session['workdir']
+        if self.runtime.work.restriction(bot, workspace):
+            raise StoreError('FORBIDDEN')
+        if self.runtime.quota.queued_snapshot(event, bot_id, {'usage_buckets': turn.admission_snapshot}) is None:
+            raise StoreError('RATE_LIMITED')
+
+    def deny_prepared_delivery(self, event_id, code):
+        with atomic(self.store):
+            self.ledger.block(event_id, code, denied=True)
+            self.store.set_event_processing(event_id, {
+                'stage': 'routed', 'status': 'limited', 'reason': code})
+
     def prepare_delivery(self, binding, event):
         """Apply the existing external admission and construct the follow-up envelope."""
         bot_id, event_id = binding['worker_bot_id'], event['id']
         if not self.may_send(binding['id'], event_id, bot_id):
             raise StoreError('FORBIDDEN')
-        if self.runtime.work.busy(bot_id):
+        work = self.runtime.work
+        bot = self.store.get_bot(bot_id)
+        raw, text = self.check_followup_policy(binding, event, bot)
+        if work.restriction(bot):
+            raise StoreError('FORBIDDEN')
+        if self.runtime.quota.status()['tripped']:
+            raise StoreError('RATE_LIMITED')
+        if work.busy(bot_id):
             raise StoreError('CONFLICT', 'WORKER_BUSY')
+
+        intake = self.runtime.intake
+        first = self.store.get_event(binding['initial_event_id'])
+        summary = intake.files.filter(first['triage']['summary'])
+        ref = intake.filtered_ref(event['raw_ref'], raw, text)
         admitted = self.runtime.intake.store.admit_event_route(
             event_id, 'wake', {'event_id': event_id, 'bot': bot_id}, 'wake',
             links=[{'bot_id': bot_id}],
             processing={'stage': 'routed', 'status': 'processing', 'reason': 'DELIVERY_UNCONFIRMED'})
         if not admitted['quota']['accepted']:
             raise StoreError('RATE_LIMITED')
-        first = self.store.get_event(binding['initial_event_id'])
-        files = self.runtime.intake.files
         return {'external': True, 'trust': 'external', 'event_id': event_id,
-                'summary': files.filter(first['triage']['summary']), 'raw_ref': event['raw_ref'],
-                'raw_text': files.read(event['raw_ref'])}
+                'summary': summary, 'raw_ref': ref, 'raw_text': text}
 
     def confirm(self, event_id, turn_id):
         with atomic(self.store):
@@ -214,7 +269,7 @@ class ThreadBindings:
             # Keep the idle check, claim and turn reservation serialized with
             # other work for this bot. Quota admission commits its own transaction.
             with self.store._lock:
-                if self.runtime.work.busy(bot_id):
+                if self.runtime.work.busy(bot_id, include_quota=False):
                     return
                 delivery = self.ledger.claim_next(bot_id)
                 if delivery is None:

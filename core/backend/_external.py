@@ -25,6 +25,12 @@ class ServiceIntake(Intake):
     WAIT_LIMIT = '等待额度熔断处理'
     QUEUE_REASONS = ('QUEUED', WAIT_USAGE, WAIT_UNKNOWN, WAIT_LIMIT)
 
+    def filtered_ref(self, ref, raw, text):
+        if raw == text:
+            return ref
+        ref = self.files.save(raw)
+        return self.store.put_content(ref['sha256'], ref['path'], 'local')
+
     def mark_queue(self, bot_id, reason, status='pending'):
         for event in self._events(bot_id):
             state = event.get('processing', {})
@@ -106,16 +112,32 @@ def structured(text):
 
 class ExternalTurn(Turn):
     """Keep unvalidated output private; publish only one structured result."""
-    def __init__(self, *args, event_id, **kwargs):
+    def __init__(self, *args, event_id, admission_snapshot=None, admission_envelope=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.event_id, self.result_text = event_id, ''
         self.policy_refusal = None
+        self.delivery_denial = None
+        self.admission_snapshot = admission_snapshot
+        self.admission_envelope = admission_envelope
         self.binding_id = None
         self.direct_delivery = False
 
     def writable(self):
-        return super().writable() and (self.binding_id is None or self.backend.m3.bindings.may_send(
-            self.binding_id, self.event_id, self.session['bot_id']))
+        if not super().writable():
+            return False
+        bindings = self.backend.m3.bindings
+        bot_id = self.session['bot_id']
+        if self.binding_id is not None and not bindings.may_send(self.binding_id, self.event_id, bot_id):
+            if self.direct_delivery:
+                self.delivery_denial = 'FORBIDDEN'
+            return False
+        if self.admission_snapshot is not None:
+            try:
+                bindings.check_delivery_start(self)
+            except StoreError as exc:
+                self.delivery_denial = exc.code
+                return False
+        return True
 
     def confirm_input(self):
         if self.direct_delivery and not self.input_confirmed:
@@ -133,7 +155,9 @@ class ExternalTurn(Turn):
             super().event(kind, payload)
 
     def _close(self, state):
-        if self.direct_delivery and not self.input_confirmed:
+        if self.delivery_denial:
+            self.backend.m3.bindings.deny_prepared_delivery(self.event_id, self.delivery_denial)
+        elif self.direct_delivery and not self.input_confirmed:
             self.backend.m3.bindings.block_unconfirmed(self.event_id)
         if state == 'succeeded':
             try:
@@ -208,8 +232,8 @@ class ExternalWork:
             "WHERE s.bot_id=? AND t.state='unknown' AND NOT EXISTS "
             "(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) LIMIT 1", bot_id))
 
-    def busy(self, bot_id):
-        if (self.unrecorded() or self.runtime.quota.status()['tripped']
+    def busy(self, bot_id, *, include_quota=True):
+        if (self.unrecorded() or (include_quota and self.runtime.quota.status()['tripped'])
                 or self.backend.inbox.ledger.reserving(bot_id)):
             return True
         return bool(rows(self.backend.store, "SELECT t.id FROM session_turns t JOIN sessions s ON s.id=t.session_id "
@@ -220,9 +244,10 @@ class ExternalWork:
         with atomic(self.backend.store):
             turn, text = self.prepare(bot_id, envelope)
         self.launch(turn, text)
-        if turn.policy_refusal:
-            self.deferred[bot_id] = (envelope['event_id'], turn.policy_refusal)
-            raise StoreError('FORBIDDEN')
+        refusal = turn.delivery_denial or turn.policy_refusal
+        if refusal:
+            self.deferred[bot_id] = (envelope['event_id'], refusal)
+            raise StoreError(turn.delivery_denial or 'FORBIDDEN')
 
     def assignment_admission(self, event_id, bot_id):
         # An owner can assign an already-listed event. Its original route stays in
@@ -258,9 +283,17 @@ class ExternalWork:
                   'shared_memory': False, 'environment': {}, 'structured_only': True}
         spec = {'id': sid, 'bot_id': bot_id, 'bot_version': bot['version'], 'cli': executor['cli'],
                 'origin': 'event', 'workdir': 'external/' + sid, 'external_policy': policy}
+        event_id = envelope['event_id']
+        delivery = self.runtime.bindings.ledger.delivery(event_id) if not (assigned or direct) else None
+        rerouted = delivery is not None and delivery['state'] == 'rerouted'
+        if rerouted:
+            intake = self.runtime.intake
+            ref = envelope['raw_ref']
+            raw = intake.files.read(ref)
+            envelope = {**envelope, 'summary': intake.files.filter(envelope['summary']),
+                        'raw_ref': intake.filtered_ref(ref, raw, intake.files.filter(raw))}
         text = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
         # Recheck against ordinary human turns and the inbox while holding the ledger lock.
-        event_id = envelope['event_id']
         if self.busy(bot_id):
             if not (assigned or direct):
                 self.deferred[bot_id] = (event_id, None)
@@ -303,7 +336,9 @@ class ExternalWork:
         store.create_turn(turn_id, sid)
         session = set_state(store, sid, 'busy')
         turn = ExternalTurn(self.backend, session, turn_id, (lease['lease_id'], lease['generation']),
-                            message, principal='local', event_id=event_id)
+                            message, principal='local', event_id=event_id,
+                            admission_snapshot=snapshot if direct or rerouted else None,
+                            admission_envelope=envelope if direct or rerouted else None)
         return turn, text
 
     def launch(self, turn, text):
@@ -330,6 +365,11 @@ class ExternalWork:
                 tokens = [counts.get('input_tokens'), counts.get('output_tokens')]
                 total = sum(tokens) if turn['state'] != 'unknown' and all(type(n) is int and n >= 0 for n in tokens) else None
                 completed = None if turn['state'] == 'unknown' else 1
+                delivery = self.runtime.bindings.ledger.delivery(event_id)
+                if delivery and (delivery['turn_id'] == turn_id or delivery['state'] == 'rerouted'):
+                    if turn['state'] == 'failed' and rows(store, "SELECT 1 FROM turn_events WHERE turn_id=? "
+                            "AND kind='error' AND late=0 AND json_extract(payload,'$.code')='NOT_STARTED'", turn_id):
+                        total, completed = 0, 0
                 thread, started = store.event_thread(event_id)
                 self.runtime.quota.commit_usage(event_id, turn_id, bot=bot_id, source=event['source'],
                     thread=thread, thread_started_at=timestamp(started), snapshot=snapshot,

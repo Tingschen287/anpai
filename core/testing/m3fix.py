@@ -273,7 +273,11 @@ class M3:
         if 'limits' in r:
             from core.limits import Quota
             q = Quota(b.store, r['limits'], tz=r.get('timezone', 'UTC'), probe=self.tm.probe)
-            b.quota.limits, b.quota.zone = q.limits, q.zone
+            with b.store._lock:
+                if r.get('apply_existing') is True:
+                    # Use the same store update as startup, keeping used and tripped intact.
+                    b.store.configure_limits(q.limits)
+                b.quota.limits, b.quota.zone = q.limits, q.zone
         if 'clock' in r:
             at = datetime.fromisoformat(r['clock'])
             if at.tzinfo is None:

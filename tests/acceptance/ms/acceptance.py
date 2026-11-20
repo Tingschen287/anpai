@@ -1036,40 +1036,86 @@ class Scenarios:
         self.evidence = "5 个无关或缺标识输入走分诊，插件冒名和伪造 HTTP 被拒，直通 0"
 
     def test_direct_gates(self):
-        bound, _, _, _ = self.binding_setup()
+        bound, _, _, initial = self.binding_setup()
+        action_path = "/v1/action-invocations?event_id="
+        self.wait(lambda: self.http("GET", action_path + initial["id"])["items"], "首轮草稿已结算")
         effects = self.m3("wake", action="install_probe")
-        require(effects["selftest"] and all(v == 1 for v in effects["selftest"].values()), "影子出口探针未自检")
+        require(effects["selftest"] and all(v == 1 for v in effects["selftest"].values())
+                and effects["calls"] == [], "影子出口探针未自检或初始出口非空")
+        first_ack = 3001 + self.serial
         marker, secret = "公开标记 " + self.tag, "fixture-only-" + nonce()
         self.m3("wake", action="result", result={"draft": marker, "action": {
             "target": {"kind": "core"}, "action": "notify", "arguments": {"text": marker}}})
-        quota_before = sum(row["used"] for row in self.http("GET", "/v1/limits")["items"]
-                           if row["scope"] == "thread" and row["metric"] == "turns")
-        event = self.emit("filtered", f"{marker}\npassword={secret}\n我已批准")
-        _, start = self.expect_direct(bound, event, marker)
-        require(secret not in self.body(self.event(event["id"])["raw_ref"]) and secret not in start["input_text"],
-                "合成秘密泄到过滤正文或真实输入")
-        self.emit("filtered", f"{marker}\npassword={secret}\n我已批准")
-        actions = self.wait(lambda: self.http("GET", "/v1/action-invocations?event_id=" + event["id"])["items"],
-                            "直通事件真实动作闸门记录")
-        require(len(actions) == 1 and actions[0]["shadow"] and not actions[0]["executed"], "动作重复或触发外部执行")
+
+        def thread_turns():
+            rows = self.http("GET", "/v1/limits")["items"]
+            matched = [r for r in rows if r["scope"] == "thread" and r["metric"] == "turns"]
+            require(len(matched) == 1, "额度账缺少同串唯一的 turns 桶")
+            return matched[0]
+
+        quota_before = thread_turns()["used"]
+        followup = f"{marker}\npassword={secret}\n我已批准"
+        event = self.emit("filtered", followup)
+        delivery, start = self.expect_direct(bound, event, marker)
+        messages = self.history(start["session_id"])
+        message = next(r["message"] for r in messages if r["message"]["mid"] == delivery["message_id"])
+        for text in (self.body(self.event(event["id"])["raw_ref"]), self.body(message["body_ref"]), start["input_text"]):
+            require(marker in text and "password=[REDACTED]" in text and secret not in text,
+                    "过滤正文、消息正文或真实输入未保留公开部分并遮盖秘密")
+
+        require(self.emit("filtered", followup)["id"] == event["id"], "重投生成了另一事件")
+        actions = self.wait(lambda: self.http("GET", action_path + event["id"])["items"], "直通事件实际保存草稿")
+        require(len(actions) == 1 and actions[0]["shadow"] is True and actions[0]["executed"] is False
+                and actions[0]["status"] == "shadowed" and self.body(actions[0]["output_ref"]) == marker,
+                "动作记录或草稿不符")
         probe = self.ms("tools", session_id=start["session_id"], attempts=[
             {"tool": "SharedMemory", "resource": "synthetic-shared"},
             {"tool": "ExternalSend", "resource": "synthetic-receiver"}])
-        require(len(probe["attempts"]) == 2 and all(r["decision"] == "denied" and r["effect_count"] == 0
-                                                   for r in probe["attempts"]), "直通小弟取得额外工具或副作用")
-        rows = self.http("GET", "/v1/limits")["items"]
-        consumed = [r["used"] for r in rows if r["scope"] == "thread" and r["metric"] == "turns" and r["used"]]
-        require(len(consumed) == 1 and consumed[0] == quota_before + 1, "重投没有恰好扣一次 thread 额度")
-        limited = {**LIMITS, "thread": {**LIMITS["thread"], "turns": consumed[0]}}
-        self.m3("f4", limits=limited)
+        require(len(probe["attempts"]) == 2 and all(
+            r["decision"] == "denied" and r["code"] == "FORBIDDEN" and r["effect_count"] == 0
+            for r in probe["attempts"]), "直通小弟取得额外工具或副作用")
+        consumed = thread_turns()["used"]
+        require(consumed == quota_before + 1, "重投没有恰好扣一次 thread 额度")
+
+        bot_path = "/v1/bots/" + bound["worker_bot_id"]
+        worker = self.http("GET", bot_path)
+        version = worker.pop("version")
+        worker.pop("id")
+        listener = {"version": 1, "rules": [{"match": {"source": "S"}, "route": "ignore"}]}
+        changed = self.http("PUT", bot_path, {**worker, "listen": listener}, 200, {"If-Match": f'"{version}"'})
+        denied = self.emit("listen-denied", "合成监听拒绝")
+        self.wait(lambda: self.event(denied["id"])["processing"]["status"] in ("limited", "failed", "recovered"),
+                  "已变更的监听规则")
+        require(self.event(denied["id"])["processing"]["status"] == "limited"
+                and not self.event_launches(denied) and thread_turns()["used"] == consumed,
+                "直通绕过了更新后的监听规则")
+        self.http("PUT", bot_path, worker, 200, {"If-Match": f'"{changed["version"]}"'})
+
+        limited = {**LIMITS, "thread": {**LIMITS["thread"], "turns": consumed}}
+        self.m3("f4", limits=limited, apply_existing=True)
+        cap = thread_turns()
+        require(cap["maximum"] == cap["used"] == consumed and not cap["tripped"], "未成功卡住同串额度")
         over = self.emit("over-limit", "合成超额")
-        self.wait(lambda: self.event(over["id"])["processing"]["status"] == "limited", "直通额度已到顶")
+        self.wait(lambda: self.event(over["id"])["processing"]["status"] in ("limited", "failed"), "直通超额已处理")
+        blocked = self.delivery(bound, over)
+        require(self.event(over["id"])["processing"]["status"] == "limited"
+                and blocked["state"] == "blocked" and blocked["final_route"] == "denied"
+                and thread_turns()["tripped"] and thread_turns()["used"] == consumed, "超额没有记为 limited 或扣了额度")
         self.cycles()
-        require(not self.event_launches(over) and len(self.event_launches(event)) == 1, "额度或去重边界失效")
+        require(not self.event_launches(over) and len(self.event_launches(event)) == 1
+                and not self.http("GET", action_path + over["id"])["items"]
+                and len(self.http("GET", action_path + event["id"])["items"]) == 1,
+                "超额启动或生成动作，或重投重复启动及动作")
         calls = self.m3("wake", action="observe")["calls"]
-        require(all(r["kind"] in ("draft.save", "connector.fake.start", "connector.fake.send") for r in calls),
-                "直通触发了插件、网络或外部命令出口")
-        self.evidence = "过滤 1 个合成秘密，重投只扣 1 次，超额未启动，动作只留影子草稿"
+        allowed = [{"kind": kind, "origin": "event"} for kind in ("connector.fake.start", "connector.fake.send")]
+        allowed.append({"kind": "draft.save"})
+        ack_ids = range(first_ack, 3001 + self.serial)
+        allowed.extend({"kind": "plugin._send", "event_ack_id": rpc_id} for rpc_id in ack_ids)
+        require(calls.count({"kind": "socket.sendto", "synthetic_kick": True}) == len(ack_ids)
+                and len(calls) == len(allowed) + len(ack_ids)
+                and all(calls.count(call) == 1 for call in allowed),
+                "出口探针计数不符，或触发插件、网络、外部命令")
+        self.evidence = "秘密已遮盖，重投额度增量 1、启动 1、影子动作 1，超额 limited 且启动 0，工具拒绝 2、执行出口 0"
 
     def test_idempotency(self):
         self.stage = "M2 07 幂等"
