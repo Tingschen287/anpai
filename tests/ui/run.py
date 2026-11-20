@@ -12,7 +12,7 @@ from evidence import app_log_summary, safe_bind
 from fixture import MARKER, RESUMED_MARKER, SECOND_MARKER
 from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper, screen_lock_status
 from milestones import MISSING_STAFF, MISSING_WORK, m2_staff, m2_work
-from runtime import RESULTS, Suite, UI, require, wait_for
+from runtime import RESULTS, Suite, Turn, UI, require, wait_for
 
 
 def scenarios(ui, bot):
@@ -50,11 +50,27 @@ def scenarios(ui, bot):
         context = 'UI签名问题：先做 A 还是 B'
         decision = wait_for(lambda: ui.decision(context), '主管发起决定')
         require(sum(d['context'] == context for d in service.get('/v1/decisions')['items']) == 1, '决定应只创建一次')
+        # 主管问完就结束本轮：不阻塞等待，界面能看到本轮工具回执。
+        wait_for(lambda: ui.turn_state(turn) == 'succeeded', '提问轮先结束')
+        ui.tool_receipt(turn, cursor, 'UI提问已发出，按新规则结束本轮')
+        require(ui.decision(context)['state'] == 'open', '提问后决定应仍为 open')
         ui.answer(decision, 1)
         answered = ui.decision(context)
         require(answered['answer'] == 'B' and answered.get('answered_via') == 'mac_signed' and answered.get('answered_by'), '保存 B 与签名来源')
-        ui.tool_receipt(turn, cursor, 'UI主管收到：B')
-        return 'fake 经 anpai ask/wait；B 经签名确认后由 wait 收到。'
+
+        def delivery():
+            for row in ui.messages(turn.session_id):
+                if row.get('turn_id') and row['turn_id'] != turn.id:
+                    text = ui.content(row['message']['body_ref'])
+                    if '待收答复' in text and '签答：B' in text:
+                        return Turn(bot['id'], turn.session_id, row['turn_id'])
+
+        delivered = wait_for(delivery, '答复作为新消息送达原对话')
+        cursor = service.get('/v1/snapshot')
+        wait_for(lambda: ui.turn_state(delivered) == 'succeeded', '回送轮结束')
+        ui.tool_receipt(delivered, cursor, 'UI主管收到：B')
+        ui.wait_text('待收答复', label='界面显示回送消息')
+        return '主管发问后本轮即结束；B 经签名确认后作为新消息在下一轮送达。'
 
     def interrupt():
         ui.ready(bot)
