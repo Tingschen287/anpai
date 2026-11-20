@@ -62,17 +62,294 @@ class MSFixtureTests(SafeCLI, Base):
         return result
 
     def test_missing_product_entries_never_fake_success(self):
-        for boundary, scope in (('inbox_before_start', {'source_id': 'synthetic'}),
-                                ('inbox_input_started', {'source_id': 'synthetic'}),
-                                ('handoff_inbox_committed', {'run_id': 'synthetic'})):
-            with self.subTest(boundary=boundary):
-                self.denied('fault', action='arm', boundary=boundary, **scope)
         self.assertEqual(self.ms('fault', action='status')['hits'], {})
-        for command in ('decision_clock', 'supervisor_capability', 'tools', 'outcome', 'lease_provenance'):
+        for command in ('supervisor_capability', 'tools', 'lease_provenance'):
             with self.subTest(command=command):
                 self.denied(command)
-        self.denied('proof', use='issue_inbox_resume')
         self.denied('proof', use='issue_run_resolution')
+
+    def ask(self, session, lease, marker):
+        turn = self.send(session, lease, 'MS_HOLD')
+        self.until(lambda: session['cli_session_id'] in self.service.started())
+        self.service.control(op='fault', scenario='inject', session_id=session['id'], steps=[
+            {'run': ['anpai', 'ask', '--context', marker, '--option', 'a', '--option', 'b', '--recommend', 'a']},
+            {'result': 'success'}, {'exit': 0}])
+        self.assertEqual(self.settle(session, turn), 'succeeded')
+        decisions = self.req('GET', '/v1/decisions')['items']
+        found = [item for item in decisions if item['context'] == marker]
+        self.assertEqual(len(found), 1)
+        return found[0]
+
+    def answer(self, decision):
+        signed = self.ms('proof', use='issue', decision_id=decision['id'], answer='b')['proof']
+        return self.req('POST', '/v1/decisions/' + decision['id'] + '/answer',
+                        {'answer': 'b', 'proof': signed}, 201)
+
+    def item(self, bot_id, source_id):
+        items = self.req('GET', '/v1/inbox/' + bot_id + '/items')['items']
+        return next((item for item in items if item['source_id'] == source_id), None)
+
+    def held_boundary(self, boundary, source):
+        self.ms('fault', action='arm', boundary=boundary, source_id=source)
+
+    def until_boundary(self, boundary):
+        self.until(lambda: self.ms('fault', action='status')['hits'].get(boundary))
+
+    def background_run(self):
+        owner, worker = self.make_bot('supervisor'), self.make_bot('worker')
+        supervisor, target = self.open_session(owner), self.open_session(worker)
+        lease = self.req('POST', '/v1/sessions/' + supervisor['id'] + '/lease/acquire', {'holder': 'window'}, 201)
+        supervisor_turn = self.send(supervisor, lease, 'MS_HOLD')
+        self.until(lambda: supervisor['cli_session_id'] in self.service.started())
+        identity = self.until(lambda: (path if (path := self.service.state /
+            ('identity-' + supervisor['cli_session_id'] + '.json')).exists() else None))
+        token = json.loads(identity.read_text())['anpai_session']
+        headers = {'X-Anpai-Session': token}
+        task = self.req('POST', '/v1/tasks', {'title': 'MS_HOLD worker', 'owner_bot': owner['id'], 'change': True},
+                        201, headers)
+        spec = worker['executors'][0]
+        run = self.req('POST', '/v1/runs', {'task_id': task['id'], 'executor': worker['id'],
+            'model': spec['model'], 'effort': spec['effort'], 'session_id': target['id'],
+            'bot_version': worker['version'], 'task_revision': task['revision']}, 201, headers)
+        self.until(lambda: target['cli_session_id'] in self.service.started())
+        self.service.control(op='fault', scenario='inject', session_id=supervisor['id'],
+                             steps=[{'result': 'success'}, {'exit': 0}])
+        self.assertEqual(self.settle(supervisor, supervisor_turn), 'succeeded')
+        return owner, supervisor, target, run
+
+    def test_before_start_fault_is_scoped_to_the_real_decision(self):
+        first, first_lease = self.session()
+        second, second_lease = self.session()
+        q1 = self.ask(first, first_lease, 'scope-one')
+        q2 = self.ask(second, second_lease, 'scope-two')
+        boundary = 'inbox_before_start'
+        self.held_boundary(boundary, q2['id'])
+        self.answer(q1)
+        self.until(lambda: (item if (item := self.item(first['bot_id'], q1['id']))
+                            and item['state'] == 'delivered' else None))
+        self.assertEqual(self.ms('fault', action='status')['hits'], {})
+        self.answer(q2)
+        self.until_boundary(boundary)
+        waiting = self.item(second['bot_id'], q2['id'])
+        self.assertIsNotNone(waiting)
+        self.assertIsNone(waiting['receipt_id'])
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(second['bot_id'], q2['id']))
+                            and item['state'] == 'delivered' else None))
+
+    def test_input_started_fault_uses_the_real_source(self):
+        first, first_lease = self.session()
+        second, second_lease = self.session()
+        q1 = self.ask(first, first_lease, 'input-other')
+        q2 = self.ask(second, second_lease, 'input-target')
+        boundary = 'inbox_input_started'
+        self.held_boundary(boundary, q2['id'])
+        self.answer(q1)
+        self.until(lambda: (item if (item := self.item(first['bot_id'], q1['id']))
+                            and item['state'] == 'delivered' else None))
+        self.assertEqual(self.ms('fault', action='status')['hits'], {})
+        self.answer(q2)
+        self.until_boundary(boundary)
+        self.assertEqual(self.service.started().count(second['cli_session_id']), 2)
+        self.assertIsNone(self.item(second['bot_id'], q2['id'])['receipt_id'])
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(second['bot_id'], q2['id']))
+                            and item['state'] == 'delivered' else None))
+
+    def test_handoff_boundary_allows_http_ledger_reads(self):
+        owner1, supervisor1, worker1, run1 = self.background_run()
+        owner2, supervisor2, worker2, run2 = self.background_run()
+        boundary = 'handoff_inbox_committed'
+        self.ms('fault', action='arm', boundary=boundary, run_id=run2['id'])
+        self.service.control(op='fault', scenario='inject', session_id=worker1['id'], steps=[
+            {'text': 'unrelated handoff\n'}, {'result': 'success'}, {'exit': 0}])
+        self.until(lambda: self.req('GET', '/v1/runs/' + run1['id'])['status'] == 'done')
+        self.until(lambda: any(item['state'] == 'delivered' for item in
+                               self.req('GET', '/v1/inbox/' + owner1['id'] + '/items')['items']))
+        self.assertEqual(self.ms('fault', action='status')['hits'], {})
+        self.service.control(op='fault', scenario='inject', session_id=worker2['id'], steps=[
+            {'text': 'target handoff\n'}, {'result': 'success'}, {'exit': 0}])
+        self.until_boundary(boundary)
+        page = self.req('GET', '/v1/inbox/' + owner2['id'] + '/items')
+        pending = [item for item in page['items'] if item['source_kind'] == 'handoff']
+        self.assertEqual(len(pending), 1)
+        self.assertIsNone(pending[0]['receipt_id'])
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(owner2['id'], pending[0]['source_id']))
+                            and item['state'] == 'delivered' else None))
+
+    def assert_unrelated_dispatch_completes(self):
+        self.assertFalse(self.service.control(op='status')['paused'])
+        owner, supervisor, worker, run = self.background_run()
+        self.assertTrue(self.ms('result_input', session_id=worker['id'], payload={})['accepted'])
+        self.until(lambda: self.req('GET', '/v1/runs/' + run['id'])['status'] == 'done')
+        outcome = self.until(lambda: self.ms('outcome', run_id=run['id'])['item'])
+        self.assertEqual(outcome['kind'], 'silent')
+
+    def test_before_start_gate_does_not_block_unrelated_dispatch(self):
+        session, lease = self.session()
+        decision = self.ask(session, lease, 'concurrent-before')
+        self.held_boundary('inbox_before_start', decision['id'])
+        self.answer(decision)
+        self.until_boundary('inbox_before_start')
+        self.assert_unrelated_dispatch_completes()
+        self.assertIsNone(self.item(session['bot_id'], decision['id'])['receipt_id'])
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(session['bot_id'], decision['id']))
+                            and item['state'] == 'delivered' else None))
+
+    def test_input_started_gate_does_not_block_unrelated_dispatch(self):
+        session, lease = self.session()
+        decision = self.ask(session, lease, 'concurrent-input')
+        self.held_boundary('inbox_input_started', decision['id'])
+        self.answer(decision)
+        self.until_boundary('inbox_input_started')
+        self.assert_unrelated_dispatch_completes()
+        self.assertIsNone(self.item(session['bot_id'], decision['id'])['receipt_id'])
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(session['bot_id'], decision['id']))
+                            and item['state'] == 'delivered' else None))
+
+    def test_handoff_gate_does_not_block_unrelated_dispatch(self):
+        owner, supervisor, worker, run = self.background_run()
+        boundary = 'handoff_inbox_committed'
+        self.ms('fault', action='arm', boundary=boundary, run_id=run['id'])
+        self.service.control(op='fault', scenario='inject', session_id=worker['id'], steps=[
+            {'text': 'target handoff\n'}, {'result': 'success'}, {'exit': 0}])
+        self.until_boundary(boundary)
+        self.assert_unrelated_dispatch_completes()
+        pending = self.req('GET', '/v1/inbox/' + owner['id'] + '/items')['items']
+        self.assertEqual(len(pending), 1)
+        self.assertIsNone(pending[0]['receipt_id'])
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(owner['id'], pending[0]['source_id']))
+                            and item['state'] == 'delivered' else None))
+
+    def test_same_handoff_source_does_not_block_other_recipient(self):
+        owner, supervisor, worker, run = self.background_run()
+        boundary = 'handoff_inbox_committed'
+        self.ms('fault', action='arm', boundary=boundary, run_id=run['id'])
+        self.service.control(op='fault', scenario='inject', session_id=worker['id'], steps=[
+            {'text': 'shared source\n'}, {'result': 'success'}, {'exit': 0}])
+        self.until_boundary(boundary)
+        first = self.req('GET', '/v1/inbox/' + owner['id'] + '/items')['items'][0]
+        self.assertIsNone(first['receipt_id'])
+        other = self.make_bot('supervisor')
+        self.open_session(other)
+        history = self.req('GET', '/v1/sessions/' + worker['id'] + '/messages')['items']
+        original = next(item['message'] for item in history if item['message']['mid'] == first['source_id'])
+        identity = self.until(lambda: (path if (path := self.service.state /
+            ('identity-' + worker['cli_session_id'] + '.json')).exists() else None))
+        headers = {'X-Anpai-Session': json.loads(identity.read_text())['anpai_session']}
+        self.req('POST', '/v1/messages/' + first['source_id'] + '/forward', {
+            'mid': uuid.uuid4().hex, 'thread': run['task_id'], 'to': other['id'],
+            'kind': 'handoff', 'body_ref': original['body_ref']}, 201, headers)
+        second = self.until(lambda: (item if (item := self.item(other['id'], first['source_id']))
+                                    and item['state'] == 'delivered' else None))
+        self.assertNotEqual(first['id'], second['id'])
+        self.assertIsNone(self.item(owner['id'], first['source_id'])['receipt_id'])
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(owner['id'], first['source_id']))
+                            and item['state'] == 'delivered' else None))
+
+    def test_rearming_does_not_recapture_previously_released_worker(self):
+        first, first_lease = self.session()
+        second, second_lease = self.session()
+        q1 = self.ask(first, first_lease, 'first-gate')
+        q2 = self.ask(second, second_lease, 'second-gate')
+        boundary = 'inbox_before_start'
+        self.held_boundary(boundary, q1['id'])
+        self.answer(q1)
+        self.until_boundary(boundary)
+        self.ms('fault', action='clear')
+        self.held_boundary(boundary, q2['id'])
+        self.until(lambda: (item if (item := self.item(first['bot_id'], q1['id']))
+                            and item['state'] == 'delivered' else None))
+        self.assertEqual(self.ms('fault', action='status')['hits'], {})
+        self.answer(q2)
+        self.until_boundary(boundary)
+        self.ms('fault', action='clear')
+        self.until(lambda: (item if (item := self.item(second['bot_id'], q2['id']))
+                            and item['state'] == 'delivered' else None))
+
+    def test_real_inbox_resume_proof_is_consumed(self):
+        session, lease = self.session()
+        decision = self.ask(session, lease, 'proof-recovery')
+        self.held_boundary('inbox_before_start', decision['id'])
+        self.answer(decision)
+        self.until_boundary('inbox_before_start')
+        self.service.proc.kill()
+        self.service.proc.wait(timeout=10)
+        self.service.stop()
+        self.service = Service(self.service.root, CONFIG)
+        self.addCleanup(self.service.stop)
+        page = self.req('GET', '/v1/inbox/' + session['bot_id'] + '/items')
+        recovery = page['recovery']
+        self.assertEqual(recovery['state'], 'pending')
+        route = '/v1/inbox/' + session['bot_id'] + '/resume'
+        body = {'recovery_id': recovery['id'], 'confirm': True}
+        self.req('POST', route, {**body, 'proof': '0' * 64}, 403)
+        proof = self.ms('proof', use='issue_inbox_resume', bot_id=session['bot_id'],
+                        recovery_id=recovery['id'], service_generation=recovery['service_generation'])['proof']
+        confirmed = self.req('POST', route, {**body, 'proof': proof})
+        self.assertEqual(confirmed['state'], 'confirmed')
+        status, _ = self.service.http('POST', route, {**body, 'proof': proof})
+        self.assertIn(status, (403, 409))
+
+    def test_result_inputs_use_real_settlement_and_outcome(self):
+        for payload, expected in (({}, 'silent'),
+                                  ({'question': 'synthetic question', 'options': ['a', 'b']}, 'needs_decision'),
+                                  ({'result': 'synthetic', 'usage': {'basis': 'cumulative',
+                                    'input_tokens': 100, 'output_tokens': 40, 'cached_input_tokens': 20}}, 'result')):
+            with self.subTest(kind=expected):
+                owner, supervisor, worker, run = self.background_run()
+                self.assertIsNone(self.ms('outcome', run_id=run['id'])['item'])
+                self.assertTrue(self.ms('result_input', session_id=worker['id'], payload=payload)['accepted'])
+                self.until(lambda: self.req('GET', '/v1/runs/' + run['id'])['status'] == 'done')
+                item = self.until(lambda: self.ms('outcome', run_id=run['id'])['item'])
+                self.assertEqual(item['kind'], expected)
+                if expected == 'needs_decision':
+                    decisions = self.req('GET', '/v1/decisions')['items']
+                    self.assertTrue(any(d['id'] == item['decision_id'] and d['state'] == 'open' for d in decisions))
+                elif expected == 'result':
+                    self.assertTrue(item['handoff_mid'])
+                else:
+                    self.assertIsNone(item['handoff_mid'])
+                    self.assertEqual(self.req('GET', '/v1/inbox/' + owner['id'] + '/items')['items'], [])
+
+    def test_decision_clock_is_scoped_and_drives_real_expiry_without_rewriting_history(self):
+        body = {'context': 'clock target', 'options': ['a', 'b'], 'recommend': 'a'}
+        first = self.req('POST', '/v1/decisions', body, 201)
+        other = self.req('POST', '/v1/decisions', {**body, 'context': 'clock other'}, 201)
+
+        def origins():
+            uri = (self.service.data / 'ledger.sqlite3').as_uri() + '?mode=ro'
+            with sqlite3.connect(uri, uri=True) as db:
+                return dict(db.execute("SELECT key,created_at FROM idempotency WHERE "
+                                       "principal='@anpai-decisions' AND method='INTERNAL' "
+                                       "AND path='/decisions/origin' AND key IN (?,?)",
+                                       (first['id'], other['id'])))
+
+        before = origins()
+        self.assertEqual(set(before), {first['id'], other['id']})
+        aged = self.ms('decision_clock', decision_id=first['id'], advance_seconds=301)
+        self.assertGreater(aged['age_seconds'], 300)
+        self.assertEqual(aged['state'], 'open')
+        untouched = self.ms('decision_clock', decision_id=other['id'], advance_seconds=0)
+        self.assertLess(untouched['age_seconds'], 30)
+        self.assertEqual(origins(), before)
+        expired = self.ms('decision_clock', decision_id=first['id'], advance_seconds=7 * 86400)
+        self.assertEqual(expired['state'], 'expired')
+        decisions = {item['id']: item for item in self.req('GET', '/v1/decisions')['items']}
+        self.assertEqual(decisions[first['id']]['state'], 'expired')
+        self.assertEqual(decisions[other['id']]['state'], 'open')
+        self.assertEqual(origins(), before)
+        for fields in ({'decision_id': 'missing', 'advance_seconds': 1},
+                       {'decision_id': other['id'], 'advance_seconds': -1},
+                       {'decision_id': other['id'], 'advance_seconds': True}):
+            with self.subTest(fields=fields):
+                result = call(self.service.state / 'control.sock', {'op': 'ms', 'cmd': 'decision_clock', **fields})
+                self.assertFalse(result['ok'])
 
     def test_proof_uses_real_authority_and_http_consumption(self):
         decision = self.req('POST', '/v1/decisions', {'context': 'fixture', 'options': ['a', 'b'],
@@ -107,8 +384,10 @@ class MSFixtureTests(SafeCLI, Base):
                                    and items[0]['ended_seq'] else None))[0]
         self.assertGreater(done['ended_seq'], done['started_seq'])
         audit = [json.loads(line) for line in (self.service.state / 'audit.jsonl').read_text().splitlines()]
+        self.assertTrue(all('native_id' in event for event in audit))
         self.assertEqual(audit[done['started_seq'] - 1]['event'], 'start')
         self.assertEqual(audit[done['ended_seq'] - 1]['event'], 'ms_stopped')
+        self.assertEqual(audit[done['ended_seq'] - 1]['native_id'], session['cli_session_id'])
         taken = [event for event in audit if event.get('event') == 'inject']
         self.assertEqual(len(taken), 1)
         self.assertEqual(len(taken[0]['inject_id']), 32)
@@ -317,6 +596,65 @@ class MSProjectionTests(SafeCLI, unittest.TestCase):
         self.assertEqual(len({item['started_seq'] for item in actual}), 3)
         self.assertTrue(all(item['ended_seq'] is None for item in actual))
 
+    def test_handoff_gate_requires_committed_matching_item(self):
+        import threading
+        from types import SimpleNamespace
+        from core.testing.msfix import MS
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        db = sqlite3.connect(':memory:')
+        self.addCleanup(db.close)
+        db.row_factory = sqlite3.Row
+        db.executescript('CREATE TABLE runs(id TEXT, task_id TEXT, executor TEXT);'
+                         'CREATE TABLE messages(mid TEXT, thread TEXT, "from" TEXT, "to" TEXT);'
+                         'CREATE TABLE inbox_items(id TEXT, source_kind TEXT, source_id TEXT, recipient_bot_id TEXT);')
+        store = SimpleNamespace(_conn=db, _lock=threading.RLock())
+        ledger = SimpleNamespace(handoff=lambda *a: True, find=lambda *a: None)
+        inbox = SimpleNamespace(_launch=lambda *a: None, receipt=lambda *a: None, ledger=ledger)
+        backend = SimpleNamespace(store=store, inbox=inbox, connectors={})
+        probe = SimpleNamespace(armed=None, reached=lambda name: None)
+        mode = SimpleNamespace(state=Path(tmp.name), backend=backend, probe=probe,
+                               config={'ms_fake_external_only': False})
+        observer = MS(mode)
+        observer.bind()
+        observer.fault({'action': 'arm', 'boundary': 'handoff_inbox_committed', 'run_id': 'r'})
+        scope = {'run_id': 'r', 'handoff_mid': 'm', 'item_id': 'i', 'recipient': 'b'}
+        def insert():
+            db.execute('INSERT INTO runs VALUES(?,?,?)', ('r', 't', 'w'))
+            db.execute('INSERT INTO messages VALUES(?,?,?,?)', ('m', 't', 'w', 'b'))
+            db.execute('INSERT INTO inbox_items VALUES(?,?,?,?)', ('i', 'handoff', 'm', 'b'))
+        insert()
+        self.assertTrue(db.in_transaction)
+        observer.local.handoff_scope = scope
+        with store._lock:
+            probe.reached('handoff_inbox_committed')
+        self.assertEqual(observer.fault({'action': 'status'})['hits'], {})
+        db.rollback()
+        insert()
+        db.commit()
+        observer.local.handoff_scope = scope
+        with store._lock:
+            probe.reached('handoff_inbox_committed')
+        self.assertEqual(observer.fault({'action': 'status'})['hits'], {'handoff_inbox_committed': 1})
+        self.assertEqual(observer.handoff_gate_item_id, 'i')
+        observer.fault({'action': 'clear'})
+
+    def test_test_mode_close_releases_gate(self):
+        import threading
+        from types import SimpleNamespace
+        from core.testing import TestMode
+        gate = threading.Event()
+        waiter_finished = threading.Event()
+        thread = threading.Thread(target=lambda: (gate.wait(), waiter_finished.set()), daemon=True)
+        thread.start()
+        mode = TestMode.__new__(TestMode)
+        mode.ms = SimpleNamespace(release=gate)
+        mode.server = None
+        mode.close()
+        self.assertTrue(waiter_finished.wait(2))
+        thread.join(timeout=2)
+        self.assertFalse(thread.is_alive())
+
     def test_missing_process_never_counts_as_run_fault_hit(self):
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -330,6 +668,27 @@ class MSProjectionTests(SafeCLI, unittest.TestCase):
             observer.run_fault({'mode': 'startup_identity_unavailable'})
             self.assertEqual(service.record_process(SimpleNamespace(), 'synthetic-run', None), 'delegated')
             self.assertEqual(observer.run_fault({'action': 'hits'})['run_ids'], [])
+
+
+class MSOptOutTests(SafeCLI, Base):
+    def test_non_ms_test_mode_keeps_existing_audit_and_rejects_ms(self):
+        self.isolate_cli()
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        config = {key: value for key, value in CONFIG.items() if key != 'ms'}
+        self.service = Service(tmp.name, config)
+        self.addCleanup(self.service.stop)
+        session, lease = self.session()
+        receipt = self.send(session, lease, 'ordinary synthetic turn')
+        self.assertEqual(self.settle(session, receipt), 'succeeded')
+        audit = [json.loads(line) for line in (self.service.state / 'audit.jsonl').read_text().splitlines()]
+        self.assertTrue(audit)
+        self.assertTrue(all('native_id' in item for item in audit))
+        self.assertFalse(any(item['event'].startswith('ms_') for item in audit))
+        self.assertFalse(list(self.service.state.glob('ms-launch-*.json')))
+        response = call(self.service.state / 'control.sock', {'op': 'ms', 'cmd': 'launches'})
+        self.assertFalse(response['ok'])
+        self.assertIn('requires explicit', response['error'])
 
 
 class MSProductionIsolationTests(SafeCLI, Base):

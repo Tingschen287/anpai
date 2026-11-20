@@ -283,8 +283,11 @@ class TestMode:
             if getattr(connector, '_anpai_test_wrapped', False):
                 continue
             original = connector.send
-            connector.send = lambda turn, text, original=original, connector=connector: self.ms.observe(
-                connector, original, turn, text)
+            if self.config['ms_fake_external_only']:
+                connector.send = lambda turn, text, original=original, connector=connector: self.ms.observe(
+                    connector, original, turn, text)
+            else:
+                connector.send = lambda turn, text, original=original: self._before_send(original, turn, text)
             connector._anpai_test_wrapped = True
         for scenario in self.config['faults']:
             self.fault({'scenario': scenario})
@@ -300,7 +303,8 @@ class TestMode:
         if not self.m3.saved:
             self.m3.bind()
             self.backend.m3.set_probe(self.probe)
-        self.ms.bind()
+        if self.config['ms_fake_external_only']:
+            self.ms.bind()
         return self
 
     def start(self):
@@ -327,6 +331,8 @@ class TestMode:
         if op == 'm3':
             return self.m3.handle(request)
         if op == 'ms':
+            if not self.config['ms_fake_external_only']:
+                raise ValueError('MS fixture requires explicit ms.fake_external_only=true')
             return self.ms.handle(request)
         raise ValueError(f'unknown op {op!r}')
 

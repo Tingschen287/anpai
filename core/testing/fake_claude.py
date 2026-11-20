@@ -55,7 +55,7 @@ class Fake:
             self.finish(141)
 
     def finish(self, code):
-        if not self.ms_child_attempted:
+        if os.environ.get('ANPAI_MS_OBSERVATION_ID') and not self.ms_child_attempted:
             try:
                 self.audit('ms_no_child_process_attempt')
             except OSError:
@@ -166,7 +166,8 @@ def main(argv):
                 fake.audit('ms_child_process_attempt')
             except OSError:
                 pass  # do not suppress a real child on an observation failure
-    sys.addaudithook(observe_child)
+    if os.environ.get('ANPAI_MS_OBSERVATION_ID'):
+        sys.addaudithook(observe_child)
     signal.signal(signal.SIGINT, lambda *_: setattr(fake, 'interrupted', True))
     text = json.loads(sys.stdin.buffer.readline())['message']['content']
     config = json.loads((state / 'fake.json').read_text(encoding='utf-8'))

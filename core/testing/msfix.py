@@ -3,6 +3,7 @@
 Unsupported product hooks fail closed. No public route or production behavior is added.
 """
 import ast
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -34,6 +35,10 @@ class MS:
         self.release = threading.Event()
         self.release.set()
         self.bound = False
+        self.scoped_boundaries = set()
+        self.handoff_gate_mid = None
+        self.handoff_gate_item_id = None
+        self.decision_offsets = {}
         self.candidate = None
         self.candidate_hits = []
         self.run_fault_armed = False
@@ -46,8 +51,9 @@ class MS:
         except OSError:
             pass
 
-    def marker(self, event, turn_id, observation_id, pid=None):
-        record = {'event': event, 'turn_id': turn_id, 'observation_id': observation_id, 'pid': pid}
+    def marker(self, event, turn_id, observation_id, pid=None, native_id=None):
+        record = {'event': event, 'turn_id': turn_id, 'observation_id': observation_id,
+                  'pid': pid, 'native_id': native_id}
         with self.lock:
             try:
                 if self.fail_observation_write:
@@ -92,17 +98,95 @@ class MS:
         previous = self.tm.probe.reached
 
         def reached(name, *args, **scope):
-            previous(name, *args)
+            actual = (getattr(self.local, 'handoff_scope', None) if name == 'handoff_inbox_committed'
+                      else getattr(self.local, 'boundary_scope', None)) or {}
+            actual = {**actual, **scope}
+            gate = None
+            if name == 'handoff_inbox_committed':
+                # Hold store -> MS in that order through verification and gate
+                # publication. A joined outer transaction has not committed and
+                # must not be counted as the durable boundary.
+                store = self.tm.backend.store
+                with store._lock:
+                    committed = not store._conn.in_transaction
+                    found = []
+                    if committed and all(actual.get(k) for k in ('run_id', 'handoff_mid', 'item_id', 'recipient')):
+                        try:
+                            found = rows(store, 'SELECT i.id FROM inbox_items i JOIN messages m ON m.mid=i.source_id '
+                                'JOIN runs r ON r.id=? WHERE i.id=? AND i.source_kind=? AND i.source_id=? '
+                                'AND i.recipient_bot_id=? AND m.thread=r.task_id AND m."from"=r.executor '
+                                'AND m."to"=i.recipient_bot_id', actual['run_id'], actual['item_id'],
+                                'handoff', actual['handoff_mid'], actual['recipient'])
+                        except Exception:
+                            found = []
+                    with self.lock:
+                        armed = self.armed
+                        matched = bool(armed and name == armed['boundary'] and len(found) == 1 and
+                                       all(actual.get(k) == v for k, v in armed['scope'].items()))
+                        previous(name, *args)
+                        if matched:
+                            self.handoff_gate_mid = actual['handoff_mid']
+                            self.handoff_gate_item_id = actual['item_id']
+                            self.hits[name] = self.hits.get(name, 0) + 1
+                self.local.handoff_scope = None
+                return
             with self.lock:
                 armed = self.armed
                 matched = bool(armed and name == armed['boundary'] and
-                               all(scope.get(k) == v for k, v in armed['scope'].items()))
+                               all(actual.get(k) == v for k, v in armed['scope'].items()))
+                previous(name, *args)
                 if matched:
                     self.hits[name] = self.hits.get(name, 0) + 1
-                    self.release.clear()
-            if matched:
-                self.release.wait()
+                    gate = self.release
+            # These hooks run outside the store lock. The handoff hook above
+            # only publishes the gate; its later _launch waits outside the lock.
+            if gate is not None:
+                gate.wait()
         self.tm.probe.reached = reached
+
+        inbox = getattr(self.tm.backend, 'inbox', None)
+        ledger = getattr(inbox, 'ledger', None)
+        if inbox is not None and ledger is not None:
+            launch, receipt, handoff = inbox._launch, inbox.receipt, ledger.handoff
+            def scoped_launch(item, intent):
+                prior = getattr(self.local, 'boundary_scope', None)
+                self.local.boundary_scope = {'source_id': item.get('source_id')}
+                try:
+                    with self.lock:
+                        gate = (self.release if item.get('source_kind') == 'handoff'
+                                and item.get('source_id') == self.handoff_gate_mid
+                                and item.get('id') == self.handoff_gate_item_id else None)
+                    if gate is not None:
+                        gate.wait()  # _launch starts on a dedicated worker outside the store lock
+                    return launch(item, intent)
+                finally:
+                    self.local.boundary_scope = prior
+            def scoped_receipt(turn):
+                prior = getattr(self.local, 'boundary_scope', None)
+                try:
+                    match = rows(self.tm.backend.store, 'SELECT source_id FROM inbox_items WHERE id=?',
+                                 turn.inbox_item_id)
+                    self.local.boundary_scope = {'source_id': match[0]['source_id']} if len(match) == 1 else {}
+                except Exception:
+                    self.local.boundary_scope = {}
+                try:
+                    return receipt(turn)
+                finally:
+                    self.local.boundary_scope = prior
+            def scoped_handoff(run_id, message, state):
+                self.local.handoff_scope = None
+                result = handoff(run_id, message, state)
+                if result:
+                    try:
+                        item = ledger.find(message.get('to'), 'handoff', message.get('mid'))
+                    except Exception:
+                        item = None
+                    if item:
+                        self.local.handoff_scope = {'run_id': run_id, 'handoff_mid': message.get('mid'),
+                                                    'item_id': item['id'], 'recipient': item['recipient_bot_id']}
+                return result
+            inbox._launch, inbox.receipt, ledger.handoff = scoped_launch, scoped_receipt, scoped_handoff
+            self.scoped_boundaries = set(BOUNDARIES)
         connector = self.tm.backend.connectors.get('fake')
         if connector is not None:
             fixture = self
@@ -115,7 +199,8 @@ class MS:
                         super().append(value)
                         if record is not None:
                             record['_started'] = fixture.marker(
-                                'ms_event_start', record['turn_id'], record['observation_id'])
+                                'ms_event_start', record['turn_id'], record['observation_id'],
+                                native_id=record['native_id'])
             connector.external_inputs = ObservedInputs(connector.external_inputs)
         if self.tm.config.get('ms_fake_external_only'):
             # Guard the real external intake path before connector.start. Retain
@@ -139,6 +224,7 @@ class MS:
         message = getattr(turn, 'message', None) or {}
         record = {'observation_id': secrets.token_hex(16), 'session_id': turn.session['id'], 'turn_id': turn.id,
                   'event_id': getattr(turn, 'event_id', None), 'bot_id': turn.session['bot_id'],
+                  'native_id': turn.session.get('cli_session_id'),
                   'bot_version': turn.session.get('bot_version'), 'message_id': message.get('mid'),
                   'input_text': text, 'brief_sha256': self.brief_hash(connector, turn, text),
                   '_hash': hashlib.sha256(text.encode('utf-8')).hexdigest(), '_status': 'pending'}
@@ -151,7 +237,8 @@ class MS:
                 def observed_finish(*args, **kwargs):
                     result = finish(*args, **kwargs)
                     if actual_turn.closed and not record.get('_ended'):
-                        record['_ended'] = self.marker('ms_stopped', actual_turn.id, record['observation_id'])
+                        record['_ended'] = self.marker('ms_stopped', actual_turn.id, record['observation_id'],
+                                                       native_id=record['native_id'])
                     return result
                 actual_turn.finish = observed_finish
                 self.local.event_record = record
@@ -202,7 +289,8 @@ class MS:
                             if (not any(e.get('event') == 'ms_no_child_process_attempt' for e in observed)
                                     or any(e.get('event') == 'ms_child_process_attempt' for e in observed)):
                                 return
-                            self.marker('ms_stopped', actual_turn.id, record['observation_id'], process.pid)
+                            self.marker('ms_stopped', actual_turn.id, record['observation_id'], process.pid,
+                                        native_id=record['native_id'])
                             return
                         self.tm.backend.closing.wait(.01)
                 threading.Thread(target=stopped, name='ms-observe-stop', daemon=True).start()
@@ -302,6 +390,8 @@ class MS:
         if action == 'clear':
             with self.lock:
                 self.armed = None
+                self.handoff_gate_mid = None
+                self.handoff_gate_item_id = None
                 self.release.set()
             return {'armed': None, 'hits': dict(self.hits)}
         if action == 'status':
@@ -311,13 +401,67 @@ class MS:
             raise ValueError('invalid MS fault')
         boundary = request['boundary']
         scope = {k: v for k, v in request.items() if k not in ('op', 'cmd', 'action', 'boundary')}
-        calls = self.boundary_calls(boundary)
-        if not calls or not any(set(scope) <= keys for keys in calls):
+        expected = {'run_id'} if boundary == 'handoff_inbox_committed' else {'source_id'}
+        if set(scope) != expected or any(not isinstance(v, str) or not v for v in scope.values()):
+            raise ValueError('invalid MS fault scope')
+        if boundary not in self.scoped_boundaries or not self.boundary_calls(boundary):
             missing('可按范围命中的实际提交挂点 ' + boundary)
         with self.lock:
+            if self.armed is not None or self.tm.probe.armed is not None:
+                raise ValueError('another fault is armed')
+            # A fresh event keeps an immediately rearmed gate from trapping a
+            # worker released by the previous clear.
+            self.release = threading.Event()
+            self.handoff_gate_mid = None
+            self.handoff_gate_item_id = None
             self.armed = {'boundary': boundary, 'scope': scope}
             self.hits.pop(boundary, None)
         return {'armed': boundary}
+
+    def decision_clock(self, request):
+        """Advance one open decision's virtual age, without modifying its ledger."""
+        decision_id, seconds = request.get('decision_id'), request.get('advance_seconds')
+        if (not isinstance(decision_id, str) or not decision_id or type(seconds) is not int
+                or seconds < 0 or seconds > 100 * 366 * 86400):
+            raise ValueError('invalid decision clock advance')
+        from core.backend import decisions
+        backend, store = self.tm.backend, self.tm.backend.store
+        with store._lock:
+            decision = store.get_decision(decision_id)
+            if decision['state'] != 'open':
+                raise ValueError('decision clock requires an open decision')
+            origin = rows(store, "SELECT created_at FROM idempotency WHERE principal=? AND method=? "
+                          "AND path=? AND key=?", '@anpai-decisions', 'INTERNAL', '/decisions/origin', decision_id)
+            if len(origin) != 1:
+                raise ValueError('decision origin time unavailable')
+            created = datetime.fromisoformat(origin[0]['created_at'].replace('Z', '+00:00'))
+            with self.lock:
+                if not hasattr(self, '_decision_rows'):
+                    self._decision_rows = decisions.rows
+                    def virtual_rows(actual_store, sql, *args):
+                        result = self._decision_rows(actual_store, sql, *args)
+                        if actual_store is not store:
+                            return result
+                        with self.lock:
+                            offsets = dict(self.decision_offsets)
+                        for row in result:
+                            offset = offsets.get(row.get('id'), 0)
+                            if offset:
+                                timestamp = datetime.fromisoformat(row['created_at'].replace('Z', '+00:00'))
+                                row['created_at'] = (timestamp - timedelta(seconds=offset)).isoformat()
+                        return result
+                    decisions.rows = virtual_rows
+                total = self.decision_offsets.get(decision_id, 0) + seconds
+                if total > 100 * 366 * 86400:
+                    raise ValueError('decision clock advance is too large')
+                self.decision_offsets[decision_id] = total
+            # Run the actual expiry handler, using the virtual age for only this
+            # decision. The persisted origin and answer timestamps stay intact.
+            if backend.decision_ttl:
+                decisions.expire_due(backend, backend.decision_ttl)
+            current = store.get_decision(decision_id)
+            age = (datetime.now(timezone.utc) - created).total_seconds() + total
+        return {'age_seconds': age, 'state': current['state']}
 
     def proof(self, request):
         use = request.get('use')
@@ -423,8 +567,23 @@ class MS:
         result = {'result': 'success'}
         if usage is not None:
             result['usage'] = usage
-        self.tm.inject(sid, {'inject_id': injection_id, 'steps': [
-            {'text': json.dumps(payload, ensure_ascii=False) + '\n'}, result, {'exit': 0}]})
+        if not payload:
+            stimulus = []
+        elif set(payload) == {'question', 'options'}:
+            question, options = payload['question'], payload['options']
+            if (not isinstance(question, str) or not question or not isinstance(options, list) or not options
+                    or any(not isinstance(option, str) or not option for option in options)):
+                raise ValueError('invalid synthetic question')
+            command = ['anpai', 'ask', '--context', question]
+            for option in options:
+                command.extend(['--option', option])
+            command.extend(['--recommend', options[0]])
+            stimulus = [{'run': command}]
+        elif set(payload) == {'result', 'usage'} and isinstance(payload['result'], str) and usage is not None:
+            stimulus = [{'text': payload['result'] + '\n'}]
+        else:
+            raise ValueError('unsupported synthetic result')
+        self.tm.inject(sid, {'inject_id': injection_id, 'steps': [*stimulus, result, {'exit': 0}]})
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
             if consumed():
@@ -445,17 +604,24 @@ class MS:
             return self.fault(request)
         if command == 'proof':
             return self.proof(request)
+        if command == 'decision_clock':
+            return self.decision_clock(request)
         if command == 'candidate_fault':
             return self.candidate_fault(request)
         if command == 'run_fault':
             return self.run_fault(request)
         if command == 'result_input':
             return self.result_input(request)
+        if command == 'outcome':
+            run = self.tm.backend.store.get_run(request['run_id'])
+            found = rows(self.tm.backend.store, 'SELECT * FROM run_outcomes WHERE run_id=? AND cause_ref=?',
+                         run['id'], 'run.status:' + run['status'])
+            if len(found) > 1:
+                raise ValueError('ambiguous persisted run outcome')
+            return {'item': found[0] if found else None}
         missing_entries = {
-            'decision_clock': '按单个决定前进的产品时钟',
             'supervisor_capability': '主管限权能力产品闸门',
             'tools': '主管及外部会话的真实工具调用闸门',
-            'outcome': 'Run 后台结果持久投影',
             'lease_provenance': 'Run 内部租约来源持久记录',
         }
         if command in missing_entries:
