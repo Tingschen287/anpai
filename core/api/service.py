@@ -40,6 +40,8 @@ BINDING_PATHS = {
         'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
     '/v1/thread-bindings': _NO_BINDING_WRITE,
     '/v1/thread-bindings/{id}': {**_NO_BINDING_WRITE, 'get': {'operationId': 'get_thread_binding'}},
+    '/v1/thread-bindings/{id}/revoke': {'post': {'operationId': 'post_thread_binding_revoke',
+        'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
     '/v1/thread-bindings/{id}/deliveries': {**_NO_BINDING_WRITE,
         'get': {'operationId': 'get_thread_deliveries', 'parameters': _PAGE}},
 }

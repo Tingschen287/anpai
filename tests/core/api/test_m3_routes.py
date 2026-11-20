@@ -44,7 +44,8 @@ class ServiceM3(unittest.TestCase):
         self.backend.intake = Intake(self.store, self.dir)
         self.scheduled, self.synced = [], []
         self.backend.m3 = SimpleNamespace(host=Host(), schedule=self.scheduled.append,
-                                          sync_plugin=self.synced.append, work=self.backend.m3.work)
+                                          sync_plugin=self.synced.append, work=self.backend.m3.work,
+                                          bindings=self.backend.m3.bindings)
         catalog = {('plugin', 'fixture', 'send'): {'effect': 'external', 'outcome': 'decision',
                                                     'parameters': PARAMETERS}}
         self.backend.action_gate = ActionGate(catalog)

@@ -9,6 +9,9 @@ from .registry import caller, page_args
 from .sessions import now
 
 
+TASK_END_REASONS = {'done': 'TASK_COMPLETED', 'dropped': 'TASK_DROPPED'}
+
+
 class ThreadBindings:
     def __init__(self, runtime):
         self.runtime = runtime
@@ -66,17 +69,83 @@ class ThreadBindings:
             return False
         if self.ledger.source_plugin(event_id) != binding['source_plugin_id']:
             return False
+        return self.end_reason(binding) is None
+
+    def end_reason(self, binding):
         try:
             self.require_source(binding['source_plugin_id'], binding['source'])
-            self.store.require_dispatch_executor(bot_id)
         except StoreError:
-            return False
-        return True
+            return 'SOURCE_REVOKED'
+        try:
+            self.store.require_dispatch_executor(binding['worker_bot_id'])
+        except StoreError:
+            return 'WORKER_REVOKED'
+        return TASK_END_REASONS.get(self.store.get_task(binding['task_id'])['state'])
+
+    def deny(self, event, reason):
+        self.ledger.set_disposition(event['id'], reason, reroute=False)
+        self.store.set_event_processing(event['id'], {
+            'stage': event['processing']['stage'], 'status': 'limited', 'reason': reason})
+
+    def unbind(self, binding, reason):
+        """Inside the caller's transaction, settle only deliveries known not to have started."""
+        rerouted = []
+        if not self.ledger.unbind(binding['id'], now(), reason):
+            return rerouted
+        for event_id in self.ledger.unstarted(binding['id']):
+            event = self.store.get_event(event_id)
+            processing = event['processing']
+            if processing['status'] == 'limited':
+                self.deny(event, processing.get('reason', 'RATE_LIMITED'))
+            elif reason in TASK_END_REASONS.values():
+                self.ledger.set_disposition(event_id, reason, reroute=True)
+                self.store.set_event_processing(event_id, {'stage': processing['stage'], 'status': 'pending'})
+                rerouted.append(event_id)
+            else:
+                self.deny(event, reason)
+        return rerouted
+
+    def reconcile(self, **scope):
+        rerouted = []
+        for binding in self.ledger.active_bindings(**scope):
+            reason = self.end_reason(binding)
+            if reason:
+                rerouted.extend(self.unbind(binding, reason))
+        return rerouted
+
+    def may_triage(self, event_id):
+        """Recheck source authorization when a received event enters normal intake."""
+        plugin_id = self.ledger.source_plugin(event_id)
+        if plugin_id is None:
+            return True
+        with atomic(self.store):
+            event = self.store.get_event(event_id)
+            delivery = self.ledger.delivery(event_id)
+            if (event['route'] is not None or (delivery and delivery['final_route'] == 'denied')
+                    or event['processing'].get('reason') == 'SOURCE_REVOKED'):
+                return False
+            try:
+                self.require_source(plugin_id, event['source'])
+            except StoreError:
+                self.deny(event, 'SOURCE_REVOKED')
+                return False
+            return True
 
     def resolve_active_binding(self, event):
-        """Resolve the grant in the same ledger transaction that will claim delivery."""
-        if self.ledger.source_plugin(event['id']):
-            return self.ledger.active_for(event)
+        """Resolve the grant inside the delivery claim transaction."""
+        plugin_id = self.ledger.source_plugin(event['id'])
+        binding = self.ledger.active_for(event) if plugin_id else None
+        if binding is None:
+            return None
+        reason = self.end_reason(binding)
+        if reason is None:
+            return binding
+        if reason not in TASK_END_REASONS.values():
+            self.ledger.reserve(binding['id'], event['id'])
+            self.deny(event, reason)
+        for event_id in self.unbind(binding, reason):
+            self.runtime.schedule(event_id)
+        return None
 
     def queue_delivery(self, event_id):
         """Record one durable place in line, including when the worker is busy."""
@@ -213,6 +282,20 @@ def assign(backend, params, query, body, headers):
     return status, result
 
 
+def revoke(backend, params, query, body, headers):
+    caller(headers)
+    if body != {}:
+        raise APIError(400, 'INVALID_REQUEST')
+    bindings = backend.m3.bindings
+
+    def commit():
+        binding = bindings.ledger.binding(params['id'])
+        bindings.unbind(binding, 'GRANT_REVOKED')
+        return 200, public_binding(bindings.ledger.binding(binding['id']))
+
+    return backend.once('post_thread_binding_revoke', params, headers, body, commit)[:2]
+
+
 def get(backend, params, query, body, headers):
     caller(headers)
     return 200, public_binding(backend.m3.bindings.ledger.binding(params['id']))
@@ -231,4 +314,5 @@ def reject_write(backend, params, query, body, headers):
 
 
 OPERATIONS = {'post_event_assign': assign, 'get_thread_binding': get,
-              'get_thread_deliveries': deliveries, 'reject_thread_binding_write': reject_write}
+              'get_thread_deliveries': deliveries, 'reject_thread_binding_write': reject_write,
+              'post_thread_binding_revoke': revoke}

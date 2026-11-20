@@ -107,10 +107,13 @@ def update_plugin(backend, params, query, body, headers):
     validate('PluginSettingsInput', body)
     revision, plugin_id = if_match(headers), params['id']
     _plugin(backend, plugin_id)
+    m3 = _m3(backend)
+    rerouted = []
 
     def update():
         backend.store.update_plugin_access(plugin_id, expected_revision=revision,
                                            enabled=body['enabled'], grants=body['grants'])
+        rerouted.extend(m3.bindings.reconcile(plugin_id=plugin_id))
         # The process transition happens after the transaction; its state is omitted
         # here so an idempotent replay cannot report a stale process state.
         return 200, _plugin(backend, plugin_id, runtime=False)
@@ -118,7 +121,9 @@ def update_plugin(backend, params, query, body, headers):
     request = {'body': body, 'if_match': revision}
     status, result, fresh = backend.once('patch_v1_plugins_id', params, headers, request, update)
     if fresh:
-        _m3(backend).sync_plugin(plugin_id)
+        for event_id in rerouted:
+            m3.schedule(event_id)
+        m3.sync_plugin(plugin_id)
     return status, result
 
 

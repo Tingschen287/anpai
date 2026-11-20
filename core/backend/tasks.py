@@ -88,13 +88,20 @@ def patch(backend, params, query, body, headers):
     validate('TaskPatch', body)
     who, revision = identity(backend, headers, write=True), if_match(headers)
     task_id = params['id']
+    rerouted = []
 
     def commit():
         active(backend, who)
-        return 200, backend.store.update_task(task_id, body, revision, principal=who['principal'])
+        task = backend.store.update_task(task_id, body, revision, principal=who['principal'])
+        if task['state'] in ('done', 'dropped'):
+            rerouted.extend(backend.m3.bindings.reconcile(task_id=task_id))
+        return 200, task
 
-    return once(backend, who, 'PATCH', '/v1/tasks/' + task_id, headers,
-                {'body': body, 'if_match': revision}, commit)
+    result = once(backend, who, 'PATCH', '/v1/tasks/' + task_id, headers,
+                  {'body': body, 'if_match': revision}, commit)
+    for event_id in rerouted:
+        backend.m3.schedule(event_id)
+    return result
 
 
 def index(backend, params, query, body, headers):

@@ -945,41 +945,70 @@ class Scenarios:
         self.evidence = "3 条有序积压，忙时启动 0，停稳后逐条独立启动，重复项和主管增量 0"
 
     def unbind_case(self, revoke):
-        bound, task, _, _ = self.binding_setup(hold=revoke)
+        bound, task, _, first = self.binding_setup(hold=revoke)
+        if not revoke:
+            worker = self.http("GET", f'/v1/bots/{bound["worker_bot_id"]}')
+            busy = self.session(worker, "m2/b")
+            _, sent = self.start_hold(busy)
+        pending_text = "解绑前积压 " + self.tag
+        pending = self.emit("pending-unbind", pending_text)
+
+        def backlog():
+            row = self.delivery(bound, pending)
+            # Before point 12 lands, busy work has a durable WORKER_BUSY receipt.
+            if row and (row["state"] == "queued" or
+                        (row["state"], row.get("reason")) == ("blocked", "WORKER_BUSY")):
+                return row
+
+        original = self.wait(backlog, "忙时未启动的积压已持久化")
+        require(not original.get("turn_id") and self.event(pending["id"])["route"] is None
+                and not self.event_launches(pending), "积压已经开始处理")
         if revoke:
-            pending = self.emit("pending-revoke", "撤授权前入队 " + self.tag)
-            row = self.wait(lambda: self.delivery(bound, pending), "撤授权前积压存在")
-            require(row["state"] == "queued", "没有真正建立积压场景")
             self.http("POST", REVOKE.format(id=bound["id"]), {}, 200)
             self.m3("wake", action="release")
-            saved = self.wait(lambda: (r if (r := self.delivery(bound, pending)) and r.get("final_route") else None),
-                              "积压项目记录去向")
-            require(saved["id"] == row["id"] and saved["final_route"] in ("denied", "normal")
-                    and (saved["final_route"] != "denied" or saved.get("reason"))
-                    and not self.event_launches(pending), "解绑后积压丢失或仍投旧小弟")
-            if saved["final_route"] == "normal":
-                self.normal_route(pending)
+            self.wait(lambda: self.event_launches(first)[0].get("ended_seq"), "首轮已退出")
         else:
             reviewer, _ = self.bot("reviewer", studio="m2/c")
             reviewer_token, _ = self.idle(self.session(reviewer, "m2/c"))
             done, _ = self.complete_with_review(task, reviewer_token, need_review=False)
             require(done["state"] == "done", "关联任务没有经正常完成门禁结案")
+            self.inject(busy["id"], turn_end())
+            self.finished(busy, sent)
         row = self.wait(lambda: (b if (b := self.binding(bound["id"]))["state"] == "unbound" else None),
                         "结束或撤权后解除活动绑定")
         require(row.get("unbound_at") and row.get("unbind_reason"), "解绑没有持久化时间和理由")
+        expected_state, expected_route = ("blocked", "denied") if revoke else ("rerouted", "triage")
+        saved = self.wait(lambda: (d if (d := self.delivery(bound, pending)) and d.get("final_route") else None),
+                          "积压项目记录去向")
+        require((saved["id"], saved["enqueue_seq"]) == (original["id"], original["enqueue_seq"])
+                and (saved["state"], saved["final_route"]) == (expected_state, expected_route)
+                and not saved.get("turn_id") and not self.event_launches(pending), "积压原记录或去向不符")
+        if revoke:
+            require(saved.get("reason") and self.event(pending["id"])["route"] is None
+                    and self.triage_attempts(pending) == 0, "失权事件没有停下并记录理由")
+        else:
+            self.normal_route(pending)
+        require(self.emit("pending-unbind", pending_text)["id"] == pending["id"], "积压重投创建了新的原事件")
         follow = self.emit("after-unbind", "解绑后新消息")
         self.normal_route(follow)
         self.cycles()
-        require(not self.delivery(bound, follow) and not self.event_launches(follow), "解绑后仍直通旧小弟")
+        require(not self.delivery(bound, follow) and not self.event_launches(follow)
+                and not self.event_launches(pending)
+                and self.triage_attempts(pending) == (0 if revoke else 1), "新事件或积压重投的去向不符")
+        pending_event, follow_event = self.event(pending["id"]), self.event(follow["id"])
         self.control("restart_service")
-        require(self.binding(bound["id"])["state"] == "unbound", "重启重新打开旧绑定")
+        self.cycles()
+        require(self.binding(bound["id"]) == row and self.delivery(bound, pending) == saved
+                and self.event(pending["id"]) == pending_event and self.event(follow["id"]) == follow_event
+                and not self.delivery(bound, follow) and not self.event_launches(pending)
+                and not self.event_launches(follow), "重启后绑定、原记录或去向发生变化")
 
     def test_unbind(self):
         self.unbind_case(revoke=False)
         self.doCleanups()
         self.setUp()
         self.unbind_case(revoke=True)
-        self.evidence = "正常结束、撤权两种解绑，积压有去向，解绑后直通 0"
+        self.evidence = "结案、撤权均持久解绑；原积压分别分诊 1 次、拒绝并记理由；重启保留；旧小弟新增直通 0"
 
     def test_unrelated_sources(self):
         bound, task, _, first = self.binding_setup(extra_plugins=(("other", ("T",)), ("peer", ("S",))))
