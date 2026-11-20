@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.api.events import APIError
-from core.api.service import SPEC
+from core.api.service import INBOX_PATHS, SPEC
 from core.identity import ProofError, SessionIdentities
 from core.store import StoreError
 
@@ -19,12 +19,12 @@ from .events import StoreEvents, rows
 API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
 SCHEMAS = API['components']['schemas']
 ROUTES = {op['operationId']: (method.upper(), path)
-          for path, methods in API['paths'].items() for method, op in methods.items()}
+          for path, methods in {**API['paths'], **INBOX_PATHS}.items() for method, op in methods.items()}
 STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
           'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404, 'CONFLICT': 409,
           'IDEMPOTENCY_CONFLICT': 409, 'GRAPH_OWNED': 409, 'TURN_STOP_UNCONFIRMED': 409,
           'CURSOR_EXPIRED': 410, 'REVIEW_REQUIRED': 422, 'RATE_LIMITED': 429}
-HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume')
+HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume')
 # The loopback bearer holder (window). The bearer alone never proves a human: answers and
 # resumes also need a signed proof bound to this principal, the registered owner.
 LOCAL = 'local'
@@ -84,6 +84,8 @@ class Backend:
         self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
         self._identity_reaper = None
         from ._m3_runtime import M3Runtime
+        from .inbox import Inbox
+        self.inbox = Inbox(self)
         self.m3 = M3Runtime(self, m3_config or {})
         self.intake, self.quota, self.action_gate = self.m3.intake, self.m3.quota, self.m3.action_gate
         self.operations, self._startup = {}, []
@@ -148,12 +150,14 @@ class Backend:
             self._identity_reaper = threading.Thread(target=self._reap_identities,
                                                       name='anpai-identity-gc', daemon=True)
             self._identity_reaper.start()
+        self.inbox.start()
         self.m3.start()
         return self
 
     def close(self):
         """Stops background work started by startup hooks."""
         self.closing.set()
+        self.inbox.close()
         if self._identity_reaper is not None:
             self._identity_reaper.join(timeout=5)
         self.m3.close()

@@ -32,6 +32,7 @@ EXIT = 86  # status of a process ended by an exit_at_<boundary> fault
 FOREIGN = 'test:foreign'
 BOUNDARY = re.compile(
     r'(pause|exit)_at_(message_saved|output_published|decision_saved|run_finished|review_saved|'
+    r'inbox_before_start|inbox_input_started|handoff_inbox_committed|'
     + '|'.join(M3_BOUNDARIES) + ')')
 HOLD = ('queued', 'running', 'unknown')
 STEPS = {'text': {'split'}, 'stream': {'count', 'interval'}, 'tool_result': {'is_error'},

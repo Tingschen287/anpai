@@ -124,6 +124,8 @@ def post_decisions(ctx, path_params, query, body, headers):
                                              action=body.get('action'), action_approve_option=body.get('action_approve_option'))
         origin = {k: caller.get(k) for k in ('principal', 'session_id', 'bot_id')}
         _internal(ctx, 'origin', decision_id, {}, lambda: (201, origin))
+        if getattr(ctx, 'inbox', None):
+            ctx.inbox.ledger.link_origin('decision_answer', decision_id, origin['session_id'])
         ctx.store.append_stream_event('decision.created', decision)
         created.append(decision_id)
         return 201, decision
@@ -206,6 +208,12 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
             if origin and origin['session_id']:
                 delivery = {'decision_id': decision_id, 'session_id': origin['session_id'], 'answer': body['answer']}
                 _internal(ctx, 'delivery', decision_id, {}, lambda: (201, delivery))
+                if getattr(ctx, 'inbox', None):
+                    ledger = ctx.inbox.ledger
+                    target = ledger.origin('decision_answer', decision_id)
+                    if not target:  # Decisions created before the inbox still have their original session.
+                        target = ledger.locate(origin['session_id'], capture_turn=False)
+                    ledger.enqueue('decision_answer', decision_id, target)
             ctx.store.append_stream_event('decision.answered', updated)
             from .gate import notify_decision_events
             notify_decision_events(ctx.store, decision_id)
@@ -213,7 +221,10 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
 
         return authority.consume(body['proof'], caller['principal'], decision_id, body['answer'], apply)
 
-    return ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions/' + decision_id + '/answer', key, body, answer)
+    result = ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions/' + decision_id + '/answer', key, body, answer)
+    if getattr(ctx, 'inbox', None):
+        ctx.inbox.ready.set()
+    return result
 
 
 @_handler

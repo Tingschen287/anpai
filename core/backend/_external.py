@@ -189,7 +189,8 @@ class ExternalWork:
             "(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) LIMIT 1", bot_id))
 
     def busy(self, bot_id):
-        if self.unrecorded() or self.runtime.quota.status()['tripped']:
+        if (self.unrecorded() or self.runtime.quota.status()['tripped']
+                or self.backend.inbox.ledger.reserving(bot_id)):
             return True
         return bool(rows(self.backend.store, "SELECT t.id FROM session_turns t JOIN sessions s ON s.id=t.session_id "
             "WHERE s.bot_id=? AND t.state IN ('running','cancel_pending','unknown') AND NOT EXISTS "

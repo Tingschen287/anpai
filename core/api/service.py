@@ -19,6 +19,15 @@ from .events import APIError, MemoryEvents
 
 MAX_BODY = 1024 * 1024
 SPEC = Path(__file__).resolve().parents[2] / 'contracts' / 'openapi.json'
+INBOX_PATHS = {
+    '/v1/inbox/{bot_id}/items': {'get': {'operationId': 'get_inbox_items', 'parameters': [
+        {'name': 'after', 'in': 'query', 'schema': {'type': 'integer', 'maximum': 2**63 - 1}},
+        {'name': 'limit', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
+    ]}},
+    '/v1/inbox/{bot_id}/resume': {'post': {'operationId': 'post_inbox_resume',
+        'parameters': [{'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': {'minLength': 1}}],
+        'requestBody': {'required': True}}},
+}
 
 
 def encoded(value):
@@ -62,7 +71,10 @@ class LocalService:
         self.cookie_ttl = cookie_ttl
         self.api = json.loads(Path(spec_path).read_text(encoding='utf-8'))
         self._routes = []
-        for path, methods in self.api['paths'].items():
+        paths = self.api['paths']
+        if Path(spec_path) == SPEC:
+            paths = {**paths, **INBOX_PATHS}
+        for path, methods in paths.items():
             fields = re.findall(r'\{([^{}]+)\}', path)
             pattern = re.escape(path)
             for field in fields:
@@ -323,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
                 if op == 'get_status':
                     return self.respond(200, {'service': 'anpai', 'contract_version': '1.0.0-draft.1',
                                               'connectors': [], 'plugins': [], 'tripped': False})
-                if op in ('post_decisions_id_answer', 'post_session_resume'):
+                if op in ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume'):
                     raise APIError(403, 'HUMAN_PROOF_REQUIRED')
                 raise APIError(501, 'NOT_IMPLEMENTED')
             status, result = svc.backend.handle(op, params, query, body, self.headers)
