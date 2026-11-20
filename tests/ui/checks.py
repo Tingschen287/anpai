@@ -1730,6 +1730,10 @@ class E1Tests(unittest.TestCase):
                 try:
                     service.start()
                     lead = service.seed()
+                    code, earlier = service.request('POST', '/v1/bots', {
+                        **fixture.crew_bot('change'), 'name': 'UI先前执行', 'studio': 'ui',
+                    })
+                    self.assertEqual(code, 201)
                     crew = service.seed_crew(lead)
 
                     def open_session(bot):
@@ -1770,6 +1774,10 @@ class E1Tests(unittest.TestCase):
                                  and runs(checked)[-1]['status'] == 'running', '额度耗尽后两位执行者并行', 15)
                     (service.root / 'release').touch()
                     run.wait_for(lambda: all(runs(t)[-1]['status'] == 'done' for t in tasks), '两次 fake 交回', 15)
+                    self.assertEqual([(r['executor'], r['status']) for r in runs(changed)],
+                                     [(crew['quota']['id'], 'failed'), (crew['change']['id'], 'done')])
+                    self.assertEqual([(r['executor'], r['status']) for r in runs(checked)],
+                                     [(crew['read']['id'], 'done')])
                     self.assertIn(HANDOFFS[True], (service.workspace / 'change' / ARTIFACT).read_text())
                     send(first, 'UI整理交回')
                     tool_log = service.root / 'fake-tools.log'

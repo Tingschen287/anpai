@@ -494,6 +494,9 @@ class Service:
                 raise RuntimeError('无法准备验收说明夹具')
             payload['notes'][verdict] = ref
         (self.root / 'crew.json').write_text(json.dumps(payload))
+        rule = {'id': 'ui-fallback', 'op': 'prefer', 'target': crew['change']['id'],
+                'quote': 'UI验收固定后备执行者'}
+        (self.workspace / 'owner-rules.json').write_text(json.dumps({'rules': [rule]}, ensure_ascii=False))
         result = self.control({'op': 'fault', 'scenario': 'quota_exhausted', 'bot_id': crew['quota']['id']})
         if not result.get('ok') or crew['quota']['id'] not in self.test_status()['quota_exhausted']:
             raise RuntimeError('隔离额度故障未生效')
