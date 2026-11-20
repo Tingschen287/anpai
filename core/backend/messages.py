@@ -24,8 +24,11 @@ def forward(backend, params, query, body, headers):
         if actor.trust != 'owner':
             raise APIError(403, 'FORBIDDEN', '这个 bot 已失去转发权限')
         try:
-            receipt = Channel(backend.store).forward(
-                params['mid'], body, actor=actor, bot_id=body['to'])
+            ledger = backend.inbox.ledger
+            item = ledger.find(body['to'], 'handoff', ledger.source_mid(params['mid']))
+            destination = ({'session_id': ledger.session(item['conversation_id'])['id']}
+                           if item else {'bot_id': body['to']})
+            receipt = Channel(backend.store).forward(params['mid'], body, actor=actor, **destination)
         except ChannelError as exc:
             if exc.code == 'RATE_LIMITED':
                 # The channel may have saved the wake-limit decision. Commit that
@@ -34,10 +37,13 @@ def forward(backend, params, query, body, headers):
                 return 429, {'error': {'code': exc.code, 'message': exc.code,
                                        'request_id': secrets.token_hex(16)}}
             raise APIError(STATUS.get(exc.code, 409), exc.code, exc.message) from None
+        backend.inbox.ledger.forward(params['mid'], receipt, who['session_id'])
         return 201, receipt
 
-    return once(backend, who, 'POST', '/v1/messages/' + params['mid'] + '/forward',
-                headers, body, commit)
+    result = once(backend, who, 'POST', '/v1/messages/' + params['mid'] + '/forward',
+                  headers, body, commit)
+    backend.inbox.ready.set()
+    return result
 
 
 OPERATIONS = {'post_messages_mid_forward': forward}

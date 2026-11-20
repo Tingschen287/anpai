@@ -247,7 +247,7 @@ def _old_spec(store, bot, session):
     return {'cli': session['cli'], **prior[0]}
 
 
-def _commit(backend, who, body, selected=None, fresh_session=False):
+def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None):
     _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
@@ -323,8 +323,14 @@ def _commit(backend, who, body, selected=None, fresh_session=False):
         if str(exc).startswith(('TASK_RUN_ACTIVE：', 'WORKDIR_BUSY：', 'WORKDIR_UNCONFIRMED：')):
             raise APIError(409, exc.code, str(exc)) from None
         raise
+    inbox = backend.inbox.ledger
+    if previous_run is not None:
+        inbox.inherit_origin(run_id, previous_run)
+    else:
+        inbox.link_origin('run_outcome', run_id, who['session_id'])
     if held == 'unknown':
         run = store.transition_run(run_id, 'unknown')
+        inbox.outcome(run)
     if held:  # stuck on purpose: no turn, no connector, no successor
         return {'run': run, 'held': True}
     handle, acquired = _lease(backend, session, who['principal'])
@@ -358,7 +364,8 @@ def _activate(backend, pending):
             try:
                 with atomic(backend.store):
                     if backend.store.get_run(run_id)['status'] in ('queued', 'running'):
-                        backend.store.transition_run(run_id, 'unknown', tokens_in=None, tokens_out=None)
+                        settled = backend.store.transition_run(run_id, 'unknown', tokens_in=None, tokens_out=None)
+                        backend.inbox.ledger.outcome(settled)
                     _release(backend, run_id, pending['lease'], pending['acquired'])
             except Exception:
                 _LOG.error('Run %s could not be marked unknown', run_id)
@@ -425,9 +432,10 @@ def _watch(backend, run_id, handle, acquired):
             run = backend.store.get_run(run_id)
             if run['status'] in ('queued', 'running'):
                 tokens_in, tokens_out = _usage(backend.store, run_id)
-                backend.store.transition_run(run_id, TERMINAL[turn['state']],
-                                             tokens_in=tokens_in, tokens_out=tokens_out,
-                                             model=backend.store.reported_run_model(run_id))
+                settled = backend.store.transition_run(run_id, TERMINAL[turn['state']],
+                                                       tokens_in=tokens_in, tokens_out=tokens_out,
+                                                       model=backend.store.reported_run_model(run_id))
+                backend.inbox.ledger.outcome(settled)
             _release(backend, run_id, handle, acquired)
         if backend.probe is not None:
             backend.probe.reached('run_finished')
@@ -476,7 +484,7 @@ def _fallback(backend, old):
                'session_id': principal.removeprefix('session:') if context['bot_id'] else None}
 
         def commit():
-            value = _commit(backend, who, body, selected=name, fresh_session=True)
+            value = _commit(backend, who, body, selected=name, fresh_session=True, previous_run=old['id'])
             pending.append(value)
             return 201, value['run']
 

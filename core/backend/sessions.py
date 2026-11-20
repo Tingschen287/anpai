@@ -270,6 +270,8 @@ class Turn:
         self.trust = backend.store.get_bot(session['bot_id'])['definition'].get('trust', 'external')
         self.include_tool_results, self.artifact_callback = include_tool_results, artifact_callback
         self.handoff_to = handoff_to
+        self.inbox_item_id = self.inbox_lease_resource = None
+        self.input_confirmed = self.inbox_handoff = False
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
         self.lock = threading.RLock()
 
@@ -277,6 +279,10 @@ class Turn:
         if self.session.get('origin') == 'event':
             return {}
         return self.backend.environment(self.session['id'])
+
+    def confirm_input(self):
+        if self.inbox_item_id and not self.input_confirmed:
+            self.input_confirmed = self.backend.inbox.receipt(self)
 
     def writable(self):
         """Check whether this running turn may be handed to its connector."""
@@ -319,13 +325,16 @@ class Turn:
             raise ValueError(state)
         hold(self.backend)
         finished = False
-        with self.lock, atomic(self.backend.store):
-            self._flush()
-            self._event('done' if state == 'succeeded' else 'error', payload or {})
-            current = self.backend.store.get_turn(self.id)['state']
-            if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
-                self._close(state)
-                finished = True
+        with self.lock, self.backend.store._lock:
+            with atomic(self.backend.store):
+                self._flush()
+                self._event('done' if state == 'succeeded' else 'error', payload or {})
+                current = self.backend.store.get_turn(self.id)['state']
+                if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
+                    self._close(state)
+                    finished = True
+            if finished:
+                self._inbox_committed()
         if finished and state != 'unknown' and self.session['origin'] != 'event':
             self.backend.m3.turn_finished(self.session['bot_id'])
         return finished
@@ -335,21 +344,29 @@ class Turn:
         from cancel_pending to interrupted, and what makes an unknown turn resolvable."""
         hold(self.backend)
         finished = False
-        with self.lock, atomic(self.backend.store):
-            self._flush()
-            store = self.backend.store
-            current = store.get_turn(self.id)['state']
-            if current not in ('cancel_pending', 'unknown') or rows(
-                    store, 'SELECT 1 FROM turn_stop_evidence WHERE turn_id=?', self.id):
-                return False
-            text = json.dumps(scrub(evidence, secrets=self.backend.intake.files.secrets), ensure_ascii=False, sort_keys=True)
-            store.add_turn_stop_evidence(self.id, kind, save_text(self.backend, text, 'connector'))
-            if current == 'cancel_pending':
-                self._close('interrupted')
-                finished = True
+        store = self.backend.store
+        with self.lock, store._lock:
+            with atomic(store):
+                self._flush()
+                current = store.get_turn(self.id)['state']
+                if current not in ('cancel_pending', 'unknown') or rows(
+                        store, 'SELECT 1 FROM turn_stop_evidence WHERE turn_id=?', self.id):
+                    return False
+                text = json.dumps(scrub(evidence, secrets=self.backend.intake.files.secrets), ensure_ascii=False, sort_keys=True)
+                store.add_turn_stop_evidence(self.id, kind, save_text(self.backend, text, 'connector'))
+                if current == 'cancel_pending':
+                    self._close('interrupted')
+                    finished = True
+            if finished:
+                self._inbox_committed()
         if finished and self.session['origin'] != 'event':
             self.backend.m3.turn_finished(self.session['bot_id'])
         return True
+
+    def _inbox_committed(self):
+        if self.inbox_handoff:
+            reached(self.backend, 'handoff_inbox_committed')
+        self.backend.inbox.ready.set()
 
     def _flush(self):
         if self.pending:
@@ -399,10 +416,14 @@ class Turn:
                 ref = save_handoff(self.backend, reason, self.session['bot_id'])
         store.transition_turn(self.id, state)
         if ref:
-            store.append_message(sid, {'mid': uuid.uuid4().hex, 'thread': self.message['thread'],
-                                       'from': self.session['bot_id'], 'to': self.handoff_to or self.message['from'],
-                                       'kind': 'handoff', 'trust': self.trust, 'hop': 0, 'body_ref': ref},
-                                 turn_id=self.id)
+            handoff = {'mid': uuid.uuid4().hex, 'thread': self.message['thread'], 'from': self.session['bot_id'],
+                       'to': self.handoff_to or self.message['from'], 'kind': 'handoff', 'trust': self.trust,
+                       'hop': 0, 'body_ref': ref}
+            store.append_message(sid, handoff, turn_id=self.id)
+            if self.handoff_to:
+                self.inbox_handoff = self.backend.inbox.ledger.handoff(self.id, handoff, state)
+        if self.inbox_item_id:
+            self.backend.inbox.finish(self)
         if store.get_session(sid)['state'] == 'busy':
             set_state(store, sid, 'unknown' if state == 'unknown' else 'idle')
         self.closed, self.reply = True, []
@@ -708,7 +729,7 @@ def resume(backend, params, query, body, headers):
             if not t['resolved']:
                 store.resolve_unknown_turn(t['id'], owner)
             for run in rows(store, "SELECT id FROM runs WHERE id=? AND status IN ('queued','running','unknown')", t['id']):
-                store.transition_run(run['id'], 'failed')
+                backend.inbox.ledger.outcome(store.transition_run(run['id'], 'failed'))
                 settled = True
         driver = connector(backend, old['cli'])
         reason = connector_unavailable(driver, old['cli'])
@@ -736,8 +757,10 @@ def resume(backend, params, query, body, headers):
                              bot_version=old['bot_version'], cli_session_id=old['cli_session_id'])
         issue_identity(backend, sid, bot, locked_definition=definition)
         store.link_session_resource(sid, resource)
+        backend.inbox.ledger.link_session(old_id, sid)
         return 201, set_state(store, sid, 'idle')
     status, result, _ = backend.once('post_session_resume', params, headers, body, run)
+    backend.inbox.ready.set()
     if status == 409:
         raise APIError(status, result['code'], result['message'])
     return status, result
@@ -828,9 +851,13 @@ def startup(backend):
                 tokens_in, tokens_out = _usage(store, run['id'])
             except ValueError:
                 tokens_in, tokens_out = None, None
-            store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in, tokens_out=tokens_out,
-                                 model=store.reported_run_model(run['id']))
+            settled = store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in,
+                                           tokens_out=tokens_out, model=store.reported_run_model(run['id']))
+            backend.inbox.ledger.outcome(settled)
+        interrupted = rows(store, "SELECT id FROM runs WHERE status='running'")
         store.recover_interrupted()
+        for run in interrupted:
+            backend.inbox.ledger.outcome(store.get_run(run['id']))
         for row in active:
             store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))
     audited = rows(store, """SELECT t.id,t.session_id,s.cli,i.response AS identity

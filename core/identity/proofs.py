@@ -7,6 +7,7 @@ import time
 from datetime import datetime, timezone
 
 from core.store import StoreError
+from core.store.inbox import owner_recovery
 
 
 class ProofError(Exception):
@@ -81,6 +82,26 @@ class ProofAuthority:
                 raise ProofError('CONFLICT')
         return self._issue(peer, request_id, ['resume', session_id, lease_id, generation],
                            self._resume_binding(self.principal, session_id, lease_id, generation), check)
+
+    def issue_inbox_resume(self, peer, request_id, bot_id, recovery_id, service_generation):
+        fields = (bot_id, recovery_id, service_generation)
+        if any(not isinstance(field, str) or not field or len(field) > 128 for field in fields):
+            raise ProofError('INVALID_REQUEST')
+        binding = self._inbox_binding(*fields)
+
+        def check():
+            if owner_recovery(self.store, self.principal, bot_id) != (recovery_id, service_generation, 'pending'):
+                raise ProofError('CONFLICT')
+
+        return self._issue(peer, request_id, ['inbox-resume', *fields], binding, check)
+
+    def _inbox_binding(self, bot_id, recovery_id, service_generation):
+        return {'principal': self.principal, 'inbox_bot_id': bot_id, 'recovery_id': recovery_id,
+                'service_generation': service_generation}
+
+    def consume_inbox_resume(self, proof, recovery):
+        binding = self._inbox_binding(recovery['recipient_bot_id'], recovery['id'], recovery['service_generation'])
+        self._consume(proof, self.principal, binding, lambda: (200, {}))
 
     @staticmethod
     def _decision_binding(principal, decision_id, answer):
