@@ -307,18 +307,28 @@ class UI:
 class Suite:
     def __init__(self, ui, service):
         self.ui, self.service, self.rows, self.ok = ui, service, [], {}
+        self.stopped = False
 
     def failure(self, name, title, exc, *, ax=None):
         if self.ui:
             ax = self.ui.ax
         stamp = self.ui.run_id if self.ui else run_id()
         detail = str(exc) if isinstance(exc, CheckFailed) else type(exc).__name__
-        evidence = record(RESULTS, stamp, name, self.service, ax)
+        evidence, tree = record(RESULTS, stamp, name, self.service, ax)
+        nodes = tree.get('nodes', [])
+        if (tree.get('error') == 'WINDOW_NOT_FOUND' or
+                ('error' not in tree and len(nodes) == 1 and nodes[0].get('role') == 'AXApplication')):
+            detail = '窗口不可见（可能锁屏或熄屏）'
+            self.stopped = True
         self.ok[name] = False
         return (name, title, '失败', detail, '脱敏元素树', evidence)
 
     def run(self, name, action, *, limitations=None):
         title, depends = STEPS[name]
+        if self.stopped:
+            self.rows.append((name, title, '未执行', '窗口不可见，提前结束本轮', '无', '无'))
+            self.ok[name] = False
+            return
         blocked = [item for item in depends if not self.ok.get(item)]
         if blocked:
             self.rows.append((name, title, '未执行', '依赖未通过：' + '、'.join(blocked), '无', '无'))
@@ -329,12 +339,13 @@ class Suite:
             detail = action()
         except Exception as exc:
             row = self.failure(name, title, exc)
-            try:
-                self.ui.recover()
-            except Exception as recovery:
-                evidence = record(RESULTS, self.ui.run_id, name + '-recovery', self.service, self.ui.ax)
-                detail = str(recovery) if isinstance(recovery, CheckFailed) else type(recovery).__name__
-                row = (*row[:3], row[3] + '；界面恢复失败：' + detail, row[4], row[5] + '，' + evidence)
+            if not self.stopped:
+                try:
+                    self.ui.recover()
+                except Exception as recovery:
+                    evidence, _ = record(RESULTS, self.ui.run_id, name + '-recovery', self.service, self.ui.ax)
+                    detail = str(recovery) if isinstance(recovery, CheckFailed) else type(recovery).__name__
+                    row = (*row[:3], row[3] + '；界面恢复失败：' + detail, row[4], row[5] + '，' + evidence)
         else:
             self.ok[name] = True
             status = '部分通过' if detail.startswith('部分：') else '通过'
