@@ -14,6 +14,49 @@ REDACTED = '[已隐去]'
 LOG_EXCEPTIONS = frozenset(('OSError', 'TimeoutError', 'RuntimeError', 'ValueError', 'APIError',
                             'BrokenPipeError', 'ConnectionResetError', 'PermissionError', 'FileNotFoundError'))
 DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'WINDOW_NOT_FOUND', 'NO_FOCUS'))
+BIND_STAGES = frozenset("""
+    BINDING_EXPIRED INVALID_REQUEST ACCESSIBILITY_DENIED ALREADY_BOUND BUNDLE_PATH_MISSING
+    BUNDLE_PATH_FORMAT_INVALID BUNDLE_PATH_VALIDATION_FAILED NOT_ENUMERATED MULTIPLE_MATCHES
+    LAUNCH_DATE_MISSING DRIVER_PARENT_INVALID APP_NOT_RUNNING BUNDLE_ID_MISMATCH LAUNCH_DATE_MISMATCH
+    BUNDLE_URL_MISMATCH EXECUTABLE_URL_MISMATCH PARENT_PID_LOOKUP_FAILED PARENT_PID_MISMATCH EXIT_WATCH_FAILED
+""".split())
+BIND_FACTS = ('multiple_enumerated', 'url_present', 'path_matches', 'realpath_matches')
+APP_LOG_LABELS = {
+    'SERVICE_READY': r'Anpai service ready: (?:started|existing)$',
+    'SERVICE_ERROR': r'Anpai service error: ',
+    'CRASH': r'(?:[^:]+\.swift:\d+: )?Fatal error:|\*\*\* Terminating app due to uncaught exception|'
+             r'\*\*\* Program crashed:|Segmentation fault|Abort trap:',
+    'SIGNING_OR_LAUNCH_FAILURE': r'dyld(?:\[\d+\])?: (?:Library not loaded|Symbol not found|missing symbol)|'
+                                 r'[^:]+: (?:code signature (?:invalid|not valid)|Bad CPU type in executable)',
+}
+
+
+def safe_bind(reply):
+    if reply is None:
+        return {'stage': 'NO_BIND_REPLY', 'facts': {}}
+    stage, facts = reply.get('stage'), reply.get('facts')
+    if reply.get('ok') is True:
+        stage = 'BOUND_PID_MISMATCH'
+    elif not isinstance(stage, str) or stage not in BIND_STAGES:
+        stage = 'UNKNOWN_BIND_STAGE'
+    return {'stage': stage, 'facts': {key: facts[key] for key in BIND_FACTS
+                                     if isinstance(facts, dict) and type(facts.get(key)) is bool}}
+
+
+def app_log_summary(path):
+    labels, unknown = set(), 0
+    try:
+        with path.open(encoding='utf-8', errors='replace') as stream:
+            for line in stream:
+                for label, pattern in APP_LOG_LABELS.items():
+                    if re.match(pattern, line):
+                        labels.add(label)
+                        break
+                else:
+                    unknown += 1
+    except OSError:
+        return None
+    return {'labels': sorted(labels), 'unknown_lines': unknown}
 
 
 def safe_node(row):
