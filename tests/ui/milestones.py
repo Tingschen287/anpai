@@ -17,20 +17,36 @@ def named_bot(service, name):
     return matches[0] if matches else None
 
 
-def created_bot(ui, name):
-    saved = named_bot(ui.service, name)
-    if saved is not None:
-        return saved
-
-    sheet_by_node, saves, validation_errors = [], set(), set()
-    for index, row in enumerate(ui.nodes((BOT_FORM_VALIDATION,))):
+def sheet_rows(rows):
+    sheet_by_node = []
+    for index, row in enumerate(rows):
         parent = row.get('parent')
         sheet = sheet_by_node[parent] if type(parent) is int and 0 <= parent < index else None
         if row.get('role') == 'AXSheet':
             sheet = index
         sheet_by_node.append(sheet)
-        if sheet is None:
-            continue
+        if sheet is not None:
+            yield sheet, row
+
+
+def bot_form_present(rows):
+    # SwiftUI exposes these controls even when the heading is unavailable to AX.
+    controls = {'bot-name': 'AXTextField', 'bot-cancel': 'AXButton', 'bot-save': 'AXButton'}
+    by_sheet = {}
+    for sheet, row in sheet_rows(rows):
+        identifier = row.get('id')
+        if identifier in controls and row.get('role') == controls[identifier]:
+            by_sheet.setdefault(sheet, set()).add(identifier)
+    return any(found == controls.keys() for found in by_sheet.values())
+
+
+def created_bot(ui, name):
+    saved = named_bot(ui.service, name)
+    if saved is not None:
+        return saved
+
+    saves, validation_errors = set(), set()
+    for sheet, row in sheet_rows(ui.nodes((BOT_FORM_VALIDATION,))):
         if row.get('id') == 'bot-save':
             saves.add(sheet)
         if row.get('role') == 'AXStaticText' and row.get('matches') == [True]:
@@ -47,8 +63,7 @@ def m2_staff(ui):
     created = {}
     for role, label in (('supervisor', '主管'), ('worker', '执行'), ('reviewer', '验收')):
         ui.press('bot-add')
-        # Form headings lack identifiers; field actions use their identifiers.
-        ui.wait_text('新建 bot', label='新建 bot 表单')
+        wait_for(lambda: bot_form_present(ui.nodes()), '新建 bot 表单控件')
         if role != 'supervisor':
             # SwiftUI may expose the selected option's ID on the popup itself.
             def picker():
@@ -108,7 +123,7 @@ def m2_staff(ui):
 
     old_binding()
     ui.press('bot-edit')
-    ui.wait_text('修改 bot', label='修改 bot 表单')
+    wait_for(lambda: bot_form_present(ui.nodes()), '修改 bot 表单控件')
     ui.set_bot_fields({'bot-name': 'UI改名执行', 'bot-executor-0-effort': 'medium'})
     ui.press('bot-save')
     edited = wait_for(lambda: named_bot(service, 'UI改名执行'), 'HTTP 读回改名后的 bot')

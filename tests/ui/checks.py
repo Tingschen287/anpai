@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -246,6 +247,59 @@ else:
         self.assertIn('身份已导入，但未完成信任', result.stderr)
 
 
+class ScreenLockStatusTests(unittest.TestCase):
+    def assert_plist_status(self, root, expected):
+        result = subprocess.CompletedProcess(args=['ioreg'], returncode=0, stdout=plistlib.dumps(root))
+        with patch.object(harness.subprocess, 'run', return_value=result) as command:
+            self.assertIs(harness.screen_lock_status(), expected)
+        self.assertEqual(command.call_args.args[0], ['/usr/sbin/ioreg', '-n', 'Root', '-d1', '-a'])
+
+    def test_locked_unlocked_and_missing_lock_key(self):
+        for session, expected in (({'CGSSessionScreenIsLocked': True}, True),
+                                  ({'CGSSessionScreenIsLocked': False}, False), ({}, False)):
+            with self.subTest(session=session):
+                session['kCGSSessionOnConsoleKey'] = True
+                for root in ({'IOConsoleUsers': [session]}, [{'IOConsoleUsers': [session]}]):
+                    self.assert_plist_status(root, expected)
+
+    def test_only_the_current_console_session_is_used(self):
+        background = {'kCGSSessionOnConsoleKey': False, 'CGSSessionScreenIsLocked': True}
+        console = {'kCGSSessionOnConsoleKey': True, 'CGSSessionScreenIsLocked': False}
+        self.assert_plist_status([{'IOConsoleUsers': [background, console]}], False)
+        background['CGSSessionScreenIsLocked'], console['CGSSessionScreenIsLocked'] = False, True
+        self.assert_plist_status([{'IOConsoleUsers': [background, console]}], True)
+        del console['CGSSessionScreenIsLocked']
+        self.assert_plist_status([{'IOConsoleUsers': [background, console]}], False)
+
+    def test_missing_or_ambiguous_console_and_invalid_values_are_unknown(self):
+        cases = [[], [{}], [{'IOConsoleUsers': []}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': False}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': 'yes'}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True},
+                                      {'kCGSSessionOnConsoleKey': 'yes'}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True},
+                                      {'kCGSSessionOnConsoleKey': True}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True,
+                                       'CGSSessionScreenIsLocked': 'false'}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True,
+                                       'CGSSessionScreenIsLocked': 0}]}]]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assert_plist_status(case, None)
+
+    def test_unreadable_plist_and_ioreg_failure_are_unknown(self):
+        for payload in (b'not a plist', b'<?xml version="1.0"?><plist><dict>'):
+            result = subprocess.CompletedProcess(args=['ioreg'], returncode=0, stdout=payload)
+            with patch.object(harness.subprocess, 'run', return_value=result):
+                self.assertIsNone(harness.screen_lock_status())
+        failures = (OSError('unavailable'), subprocess.TimeoutExpired('ioreg', 1),
+                    subprocess.CalledProcessError(1, 'ioreg'))
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__), \
+                 patch.object(harness.subprocess, 'run', side_effect=failure):
+                self.assertIsNone(harness.screen_lock_status())
+
+
 class GateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir='/private/tmp')
@@ -362,22 +416,32 @@ class AXBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
             self.check_swift('binding', tmp)
 
-    def test_recovery_does_not_press_when_there_is_no_known_cancel(self):
+    def test_recovery_uses_targeted_escape_when_top_modal_has_no_known_cancel(self):
         source = (harness.HERE / 'AXDriver.swift').read_text()
         dismiss = source.split('func dismiss(', 1)[1].split('func error(', 1)[0]
         self.assertIn('["bot-cancel", "work-content-close"]', dismiss)
         self.assertIn('kAXCancelButtonAttribute', dismiss)
-        self.assertNotIn('kAXCancelAction', source)
-        self.assertNotIn('dropFirst()', dismiss)
+        self.assertIn('tree.modals.last', dismiss)
         self.assertNotIn('"title":', dismiss)
-        self.assertNotIn('.first', dismiss)
+        self.assertIn('.postToPid(', source)
+        self.assertNotIn('.post(tap:', source)
 
         ax = Mock()
-        ax.call.return_value = {'ok': False, 'error': 'MODAL_UNCLOSABLE'}
+        ax.call.side_effect = [
+            {'ok': False, 'error': 'MODAL_UNCLOSABLE'},
+            {'ok': True, 'state': 'escape'},
+            {'ok': True, 'state': 'closed'},
+            {'ok': True, 'state': 'clear'},
+        ]
         ui = runtime.UI(ax, None, {'id': 'supervisor'})
-        with self.assertRaisesRegex(runtime.CheckFailed, '缺少已知的取消或关闭控件'):
+        with patch.object(runtime.time, 'sleep'), patch.object(runtime, 'wait_for', probe_now), \
+             patch.object(ui, 'press') as press, patch.object(ui, 'lead') as lead, \
+             patch.object(ui, 'element', return_value={'role': 'AXTextArea'}):
             ui.recover()
-        ax.call.assert_called_once_with('dismiss')
+        self.assertEqual(ax.call.call_args_list, [call('dismiss'), call('escape_modal'),
+                                                 call('dismiss'), call('dismiss')])
+        press.assert_called_once_with('section-conversation', timeout=8)
+        lead.assert_called_once_with({'id': 'supervisor'})
 
     def test_stop_requires_the_current_owned_session_and_turn(self):
         self.check_swift('turn')
@@ -635,6 +699,84 @@ class RuntimeReadinessTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_locked_or_unknown_milestone_exits_before_helper_and_cooldown(self):
+        for status, message in ((True, run.LOCKED_MESSAGE), (None, run.UNKNOWN_LOCK_MESSAGE)):
+            for argument in ('--milestone', '--recover-after-crash'):
+                with self.subTest(status=status, argument=argument):
+                    output = io.StringIO()
+                    with patch.object(run, 'screen_lock_status', return_value=status), \
+                         patch.object(run, 'prepare_helper') as helper, patch.object(run, 'AX') as ax, \
+                         patch.object(run, 'Gate') as gate, patch.object(run.subprocess, 'Popen') as popen, \
+                         patch.object(sys, 'argv', ['run.py', argument]), contextlib.redirect_stdout(output):
+                        self.assertNotEqual(run.main(), 0)
+                    self.assertIn(message, output.getvalue())
+                    helper.assert_not_called()
+                    ax.assert_not_called()
+                    gate.assert_not_called()
+                    popen.assert_not_called()
+
+    def test_ioreg_output_reaches_the_preflight_gate(self):
+        locked = plistlib.dumps({'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True,
+                                                     'CGSSessionScreenIsLocked': True}]})
+        cases = ((subprocess.CompletedProcess(['ioreg'], 0, stdout=locked), run.LOCKED_MESSAGE),
+                 (subprocess.CalledProcessError(1, 'ioreg'), run.UNKNOWN_LOCK_MESSAGE))
+        for result, message in cases:
+            with self.subTest(message=message):
+                output = io.StringIO()
+                fake_ioreg = {'side_effect': result} if isinstance(result, Exception) else {'return_value': result}
+                with patch.object(harness.subprocess, 'run', **fake_ioreg), \
+                     patch.object(run, 'prepare_helper') as helper, patch.object(run, 'Gate') as gate, \
+                     patch.object(run, 'AX') as ax, patch.object(sys, 'argv', ['run.py', '--milestone']), \
+                     contextlib.redirect_stdout(output):
+                    self.assertNotEqual(run.main(), 0)
+                self.assertIn(message, output.getvalue())
+                helper.assert_not_called()
+                gate.assert_not_called()
+                ax.assert_not_called()
+
+    def test_check_reports_each_screen_state_and_checks_permission(self):
+        for status, fragment in ((True, '锁'), (False, '未锁'), (None, '无法判断')):
+            with self.subTest(status=status):
+                output = io.StringIO()
+                ax = Mock()
+                ax.call.return_value = {'ok': True, 'trusted': True}
+                with patch.object(run, 'screen_lock_status', return_value=status), \
+                     patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                     patch.object(run, 'Gate') as gate, patch.object(run.subprocess, 'Popen') as popen, \
+                     patch.object(sys, 'argv', ['run.py', '--check']), contextlib.redirect_stdout(output):
+                    self.assertEqual(run.main(), 0 if status is False else 1)
+                self.assertIn('屏幕', output.getvalue())
+                self.assertIn(fragment, output.getvalue())
+                ax.call.assert_called_once_with('trusted')
+                ax.close.assert_called_once_with()
+                gate.assert_not_called()
+                popen.assert_not_called()
+
+    def test_lock_before_launch_closes_service_without_cooldown_or_app(self):
+        for status, message in ((True, run.LOCKED_MESSAGE), (None, run.UNKNOWN_LOCK_MESSAGE)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                ax, service = Mock(), Mock()
+                ax.call.side_effect = [{'trusted': True}, {'ok': True, 'running': False},
+                                       {'ok': True, 'running': False}]
+                output = io.StringIO()
+                with patch.object(run, 'screen_lock_status', side_effect=[False, status]) as lock_status, \
+                     patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                     patch.object(run, 'Gate') as gate_class, patch.object(run, 'Service', return_value=service), \
+                     patch.object(run, 'RESULTS', Path(tmp)), patch.object(run.subprocess, 'run'), \
+                     patch.object(run.subprocess, 'Popen') as popen, \
+                     patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
+                     patch.object(sys, 'argv', ['run.py', '--milestone']), contextlib.redirect_stdout(output):
+                    with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                        run.main()
+                self.assertEqual(lock_status.call_count, 2)
+                gate = gate_class.return_value.__enter__.return_value
+                gate.record.assert_not_called()
+                popen.assert_not_called()
+                service.start.assert_called_once_with()
+                service.close.assert_called_once_with()
+                ax.close.assert_called_once_with()
+                self.assertEqual(list(Path(tmp).rglob('last-run.json')), [])
+
     def test_binding_mismatch_only_terminates_the_spawn_handle(self):
         rejected = {'ok': False, 'stage': 'BUNDLE_URL_MISMATCH', 'title': 'SECRET',
                     'facts': {'path_matches': False, 'url_present': 'SECRET', 'path': 'SECRET'}}
@@ -657,7 +799,8 @@ class PreflightTests(unittest.TestCase):
                                  b'dyld[81]: Library not loaded: SECRET\nSECRET unknown\n')
                     return process
 
-                with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                with patch.object(run, 'screen_lock_status', return_value=False), \
+                     patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
                      patch.object(run, 'Gate'), patch.object(run, 'Service', return_value=service), \
                      patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
                      patch.object(run, 'wait_for', probe), patch.object(run.subprocess, 'run'), \
@@ -704,7 +847,8 @@ class PreflightTests(unittest.TestCase):
             def close(self):
                 pass
         out = io.StringIO()
-        with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', DeniedAX), \
+        with patch.object(run, 'screen_lock_status', return_value=False), \
+             patch.object(run, 'prepare_helper'), patch.object(run, 'AX', DeniedAX), \
              patch.object(run, 'Gate', side_effect=AssertionError('gate used')), \
              patch.object(run.Service, 'start', side_effect=AssertionError('service started')), \
              patch.object(sys, 'argv', ['run.py']), contextlib.redirect_stdout(out):
@@ -716,7 +860,8 @@ class PreflightTests(unittest.TestCase):
         class AllowedAX:
             def call(self, command, **_): return {'ok': True, 'trusted': True}
             def close(self): pass
-        with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', AllowedAX), \
+        with patch.object(run, 'screen_lock_status', return_value=False), \
+             patch.object(run, 'prepare_helper'), patch.object(run, 'AX', AllowedAX), \
              patch.object(run, 'Gate', side_effect=AssertionError('gate used')), \
              patch.dict(os.environ, {'CI': 'true'}), patch.object(sys, 'argv', ['run.py', '--milestone']):
             with self.assertRaisesRegex(RuntimeError, 'CI 中禁止'):
@@ -778,6 +923,105 @@ class ResultTests(unittest.TestCase):
                     self.assertIn('bot-executor-*-' + field, product)
             else:
                 self.assertIn(actual, product, selector)
+
+    def test_no_window_tree_stops_without_recovery_or_later_steps(self):
+        replies = ({'ok': True, 'nodes': [{'role': 'AXApplication', 'parent': None}]},
+                   {'ok': False, 'error': 'WINDOW_NOT_FOUND'})
+        for reply in replies:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                root = Path(tmp)
+                (root / 'service.log').write_text('')
+                service = Mock(root=root)
+                ui = Mock(run_id='safe', notes=[])
+                def ax_call(command, **_):
+                    if command == 'tree':
+                        return reply
+                    raise RuntimeError('focus unavailable')
+                ui.ax.call.side_effect = ax_call
+                later = Mock(return_value='通过')
+                with patch.object(runtime, 'RESULTS', root):
+                    suite = runtime.Suite(ui, service)
+                    def fail():
+                        raise runtime.CheckFailed('等待超时：section-conversation')
+                    suite.run('m1-4', fail)
+                    suite.run('m1-5', later)
+                self.assertEqual(suite.rows[0][2:4], ('失败', '窗口不可见（可能锁屏或熄屏）'))
+                self.assertTrue(all(row[2] == '未执行' for row in suite.rows[1:]))
+                later.assert_not_called()
+                ui.recover.assert_not_called()
+                self.assertEqual([c.args[0] for c in ui.ax.call.call_args_list].count('tree'), 1)
+                tree = json.loads((root / 'safe-m1-4-ax.json').read_text())
+                if reply.get('ok'):
+                    self.assertEqual(tree['nodes'], [{'role': 'AXApplication'}])
+                else:
+                    self.assertEqual(tree['error'], 'WINDOW_NOT_FOUND')
+
+    def test_other_trees_and_ax_errors_keep_original_failure_and_continue(self):
+        replies = ({'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXWindow'}]},
+                   {'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXButton'}]},
+                   {'ok': True, 'nodes': []}, {'ok': False, 'error': 'ACCESSIBILITY_DENIED'})
+        for reply in replies:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                root = Path(tmp)
+                (root / 'service.log').write_text('')
+                service = Mock(root=root)
+                ui = Mock(run_id='safe', notes=[])
+                ui.ax.call.side_effect = lambda command, **_: reply if command == 'tree' else {'ok': False}
+                later = Mock(return_value='独立执行')
+                with patch.object(runtime, 'RESULTS', root):
+                    suite = runtime.Suite(ui, service)
+                    def fail():
+                        raise runtime.CheckFailed('等待超时：section-conversation')
+                    suite.run('m1-4', fail)
+                    suite.run('m1-5', later)
+                self.assertEqual(suite.rows[0][2:4], ('失败', '等待超时：section-conversation'))
+                self.assertEqual(suite.rows[1][2], '通过')
+                ui.recover.assert_called_once_with()
+                later.assert_called_once_with()
+
+    def test_lost_app_binding_stops_m2_without_recovery_or_m2_work(self):
+        for error in ('INVALID_APP', 'BINDING_EXPIRED'):
+            with self.subTest(error=error), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                root = Path(tmp)
+                (root / 'service.log').write_text('')
+                service = Mock(root=root)
+                ui = Mock(run_id='safe', notes=[])
+                ui.ax.call.return_value = {'ok': False, 'error': error}
+                later = Mock(return_value='通过')
+                with patch.object(runtime, 'RESULTS', root):
+                    suite = runtime.Suite(ui, service)
+                    suite.run('m2-19', Mock(side_effect=runtime.CheckFailed('等待超时：新建 bot 表单')))
+                    suite.run('m2-20', later)
+                self.assertIn(error, suite.rows[0][3])
+                self.assertEqual(suite.rows[1][2:4], ('未执行', '本轮 App 的 AX 绑定已失效，提前结束本轮'))
+                ui.ax.call.assert_called_once_with('tree')
+                ui.recover.assert_not_called()
+                later.assert_not_called()
+                self.assertEqual(json.loads((root / 'safe-m2-19-ax.json').read_text())['error'], error)
+
+    def test_residual_modal_skips_later_independent_steps_after_one_escape(self):
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'service.log').write_text('')
+            service = Mock(root=root)
+            ax = Mock()
+            replies = {'tree': {'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXWindow'},
+                                                     {'role': 'AXSheet'}]},
+                       'focus': {'ok': False}, 'dismiss': {'ok': False, 'error': 'MODAL_UNCLOSABLE'},
+                       'escape_modal': {'ok': True, 'state': 'escape'}}
+            ax.call.side_effect = lambda command: replies[command]
+            ui = runtime.UI(ax, service, {'id': 'supervisor'})
+            later = Mock(return_value='通过')
+            with patch.object(runtime, 'RESULTS', root), patch.object(runtime.time, 'sleep'):
+                suite = runtime.Suite(ui, service)
+                suite.run('m2-19', Mock(side_effect=runtime.CheckFailed('预期步骤失败')))
+                suite.run('m2-20', later)
+            self.assertIn('界面恢复失败', suite.rows[0][3])
+            self.assertEqual(suite.rows[1][2:4], ('未执行', '上一步残留弹层，提前结束本轮'))
+            self.assertEqual([c.args[0] for c in ax.call.call_args_list],
+                             ['tree', 'focus', 'dismiss', 'escape_modal', 'dismiss', 'tree', 'focus'])
+            later.assert_not_called()
+            self.assertTrue((root / f'{ui.run_id}-m2-19-recovery-ax.json').is_file())
 
     def test_failure_saves_redacted_artifacts_before_recovery_and_runs_independent_steps(self):
         class App:
@@ -898,6 +1142,21 @@ class M2StaffTests(unittest.TestCase):
                 with self.assertRaisesRegex(runtime.CheckFailed, 'bot-name'):
                     ui.set_bot_fields(fields)
 
+    def test_bot_form_requires_editor_controls_in_the_same_sheet(self):
+        rows = [
+            {'role': 'AXWindow', 'parent': None},
+            {'role': 'AXSheet', 'parent': 0},
+            {'role': 'AXGroup', 'parent': 1},
+            {'role': 'AXTextField', 'id': 'bot-name', 'parent': 2},
+            {'role': 'AXPopUpButton', 'id': 'bot-role-lead', 'parent': 2},
+            {'role': 'AXButton', 'id': 'bot-cancel', 'parent': 2},
+            {'role': 'AXButton', 'id': 'bot-save', 'parent': 2},
+        ]
+        self.assertTrue(milestones.bot_form_present(rows))
+        self.assertFalse(milestones.bot_form_present([*rows[:-1], {**rows[-1], 'parent': 0}]))
+        other_sheet = {'role': 'AXSheet', 'parent': 0}
+        self.assertFalse(milestones.bot_form_present([*rows[:-1], other_sheet, {**rows[-1], 'parent': 6}]))
+
     def test_m2_staff_reports_sheet_validation_after_accepted_save(self):
         # m2-19: accepted clicks leave an enabled save button and a 28-character
         # static text in the form. The live helper returns only exact-match bits.
@@ -913,14 +1172,16 @@ class M2StaffTests(unittest.TestCase):
             {'id': 'bot-brief', 'role': 'AXTextField', 'parent': 3, 'value_length': 11, 'enabled': True},
             {'role': 'AXStaticText', 'parent': 3, 'value_length': 28, 'enabled': True},
             {'id': 'bot-save', 'role': 'AXButton', 'parent': 3, 'description_length': 2, 'enabled': True},
+            {'id': 'bot-cancel', 'role': 'AXButton', 'parent': 3, 'enabled': True},
         ]
         for error_parent in (3, 1):
             with self.subTest(error_parent=error_parent):
                 ui = Mock(notes=[])
                 ui.service.get.return_value = {'items': []}
                 ui.press_once.return_value = {'ok': True}
+                ui.wait_text.side_effect = lambda text, **_: self.assertEqual(text, '员工')
                 rows[8]['parent'] = error_parent
-                ui.nodes.side_effect = lambda labels: [
+                ui.nodes.side_effect = lambda labels=(): [
                     {**row, 'matches': [label == validation and i == 8 for label in labels]}
                     for i, row in enumerate(rows)
                 ]
@@ -949,6 +1210,12 @@ class M2StaffTests(unittest.TestCase):
         edited = {**worker, 'name': 'UI改名执行', 'version': 2,
                   'executors': [{**executor, 'effort': 'medium'}, fallback]}
         ui = Mock(notes=[])
+        ui.nodes.return_value = [
+            {'role': 'AXSheet', 'parent': None},
+            {'role': 'AXTextField', 'id': 'bot-name', 'parent': 0},
+            {'role': 'AXButton', 'id': 'bot-cancel', 'parent': 0},
+            {'role': 'AXButton', 'id': 'bot-save', 'parent': 0},
+        ]
         ui.service.workspace = Path('/fixture')
         ui.send.return_value.session_id = 'old'
         ui.bot_sessions.return_value = [{'id': 'old', 'bot_version': 1, 'cli': 'fake'}]

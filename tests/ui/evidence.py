@@ -13,7 +13,8 @@ SUBROLES = frozenset(FIELDS['subroles'])
 REDACTED = '[已隐去]'
 LOG_EXCEPTIONS = frozenset(('OSError', 'TimeoutError', 'RuntimeError', 'ValueError', 'APIError',
                             'BrokenPipeError', 'ConnectionResetError', 'PermissionError', 'FileNotFoundError'))
-DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'WINDOW_NOT_FOUND', 'NO_FOCUS'))
+DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'BINDING_EXPIRED',
+                               'WINDOW_NOT_FOUND', 'NO_FOCUS'))
 BIND_STAGES = frozenset("""
     BINDING_EXPIRED INVALID_REQUEST ACCESSIBILITY_DENIED ALREADY_BOUND BUNDLE_PATH_MISSING
     BUNDLE_PATH_FORMAT_INVALID BUNDLE_PATH_VALIDATION_FAILED NOT_ENUMERATED MULTIPLE_MATCHES
@@ -129,9 +130,13 @@ def record(results, run_id, step, service, ax=None):
     if ax is not None:
         try:
             reply = ax.call('tree')
-            focus = ax.call('focus') if reply.get('ok') else {}
+            try:
+                focus = ax.call('focus') if reply.get('ok') else {}
+            except Exception:
+                focus = {}
+            focus_node = focus.get('node') if isinstance(focus, dict) and focus.get('ok') else None
             tree = {'nodes': [safe_node(row) for row in reply.get('nodes', [])],
-                    'focus': safe_node(focus['node']) if focus.get('ok') else None}
+                    'focus': safe_node(focus_node) if isinstance(focus_node, dict) else None}
             if not reply.get('ok'):
                 code = reply.get('error')
                 tree['error'] = code if code in DIAGNOSTIC_ERRORS else 'AX_ERROR'
@@ -150,4 +155,4 @@ def record(results, run_id, step, service, ax=None):
             names.append(path.name)
         except (OSError, TypeError):
             names.append(f'{suffix} 写入失败')
-    return '，'.join(names)
+    return '，'.join(names), tree

@@ -410,21 +410,20 @@ struct Confirmation {
 }
 
 func dismiss(_ tree: Tree, confirmation: Confirmation?) -> [String: Any] {
+    guard let modal = tree.modals.last else { return ["ok": true, "state": "clear"] }
     let scope = tree.scope
-    for modal in tree.modals.reversed() {
-        let local = Tree(modal, scope: scope)
-        for identifier in ["bot-cancel", "work-content-close"] {
-            if let button = local.select(["id": identifier], action: "press", buttonOnly: true) {
-                return actionReply(scope.press(button), success: "closed")
-            }
-        }
-        if let confirmation, confirmation.known(local),
-           let button = scope.related(modal, kAXCancelButtonAttribute),
-           scope.string(button, kAXRoleAttribute) == kAXButtonRole, scope.pressable(button) {
+    let local = Tree(modal, scope: scope)
+    for identifier in ["bot-cancel", "work-content-close"] {
+        if let button = local.select(["id": identifier], action: "press", buttonOnly: true) {
             return actionReply(scope.press(button), success: "closed")
         }
     }
-    return tree.modals.isEmpty ? ["ok": true, "state": "clear"] : error("MODAL_UNCLOSABLE")
+    if let confirmation, confirmation.known(local),
+       let button = scope.related(modal, kAXCancelButtonAttribute),
+       scope.string(button, kAXRoleAttribute) == kAXButtonRole, scope.pressable(button) {
+        return actionReply(scope.press(button), success: "closed")
+    }
+    return error("MODAL_UNCLOSABLE")
 }
 
 func error(_ code: String) -> [String: Any] { ["ok": false, "error": code] }
@@ -461,12 +460,12 @@ struct Driver {
         var bound: (Target, NSRunningApplication)?
         switch binding {
         case .unbound: break
-        case .expired: return reject("BINDING_EXPIRED")
+        case .expired: return reject("BINDING_EXPIRED", code: "BINDING_EXPIRED")
         case let .bound(target, exit):
             guard exit.isAlive(), let app = try? target.application() else {
                 binding = .expired
                 confirmation = nil
-                return reject("BINDING_EXPIRED")
+                return reject("BINDING_EXPIRED", code: "BINDING_EXPIRED")
             }
             bound = (target, app)
         }
@@ -497,10 +496,12 @@ struct Driver {
             guard let node = scope.related(root, kAXFocusedUIElementAttribute) else { return error("NO_FOCUS") }
             return ["ok": true, "node": scope.describe(node)]
         }
-        if command == "snapshot" || command == "tree" {
+        if ["snapshot", "tree", "dismiss", "escape_modal"].contains(command) {
             guard !scope.elements(root, kAXWindowsAttribute).isEmpty || scope.related(root, kAXFocusedWindowAttribute) != nil else {
                 return error("WINDOW_NOT_FOUND")
             }
+        }
+        if command == "snapshot" || command == "tree" {
             let labels = command == "snapshot" ? Array((request["labels"] as? [String] ?? []).prefix(8)) : []
             return ["ok": true, "nodes": Tree(root, scope: scope).rows(labels: labels)]
         }
@@ -508,7 +509,24 @@ struct Driver {
         let tree = Tree(root, scope: scope)
         switch command {
         case "dismiss":
+            if request["inspect_only"] as? Bool == true {
+                return ["ok": true, "state": tree.modals.isEmpty ? "clear" : "blocked"]
+            }
             return dismiss(tree, confirmation: confirmation)
+        case "escape_modal":
+            guard !tree.modals.isEmpty else { return ["ok": true, "state": "clear"] }
+            guard case let .bound(_, exit) = binding, exit.isAlive(), (try? target.application()) != nil else {
+                return error("BINDING_EXPIRED")
+            }
+            let escape: CGKeyCode = 53
+            guard let down = CGEvent(keyboardEventSource: nil, virtualKey: escape, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: nil, virtualKey: escape, keyDown: false) else {
+                return error("ESCAPE_UNAVAILABLE")
+            }
+            // Never post to the session or another App.
+            down.postToPid(target.pid)
+            up.postToPid(target.pid)
+            return ["ok": true, "state": "escape"]
         case "arm_confirmation":
             confirmation = Confirmation(trigger: request["trigger"] as? String ?? "", prior: tree.modals)
             return confirmation == nil ? error("INVALID_REQUEST") : ["ok": true]
@@ -695,11 +713,11 @@ case "binding":
     precondition(!exit.isAlive() && !exit.isAlive())
     let target = Target(pid: child.processIdentifier, parent: getppid(), bundle: bundle, started: timeval())
     var driver = Driver(binding: .bound(target, exit), confirmation: Confirmation(trigger: "decision", prior: []))
-    precondition(driver.response(["command": "trusted"])["error"] as? String == "INVALID_APP")
+    precondition(driver.response(["command": "trusted"])["error"] as? String == "BINDING_EXPIRED")
     if case .expired = driver.binding {} else { preconditionFailure("binding was not retired") }
     precondition(driver.confirmation == nil)
-    for command in ["bind", "tree", "quit", "running"] {
-        precondition(driver.response(["command": command, "bundle": bundle.path])["error"] as? String == "INVALID_APP")
+    for command in ["bind", "tree", "quit", "running", "dismiss", "escape_modal"] {
+        precondition(driver.response(["command": command, "bundle": bundle.path])["error"] as? String == "BINDING_EXPIRED")
     }
 default:
     preconditionFailure("Missing AX check")

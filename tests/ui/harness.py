@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import runpy
 import select
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import uuid
+from xml.parsers.expat import ExpatError
 
 from evidence import AX_FIELDS, IDENTIFIER_PATTERN, REDACTED, ROLES, SUBROLES
 from fake_work import NOTES
@@ -30,6 +32,31 @@ HELPER = HERE / 'bin' / 'AnpaiAX'
 SIGNING_IDENTITY = 'Anpai UI Test Signing (local)'
 SIGNING_IDENTIFIER = 'app.anpai.ui.ax'
 COOLDOWN = 600
+
+
+def screen_lock_status():
+    """Return the active console session's lock state, or None when unknown."""
+    try:
+        result = subprocess.run(['/usr/sbin/ioreg', '-n', 'Root', '-d1', '-a'],
+                                check=True, capture_output=True, timeout=5)
+        root = plistlib.loads(result.stdout)
+        if isinstance(root, list) and len(root) == 1:
+            root = root[0]
+        if not isinstance(root, dict):
+            return None
+        users = root.get('IOConsoleUsers')
+        if not isinstance(users, list) or any(not isinstance(user, dict) for user in users):
+            return None
+        if any('kCGSSessionOnConsoleKey' in user and
+               type(user['kCGSSessionOnConsoleKey']) is not bool for user in users):
+            return None
+        console = [user for user in users if user.get('kCGSSessionOnConsoleKey') is True]
+        if len(console) != 1:
+            return None
+        locked = console[0].get('CGSSessionScreenIsLocked', False)
+        return locked if type(locked) is bool else None
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, OverflowError, ExpatError):
+        return None
 
 
 def private_dir(path):
