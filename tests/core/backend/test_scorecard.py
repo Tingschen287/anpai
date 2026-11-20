@@ -49,18 +49,40 @@ class ScorecardTests(TaskFixture):
         self.wait_run(run)
         return run
 
-    def test_dispatch_and_scorecard_routes_coexist(self):
+    def test_dispatch_supervisor_and_scorecard_routes_coexist(self):
         service = LocalService(self.directory, backend=self.backend)
         routes = (
+            ('get', '/v1/inbox/bot-id/items', 'get_inbox_items'),
             ('get', '/v1/dispatch/rules', 'get_dispatch_rules'),
             ('put', '/v1/dispatch/rules', 'put_dispatch_rules'),
             ('post', '/v1/tasks/task-id/dispatch', 'post_task_dispatch'),
+            ('post', '/v1/supervisor/tools', 'post_supervisor_tool'),
+            ('get', '/v1/connectors/fake/supervisor-capability', 'get_supervisor_capability'),
             ('get', '/v1/runs/run-id/scorecard', 'get_run_scorecard'),
         )
+        registrations = [op['operationId'] for _, _, methods in service._routes for op in methods.values()]
         for method, path, operation in routes:
             with self.subTest(path=path, method=method):
                 self.assertEqual(service.route(method, path)[0]['operationId'], operation)
-                self.assertIn(operation, self.backend.operations)
+                self.assertEqual(registrations.count(operation), 1)
+                if operation != 'post_supervisor_tool':
+                    self.assertIn(operation, self.backend.operations)
+
+    def test_supervisor_cannot_bypass_whitelist_via_scorecard(self):
+        self.worker.supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch',
+                                                         'ledger_read_once'})
+        supervisor = self.bot('supervisor', kind='supervisor')
+        _, supervisor_headers = self.session(supervisor)
+        worker = self.bot('worker')
+        session, _ = self.session(worker)
+        task = self.task(supervisor, headers=supervisor_headers)
+        self.worker.send_impl = lambda turn, text: turn.finish('succeeded')
+        run = self.make_run(task, session)
+        self.wait_run(run)
+        self.assertEqual(self.score(run)['run_id'], run['id'])
+        self.error('FORBIDDEN', 'get_run_scorecard', id=run['id'], headers=supervisor_headers)
+        self.error('FORBIDDEN', 'post_supervisor_tool', {'tool': 'scorecard', 'input': {}},
+                   headers=supervisor_headers)
 
     def test_route_projects_actual_files_model_delta_and_restart(self):
         owner, bot = self.bot('owner'), self.bot('worker')
