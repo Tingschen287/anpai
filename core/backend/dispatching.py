@@ -180,7 +180,7 @@ def _candidates(backend, task, requested, *, role=False):
                 executors[name] = spec
             bots[name] = bot
         except (APIError, StoreError, ValueError, TypeError, KeyError, OSError):
-            if name == requested:
+            if not role or name == requested:
                 raise
             continue
     if role:
