@@ -37,11 +37,21 @@ struct BindFailure: Error {
     var facts: [String: Bool] = [:]
 }
 
+protocol BindingApplication {
+    var processIdentifier: pid_t { get }
+    var isTerminated: Bool { get }
+    var bundleIdentifier: String? { get }
+    var bundleURL: URL? { get }
+    var executableURL: URL? { get }
+}
+
+extension NSRunningApplication: BindingApplication {}
+
 struct Target {
     let pid: pid_t
     let parent: pid_t
     let bundle: URL
-    let launched: Date
+    let started: timeval
 
     private static func resolves(_ path: String, to expected: String) -> Bool {
         guard let resolved = realpath(path, nil) else { return false }
@@ -79,12 +89,21 @@ struct Target {
         let bundle = try bundlePath(path)
         let parent = getppid()
         let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "app.anpai.mac")
+        return try select(apps, parent: parent, bundle: bundle,
+                          lookupApp: NSRunningApplication.init(processIdentifier:), lookupProcess: processInfo)
+    }
+
+    static func select<App: BindingApplication>(
+        _ apps: [App], parent: pid_t, bundle: URL,
+        lookupApp: (pid_t) -> App?, lookupProcess: (pid_t) -> kinfo_proc?
+    ) throws(BindFailure) -> Target {
         var firstFailure: BindFailure?
         let matches = apps.compactMap { app -> Target? in
             do throws(BindFailure) {
-                guard let launched = app.launchDate else { throw BindFailure(stage: "LAUNCH_DATE_MISSING") }
-                let target = Target(pid: app.processIdentifier, parent: parent, bundle: bundle, launched: launched)
-                _ = try target.application()
+                let pid = app.processIdentifier
+                let (started, _) = try processIdentity(lookupProcess(pid))
+                let target = Target(pid: pid, parent: parent, bundle: bundle, started: started)
+                _ = try target.validate(lookupApp: lookupApp, lookupProcess: lookupProcess)
                 return target
             } catch {
                 if firstFailure == nil { firstFailure = error }
@@ -99,21 +118,44 @@ struct Target {
     }
 
     func application() throws(BindFailure) -> NSRunningApplication {
+        try validate(lookupApp: NSRunningApplication.init(processIdentifier:), lookupProcess: Self.processInfo)
+    }
+
+    func validate<App: BindingApplication>(
+        lookupApp: (pid_t) -> App?, lookupProcess: (pid_t) -> kinfo_proc?
+    ) throws(BindFailure) -> App {
         guard parent > 1, getppid() == parent else { throw BindFailure(stage: "DRIVER_PARENT_INVALID") }
-        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+        guard let app = lookupApp(pid), !app.isTerminated else {
             throw BindFailure(stage: "APP_NOT_RUNNING")
         }
         guard app.bundleIdentifier == "app.anpai.mac" else { throw BindFailure(stage: "BUNDLE_ID_MISMATCH") }
-        guard app.launchDate == launched else { throw BindFailure(stage: "LAUNCH_DATE_MISMATCH") }
         try Self.checkAppPath(app.bundleURL, bundle.path, "BUNDLE_URL_MISMATCH")
         try Self.checkAppPath(app.executableURL, bundle.path + "/Contents/MacOS/Anpai", "EXECUTABLE_URL_MISMATCH")
+        let (current, currentParent) = try Self.processIdentity(lookupProcess(pid))
+        guard current.tv_sec == started.tv_sec, current.tv_usec == started.tv_usec else {
+            throw BindFailure(stage: "PROCESS_START_TIME_MISMATCH")
+        }
+        guard currentParent == parent else { throw BindFailure(stage: "PARENT_PID_MISMATCH") }
+        return app
+    }
+
+    private static func processIdentity(_ info: kinfo_proc?) throws(BindFailure) -> (timeval, pid_t) {
+        guard let info else { throw BindFailure(stage: "PROCESS_START_TIME_UNAVAILABLE") }
+        // Swift imports the field behind Darwin's p_starttime macro.
+        let started = info.kp_proc.p_un.__p_starttime
+        guard started.tv_sec > 0, (0..<1_000_000).contains(started.tv_usec) else {
+            throw BindFailure(stage: "PROCESS_START_TIME_UNAVAILABLE")
+        }
+        return (started, info.kp_eproc.e_ppid)
+    }
+
+    static func processInfo(_ pid: pid_t) -> kinfo_proc? {
         var query = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         guard sysctl(&query, u_int(query.count), &info, &size, nil, 0) == 0,
-              size == MemoryLayout<kinfo_proc>.stride else { throw BindFailure(stage: "PARENT_PID_LOOKUP_FAILED") }
-        guard info.kp_eproc.e_ppid == parent else { throw BindFailure(stage: "PARENT_PID_MISMATCH") }
-        return app
+              size == MemoryLayout<kinfo_proc>.stride, info.kp_proc.p_pid == pid else { return nil }
+        return info
     }
 }
 
@@ -534,6 +576,45 @@ case "turn":
     precondition(ownedStopID(["session_id": session, "turn_id": turn]) == "\(stopControlID)-\(session)-\(turn)")
     precondition(ownedStopID(["session_id": session]) == nil)
     precondition(ownedStopID(["session_id": session, "turn_id": String(repeating: "x", count: 32)]) == nil)
+case "binding-without-launch-date", "binding-without-kernel-time":
+    struct FakeApplication: BindingApplication {
+        let processIdentifier = getpid()
+        let isTerminated = false
+        let bundleIdentifier: String? = "app.anpai.mac"
+        let bundleURL: URL?
+        let executableURL: URL?
+        let launchDate: Date? = nil
+    }
+    let folder = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+    let executable = folder.appendingPathComponent("Anpai.app/Contents/MacOS/Anpai")
+    try FileManager.default.createDirectory(at: executable.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data().write(to: executable)
+    let bundle = try Target.bundlePath(folder.appendingPathComponent("Anpai.app").path)
+    let app = FakeApplication(bundleURL: bundle, executableURL: executable)
+    let canReadStart = CommandLine.arguments[1] == "binding-without-launch-date"
+    precondition(app.launchDate == nil)
+    guard let liveProcess = Target.processInfo(app.processIdentifier) else {
+        preconditionFailure("could not read test process from kernel")
+    }
+    let lookupApp: (pid_t) -> FakeApplication? = { $0 == app.processIdentifier ? app : nil }
+    do {
+        let target = try Target.select([app], parent: getppid(), bundle: bundle, lookupApp: lookupApp,
+                                       lookupProcess: { $0 == app.processIdentifier && canReadStart ? liveProcess : nil })
+        precondition(canReadStart && target.pid == app.processIdentifier)
+
+        var replacement = liveProcess
+        let micros = replacement.kp_proc.p_un.__p_starttime.tv_usec
+        replacement.kp_proc.p_un.__p_starttime.tv_usec = (micros + 1) % 1_000_000
+        do {
+            _ = try target.validate(lookupApp: lookupApp, lookupProcess: { _ in replacement })
+            preconditionFailure("accepted a different generation of the same PID")
+        } catch {
+            precondition(error.stage == "PROCESS_START_TIME_MISMATCH", error.stage)
+        }
+    } catch {
+        precondition(!canReadStart && error.stage == "PROCESS_START_TIME_UNAVAILABLE", error.stage)
+        precondition(error.facts == ["multiple_enumerated": false])
+    }
 case "binding":
     let files = FileManager.default
     let folder = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
@@ -555,7 +636,7 @@ case "binding":
     input.fileHandleForWriting.closeFile()
     child.waitUntilExit()
     precondition(!exit.isAlive() && !exit.isAlive())
-    let target = Target(pid: child.processIdentifier, parent: getppid(), bundle: bundle, launched: Date())
+    let target = Target(pid: child.processIdentifier, parent: getppid(), bundle: bundle, started: timeval())
     var driver = Driver(binding: .bound(target, exit), confirmation: Confirmation(trigger: "decision", prior: []))
     precondition(driver.response(["command": "trusted"])["error"] as? String == "INVALID_APP")
     if case .expired = driver.binding {} else { preconditionFailure("binding was not retired") }
