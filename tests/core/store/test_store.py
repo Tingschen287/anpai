@@ -210,6 +210,33 @@ class StoreTests(unittest.TestCase):
         self.assertFalse(status["can_write"])
         self.assert_code("CONFLICT", self.store.acquire_lease, "r", "owner", "window", "2099-01-01T00:00:00Z")
 
+    def test_lease_expiry_survives_rejected_renewal_and_outer_rollback(self):
+        before, expiry, after = ("2030-01-01T00:00:00Z", "2030-01-01T00:00:01Z", "2030-01-01T00:00:02Z")
+        with patch("core.store.sqlite._now", return_value=before):
+            lease = self.store.acquire_lease("r", "owner", "window", expiry)
+        handle = lease["lease_id"], lease["generation"]
+        with self.assertRaisesRegex(StoreError, "expired lease"):
+            with self.store._write():
+                self.store.register_input_resource("rolled-back", "fake")
+                self.store.renew_lease("r", *handle, "2030-01-01T00:01:00Z", now=after)
+
+        with Store(self.db) as reopened:
+            self.assertFalse(reopened.lease_status("s", lease_id=handle[0], generation=handle[1],
+                                                   now=before)["can_write"])
+            self.assert_code("NOT_FOUND", reopened.check_lease_available, "rolled-back", "window")
+            self.assert_code("CONFLICT", reopened.renew_lease, "r", *handle, expiry, now=before)
+
+    def test_lease_expiry_survives_refused_terminal_takeover(self):
+        before, expiry, after = ("2030-01-01T00:00:00Z", "2030-01-01T00:00:01Z", "2030-01-01T00:00:02Z")
+        with patch("core.store.sqlite._now", return_value=before):
+            lease = self.store.acquire_lease("r", "owner", "terminal", expiry)
+        for at in (after, before):
+            with self.subTest(at=at), patch("core.store.sqlite._now", return_value=at):
+                with self.assertRaisesRegex(StoreError, "cannot confirm"):
+                    self.store.acquire_lease("r", "owner", "window", "2030-01-01T00:01:00Z")
+        self.assertFalse(self.store.lease_status("s", lease_id=lease["lease_id"],
+                                                 generation=lease["generation"], now=before)["can_write"])
+
     def test_concurrent_lease_acquisition_has_one_winner(self):
         barrier = threading.Barrier(2)
         results = []

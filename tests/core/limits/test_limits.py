@@ -171,6 +171,31 @@ class QuotaTests(unittest.TestCase):
         event = self.store.get_event('pending')
         self.assertIsNone(quota.queued_snapshot(event, 'bot', reservation))
 
+    def test_known_expired_lease_cannot_revive_after_clock_rollback(self):
+        self.store.create_bot('lease-bot', 'lease-bot', {})
+        self.store.create_session('lease-session', 'lease-bot', 'fake', 'human', '/work')
+        self.store.register_input_resource('resource', 'fake', 'native')
+        self.store.link_session_resource('lease-session', 'resource')
+        before, expiry, after = ('2026-11-10T00:00:00Z', '2026-11-10T00:00:01Z',
+                                 '2026-11-10T00:00:02Z')
+        with patch('core.store.sqlite._now', return_value=before):
+            lease = self.store.acquire_lease('resource', 'owner', 'window', expiry)
+
+        def can_write(at, handle=lease):
+            return self.store.lease_status('lease-session', lease_id=handle['lease_id'],
+                                           generation=handle['generation'], now=at)['can_write']
+
+        self.assertTrue(can_write(before))
+        self.assertFalse(can_write(after))
+        self.store.close()
+        self.store = Store(self.db)
+        self.assertFalse(can_write(before))
+        with patch('core.store.sqlite._now', return_value=before):
+            takeover = self.store.acquire_lease('resource', 'owner', 'window', after)
+        self.assertEqual(takeover['generation'], lease['generation'] + 1)
+        self.assertFalse(can_write(before))
+        self.assertTrue(can_write(before, takeover))
+
     def test_global_trip_remains_visible_across_midnight_restart_and_human_work(self):
         limits = {s: dict(v) for s, v in LIMITS.items()}
         limits['global']['wakeups'] = 1
