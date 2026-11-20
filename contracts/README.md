@@ -287,3 +287,68 @@ Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected
 同一 thread 后续事件累计 turns/hops，thread 额度不因跨日重置，第 9 跳拒绝；bot/source/global 的日窗口按已配置时区计算，但已熔断状态不随窗口或重启自动解除。
 
 `POST /v1/limits/reset` 是只增的人工解除入口，带 `Idempotency-Key`，正文 `{scope,key}`（scope 为 bot/source/thread/global，global 的 key 为 `*`）。只接受本机 owner window 主体；bot、event 会话及插件拒绝且留审计。解除该身份已熔断的额度桶，按当前启动配置重新开始准入，返回 `{items,next_after}` 的 Limit 列表；记录操作人、时间、桶和解除前用量。存在未入账用量 `USAGE_UNRECORDED` 时禁止解除。`GET /v1/limits` 的 `tripped` 继续公开熔断状态。理由：owner 1A 要求停下等人，同时复用已有 Limit 形状，不新增配置写入口。
+
+## MS 主管改造
+
+本节描述已合入的服务行为，等待 owner 确认旧用法变更。[MS HTTP](ms.openapi.json) 引用现有的 Run、Task、Decision、Ref 等形状。[MS 本机签名桥](ms-human-proof.schema.json) 定义新增的三种签发请求及回包。[MS 存储](ms.store.sql) 描述账本初始化时加建的表、索引和闸门。现有 HTTP、WS、插件和签名桥 schema 及 A2 夹具可继续使用。新的独立投影经 HTTP 查询，仍用原有 WS 类型刷新相关对象。
+
+### 改变旧用法的地方
+
+- 原来主管提问或派活后可以把这轮挂着等，现在等待命令会立即被拒、这轮也只能查一次账，靠等待脚本或工具暂停继续原轮的流程要在问完或派完后结束本轮。
+- 原来主管可以自己查文件、改东西、跑命令或提交验收，现在主管只接话、问人、管任务、派活和查一次账，原先让主管亲自做这些事的流程要把工作派给执行者或独立验收者。
+- 原来同一个外部话题的每条跟进都会先分诊，现在绑定有效且通过检查的跟进会直接给已授权的执行者开一个独立会话，依赖每条跟进都先经过分诊或叫醒主管的流程会受影响。
+- 原来主管要到原轮或账本里找答复和交回，现在答复、交回及需要通知的后台结果会排队回到原对话开新一轮，等上一轮结束才送达，追踪结果的脚本要按新轮和送达回执关联。
+
+### 待收与新轮（#102、#104，验收 01–05、08–09、16–17）
+
+服务给非外部来源的原会话登记对话归属。对话 ID 起于最初的 Session，签名续接出来的 Session 继承它。签答保存和待收同事务，交回及获准转发和待收同事务。后台结算也同事务记结果和所需待收。原件仍从 Decision、Message 或 Run 读取，待收项存来源引用、收件人、对话和次序。按 `(recipient_bot_id, source_kind, source_id)` 去重，交回重投和转发用原 mid，同键指向另一对话报 `409 CONFLICT`。
+
+后台结果按 Run 和 `run.status:<状态>` 去重。成功且有关联的未答 Decision 时记 `needs_decision`。存在交回或 Run 未成功结案时记 `result`，其中已有交回就复用其待收项。成功、无交回、无待答决定则记 `silent`，只留账。人工裁定造成新的 Run 状态时可以另记一次结果。缺 Turn 的结果记录保留空 `turn_id`。
+
+`GET /v1/inbox/{bot_id}/items` 返回 `items`、排他的数字游标 `next_after` 和最新 `recovery`。没有下一页或没有恢复记录时相应值为 `null`。窗口可读该 bot 队列。获权会话的 `items` 限于自己的 bot 和对话，`recovery` 仍为该 bot 队列的最新恢复记录。项中的 `origin_turn_id`、`blocked_reason`、`receipt_id`、`receipt` 总有键，缺值为 `null`。只有 `START_UNCONFIRMED` 项另外带 `display_status: "待核查"` 与原启动意图 `start`。持久队列按收件 bot 的 `enqueue_seq` 领取，队首阻塞时后面的项继续等。当前轮、未解决的未知轮和租约闸门都会阻止新轮，早到的输出、result 或停止受理不放行下一轮。不同 bot 可并行。
+
+先记录启动意图和独立的回送消息与 Turn ID，再写消息和新轮。连接器确认输入实际开始时才写收据并标为 `delivered`。早于启动的预留可在证明未启动时重用，已进入不明状态就留原记录。重启时只为尚未送达的队列创建待确认恢复。原会话需要续接时先按现有入口验证停稳、租约及 `issue_resume`。待收恢复另用 `POST /v1/inbox/{bot_id}/resume`，传 `recovery_id`、`confirm: true` 和 `issue_inbox_resume` 签发的单次证明。证明绑定人、bot、恢复记录和服务代次。恢复只释放等确认的队列项，已经送达和启动不明的项不重放。本版没有补写不明启动回执的独立接口。
+
+`anpai ask` 立即返回决定。主管以 `X-Anpai-Wait` 查询会收到 `403 FORBIDDEN`，CLI 非零退出，提示「结束本轮，答复或结果会作为新消息送达。」查询预算由服务按活跃 Turn 扣一次，工具包装、多个查询入口和后台运行共用该预算。答复是否有效取决于 Decision 的有效期，和旧的 300 秒客户端等待无关。四家连接器走相同的服务回送路径。
+
+### 主管能力、派工与分工表（#106、#112、#119，验收 06–10、16–17）
+
+主管能力上限为 `conversation`、`decision`、`task`、`dispatch`、`ledger_read_once`。服务核对当前角色及该会话锁定的 Bot 版本，角色变化需要新建会话。有效能力仅可收窄上限。配置失效或连接器无法证明限权时拒绝启动。窗口可用 `GET /v1/connectors/{id}/supervisor-capability` 读取 `{effective,capabilities,reason?}`。当前主线的四家原生连接器均无已验证的主管限权声明，本次无窗口验收使用声明能力的假连接器。
+
+`POST /v1/supervisor/tools` 接受已授权主管的结构化 `status`、`ask`、`task`、`dispatch`，并交给既有处理器验证身份、所需幂等键和操作权限。主管仍可按权限请求旧式派工 `POST /v1/runs`。按角色派工使用 `POST /v1/tasks/{id}/dispatch`，传 `task_revision`、`role` 和可选的 `override_reason`、`effort_reason`，受理返回 `201 {run}`。CLI 的 `anpai dispatch <任务 ID>` 含 `role` 时用新路径，成功向 stdout 输出内层 Run。服务选候选、验证额度、修订、目录、Brief 和租约，备新 Session 后提交 Run。主管首次输入和执行派工都使用实际 Bot 版本已登记的岗位说明和摘要，读取失败或摘要漂移会拒绝该启动或候选。单个候选配置坏了可以继续选其他合格候选；独立验收门禁照常生效。
+
+窗口用 `GET/PUT /v1/dispatch/rules` 获取或保存分工表。输入为 `{roles,rules}`，返回另带 `revision`，初始为 0。更新带 `Idempotency-Key` 和带引号的 `If-Match`。候选名称引用已登记 Bot，规则按生效日期、文件顺序和原 `prefer/demote/disable` 规则执行。坏设置拒绝保存，已生效版本保留。
+
+可记录的派工前失败返回 `409 CONFLICT`。用错误的 `request_id` 经 `GET /v1/tasks/{id}/dispatch-blocks` 关联 `selection`、`session` 或 `admission` 报告。同键同请求重试复用报告。常见报告原因有 `NO_ELIGIBLE_EXECUTOR`、`QUOTA_UNAVAILABLE`、`CONNECTOR_NOT_CONFIGURED`、`BRIEF_UNAVAILABLE`、`WORKDIR_UNCONFIRMED`、`TASK_REVISION_CONFLICT`、`TASK_RUN_ACTIVE` 和 `WORKDIR_BUSY`。报告含摘要和下一步，当前 `evidence_refs` 为空数组。后台执行失败通过原 Run、Turn 和后台结果查询。
+
+### 同串直通（#120、#121、#123、#122，验收 11–16）
+
+只有宿主认证且获授权的外部插件来报才可用完整 `(source, group_id, thread_id)` 绑定。任一标识缺失走逐事件入口。HTTP 自报群串返回 403，插件错用来源、绑定属于别的插件等也会被拒绝。首条外部事件须已分诊进列表并关联任务的主管。窗口经 `POST /v1/events/{id}/assign` 指定 `{task_id,task_revision,worker_bot_id}`，服务检查任务、执行者和隔离档，用新的隔离 Session 处理首条并返回 `201 ThreadBinding`。活的引用固定为 `work_ref: {kind:"task",id}`。数据库记录首事件、任务修订和授权人，公开形状只给首 Session、grant ID、任务引用和绑定状态。一个可信三元组同时最多有一个活动绑定，重复或并发抢绑报 409。窗口单独读取 `GET /v1/thread-bindings/{id}` 和 `GET /v1/thread-bindings/{id}/deliveries`。直接写绑定对象或投递记录返回 403。
+
+处理跟进先查已存在的投递和活动绑定，再决定是否走正常分诊。活动绑定的跟进按 `event_id` 只建一条持久投递，按全局递增的 `enqueue_seq` 为每个小弟依序领取。小弟忙时等待，普通轮结束仍保留绑定，未解决的未知轮阻挡启动。直通占位后使用原事件和已过滤的首事件摘要，重新核对 trust、来源与授权、已配置的监听规则、过滤和隔离档，再过既有额度准入并准备全新隔离 Session。发送前复查活动绑定、正文与摘要、隔离和已预留的额度。获准投递按事件、消息、轮次记账，连接器确认输入开始时才是 `delivered` 与 `final_route: "direct"`。重投复用原记录和额度归属。衔接状态有 `queued`、`starting` 和 `blocked`，尚未判定去向时省略 `final_route`。
+
+结案或作废，或由窗口用 `POST /v1/thread-bindings/{id}/revoke` 加空 JSON 对象撤回授权，会持久解绑；来源或小弟资格失效也触发解绑。只有还未路由且未关联 Session、消息或 Turn 的排队项，以及符合这些条件、因 `WORKER_BUSY` 阻塞的项，可以重新决定去向。任务结束时仍合规的积压先记 `rerouted/triage`，再走正常分诊一次，发送前重新检查来源和正常路径的监听、隔离、额度。撤权或已经受限的积压记 `blocked/denied`。发送前失权的已准备直通项也会拒绝；启动不明的 `starting` 项在恢复时保守置为 `blocked`，保留已从账本确认的关联且不另路重放。
+
+发送和对外动作分别过闸门。直通沿用每 bot、source、thread、global 的额度及第 9 跳拒绝，不能扩大工具权限或共享记忆权限。获准启动后产出的动作仍过动作闸门，人工批准后要重新评估。对外动作继续为 `shadow=true, executed=false`。
+
+### 后台停止和人工裁定（#115、#116，验收 04、18、20）
+
+`POST /v1/runs/{id}/interrupt` 需要 `{turn_id,proof}` 和幂等键，证明由签名桥 `issue_run_interrupt` 签发并绑定本机 owner 和精确 Run、Turn。本实现的后台 Run 与其 Turn ID 相同，服务还核对会话归属。请求无需窗口持有执行租约；服务检查自己记录的租约来源、资源和代次，必要时接管可证明来源的过期租约，提交专用停止 fence 后才发信号。成功受理返回 `201 {run_id,turn_id,state:"cancel_pending"}`。无可证明的租约来源或活轮时可能返回 `409 TURN_STOP_UNCONFIRMED`；对象或状态冲突、连接器证实未发出请求时返回 `409 CONFLICT`。用同键重试不会再发信号；停止结果查原 Run、Turn 和停稳证据。
+
+`GET /v1/runs/{id}/resolution` 只给受信本机签名 owner 读取。投影含原 Run、Task 修订、工作目录、Session 摘要、Turn（可为空）、进程及采集缺口、停稳证据与可读性、过滤错误、交回、逐项产物、可选动作、最近裁定和当前 `view_id`。没有可核实证据时显示 `missing` 或 `insufficient`。主进程退出、租约过期、第一段 output 或缺原生会话 ID 都不足以证明旧执行及其后代停稳。
+
+`POST /v1/runs/{id}/resolution` 需要 `{view_id,choice,note,confirm:true,proof}`。理由须非空白且最多 4096 UTF-8 字节；裁定选项为 `done`、`failed`、`keep_unknown`。签名用途 `issue_run_resolution` 绑定人、Run、视图、选项和理由摘要。服务按幂等键核对原响应后，验证仍为 `unknown` 且视图未变，消费证明、写下所见证据与裁定，再按门禁结算。返回 `200`，包含 `resolution_id`、`run_id`、`choice`、`applied_status`、`stop_status`、`decided_at`。有可靠停稳证据才可结失败，结完成另需已核验的产物或来自已成功 Turn 的可读交回；证据不足或选择保留时只记人的意见，继续占用原任务和目录。重试原键原文返回原收据；改内容或过时视图报 409。裁定不补写 Turn 的人工续接记录、不重开旧轮、不自动重派，结案仍按原 Review 等门禁。
+
+新增签名请求仍走私有本机 socket 的逐行 JSON，签发响应为 `issued` 或 `error`。证明最长 60 秒、单次、按用途隔离；422 等旧业务码保持原含义。原签答和续接证明沿用原形状。通用错误为 `{error:{code,message,request_id}}`，无效输入 400，未认证 401，缺权 `403 FORBIDDEN`，缺错签名 `403 HUMAN_PROOF_REQUIRED`，状态及重试冲突仍为 409。Run 停止未确认使用既有 `TURN_STOP_UNCONFIRMED`。报告 `reason_code`、解绑和投递 `reason` 用于解释记录，和 HTTP `error.code` 独立。服务异常可返回 `500 INTERNAL_ERROR`。
+
+如果正常结算和标记 `unknown` 都写失败，日志保留双失败，账上未结 Run 继续卡住任务和相关改动目录。重启优先根据账上已完成的 Turn 对账，再把余下受影响的执行记为未知，按已持久化证据核查，不自动重放。
+
+### Run 成绩账（#107，验收 19）
+
+`GET /v1/runs/{id}/scorecard` 按原任务读取权限返回独立投影。请求模型从第一条 `run.created` 读取，实际模型从本轮非迟到的结构化 `done/error` 读取，`actual_model_ref` 为 `{turn_id,event_seq}`。只有可用自动换人回执及上一个同任务、同修订、失败 Run 的受信失败事件共同证明时，才填 `previous_run_id` 及 `change_reason: {kind:"automatic",code,evidence_ref}`。手工改派及历史缺证时这两项为 `null`。本次运行的产物逐项按目录身份、可读性、相对路径和哈希复核；没有合格产物时 `artifact_dir` 是 `null` 且 `artifacts` 为空。读取投影不改写旧 Run、事件、旧成绩和旧生命周期形状。
+
+用量三项为输入、输出和缓存输入。增量按非迟到可信事件去重，累计数比对同一 Session 最近终态 Turn 的可信检查点，按方向取差额。累计缺基线、计数回拨、样本冲突或缺失时用 `tokens:null,reliability:"unknown",reason_code`，可信零才填 0；没有证据支持计法时 `basis:"unknown"`。Kimi 的上下文用量不当成计费 token。成绩账由现有记录和文件投影，SQL 中无需新增成绩账表。
+
+### 校验
+
+`python3 -m unittest contracts.test_contracts -v` 同时运行原 187 项和 MS 新增 17 项。可用 `python3 -m unittest contracts.test_ms_contracts -v` 单独运行新增项。A2 冻结提交 `da2bc57f61881070121f5c1196b97a5f33fe4b39` 的契约树为 `f681afb44ab5149442a34ac69fd0b4b42e549ba1`。MS 测试与产品路由、签发输入和账本 DDL 核对。无界面行为由 `tests/acceptance/ms/acceptance.sh` 复验。实际 Mac 窗口停止、租约以及四家真实连接器的主管限权由 owner 实机验证。

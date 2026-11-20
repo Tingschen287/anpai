@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Anpai MS local signing bridge messages",
+  "description": "Additional MS proof requests and their signing-bridge replies, one JSON object per line.",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {"const":"issue_inbox_resume"},
+        "request_id": {"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "bot_id": {"type":"string","minLength":1,"maxLength":128},
+        "recovery_id": {"type":"string","minLength":1,"maxLength":128},
+        "service_generation": {"type":"string","minLength":1,"maxLength":128}
+      },
+      "required": ["type","request_id","bot_id","recovery_id","service_generation"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {"const":"issue_run_interrupt"},
+        "request_id": {"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "run_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+        "turn_id": {"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"}
+      },
+      "required": ["type","request_id","run_id","turn_id"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {"const":"issue_run_resolution"},
+        "request_id": {"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "run_id": {"type":"string","minLength":1,"maxLength":128},
+        "view_id": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+        "choice": {"type":"string","enum":["done","failed","keep_unknown"]},
+        "note": {"type":"string","maxLength":4096,"pattern":"\\S","description":"Non-blank text. The service also enforces a 4096-byte UTF-8 limit."}
+      },
+      "required": ["type","request_id","run_id","view_id","choice","note"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {"const":"issued"},
+        "request_id": {"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "proof": {"type":"string","pattern":"^[a-f0-9]{64}$"},
+        "expires_at": {"type":"string","format":"date-time"}
+      },
+      "required": ["type","request_id","proof","expires_at"],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {"const":"error"},
+        "request_id": {"type":"string","pattern":"^[a-f0-9]{32}$"},
+        "code": {"type":"string","enum":["INVALID_REQUEST","FORBIDDEN","CONFLICT","UNAVAILABLE"]}
+      },
+      "required": ["type","request_id","code"],
+      "additionalProperties": false
+    }
+  ]
+}
