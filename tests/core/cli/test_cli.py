@@ -55,7 +55,7 @@ class FixtureBackend:
             if operation_id == 'post_decisions':
                 return self.create(body, headers, session)
             if operation_id == 'get_decisions':
-                return self.list_decisions(query, session)
+                return self.list_decisions(query, session, headers)
             if operation_id in ('post_tasks', 'post_runs', 'post_reviews'):
                 self.seen.append({'op': operation_id, 'session': session, 'key': headers.get('Idempotency-Key'),
                                   'body': body})
@@ -91,9 +91,12 @@ class FixtureBackend:
         self.idem[(session, key)] = (canonical, 201, stored)
         return 201, copy.deepcopy(stored)
 
-    def list_decisions(self, query, session):
-        self.seen.append({'op': 'get_decisions', 'session': session, 'after': query.get('after')})
+    def list_decisions(self, query, session, headers):
+        self.seen.append({'op': 'get_decisions', 'session': session, 'after': query.get('after'),
+                          'wait': headers.get('X-Anpai-Wait')})
         self.get_count += 1
+        if session == 'supervisor-session' and headers.get('X-Anpai-Wait') is not None:
+            return 403, error_payload('FORBIDDEN', '结束本轮，答复会作为新消息送来', 'fixture-wait')
         if self.mode == 'fail_get' and self.get_count > 1:
             return 500, error_payload('NOT_IMPLEMENTED', 'injected', 'fixture-get')
         after = int(query.get('after') or 0)
@@ -363,6 +366,19 @@ class HappyPathTests(ServiceCase):
         self.assertNotIn('forged-id', proc.stdout)
         self.assertEqual(self.backend.calls, ['post_decisions'])
 
+    def test_supervisor_wait_fails_fast_with_server_migration_hint(self):
+        created = self.assert_ok(self.ask('--context', '主管不等待', '--option', 'yes', '--recommend', 'yes',
+                                         session='supervisor-session'))
+        started = time.monotonic()
+        proc = self.cli(['wait', created['id'], '--timeout', '5'],
+                        env=self.env(ANPAI_SESSION='supervisor-session'))
+        self.assertLess(time.monotonic() - started, 3)
+        body = self.assert_error(proc, 'FORBIDDEN')
+        self.assertIn('结束本轮', body['error']['message'])
+        self.assertIn('新消息', body['error']['message'])
+        self.assertEqual(self.backend.decisions[created['id']]['state'], 'open')
+        self.assertEqual(self.backend.seen[-1]['wait'], created['id'])
+
     def test_wait_returns_the_answer(self):
         created = self.assert_ok(self.ask('--context', '等答复', '--option', 'yes', '--option', 'no', '--recommend', 'yes'))
         proc = subprocess.Popen([str(BIN), 'wait', created['id'], '--timeout', '5'], text=True,
@@ -428,7 +444,8 @@ class OfflineTests(unittest.TestCase):
             (['ask', '--help'], ('--context', '--option', '--recommend', '--idempotency-key',
                                  'DecisionInput', 'ANPAI_SESSION', 'ANPAI_BASE_URL', 'ANPAI_TOKEN_FILE',
                                  '0600', '不会编造')),
-            (['wait', '--help'], ('决定 id', '--timeout', '300', '不输出决定 id')),
+            (['wait', '--help'], ('决定 id', '--timeout', '300', '不输出决定 id',
+                                 '主管', '结束本轮', '新消息', '其他角色')),
             (['status', '--help'], ('/v1/status', 'ANPAI_SESSION')),
         ):
             proc = self.cli(args)
