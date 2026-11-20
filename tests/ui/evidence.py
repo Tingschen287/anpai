@@ -129,9 +129,13 @@ def record(results, run_id, step, service, ax=None):
     if ax is not None:
         try:
             reply = ax.call('tree')
-            focus = ax.call('focus') if reply.get('ok') else {}
+            try:
+                focus = ax.call('focus') if reply.get('ok') else {}
+            except Exception:
+                focus = {}
+            focus_node = focus.get('node') if isinstance(focus, dict) and focus.get('ok') else None
             tree = {'nodes': [safe_node(row) for row in reply.get('nodes', [])],
-                    'focus': safe_node(focus['node']) if focus.get('ok') else None}
+                    'focus': safe_node(focus_node) if isinstance(focus_node, dict) else None}
             if not reply.get('ok'):
                 code = reply.get('error')
                 tree['error'] = code if code in DIAGNOSTIC_ERRORS else 'AX_ERROR'
@@ -150,4 +154,4 @@ def record(results, run_id, step, service, ax=None):
             names.append(path.name)
         except (OSError, TypeError):
             names.append(f'{suffix} 写入失败')
-    return '，'.join(names)
+    return '，'.join(names), tree

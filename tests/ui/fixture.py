@@ -30,7 +30,7 @@ def configuration(root=None):
     ]
     if root is not None:
         tool = [sys.executable, '-B', str(Path(__file__).with_name('fake_work.py').resolve()), str(root)]
-        cases = [('^UI派活$', 'dispatch'), ('^UI整理交回$', 'summarize'), ('^UI收尾$', 'finish'),
+        cases = [(r'(?:\A|\n\n)UI派活\Z', 'dispatch'), ('^UI整理交回$', 'summarize'), ('^UI收尾$', 'finish'),
                  ('^UI验收返工$', 'rework'), ('^UI验收通过$', 'pass'),
                  ('^Task: UI改动活', 'change'), ('^Task: UI只查活', 'read')]
         for match, operation in cases:

@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import subprocess
@@ -244,6 +245,59 @@ else:
         result = self.run_script(FAKE_TRUST_FAIL='1')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('身份已导入，但未完成信任', result.stderr)
+
+
+class ScreenLockStatusTests(unittest.TestCase):
+    def assert_plist_status(self, root, expected):
+        result = subprocess.CompletedProcess(args=['ioreg'], returncode=0, stdout=plistlib.dumps(root))
+        with patch.object(harness.subprocess, 'run', return_value=result) as command:
+            self.assertIs(harness.screen_lock_status(), expected)
+        self.assertEqual(command.call_args.args[0], ['/usr/sbin/ioreg', '-n', 'Root', '-d1', '-a'])
+
+    def test_locked_unlocked_and_missing_lock_key(self):
+        for session, expected in (({'CGSSessionScreenIsLocked': True}, True),
+                                  ({'CGSSessionScreenIsLocked': False}, False), ({}, False)):
+            with self.subTest(session=session):
+                session['kCGSSessionOnConsoleKey'] = True
+                for root in ({'IOConsoleUsers': [session]}, [{'IOConsoleUsers': [session]}]):
+                    self.assert_plist_status(root, expected)
+
+    def test_only_the_current_console_session_is_used(self):
+        background = {'kCGSSessionOnConsoleKey': False, 'CGSSessionScreenIsLocked': True}
+        console = {'kCGSSessionOnConsoleKey': True, 'CGSSessionScreenIsLocked': False}
+        self.assert_plist_status([{'IOConsoleUsers': [background, console]}], False)
+        background['CGSSessionScreenIsLocked'], console['CGSSessionScreenIsLocked'] = False, True
+        self.assert_plist_status([{'IOConsoleUsers': [background, console]}], True)
+        del console['CGSSessionScreenIsLocked']
+        self.assert_plist_status([{'IOConsoleUsers': [background, console]}], False)
+
+    def test_missing_or_ambiguous_console_and_invalid_values_are_unknown(self):
+        cases = [[], [{}], [{'IOConsoleUsers': []}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': False}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': 'yes'}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True},
+                                      {'kCGSSessionOnConsoleKey': 'yes'}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True},
+                                      {'kCGSSessionOnConsoleKey': True}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True,
+                                       'CGSSessionScreenIsLocked': 'false'}]}],
+                 [{'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True,
+                                       'CGSSessionScreenIsLocked': 0}]}]]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assert_plist_status(case, None)
+
+    def test_unreadable_plist_and_ioreg_failure_are_unknown(self):
+        for payload in (b'not a plist', b'<?xml version="1.0"?><plist><dict>'):
+            result = subprocess.CompletedProcess(args=['ioreg'], returncode=0, stdout=payload)
+            with patch.object(harness.subprocess, 'run', return_value=result):
+                self.assertIsNone(harness.screen_lock_status())
+        failures = (OSError('unavailable'), subprocess.TimeoutExpired('ioreg', 1),
+                    subprocess.CalledProcessError(1, 'ioreg'))
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__), \
+                 patch.object(harness.subprocess, 'run', side_effect=failure):
+                self.assertIsNone(harness.screen_lock_status())
 
 
 class GateTests(unittest.TestCase):
@@ -632,6 +686,84 @@ class RuntimeReadinessTests(unittest.TestCase):
 
 
 class PreflightTests(unittest.TestCase):
+    def test_locked_or_unknown_milestone_exits_before_helper_and_cooldown(self):
+        for status, message in ((True, run.LOCKED_MESSAGE), (None, run.UNKNOWN_LOCK_MESSAGE)):
+            for argument in ('--milestone', '--recover-after-crash'):
+                with self.subTest(status=status, argument=argument):
+                    output = io.StringIO()
+                    with patch.object(run, 'screen_lock_status', return_value=status), \
+                         patch.object(run, 'prepare_helper') as helper, patch.object(run, 'AX') as ax, \
+                         patch.object(run, 'Gate') as gate, patch.object(run.subprocess, 'Popen') as popen, \
+                         patch.object(sys, 'argv', ['run.py', argument]), contextlib.redirect_stdout(output):
+                        self.assertNotEqual(run.main(), 0)
+                    self.assertIn(message, output.getvalue())
+                    helper.assert_not_called()
+                    ax.assert_not_called()
+                    gate.assert_not_called()
+                    popen.assert_not_called()
+
+    def test_ioreg_output_reaches_the_preflight_gate(self):
+        locked = plistlib.dumps({'IOConsoleUsers': [{'kCGSSessionOnConsoleKey': True,
+                                                     'CGSSessionScreenIsLocked': True}]})
+        cases = ((subprocess.CompletedProcess(['ioreg'], 0, stdout=locked), run.LOCKED_MESSAGE),
+                 (subprocess.CalledProcessError(1, 'ioreg'), run.UNKNOWN_LOCK_MESSAGE))
+        for result, message in cases:
+            with self.subTest(message=message):
+                output = io.StringIO()
+                fake_ioreg = {'side_effect': result} if isinstance(result, Exception) else {'return_value': result}
+                with patch.object(harness.subprocess, 'run', **fake_ioreg), \
+                     patch.object(run, 'prepare_helper') as helper, patch.object(run, 'Gate') as gate, \
+                     patch.object(run, 'AX') as ax, patch.object(sys, 'argv', ['run.py', '--milestone']), \
+                     contextlib.redirect_stdout(output):
+                    self.assertNotEqual(run.main(), 0)
+                self.assertIn(message, output.getvalue())
+                helper.assert_not_called()
+                gate.assert_not_called()
+                ax.assert_not_called()
+
+    def test_check_reports_each_screen_state_and_checks_permission(self):
+        for status, fragment in ((True, '锁'), (False, '未锁'), (None, '无法判断')):
+            with self.subTest(status=status):
+                output = io.StringIO()
+                ax = Mock()
+                ax.call.return_value = {'ok': True, 'trusted': True}
+                with patch.object(run, 'screen_lock_status', return_value=status), \
+                     patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                     patch.object(run, 'Gate') as gate, patch.object(run.subprocess, 'Popen') as popen, \
+                     patch.object(sys, 'argv', ['run.py', '--check']), contextlib.redirect_stdout(output):
+                    self.assertEqual(run.main(), 0 if status is False else 1)
+                self.assertIn('屏幕', output.getvalue())
+                self.assertIn(fragment, output.getvalue())
+                ax.call.assert_called_once_with('trusted')
+                ax.close.assert_called_once_with()
+                gate.assert_not_called()
+                popen.assert_not_called()
+
+    def test_lock_before_launch_closes_service_without_cooldown_or_app(self):
+        for status, message in ((True, run.LOCKED_MESSAGE), (None, run.UNKNOWN_LOCK_MESSAGE)):
+            with self.subTest(status=status), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                ax, service = Mock(), Mock()
+                ax.call.side_effect = [{'trusted': True}, {'ok': True, 'running': False},
+                                       {'ok': True, 'running': False}]
+                output = io.StringIO()
+                with patch.object(run, 'screen_lock_status', side_effect=[False, status]) as lock_status, \
+                     patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                     patch.object(run, 'Gate') as gate_class, patch.object(run, 'Service', return_value=service), \
+                     patch.object(run, 'RESULTS', Path(tmp)), patch.object(run.subprocess, 'run'), \
+                     patch.object(run.subprocess, 'Popen') as popen, \
+                     patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
+                     patch.object(sys, 'argv', ['run.py', '--milestone']), contextlib.redirect_stdout(output):
+                    with self.assertRaisesRegex(RuntimeError, re.escape(message)):
+                        run.main()
+                self.assertEqual(lock_status.call_count, 2)
+                gate = gate_class.return_value.__enter__.return_value
+                gate.record.assert_not_called()
+                popen.assert_not_called()
+                service.start.assert_called_once_with()
+                service.close.assert_called_once_with()
+                ax.close.assert_called_once_with()
+                self.assertEqual(list(Path(tmp).rglob('last-run.json')), [])
+
     def test_binding_mismatch_only_terminates_the_spawn_handle(self):
         rejected = {'ok': False, 'stage': 'BUNDLE_URL_MISMATCH', 'title': 'SECRET',
                     'facts': {'path_matches': False, 'url_present': 'SECRET', 'path': 'SECRET'}}
@@ -654,7 +786,8 @@ class PreflightTests(unittest.TestCase):
                                  b'dyld[81]: Library not loaded: SECRET\nSECRET unknown\n')
                     return process
 
-                with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                with patch.object(run, 'screen_lock_status', return_value=False), \
+                     patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
                      patch.object(run, 'Gate'), patch.object(run, 'Service', return_value=service), \
                      patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
                      patch.object(run, 'wait_for', probe), patch.object(run.subprocess, 'run'), \
@@ -701,7 +834,8 @@ class PreflightTests(unittest.TestCase):
             def close(self):
                 pass
         out = io.StringIO()
-        with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', DeniedAX), \
+        with patch.object(run, 'screen_lock_status', return_value=False), \
+             patch.object(run, 'prepare_helper'), patch.object(run, 'AX', DeniedAX), \
              patch.object(run, 'Gate', side_effect=AssertionError('gate used')), \
              patch.object(run.Service, 'start', side_effect=AssertionError('service started')), \
              patch.object(sys, 'argv', ['run.py']), contextlib.redirect_stdout(out):
@@ -713,7 +847,8 @@ class PreflightTests(unittest.TestCase):
         class AllowedAX:
             def call(self, command, **_): return {'ok': True, 'trusted': True}
             def close(self): pass
-        with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', AllowedAX), \
+        with patch.object(run, 'screen_lock_status', return_value=False), \
+             patch.object(run, 'prepare_helper'), patch.object(run, 'AX', AllowedAX), \
              patch.object(run, 'Gate', side_effect=AssertionError('gate used')), \
              patch.dict(os.environ, {'CI': 'true'}), patch.object(sys, 'argv', ['run.py', '--milestone']):
             with self.assertRaisesRegex(RuntimeError, 'CI 中禁止'):
@@ -732,6 +867,15 @@ class PreflightTests(unittest.TestCase):
             parsed = core.testing.load(config)
         self.assertEqual(len(parsed['scripts']), 7)
         self.assertEqual(fixture.supervisor()['executors'][0]['cli'], 'fake')
+
+    def test_first_supervisor_message_selects_the_dispatch_fixture(self):
+        config = fixture.configuration('/private/tmp/ui-fixture')
+        dispatch = next(item for item in config['fake']['scripts']
+                        if any(step.get('run', [None])[-1] == 'dispatch' for step in item['steps']))
+        pattern = dispatch['match']
+        self.assertIsNotNone(re.search(pattern, 'UI派活'))
+        self.assertIsNotNone(re.search(pattern, '合成岗位说明\n\nUI派活'))
+        self.assertIsNone(re.search(pattern, '合成岗位说明\n\n其他UI派活'))
 
 class ResultTests(unittest.TestCase):
     def test_step_table_covers_runner_in_order_and_only_depends_on_earlier_steps(self):
@@ -775,6 +919,62 @@ class ResultTests(unittest.TestCase):
                     self.assertIn('bot-executor-*-' + field, product)
             else:
                 self.assertIn(actual, product, selector)
+
+    def test_no_window_tree_stops_without_recovery_or_later_steps(self):
+        replies = ({'ok': True, 'nodes': [{'role': 'AXApplication', 'parent': None}]},
+                   {'ok': False, 'error': 'WINDOW_NOT_FOUND'})
+        for reply in replies:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                root = Path(tmp)
+                (root / 'service.log').write_text('')
+                service = Mock(root=root)
+                ui = Mock(run_id='safe', notes=[])
+                def ax_call(command, **_):
+                    if command == 'tree':
+                        return reply
+                    raise RuntimeError('focus unavailable')
+                ui.ax.call.side_effect = ax_call
+                later = Mock(return_value='通过')
+                with patch.object(runtime, 'RESULTS', root):
+                    suite = runtime.Suite(ui, service)
+                    def fail():
+                        raise runtime.CheckFailed('等待超时：section-conversation')
+                    suite.run('m1-4', fail)
+                    suite.run('m1-5', later)
+                self.assertEqual(suite.rows[0][2:4], ('失败', '窗口不可见（可能锁屏或熄屏）'))
+                self.assertTrue(all(row[2] == '未执行' for row in suite.rows[1:]))
+                later.assert_not_called()
+                ui.recover.assert_not_called()
+                self.assertEqual([c.args[0] for c in ui.ax.call.call_args_list].count('tree'), 1)
+                tree = json.loads((root / 'safe-m1-4-ax.json').read_text())
+                if reply.get('ok'):
+                    self.assertEqual(tree['nodes'], [{'role': 'AXApplication'}])
+                else:
+                    self.assertEqual(tree['error'], 'WINDOW_NOT_FOUND')
+
+    def test_other_trees_and_ax_errors_keep_original_failure_and_continue(self):
+        replies = ({'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXWindow'}]},
+                   {'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXButton'}]},
+                   {'ok': True, 'nodes': []}, {'ok': False, 'error': 'ACCESSIBILITY_DENIED'},
+                   {'ok': False, 'error': 'INVALID_APP'})
+        for reply in replies:
+            with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                root = Path(tmp)
+                (root / 'service.log').write_text('')
+                service = Mock(root=root)
+                ui = Mock(run_id='safe', notes=[])
+                ui.ax.call.side_effect = lambda command, **_: reply if command == 'tree' else {'ok': False}
+                later = Mock(return_value='独立执行')
+                with patch.object(runtime, 'RESULTS', root):
+                    suite = runtime.Suite(ui, service)
+                    def fail():
+                        raise runtime.CheckFailed('等待超时：section-conversation')
+                    suite.run('m1-4', fail)
+                    suite.run('m1-5', later)
+                self.assertEqual(suite.rows[0][2:4], ('失败', '等待超时：section-conversation'))
+                self.assertEqual(suite.rows[1][2], '通过')
+                ui.recover.assert_called_once_with()
+                later.assert_called_once_with()
 
     def test_failure_saves_redacted_artifacts_before_recovery_and_runs_independent_steps(self):
         class App:
@@ -1142,10 +1342,17 @@ class E1Tests(unittest.TestCase):
                         lease = leases[sid]
                         code, ref = service.request('POST', '/v1/content', {'text': prompt, 'media_type': 'text/plain'})
                         self.assertEqual(code, 201)
-                        code, receipt = service.request('POST', f'/v1/sessions/{sid}/messages',
-                            {'mid': prompt, 'thread': sid, 'to': session['bot_id'], 'kind': 'question', 'body_ref': ref},
-                            {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])})
-                        self.assertEqual(code, 201)
+                        headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation']),
+                                   'Idempotency-Key': os.urandom(16).hex()}
+                        def submit_after_inbox():
+                            code, receipt = service.request('POST', f'/v1/sessions/{sid}/messages',
+                                {'mid': prompt, 'thread': sid, 'to': session['bot_id'],
+                                 'kind': 'question', 'body_ref': ref}, headers)
+                            if code == 409 and receipt.get('error', {}).get('code') == 'TURN_STOP_UNCONFIRMED':
+                                return None
+                            self.assertEqual(code, 201)
+                            return receipt
+                        receipt = run.wait_for(submit_after_inbox, 'fake 收件完成后提交消息', 15)
                         turn = receipt['turn']['id']
                         wait_for_turn = lambda: service.get(f'/v1/sessions/{sid}/turns/{turn}')['state'] == 'succeeded'
                         run.wait_for(wait_for_turn, 'fake 主管或验收者工具返回', 15)
