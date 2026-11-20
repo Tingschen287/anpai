@@ -12,7 +12,7 @@
       "get": {
         "operationId": "get_inbox_items",
         "summary": "Read pending-work items and startup receipts.",
-        "description": "The window reads the recipient queue. An authorized session reads only its own bot and conversation.",
+        "description": "The window reads the recipient queue. An authorized session sees items for its own bot and conversation, and the latest recovery for the bot.",
         "parameters": [
           {
             "name": "X-Anpai-Session",
@@ -939,7 +939,7 @@
         "properties": {
           "view_id": {"type":"string","pattern":"^[a-f0-9]{64}$"},
           "choice": {"type":"string","enum":["done","failed","keep_unknown"]},
-          "note": {"type":"string","pattern":"\\S","description":"Non-blank text, at most 4096 UTF-8 bytes."},
+          "note": {"type":"string","maxLength":4096,"pattern":"\\S","description":"Non-blank text. The service also enforces a 4096-byte UTF-8 limit."},
           "confirm": {"const":true},
           "proof": {
             "type": "string",

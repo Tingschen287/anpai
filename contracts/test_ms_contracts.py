@@ -139,6 +139,15 @@ class MSContractTests(unittest.TestCase):
                 schema.validate(request)
                 self.assertFalse(schema.is_valid(request | incorrect))
 
+    def test_ascii_resolution_note_is_bounded_in_both_schemas(self):
+        common = {"view_id": "a" * 64, "choice": "keep_unknown"}
+        bridge = common | {"type": "issue_run_resolution", "request_id": "2" * 32, "run_id": "run"}
+        write = common | {"confirm": True, "proof": "0" * 64}
+        for schema, request in ((PROOF_VALIDATOR, bridge), (validator("RunResolutionInput"), write)):
+            with self.subTest(fields=tuple(request)):
+                schema.validate(request | {"note": "a" * 4096})
+                self.assertFalse(schema.is_valid(request | {"note": "a" * 4097}))
+
     def test_dispatch_report_and_rule_shapes(self):
         validator("DispatchInput").validate({"task_revision": 1, "role": "lookup"})
         self.assertFalse(validator("DispatchInput").is_valid(

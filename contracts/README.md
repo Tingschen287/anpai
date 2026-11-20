@@ -294,10 +294,10 @@ Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected
 
 ### 改变旧用法的地方
 
-- 以前主管提问或派活后能把这一轮挂着等，现在 `wait` 会立即被拒，同一轮也只能查一次账，使用等待脚本或工具暂停的主管要结束这一轮。
-- 以前主管能自己读写文件、搜索、跑命令或提交验收，现在只接话、问人、建任务、派活和查一次账，原本亲自执行的主管要把工作派给执行者。
-- 以前同一个外部话题的每条跟进都先分诊，现在有有效绑定的跟进会交给已授权的小弟并开独立会话，依赖每条跟进都叫醒主管的监听流程会受影响。
-- 以前答复和交回落账后，主管要自己查或在原轮等，现在答复、交回和需要通知的结果会在原对话排队开新一轮，主管忙时稍后送达，读取结果的脚本要按新轮和送达回执关联。
+- 原来主管提问或派活后可以把这轮挂着等，现在等待命令会立即被拒、这轮也只能查一次账，靠等待脚本或工具暂停继续原轮的流程要在问完或派完后结束本轮。
+- 原来主管可以自己查文件、改东西、跑命令或提交验收，现在主管只接话、问人、管任务、派活和查一次账，原先让主管亲自做这些事的流程要把工作派给执行者或独立验收者。
+- 原来同一个外部话题的每条跟进都会先分诊，现在绑定有效且通过检查的跟进会直接给已授权的执行者开一个独立会话，依赖每条跟进都先经过分诊或叫醒主管的流程会受影响。
+- 原来主管要到原轮或账本里找答复和交回，现在答复、交回及需要通知的后台结果会排队回到原对话开新一轮，等上一轮结束才送达，追踪结果的脚本要按新轮和送达回执关联。
 
 ### 待收与新轮（#102、#104，验收 01–05、08–09、16–17）
 
@@ -305,7 +305,7 @@ Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected
 
 后台结果按 Run 和 `run.status:<状态>` 去重。成功且有关联的未答 Decision 时记 `needs_decision`。存在交回或 Run 未成功结案时记 `result`，其中已有交回就复用其待收项。成功、无交回、无待答决定则记 `silent`，只留账。人工裁定造成新的 Run 状态时可以另记一次结果。缺 Turn 的结果记录保留空 `turn_id`。
 
-`GET /v1/inbox/{bot_id}/items` 返回 `items`、排他的数字游标 `next_after` 和最新 `recovery`。没有下一页或没有恢复记录时相应值为 `null`。窗口可读该 bot 队列，获权会话只读自己的 bot 和对话。项中的 `origin_turn_id`、`blocked_reason`、`receipt_id`、`receipt` 总有键，缺值为 `null`。只有 `START_UNCONFIRMED` 项另外带 `display_status: "待核查"` 与原启动意图 `start`。持久队列按收件 bot 的 `enqueue_seq` 领取，队首阻塞时后面的项继续等。当前轮、未解决的未知轮和租约闸门都会阻止新轮，早到的输出、result 或停止受理不放行下一轮。不同 bot 可并行。
+`GET /v1/inbox/{bot_id}/items` 返回 `items`、排他的数字游标 `next_after` 和最新 `recovery`。没有下一页或没有恢复记录时相应值为 `null`。窗口可读该 bot 队列。获权会话的 `items` 限于自己的 bot 和对话，`recovery` 仍为该 bot 队列的最新恢复记录。项中的 `origin_turn_id`、`blocked_reason`、`receipt_id`、`receipt` 总有键，缺值为 `null`。只有 `START_UNCONFIRMED` 项另外带 `display_status: "待核查"` 与原启动意图 `start`。持久队列按收件 bot 的 `enqueue_seq` 领取，队首阻塞时后面的项继续等。当前轮、未解决的未知轮和租约闸门都会阻止新轮，早到的输出、result 或停止受理不放行下一轮。不同 bot 可并行。
 
 先记录启动意图和独立的回送消息与 Turn ID，再写消息和新轮。连接器确认输入实际开始时才写收据并标为 `delivered`。早于启动的预留可在证明未启动时重用，已进入不明状态就留原记录。重启时只为尚未送达的队列创建待确认恢复。原会话需要续接时先按现有入口验证停稳、租约及 `issue_resume`。待收恢复另用 `POST /v1/inbox/{bot_id}/resume`，传 `recovery_id`、`confirm: true` 和 `issue_inbox_resume` 签发的单次证明。证明绑定人、bot、恢复记录和服务代次。恢复只释放等确认的队列项，已经送达和启动不明的项不重放。本版没有补写不明启动回执的独立接口。
 
@@ -351,4 +351,4 @@ Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected
 
 ### 校验
 
-`python3 -m unittest contracts.test_contracts -v` 同时运行原 187 项和独立的 MS 测试类。可用 `python3 -m unittest contracts.test_ms_contracts -v` 单独查看 MS 项。A2 冻结提交 `da2bc57f61881070121f5c1196b97a5f33fe4b39` 的契约树为 `f681afb44ab5149442a34ac69fd0b4b42e549ba1`。MS 测试与产品路由、签发输入和账本 DDL 核对。无界面行为由 `tests/acceptance/ms/acceptance.sh` 复验。实际 Mac 窗口停止、租约以及四家真实连接器的主管限权由 owner 实机验证。
+`python3 -m unittest contracts.test_contracts -v` 同时运行原 187 项和 MS 新增 17 项。可用 `python3 -m unittest contracts.test_ms_contracts -v` 单独运行新增项。A2 冻结提交 `da2bc57f61881070121f5c1196b97a5f33fe4b39` 的契约树为 `f681afb44ab5149442a34ac69fd0b4b42e549ba1`。MS 测试与产品路由、签发输入和账本 DDL 核对。无界面行为由 `tests/acceptance/ms/acceptance.sh` 复验。实际 Mac 窗口停止、租约以及四家真实连接器的主管限权由 owner 实机验证。
