@@ -141,8 +141,9 @@ only when present, and conflicts on changed dedupe retries. It grants no trust,
 authority or route bypass; the caller must authorize the source plugin first.
 
 `reset_limits(scope, key, maximums, principal)` requires caller-verified owner
-window authority. It rejects an untripped bucket, `USAGE_UNRECORDED`, or unknown
-usage for that bucket. It resets all that bucket's windows to zero using current
+window authority. It accepts a tripped bucket or an existing bucket whose window
+the service cannot verify. It rejects `USAGE_UNRECORDED` or unknown usage for
+that bucket. It resets all that bucket's windows to zero using current
 metric maxima. The reset and immutable audit response commit together in the
 idempotency ledger (`@anpai-limits`, `INTERNAL`, `/limits/reset`), including actor,
 time, bucket identity and all previous usage. No automatic reset is performed.

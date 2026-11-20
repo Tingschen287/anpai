@@ -253,6 +253,29 @@ class Quota:
         # execute_idempotent holds the store transaction across breaker check and routing.
         return self._once(event_id, charge_id, 'route', request, apply)
 
+    def assignment_admission(self, event_id, bot):
+        """Charge a listed event without changing its route, inside the turn transaction."""
+        event = self.store.get_event(event_id)
+        thread, started = self.store.event_thread(event_id)
+        check = self._check()
+        buckets = self._checked_buckets(check, event_id, {
+            'bot': bot, 'source': event['source'], 'thread': thread,
+            'thread_started_at': parsed(started),
+            'amounts': {'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1},
+        })
+        if buckets is None:
+            return None
+        charge = 'thread-assignment'
+        result = self.store.commit_event_quota(event_id, charge, self._charges(buckets))
+        if not result['accepted']:
+            return None
+        check.charged(self._day_ref)
+        # The reset recheck and clock evidence use this receipt for the fresh charge.
+        admission = {'quota': result, 'usage_buckets': buckets, '_decision_at': _utc(check.wall)}
+        _, saved = self.store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/route/' + event_id,
+            charge, {'event_id': event_id, 'bot': bot}, lambda: (200, admission), expires_at=_FOREVER)
+        return saved
+
     def commit_usage(self, event_id, charge_id, *, bot, source, thread, thread_started_at,
                      amounts, at=None, automatic=True, snapshot=None):
         """Record actual usage even after overage; unknown dimensions remain null."""

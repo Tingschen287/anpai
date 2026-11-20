@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, Connector, ledger, seed
 from core.backend.sessions import set_state
+from core.limits import Quota
 
 LIMITS = {'bot': {'tokens': 100, 'runs': 20}, 'source': {'wakeups': 20},
           'thread': {'turns': 20, 'hops': 8}, 'global': {'tokens': 100, 'runs': 20, 'wakeups': 20}}
@@ -81,7 +83,7 @@ class BindingTests(unittest.TestCase):
             runtime.authorize('plugin')))
         return next(event['id'] for event in self.store.list_events()['items'] if event['dedupe_key'] == key)
 
-    def first_assignment(self):
+    def listed_event(self):
         self.store.register_plugin('plugin', 'a' * 64, declared_permissions=['events.emit'])
         self.store.update_plugin_access('plugin', expected_revision=1, grants=['events.emit'])
         self.store.register_principal('plugin:plugin', 'plugin', 'stdio')
@@ -98,6 +100,10 @@ class BindingTests(unittest.TestCase):
             triage={'summary': 'Initial summary', 'category': 'note', 'urgency': 'normal'})
         self.store.route_event(event_id, 'list', links=[{'bot_id': 'lead'}],
             processing={'stage': 'routed', 'status': 'recovered'})
+        return event_id
+
+    def first_assignment(self):
+        event_id = self.listed_event()
         status, binding = self.assign(event_id)
         self.assertEqual(status, 201)
         self.assertEqual(self.assign(event_id), (201, binding))
@@ -113,6 +119,58 @@ class BindingTests(unittest.TestCase):
             expires_at='9999-12-31T23:59:59Z')
         event_id, _ = self.first_assignment()
         self.assertFalse(self.store.limits_reset_after_admission(event_id, {('global', '*')}))
+
+    def test_assignment_requires_verified_window_and_records_fresh_receipt(self):
+        clock = [datetime(2026, 6, 1, 12, tzinfo=timezone.utc)]
+        self.backend.m3.quota = Quota(self.store, LIMITS, clock=lambda: clock[0], elapsed=lambda: 0)
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0].isoformat()):
+            clock[0] += timedelta(days=1)
+            event_id = self.listed_event()
+            clock[0] -= timedelta(days=1)
+            with self.assertRaises(APIError) as caught:
+                self.assign(event_id)
+            self.assertEqual(caught.exception.status, 429)
+            self.assertEqual(self.driver.sent, [])
+            self.assertEqual(self.store.list_limits(), [])
+
+            clock[0] += timedelta(days=1)
+            status, binding = self.assign(event_id)
+            self.assertEqual(status, 201)
+            self.assertEqual(self.assign(event_id), (201, binding))
+        self.assertEqual(len(self.driver.sent), 1)
+        self.assertEqual(self.store.get_event(event_id)['route'], 'list')
+        self.assertFalse(self.store.limits_reset_after_admission(event_id, {('global', '*')}))
+        self.assertEqual([r['used'] for r in self.store.list_limits() if r['metric'] == 'wakeups'], [1, 1])
+
+    def test_direct_followup_rechecks_the_accepted_window_before_send(self):
+        clock = [datetime(2026, 6, 1, 23, 58, tzinfo=timezone.utc)]
+        elapsed = [0]
+        runtime = self.backend.m3
+        runtime.quota = Quota(self.store, LIMITS, clock=lambda: clock[0], elapsed=lambda: elapsed[0])
+
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0].isoformat()):
+            _, binding = self.first_assignment()
+            same_window = self.emit('same-window', 'Still in the admission window')
+            asyncio.run(runtime.process(same_window))
+            self.assertEqual(runtime.bindings.ledger.delivery(same_window)['state'], 'delivered')
+            turn, _ = self.driver.sent[-1]
+            asyncio.run(runtime.work.finish(same_window, 'worker', turn.id, drain=False))
+
+            next_window = self.emit('next-window', 'Window changes before send')
+            launch = runtime.work.launch
+
+            def launch_after_midnight(turn, prompt):
+                clock[0] += timedelta(minutes=3)
+                elapsed[0] += 180
+                launch(turn, prompt)
+
+            with patch.object(runtime.work, 'launch', launch_after_midnight):
+                asyncio.run(runtime.process(next_window))
+        denied = runtime.bindings.ledger.delivery(next_window)
+        self.assertIsNotNone(denied['turn_id'])
+        self.assertEqual((denied['binding_id'], denied['final_route'], denied['reason']),
+                         (binding['id'], 'denied', 'RATE_LIMITED'))
+        self.assertEqual([turn.event_id for turn, _ in self.driver.sent[1:]], [same_window])
 
     def test_followup_is_confirmed_once_in_a_new_session(self):
         first, binding = self.first_assignment()

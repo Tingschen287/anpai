@@ -942,7 +942,7 @@ OPERATIONS = {
                                              'connectors': connectors_view(backend),
                                              'plugins': [pid for pid in backend.m3.host.connections
                                                          if backend.m3.host.status(pid)['state'] == 'running'],
-                                             'tripped': backend.quota.status()['tripped']}),
+                                             'tripped': backend.quota.global_tripped()}),
     'get_connectors': lambda backend, *_: (200, {'items': connectors_view(backend, include_reason=True)}),
     'get_supervisor_capability': supervisor_capability,
     'post_v1_content': post_content,

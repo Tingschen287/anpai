@@ -45,7 +45,7 @@ class ServiceIntake(Intake):
         if self.work.unknown(bot_id):
             self.mark_queue(bot_id, self.WAIT_UNKNOWN)
             return
-        if self.work.runtime.quota.status()['tripped']:
+        if self.work.runtime.quota.global_tripped():
             self.mark_queue(bot_id, self.WAIT_LIMIT, 'limited')
             return
         self.mark_queue(bot_id, 'QUEUED')
@@ -61,7 +61,7 @@ class ServiceIntake(Intake):
                 self._state(event_id, 'routed', 'limited', reason)
             else:
                 wait = (self.WAIT_USAGE if self.work.unrecorded() else self.WAIT_UNKNOWN if self.work.unknown(bot_id)
-                        else self.WAIT_LIMIT if self.work.runtime.quota.status()['tripped'] else 'QUEUED')
+                        else self.WAIT_LIMIT if self.work.runtime.quota.global_tripped() else 'QUEUED')
                 self._state(event_id, 'routed', 'pending', wait)
 
 
@@ -108,12 +108,12 @@ def structured(text):
 
 class ExternalTurn(Turn):
     """Keep unvalidated output private; publish only one structured result."""
-    def __init__(self, *args, event_id, admission_snapshot=None, admission_envelope=None, **kwargs):
+    def __init__(self, *args, event_id, delivery_admission=None, admission_envelope=None, **kwargs):
         super().__init__(*args, **kwargs)
         self.event_id, self.result_text = event_id, ''
         self.policy_refusal = None
         self.delivery_denial = None
-        self.admission_snapshot = admission_snapshot
+        self.delivery_admission = delivery_admission
         self.admission_envelope = admission_envelope
         self.binding_id = None
         self.direct_delivery = False
@@ -127,7 +127,7 @@ class ExternalTurn(Turn):
             if self.direct_delivery:
                 self.delivery_denial = 'FORBIDDEN'
             return False
-        if self.admission_snapshot is not None:
+        if self.delivery_admission is not None:
             try:
                 bindings.check_delivery_start(self)
             except StoreError as exc:
@@ -239,33 +239,17 @@ class ExternalWork:
     async def deliver(self, bot_id, envelope):
         with atomic(self.backend.store):
             turn, text = self.prepare(bot_id, envelope)
+        if turn is None:
+            self.deferred[bot_id] = (envelope['event_id'], text)
+            raise StoreError('RATE_LIMITED', text)
         self.launch(turn, text)
         refusal = turn.delivery_denial or turn.policy_refusal
         if refusal:
             self.deferred[bot_id] = (envelope['event_id'], refusal)
             raise StoreError(turn.delivery_denial or 'FORBIDDEN')
 
-    def assignment_admission(self, event_id, bot_id):
-        # An owner can assign an already-listed event. Its original route stays in
-        # history, while this separate reservation pays for the isolated turn.
-        store, quota = self.backend.store, self.runtime.quota
-        event = store.get_event(event_id)
-        thread, started = store.event_thread(event_id)
-        buckets = quota.buckets(bot=bot_id, source=event['source'], thread=thread,
-            thread_started_at=timestamp(started),
-            amounts={'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1})
-        result = store.commit_event_quota(event_id, 'thread-assignment', quota._charges(buckets))
-        if not result['accepted']:
-            return None
-        # A listed event has no wake receipt. Record this fresh charge before the
-        # durable-order recheck; an earlier owner reset must not outrank it.
-        store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/route/' + event_id,
-            'thread-assignment', {'event_id': event_id, 'bot': bot_id},
-            lambda: (200, {'quota': {'accepted': True}}), expires_at='9999-12-31T23:59:59Z')
-        return {'usage_buckets': buckets}
-
     def prepare(self, bot_id, envelope, *, assigned=False, direct=False):
-        """Reserve one fresh external turn inside the caller's ledger transaction."""
+        """Reserve a turn, or return (None, reason) so clock marks can commit."""
         store = self.backend.store
         bot = store.get_bot(bot_id)
         executor = bot['definition']['executors'][0]
@@ -289,20 +273,13 @@ class ExternalWork:
         event_id = envelope['event_id']
         delivery = self.runtime.bindings.ledger.delivery(event_id) if not (assigned or direct) else None
         rerouted = delivery is not None and delivery['state'] == 'rerouted'
-        if rerouted:
-            intake = self.runtime.intake
-            ref = envelope['raw_ref']
-            raw = intake.files.read(ref)
-            envelope = {**envelope, 'summary': intake.files.filter(envelope['summary']),
-                        'raw_ref': intake.filtered_ref(ref, raw, intake.files.filter(raw))}
-        text = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
         # Recheck against ordinary human turns and the inbox while holding the ledger lock.
         if self.busy(bot_id):
             if not (assigned or direct):
                 self.deferred[bot_id] = (event_id, None)
             raise StoreError('CONFLICT', 'WORKER_BUSY')
         if assigned:
-            admission = self.assignment_admission(event_id, bot_id)
+            admission = self.runtime.quota.assignment_admission(event_id, bot_id)
         else:
             saved = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-quota' "
                          "AND method='INTERNAL' AND path=? AND key='wake'", '/quota/route/' + event_id)
@@ -310,10 +287,15 @@ class ExternalWork:
         snapshot = (self.runtime.quota.queued_snapshot(store.get_event(event_id), bot_id, admission)
                     if admission else None)
         if snapshot is None:
-            reason = '当前额度不足或准入窗口已变化' if admission else '缺少额度准入记录'
-            if not (assigned or direct):
-                self.deferred[bot_id] = (event_id, reason)
-            raise StoreError('RATE_LIMITED', reason)
+            reason = '当前额度不足或准入窗口已变化' if admission or assigned else '缺少额度准入记录'
+            return None, reason
+        if rerouted:
+            intake = self.runtime.intake
+            ref = envelope['raw_ref']
+            raw = intake.files.read(ref)
+            envelope = {**envelope, 'summary': intake.files.filter(envelope['summary']),
+                        'raw_ref': intake.filtered_ref(ref, raw, intake.files.filter(raw))}
+        text = json.dumps(envelope, ensure_ascii=False, sort_keys=True)
         store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/start/' + event_id, 'start',
             {'event_id': event_id, 'bot': bot_id}, lambda: (200, {'snapshot': snapshot}),
             expires_at='9999-12-31T23:59:59Z')
@@ -340,7 +322,7 @@ class ExternalWork:
         session = set_state(store, sid, 'busy')
         turn = ExternalTurn(self.backend, session, turn_id, (lease['lease_id'], lease['generation']),
                             message, principal='local', event_id=event_id,
-                            admission_snapshot=snapshot if direct or rerouted else None,
+                            delivery_admission=admission if direct or rerouted else None,
                             admission_envelope=envelope if direct or rerouted else None)
         return turn, text
 

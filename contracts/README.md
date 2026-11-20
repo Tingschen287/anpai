@@ -286,7 +286,7 @@ Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected
 
 同一 thread 后续事件累计 turns/hops，thread 额度不因跨日重置，第 9 跳拒绝；bot/source/global 的日窗口按已配置时区计算，但已熔断状态不随窗口或重启自动解除。
 
-`POST /v1/limits/reset` 是只增的人工解除入口，带 `Idempotency-Key`，正文 `{scope,key}`（scope 为 bot/source/thread/global，global 的 key 为 `*`）。只接受本机 owner window 主体；bot、event 会话及插件拒绝且留审计。解除该身份已熔断的额度桶，按当前启动配置重新开始准入，返回 `{items,next_after}` 的 Limit 列表；记录操作人、时间、桶和解除前用量。存在未入账用量 `USAGE_UNRECORDED` 时禁止解除。`GET /v1/limits` 的 `tripped` 继续公开熔断状态。理由：owner 1A 要求停下等人，同时复用已有 Limit 形状，不新增配置写入口。
+`POST /v1/limits/reset` 是只增的人工解除入口，带 `Idempotency-Key`，正文 `{scope,key}`（scope 为 bot/source/thread/global，global 的 key 为 `*`）。只接受本机 owner window 主体；bot、event 会话及插件拒绝且留审计。解除该身份已熔断或窗口无法核验的现有额度桶，按当前启动配置重新开始准入，返回 `{items,next_after}` 的 Limit 列表；记录操作人、时间、桶和解除前用量。存在未入账用量 `USAGE_UNRECORDED` 时禁止解除。`GET /v1/limits` 的 `tripped` 继续公开熔断状态。理由：owner 1A 要求停下等人，同时复用已有 Limit 形状，不新增配置写入口。
 
 ## MS 主管改造
 

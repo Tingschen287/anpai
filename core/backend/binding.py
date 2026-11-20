@@ -58,6 +58,8 @@ class ThreadBindings:
         self.store.link_event(event_id, {'bot_id': worker_id}, link_key='thread-assignment')
         work = self.runtime.work
         turn, prompt = work.prepare(worker_id, external_summary(event), assigned=True)
+        if turn is None:
+            raise StoreError('RATE_LIMITED', prompt)
         binding = self.ledger.grant(event, plugin_id, worker_id, principal, task, turn.session['id'], now())
         turn.binding_id = binding['id']
         return binding, turn, prompt
@@ -202,7 +204,7 @@ class ThreadBindings:
         workspace = self.runtime.backend.data_dir / turn.session['workdir']
         if self.runtime.work.restriction(bot, workspace):
             raise StoreError('FORBIDDEN')
-        if self.runtime.quota.queued_snapshot(event, bot_id, {'usage_buckets': turn.admission_snapshot}) is None:
+        if self.runtime.quota.queued_snapshot(event, bot_id, turn.delivery_admission) is None:
             raise StoreError('RATE_LIMITED')
 
     def deny_prepared_delivery(self, event_id, code):
@@ -221,7 +223,7 @@ class ThreadBindings:
         raw, text = self.check_followup_policy(binding, event, bot)
         if work.restriction(bot):
             raise StoreError('FORBIDDEN')
-        if self.runtime.quota.status()['tripped']:
+        if self.runtime.quota.global_tripped():
             raise StoreError('RATE_LIMITED')
         if work.busy(bot_id):
             raise StoreError('CONFLICT', 'WORKER_BUSY')
@@ -280,8 +282,11 @@ class ThreadBindings:
                     envelope = self.prepare_delivery(binding, self.store.get_event(event_id))
                     with atomic(self.store):
                         turn, prompt = self.runtime.work.prepare(bot_id, envelope, direct=True)
-                        self.ledger.link_turn(event_id, turn.session['id'], turn.message['mid'], turn.id)
-                        turn.binding_id, turn.direct_delivery = binding['id'], True
+                        if turn is not None:
+                            self.ledger.link_turn(event_id, turn.session['id'], turn.message['mid'], turn.id)
+                            turn.binding_id, turn.direct_delivery = binding['id'], True
+                    if turn is None:
+                        raise StoreError('RATE_LIMITED', prompt)
                 except Exception as exc:
                     self.block_delivery(event_id, exc)
                     continue
