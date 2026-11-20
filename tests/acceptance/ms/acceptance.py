@@ -919,20 +919,30 @@ class Scenarios:
         binding, _, supervisor, first = self.binding_setup(hold=True)
         events = [self.emit(f"queued-{idx}", f"跟进 {idx} {self.tag}") for idx in (1, 2, 3)]
         require(self.emit("queued-2", "跟进 2 " + self.tag)["id"] == events[1]["id"], "重复项未去重")
-        queue = [self.wait(lambda event=event: self.delivery(binding, event), "小弟忙时已持久排队") for event in events]
-        order = [row["enqueue_seq"] for row in queue]
-        require(order == sorted(set(order)) and all(row["state"] == "queued" for row in queue),
-                "队列没有按持久化入队序排序，或忙时提前发送")
+        expected = [event["id"] for event in events]
+        self.wait(lambda: len(self.deliveries(binding)) >= 3, "小弟忙时已持久排队")
         self.cycles()
+        queue = self.deliveries(binding)
+        order = [row["enqueue_seq"] for row in queue]
+        require([row["event_id"] for row in queue] == expected and order == sorted(set(order)),
+                "持久队列没有恰好三条按入队序排列的跟进")
+        require(all(row["state"] == "queued" and "target_session_id" not in row for row in queue),
+                "忙时提前领取队列或创建会话")
         require(not self.event_launches(first)[0].get("ended_seq") and all(not self.event_launches(e) for e in events),
                 "未结束的旧轮被抢占，或跟进并行启动")
         self.m3("wake", action="release")
         launched = [self.expect_direct(binding, event, f"跟进 {idx} {self.tag}")[1]
                     for idx, event in enumerate(events, 1)]
         self.assert_start_order([self.event_launches(first)[0]["turn_id"], *[row["turn_id"] for row in launched]])
-        require(len({row["session_id"] for row in launched}) == 3
-                and len(self.audit_rows("start", supervisor["cli_session_id"])) == 1, "排队跟进共用了会话或额外唤醒主管")
-        self.evidence = "3 条有序积压，各启动 1 次且前轮结束后才启动，重复项增量 0"
+        self.wait(lambda: self.event_launches(events[-1])[0].get("ended_seq"), "最后一个隔离轮结束")
+        self.cycles()
+        sessions = [self.current_session(row["session_id"]) for row in launched]
+        require(all(len({session[key] for session in sessions}) == 3
+                    for key in ("id", "cli_session_id", "workdir")), "排队跟进共用了会话或隔离目录")
+        require(all(len(self.event_launches(event)) == 1 for event in events), "队列清空后仍有重复启动")
+        require(sum(row["bot_id"] == supervisor["bot_id"] for row in self.ms("launches")["items"]) == 1,
+                "排队跟进额外唤醒了主管")
+        self.evidence = "3 条有序积压，忙时启动 0，停稳后逐条独立启动，重复项和主管增量 0"
 
     def unbind_case(self, revoke):
         bound, task, _, _ = self.binding_setup(hold=revoke)
