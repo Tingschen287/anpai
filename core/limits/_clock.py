@@ -53,7 +53,7 @@ def evidence(check, keys, zone, rows):
                     starts[key].add(at)
 
     ledger = {tuple(row[f] for f in FIELDS): row for row in rows}
-    bindings = json.dumps(list(keys))
+    bindings = json.dumps(list(keys), ensure_ascii=False)
     for path, key, value in conn.execute("""
         SELECT DISTINCT i.path,i.key,coalesce(json_extract(i.response,'$._decision_at'),i.created_at)
         FROM idempotency i,json_each(i.response,'$.usage_buckets') b

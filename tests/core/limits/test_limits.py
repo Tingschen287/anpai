@@ -336,6 +336,14 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(fresh['quota']['accepted'])
         self.assertIsNotNone(quota.queued_snapshot(self.store.get_event('fresh'), 'bot', fresh))
 
+    def test_non_ascii_source_keeps_using_its_verified_balance(self):
+        quota = self.quota()
+        for name in ('paid', 'also-paid'):
+            self.store.record_event(name, '合成来源', 'sender', self.ref, name, 'external')
+            self.assertTrue(self.admit(quota, name)['quota']['accepted'])
+        self.assertEqual([(r['key'], r['used']) for r in self.store.list_limits() if r['scope'] == 'source'],
+                         [('合成来源', 2)])
+
     def test_unmatched_positive_balance_cannot_grant_another_admission(self):
         self.event('paid')
         self.event('next')
