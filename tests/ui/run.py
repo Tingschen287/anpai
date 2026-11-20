@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Manual milestone test. A run owns exactly one App process and one normal quit."""
+"""Manual milestone test. A run owns exactly one App process."""
 import argparse
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 
 from evidence import app_log_summary, safe_bind
 from fixture import MARKER, RESUMED_MARKER, SECOND_MARKER
-from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper, screen_lock_status
+from harness import AX, Gate, HELPER, HERE, ROOT, Service, app_start_time, prepare_helper, screen_lock_status
 from milestones import MISSING_STAFF, MISSING_WORK, m2_staff, m2_work
 from runtime import RESULTS, Suite, UI, require, wait_for
 
@@ -155,6 +157,152 @@ def require_screen_unlocked():
         raise RuntimeError(UNKNOWN_LOCK_MESSAGE)
 
 
+@contextmanager
+def milestone_signals():
+    """Defer terminal signals while taking ownership of the child or cleaning up."""
+    pending = False
+    interruptible = False
+
+    def interrupt(_signum, _frame):
+        nonlocal pending
+        pending = True
+        if interruptible:
+            raise KeyboardInterrupt
+
+    def check_interrupt():
+        if pending:
+            raise KeyboardInterrupt
+
+    def set_interruptible(enabled):
+        nonlocal interruptible
+        interruptible = enabled
+        if enabled:
+            check_interrupt()
+
+    with ExitStack() as restore:
+        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous = signal.signal(signum, interrupt)
+            restore.callback(signal.signal, signum, previous)
+        yield check_interrupt, set_interruptible
+    check_interrupt()
+
+
+def close_app(process, started_at, ax):
+    if process.poll() is not None:
+        return None
+
+    if ax is not None:
+        try:
+            quit_requested = ax.call('quit').get('ok') is True
+        except Exception:
+            quit_requested = False
+        if quit_requested:
+            try:
+                process.wait(timeout=5)
+                return None
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+    # SIGTERM also takes the App's normal quit path. The Popen handle owns this
+    # direct child, and the runner is the only code that can reap it.
+    try:
+        process.terminate()
+        process.wait(timeout=20)
+        return None
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    if process.poll() is not None:
+        return None
+    if started_at is None or app_start_time(process.pid) != started_at:
+        if process.poll() is not None:
+            return None
+        return '无法核对本轮 App 的 PID 和启动时间，保留 active 冷却记录。'
+
+    try:
+        process.kill()
+        process.wait(timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        if process.poll() is None:
+            return '强制结束后仍未确认本轮 App 退出，保留 active 冷却记录。'
+    return '本轮 App 正常退出超时，已强制结束。'
+
+
+def run_milestone(ax, gate, service, root, app):
+    process, started_at, suite = None, None, None
+    started, binding_verified = False, False
+    last_bind, bind_details = None, {}
+    shutdown_note = None
+
+    with milestone_signals() as (check_interrupt, set_interruptible):
+        try:
+            service.start()
+            bot = service.seed()
+            running = ax.call('running')
+            if not running.get('ok') or running.get('running') is not False:
+                raise RuntimeError('已有 Anpai App 运行，拒绝启动测试')
+            require_screen_unlocked()
+            check_interrupt()
+            gate.record('active')
+            started = True
+            with (root / 'app.log').open('wb') as log:
+                process = subprocess.Popen([str(app / 'Contents/MacOS/Anpai')], cwd=ROOT,
+                                           env=service.app_env(), stdin=subprocess.DEVNULL,
+                                           stdout=log, stderr=log, start_new_session=True)
+            started_at = app_start_time(process.pid)
+
+            try:
+                set_interruptible(True)
+                require(started_at is not None, '无法记录本轮 App 的内核启动时间')
+
+                def bound():
+                    nonlocal binding_verified, last_bind
+                    last_bind = ax.call('bind', bundle=str(app))
+                    if not last_bind.get('ok'):
+                        return False
+                    pid = last_bind.get('bound_pid')
+                    require(type(pid) is int and pid == process.pid, '辅助程序绑定的进程与本轮启动进程不同')
+                    binding_verified = True
+                    return True
+
+                wait_for(bound, '辅助程序绑定本轮测试包与进程', 45)
+                ui = UI(ax, service, bot)
+                wait_for(lambda: ui.nodes(), '窗口就绪', timeout=45)
+                suite = scenarios(ui, bot)
+            finally:
+                set_interruptible(False)
+        except Exception as exc:
+            if started and suite is None:
+                if process is not None and not binding_verified:
+                    bind_details = {'bind': safe_bind(last_bind), 'poll': process.poll()}
+                suite = Suite(None, service)
+                suite.rows.append(suite.failure('setup', '启动或执行', exc,
+                                                ax=ax if binding_verified else None))
+            raise
+        finally:
+            try:
+                if process is not None:
+                    shutdown_note = close_app(process, started_at, ax if binding_verified else None)
+                    if shutdown_note:
+                        print(shutdown_note, file=sys.stderr)
+                if started and (process is None or process.poll() is not None):
+                    gate.record('complete')
+            finally:
+                try:
+                    service.close()
+                finally:
+                    if suite:
+                        if suite.rows and suite.rows[0][0] == 'setup':
+                            row = suite.rows[0]
+                            details = {**bind_details, 'exit_code': process.returncode if process else None,
+                                       'app_log': app_log_summary(root / 'app.log')}
+                            suite.rows[0] = (*row[:3], row[3] + '；启动诊断 ' + json.dumps(details), *row[4:])
+                        suite.report(process is not None and process.returncode == 0, exit_detail=shutdown_note)
+
+    return 0 if (process is not None and process.returncode == 0 and not shutdown_note
+                 and suite and all(row[2] != '失败' for row in suite.rows)) else 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='只检查辅助功能授权，不打开窗口')
@@ -200,68 +348,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
                 root, app = Path(tmp), Path(tmp) / 'Anpai.app'
                 subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
-                service = Service(root, app)
-                process, suite, started, binding_verified = None, None, False, False
-                last_bind, bind_details = None, {}
-                try:
-                    service.start()
-                    bot = service.seed()
-                    running = ax.call('running')
-                    if not running.get('ok') or running.get('running') is not False:
-                        raise RuntimeError('已有 Anpai App 运行，拒绝启动测试')
-                    require_screen_unlocked()
-                    gate.record('active')
-                    started = True
-                    with (root / 'app.log').open('wb') as log:
-                        process = subprocess.Popen([str(app / 'Contents/MacOS/Anpai')], cwd=ROOT,
-                                                   env=service.app_env(), stdin=subprocess.DEVNULL,
-                                                   stdout=log, stderr=log)
-                    def bound():
-                        nonlocal binding_verified, last_bind
-                        last_bind = ax.call('bind', bundle=str(app))
-                        if not last_bind.get('ok'):
-                            return False
-                        pid = last_bind.get('bound_pid')
-                        require(type(pid) is int and pid == process.pid, '辅助程序绑定的进程与本轮启动进程不同')
-                        binding_verified = True
-                        return True
-
-                    wait_for(bound, '辅助程序绑定本轮测试包与进程', 45)
-                    ui = UI(ax, service, bot)
-                    wait_for(lambda: ui.nodes(), '窗口就绪', timeout=45)
-                    suite = scenarios(ui, bot)
-                except Exception as exc:
-                    if started and suite is None:
-                        if process is not None and not binding_verified:
-                            bind_details = {'bind': safe_bind(last_bind), 'poll': process.poll()}
-                        suite = Suite(None, service)
-                        suite.rows.append(suite.failure('setup', '启动或执行', exc,
-                                                        ax=ax if binding_verified else None))
-                    raise
-                finally:
-                    if process and process.poll() is None:
-                        try:
-                            if not binding_verified or not ax.call('quit').get('ok'):
-                                process.terminate()  # App handles SIGTERM as a normal NSApplication quit
-                        except Exception:
-                            process.terminate()
-                        try:
-                            process.wait(timeout=20)
-                        except subprocess.TimeoutExpired:
-                            print('App 未正常退出；保留 active 冷却记录，不再启动。', file=sys.stderr)
-                    if started and (process is None or process.poll() is not None):
-                        gate.record('complete')
-                    service.close()
-                    if suite:
-                        if suite.rows and suite.rows[0][0] == 'setup':
-                            row = suite.rows[0]
-                            details = {**bind_details, 'exit_code': process.returncode if process else None,
-                                       'app_log': app_log_summary(root / 'app.log')}
-                            suite.rows[0] = (*row[:3], row[3] + '；启动诊断 ' + json.dumps(details), *row[4:])
-                        suite.report(process is not None and process.returncode == 0)
-                if process and process.poll() is None:
-                    return 1
-                return 0 if process and process.returncode == 0 and suite and all(row[2] != '失败' for row in suite.rows) else 1
+                return run_milestone(ax, gate, Service(root, app), root, app)
     finally:
         ax.close()
 
@@ -269,6 +356,9 @@ def main():
 if __name__ == '__main__':
     try:
         sys.exit(main())
+    except KeyboardInterrupt:
+        print('界面测试已中断。', file=sys.stderr)
+        sys.exit(130)
     except (OSError, RuntimeError, subprocess.SubprocessError, AssertionError) as exc:
         print('界面测试未完成：' + str(exc), file=sys.stderr)
         sys.exit(1)

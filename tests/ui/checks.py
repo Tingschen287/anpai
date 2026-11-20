@@ -8,6 +8,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -377,6 +378,34 @@ class AXTests(unittest.TestCase):
         self.assertEqual(json.loads(ax.stdout.readline()), {'ok': False, 'error': 'INVALID_REQUEST'})
 
 
+class AXBindingRetryTests(unittest.TestCase):
+    def test_retry_only_when_binding_is_temporarily_unavailable(self):
+        ax = harness.AX.__new__(harness.AX)
+        ax.sequence = 0
+        ax.stdin = io.StringIO()
+        unavailable = {'ok': False, 'error': 'BINDING_UNAVAILABLE'}
+        expired = {'ok': False, 'error': 'BINDING_EXPIRED'}
+        accepted = {'ok': True}
+        ax.stdout = io.StringIO(''.join(json.dumps(dict(reply, request=number)) + '\n'
+                                       for number, reply in enumerate([unavailable, accepted, expired], 1)))
+        with patch.object(harness.select, 'select', return_value=([ax.stdout], [], [])), \
+             patch.object(harness.time, 'sleep'), patch.object(harness.time, 'monotonic', return_value=0):
+            self.assertEqual(ax.call('press', id='bot-save'), dict(accepted, request=2))
+            self.assertEqual(ax.call('press', id='bot-save'), dict(expired, request=3))
+        self.assertEqual([json.loads(line) for line in ax.stdin.getvalue().splitlines()],
+                         [{'command': 'press', 'id': 'bot-save', 'request': number} for number in (1, 2, 3)])
+
+    def test_expired_binding_stage_is_allowlisted_in_failure_evidence(self):
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            results = Path(tmp)
+            service = Mock(root=results)
+            for index, stage in enumerate(('PROCESS_START_TIME_MISMATCH', 'private text')):
+                ax = Mock()
+                ax.call.return_value = {'ok': False, 'error': 'BINDING_EXPIRED', 'stage': stage}
+                _, tree = evidence.record(results, str(index), 'setup', service, ax)
+                self.assertEqual(tree.get('stage'), stage if index == 0 else None)
+
+
 class AXBoundaryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -411,6 +440,10 @@ class AXBoundaryTests(unittest.TestCase):
     def test_missing_kernel_start_time_rejects_binding(self):
         with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
             self.check_swift('binding-without-kernel-time', tmp)
+
+    def test_binding_renews_same_process_and_rejects_reused_pid(self):
+        with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
+            self.check_swift('binding-renewal', tmp)
 
     def test_bundle_path_and_exited_binding_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
@@ -804,6 +837,7 @@ class PreflightTests(unittest.TestCase):
                      patch.object(run, 'Gate'), patch.object(run, 'Service', return_value=service), \
                      patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
                      patch.object(run, 'wait_for', probe), patch.object(run.subprocess, 'run'), \
+                     patch.object(run, 'app_start_time', return_value=(123, 456)), \
                      patch.object(run.subprocess, 'Popen', side_effect=spawn), \
                      patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
                      patch.object(sys, 'argv', ['run.py', '--milestone']), contextlib.redirect_stdout(io.StringIO()):
@@ -880,6 +914,115 @@ class PreflightTests(unittest.TestCase):
             parsed = core.testing.load(config)
         self.assertEqual(len(parsed['scripts']), 7)
         self.assertEqual(fixture.supervisor()['executors'][0]['cli'], 'fake')
+
+class AppLifecycleTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'darwin', 'Darwin process identity')
+    def test_reads_kernel_start_time_only_for_a_direct_child(self):
+        with subprocess.Popen(['/bin/cat'], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as child:
+            started = harness.app_start_time(child.pid)
+            self.assertIsNotNone(started)
+            self.assertEqual(harness.app_start_time(child.pid), started)
+            self.assertIsNone(harness.app_start_time(os.getpid()))
+            child.stdin.close()
+            child.wait(timeout=5)
+        self.assertIsNone(harness.app_start_time(child.pid))
+
+    def test_milestone_quits_and_completes_on_every_owned_exit_path(self):
+        for outcome in ('success', 'failed step', 'early stop', 'exception', 'interrupt', 'term signal',
+                        'signal during spawn', 'signal during quit', 'ax timeout', 'quit stalls',
+                        'terminate stalls', 'cannot kill', 'pid replaced', 'start time unavailable'):
+            with self.subTest(outcome=outcome):
+                self.check_lifecycle(outcome)
+
+    def check_lifecycle(self, outcome):
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-check-lifecycle-', dir='/private/tmp')
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        results = root / 'results'
+        results.mkdir()
+
+        ax, service, process = Mock(), Mock(root=root), Mock(pid=81, returncode=None)
+        wait_timeout = subprocess.TimeoutExpired('fixture app', 0)
+
+        def ax_call(command, **_):
+            if command == 'quit' and outcome == 'ax timeout':
+                raise RuntimeError('auxiliary response timeout')
+            if command == 'quit' and outcome == 'signal during quit':
+                signal.raise_signal(signal.SIGHUP)
+            return {'ok': True, 'trusted': True, 'running': False, 'bound_pid': 81, 'nodes': [{}]}
+
+        def wait(timeout):
+            if outcome in ('cannot kill', 'pid replaced', 'start time unavailable'):
+                raise wait_timeout
+            if outcome in ('quit stalls', 'terminate stalls') and not process.terminate.called:
+                raise wait_timeout
+            if outcome == 'terminate stalls' and not process.kill.called:
+                raise wait_timeout
+            process.returncode = -9 if process.kill.called else 0
+            return process.returncode
+
+        def spawn(*_, **_kwargs):
+            if outcome == 'signal during spawn':
+                signal.raise_signal(signal.SIGINT)
+            return process
+
+        def scenarios(ui, _):
+            if outcome == 'exception':
+                raise RuntimeError('fixture error')
+            if outcome == 'interrupt':
+                raise KeyboardInterrupt
+            if outcome == 'term signal':
+                signal.raise_signal(signal.SIGTERM)
+            suite = runtime.Suite(ui, service)
+            if outcome in ('failed step', 'early stop'):
+                suite.rows.append(('m2-19', 'fixture', '失败', 'fixture', '无', '无'))
+            if outcome == 'early stop':
+                suite.stop_reason = 'BINDING_EXPIRED'
+                suite.run('m2-20', None)
+            return suite
+
+        ax.call.side_effect = ax_call
+        process.poll.side_effect = lambda: process.returncode
+        process.wait.side_effect = wait
+        started = (123, 456)
+        current = (123, 457) if outcome == 'pid replaced' else None if outcome == 'start time unavailable' else started
+        gate_class = harness.Gate
+        stderr = io.StringIO()
+        with patch.object(run, 'screen_lock_status', return_value=False), \
+             patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+             patch.object(run, 'Gate', return_value=gate_class(root / 'local', root / 'shared')), \
+             patch.object(run, 'Service', return_value=service), patch.object(run, 'scenarios', side_effect=scenarios), \
+             patch.object(run, 'app_start_time', side_effect=[started, current]), \
+             patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
+             patch.object(run.subprocess, 'run'), patch.object(run.subprocess, 'Popen', side_effect=spawn), \
+             patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
+             patch.object(sys, 'argv', ['run.py', '--milestone']), \
+             contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            if outcome == 'exception':
+                with self.assertRaisesRegex(RuntimeError, 'fixture error'):
+                    run.main()
+            elif outcome in ('interrupt', 'term signal', 'signal during spawn', 'signal during quit'):
+                with self.assertRaises(KeyboardInterrupt):
+                    run.main()
+            else:
+                self.assertEqual(run.main(), int(outcome in ('failed step', 'early stop', 'terminate stalls',
+                                                             'cannot kill', 'pid replaced', 'start time unavailable')))
+        stuck = outcome in ('cannot kill', 'pid replaced', 'start time unavailable')
+        for directory in ('local', 'shared'):
+            state = json.loads((root / directory / 'last-run.json').read_text())
+            self.assertEqual(state['phase'], 'active' if stuck else 'complete')
+        self.assertEqual(call('quit') in ax.call.call_args_list, outcome != 'signal during spawn')
+        self.assertEqual(process.terminate.call_count,
+                         int(outcome in ('signal during spawn', 'ax timeout', 'quit stalls', 'terminate stalls',
+                                         'cannot kill', 'pid replaced', 'start time unavailable')))
+        self.assertEqual(process.kill.call_count, int(outcome in ('terminate stalls', 'cannot kill')))
+        service.close.assert_called_once_with()
+        ax.close.assert_called_once_with()
+        if stuck:
+            self.assertIn('保留 active', stderr.getvalue())
+        if outcome == 'terminate stalls':
+            self.assertIn('强制结束', (results / 'LAST-RUN.md').read_text())
+
 
 class ResultTests(unittest.TestCase):
     def test_step_table_covers_runner_in_order_and_only_depends_on_earlier_steps(self):
@@ -980,20 +1123,24 @@ class ResultTests(unittest.TestCase):
                 later.assert_called_once_with()
 
     def test_lost_app_binding_stops_m2_without_recovery_or_m2_work(self):
-        for error in ('INVALID_APP', 'BINDING_EXPIRED'):
+        for error in ('INVALID_APP', 'BINDING_EXPIRED', 'BINDING_UNAVAILABLE'):
             with self.subTest(error=error), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
                 root = Path(tmp)
                 (root / 'service.log').write_text('')
                 service = Mock(root=root)
                 ui = Mock(run_id='safe', notes=[])
-                ui.ax.call.return_value = {'ok': False, 'error': error}
+                stage = 'PROCESS_START_TIME_UNAVAILABLE' if error == 'BINDING_UNAVAILABLE' else None
+                ui.ax.call.return_value = {'ok': False, 'error': error, 'stage': stage}
                 later = Mock(return_value='通过')
                 with patch.object(runtime, 'RESULTS', root):
                     suite = runtime.Suite(ui, service)
                     suite.run('m2-19', Mock(side_effect=runtime.CheckFailed('等待超时：新建 bot 表单')))
                     suite.run('m2-20', later)
                 self.assertIn(error, suite.rows[0][3])
-                self.assertEqual(suite.rows[1][2:4], ('未执行', '本轮 App 的 AX 绑定已失效，提前结束本轮'))
+                problem = '暂无法验证' if stage else '已失效'
+                if stage:
+                    self.assertIn(stage, suite.rows[0][3])
+                self.assertEqual(suite.rows[1][2:4], ('未执行', f'本轮 App 的 AX 绑定{problem}，提前结束本轮'))
                 ui.ax.call.assert_called_once_with('tree')
                 ui.recover.assert_not_called()
                 later.assert_not_called()

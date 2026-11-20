@@ -7,7 +7,7 @@ import Foundation
 // NOTE_EXIT is latched by the kernel even while the driver waits for its next request.
 final class ProcessExit {
     private let queue: Int32
-    private var alive = true
+    private var exited = false
 
     init?(_ pid: pid_t) {
         let fd = kqueue()
@@ -23,12 +23,14 @@ final class ProcessExit {
 
     deinit { close(queue) }
 
-    func isAlive() -> Bool {
-        guard alive else { return false }
+    func hasExited() -> Bool {
+        if exited { return true }
         var event = kevent()
         var immediate = timespec()
-        alive = kevent(queue, nil, 0, &event, 1, &immediate) == 0
-        return alive
+        // A failed read (for example EINTR) is not an exit. Every use also checks kernel identity.
+        exited = kevent(queue, nil, 0, &event, 1, &immediate) == 1
+            && event.flags & UInt16(EV_ERROR) == 0 && event.fflags & UInt32(NOTE_EXIT) != 0
+        return exited
     }
 }
 
@@ -117,26 +119,25 @@ struct Target {
         throw failure
     }
 
-    func application() throws(BindFailure) -> NSRunningApplication {
-        try validate(lookupApp: NSRunningApplication.init(processIdentifier:), lookupProcess: Self.processInfo)
-    }
-
     func validate<App: BindingApplication>(
         lookupApp: (pid_t) -> App?, lookupProcess: (pid_t) -> kinfo_proc?
     ) throws(BindFailure) -> App {
         guard parent > 1, getppid() == parent else { throw BindFailure(stage: "DRIVER_PARENT_INVALID") }
-        guard let app = lookupApp(pid), !app.isTerminated else {
-            throw BindFailure(stage: "APP_NOT_RUNNING")
+        let candidate = Result<App, BindFailure> { () throws(BindFailure) in
+            guard let app = lookupApp(pid), app.processIdentifier == pid, !app.isTerminated else {
+                throw BindFailure(stage: "APP_NOT_RUNNING")
+            }
+            guard app.bundleIdentifier == "app.anpai.mac" else { throw BindFailure(stage: "BUNDLE_ID_MISMATCH") }
+            try Self.checkAppPath(app.bundleURL, bundle.path, "BUNDLE_URL_MISMATCH")
+            try Self.checkAppPath(app.executableURL, bundle.path + "/Contents/MacOS/Anpai", "EXECUTABLE_URL_MISMATCH")
+            return app
         }
-        guard app.bundleIdentifier == "app.anpai.mac" else { throw BindFailure(stage: "BUNDLE_ID_MISMATCH") }
-        try Self.checkAppPath(app.bundleURL, bundle.path, "BUNDLE_URL_MISMATCH")
-        try Self.checkAppPath(app.executableURL, bundle.path + "/Contents/MacOS/Anpai", "EXECUTABLE_URL_MISMATCH")
         let (current, currentParent) = try Self.processIdentity(lookupProcess(pid))
         guard current.tv_sec == started.tv_sec, current.tv_usec == started.tv_usec else {
             throw BindFailure(stage: "PROCESS_START_TIME_MISMATCH")
         }
         guard currentParent == parent else { throw BindFailure(stage: "PARENT_PID_MISMATCH") }
-        return app
+        return try candidate.get()
     }
 
     private static func processIdentity(_ info: kinfo_proc?) throws(BindFailure) -> (timeval, pid_t) {
@@ -435,7 +436,7 @@ func actionReply(_ result: AXError, success: String = "pressed") -> [String: Any
 enum Binding {
     case unbound
     case bound(Target, ProcessExit)
-    case expired
+    case expired(BindFailure)
 }
 
 let stopControlID = "conversation-stop"
@@ -451,23 +452,43 @@ struct Driver {
     var binding: Binding = .unbound
     var confirmation: Confirmation?
 
+    mutating func validateBinding<App: BindingApplication>(
+        lookupApp: (pid_t) -> App?, lookupProcess: (pid_t) -> kinfo_proc?
+    ) -> Result<(Target, App)?, BindFailure> {
+        switch binding {
+        case .unbound: return .success(nil)
+        case let .expired(failure): return .failure(failure)
+        case let .bound(target, exit):
+            do throws(BindFailure) {
+                guard !exit.hasExited() else { throw BindFailure(stage: "PROCESS_EXITED") }
+                return .success((target, try target.validate(lookupApp: lookupApp, lookupProcess: lookupProcess)))
+            } catch {
+                if ["PROCESS_EXITED", "PROCESS_START_TIME_MISMATCH"].contains(error.stage) {
+                    binding = .expired(error)
+                    confirmation = nil
+                }
+                return .failure(error)
+            }
+        }
+    }
+
+    private func bindingReply(_ failure: BindFailure) -> [String: Any] {
+        let code: String
+        if case .expired = binding { code = "BINDING_EXPIRED" }
+        else { code = "BINDING_UNAVAILABLE" }
+        return ["ok": false, "error": code, "stage": failure.stage, "facts": failure.facts]
+    }
+
     mutating func response(_ request: [String: Any]) -> [String: Any] {
         let command = request["command"] as? String ?? ""
         func reject(_ stage: String, code: String = "INVALID_APP", facts: [String: Bool] = [:]) -> [String: Any] {
             guard command == "bind" else { return error(code) }
             return ["ok": false, "error": code, "stage": stage, "facts": facts]
         }
-        var bound: (Target, NSRunningApplication)?
-        switch binding {
-        case .unbound: break
-        case .expired: return reject("BINDING_EXPIRED", code: "BINDING_EXPIRED")
-        case let .bound(target, exit):
-            guard exit.isAlive(), let app = try? target.application() else {
-                binding = .expired
-                confirmation = nil
-                return reject("BINDING_EXPIRED", code: "BINDING_EXPIRED")
-            }
-            bound = (target, app)
+        let bound: (Target, NSRunningApplication)?
+        switch validateBinding(lookupApp: NSRunningApplication.init(processIdentifier:), lookupProcess: Target.processInfo) {
+        case let .success(value): bound = value
+        case let .failure(failure): return bindingReply(failure)
         }
         guard request["pid"] == nil else { return reject("INVALID_REQUEST", code: "INVALID_REQUEST") }
         if command == "trusted" { return ["ok": true, "trusted": AXIsProcessTrusted()] }
@@ -515,8 +536,10 @@ struct Driver {
             return dismiss(tree, confirmation: confirmation)
         case "escape_modal":
             guard !tree.modals.isEmpty else { return ["ok": true, "state": "clear"] }
-            guard case let .bound(_, exit) = binding, exit.isAlive(), (try? target.application()) != nil else {
-                return error("BINDING_EXPIRED")
+            switch validateBinding(lookupApp: NSRunningApplication.init(processIdentifier:), lookupProcess: Target.processInfo) {
+            case .success(.some): break
+            case .success(nil): return error("INVALID_APP")
+            case let .failure(failure): return bindingReply(failure)
             }
             let escape: CGKeyCode = 53
             guard let down = CGEvent(keyboardEventSource: nil, virtualKey: escape, keyDown: true),
@@ -651,7 +674,7 @@ case "turn":
     precondition(ownedStopID(["session_id": session, "turn_id": turn]) == "\(stopControlID)-\(session)-\(turn)")
     precondition(ownedStopID(["session_id": session]) == nil)
     precondition(ownedStopID(["session_id": session, "turn_id": String(repeating: "x", count: 32)]) == nil)
-case "binding-without-launch-date", "binding-without-kernel-time":
+case "binding-without-launch-date", "binding-without-kernel-time", "binding-renewal":
     struct FakeApplication: BindingApplication {
         let processIdentifier = getpid()
         let isTerminated = false
@@ -666,7 +689,7 @@ case "binding-without-launch-date", "binding-without-kernel-time":
     try Data().write(to: executable)
     let bundle = try Target.bundlePath(folder.appendingPathComponent("Anpai.app").path)
     let app = FakeApplication(bundleURL: bundle, executableURL: executable)
-    let canReadStart = CommandLine.arguments[1] == "binding-without-launch-date"
+    let canReadStart = CommandLine.arguments[1] != "binding-without-kernel-time"
     precondition(app.launchDate == nil)
     guard let liveProcess = Target.processInfo(app.processIdentifier) else {
         preconditionFailure("could not read test process from kernel")
@@ -680,6 +703,31 @@ case "binding-without-launch-date", "binding-without-kernel-time":
         var replacement = liveProcess
         let micros = replacement.kp_proc.p_un.__p_starttime.tv_usec
         replacement.kp_proc.p_un.__p_starttime.tv_usec = (micros + 1) % 1_000_000
+        if CommandLine.arguments[1] == "binding-renewal" {
+            let exit = ProcessExit(app.processIdentifier)!
+            var driver = Driver(binding: .bound(target, exit), confirmation: Confirmation(trigger: "decision", prior: []))
+            func stage(_ result: Result<(Target, FakeApplication)?, BindFailure>) -> String? {
+                if case let .failure(error) = result { return error.stage }
+                return nil
+            }
+
+            precondition(stage(driver.validateBinding(lookupApp: { _ in nil }, lookupProcess: { _ in liveProcess }))
+                == "APP_NOT_RUNNING")
+            precondition(stage(driver.validateBinding(lookupApp: lookupApp, lookupProcess: { _ in nil }))
+                == "PROCESS_START_TIME_UNAVAILABLE")
+            let renewed = try driver.validateBinding(lookupApp: lookupApp, lookupProcess: { _ in liveProcess }).get()
+            precondition(renewed?.0.pid == target.pid)
+            precondition(driver.confirmation != nil)
+
+            precondition(stage(driver.validateBinding(lookupApp: lookupApp, lookupProcess: { _ in replacement }))
+                == "PROCESS_START_TIME_MISMATCH")
+            precondition(driver.confirmation == nil)
+            precondition(stage(driver.validateBinding(lookupApp: lookupApp, lookupProcess: { _ in liveProcess }))
+                == "PROCESS_START_TIME_MISMATCH")
+            let reply = driver.response(["command": "quit"])
+            precondition(reply["error"] as? String == "BINDING_EXPIRED")
+            precondition(reply["stage"] as? String == "PROCESS_START_TIME_MISMATCH")
+        }
         do {
             _ = try target.validate(lookupApp: lookupApp, lookupProcess: { _ in replacement })
             preconditionFailure("accepted a different generation of the same PID")
@@ -707,10 +755,10 @@ case "binding":
     child.standardInput = input
     try child.run()
     let exit = ProcessExit(child.processIdentifier)!
-    precondition(exit.isAlive())
+    precondition(!exit.hasExited())
     input.fileHandleForWriting.closeFile()
     child.waitUntilExit()
-    precondition(!exit.isAlive() && !exit.isAlive())
+    precondition(exit.hasExited() && exit.hasExited())
     let target = Target(pid: child.processIdentifier, parent: getppid(), bundle: bundle, started: timeval())
     var driver = Driver(binding: .bound(target, exit), confirmation: Confirmation(trigger: "decision", prior: []))
     precondition(driver.response(["command": "trusted"])["error"] as? String == "BINDING_EXPIRED")
