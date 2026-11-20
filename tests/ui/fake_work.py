@@ -20,14 +20,16 @@ HANDOFFS = {True: 'UI改动交回标记', False: 'UI只查交回标记'}
 NOTES = {'rework': 'UI验收返工标记', 'pass': 'UI验收通过标记'}
 
 
-def api(method, path, body=None, *, version=None, key=None, session=True):
+def api(method, path, body=None, *, version=None, key=None):
     from core.cli.command import base_endpoint, exchange, load_token, token_path
 
     host, port = base_endpoint(None)
-    token = load_token(token_path(None))
+    session = os.environ['ANPAI_SESSION']
+    # Supervisors receive a session credential, not the service's window credential.
+    token = session if os.environ.get('ANPAI_SESSION_AUTH') == '1' else load_token(token_path(None))
     # exchange supplies the authenticated bot identity. Task updates also require If-Match.
     if version is None:
-        status, result = exchange(host, port, method, path, token, os.environ['ANPAI_SESSION'] if session else None, 5, body, key)
+        status, result = exchange(host, port, method, path, token, session, 5, body, key)
     else:
         from http.client import HTTPConnection
         connection = HTTPConnection(host, port, timeout=5)
@@ -84,15 +86,31 @@ def task_for(change):
     return next(item for item in api('GET', '/v1/tasks')['items'] if item['title'] == TITLES[change])
 
 
-def summarize():
-    changed = task_for(True)
-    runs = api('GET', f"/v1/tasks/{changed['id']}/runs")['items']
-    run = next(run for run in runs if run['status'] == 'done')
-    messages = api('GET', f"/v1/sessions/{run['session_id']}/messages", session=False)['items']
-    handoff = next(row['message']['body_ref'] for row in messages
-                   if row.get('turn_id') == run['id'] and row['message']['kind'] == 'handoff')
-    move(changed, 'waiting', evidence=[handoff])
-    move(task_for(False), 'waiting')
+def summarize(root):
+    # One ledger read per supervisor turn. The fixture passes the actual handoff
+    # reference observed by the window after the worker has settled.
+    tasks = {task['title']: task for task in api('GET', '/v1/tasks')['items']}
+    handoff = json.loads((root / 'handoff.json').read_text())
+    move(tasks[TITLES[True]], 'waiting', evidence=[handoff])
+    move(tasks[TITLES[False]], 'waiting')
+
+
+def probe(root):
+    from core.cli.command import base_endpoint, exchange
+
+    if os.environ.get('ANPAI_SESSION_AUTH') != '1' or 'ANPAI_TOKEN_FILE' in os.environ:
+        raise ToolError('supervisor did not receive isolated session authentication')
+    host, port = base_endpoint(None)
+    session = os.environ['ANPAI_SESSION']
+
+    def request(path, header):
+        return exchange(host, port, 'GET', path, session, header, 5)[0]
+
+    results = {'first_read': request('/v1/tasks', session),
+               'second_read': request('/v1/tasks', session),
+               'forbidden': request('/v1/sessions', session),
+               'missing_session_header': request('/v1/status', None)}
+    (root / 'supervisor-gate.json').write_text(json.dumps(results))
 
 
 def review(root, verdict):
@@ -109,12 +127,15 @@ def main(root, operation):
     elif operation in ('change', 'read'):
         work(root, operation == 'change')
     elif operation == 'summarize':
-        summarize()
+        summarize(root)
+    elif operation == 'probe':
+        probe(root)
     elif operation in NOTES:
         review(root, operation)
     elif operation == 'finish':
+        tasks = {task['title']: task for task in api('GET', '/v1/tasks')['items']}
         for change in (True, False):
-            move(task_for(change), 'done')
+            move(tasks[TITLES[change]], 'done')
     print('UI工具完成')
 
 

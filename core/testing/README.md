@@ -18,8 +18,9 @@ unix socket 路径不能超过 104 字节，数据目录放短路径（如 `/pri
 
 bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适配器（`ClaudeCode`），只把 `claude`
 换成 `fake_claude.py`：每轮起一个真子进程，走真实的 stream-json 解析、SIGINT 回执、迟到事件、进程组收尸和
-停稳证据。子进程拿到服务注入的环境（`ANPAI_SESSION`、`ANPAI_BASE_URL`、`ANPAI_TOKEN_FILE`、
-`PATH` 里有 `bin/anpai`），开局把实际收到的 `ANPAI_SESSION` 写进 `identity-<native>.json`。不调模型，不读凭据。
+停稳证据。子进程拿到服务注入的会话身份和地址，`PATH` 里有 `bin/anpai`。主管会话使用独立会话凭据，
+设置 `ANPAI_SESSION_AUTH=1` 且不下发服务令牌文件；其他会话沿用原有注入。fake 开局把本次临时会话身份
+写进 `identity-<native>.json`。不调用真实模型。
 
 ## 配置文件
 
@@ -43,6 +44,9 @@ bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适�
 `[{"result": "error"}]`，即 Claude 的打断回执，随后 exit 0。全部字段可省。`faults` 只放全局故障
 （边界暂停/退出、连接器罐头，见下表）。`quota_exhausted`、`hold_run`、`usage_sample` 是可选字段，
 省略等于没布置；`clear` 会撤掉，包括配置里带来的，直到进程按配置重新启动。
+
+测试配置中的 `fake.supervisor_capabilities` 可以显式声明非空能力列表；它只能收窄 fake 已声明的能力，
+未知值或重复项会令启动失败。省略时保留现有 fake 能力。E1 在夹具中声明完整列表，并通过正式主管能力接口复核。
 
 | 步骤 | 作用 |
 |---|---|

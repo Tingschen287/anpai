@@ -9,6 +9,7 @@ MARKER = 'M1-甲乙丙'
 SECOND_MARKER = 'UI第二轮：' + MARKER
 RESUMED_MARKER = 'UI续接回复：' + MARKER
 STREAM_LINES = 120  # The fake finishes on its own if the UI cannot verify a turn's identity.
+SUPERVISOR_CAPABILITIES = ['conversation', 'decision', 'task', 'dispatch', 'ledger_read_once']
 
 
 def configuration(root=None):
@@ -30,14 +31,16 @@ def configuration(root=None):
     ]
     if root is not None:
         tool = [sys.executable, '-B', str(Path(__file__).with_name('fake_work.py').resolve()), str(root)]
-        cases = [(r'(?:\A|\n\n)UI派活\Z', 'dispatch'), ('^UI整理交回$', 'summarize'), ('^UI收尾$', 'finish'),
+        cases = [(r'(?:\A|\n\n)UI派活\Z', 'dispatch'), ('^UI主管门禁探测$', 'probe'),
+                 ('^UI整理交回$', 'summarize'), ('^UI收尾$', 'finish'),
                  ('^UI验收返工$', 'rework'), ('^UI验收通过$', 'pass'),
                  ('^Task: UI改动活', 'change'), ('^Task: UI只查活', 'read')]
         for match, operation in cases:
             text = HANDOFFS.get(operation == 'change') if operation in ('change', 'read') else 'UI工具返回'
             scripts.append({'match': match, 'steps': [{'run': [*tool, operation]}, {'text': text},
                                                        {'result': 'success'}]})
-    return {'fake': {'scripts': scripts, 'default': {'steps': [{'text': 'UI-OK'}, {'result': 'success'}]}}, 'recovery_interval': .2}
+    return {'fake': {'supervisor_capabilities': SUPERVISOR_CAPABILITIES, 'scripts': scripts,
+                     'default': {'steps': [{'text': 'UI-OK'}, {'result': 'success'}]}}, 'recovery_interval': .2}
 
 
 def supervisor():

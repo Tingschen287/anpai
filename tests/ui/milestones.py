@@ -240,6 +240,7 @@ def m2_work(ui, bot):
     require((service.workspace / 'change' / ARTIFACT).read_text().strip() == HANDOFFS[True]
             and not (service.workspace / 'read' / ARTIFACT).exists(), '改动执行留下产物，只查执行未写该产物')
 
+    service.stage_handoff(change_runs[-1])
     ui.ready(bot)
     ui.send('UI整理交回')
     changed, checked = wait_for(lambda: (current if (current := tasks())
