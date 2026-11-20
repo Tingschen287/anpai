@@ -19,9 +19,10 @@ import core.testing
 import evidence
 import fixture
 import harness
+import milestones
 import run
 import runtime
-from fake_work import ARTIFACT, HANDOFFS, TITLES
+from fake_work import ARTIFACT, HANDOFFS, NOTES, TITLES
 
 
 class GateTests(unittest.TestCase):
@@ -451,6 +452,144 @@ class BundleSigningTests(unittest.TestCase):
         self.assertIn(str(unsealed), str(failure.exception))
 
 
+class M2WorkNavigationTests(unittest.TestCase):
+    def test_m2_work_returns_to_board_before_each_card_without_window(self):
+        with tempfile.TemporaryDirectory(prefix='aui-m2-navigation-', dir='/private/tmp') as tmp:
+            root = Path(tmp)
+            workspace = root / 'workspace'
+            (workspace / 'change').mkdir(parents=True)
+            (workspace / 'change' / ARTIFACT).write_text(HANDOFFS[True])
+            lead = {'id': 'lead'}
+            crew = {role: {'id': role, 'name': role} for role in ('quota', 'change', 'read', 'reviewer')}
+            refs = {change: {'sha256': ('a' if change else 'b') * 64, 'text': HANDOFFS[change]}
+                    for change in (True, False)}
+            tasks = {change: {'id': 'change' if change else 'read', 'title': TITLES[change],
+                              'change': change, 'owner_bot': lead['id'], 'revision': 1,
+                              'state': 'running', 'evidence': [refs[change]] if change else []}
+                     for change in (True, False)}
+            runs = {change: {'id': 'run-' + task['id'], 'session_id': 'session-' + task['id'],
+                             'executor': crew[task['id']]['id'], 'status': 'done', 'model': 'fixture',
+                             'effort': 'low', 'bot_version': 1}
+                    for change, task in tasks.items()}
+            history = {task['id']: [] for task in tasks.values()}
+
+            class Service:
+                def __init__(self):
+                    self.root, self.workspace = root, workspace
+
+                def seed_crew(self, bot):
+                    return crew
+
+                def get(self, path):
+                    if path == '/v1/tasks':
+                        return {'items': list(tasks.values())}
+                    for change, task in tasks.items():
+                        if path == f"/v1/tasks/{task['id']}/runs":
+                            active = {**runs[change], 'status': 'done' if (root / 'release').exists() else 'running'}
+                            previous = [{'executor': crew['quota']['id'], 'status': 'failed'}] if change else []
+                            return {'items': previous + [active]}
+                        if path == f"/v1/tasks/{task['id']}/reviews":
+                            return {'items': history[task['id']]}
+                    raise AssertionError(path)
+
+            class UI:
+                def __init__(self):
+                    self.service = Service()
+                    self.in_work = self.board = False
+                    self.selected = self.modal = None
+                    self.cards = []
+                    self.notes = []
+
+                def ready(self, bot):
+                    self.in_work = False
+
+                def send(self, text):
+                    if text == 'UI整理交回':
+                        for task in tasks.values():
+                            task['state'] = 'waiting'
+                    elif text in ('UI验收返工', 'UI验收通过'):
+                        verdict = 'rework' if text == 'UI验收返工' else 'pass'
+                        for change in ((True,) if verdict == 'rework' else (True, False)):
+                            task = tasks[change]
+                            history[task['id']].append({
+                                'id': task['id'] + '-' + verdict, 'verdict': verdict,
+                                'reviewer_bot': crew['reviewer']['id'], 'revision': task['revision'],
+                                'run_watermark': 1,
+                                'notes_ref': {'sha256': 'c' * 64, 'text': NOTES[verdict]},
+                            })
+                    elif text == 'UI收尾':
+                        for task in tasks.values():
+                            task['state'] = 'done'
+                    else:
+                        self_outer.assertEqual(text, 'UI派活')
+
+                def contains(self, text, *, exact=False):
+                    self_outer.assertEqual((text, exact), ('看板', True))
+                    return self.in_work and self.board
+
+                def element(self, identifier):
+                    if identifier.startswith('work-task-'):
+                        return self.in_work
+                    if identifier.startswith('work-card-'):
+                        return self.in_work and self.board
+                    raise AssertionError(identifier)
+
+                def nodes(self, labels):
+                    if not (self.in_work and self.board):
+                        return []
+                    rows = [{'x': index * 200, 'matches': [index == n for n in range(len(labels))]}
+                            for index in range(len(labels))]
+                    for task in tasks.values():
+                        index = labels.index(milestones.BOARD_LABELS[task['state']])
+                        rows.append({'id': 'work-card-' + task['id'], 'x': index * 200,
+                                     'matches': [False] * len(labels)})
+                    return rows
+
+                def press(self, identifier):
+                    if identifier == 'work-section':
+                        self.in_work = True
+                    elif identifier == 'work-view-toggle':
+                        self_outer.assertTrue(self.in_work)
+                        self.board = not self.board
+                    elif identifier.startswith('work-card-'):
+                        self_outer.assertTrue(self.in_work and self.board,
+                                              f'卡片不可见：{identifier}；已打开的验收备注：{self.notes}')
+                        self.selected = identifier.removeprefix('work-card-')
+                        self.cards.append(self.selected)
+                        self.board = False
+                    elif identifier == 'work-content-close':
+                        self_outer.assertIsNotNone(self.modal)
+                        self.modal = None  # Closing content leaves the task detail visible.
+                    elif identifier.startswith('work-review-'):
+                        self_outer.assertFalse(self.board)
+                        review = next(r for r in history[self.selected]
+                                      if identifier == f"work-review-{r['id']}-notes")
+                        self.notes.append((self.selected, review['verdict']))
+                        self.modal = identifier
+                    elif identifier.startswith(('work-handoff-', 'work-evidence-')):
+                        self_outer.assertFalse(self.board)
+                        self.modal = identifier
+                    else:
+                        raise AssertionError(identifier)
+
+                def messages(self, session_id):
+                    change = next(change for change, run in runs.items() if run['session_id'] == session_id)
+                    return [{'turn_id': runs[change]['id'],
+                             'message': {'kind': 'handoff', 'body_ref': refs[change]}}]
+
+                def content(self, ref):
+                    return ref['text']
+
+                def wait_text(self, text, **kwargs):
+                    self_outer.assertTrue(self.in_work and not self.board)
+
+            self_outer = self
+            ui = UI()
+            milestones.m2_work(ui, lead)
+            self.assertEqual(ui.cards, ['change', 'read', 'change', 'change', 'read'])
+            self.assertEqual(ui.notes, [('change', 'rework'), ('change', 'pass'), ('read', 'pass')])
+
+
 class E1Tests(unittest.TestCase):
     def test_real_isolated_service_uses_fake_and_survives_restart(self):
         with tempfile.TemporaryDirectory(prefix='aui-', dir='/private/tmp') as tmp:
@@ -556,16 +695,32 @@ class E1Tests(unittest.TestCase):
                     self.assertIn(HANDOFFS[True], (service.workspace / 'change' / ARTIFACT).read_text())
                     send(first, 'UI整理交回')
                     tool_log = service.root / 'fake-tools.log'
-                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'waiting',
+                    changed, checked = [service.get(f"/v1/tasks/{t['id']}") for t in tasks]
+                    self.assertEqual([t['state'] for t in (changed, checked)], ['waiting', 'waiting'],
                                      tool_log.read_text() if tool_log.exists() else '')
-                    self.assertEqual(service.get(f"/v1/tasks/{checked['id']}")['state'], 'done')
+
+                    def reviews(task):
+                        return service.get(f"/v1/tasks/{task['id']}/reviews")['items']
+
+                    self.assertEqual([reviews(t) for t in (changed, checked)], [[], []])
                     reviewer = open_session(crew['reviewer'])
-                    for title in ('UI验收返工', 'UI验收通过'):
-                        send(reviewer, title)
-                    self.assertEqual([r['verdict'] for r in service.get(f"/v1/tasks/{changed['id']}/reviews")['items']],
-                                     ['rework', 'pass'])
+                    send(reviewer, 'UI验收返工')
+                    self.assertEqual([r['verdict'] for r in reviews(changed)], ['rework'])
+                    self.assertEqual(reviews(checked), [])
+                    send(reviewer, 'UI验收通过')
+                    for task, verdicts in ((changed, ['rework', 'pass']), (checked, ['pass'])):
+                        history = reviews(task)
+                        self.assertEqual([r['verdict'] for r in history], verdicts)
+                        passed = history[-1]
+                        self.assertEqual((passed['task_id'], passed['revision'], passed['reviewer_bot']),
+                                         (task['id'], task['revision'], crew['reviewer']['id']))
+                        self.assertNotEqual(passed['reviewer_bot'], task['owner_bot'])
+                        self.assertNotIn(passed['reviewer_bot'], [r['executor'] for r in runs(task)])
+                        self.assertGreater(passed['run_watermark'], 0)
+                        self.assertEqual(service.get(f"/v1/tasks/{task['id']}")['state'], 'waiting')
                     send(first, 'UI收尾')
-                    self.assertEqual(service.get(f"/v1/tasks/{changed['id']}")['state'], 'done')
+                    self.assertEqual([service.get(f"/v1/tasks/{t['id']}")['state'] for t in tasks],
+                                     ['done', 'done'], tool_log.read_text() if tool_log.exists() else '')
                 finally:
                     service.close()
 
