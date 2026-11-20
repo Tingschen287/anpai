@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from core.store import StoreError
 from core.store.inbox import owner_recovery
+from core.store.run_resolution import is_signed_owner, valid_input
 
 
 class ProofError(Exception):
@@ -117,6 +118,32 @@ class ProofAuthority:
                 raise ProofError('CONFLICT')
 
         return self._issue(peer, request_id, ['inbox-resume', *fields], binding, check)
+
+    def issue_run_resolution(self, peer, request_id, run_id, view_id, choice, note):
+        if not valid_input(run_id, view_id, choice, note):
+            raise ProofError('INVALID_REQUEST')
+        binding = self._resolution_binding(run_id, view_id, choice, note)
+
+        def check():
+            if not is_signed_owner(self.store, self.principal):
+                raise ProofError('FORBIDDEN')
+            try:
+                run = self.store.get_run(run_id)
+            except StoreError:
+                raise ProofError('FORBIDDEN') from None
+            if run['status'] != 'unknown':
+                raise ProofError('CONFLICT')
+
+        return self._issue(peer, request_id, ['run-resolution', run_id, view_id, choice, binding['note_hash']],
+                           binding, check)
+
+    def _resolution_binding(self, run_id, view_id, choice, note):
+        return {'principal': self.principal, 'resolution_run_id': run_id, 'view_id': view_id,
+                'choice': choice, 'note_hash': _digest(note)}
+
+    def consume_run_resolution(self, proof, run_id, view_id, choice, note, operation):
+        binding = self._resolution_binding(run_id, view_id, choice, note)
+        return self._consume(proof, self.principal, binding, operation)
 
     def _inbox_binding(self, bot_id, recovery_id, service_generation):
         return {'principal': self.principal, 'inbox_bot_id': bot_id, 'recovery_id': recovery_id,

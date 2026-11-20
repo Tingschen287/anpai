@@ -35,7 +35,7 @@ def _dirfd(backend, workdir):
     """Open each workspace component without following links."""
     if not isinstance(workdir, str) or not workdir or workdir.startswith('/'):
         raise ValueError('invalid workspace path')
-    parts = workdir.split('/')
+    parts = [] if workdir == '.' else workdir.split('/')
     if any(part in ('', '.', '..') for part in parts):
         raise ValueError('invalid workspace path')
     flags = os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0) | getattr(os, 'O_NOFOLLOW', 0)
@@ -68,7 +68,7 @@ def _files(fd, prefix=''):
                 finally:
                     os.close(child)
             elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                filefd = os.open(name, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0), dir_fd=fd)
+                filefd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=fd)
                 try:
                     current = os.fstat(filefd)
                     if not stat.S_ISREG(current.st_mode) or current.st_nlink != 1:
@@ -121,7 +121,8 @@ def capture(backend, initial):
             os.close(fd)
     except (OSError, ValueError, RecursionError):
         return None
-    artifacts = [{'path': initial['workdir'] + '/' + path, 'sha256': digest}
+    prefix = '' if initial['workdir'] == '.' else initial['workdir'] + '/'
+    artifacts = [{'path': prefix + path, 'sha256': digest}
                  for path, digest in current.items() if initial['files'].get(path) != digest]
     if not artifacts:
         return None
@@ -143,7 +144,7 @@ def _artifacts(backend, evidence):
             os.close(fd)
     except (OSError, ValueError, TypeError, RecursionError):
         return None, []
-    prefix = workdir + '/'
+    prefix = '' if workdir == '.' else workdir + '/'
     artifacts = []
     for ref in evidence['artifacts']:
         if not isinstance(ref, dict) or not isinstance(ref.get('path'), str):

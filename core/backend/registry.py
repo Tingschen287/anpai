@@ -9,11 +9,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.api.events import APIError
-from core.api.service import DISPATCH_PATHS, INBOX_PATHS, SCORECARD_PATHS, SPEC, SUPERVISOR_PATHS
+from core.api.service import (DISPATCH_PATHS, INBOX_PATHS, RUN_RESOLUTION_PATHS,
+                              SCORECARD_PATHS, SPEC, SUPERVISOR_PATHS)
 from core.identity import ProofError, SessionIdentities
 from core.gate.supervisor import SupervisorGate
 from core.store import StoreError
 from core.store.dispatch import DispatchLedger
+from core.store.run_resolution import RunResolutionLedger
 from core.store.run_stop import RunStopLedger
 
 from . import gate
@@ -23,13 +25,14 @@ API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
 SCHEMAS = API['components']['schemas']
 ROUTES = {op['operationId']: (method.upper(), path)
           for path, methods in {**API['paths'], **INBOX_PATHS, **DISPATCH_PATHS,
-                                **SUPERVISOR_PATHS, **SCORECARD_PATHS}.items()
+                                **SUPERVISOR_PATHS, **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS}.items()
           for method, op in methods.items()}
 STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
           'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404, 'CONFLICT': 409,
           'IDEMPOTENCY_CONFLICT': 409, 'GRAPH_OWNED': 409, 'TURN_STOP_UNCONFIRMED': 409,
           'CURSOR_EXPIRED': 410, 'REVIEW_REQUIRED': 422, 'RATE_LIMITED': 429}
-HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume', 'post_run_interrupt')
+HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume', 'post_run_interrupt',
+              'get_run_resolution', 'post_run_resolution')
 # The loopback bearer holder (window). The bearer alone never proves a human: answers and
 # resumes also need a signed proof bound to this principal, the registered owner.
 LOCAL = 'local'
@@ -94,6 +97,7 @@ class Backend:
         self.inbox = Inbox(self)
         self.dispatch_ledger = DispatchLedger(store)
         self.run_stops = RunStopLedger(store)
+        self.run_resolution = RunResolutionLedger(store)
         self.m3 = M3Runtime(self, m3_config or {})
         self.intake, self.quota, self.action_gate = self.m3.intake, self.m3.quota, self.m3.action_gate
         self.operations, self._startup = {}, []

@@ -256,6 +256,9 @@ class ClaudeCode(Connector):
                 state, final = 'unknown', {'code': 'INTERRUPT_NOT_DISPATCHED', 'receipt_state': state}
         except Exception:  # noqa: BLE001 - an unreadable outcome is never success
             state, final = 'unknown', {'code': 'CONNECTOR_ERROR'}
+        if state == 'unknown':
+            from ._run_stop import record_unknown_stop
+            record_unknown_stop(turn, handle)
         process = handle.process
         evidence = {'pid': getattr(process, 'pid', None), 'returncode': getattr(process, 'returncode', None),
                     'state': state, 'interrupt_dispatched': handle.cancel_at is not None,

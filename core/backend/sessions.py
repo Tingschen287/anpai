@@ -416,6 +416,11 @@ class Turn:
 
     def _close(self, state):
         store, sid = self.backend.store, self.session['id']
+        if state == 'unknown' and self.scorecard_snapshot is not None:
+            from .scorecard import capture
+            if evidence := capture(self.backend, self.scorecard_snapshot):
+                self.backend.run_resolution.observe(
+                    self.id, 'artifacts', scrub(evidence, secrets=self.backend.intake.files.secrets))
         if self.artifact_callback is not None:
             try:
                 artifacts = self.artifact_callback()
