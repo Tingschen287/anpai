@@ -520,6 +520,7 @@ class ExternalWakeTests(unittest.TestCase):
             raise StoreError('CONFLICT')
         self.store.record_event_usage = fail
         try:
+            held[0].event('usage', {'input_tokens': 2, 'output_tokens': 3})
             held[0].finish('failed')
             self.wait_for(lambda: self.store.get_event(first)['processing'].get('reason') == 'USAGE_UNRECORDED')
             event = self.backend.intake.receive(source='other', sender_id='sender', dedupe_key='other',
@@ -533,6 +534,8 @@ class ExternalWakeTests(unittest.TestCase):
             asyncio.run_coroutine_threadsafe(self.backend.m3.work.finish(first, 'bot', held[0].id),
                                             self.backend.m3.loop).result(timeout=5)
             self.wait_for(lambda: self.store.list_action_invocations(event_id=event['id'])['items'])
+            paid = self.store.list_event_usage(first)[0]['charges']
+            self.assertEqual({b['amount'] for b in paid if b['metric'] == 'tokens'}, {5})
             self.assertEqual(len(self.connectors['fake'].external_starts), 2)
         finally:
             self.store.record_event_usage = original

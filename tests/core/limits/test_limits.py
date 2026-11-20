@@ -336,6 +336,19 @@ class QuotaTests(unittest.TestCase):
         self.assertTrue(fresh['quota']['accepted'])
         self.assertIsNotNone(quota.queued_snapshot(self.store.get_event('fresh'), 'bot', fresh))
 
+    def test_same_window_unknown_spend_keeps_automatic_work_restricted(self):
+        quota = self.quota()
+        for name in ('paid', 'unknown', 'next'):
+            self.event(name)
+        paid = self.admit(quota, 'paid')
+        self.assertTrue(paid['quota']['accepted'])
+        charge = next(b for b in paid['usage_buckets'] if b['scope'] == 'global' and b['metric'] == 'tokens')
+        self.store.record_event_usage('unknown', 'execution', [{**charge, 'amount': None}])
+        original = quota.status()
+        self.assertFalse(original['tripped'])
+        self.assertFalse(self.admit(quota, 'next')['quota']['accepted'])
+        self.assertEqual(quota.status(), original)
+
     def test_non_ascii_source_keeps_using_its_verified_balance(self):
         quota = self.quota()
         for name in ('paid', 'also-paid'):
