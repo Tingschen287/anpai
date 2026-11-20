@@ -70,7 +70,7 @@ class ConnectorWiringTests(unittest.TestCase):
 
     def start_native_turn(self, cli, work, text):
         executor = {'cli': cli, 'model': 'test-model', 'effort': 'low'}
-        bot = self.call('post_bots', {**seed.DEFAULT, 'executors': [executor]})
+        bot = self.call('post_bots', {**seed.DEFAULT, 'type': 'worker', 'executors': [executor]})
         sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': work.name})['id']
         lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
         headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}

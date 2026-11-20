@@ -56,6 +56,10 @@ class FixtureBackend:
                 return self.create(body, headers, session)
             if operation_id == 'get_decisions':
                 return self.list_decisions(query, session, headers)
+            if operation_id == 'post_task_dispatch':
+                self.seen.append({'op': operation_id, 'session': session, 'key': headers.get('Idempotency-Key'),
+                                  'body': body, 'task_id': path_params['id']})
+                return 201, {'run': {'id': 'role-run', 'task_id': path_params['id']}}
             if operation_id in ('post_tasks', 'post_runs', 'post_reviews'):
                 self.seen.append({'op': operation_id, 'session': session, 'key': headers.get('Idempotency-Key'),
                                   'body': body})
@@ -351,6 +355,14 @@ class HappyPathTests(ServiceCase):
                 self.assertEqual(self.backend.seen[-1]['op'], operation)
                 if operation != 'post_tasks':
                     self.assertEqual(self.backend.seen[-1]['body']['task_id'], 't')
+
+    def test_role_dispatch_forwards_task_path_and_retains_run_output(self):
+        body = {'role': 'code', 'task_revision': 3, 'task_id': 't'}
+        proc = self.cli(['dispatch', 't', '--idempotency-key', 'dispatch-key'],
+                        stdin=json.dumps(body), env=self.env(ANPAI_SESSION='bot-session'))
+        self.assertEqual(self.assert_ok(proc), {'id': 'role-run', 'task_id': 't'})
+        self.assertEqual(self.backend.seen[-1], {'op': 'post_task_dispatch', 'session': 'bot-session',
+            'task_id': 't', 'key': 'dispatch-key', 'body': {'role': 'code', 'task_revision': 3}})
 
     def test_server_omitted_id_is_not_invented(self):
         self.backend.mode = 'omit_id'

@@ -41,6 +41,7 @@ class IntegrationTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / 'ws/studio').mkdir(parents=True)
+        (self.root / 'ws' / BOT['brief']).write_text('Synthetic job brief', encoding='utf-8')
         self.service = LocalService(self.root / 'data', port=0).start()
         self.addCleanup(self.service.close)
         self.store = ledger(self.service.data_dir)

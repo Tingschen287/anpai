@@ -8,7 +8,7 @@ from core.api import APIError
 from core.store import StoreError
 from core.store.inbox import InboxLedger
 
-from . import sessions
+from . import briefs, sessions
 from .events import atomic, rows
 from .tasks import header, identity, pagination
 
@@ -124,6 +124,7 @@ class Inbox:
                 self.ledger.block(item_id, None, queued=True, not_started=True)
                 return None
             text, message = self._input(item, session, intent['message_id'])
+            text = briefs.supervisor_input(backend, session, text)
             turn_id, session_id = intent['turn_id'], session['id']
             self.store.append_message(session_id, message, turn_id=turn_id)
             self.store.create_turn(turn_id, session_id)

@@ -12,6 +12,12 @@ class PolicyError(ValueError):
     pass
 
 
+class CandidateQuotaError(PolicyError):
+    def __init__(self, executor, message):
+        super().__init__(message)
+        self.executor = executor
+
+
 def _checked(fn, *args):
     try:
         return fn(*args)
@@ -55,6 +61,12 @@ class Selection:
     quota_after: dict | None = None
 
 
+def validate_executor(spec):
+    if not isinstance(spec, dict) or not isinstance(spec.get("model"), str):
+        raise PolicyError("执行者必须声明模型")
+    _checked(p.resolve_effort, spec, None, None)
+
+
 def import_legacy(routing, owner_rules=None):
     """Import data, not live CLI settings. No source files are changed.
 
@@ -78,9 +90,7 @@ def import_legacy(routing, owner_rules=None):
         bots[role] = Bot(role, 1, role, tuple(primary), tuple(overflow),
                          rc.get("strategy", "fallback"), rc.get("capability_tier"))
     for spec in cfg["executors"].values():
-        if not isinstance(spec, dict) or not isinstance(spec.get("model"), str):
-            raise PolicyError("执行者必须声明模型")
-        _checked(p.resolve_effort, spec, None, None)
+        validate_executor(spec)
     rules = _checked(p.validate_owner_rules, owner_rules if owner_rules is not None else {"rules": []}, cfg)
     return Settings(cfg["executors"], bots, tuple(rules),
                     {k: v for k, v in cfg.items() if k not in ("roles", "executors")},
@@ -139,7 +149,7 @@ def select(settings, bot, *, at: datetime, cooldowns=None, last_used=None,
             result = _checked(p.evaluate_quota, after, decision["effective_tier"],
                               decision["effort"], decision["capability_tier"])
             if not result["ok"]:
-                raise PolicyError(result["message"])
+                raise CandidateQuotaError(names[0], result["message"])
     return Selection(bot.id, bot.version, tuple(names), tuple(applied),
                      override_reason.strip() if hits else None, tuple(hits), decision, after)
 

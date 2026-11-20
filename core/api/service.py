@@ -30,6 +30,24 @@ INBOX_PATHS = {
 }
 
 
+_IDEMPOTENCY = {'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': {'minLength': 1}}
+DISPATCH_PATHS = {
+    '/v1/tasks/{id}/dispatch': {'post': {'operationId': 'post_task_dispatch',
+        'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
+    '/v1/tasks/{id}/dispatch-blocks': {'get': {'operationId': 'get_task_dispatch_blocks', 'parameters': [
+        {'name': 'request_id', 'in': 'query', 'schema': {'minLength': 1}},
+        {'name': 'after', 'in': 'query', 'schema': {'type': 'integer', 'maximum': 2**63 - 1}},
+        {'name': 'limit', 'in': 'query', 'schema': {'type': 'integer', 'minimum': 1, 'maximum': 100}},
+    ]}},
+    '/v1/dispatch/rules': {
+        'get': {'operationId': 'get_dispatch_rules'},
+        'put': {'operationId': 'put_dispatch_rules', 'parameters': [_IDEMPOTENCY,
+            {'name': 'If-Match', 'in': 'header', 'required': True, 'schema': {'minLength': 1}}],
+            'requestBody': {'required': True}},
+    },
+}
+
+
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
@@ -73,7 +91,7 @@ class LocalService:
         self._routes = []
         paths = self.api['paths']
         if Path(spec_path) == SPEC:
-            paths = {**paths, **INBOX_PATHS}
+            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS}
         for path, methods in paths.items():
             fields = re.findall(r'\{([^{}]+)\}', path)
             pattern = re.escape(path)

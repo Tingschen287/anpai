@@ -36,7 +36,7 @@ class Script(Connector):
 
     def send(self, turn, text):
         self.sent.append((turn, text))
-        if text == 'crash':
+        if text.rsplit('\n\n', 1)[-1] == 'crash':
             raise RuntimeError('connector crashed after taking the turn')
 
     def interrupt(self, turn):
@@ -59,7 +59,10 @@ class BackendTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.dir, self.script = Path(tmp.name), Script()
+        self.dir, self.script = Path(tmp.name) / 'data', Script()
+        brief = self.dir.parent / 'workspace' / BOT['brief']
+        brief.parent.mkdir(parents=True)
+        brief.write_text('Synthetic job brief', encoding='utf-8')
         self.open()
 
     def open(self, cli='script'):
@@ -221,7 +224,8 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(s['cli_session_id'], 'native-' + s['id'])
         receipt = self.send(s, self.lease(s), 'question')
         turn, text = self.script.sent[-1]
-        self.assertEqual(text, 'question')
+        digest = hashlib.sha256(b'Synthetic job brief').hexdigest()
+        self.assertEqual(text, f'岗位说明 · Bot v1 · SHA-256 {digest}\nSynthetic job brief\n\nquestion')
         self.assertTrue(turn.writable())
         mark = self.stream()[-1]['seq']
         turn.output('中文\n第二')
@@ -755,6 +759,7 @@ class BackendTests(unittest.TestCase):
         executable.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
         executable.chmod(0o700)
         (self.dir / 'm1').mkdir()
+        (self.dir / BOT['brief']).write_text('Synthetic job brief', encoding='utf-8')
 
         def launch():
             proc = subprocess.Popen([sys.executable, '-m', 'core.api', '--data-dir', str(data), '--port', '0',

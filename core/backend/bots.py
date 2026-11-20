@@ -1,6 +1,10 @@
 """Bots: POST creates version 1; PUT with If-Match adds a version, history is never rewritten."""
 import uuid
 
+from core.api import APIError
+
+from .briefs import pin_if_readable, valid_path
+
 from .events import rows
 from .registry import caller, if_match, listing, validate
 from .sessions import require_executor
@@ -17,11 +21,15 @@ def load(store, bot_id):
 def create(backend, params, query, body, headers):
     validate('BotInput', body)
     caller(headers)
+    if not all(valid_path(body[key]) for key in ('studio', 'brief')):
+        raise APIError(400, 'INVALID_REQUEST', '工作目录和岗位说明须使用工作区内的相对路径。')
 
     def run():
         for executor in body['executors']:
             require_executor(backend, executor)
-        return 201, view(backend.store.create_bot(uuid.uuid4().hex, body['name'], body))
+        bot = backend.store.create_bot(uuid.uuid4().hex, body['name'], body)
+        pin_if_readable(backend, bot)
+        return 201, view(bot)
 
     return backend.once('post_bots', params, headers, body, run)[:2]
 
@@ -29,12 +37,16 @@ def create(backend, params, query, body, headers):
 def replace(backend, params, query, body, headers):
     validate('BotInput', body)
     caller(headers)
+    if not all(valid_path(body[key]) for key in ('studio', 'brief')):
+        raise APIError(400, 'INVALID_REQUEST', '工作目录和岗位说明须使用工作区内的相对路径。')
     version = if_match(headers)
 
     def run():
         for executor in body['executors']:
             require_executor(backend, executor)
-        return 200, view(backend.store.update_bot(params['id'], body, version, name=body['name']))
+        bot = backend.store.update_bot(params['id'], body, version, name=body['name'])
+        pin_if_readable(backend, bot)
+        return 200, view(bot)
 
     return backend.once('put_bots_id', params, headers, {'body': body, 'if_match': version}, run)[:2]
 

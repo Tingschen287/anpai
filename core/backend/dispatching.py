@@ -9,17 +9,19 @@ import uuid
 from datetime import datetime, timezone
 
 from core.api import APIError
-from core.channel import Actor, Channel
+from core.channel import Actor, Channel, ChannelError
 from core.dispatch import PolicyError, UsageCounter, fallback, import_legacy, select
+from core.dispatch.engine import CandidateQuotaError, validate_executor
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
+from . import briefs, dispatch_rules
 from .events import atomic, rows
 from .registry import validate
 from .redact import redact
 from .sessions import (ConnectorError, Turn, connector, dispatch, executor_error, issue_identity,
-                       live, require_executor, save_text, set_state)
-from .tasks import active, header, identity, once
+                       live, now, require_executor, save_text, set_state)
+from .tasks import active, header, identity, once, pagination
 
 INTERNAL = '@anpai-dispatch'
 TERMINAL = {'succeeded': 'done', 'failed': 'failed', 'interrupted': 'failed', 'unknown': 'unknown'}
@@ -87,10 +89,7 @@ def _policy_spec(spec, probe):
 
 
 def _workspace(backend):
-    for item in backend.connectors.values():
-        if getattr(item, 'workspace', None) is not None:
-            return item.workspace
-    return backend.data_dir.parent / 'workspace'
+    return briefs.workspace(backend)
 
 
 def _artifact_snapshot(backend, session):
@@ -160,20 +159,42 @@ def _rules(backend, owner, candidates, executors):
         raise PolicyError(str(exc)) from exc
 
 
-def _candidates(backend, task, requested):
+def _candidates(backend, task, requested, *, role=False):
     found = rows(backend.store, 'SELECT id FROM bots ORDER BY rowid')
-    names = [row['id'] for row in found if row['id'] != task['owner_bot']
-             and backend.store.get_bot(row['id'])['definition'].get('type') not in SUPERVISOR_TYPES]
-    if requested != task['owner_bot'] and requested not in names:
+    bots, executors = {}, {}
+    for row in found:
+        name = row['id']
+        if name == task.get('owner_bot'):
+            continue
+        try:
+            bot = backend.store.get_bot(name)
+            definition = bot['definition']
+            if definition.get('type') in SUPERVISOR_TYPES:
+                continue
+            if role:
+                validate('BotInput', definition)
+                if definition['trust'] != 'owner':
+                    continue
+                spec = _policy_spec(definition['executors'][0], backend.probe)
+                validate_executor(spec)
+                executors[name] = spec
+            bots[name] = bot
+        except (APIError, StoreError, ValueError, TypeError, KeyError, OSError):
+            if name == requested:
+                raise
+            continue
+    if role:
+        return bots, executors
+
+    if requested != task['owner_bot'] and requested not in bots:
         backend.store.require_dispatch_executor(requested)
     executors = {}
-    for name in {*names, requested, task['owner_bot']}:
-        bot = backend.store.get_bot(name)
+    for name in {*bots, requested, task['owner_bot']}:
+        bot = bots.get(name) or backend.store.get_bot(name)
         specs = bot['definition'].get('executors') or []
         if specs:
             executors[name] = _policy_spec(specs[0], backend.probe)
-    return names, executors
-
+    return list(bots), executors
 
 def _selection(backend, task, requested, *, exhausted=(), explicit=True, body=None):
     candidates, executors = _candidates(backend, task, requested)
@@ -198,10 +219,10 @@ def _selection(backend, task, requested, *, exhausted=(), explicit=True, body=No
                             effort=effort, effort_reason=body.get('effort_reason'), quota=quota)
 
 
-def _new_session(backend, bot, executor=None):
+def _new_session(backend, bot, executor=None, *, sid=None):
     executor = executor or bot['definition']['executors'][0]
     require_executor(backend, executor)
-    sid, resource = uuid.uuid4().hex, uuid.uuid4().hex
+    sid, resource = sid or uuid.uuid4().hex, uuid.uuid4().hex
     spec = {'id': sid, 'bot_id': bot['id'], 'bot_version': bot['version'], 'cli': executor['cli'],
             'workdir': bot['definition']['studio']}
     try:
@@ -247,7 +268,8 @@ def _old_spec(store, bot, session):
     return {'cli': session['cli'], **prior[0]}
 
 
-def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None):
+def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None, *,
+            choice=None, launch_brief='', prepared_sid=None, role_context=None):
     _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
@@ -259,13 +281,12 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         store._check_task_run_available(task['id'])
     except StoreError as exc:
         raise APIError(409, exc.code, str(exc)) from None
-    choice = None
     if selected is None:
         _settings, choice = _selection(backend, task, body['executor'], body=body)
         if not choice.candidates:
             raise APIError(409, 'CONFLICT')
         selected = choice.candidates[0]
-    if selected == body['executor'] and not fresh_session:
+    if not fresh_session and selected == body['executor']:
         session = store.get_session(body['session_id'])
         current = store.get_bot(selected)
         bot = store.get_bot(selected, body['bot_version'])
@@ -294,8 +315,16 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
             session = _new_session(backend, bot, spec)
     else:
         bot = store.get_bot(selected)
-        session = _new_session(backend, bot)
-        spec = next(e for e in bot['definition']['executors'] if e['cli'] == session['cli'])
+        spec = dict(bot['definition']['executors'][0])
+        if choice and choice.effort:
+            spec['effort'] = next(k for k, v in EFFORTS.items() if v == choice.effort['effort'])
+        try:
+            session = _new_session(backend, bot, spec, sid=prepared_sid)
+        except APIError:
+            if prepared_sid is None:
+                raise
+            raise DispatchBlocked('session', 'SESSION_UNAVAILABLE', '服务无法准备执行者会话。',
+                                  '请检查执行者的连接器与工作目录设置。') from None
     run_id = f'{time.time_ns():016x}{uuid.uuid4().hex[:16]}'
     data = {'task_id': task['id'], 'executor': selected, 'model': spec['model'], 'effort': spec['effort'],
             'session_id': session['id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
@@ -323,6 +352,9 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         if str(exc).startswith(('TASK_RUN_ACTIVE：', 'WORKDIR_BUSY：', 'WORKDIR_UNCONFIRMED：')):
             raise APIError(409, exc.code, str(exc)) from None
         raise
+    if role_context is not None:
+        role, revision = role_context
+        backend.dispatch_ledger.link_role(run_id, role, revision, choice.owner_rules)
     inbox = backend.inbox.ledger
     if previous_run is not None:
         inbox.inherit_origin(run_id, previous_run)
@@ -348,7 +380,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                 include_tool_results=True, artifact_callback=lambda: _artifact_text(snapshot),
                 handoff_to=task['owner_bot'])
     live(backend)[run_id] = turn
-    return {'run': run, 'turn': turn, 'text': text, 'lease': handle, 'acquired': acquired}
+    return {'run': run, 'turn': turn, 'text': launch_brief + text, 'lease': handle, 'acquired': acquired}
 
 
 def _activate(backend, pending):
@@ -462,29 +494,40 @@ def _fallback(backend, old):
             return
         task = backend.store.get_task(old['task_id'])
         attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
-        settings, choice = _selection(backend, task, old['executor'], exhausted=attempted, explicit=False)
-        if not choice.candidates:
-            return
-        name = choice.candidates[0]
-        history = [{'stopped': True, 'state': 'failed', 'final_received': True,
-                    'reason': reason, 'handoff': False}]
-        if fallback(history, settings.executors[name]) != 'next':
-            return
-        bot = backend.store.get_bot(name)
-        spec = bot['definition']['executors'][0]
-        if executor_error(backend, spec):
-            return
-        body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
-                'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
         context = old.get('dispatch_context')
         if not context:
             return
         principal = context['principal']
         who = {'principal': principal, 'bot_id': context['bot_id'],
                'session_id': principal.removeprefix('session:') if context['bot_id'] else None}
-
+        role = backend.dispatch_ledger.role(old['id'])
+        brief, role_context = '', None
+        if role:
+            try:
+                active(backend, who)
+                backend.store.require_task_supervisor(task, principal)
+                name, choice, revision, brief = _choose_role(backend, task, who, {'role': role}, exhausted=attempted)
+            except (APIError, StoreError):
+                return
+            role_context = (role, revision)
+        else:
+            settings, choice = _selection(backend, task, old['executor'], exhausted=attempted, explicit=False)
+            if not choice.candidates:
+                return
+            name = choice.candidates[0]
+        history = [{'stopped': True, 'state': 'failed', 'final_received': True,
+                    'reason': reason, 'handoff': False}]
+        bot = backend.store.get_bot(name)
+        spec = bot['definition']['executors'][0]
+        if fallback(history, _policy_spec(spec, backend.probe) if role else settings.executors[name]) != 'next':
+            return
+        if executor_error(backend, spec):
+            return
+        body = {'task_id': task['id'], 'executor': name, 'model': spec['model'], 'effort': spec['effort'],
+                'session_id': old['session_id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
         def commit():
-            value = _commit(backend, who, body, selected=name, fresh_session=True, previous_run=old['id'])
+            value = _commit(backend, who, body, selected=name, fresh_session=True, previous_run=old['id'],
+                            choice=choice if role else None, launch_brief=brief, role_context=role_context)
             pending.append(value)
             return 201, value['run']
 
@@ -517,3 +560,179 @@ def create(backend, params, query, body, headers):
     if pending:
         _activate(backend, pending[0])
     return result
+
+
+class DispatchBlocked(APIError):
+    def __init__(self, stage, reason, summary, next_action):
+        super().__init__(409, 'CONFLICT', summary)
+        self.stage, self.reason, self.next_action = stage, reason, next_action
+
+
+def _role_policy(backend, task, role):
+    config = backend.dispatch_ledger.rules()
+    bots, executors = _candidates(backend, task, None, role=True)
+    if config['revision'] == 0:
+        defaults = [name for name, bot in bots.items() if bot['definition']['type'] == role
+                    or (bot['definition']['type'] == 'worker' and role in ('code', 'lookup'))
+                    or (bot['definition']['type'] == 'reviewer' and role == 'review')]
+        config = {**config, 'roles': {role: {'primary': defaults}}}
+    return config['revision'], dispatch_rules.settings(config, executors, allow_unavailable=True), bots
+
+
+def _choose_role(backend, task, who, request, *, exhausted=()):
+    role = request['role']
+    revision, settings, bots = _role_policy(backend, task, role)
+    routing = settings.bots.get(role)
+    at = getattr(backend.probe, 'policy_at', None) or datetime.now(timezone.utc)
+    quota = getattr(backend.probe, 'dispatch_quota', None)
+    excluded = set(exhausted)
+    candidate_block = None
+
+    # Read ordering first. An unavailable connector, unusable studio/brief, or
+    # quota failure disqualifies just this candidate and preserves that order.
+    if routing:
+        while True:
+            try:
+                choice = select(settings, routing, at=at, exhausted=excluded, quota=quota,
+                                override_reason=request.get('override_reason'), effort_reason=request.get('effort_reason'))
+            except CandidateQuotaError as exc:
+                candidate_block = DispatchBlocked('admission', 'QUOTA_UNAVAILABLE', '无法确认所需额度。',
+                                                  '请核实模型额度或调整分工表后重新派工。')
+                excluded.add(exc.executor)
+                continue
+            if not choice.candidates:
+                break
+            bot_id = choice.candidates[0]
+            bot, spec = bots[bot_id], settings.executors[bot_id]
+            excluded.add(bot_id)
+            try:
+                if executor_error(backend, spec):
+                    raise DispatchBlocked('session', 'CONNECTOR_NOT_CONFIGURED', '执行者的连接器不可用。',
+                                          '请检查执行者的连接器设置，或选择可用岗位。')
+                _check_studio(backend, who, bot, spec)
+                brief = briefs.registered(backend, bot, bot['definition'], bot['version'], spec['cli'])
+            except DispatchBlocked as exc:
+                candidate_block = exc
+                continue
+            except APIError as exc:
+                candidate_block = DispatchBlocked('session', 'BRIEF_UNAVAILABLE', exc.message,
+                                                 '请检查执行者的岗位说明并保存 Bot 设置。')
+                continue
+            return bot_id, choice, revision, brief
+    if candidate_block:
+        raise candidate_block
+    raise DispatchBlocked('selection', 'NO_ELIGIBLE_EXECUTOR', '没有可派出的合格执行者。',
+                          '请登记该岗位的执行者，或检查分工表及禁用规则。')
+
+
+def _check_studio(backend, who, bot, executor):
+    studio = bot['definition']['studio']
+    try:
+        if not briefs.valid_path(studio):
+            raise ValueError
+        root = briefs.workspace(backend, executor['cli'])
+        target = (root / studio).resolve(strict=True)
+        if not target.is_relative_to(root) or not target.is_dir():
+            raise ValueError
+        if who['session_id']:
+            supervisor = backend.store.get_session(who['session_id'])
+            supervisor_dir = (briefs.workspace(backend, supervisor['cli']) / supervisor['workdir']).resolve()
+            if supervisor_dir.is_relative_to(target):
+                raise ValueError
+    except (OSError, ValueError, RuntimeError):
+        raise DispatchBlocked('session', 'WORKDIR_UNCONFIRMED', '执行者缺少可用的独立工作目录。',
+                              '请在执行者的 Bot 设置中登记独立工作目录。') from None
+
+
+def _record_block(backend, task, request, exc):
+    stage = 'admission'
+    request_id = uuid.uuid4().hex
+    if isinstance(exc, DispatchBlocked):
+        stage, reason, summary, next_action = exc.stage, exc.reason, exc.message, exc.next_action
+    else:
+        # Only known server-owned reason codes enter the report. Connector and
+        # database error strings may contain runtime paths or credentials.
+        reason = next((code for code in ('TASK_RUN_ACTIVE', 'WORKDIR_BUSY', 'WORKDIR_UNCONFIRMED')
+                       if str(exc).startswith(code + '：')), exc.code)
+        summary, next_action = {
+            'TASK_RUN_ACTIVE': ('任务已有未结 Run。', '请先检查已有 Run 的状态及停稳证据。'),
+            'WORKDIR_BUSY': ('执行者目录被未结束的任务占用。', '请等已有 Run 停稳后重试。'),
+            'WORKDIR_UNCONFIRMED': ('无法确认执行者目录。', '请检查 Bot 的工作目录设置。'),
+        }.get(reason, ('服务未能受理派工。', '请核对任务修订、会话状态及执行者设置后重试。'))
+    report = {'id': uuid.uuid4().hex, 'task_id': task['id'], 'task_revision': request['task_revision'],
+              'role': request['role'], 'stage': stage, 'reason_code': reason, 'summary': summary,
+              'next_action': next_action, 'evidence_refs': [], 'created_at': now(), 'request_id': request_id}
+    backend.dispatch_ledger.record_block(report)
+    return 409, {'error': {'code': 'CONFLICT', 'message': summary, 'request_id': request_id}}
+
+
+def _discard_prepared(backend, sid):
+    # start prepares a connector session but never sends input. The savepoint
+    # rolls back its ledger state. Discard the corresponding process-local setup.
+    for driver in backend.connectors.values():
+        sessions = getattr(driver, 'sessions', None)
+        if isinstance(sessions, dict):
+            sessions.pop(sid, None)
+
+
+def create_for_role(backend, params, query, body, headers):
+    if (not isinstance(body, dict) or body.keys() - {'task_revision', 'role', *REASONS}
+            or type(body.get('task_revision')) is not int or not 0 < body['task_revision'] <= 2**63 - 1
+            or not isinstance(body.get('role'), str) or not dispatch_rules.ROLE.fullmatch(body['role'])
+            or any(not isinstance(body[key], str) or not 0 < len(body[key].strip()) <= 2048
+                   for key in REASONS if key in body)):
+        raise APIError(400, 'INVALID_REQUEST')
+    who = identity(backend, headers, write=True)
+    if who['session_id'] is None:
+        raise APIError(403, 'FORBIDDEN')
+    store, task_id = backend.store, params['id']
+    pending = []
+
+    def commit():
+        task = store.get_task(task_id)
+        store.require_task_supervisor(task, who['principal'])
+        _authorize_reasons(backend, who, body)
+        sid = uuid.uuid4().hex
+        try:
+            with backend.dispatch_ledger.admission():
+                if body['task_revision'] != task['revision'] or task['state'] in ('done', 'dropped'):
+                    raise DispatchBlocked('admission', 'TASK_REVISION_CONFLICT', '任务修订或状态已变更。',
+                                          '请读取最新任务修订和状态，再用新请求派工。')
+                store._check_task_run_available(task_id)
+                selected, choice, revision, brief = _choose_role(backend, task, who, body)
+                value = _commit(backend, who, {'task_id': task_id, **body},
+                                selected=selected, fresh_session=True, choice=choice,
+                                launch_brief=brief, prepared_sid=sid, role_context=(body['role'], revision))
+        except (APIError, StoreError, ChannelError) as exc:
+            _discard_prepared(backend, sid)
+            if exc.code == 'FORBIDDEN':
+                raise
+            return _record_block(backend, task, body, exc)
+        pending.append(value)
+        return 201, {'run': value['run']}
+
+    try:
+        result = once(backend, who, 'POST', '/v1/tasks/' + task_id + '/dispatch', headers, body, commit)
+    except Exception:
+        if pending:
+            turn = pending[0]['turn'] if not pending[0].get('held') else None
+            if turn:
+                live(backend).pop(turn.id, None)
+            _discard_prepared(backend, pending[0]['run']['session_id'])
+        raise
+    if pending:
+        _activate(backend, pending[0])
+    return result
+
+
+def blocks(backend, params, query, body, headers):
+    who = identity(backend, headers)
+    after, limit, _ = pagination(query, who)
+    task_id = params['id']
+    with atomic(backend.store):
+        task = backend.store.get_task(task_id)
+        backend.store.require_task_supervisor(task, who['principal'])
+        return 200, backend.dispatch_ledger.blocks(task_id, query.get('request_id'), after, limit)
+
+
+OPERATIONS = {'post_task_dispatch': create_for_role, 'get_task_dispatch_blocks': blocks}

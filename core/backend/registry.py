@@ -9,9 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.api.events import APIError
-from core.api.service import INBOX_PATHS, SPEC
+from core.api.service import DISPATCH_PATHS, INBOX_PATHS, SPEC
 from core.identity import ProofError, SessionIdentities
 from core.store import StoreError
+from core.store.dispatch import DispatchLedger
 
 from . import gate
 from .events import StoreEvents, rows
@@ -19,7 +20,7 @@ from .events import StoreEvents, rows
 API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
 SCHEMAS = API['components']['schemas']
 ROUTES = {op['operationId']: (method.upper(), path)
-          for path, methods in {**API['paths'], **INBOX_PATHS}.items() for method, op in methods.items()}
+          for path, methods in {**API['paths'], **INBOX_PATHS, **DISPATCH_PATHS}.items() for method, op in methods.items()}
 STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
           'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404, 'CONFLICT': 409,
           'IDEMPOTENCY_CONFLICT': 409, 'GRAPH_OWNED': 409, 'TURN_STOP_UNCONFIRMED': 409,
@@ -86,6 +87,7 @@ class Backend:
         from ._m3_runtime import M3Runtime
         from .inbox import Inbox
         self.inbox = Inbox(self)
+        self.dispatch_ledger = DispatchLedger(store)
         self.m3 = M3Runtime(self, m3_config or {})
         self.intake, self.quota, self.action_gate = self.m3.intake, self.m3.quota, self.m3.action_gate
         self.operations, self._startup = {}, []
