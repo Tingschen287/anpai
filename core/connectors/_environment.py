@@ -14,6 +14,7 @@ _LOCALE = frozenset({
 })
 _CLI = {
     'acp': frozenset({'KIMI_CODE_HOME', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME'}),
+    'claude': frozenset(),
     'codex': frozenset({'CODEX_HOME'}),
     'grok': frozenset({'GROK_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'}),
 }

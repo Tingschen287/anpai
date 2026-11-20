@@ -1,6 +1,7 @@
 """Real macOS audit-token and code-signature checks using headless peers."""
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -58,6 +59,35 @@ class SigningConfigurationTests(unittest.TestCase):
         for value in ('adhoc:', 'adhoc:' + 'a' * 39, 'adhoc:' + 'a' * 40 + '" or true'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 MacSignedPeer('app.anpai.mac', test_anchor_sha1=value)
+
+    def service_exec_arguments(self, mode):
+        config = Path(self.tmp.name) / 'm3.json'
+        config.write_text(json.dumps({'secrets': ['synthetic-secret']}))
+        config.chmod(mode)
+        argv = ['service-launch.py', '--data-dir', self.tmp.name,
+                '--port', '18761', '--m3-config', str(config)]
+        stderr = io.StringIO()
+        with mock.patch.object(launcher, 'signing_arguments', return_value=[]), \
+                mock.patch.object(launcher.os, 'chdir'), \
+                mock.patch.object(launcher.os, 'execv') as execv, \
+                mock.patch.object(launcher.sys, 'argv', argv), \
+                mock.patch.object(launcher.sys, 'stderr', stderr):
+            code = launcher.main()
+        return code, execv, stderr.getvalue()
+
+    def test_service_launcher_forwards_private_m3_config(self):
+        code, execv, _ = self.service_exec_arguments(0o600)
+        self.assertIsNone(code)
+        command = execv.call_args.args[1]
+        index = command.index('--m3-config')
+        self.assertTrue(command[index + 1].endswith('/m3.json'))
+
+    def test_service_launcher_rejects_non_0600_m3_config(self):
+        code, execv, stderr = self.service_exec_arguments(0o644)
+        self.assertEqual(code, 1)
+        execv.assert_not_called()
+        self.assertIn('0600', stderr)
+        self.assertNotIn('synthetic-secret', stderr)
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS Security.framework and audit tokens')

@@ -29,6 +29,22 @@ struct LocalServiceTests {
         #expect(isolated.endpoint.port == 21555)
     }
 
+    @Test func serviceArgumentsPassAnExistingM3Configuration() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = root.appendingPathComponent("data")
+        let plugin = data.appendingPathComponent("plugins/dingtalk")
+        try FileManager.default.createDirectory(at: plugin, withIntermediateDirectories: true)
+        let config = LocalServiceConfiguration(environment: ["ANPAI_DATA_DIR": data.path],
+                                               home: root, resources: root)
+        let launcher = root.appendingPathComponent("service-launch.py")
+        let base = [launcher.path, "--data-dir", data.path, "--port", "18761"]
+        #expect(config.serviceArguments(launcher: launcher) == base)
+        let m3 = plugin.appendingPathComponent("m3.json")
+        try Data(#"{"plugin_sources":{"dingtalk":["dingtalk"]},"secrets":["synthetic-secret"]}"#.utf8).write(to: m3)
+        #expect(config.serviceArguments(launcher: launcher) == base + ["--m3-config", m3.path])
+    }
+
     @Test @MainActor func readinessChecksBackendEnvelopeDespiteBrokenBot() async throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data("fixture-only".utf8).write(to: file)

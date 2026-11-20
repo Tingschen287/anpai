@@ -1,5 +1,40 @@
 import json
 import os
+from pathlib import Path
+import stat
+
+
+MAX_CREDENTIAL_BYTES = 64 * 1024
+
+
+def load_credentials(path):
+    try:
+        descriptor = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+    except OSError:
+        raise ValueError('钉钉凭据必须是当前用户可读取的普通文件，拒绝启动') from None
+    try:
+        info = os.fstat(descriptor)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+            raise ValueError('钉钉凭据必须是当前用户的普通文件，拒绝启动')
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError('钉钉凭据文件权限必须正好为 0600，拒绝启动')
+        if info.st_size > MAX_CREDENTIAL_BYTES:
+            raise ValueError('钉钉凭据文件过大，拒绝启动')
+        with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
+            descriptor = None
+            text = stream.read(MAX_CREDENTIAL_BYTES + 1)
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+    try:
+        credentials = json.loads(text)
+    except (UnicodeError, json.JSONDecodeError):
+        raise ValueError('钉钉凭据必须是有效的 UTF-8 JSON 对象，拒绝启动') from None
+    if not isinstance(credentials, dict) or not credentials or any(
+            not isinstance(key, str) or not key or not isinstance(value, str) or not value
+            for key, value in credentials.items()):
+        raise ValueError('钉钉凭据必须是非空字符串组成的 JSON 对象，拒绝启动')
+    return credentials
 
 
 class OfflineUpstream:
@@ -41,5 +76,6 @@ class OfflineUpstream:
 
 
 class RealUpstream:
-    def __init__(self):
-        raise RuntimeError("M3 安全评审前不接真实事件")
+    def __init__(self, credentials_path=None):
+        self.credentials = load_credentials(credentials_path or Path(__file__).with_name('credentials.json'))
+        raise RuntimeError("真实钉钉上游尚未接入，拒绝启动")

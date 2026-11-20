@@ -134,6 +134,35 @@ class ClaudeTests(unittest.TestCase):
         self.assertTrue(all(c["session"] == "service-issued" for c in calls))
         self.assertNotIn("marker-🙂", str(calls))
 
+    def test_human_launch_uses_allowlisted_environment(self):
+        parent = {
+            'HOME': self.tmp.name, 'PATH': '/parent/bin', 'USER': 'fixture-user',
+            'LANG': 'C', 'LC_ALL': 'C', 'HTTPS_PROXY': 'http://proxy.invalid:8080',
+            'CLAUDE_CONFIG_DIR': '/not-inherited', 'ANTHROPIC_API_KEY': 'synthetic-key',
+            'DINGTALK_ACCESS_TOKEN': 'synthetic-token', 'SAMPLE_PASSWORD': 'synthetic-password',
+        }
+        callback = {
+            'ANPAI_SESSION': 'synthetic-session', 'ANPAI_SESSION_AUTH': '1',
+            'ANPAI_BASE_URL': 'http://127.0.0.1:18761', 'ANPAI_PYTHON': sys.executable,
+            'ANPAI_TOKEN_FILE': '/fixture/agent-token', 'PATH': '/callback/bin',
+        }
+        self.session.env = {**callback, 'SAMPLE_SECRET': 'not-inherited'}
+        original, observed = subprocess.Popen, {}
+
+        def launch(argv, **kwargs):
+            observed.update(kwargs)
+            return original(argv, **kwargs)
+
+        with patch.dict(os.environ, parent, clear=True), \
+                patch('core.connectors.claude.subprocess.Popen', side_effect=launch):
+            turn = self.send()
+            self.output(turn)
+        self.assertEqual(turn.state, 'succeeded')
+        expected = {key: parent[key] for key in
+                    ('HOME', 'USER', 'LANG', 'LC_ALL', 'HTTPS_PROXY')}
+        expected.update(callback)
+        self.assertEqual(observed['env'], expected)
+
     def test_external_launch_ignores_host_credentials_and_command_overrides(self):
         from core.connectors import policy
         policy_fixture = patch.object(policy, 'read_managed_settings', return_value=policy.ManagedSettings())

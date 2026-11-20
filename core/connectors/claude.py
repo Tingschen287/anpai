@@ -17,6 +17,7 @@ import threading
 import time
 from typing import Protocol
 
+from ._environment import child_environment
 from .policy import account_home, claude_executable
 from . import policy as external_policy
 
@@ -239,7 +240,7 @@ class ClaudeConnector:
             if session.native_id:
                 argv += ["--session-id" if session.fresh else "--resume", session.native_id]
             env = ({"HOME": str(account_home()), "PATH": os.defpath}
-                   if session.external else {**os.environ, **session.env})
+                   if session.external else child_environment("claude", session.env))
             cwd = session.workdir
             if session.external:
                 allowed, reason = external_policy.external_policy_decision(cwd)

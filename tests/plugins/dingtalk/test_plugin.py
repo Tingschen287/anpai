@@ -124,12 +124,53 @@ class MappingTests(unittest.TestCase):
         mapped = mapping.map_message(message("context"))
         self.assertEqual((mapped["group_id"], mapped["thread_id"]), ("group-1", "thread-1"))
 
-    def test_real_adapter_is_closed(self):
-        result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=SOURCE,
-                                capture_output=True, text=True, timeout=3, check=False)
+    def test_real_adapter_reads_0600_credentials_but_remains_offline(self):
+        import importlib.util
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = install(tmp)
+            path = plugin / "credentials.json"
+            synthetic = {"app_key": "synthetic-key", "app_secret": "synthetic-secret"}
+            path.write_text(json.dumps(synthetic))
+            path.chmod(0o600)
+            spec = importlib.util.spec_from_file_location("dingtalk_upstream", plugin / "upstream.py")
+            upstream = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(upstream)
+            self.assertEqual(upstream.load_credentials(path), synthetic)
+            result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
+                                    capture_output=True, text=True, timeout=3, check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("M3 安全评审前不接真实事件", result.stderr)
+        self.assertIn("真实钉钉上游尚未接入", result.stderr)
         self.assertEqual(result.stdout, "")
+        self.assertNotIn("synthetic-secret", result.stderr)
+
+    def test_real_adapter_rejects_credentials_without_exact_0600(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = install(tmp)
+            path = plugin / "credentials.json"
+            path.write_text(json.dumps({"app_key": "synthetic-key", "app_secret": "synthetic-secret"}))
+            for mode in (0o644, 0o400, 0o601):
+                with self.subTest(mode=oct(mode)):
+                    path.chmod(mode)
+                    result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
+                                            capture_output=True, text=True, timeout=3, check=False)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("0600", result.stderr)
+                    self.assertIn("拒绝启动", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertNotIn("synthetic-secret", result.stderr)
+
+    def test_real_adapter_rejects_symlink_credentials(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = install(tmp)
+            target = Path(tmp) / "synthetic-target.json"
+            target.write_text(json.dumps({"app_key": "synthetic-key"}))
+            target.chmod(0o600)
+            (plugin / "credentials.json").symlink_to(target)
+            result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
+                                    capture_output=True, text=True, timeout=3, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("普通文件", result.stderr)
+        self.assertNotIn("synthetic-key", result.stderr)
 
 
 class DeliveryTests(unittest.TestCase):

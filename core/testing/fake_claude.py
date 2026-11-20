@@ -34,12 +34,20 @@ class Fake:
         self.on_interrupt, self.interrupted, self.stopping = [{'result': 'error'}], False, False
         self.parent, self.taken, self.waited = os.getppid(), 0, 0
         self.ms_child_attempted = False
+        try:
+            context = json.loads((state / f'ms-context-{native}.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            context = {}
+        if not isinstance(context, dict):
+            context = {}
+        self.turn_id = context.get('turn_id')
+        self.observation_id = context.get('observation_id')
 
     def audit(self, event, **fields):
         record = {'event': event, 'native_id': self.native, 'pid': os.getpid(), 'time': time.time(), **fields}
-        for name, variable in (('turn_id', 'ANPAI_MS_TURN_ID'), ('observation_id', 'ANPAI_MS_OBSERVATION_ID')):
-            if os.environ.get(variable):
-                record[name] = os.environ[variable]
+        for name in ('turn_id', 'observation_id'):
+            if getattr(self, name):
+                record[name] = getattr(self, name)
         fd = os.open(self.state / 'audit.jsonl', os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
             os.write(fd, (json.dumps(record, ensure_ascii=False) + '\n').encode())
@@ -55,7 +63,7 @@ class Fake:
             self.finish(141)
 
     def finish(self, code):
-        if os.environ.get('ANPAI_MS_OBSERVATION_ID') and not self.ms_child_attempted:
+        if self.observation_id and not self.ms_child_attempted:
             try:
                 self.audit('ms_no_child_process_attempt')
             except OSError:
@@ -166,7 +174,7 @@ def main(argv):
                 fake.audit('ms_child_process_attempt')
             except OSError:
                 pass  # do not suppress a real child on an observation failure
-    if os.environ.get('ANPAI_MS_OBSERVATION_ID'):
+    if fake.observation_id:
         sys.addaudithook(observe_child)
     signal.signal(signal.SIGINT, lambda *_: setattr(fake, 'interrupted', True))
     text = json.loads(sys.stdin.buffer.readline())['message']['content']
@@ -178,8 +186,8 @@ def main(argv):
     fake.on_interrupt = script['on_interrupt']
     audit = {'pgid': os.getpgid(0), 'script': script['name'], 'identity': bool(os.environ.get('ANPAI_SESSION')),
              'prompt_sha256': hashlib.sha256(text.encode()).hexdigest(), 'flags': [a for a in argv if a.startswith('--')]}
-    if os.environ.get('ANPAI_MS_TURN_ID'):
-        audit['turn_id'] = os.environ['ANPAI_MS_TURN_ID']
+    if fake.turn_id:
+        audit['turn_id'] = fake.turn_id
     fake.audit('start', **audit)
     write_private(state / f'identity-{fake.native}.json',
                   json.dumps({'anpai_session': os.environ.get('ANPAI_SESSION'), 'native_id': fake.native}))

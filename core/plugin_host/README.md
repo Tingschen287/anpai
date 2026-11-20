@@ -19,7 +19,7 @@ trust 只取此受信回调，插件包中不得携带 trust/plugin_id。
 现有契约尚未限定完整词表，F 可用构造参数 `permissions={method: permission}` 对接 A 的词表。
 
 `emit/panel/project` 是异步回调 `(plugin_id, params, authorization) -> RPC result`。
-调用方必须在 emit 回调内完成凭据过滤、入账，再返回 `{accepted: true}`；宿主不存原文。
+调用方必须在 emit 回调内完成凭据过滤、入账，再返回 `{accepted: true}`；宿主不存原文。过滤只是兜底，秘密仍须从源头隔离。插件不获得窗口 bearer；未来如需服务回调，只能另发不能当窗口凭据使用的代理凭据。
 project 回调负责核对 Task 的投影源绑定和版本；panel 回调获得已验证的声明面板。
 回调必须可取消且不能阻塞事件循环，超时会隔离插件。
 `gate(plugin_id, action_descriptor, params)` 是同步受信动作闸门；缺省拒绝。

@@ -258,16 +258,16 @@ class MS:
                 record['_status'] = 'started' if record.get('_started') else 'unconfirmed'
                 self.save_record(record)
                 return result
-            environment = actual_turn.environment
-            actual_turn.environment = lambda: {**environment(), 'ANPAI_MS_TURN_ID': actual_turn.id,
-                                               'ANPAI_MS_OBSERVATION_ID': record['observation_id']}
+            if record['native_id']:
+                write_private(self.tm.state / ('ms-context-' + record['native_id'] + '.json'),
+                              json.dumps({'turn_id': actual_turn.id,
+                                          'observation_id': record['observation_id']}))
             previous_record = getattr(self.local, 'process_record', None)
             self.local.process_record = record
             try:
                 result = original(actual_turn, actual_text)
             finally:
                 self.local.process_record = previous_record
-                actual_turn.environment = environment
             native = connector.sessions.get(actual_turn.session['id'])
             handle = getattr(native, 'turn', None)
             process = getattr(handle, 'process', None)
