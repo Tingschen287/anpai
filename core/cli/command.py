@@ -44,13 +44,17 @@ ASK_HELP = """
 省略幂等键时这一次生成新键。失败后不会自动换键再试。
 """.strip()
 WAIT_HELP = """
-等待一条要你定出现人的答复。位置参数是 anpai ask 成功输出里的决定 id。
+其他角色等待一条要你定出现人的答复。位置参数是 anpai ask 成功输出里的决定 id。
 
   anpai wait <决定id> --timeout 300
 
 --timeout 单位是秒，默认 300。到点还没有答复，退出码非 0。
 已答复时输出服务返回的决定 JSON。
 超时、过期且没有答复、或请求失败时只输出 JSON 错误，不输出决定 id。
+
+主管身份调用时（包括任何 --timeout），服务立即返回 FORBIDDEN，命令非零退出：
+结束本轮，答复会作为新消息送来。不要在主管本轮轮询或在后台等待。
+其他角色的旧用法不变。
 """.strip()
 STATUS_HELP = """
 读取本机服务状态，对应 GET /v1/status。设置了 ANPAI_SESSION 时一并送上。
@@ -270,10 +274,12 @@ def http_timeout(explicit):
     return value
 
 
-def exchange(host, port, method, path, token, session, timeout, body=None, key=None):
+def exchange(host, port, method, path, token, session, timeout, body=None, key=None, wait=None):
     headers = {'Authorization': 'Bearer ' + token, 'Accept': 'application/json'}
     if session:
         headers['X-Anpai-Session'] = session
+    if wait is not None:
+        headers['X-Anpai-Wait'] = wait
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
@@ -369,7 +375,7 @@ def cmd_wait(args):
 
     def fetch(after):
         path = '/v1/decisions?limit=100' if after is None else '/v1/decisions?limit=100&after=%d' % after
-        return exchange(host, port, 'GET', path, token, session, timeout)
+        return exchange(host, port, 'GET', path, token, session, timeout, wait=decision_id)
 
     while True:
         err, found = find_decision(fetch, decision_id)

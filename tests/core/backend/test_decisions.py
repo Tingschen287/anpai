@@ -75,6 +75,22 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(self.call('get_decisions', query={'after': [str(page['next_after'])]})[1]['items'], [d2])
         self.error(403, self.call, 'get_decisions', headers={'X-Anpai-Session': 's1'}, query={'bot': ['other']})
 
+    def test_supervisor_wait_is_forbidden_without_blocking_other_roles(self):
+        decision = self.create()
+        wait_headers = {'X-Anpai-Session': 's1', 'X-Anpai-Wait': decision['id']}
+        for version, role in enumerate(('supervisor', 'lead'), 1):
+            self.store.update_bot('bot', {'type': role}, version)
+            with self.subTest(role=role):
+                with self.assertRaises(APIError) as caught:
+                    self.call('get_decisions', headers=wait_headers)
+                self.assertEqual((caught.exception.status, caught.exception.code, caught.exception.message),
+                                 (403, 'FORBIDDEN', '结束本轮，答复会作为新消息送来'))
+                one_shot = self.call('get_decisions', headers={'X-Anpai-Session': 's1'})[1]
+                self.assertEqual(one_shot['items'], [decision])
+        self.store.update_bot('bot', {'type': 'worker'}, 3)
+        self.assertEqual(self.call('get_decisions', headers=wait_headers)[1]['items'], [decision])
+        self.assertEqual(self.store.get_decision(decision['id'])['state'], 'open')
+
     def test_valid_answer_and_restart_retry_keep_audit_and_one_delivery(self):
         d = self.create()
         other = self.create('s2', 'second')

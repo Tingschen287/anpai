@@ -66,6 +66,14 @@ def _caller(ctx, headers):
     return identity
 
 
+def _reject_supervisor_wait(ctx, caller, headers):
+    if _header(headers, 'X-Anpai-Wait') is None or not caller.get('session_id'):
+        return
+    bot = ctx.store.get_bot(caller['bot_id'])
+    if bot['definition'].get('type') in ('supervisor', 'lead'):
+        raise APIError(403, 'FORBIDDEN', '结束本轮，答复会作为新消息送来')
+
+
 def _internal(ctx, kind, key, request, operation):
     return ctx.store.execute_idempotent(_INTERNAL, 'INTERNAL', '/decisions/' + kind,
                                         key, request, operation, expires_at=_FOREVER)
@@ -149,6 +157,7 @@ def _param(query, name, default):
 @_handler
 def get_decisions(ctx, path_params, query, body, headers):
     caller = _caller(ctx, headers)
+    _reject_supervisor_wait(ctx, caller, headers)
     try:
         limit, after = int(_param(query, 'limit', 50)), int(_param(query, 'after', 0))
     except (ValueError, TypeError):
