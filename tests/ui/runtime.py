@@ -66,7 +66,10 @@ class UI:
         return result.get('nodes', []) if result.get('ok') else []
 
     def matches(self, *texts, exact=False, identifier=None):
-        reply = self.ax.call('match', texts=list(texts), exact=exact, id=identifier)
+        request = {'texts': list(texts), 'exact': exact}
+        if identifier is not None:
+            request['id'] = identifier
+        reply = self.ax.call('match', **request)
         return reply.get('matches', [False] * len(texts))
 
     def contains(self, text, *, exact=False):
@@ -187,10 +190,11 @@ class UI:
         self.lead(bot)
 
         def input_state():
-            if self.element('conversation-input', action='set'):
-                return 'ready'
             if self.element('conversation-start', action='press'):
                 return 'start'
+            current = self.latest(bot)
+            if current is not None and current['id'] in self.sessions and self.element('conversation-input', action='set'):
+                return 'ready'
             return None
 
         try:

@@ -22,11 +22,11 @@ def m2_staff(ui):
     ui.wait_text('员工', label='员工页标题')
     ui.press('section-conversation')
     created = {}
-    for role, label in (('lead', '主管'), ('worker', '执行'), ('reviewer', '验收')):
+    for role, label in (('supervisor', '主管'), ('worker', '执行'), ('reviewer', '验收')):
         ui.press('bot-add')
         # Form headings lack identifiers; field actions use their identifiers.
         ui.wait_text('新建 bot', label='新建 bot 表单')
-        if role != 'lead':
+        if role != 'supervisor':
             ui.press('bot-role')
             ui.press(f'bot-role-{role}', title=label)
         name = 'UI新建' + label
@@ -93,7 +93,7 @@ def m2_staff(ui):
 
     service.stop()
     service.start()
-    for bot in (created['lead'], edited, created['reviewer']):
+    for bot in (created['supervisor'], edited, created['reviewer']):
         require(service.get('/v1/bots/' + bot['id']) == bot, '重启后端后 bot 完整回读一致')
     old_binding()
     ui.lead(edited)

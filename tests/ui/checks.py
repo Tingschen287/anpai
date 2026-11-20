@@ -208,7 +208,8 @@ class AXBoundaryTests(unittest.TestCase):
 
         with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), patch.object(ui, 'lead'), \
              patch.object(ui, 'latest', return_value={'id': turn.session_id}), \
-             patch.object(ui, 'turn_state', return_value='running'), patch.object(ui, 'element', return_value=True):
+             patch.object(ui, 'turn_state', return_value='running'), \
+             patch.object(ui, 'element', side_effect=lambda identifier, **_: identifier == 'conversation-input'):
             ui.ready(bot)
         ax.call.assert_called_once_with('check_owned_turn', session_id=turn.session_id, turn_id=turn.id)
         streams = [script['steps'] for script in fixture.configuration()['fake']['scripts']
@@ -234,6 +235,80 @@ class AXBoundaryTests(unittest.TestCase):
                         ui.confirm('resume', 'conversation-resume')
                 self.assertEqual([call.args[0] for call in ax.call.call_args_list],
                                  ['arm_confirmation', 'modal', 'confirm'] if modal else ['arm_confirmation', 'modal'])
+
+
+class RuntimeReadinessTests(unittest.TestCase):
+    def test_wait_text_omits_id_from_request(self):
+        ax = harness.AX.__new__(harness.AX)
+        ax.sequence = 0
+        ax.stdin = io.StringIO()
+        ax.stdout = io.StringIO('{"request":1,"matches":[true]}\n{"request":2,"matches":[true]}\n')
+        ui = runtime.UI(ax, None, {})
+        with patch.object(harness.select, 'select', return_value=([ax.stdout], [], [])):
+            self.assertTrue(ui.wait_text('员工'))
+            self.assertTrue(ui.value_is('bot-name', '主管'))
+        self.assertEqual([json.loads(line) for line in ax.stdin.getvalue().splitlines()], [
+            {'command': 'match', 'request': 1, 'texts': ['员工'], 'exact': False},
+            {'command': 'match', 'request': 2, 'texts': ['主管'], 'exact': False, 'id': 'bot-name'},
+        ])
+
+    def test_ready_opens_session_before_input_probe_without_enabled(self):
+        bot = {'id': 'bot'}
+        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2}
+        ax, service = Mock(), Mock()
+        service.process.poll.return_value = None
+        service.get.return_value = {'items': [{'id': 'old', 'bot_id': bot['id'], 'started_at': 1}]}
+
+        def call_ax(command, *, id, **args):
+            if command == 'press':
+                if id == 'conversation-start':
+                    service.get.return_value['items'].append(new)
+                return {'ok': True}
+            if command == 'wait':
+                if id == 'conversation-start':
+                    return {'ok': True, 'node': {'id': id, 'enabled': True}}
+                if id == 'conversation-input':
+                    return {'ok': True, 'node': {'id': id, 'role': 'AXTextArea'}}
+            self.fail(f'Unexpected AX request: {command} {id}')
+
+        ax.call.side_effect = call_ax
+        ui = runtime.UI(ax, service, bot)
+        with patch.object(ui, 'open_session', wraps=ui.open_session) as open_session:
+            ui.ready(bot)
+        open_session.assert_called_once()
+        self.assertEqual(ui.sessions, {new['id']})
+        self.assertEqual([(item.args[0], item.kwargs['id']) for item in ax.call.call_args_list], [
+            ('press', 'section-conversation'), ('press', 'lead-bot'),
+            ('wait', 'conversation-start'), ('press', 'conversation-start'), ('wait', 'conversation-input'),
+        ])
+
+    def test_ready_reuses_only_the_writable_session_owned_by_this_run(self):
+        bot = {'id': 'bot'}
+        session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1}
+        for owned, writable in ((True, True), (False, True), (True, False)):
+            with self.subTest(owned=owned, writable=writable):
+                service = Mock()
+                service.process.poll.return_value = None
+                service.get.return_value = {'items': [session]}
+                ui = runtime.UI(None, service, bot)
+                if owned:
+                    ui.sessions.add(session['id'])
+
+                def probe(action, label, _timeout):
+                    if result := action():
+                        return result
+                    raise runtime.CheckFailed(label)
+
+                with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), \
+                     patch.object(ui, 'element', side_effect=lambda _, *, action: action == 'set' and writable), \
+                     patch.object(ui, 'open_session') as open_session:
+                    if owned and writable:
+                        ui.ready(bot)
+                    else:
+                        with self.assertRaisesRegex(runtime.CheckFailed, '会话可写或可新建'):
+                            ui.ready(bot)
+                service.get.assert_any_call('/v1/sessions')
+                open_session.assert_not_called()
 
 
 class PreflightTests(unittest.TestCase):
@@ -464,6 +539,35 @@ class BundleSigningTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as failure:
             self.service.signing()
         self.assertIn(str(unsealed), str(failure.exception))
+
+
+class M2StaffTests(unittest.TestCase):
+    def test_m2_staff_reads_back_supervisor_type_before_and_after_restart(self):
+        executor = {'cli': 'fake', 'model': 'fixture', 'effort': 'low'}
+        fallback = {**executor, 'model': 'fixture-fallback'}
+        supervisor, worker, reviewer = [
+            {'id': role, 'type': role, 'name': 'UI新建' + label, 'version': 1,
+             'studio': 'ui', 'brief': 'ui/brief.md', 'executors': executors}
+            for role, label, executors in (('supervisor', '主管', [executor]),
+                                           ('worker', '执行', [executor, fallback]),
+                                           ('reviewer', '验收', [executor]))
+        ]
+        edited = {**worker, 'name': 'UI改名执行', 'version': 2,
+                  'executors': [{**executor, 'effort': 'medium'}, fallback]}
+        ui = Mock(notes=[])
+        ui.service.workspace = Path('/fixture')
+        ui.send.return_value.session_id = 'old'
+        ui.bot_sessions.return_value = [{'id': 'old', 'bot_version': 1, 'cli': 'fake'}]
+        ui.turn_state.return_value = 'succeeded'
+        ui.element.side_effect = [False, True] * 3 + [False, True, True]
+        responses = {'/v1/bots': {'items': [supervisor, worker, reviewer, edited]},
+                     '/v1/bots/supervisor': supervisor, '/v1/bots/worker': edited, '/v1/bots/reviewer': reviewer}
+        ui.service.get.side_effect = responses.__getitem__
+
+        milestones.m2_staff(ui)
+
+        ui.service.start.assert_called_once_with()
+        ui.service.get.assert_any_call('/v1/bots/supervisor')
 
 
 class M2WorkNavigationTests(unittest.TestCase):
