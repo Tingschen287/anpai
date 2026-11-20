@@ -232,7 +232,7 @@ class Channel:
             stored = self.store.append_message(session['id'], envelope, turn_id=turn_id)
             if auto_wake:
                 self._record_wake(pair, window, used + 1, envelope, stamp(check.wall))
-                check.charged(('pair', pair, self.wake_limit.window_seconds), parsed(window))
+                check.charged(('pair', pair, self.wake_limit.window_seconds))
             return 201, {'message': envelope, 'session_id': session['id'], 'seq': stored['seq']}
 
         request = {**envelope, 'session_id': session['id'], 'auto_wake': bool(auto_wake)}

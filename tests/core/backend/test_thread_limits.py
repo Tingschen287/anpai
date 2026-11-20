@@ -4,8 +4,9 @@ import http.client
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.api import APIError, LocalService
 from core.backend import Backend, ledger
@@ -85,6 +86,66 @@ class ThreadLimitsTests(unittest.TestCase):
         self.assertEqual(len(audits), 4)
         self.assertTrue(all(json.loads(row['response'])['code'] == 'FORBIDDEN' for row in audits))
         self.assertTrue(self.store.list_limits()[0]['tripped'])
+
+    def test_owner_reset_recovers_only_named_settled_daily_keys_after_reboot(self):
+        now = datetime(2026, 11, 11, 23, 59, tzinfo=timezone.utc)
+        tick = 0
+        limits = {
+            'bot': {'tokens': 1, 'runs': 1}, 'source': {'wakeups': 1},
+            'thread': {'turns': 8, 'hops': 8}, 'global': {'tokens': 10, 'runs': 10, 'wakeups': 10},
+        }
+        quota = Quota(self.store, limits, clock=lambda: now, elapsed=lambda: tick)
+        self.backend.quota = quota
+        prior_thread = now - timedelta(hours=1)
+
+        def admit(name, bot='bot', source='synthetic'):
+            self.store.record_event(name, source, 'sender', self.ref, name, 'external')
+            return quota.admit_event_route(name, 'wake', 'wake', bot=bot, thread=name,
+                thread_started_at=prior_thread,
+                amounts={'tokens': 1, 'runs': 1, 'wakeups': 1, 'turns': 1, 'hops': 1})
+
+        def reset(scope, key, attempt='first'):
+            return self.call('/v1/limits/reset', {'scope': scope, 'key': key}, key=f'{scope}-{key}-{attempt}')[0]
+
+        with patch('core.store._clock.boot_id', return_value='old-boot'):
+            self.assertTrue(admit('paid')['quota']['accepted'])
+            self.assertTrue(admit('paid-dormant', 'dormant', 'other-source')['quota']['accepted'])
+            before = self.store.list_limits()
+            self.assertFalse(any(b['tripped'] for b in before))
+            now += timedelta(minutes=2)
+            self.assertEqual(reset('global', '*', 'same-boot-jump'), 409)
+            self.assertEqual(self.store.list_limits(), before)
+        with patch('core.store._clock.boot_id', return_value='new-boot'):
+            tick += 120
+            for day in range(3):
+                now += timedelta(days=1)
+                tick += 86400
+                denied = admit(f'post-reboot-{day}')
+                self.assertEqual(denied['event']['processing']['reason'], 'quota window cannot be verified')
+            self.assertEqual(self.store.list_limits(), before)
+            self.store.set_event_processing('e', {'stage': 'received', 'status': 'failed', 'reason': 'USAGE_UNRECORDED'})
+            self.assertEqual(reset('global', '*', 'unknown'), 409)
+            self.store.set_event_processing('e', {'stage': 'received', 'status': 'pending'})
+            self.assertEqual(reset('global', '*'), 200)
+            self.assertFalse(admit('global-only')['quota']['accepted'])
+            self.assertEqual(reset('source', 'synthetic'), 200)
+            self.assertFalse(admit('source-and-global')['quota']['accepted'])
+            self.assertEqual(reset('bot', 'bot'), 200)
+            self.assertTrue(self.store.limits_reset_after_admission('paid', {('global', '*')}))
+            self.assertTrue(admit('new-budget')['quota']['accepted'])
+            self.assertFalse(admit('dormant-remains-blocked', 'dormant', 'other-source')['quota']['accepted'])
+            with ledger(self.root) as reopened:
+                check = Quota(reopened, limits, clock=lambda: now, elapsed=lambda: tick)
+                self.assertIsNone(check.buckets(bot='dormant', source='other-source', thread='different',
+                                               thread_started_at=prior_thread, amounts={'wakeups': 1}))
+            now -= timedelta(days=1)
+            self.assertFalse(admit('post-reset-wall-rollback')['quota']['accepted'])
+            now += timedelta(days=1)
+            self.assertEqual(admit('budget-spent')['event']['processing']['reason'], 'quota limit reached')
+            self.assertEqual(sum(b['used'] for b in self.store.list_limits()
+                                 if b['scope'] == 'source' and b['key'] == 'synthetic'), 1)
+            self.assertEqual(sum(b['used'] for b in self.store.list_limits()
+                                 if b['scope'] == 'source' and b['key'] == 'other-source'), 1)
 
     def test_owner_reset_blocks_unrecorded_then_is_idempotent_and_durable(self):
         quota = Quota(self.store, {

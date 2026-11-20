@@ -82,7 +82,6 @@ class Store:
         self.backup_keep = backup_keep
         self.stream_max_events = stream_max_events
         self._lock = threading.RLock()
-        self._clock_refs = {}
         self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -130,13 +129,11 @@ class Store:
                 yield
                 return
             self._observed_expiries = {}
-            self._pending_clock_refs = {}
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
                 self._conn.execute("SAVEPOINT store_write")
                 yield
                 self._conn.commit()
-                self._clock_refs.update(self._pending_clock_refs)
             except Exception as error:
                 try:
                     if self._observed_expiries and self._conn.in_transaction:
@@ -1012,7 +1009,7 @@ class Store:
                 (admission,))
             return any(tuple(reset) in keys for reset in resets)
 
-    def reset_limits(self, scope, key, maximums, principal, *, clock_window=None):
+    def reset_limits(self, scope, key, maximums, principal, *, clock_window=None, unverified_window=False):
         """Owner authorization belongs to the caller; reset and audit commit together."""
         with self._write():
             if self._conn.execute("SELECT 1 FROM events WHERE json_extract(processing,'$.reason')='USAGE_UNRECORDED' LIMIT 1").fetchone():
@@ -1025,7 +1022,7 @@ class Store:
             if unknown:
                 raise StoreError("CONFLICT", "USAGE_UNRECORDED")
             before = [r for r in self.list_limits() if r["scope"] == scope and r["key"] == key]
-            if not any(r["tripped"] for r in before):
+            if not (unverified_window and before) and not any(r["tripped"] for r in before):
                 raise StoreError("CONFLICT", "quota bucket is not tripped")
             for row in before:
                 maximum = maximums[row["metric"]]

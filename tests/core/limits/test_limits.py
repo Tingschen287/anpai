@@ -145,6 +145,71 @@ class QuotaTests(unittest.TestCase):
         self.assertEqual(next(r['window_start'] for r in tomorrow if r['scope'] == 'bot'), '2026-03-09T04:00:00Z')
         self.assertEqual(next(r['window_start'] for r in tomorrow if r['scope'] == 'thread'), '2026-03-07T06:59:00Z')
 
+    def test_daily_windows_advance_after_reopen_on_same_boot(self):
+        self.now = datetime(2026, 3, 8, 12, tzinfo=timezone.utc)
+        self.event('before-reopen')
+        self.assertTrue(self.admit(self.quota(), 'before-reopen')['quota']['accepted'])
+        self.store.close()
+        self.store = Store(self.db)
+        quota = self.quota()
+        self.now += timedelta(hours=20)
+        self.tick += 20 * 3600
+        for day in range(10, 13):
+            with self.subTest(day=day):
+                self.now += timedelta(days=1)
+                self.tick += 24 * 3600
+                name = f'after-reopen-{day}'
+                self.event(name)
+                result = self.admit(quota, name)
+                self.assertTrue(result['quota']['accepted'], result['event']['processing'])
+                self.assertEqual({b['window_start'] for b in result['usage_buckets']
+                                  if b['period'] == 'day'}, {f'2026-03-{day}T04:00:00Z'})
+        self.assertEqual(sum(b['used'] for b in self.store.list_limits()
+                             if b['scope'] == 'source'), 4)
+
+    def test_suspend_uses_elapsed_boot_clock_for_new_day(self):
+        self.now = datetime(2026, 3, 8, 23, 59, tzinfo=timezone.utc)
+        quota = Quota(self.store, LIMITS, clock=lambda: self.now)
+        for name in ('before-sleep', 'after-sleep'):
+            self.event(name)
+        with (patch('core.store._clock._SUSPEND_CLOCK', 42),
+              patch('core.store._clock.time.clock_gettime', side_effect=lambda _: self.tick) as ticks,
+              patch('core.store._clock.time.monotonic', return_value=0),
+              patch('core.store._clock.boot_id', return_value='same-boot')):
+            self.assertTrue(self.admit(quota, 'before-sleep')['quota']['accepted'])
+            self.now += timedelta(hours=30)
+            self.tick += 30 * 3600
+            resumed = self.admit(quota, 'after-sleep')
+            self.assertTrue(resumed['quota']['accepted'])
+            self.assertEqual({b['window_start'] for b in resumed['usage_buckets'] if b['period'] == 'day'},
+                             {'2026-03-10T00:00:00Z'})
+            self.assertEqual([call.args for call in ticks.call_args_list], [(42,), (42,)])
+
+    def test_late_settlement_uses_old_window_without_blocking_next_day(self):
+        self.now = datetime(2026, 3, 8, 23, 59, tzinfo=timezone.utc)
+        quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)
+        for name in ('started-before', 'other-after', 'same-bot-after'):
+            self.event(name)
+        estimated = USAGE | {'tokens': 0, 'runs': 0}
+        started = self.admit(quota, 'started-before', usage=estimated)
+        self.assertTrue(started['quota']['accepted'])
+        self.assertFalse([b for b in self.store.list_limits() if b['scope'] == 'bot'])
+        self.now += timedelta(minutes=2)
+        self.tick += 120
+        other = quota.admit_event_route('other-after', 'wake', 'wake', bot='other',
+            thread='other-thread', thread_started_at=self.now, amounts=USAGE)
+        self.assertTrue(other['quota']['accepted'])
+        quota.commit_usage('started-before', 'execution', bot='bot', source='synthetic',
+            thread='thread', thread_started_at=NOW - timedelta(days=1),
+            amounts=USAGE | {'wakeups': 0, 'turns': 0, 'hops': 0}, snapshot=started['usage_buckets'])
+        self.assertEqual([(b['window_start'], b['used']) for b in self.store.list_limits()
+                          if b['key'] == 'bot' and b['metric'] == 'runs'], [('2026-03-08T00:00:00Z', 1)])
+        new = self.admit(quota, 'same-bot-after')
+        self.assertTrue(new['quota']['accepted'], new['event']['processing'])
+        self.assertEqual([(b['window_start'], b['used']) for b in self.store.list_limits()
+                          if b['key'] == 'bot' and b['metric'] == 'runs'],
+                         [('2026-03-08T00:00:00Z', 1), ('2026-03-09T00:00:00Z', 1)])
+
     def test_future_refusal_keeps_spent_thread_and_global_trip(self):
         self.now = NOW
         limits = {**LIMITS, 'thread': {'turns': 1, 'hops': 8}}
@@ -176,9 +241,13 @@ class QuotaTests(unittest.TestCase):
         with self.store._write():
             self.store._conn.execute("UPDATE limits SET tripped=1 WHERE scope='bot'")
         self.now += timedelta(minutes=2)
-        self.assertFalse(self.admit(quota, 'rejected')['quota']['accepted'])
+        self.tick += 120
+        rejected = self.admit(quota, 'rejected')
+        self.assertFalse(rejected['quota']['accepted'])
+        self.assertEqual(rejected['event']['processing']['reason'], 'quota limit reached')
         self.assertEqual([(r['window_start'], r['used']) for r in self.store.list_limits()
-                          if r['scope'] == 'source'], [('2026-03-08T00:00:00Z', 1)])
+                          if r['scope'] == 'source'],
+                         [('2026-03-08T00:00:00Z', 1), ('2026-03-09T00:00:00Z', 0)])
         self.now -= timedelta(seconds=90)
         blocked = quota.admit_event_route('back', 'wake', 'wake', bot='healthy', thread='other',
             thread_started_at=self.now, amounts=USAGE)
@@ -206,9 +275,14 @@ class QuotaTests(unittest.TestCase):
         self.store.close()
         self.store = Store(self.db)
         quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)
-        for name, elapsed in (('within', timedelta(hours=1)), ('days-later', timedelta(days=4))):
-            self.now += elapsed
-            self.assertFalse(self.admit(quota, name)['quota']['accepted'])
+        self.assertEqual(self.store._conn.execute(
+            "SELECT key,response FROM idempotency WHERE principal='@anpai-clock' AND key LIKE '%future%window%'"
+        ).fetchall(), markers)
+        self.now += timedelta(hours=1)
+        self.assertFalse(self.admit(quota, 'within')['quota']['accepted'])
+        self.now += timedelta(days=4)
+        self.tick += 4 * 86400 - 25 * 3600
+        self.assertFalse(self.admit(quota, 'days-later')['quota']['accepted'])
         self.assertEqual(self.store.list_limits(), original)
 
     def test_legacy_write_time_crosses_midnight_but_actual_debit_stays_in_original_day(self):
@@ -223,6 +297,7 @@ class QuotaTests(unittest.TestCase):
             self.store._conn.execute(
                 "UPDATE idempotency SET response=json_remove(response,'$._decision_at') "
                 "WHERE principal='@anpai-quota' AND path='/quota/route/legacy'")
+            self.store._conn.execute("DELETE FROM idempotency WHERE path='/clock/reference'")
         self.store.close()
         self.store = Store(self.db)
         quota = Quota(self.store, LIMITS, clock=lambda: self.now, elapsed=lambda: self.tick)

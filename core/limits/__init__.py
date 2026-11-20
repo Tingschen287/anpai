@@ -27,6 +27,8 @@ class Quota:
     """
     def __init__(self, store, limits=None, *, tz='UTC', clock=None, probe=None, elapsed=None):
         self.store, self.zone = store, ZoneInfo(tz)
+        self._day = day_window(self.zone)
+        self._day_ref = ('global', '*', 'day', self.zone.key)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.probe, self.elapsed = probe, elapsed
         supplied = {} if limits is None else limits
@@ -74,11 +76,13 @@ class Quota:
             return None
         if original:
             start = next(iter(original))
-        for key in keys:
-            window = (start if key == thread else
-                      check.select(key, day_window(self.zone), max(starts[key], default=None)))
-            if window is None:
-                return None
+        latest = [max(starts[key]) for key in keys - {thread} if starts[key]]
+        _, gap = check.reference(self._day_ref)
+        # An owner reset after a boot gap only covers the named scope and key.
+        if gap is not None and any(at < gap for at in latest):
+            return None
+        if check.select(self._day_ref, self._day, max(latest, default=None)) is None:
+            return None
         for bucket in buckets:
             if bucket['scope'] == 'thread':
                 bucket['window_start'] = _utc(start)
@@ -95,7 +99,7 @@ class Quota:
             raise ValueError('invalid usage')
         now = at if at is not None else self.clock()
         _utc(now)
-        starts = {'day': _utc(day_window(self.zone)(now.astimezone(timezone.utc))),
+        starts = {'day': _utc(self._day(now.astimezone(timezone.utc))),
                   'thread': _utc(thread_started_at)}
         keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
         result = []
@@ -148,10 +152,21 @@ class Quota:
             name = (scope, key, 'day', self.zone.key)
             starts, unsafe = evidence(check, {name}, self.zone, self.store.list_limits())
             previous = max(starts[name], default=None)
-            boundary = check.select(name, day_window(self.zone), previous) if previous and not unsafe else None
-            if boundary:
-                check.charged(name, boundary)
-            return self.store.reset_limits(scope, key, maximums, principal,
+            boundary, unverified = None, False
+            if previous is not None and not unsafe:
+                floor, gap = check.reference(self._day_ref)
+                behind_gap = gap is not None and previous < gap
+                candidate = self._day(check.wall)
+                if not behind_gap:
+                    boundary = check.select(self._day_ref, self._day, previous)
+                if (boundary is None and candidate > previous and (gap is None or candidate >= gap)
+                        and (floor is None or (behind_gap and self._day(floor) == candidate))):
+                    # The existing owner reset clears this settled key. Keep a
+                    # fence for other keys whose old charges were not reset.
+                    boundary, unverified = candidate, True
+                    if floor is None:
+                        check.save_reference(self._day_ref, check.wall, candidate)
+            return self.store.reset_limits(scope, key, maximums, principal, unverified_window=unverified,
                 clock_window={self.zone.key: _utc(boundary)} if boundary else None)
 
     def _boundary(self, name):
@@ -219,9 +234,7 @@ class Quota:
             result = self.store.admit_event_route(event_id, charge_id, self._charges(buckets), route,
                                                   links=request['links'], processing=processing)
             if result['quota']['accepted']:
-                for debit in result['quota']['limits']:
-                    if debit['period'] == 'day':
-                        check.charged(domain(debit), parsed(debit['window_start']))
+                check.charged(self._day_ref)
             result.update(usage_buckets=buckets, _decision_at=_utc(check.wall))
             return result
         # execute_idempotent holds the store transaction across breaker check and routing.
@@ -254,18 +267,7 @@ class Quota:
                         or any(v is not None and (type(v) is not int or v < 0) for v in amounts.values())):
                     raise ValueError('invalid usage snapshot')
                 buckets = [{**b, 'amount': amounts.get(b['metric'])} for b in snapshot]
-            result = self.store.record_event_usage(event_id, charge_id, buckets)
-            # A verified start can settle into its old window after midnight.
-            # Transfer time evidence only from the same verified day.
-            refs = self.store._clock_refs
-            for bucket in buckets:
-                if snapshot is not None and bucket['scope'] == 'bot' and bucket['amount']:
-                    shared = refs.get(('global', '*', 'day', bucket['timezone']))
-                    name = domain(bucket)
-                    start = parsed(bucket['window_start'])
-                    if shared and shared[0] == start and (name not in refs or start > refs[name][0]):
-                        self.store._pending_clock_refs[name] = shared
-            return result
+            return self.store.record_event_usage(event_id, charge_id, buckets)
         return self._once(event_id, charge_id, 'usage', request, apply)
 
     def queued_snapshot(self, event, bot, admission):
