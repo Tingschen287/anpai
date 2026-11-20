@@ -259,7 +259,14 @@ class ExternalWork:
             thread_started_at=timestamp(started),
             amounts={'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1})
         result = store.commit_event_quota(event_id, 'thread-assignment', quota._charges(buckets))
-        return {'usage_buckets': buckets} if result['accepted'] else None
+        if not result['accepted']:
+            return None
+        # A listed event has no wake receipt. Record this fresh charge before the
+        # durable-order recheck; an earlier owner reset must not outrank it.
+        store.execute_idempotent('@anpai-quota', 'INTERNAL', '/quota/route/' + event_id,
+            'thread-assignment', {'event_id': event_id, 'bot': bot_id},
+            lambda: (200, {'quota': {'accepted': True}}), expires_at='9999-12-31T23:59:59Z')
+        return {'usage_buckets': buckets}
 
     def prepare(self, bot_id, envelope, *, assigned=False, direct=False):
         """Reserve one fresh external turn inside the caller's ledger transaction."""
