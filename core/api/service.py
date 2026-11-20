@@ -19,6 +19,7 @@ from .events import APIError, MemoryEvents
 
 MAX_BODY = 1024 * 1024
 SPEC = Path(__file__).resolve().parents[2] / 'contracts' / 'openapi.json'
+SCORECARD_PATHS = {'/v1/runs/{id}/scorecard': {'get': {'operationId': 'get_run_scorecard'}}}
 INBOX_PATHS = {
     '/v1/inbox/{bot_id}/items': {'get': {'operationId': 'get_inbox_items', 'parameters': [
         {'name': 'after', 'in': 'query', 'schema': {'type': 'integer', 'maximum': 2**63 - 1}},
@@ -96,7 +97,7 @@ class LocalService:
         self._routes = []
         paths = self.api['paths']
         if Path(spec_path) == SPEC:
-            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS}
+            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS, **SCORECARD_PATHS}
         for path, methods in paths.items():
             fields = re.findall(r'\{([^{}]+)\}', path)
             pattern = re.escape(path)

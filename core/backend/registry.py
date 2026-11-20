@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from core.api.events import APIError
-from core.api.service import DISPATCH_PATHS, INBOX_PATHS, SPEC, SUPERVISOR_PATHS
+from core.api.service import DISPATCH_PATHS, INBOX_PATHS, SCORECARD_PATHS, SPEC, SUPERVISOR_PATHS
 from core.identity import ProofError, SessionIdentities
 from core.gate.supervisor import SupervisorGate
 from core.store import StoreError
@@ -21,7 +21,8 @@ from .events import StoreEvents, rows
 API = json.loads(Path(SPEC).read_text(encoding='utf-8'))
 SCHEMAS = API['components']['schemas']
 ROUTES = {op['operationId']: (method.upper(), path)
-          for path, methods in {**API['paths'], **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS}.items()
+          for path, methods in {**API['paths'], **INBOX_PATHS, **DISPATCH_PATHS,
+                                **SUPERVISOR_PATHS, **SCORECARD_PATHS}.items()
           for method, op in methods.items()}
 STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
           'HUMAN_PROOF_REQUIRED': 403, 'NOT_FOUND': 404, 'CONFLICT': 409,

@@ -417,7 +417,7 @@ class TestMode:
 
             def event(kind, payload, report=report, spec=spec):
                 if kind == 'usage':
-                    payload = {'input_tokens': spec['input_tokens'], 'output_tokens': spec['output_tokens'],
+                    payload = {'basis': 'delta', 'input_tokens': spec['input_tokens'], 'output_tokens': spec['output_tokens'],
                                'context_used': payload.get('context_used'), 'context_size': payload.get('context_size')}
                 return report(kind, payload)
 
