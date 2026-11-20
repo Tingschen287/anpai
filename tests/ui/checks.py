@@ -528,8 +528,9 @@ class AXBoundaryTests(unittest.TestCase):
             return action()
 
         with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), patch.object(ui, 'lead'), \
-             patch.object(ui, 'latest', return_value={'id': turn.session_id}), \
+             patch.object(ui, 'latest', return_value={'id': turn.session_id, 'state': 'idle'}), \
              patch.object(ui, 'turn_state', return_value='running'), \
+             patch.object(ui, 'contains', return_value=True), \
              patch.object(ui, 'element', side_effect=lambda identifier, **_: identifier == 'conversation-input'):
             ui.ready(bot)
         ax.call.assert_called_once_with('check_owned_turn', session_id=turn.session_id, turn_id=turn.id)
@@ -638,6 +639,8 @@ class ConfirmationReceiptTests(unittest.TestCase):
             if cmd == 'wait':
                 row = next((node for node in nodes if node.get('id') == args.get('id')), None)
                 return {'ok': bool(row), 'node': row}
+            if cmd == 'match':
+                return {'ok': True, 'matches': [True]}
             return {'ok': True}
 
         def run_resume(step, action, **_):
@@ -674,19 +677,23 @@ class RuntimeReadinessTests(unittest.TestCase):
 
     def test_ready_opens_session_before_input_probe_without_enabled(self):
         bot = {'id': 'bot'}
-        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2}
+        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2, 'state': 'idle'}
         ax, service = Mock(), Mock()
         service.process.poll.return_value = None
-        service.get.return_value = {'items': [{'id': 'old', 'bot_id': bot['id'], 'started_at': 1}]}
+        service.get.return_value = {'items': [{'id': 'old', 'bot_id': bot['id'], 'started_at': 1, 'state': 'unknown'}]}
 
-        def call_ax(command, *, id, **args):
+        def call_ax(command, **args):
+            if command == 'match':
+                return {'ok': True, 'matches': [True]}
+            id = args['id']
             if command == 'press':
                 if id == 'conversation-start':
                     service.get.return_value['items'].append(new)
                 return {'ok': True}
             if command == 'wait':
                 if id == 'conversation-start':
-                    return {'ok': True, 'node': {'id': id, 'enabled': True}}
+                    return {'ok': new not in service.get.return_value['items'],
+                            'node': {'id': id, 'enabled': True}}
                 if id == 'conversation-input':
                     return {'ok': True, 'node': {'id': id, 'role': 'AXTextArea'}}
             self.fail(f'Unexpected AX request: {command} {id}')
@@ -697,14 +704,135 @@ class RuntimeReadinessTests(unittest.TestCase):
             ui.ready(bot)
         open_session.assert_called_once()
         self.assertEqual(ui.sessions, {new['id']})
-        self.assertEqual([(item.args[0], item.kwargs['id']) for item in ax.call.call_args_list], [
+        self.assertEqual([(item.args[0], item.kwargs['id']) for item in ax.call.call_args_list if item.args[0] != 'match'], [
             ('press', 'section-conversation'), ('press', 'lead-bot'),
-            ('wait', 'conversation-start'), ('press', 'conversation-start'), ('wait', 'conversation-input'),
+            ('wait', 'conversation-start'), ('press', 'conversation-start'),
+            ('wait', 'conversation-start'), ('wait', 'conversation-input'),
         ])
+
+    def test_ready_waits_for_restart_state_before_sending_m2_dispatch(self):
+        bot = {'id': 'bot'}
+        old = {'id': 'old', 'bot_id': bot['id'], 'started_at': 1, 'state': 'unknown'}
+        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2, 'state': 'starting'}
+        ax, service = Mock(), Mock()
+        service.process.poll.return_value = None
+        sessions = [old]
+        starting_reads = 0
+
+        def get(path):
+            nonlocal starting_reads
+            self.assertEqual(path, '/v1/sessions')
+            if new in sessions:
+                starting_reads += 1
+                if starting_reads >= 3:
+                    new['state'] = 'idle'
+            return {'items': sessions}
+
+        service.get.side_effect = get
+        ui = runtime.UI(ax, service, bot)
+        ui.sessions.add(old['id'])
+        start_probes = 0
+        displayed_session = old
+
+        def ax_call(command, **kwargs):
+            nonlocal start_probes, displayed_session
+            if command == 'match':
+                return {'ok': True, 'matches': [displayed_session['state'] == 'idle']}
+            id = kwargs['id']
+            if command == 'press':
+                if id == 'conversation-start':
+                    sessions.append(new)
+                return {'ok': True}
+            self.assertEqual(command, 'wait')
+            if id == 'conversation-start':
+                start_probes += 1
+                # After the restart, the screen can still show the old composer
+                # before its Start button appears. It can also lag behind the new receipt.
+                if start_probes >= 4 and new in sessions:
+                    displayed_session = new
+                visible = displayed_session is old and start_probes >= 2
+            else:
+                self.assertEqual(id, 'conversation-input')
+                visible = True  # AXValue is settable and AXEnabled is absent.
+                if displayed_session is new:
+                    self.assertEqual(new['state'], 'idle')
+            return {'ok': visible, 'node': {'id': id} if visible else None}
+
+        ax.call.side_effect = ax_call
+        with patch.object(runtime, 'wait_for', probe_now):
+            ui.ready(bot)
+        self.assertIs(displayed_session, new)
+        self.assertEqual(ui.sessions, {'old', 'new'})
+        self.assertEqual(ax.call.call_args_list.count(call('press', id='conversation-start', title=None)), 1)
+
+    def test_ready_rejects_hidden_start_while_old_unknown_session_is_still_displayed(self):
+        bot = {'id': 'bot'}
+        old = {'id': 'old', 'bot_id': bot['id'], 'started_at': 1, 'state': 'unknown'}
+        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2, 'state': 'idle'}
+        service, ax = Mock(), Mock()
+        service.process.poll.return_value = None
+        sessions = [old]
+        service.get.side_effect = lambda path: {'items': sessions}
+        ui = runtime.UI(ax, service, bot)
+        ui.sessions.add(old['id'])
+        displayed = old
+        status_reads = 0
+
+        def ax_call(command, **args):
+            nonlocal displayed, status_reads
+            if command == 'press':
+                if args['id'] == 'conversation-start':
+                    sessions.append(new)
+                return {'ok': True}
+            if command == 'match':
+                self.assertEqual(args['texts'], ['· 空闲'])
+                self.assertTrue(args['exact'])
+                status_reads += 1
+                if status_reads == 3:
+                    displayed = new
+                return {'ok': True, 'matches': [displayed['state'] == 'idle']}
+            self.assertEqual(command, 'wait')
+            if args['id'] == 'conversation-start':
+                # The pending start hides the button before the selected session changes.
+                visible = new not in sessions
+            else:
+                self.assertEqual(args['id'], 'conversation-input')
+                visible = True  # A disabled editor can still be AX-settable.
+            return {'ok': visible, 'node': {'id': args['id']} if visible else None}
+
+        ax.call.side_effect = ax_call
+        with patch.object(runtime, 'wait_for', probe_now):
+            ui.ready(bot)
+        self.assertIs(displayed, new)
+        self.assertEqual(status_reads, 3)
+        self.assertEqual(ui.sessions, {'old', 'new'})
+
+    def test_ready_times_out_if_the_old_unknown_session_never_changes(self):
+        bot = {'id': 'bot'}
+        old = {'id': 'old', 'bot_id': bot['id'], 'started_at': 1, 'state': 'unknown'}
+        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2, 'state': 'idle'}
+        service = Mock()
+        service.process.poll.return_value = None
+        service.get.return_value = {'items': [old]}
+        ui = runtime.UI(None, service, bot)
+        ui.sessions.add(old['id'])
+
+        def open_session(*_args):
+            service.get.return_value['items'].append(new)
+            ui.sessions.add(new['id'])
+            return new
+
+        with patch.object(runtime, 'wait_for', probe_now), patch.object(ui, 'press'), \
+             patch.object(ui, 'contains', return_value=False), \
+             patch.object(ui, 'element', side_effect=lambda identifier, **_: identifier == 'conversation-input'
+                          or (identifier == 'conversation-start' and new not in service.get.return_value['items'])), \
+             patch.object(ui, 'open_session', side_effect=open_session):
+            with self.assertRaisesRegex(runtime.CheckFailed, '新会话可写'):
+                ui.ready(bot)
 
     def test_ready_reuses_only_the_writable_session_owned_by_this_run(self):
         bot = {'id': 'bot'}
-        session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1}
+        session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1, 'state': 'idle'}
         for owned, writable in ((True, True), (False, True), (True, False)):
             with self.subTest(owned=owned, writable=writable):
                 service = Mock()
@@ -720,7 +848,8 @@ class RuntimeReadinessTests(unittest.TestCase):
                     raise runtime.CheckFailed(label)
 
                 with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), \
-                     patch.object(ui, 'element', side_effect=lambda _, *, action: action == 'set' and writable), \
+                     patch.object(ui, 'contains', return_value=True), \
+                     patch.object(ui, 'element', side_effect=lambda _, *, action=None: action == 'set' and writable), \
                      patch.object(ui, 'open_session') as open_session:
                     if owned and writable:
                         ui.ready(bot)
@@ -1344,7 +1473,7 @@ class M2StaffTests(unittest.TestCase):
                 })
                 self.assertEqual(ui.notes, ['新建主管第二次保存：AX 已接受点击'])
 
-    def test_m2_staff_reads_back_supervisor_type_before_and_after_restart(self):
+    def test_m2_staff_reads_back_settings_after_restart_with_foundation_tmp_alias(self):
         executor = {'cli': 'fake', 'model': 'fixture', 'effort': 'low'}
         fallback = {**executor, 'model': 'fixture-fallback'}
         supervisor, worker, reviewer = [
@@ -1363,7 +1492,14 @@ class M2StaffTests(unittest.TestCase):
             {'role': 'AXButton', 'id': 'bot-cancel', 'parent': 0},
             {'role': 'AXButton', 'id': 'bot-save', 'parent': 0},
         ]
-        ui.service.workspace = Path('/fixture')
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp')
+        self.addCleanup(tmp.cleanup)
+        ui.service.workspace = Path(tmp.name) / 'workspace'
+        studio = ui.service.workspace / 'ui'
+        studio.mkdir(parents=True)
+        displayed = Path('/tmp') / studio.relative_to('/private/tmp')
+        self.assertTrue(displayed.samefile(studio))
+        ui.value_is.side_effect = lambda field, *values: field != 'bot-studio' or str(displayed) in values
         ui.send.return_value.session_id = 'old'
         ui.bot_sessions.return_value = [{'id': 'old', 'bot_version': 1, 'cli': 'fake'}]
         ui.turn_state.return_value = 'succeeded'
@@ -1385,6 +1521,13 @@ class M2StaffTests(unittest.TestCase):
         ui.service.start.assert_called_once_with()
         ui.service.get.assert_any_call('/v1/bots/supervisor')
         self.assertEqual(ui.press.call_args_list.count(call('bot-role-lead')), 2)
+
+        # A different directory must not be accepted just because its name is similar.
+        other_elements = iter([False, True] * 3 + [False, True, True])
+        wrong = displayed.parent / 'not-ui'
+        ui.value_is.side_effect = lambda field, *values: field != 'bot-studio' or str(wrong) in values
+        with self.assertRaisesRegex(runtime.CheckFailed, '重启后字段读回一致：bot-studio'):
+            milestones.m2_staff(ui)
 
 
 class M2WorkNavigationTests(unittest.TestCase):

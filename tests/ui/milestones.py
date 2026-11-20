@@ -1,4 +1,6 @@
 """M2 assertions through the single window and read-back through isolated HTTP."""
+from pathlib import Path
+
 from fake_work import ARTIFACT, HANDOFFS, NOTES, TITLES
 from runtime import require, wait_for
 
@@ -145,7 +147,13 @@ def m2_staff(ui):
     for field, key in BOT_FIELDS.items():
         values = [edited[key]]
         if key == 'studio':
-            values.append(str(service.workspace / edited[key]))
+            directory = service.workspace / edited[key]
+            values.append(str(directory))
+            # Foundation can display an existing /private/tmp path as /tmp.
+            if directory.is_relative_to('/private/tmp'):
+                alias = Path('/tmp') / directory.relative_to('/private/tmp')
+                if alias.exists() and alias.samefile(directory):
+                    values.append(str(alias))
         require(ui.value_is(field, *values), '重启后字段读回一致：' + field)
     for index, executor in enumerate(edited['executors']):
         for field in EDITABLE_EXECUTOR_FIELDS:
