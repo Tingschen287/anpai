@@ -518,6 +518,8 @@ def dispatch(backend, turn, method, *args):
                         if args:
                             path, attempt = args
                             interrupt_audit(backend.store, path, f'refused-{attempt}', {})
+                        if (refused := getattr(turn, 'interrupt_refused', None)) is not None:
+                            refused(scrub(exc.reason, secrets=backend.intake.files.secrets))
                         turn._event('error', {'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': exc.reason})
             return
         getattr(connector(backend, turn.session['cli']), method)(turn, *args)
@@ -894,9 +896,11 @@ def startup(backend):
             settled = store.transition_run(run['id'], TERMINAL[run['state']], tokens_in=tokens_in,
                                            tokens_out=tokens_out, model=store.reported_run_model(run['id']))
             backend.inbox.ledger.outcome(settled)
+            backend.run_stops.settled(run['id'], run['state'])
         interrupted = rows(store, "SELECT id FROM runs WHERE status='running'")
         store.recover_interrupted()
         for run in interrupted:
+            backend.run_stops.settled(run['id'], 'unknown')
             backend.inbox.ledger.outcome(store.get_run(run['id']))
         for row in active:
             store.append_stream_event('session.state', session_view(store, store.get_session(row['id'])))

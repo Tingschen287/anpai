@@ -40,6 +40,8 @@ SUPERVISOR_PATHS = {
 DISPATCH_PATHS = {
     '/v1/tasks/{id}/dispatch': {'post': {'operationId': 'post_task_dispatch',
         'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
+    '/v1/runs/{id}/interrupt': {'post': {'operationId': 'post_run_interrupt',
+        'parameters': [_IDEMPOTENCY], 'requestBody': {'required': True}}},
     '/v1/tasks/{id}/dispatch-blocks': {'get': {'operationId': 'get_task_dispatch_blocks', 'parameters': [
         {'name': 'request_id', 'in': 'query', 'schema': {'minLength': 1}},
         {'name': 'after', 'in': 'query', 'schema': {'type': 'integer', 'maximum': 2**63 - 1}},
@@ -368,7 +370,7 @@ class Handler(BaseHTTPRequestHandler):
                 if op == 'get_status':
                     return self.respond(200, {'service': 'anpai', 'contract_version': '1.0.0-draft.1',
                                               'connectors': [], 'plugins': [], 'tripped': False})
-                if op in ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume'):
+                if op in ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume', 'post_run_interrupt'):
                     raise APIError(403, 'HUMAN_PROOF_REQUIRED')
                 raise APIError(501, 'NOT_IMPLEMENTED')
             status, result = svc.backend.handle(op, params, query, body, self.headers)

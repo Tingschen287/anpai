@@ -125,8 +125,10 @@ class NativeCLI(Connector):
             if current.drained.is_set():
                 raise InterruptNotDispatched('CONFLICT')
             try:
+                require_delivery = self.cli == 'acp' and getattr(turn, 'require_interrupt_delivery', False)
+                options = {'require_delivery': True} if require_delivery else {}
                 self.driver.interrupt(session, lease_id=turn.handle[0], generation=turn.handle[1],
-                                      principal=turn.principal)
+                                      principal=turn.principal, **options)
             except ConnectorError as exc:
                 raise InterruptNotDispatched(exc.code) from exc
 

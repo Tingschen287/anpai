@@ -1265,10 +1265,14 @@ class Scenarios:
         route = f'/v1/runs/{run["id"]}/interrupt'
         headers = {"X-Anpai-Session": self.control("session_identity", session_id=supervisor["id"])["anpai_session"]}
         self.http("POST", route, {"turn_id": turn_id}, (401, 403), headers)
-        self.http("POST", route, {"turn_id": "other-" + self.tag}, (404, 409))
+        self.http("POST", route, {"turn_id": turn_id}, 403)
+        self.http("POST", route, {"turn_id": turn_id, "proof": "0" * 64}, 403)
+        proof = self.ms("proof", use="issue_run_interrupt", run_id=run["id"], turn_id=turn_id)["proof"]
+        self.http("POST", route, {"turn_id": "other-" + self.tag, "proof": proof}, (404, 409))
         require(not self.audit_rows("signal", native) and self.wait_running(run), "无权限或错轮请求产生停止副作用")
         key = nonce()
-        accepted = self.http("POST", route, {"turn_id": turn_id}, 201, key=key)
+        stop_body = {"turn_id": turn_id, "proof": proof}
+        accepted = self.http("POST", route, stop_body, 201, key=key)
         require(accepted["run_id"] == run["id"] and accepted["turn_id"] == turn_id
                 and accepted["state"] == "cancel_pending", "后台停止没有锁定正确 Run 和 Turn")
         self.wait(lambda: not self.alive(child["pid"]), "后台接管后确实停止假 CLI")
@@ -1277,7 +1281,7 @@ class Scenarios:
         require(turn["state"] == "interrupted" and self.wait_run(run)["status"] == "failed"
                 and len(self.sql("SELECT kind FROM turn_stop_evidence WHERE turn_id=?", (turn_id,))) == 1,
                 "后台真实停稳与结算不一致")
-        require(self.http("POST", route, {"turn_id": turn_id}, 201, key=key) == accepted, "停止重试未复用原回执")
+        require(self.http("POST", route, stop_body, 201, key=key) == accepted, "停止重试未复用原回执")
         self.cycles()
         require(len(self.audit_rows("signal", native)) == 1 and len(self.runs(task)) == 1, "停止被重发或原活被重派")
         if expire:

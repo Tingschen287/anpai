@@ -5,6 +5,13 @@ import Foundation
 protocol HumanProofProviding: Sendable {
     func answer(decisionID: String, answer: String) async throws -> String
     func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String
+    func interrupt(runID: String, turnID: String) async throws -> String
+}
+
+extension HumanProofProviding {
+    func interrupt(runID: String, turnID: String) async throws -> String {
+        throw HumanProofError.unavailable
+    }
 }
 
 enum HumanProofError: Error { case unavailable, identityMismatch, expired, rejected, invalidResponse }
@@ -19,6 +26,8 @@ struct HumanProofBridge: HumanProofProviding {
         var session_id: String? = nil
         var lease_id: String? = nil
         var generation: Int? = nil
+        var run_id: String? = nil
+        var turn_id: String? = nil
     }
     private struct Response: Decodable {
         let type: String
@@ -33,6 +42,10 @@ struct HumanProofBridge: HumanProofProviding {
     func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String {
         try await issue(Request(type: "issue_resume", request_id: Self.requestID(), session_id: sessionID,
                                 lease_id: lease.lease_id, generation: lease.generation))
+    }
+    func interrupt(runID: String, turnID: String) async throws -> String {
+        try await issue(Request(type: "issue_run_interrupt", request_id: Self.requestID(),
+                                run_id: runID, turn_id: turnID))
     }
     private static func requestID() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
     private static func expiration(_ value: String) -> Date? {

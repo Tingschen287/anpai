@@ -116,7 +116,7 @@ class ACPConnector(ClaudeConnector):
                              daemon=True).start()
             return turn
 
-    def interrupt(self, session, *, lease_id, generation, principal):
+    def interrupt(self, session, *, lease_id, generation, principal, require_delivery=False):
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
             turn = session.turn
@@ -129,12 +129,32 @@ class ACPConnector(ClaudeConnector):
                         break
                 else:
                     raise ConnectorError("SIGNAL_FAILED")
+                handle = (lease_id, generation, principal)
+                if require_delivery:
+                    self._deliver_cancel(turn, handle)
                 turn.cancel_groups, turn.cancel_processes = groups
                 turn.cancel_at = time.monotonic()
                 turn.state = "cancel_pending"
-                turn.cancel_handle = (lease_id, generation, principal)
-            # Only the I/O thread writes stdin, including cancellation.
+                turn.cancel_handle = handle
             return turn
+
+    def _deliver_cancel(self, turn, handle):
+        """Run stop requires delivery before the service commits cancel_pending."""
+        if turn.result_seen or turn.outgoing or turn.process.poll() is not None:
+            raise ConnectorError("CONFLICT")
+        data = self._frame(dict(method="session/cancel", params=dict(sessionId=turn.session.native_id)))
+        try:
+            fd = turn.process.stdin.fileno()
+            # A nonblocking pipe write within PIPE_BUF is all-or-nothing and
+            # cannot delay the ledger or interleave with another RPC frame.
+            if os.get_blocking(fd) or len(data) > os.fpathconf(fd, "PC_PIPE_BUF"):
+                raise ConnectorError("SIGNAL_FAILED")
+            sent = self.gate.write(turn, fd, data, handle=handle)
+        except (OSError, ValueError) as exc:
+            raise ConnectorError("SIGNAL_FAILED") from exc
+        if sent != len(data):
+            raise RuntimeError("incomplete ACP cancel write")
+        turn.cancel_bytes, turn.cancel_queued = sent, True
 
     @staticmethod
     def _stopped(turn):
@@ -148,9 +168,11 @@ class ACPConnector(ClaudeConnector):
         return True
 
     @staticmethod
-    def _queue(turn, message, *, handle=None):
-        data = (json.dumps(dict(jsonrpc="2.0", **message), ensure_ascii=False) + "\n").encode()
-        turn.outgoing.append([bytearray(data), handle, message.get("method") == "session/prompt"])
+    def _frame(message):
+        return (json.dumps(dict(jsonrpc="2.0", **message), ensure_ascii=False) + "\n").encode()
+
+    def _queue(self, turn, message, *, handle=None):
+        turn.outgoing.append([bytearray(self._frame(message)), handle, message.get("method") == "session/prompt"])
 
     def _request(self, turn, ident, method, params):
         turn.expected = (ident, method)
@@ -419,12 +441,13 @@ class ACPConnector(ClaudeConnector):
                     failure = failure or "process_exit_unconfirmed"
                 except Exception:
                     failure = failure or "process_cleanup_unconfirmed"
-                for stream in (proc.stdin, proc.stdout, proc.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except Exception:
-                            failure = failure or "process_cleanup_unconfirmed"
+                with self.gate.lock:
+                    for stream in (proc.stdin, proc.stdout, proc.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except Exception:
+                                failure = failure or "process_cleanup_unconfirmed"
                 try:
                     turn.stopped = proc.returncode is not None and self._stopped(turn)
                 except Exception:

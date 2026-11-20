@@ -242,10 +242,8 @@ def _new_session(backend, bot, executor=None, *, sid=None):
 def _lease(backend, session, principal):
     store, sid = backend.store, session['id']
     resource = store.lease_status(sid)['resource_id']
-    # The store checks expiry and stop gates atomically when acquiring or reclaiming.
-    from .sessions import now
-    lease = store.acquire_lease(resource, principal, 'terminal', now(30))
-    return (lease['lease_id'], lease['generation']), True
+    from .sessions import LEASE_SECONDS, now
+    return store.acquire_lease(resource, principal, 'terminal', now(LEASE_SECONDS))
 
 
 def _old_spec(store, bot, session):
@@ -365,7 +363,8 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         inbox.outcome(run)
     if held:  # stuck on purpose: no turn, no connector, no successor
         return {'run': run, 'held': True}
-    handle, acquired = _lease(backend, session, who['principal'])
+    lease = _lease(backend, session, who['principal'])
+    handle = (lease['lease_id'], lease['generation'])
     text = (f"Task: {task['title']}\nTask-ID: {task['id']}\nRun-ID: {run_id}\n"
             f"Task-Revision: {task['revision']}\n请完成这件活并交回。\n")
     ref = save_text(backend, text, who['principal'])
@@ -373,14 +372,15 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                'kind': 'dispatch', 'body_ref': ref}
     actor = (Actor.from_bot(store, who['bot_id'], who['session_id']) if who['bot_id']
              else Actor(who['principal'], 'owner'))
-    receipt = Channel(store).deliver(message, actor=actor, session_id=session['id'])
     store.create_turn(run_id, session['id'])
+    backend.run_stops.record_input(run_id, run_id, lease)
+    receipt = Channel(store).deliver(message, actor=actor, session_id=session['id'], turn_id=run_id)
     snapshot = _artifact_snapshot(backend, session)
     turn = Turn(backend, set_state(store, session['id'], 'busy'), run_id, handle, receipt['message'],
                 include_tool_results=True, artifact_callback=lambda: _artifact_text(snapshot),
                 handoff_to=task['owner_bot'])
     live(backend)[run_id] = turn
-    return {'run': run, 'turn': turn, 'text': launch_brief + text, 'lease': handle, 'acquired': acquired}
+    return {'run': run, 'turn': turn, 'text': launch_brief + text, 'lease': handle, 'acquired': True}
 
 
 def _activate(backend, pending):
@@ -398,6 +398,7 @@ def _activate(backend, pending):
                     if backend.store.get_run(run_id)['status'] in ('queued', 'running'):
                         settled = backend.store.transition_run(run_id, 'unknown', tokens_in=None, tokens_out=None)
                         backend.inbox.ledger.outcome(settled)
+                    backend.run_stops.settled(run_id, 'unknown')
                     _release(backend, run_id, pending['lease'], pending['acquired'])
             except Exception:
                 _LOG.error('Run %s could not be marked unknown', run_id)
@@ -445,13 +446,13 @@ def _held_run(backend):
 
 
 def _release(backend, run_id, handle, acquired):
-    if not acquired:
+    if not acquired or backend.run_stops.release(run_id):
         return
     run = backend.store.get_run(run_id)
     resource = backend.store.lease_status(run['session_id'])['resource_id']
     try:
         backend.store.release_lease(resource, *handle)
-    except Exception:
+    except StoreError:
         pass
 
 
@@ -468,6 +469,7 @@ def _watch(backend, run_id, handle, acquired):
                                                        tokens_in=tokens_in, tokens_out=tokens_out,
                                                        model=backend.store.reported_run_model(run_id))
                 backend.inbox.ledger.outcome(settled)
+            backend.run_stops.settled(run_id, turn['state'])
             _release(backend, run_id, handle, acquired)
         if backend.probe is not None:
             backend.probe.reached('run_finished')
