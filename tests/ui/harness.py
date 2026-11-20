@@ -464,6 +464,22 @@ class Service:
             raise RuntimeError('隔离额度故障未生效')
         return crew
 
+    def stage_handoff(self, run):
+        # The window reads a real, settled handoff; never invent a content ref.
+        if run.get('status') != 'done':
+            raise RuntimeError('执行尚未完成，不能准备交回')
+        messages = self.get(f"/v1/sessions/{run['session_id']}/messages?after=0&limit=100")['items']
+        refs = [row['message']['body_ref'] for row in messages
+                if row.get('turn_id') == run['id'] and row['message']['kind'] == 'handoff']
+        if len(refs) != 1:
+            raise RuntimeError('执行没有唯一的真实交回')
+        ref = refs[0]
+        content = self.get('/v1/content/' + ref['sha256'])
+        if content['body_ref'] != ref or hashlib.sha256(content['text'].encode()).hexdigest() != ref['sha256']:
+            raise RuntimeError('交回内容引用无法核验')
+        (self.root / 'handoff.json').write_text(json.dumps(ref))
+        return ref
+
     def app_env(self):
         env = clean_env()
         env.update(ANPAI_TEST_MODE='1', ANPAI_PACKAGE_TEST_MODE='1', ANPAI_DATA_DIR=str(self.data),

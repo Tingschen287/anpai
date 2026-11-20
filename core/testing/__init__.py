@@ -132,9 +132,19 @@ def load(path):
     fake = config.get('fake', {}) if isinstance(config, dict) else None
     fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3', 'm3_triage', 'ms'}
     if (not isinstance(fake, dict) or set(config) - fields
-            or set(fake) - {'scripts', 'default', 'turn_timeout', 'cancel_timeout'}):
+            or set(fake) - {'scripts', 'default', 'turn_timeout', 'cancel_timeout', 'supervisor_capabilities'}):
         raise ValueError('test config: unknown field')
     scripts, faults = fake.get('scripts', []), config.get('faults', [])
+    # This test-only override can narrow, never enlarge, the fake's declared profile.
+    profile = fake.get('supervisor_capabilities')
+    if 'supervisor_capabilities' in fake:
+        from .fake_event import FakeCode
+        if (not isinstance(profile, list) or not profile
+                or any(not isinstance(item, str) for item in profile)
+                or len(set(profile)) != len(profile)
+                or not set(profile) <= FakeCode.supervisor_capabilities):
+            raise ValueError('invalid fake supervisor capability profile')
+        profile = frozenset(profile)
     numbers = [config.get('recovery_interval', .5), fake.get('turn_timeout', 300), fake.get('cancel_timeout', 10)]
     quota, hold = config.get('quota_exhausted', []), config.get('hold_run', None)
     if (not isinstance(scripts, list) or not all(isinstance(s, dict) and 'match' in s for s in scripts)
@@ -164,7 +174,7 @@ def load(path):
             'quota_exhausted': quota, 'hold_run': hold,
             'usage_sample': None if usage is None else usage_spec(usage),
             'm3': None if m3 is None else parse_config(m3), 'm3_triage': triage,
-            'ms_fake_external_only': ms is not None}
+            'ms_fake_external_only': ms is not None, 'fake_supervisor_capabilities': profile}
 
 
 class Probe:
@@ -262,6 +272,8 @@ class TestMode:
                           allowed_tools=('Bash(anpai:*)',), turn_timeout=self.config['turn_timeout'],
                           cancel_timeout=self.config['cancel_timeout'])
         fake.version = 'test-fake'
+        if self.config['fake_supervisor_capabilities'] is not None:
+            fake.supervisor_capabilities = self.config['fake_supervisor_capabilities']
         connectors = {'fake': fake}
         if (self.state / 'none-connectors.enabled').exists():
             from .wake_fix import none_connectors

@@ -866,7 +866,37 @@ class PreflightTests(unittest.TestCase):
             config.write_text(json.dumps(fixture.configuration(), ensure_ascii=False))
             parsed = core.testing.load(config)
         self.assertEqual(len(parsed['scripts']), 7)
+        self.assertEqual(parsed['fake_supervisor_capabilities'], frozenset(fixture.SUPERVISOR_CAPABILITIES))
         self.assertEqual(fixture.supervisor()['executors'][0]['cli'], 'fake')
+
+    def test_fake_supervisor_profile_rejects_invalid_capabilities(self):
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            path = Path(tmp) / 'config.json'
+            for invalid in ([], ['shell'], ['task', 'task'], ['task', 1], None):
+                with self.subTest(invalid=invalid):
+                    config = fixture.configuration()
+                    config['fake']['supervisor_capabilities'] = invalid
+                    path.write_text(json.dumps(config))
+                    with self.assertRaises(ValueError):
+                        core.testing.load(path)
+
+    def test_handoff_fixture_requires_a_real_verified_reference(self):
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            service = object.__new__(harness.Service)
+            service.root = Path(tmp)
+            run = {'id': 'run', 'session_id': 'session', 'status': 'done'}
+            service.get = Mock(return_value={'items': []})
+            with self.assertRaisesRegex(RuntimeError, '执行尚未完成'):
+                service.stage_handoff({**run, 'status': 'running'})
+            service.get.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, '唯一的真实交回'):
+                service.stage_handoff(run)
+            ref = {'path': 'content/00/' + '0' * 64 + '.txt', 'sha256': '0' * 64}
+            service.get = Mock(side_effect=[{'items': [{'turn_id': 'run', 'message': {
+                'kind': 'handoff', 'body_ref': ref}}]}, {'body_ref': ref, 'text': 'different content'}])
+            with self.assertRaisesRegex(RuntimeError, '无法核验'):
+                service.stage_handoff(run)
+            self.assertFalse((service.root / 'handoff.json').exists())
 
     def test_first_supervisor_message_selects_the_dispatch_fixture(self):
         config = fixture.configuration('/private/tmp/ui-fixture')
@@ -1151,6 +1181,10 @@ class M2WorkNavigationTests(unittest.TestCase):
                 def seed_crew(self, bot):
                     return crew
 
+                def stage_handoff(self, run):
+                    self_outer.assertEqual(run['id'], runs[True]['id'])
+                    return refs[True]
+
                 def get(self, path):
                     if path == '/v1/tasks':
                         return {'items': list(tasks.values())}
@@ -1262,6 +1296,21 @@ class M2WorkNavigationTests(unittest.TestCase):
 
 
 class E1Tests(unittest.TestCase):
+    def test_fake_supervisor_profile_can_narrow_the_capabilities(self):
+        with tempfile.TemporaryDirectory(prefix='aui-profile-', dir='/private/tmp') as tmp:
+            service = harness.Service(tmp, '/unused/Anpai.app')
+            self.addCleanup(service.close)
+            config = json.loads(service.config.read_text())
+            config['fake']['supervisor_capabilities'] = ['conversation', 'task']
+            service.config.write_text(json.dumps(config))
+            with patch.object(service, 'signing', return_value=[]):
+                service.start()
+                self.assertEqual(service.get('/v1/connectors/fake/supervisor-capability'),
+                                 {'effective': True, 'capabilities': ['conversation', 'task']})
+                bot = service.seed()
+                code, _ = service.request('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'ui'})
+                self.assertEqual(code, 201)
+
     def test_real_isolated_service_uses_fake_and_survives_restart(self):
         with tempfile.TemporaryDirectory(prefix='aui-', dir='/private/tmp') as tmp:
             service = harness.Service(tmp, '/unused/Anpai.app')
@@ -1357,11 +1406,18 @@ class E1Tests(unittest.TestCase):
                         wait_for_turn = lambda: service.get(f'/v1/sessions/{sid}/turns/{turn}')['state'] == 'succeeded'
                         run.wait_for(wait_for_turn, 'fake 主管或验收者工具返回', 15)
 
+                    capability = service.get('/v1/connectors/fake/supervisor-capability')
+                    self.assertEqual(capability, {'effective': True,
+                                                  'capabilities': sorted(fixture.SUPERVISOR_CAPABILITIES)})
                     first = open_session(lead)
                     send(first, 'UI派活')
                     tasks = service.get('/v1/tasks')['items']
                     self.assertEqual([t['title'] for t in tasks], list(TITLES.values()))
                     changed, checked = tasks
+                    send(first, 'UI主管门禁探测')
+                    self.assertEqual(json.loads((service.root / 'supervisor-gate.json').read_text()),
+                                     {'first_read': 200, 'second_read': 403, 'forbidden': 403,
+                                      'missing_session_header': 401})
 
                     def runs(task):
                         return service.get(f"/v1/tasks/{task['id']}/runs")['items']
@@ -1371,11 +1427,14 @@ class E1Tests(unittest.TestCase):
                     (service.root / 'release').touch()
                     run.wait_for(lambda: all(runs(t)[-1]['status'] == 'done' for t in tasks), '两次 fake 交回', 15)
                     self.assertIn(HANDOFFS[True], (service.workspace / 'change' / ARTIFACT).read_text())
+                    handoff = service.stage_handoff(runs(changed)[-1])
                     send(first, 'UI整理交回')
                     tool_log = service.root / 'fake-tools.log'
                     changed, checked = [service.get(f"/v1/tasks/{t['id']}") for t in tasks]
                     self.assertEqual([t['state'] for t in (changed, checked)], ['waiting', 'waiting'],
                                      tool_log.read_text() if tool_log.exists() else '')
+                    self.assertEqual(changed['evidence'], [handoff])
+                    self.assertIn(HANDOFFS[True], service.get('/v1/content/' + handoff['sha256'])['text'])
 
                     def reviews(task):
                         return service.get(f"/v1/tasks/{task['id']}/reviews")['items']
