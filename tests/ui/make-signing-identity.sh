@@ -5,7 +5,7 @@ set -euo pipefail
 umask 077
 
 identity='Anpai UI Test Signing (local)'
-login_keychain="$(/usr/bin/security login-keychain -d user)"
+login_keychain="$(/usr/bin/security login-keychain)"
 login_keychain="${login_keychain#"${login_keychain%%[![:space:]]*}"}"
 login_keychain="${login_keychain#\"}"
 login_keychain="${login_keychain%\"}"
