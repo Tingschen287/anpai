@@ -46,7 +46,7 @@ ANPAI_LIANG_PATH=/path/to/liang-pin ~/.local/bin/python3.12 tests/ui/run.py --mi
 
 打断前，脚本用服务记录核对本轮会话和活动回合，并要求当前窗口的打断按钮提供 `conversation-stop-<session id>-<turn id>`。标识不匹配时，打断和需要确认活动回合的重启步骤会停止。
 
-绑定失败时，查看结果中 setup 行「启动诊断」里的阶段码。
+绑定时用内核记录的进程启动时间核对同一 PID 是否仍指向本轮进程。进程启动时间读不到时拒绝绑定，阶段码为 `PROCESS_START_TIME_UNAVAILABLE`。启动时间变化时拒绝绑定，阶段码为 `PROCESS_START_TIME_MISMATCH`。绑定失败时，查看结果中 setup 行「启动诊断」里的阶段码。
 
 ## 无界面检查
 

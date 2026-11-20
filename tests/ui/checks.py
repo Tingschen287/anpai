@@ -126,6 +126,14 @@ class AXBoundaryTests(unittest.TestCase):
     def test_confirmation_reselects_only_marked_new_modals(self):
         self.check_swift('confirmation')
 
+    def test_kernel_start_time_binds_without_launch_date(self):
+        with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
+            self.check_swift('binding-without-launch-date', tmp)
+
+    def test_missing_kernel_start_time_rejects_binding(self):
+        with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
+            self.check_swift('binding-without-kernel-time', tmp)
+
     def test_bundle_path_and_exited_binding_fail_closed(self):
         with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
             self.check_swift('binding', tmp)
@@ -277,6 +285,12 @@ class PreflightTests(unittest.TestCase):
                     'app_log': {'labels': ['CRASH', 'SERVICE_ERROR', 'SERVICE_READY', 'SIGNING_OR_LAUNCH_FAILURE'],
                                 'unknown_lines': 1},
                 })
+
+    def test_bind_evidence_keeps_kernel_start_time_stages(self):
+        for stage in ('PROCESS_START_TIME_UNAVAILABLE', 'PROCESS_START_TIME_MISMATCH'):
+            with self.subTest(stage=stage):
+                self.assertEqual(evidence.safe_bind({'stage': stage, 'facts': {'multiple_enumerated': False}}),
+                                 {'stage': stage, 'facts': {'multiple_enumerated': False}})
 
     def test_bind_evidence_drops_unknown_stages(self):
         self.assertEqual(evidence.safe_bind({'stage': 'SECRET'}), {'stage': 'UNKNOWN_BIND_STAGE', 'facts': {}})
