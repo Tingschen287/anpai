@@ -56,16 +56,16 @@ class MSFixtureTests(SafeCLI, Base):
     def ms(self, cmd, **fields):
         return self.service.control(op='ms', cmd=cmd, **fields)
 
-    def denied(self, cmd, **fields):
-        result = call(self.service.state / 'control.sock', {'op': 'ms', 'cmd': cmd, **fields})
-        self.assertFalse(result['ok'], result)
-        self.assertIn('未实现入口', result['error'])
-        return result
-
-    def test_missing_product_entries_never_fake_success(self):
+    def test_lease_fixture_does_not_find_a_missing_run(self):
         self.assertEqual(self.ms('fault', action='status')['hits'], {})
         self.assertIsNone(self.ms('lease_provenance', run_id='no-such-run')['item'])
-        self.denied('proof', use='issue_run_resolution')
+
+    def test_resolution_fixture_does_not_sign_a_missing_run(self):
+        result = call(self.service.state / 'control.sock', {
+            'op': 'ms', 'cmd': 'proof', 'use': 'issue_run_resolution',
+            'run_id': 'missing-run', 'view_id': '0' * 64, 'choice': 'keep_unknown', 'note': 'synthetic',
+        })
+        self.assertEqual(result, {'ok': False, 'error': 'ProofError: FORBIDDEN'})
 
     def ask(self, session, lease, marker):
         turn = self.send(session, lease, 'MS_HOLD')

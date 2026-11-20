@@ -32,6 +32,13 @@ INBOX_PATHS = {
 
 
 _IDEMPOTENCY = {'name': 'Idempotency-Key', 'in': 'header', 'required': True, 'schema': {'minLength': 1}}
+RUN_RESOLUTION_PATHS = {
+    '/v1/runs/{id}/resolution': {
+        'get': {'operationId': 'get_run_resolution'},
+        'post': {'operationId': 'post_run_resolution', 'parameters': [_IDEMPOTENCY],
+                 'requestBody': {'required': True}},
+    },
+}
 SUPERVISOR_PATHS = {
     '/v1/supervisor/tools': {'post': {'operationId': 'post_supervisor_tool',
                                     'requestBody': {'required': True}}},
@@ -99,7 +106,8 @@ class LocalService:
         self._routes = []
         paths = self.api['paths']
         if Path(spec_path) == SPEC:
-            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS, **SCORECARD_PATHS}
+            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS,
+                     **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS}
         for path, methods in paths.items():
             fields = re.findall(r'\{([^{}]+)\}', path)
             pattern = re.escape(path)
@@ -370,7 +378,8 @@ class Handler(BaseHTTPRequestHandler):
                 if op == 'get_status':
                     return self.respond(200, {'service': 'anpai', 'contract_version': '1.0.0-draft.1',
                                               'connectors': [], 'plugins': [], 'tripped': False})
-                if op in ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume', 'post_run_interrupt'):
+                if op in ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume',
+                          'post_run_interrupt', 'get_run_resolution', 'post_run_resolution'):
                     raise APIError(403, 'HUMAN_PROOF_REQUIRED')
                 raise APIError(501, 'NOT_IMPLEMENTED')
             status, result = svc.backend.handle(op, params, query, body, self.headers)

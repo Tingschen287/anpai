@@ -170,6 +170,11 @@ class HumanProofBridge:
                         'type', 'request_id', 'bot_id', 'recovery_id', 'service_generation'}:
                     response = self.authority.issue_inbox_resume(peer, request['request_id'], request['bot_id'],
                                                                  request['recovery_id'], request['service_generation'])
+                elif kind == 'issue_run_resolution' and set(request) == {
+                        'type', 'request_id', 'run_id', 'view_id', 'choice', 'note'}:
+                    response = self.authority.issue_run_resolution(
+                        peer, request['request_id'], request['run_id'], request['view_id'],
+                        request['choice'], request['note'])
                 else:
                     raise ProofError('INVALID_REQUEST')
             except ProofError as exc:

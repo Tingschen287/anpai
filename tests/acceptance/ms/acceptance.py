@@ -1115,6 +1115,9 @@ class Scenarios:
         fault = self.ms("run_fault", mode="startup_identity_unavailable")
         require(fault.get("armed") is True, "未武装缺进程身份故障")
         task, run, supervisor, _ = self.dispatch_flow("MS_RUN_HOLD 待裁定")
+        worker = self.current_session(run["session_id"])
+        self.wait(lambda: self.audit_rows("start", worker["cli_session_id"]), "缺证据的假 CLI 实际启动")
+        self.inject(worker["id"], [{"exit": 0}])
         require(self.wait_run(run)["status"] == "unknown" and self.ms("run_fault", action="hits")["run_ids"] == [run["id"]],
                 "没有从真实派工进入待裁定 unknown")
         route = f'/v1/runs/{run["id"]}/resolution'
@@ -1132,9 +1135,14 @@ class Scenarios:
         self.http("POST", route, bot_request, (401, 403), headers)
         invalid = {"view_id": view["view_id"], "choice": "failed", "note": "合成", "confirm": True, "proof": "0" * 64}
         self.http("POST", route, invalid, (401, 403))
-        keep = self.resolve(run, view, "keep_unknown")
+        keep_key = nonce()
+        keep = self.http("POST", route, bot_request, key=keep_key)
         require(keep["applied_status"] == "unknown", "保留 unknown 后状态变化")
         current = self.resolution_record(run, view, keep, "keep_unknown")
+        require(current["view_id"] != view["view_id"], "一次裁定后仍沿用原视图")
+        require(self.http("POST", route, bot_request, key=keep_key) == keep, "同键重试没有返回原回执")
+        self.http("POST", route, {**bot_request, "note": note + " 改动"}, 409, key=keep_key)
+        self.http("POST", route, bot_request, 409)
         result = self.resolve(run, current, "failed")
         require(result["applied_status"] == "unknown", "缺停稳证据却释放了 Run")
         self.resolution_record(run, current, result, "failed")
@@ -1155,23 +1163,56 @@ class Scenarios:
     def settle_unknown_with_evidence(self, choice):
         task, run, _, _ = self.dispatch_flow("MS_RUN_HOLD 异常退出有停稳证据")
         worker = self.current_session(run["session_id"])
-        self.wait(lambda: self.audit_rows("start", worker["cli_session_id"]), "有身份的假 CLI 实际启动")
+        native = worker["cli_session_id"]
+        started = self.wait(lambda: self.audit_rows("start", native), "有身份的假 CLI 实际启动")[0]
         steps = self.work_steps(self.tag)[:1] if choice == "done" else []
-        self.inject(worker["id"], [*steps, text_step("退出但无最终回执"), {"exit": 0}])
+        child = {"run": [sys.executable, "-I", "-B", "-c", "import time; time.sleep(1.5)"]}
+        self.inject(worker["id"], [child, *steps, text_step("退出但无最终回执"), {"exit": 0}])
         require(self.wait_run(run)["status"] == "unknown", "缺结果回执场景没有进入 unknown")
+        self.wait(lambda: not self.alive(started["pid"]), "无最终回执的真实进程退出")
         route = f'/v1/runs/{run["id"]}/resolution'
         view = self.wait(lambda: (v if (v := self.http("GET", route))["stop_status"] == "verified" else None),
                          "取得真实停稳证据")
         require(view["evidence_refs"], "停稳已验证却无证据引用")
+        require(view["session"]["id"] == worker["id"] and view["turn"]["id"] == run["id"]
+                and view["workdir"] == "m2/b" and view["task_revision"] == run["task_revision"]
+                and view["handoff_mid"] and view["errors"], "缺旧会话、轮次、目录、修订、交回或错误")
+        main = view["processes"]["main"]
+        require(main["pid"] == started["pid"] and main["pgid"] == started["pid"]
+                and main["session"] == started["pid"] and main["started"]
+                and view["processes"]["observed_at"] and view["processes"]["source"]
+                and any(child["pid"] != main["pid"] and child["ppid"] == main["pid"]
+                        and child["started"] for child in view["processes"]["descendants"]),
+                "停稳证据缺主进程或真实后代采集信息")
         if choice == "done":
             output = self.file_result("m2/b", 1)
-            require(any(ref["sha256"] == hashlib.sha256(output.read_bytes()).hexdigest()
+            original = output.read_bytes()
+            require(any(ref["sha256"] == hashlib.sha256(original).hexdigest()
                         for ref in view.get("artifacts", [])), "完成裁定没得到真实产物证据")
+            note = "合成人工裁定 " + self.tag
+            body = {"view_id": view["view_id"], "choice": choice, "note": note, "confirm": True}
+            proof = self.proof("issue_run_resolution", run_id=run["id"], view_id=view["view_id"],
+                               choice=choice, note=note)
+            output.write_bytes(b"changed after human inspected the evidence")
+            self.http("POST", route, {**body, "proof": proof}, 409)
+            require(self.wait_run(run)["status"] == "unknown", "旧视图释放了产物已变化的 Run")
+            output.write_bytes(original)
+            view = self.http("GET", route)
+        else:
+            result = self.resolve(run, view, "done")
+            require(result["applied_status"] == "unknown", "仅停稳和部分输出就确认了完成")
+            view = self.http("GET", route)
         accepted = self.resolve(run, view, choice)
         require(accepted["applied_status"] == choice and self.wait_run(run)["status"] == choice
                 and len(self.runs(task)) == 1, "人工结清实际有证据的旧 Run 失败或重派")
-        self.resolution_record(run, view, accepted, choice)
+        current = self.resolution_record(run, view, accepted, choice)
+        require(current["turn"]["state"] == "unknown"
+                and self.sql("SELECT turn_id FROM turn_unknown_resolutions WHERE turn_id=?", (run["id"],)) == [],
+                "按 Run 裁定伪造了旧轮续接或结局")
         self.finish_task(task, expected=(409, 422))
+        self.control("restart_service")
+        require(self.http("GET", route)["resolution"] == current["resolution"]
+                and self.wait_run(run)["status"] == choice, "重启丢失裁定或原 Run 结局")
 
     def score(self, run_id):
         return self.http("GET", f"/v1/runs/{run_id}/scorecard")
