@@ -4,10 +4,12 @@ import http.client
 import json
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 from core.api import APIError, LocalService
 from core.backend import Backend, ledger
+from core.limits import Quota
 from core.plugin_host import Authorization
 from core.store import StoreError
 
@@ -28,7 +30,7 @@ class ThreadLimitsTests(unittest.TestCase):
         self.store.create_bot('bot', 'Bot', {})
         self.ref = self.backend.intake.files.save('synthetic text')
         self.store.put_content(self.ref['sha256'], self.ref['path'], 'local', principals=['local'])
-        self.event = self.store.record_event('e', 'synthetic', 'sender', self.ref, 'e', 'external')
+        self.store.record_event('e', 'synthetic', 'sender', self.ref, 'e', 'external')
 
     def call(self, path, body, key='request', **headers):
         connection = http.client.HTTPConnection(*self.service.address, timeout=4)
@@ -85,6 +87,21 @@ class ThreadLimitsTests(unittest.TestCase):
         self.assertTrue(self.store.list_limits()[0]['tripped'])
 
     def test_owner_reset_blocks_unrecorded_then_is_idempotent_and_durable(self):
+        quota = Quota(self.store, {
+            'bot': {'tokens': 2, 'runs': 2}, 'source': {'wakeups': 2},
+            'thread': {'turns': 2, 'hops': 2}, 'global': {'tokens': 2, 'runs': 2, 'wakeups': 2},
+        })
+        self.backend.quota = quota
+        at = datetime(2026, 11, 11, tzinfo=timezone.utc)
+
+        def admit(event_id):
+            self.store.record_event(event_id, 'synthetic', 'sender', self.ref, event_id, 'external')
+            result = quota.admit_event_route(event_id, 'wake', 'wake', bot='bot', thread=event_id,
+                                             thread_started_at=at, at=at,
+                                             amounts={'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1})
+            self.assertTrue(result['quota']['accepted'])
+
+        admit('before')
         self.trip()
         body = {'scope': 'global', 'key': '*'}
         self.store.set_event_processing('e', {'stage': 'received', 'status': 'failed', 'reason': 'USAGE_UNRECORDED'})
@@ -98,9 +115,10 @@ class ThreadLimitsTests(unittest.TestCase):
         self.assertEqual(audit['principal'], 'local')
         self.assertTrue(audit['before'][0]['tripped'])
         self.assertTrue(audit['reset_at'])
-        self.assertTrue(self.store.limits_reset_after('global', '*', self.event['received_at']))
-        self.assertFalse(self.store.limits_reset_after('global', '*', audit['reset_at']))
-        self.assertFalse(self.store.limits_reset_after('source', 'other', self.event['received_at']))
+        admit('after')
+        self.assertTrue(self.store.limits_reset_after_admission('before', {('global', '*')}))
+        self.assertFalse(self.store.limits_reset_after_admission('after', {('global', '*')}))
+        self.assertFalse(self.store.limits_reset_after_admission('before', {('source', 'synthetic')}))
         with ledger(self.root) as reopened:
             self.assertFalse(reopened.list_limits()[0]['tripped'])
             self.assertEqual(json.loads(reopened._conn.execute("SELECT response FROM idempotency WHERE path='/limits/reset'").fetchone()['response']), audit)

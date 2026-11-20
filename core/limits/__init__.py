@@ -188,7 +188,7 @@ class Quota:
         rows = self.store.list_limits()
         if any(b['scope'] == 'global' and b['tripped'] for b in rows):
             return None
-        if any(self.store.limits_reset_after(b['scope'], b['key'], event['received_at']) for b in current):
+        if self.store.limits_reset_after_admission(event['id'], {(b['scope'], b['key']) for b in current}):
             return None  # old reservations were cleared; never start them for free
         existing = {identity(b): b for b in rows}
         for bucket in current:

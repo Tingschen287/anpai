@@ -973,14 +973,22 @@ class Store:
                 self._conn.execute("UPDATE limits SET maximum=? WHERE scope=? AND metric=?",
                                    (maximum, scope, metric))
 
-    def limits_reset_after(self, scope, key, since):
-        """An old queued admission cannot consume a manually reset reservation."""
+    def limits_reset_after_admission(self, event_id, keys):
+        """Compare permanent receipts in the same ledger, including pre-upgrade receipts."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT response FROM idempotency WHERE principal='@anpai-limits' AND method='INTERNAL' "
-                "AND path='/limits/reset' AND json_extract(response,'$.scope')=? "
-                "AND json_extract(response,'$.key')=?", (scope, key)).fetchall()
-            return any(_parse_time(json.loads(row["response"])["reset_at"]) > _parse_time(since) for row in rows)
+            # SQLite serializes these writes. A successful replay may add another
+            # receipt, so use the first successful admission's insertion order.
+            admission = self._conn.execute(
+                "SELECT min(rowid) FROM idempotency WHERE principal='@anpai-quota' AND method='INTERNAL' "
+                "AND path=? AND json_extract(response,'$.quota.accepted')=1",
+                ("/quota/route/" + event_id,)).fetchone()[0]
+            if admission is None:
+                return True
+            resets = self._conn.execute(
+                "SELECT json_extract(response,'$.scope'),json_extract(response,'$.key') FROM idempotency "
+                "WHERE principal='@anpai-limits' AND method='INTERNAL' AND path='/limits/reset' AND rowid>?",
+                (admission,))
+            return any(tuple(reset) in keys for reset in resets)
 
     def reset_limits(self, scope, key, maximums, principal):
         """Owner authorization belongs to the caller; reset and audit commit together."""

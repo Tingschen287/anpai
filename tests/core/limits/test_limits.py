@@ -9,6 +9,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from core.limits import Quota, load_config
 from core.store import Store, StoreError
@@ -139,6 +140,36 @@ class QuotaTests(unittest.TestCase):
             at=datetime(2026, 3, 9, 4, 1, tzinfo=timezone.utc))
         self.assertEqual(next(r['window_start'] for r in tomorrow if r['scope'] == 'bot'), '2026-03-09T04:00:00Z')
         self.assertEqual(next(r['window_start'] for r in tomorrow if r['scope'] == 'thread'), '2026-03-07T06:59:00Z')
+
+    def test_known_reset_after_rollback_invalidates_old_reservation(self):
+        received = datetime(2026, 3, 8, 12, 1, tzinfo=timezone.utc)
+        self.now = received
+        for name, at in (('thread-seed', NOW), ('pending', received), ('trip', received)):
+            self.store.record_event(name, 'synthetic', 'sender', self.ref, name, 'external',
+                                    received_at=at.isoformat(), thread_id='source-thread')
+        thread, started = self.store.event_thread('pending')
+        started = datetime.fromisoformat(started.replace('Z', '+00:00'))
+        limits = {scope: dict(values) for scope, values in LIMITS.items()}
+        limits['source']['wakeups'] = 1
+        quota = self.quota(limits=limits)
+
+        def admit(name, charge_id='wake'):
+            return quota.admit_event_route(name, charge_id, 'wake', bot='bot', thread=thread,
+                                           thread_started_at=started, amounts=USAGE)
+
+        reservation = admit('pending')
+        self.assertTrue(reservation['quota']['accepted'])
+        self.assertFalse(admit('trip')['quota']['accepted'])
+        self.now = received - timedelta(minutes=1)
+        with patch('core.store.sqlite._now', return_value=self.now.isoformat()):
+            self.store.reset_limits('source', 'synthetic', {'wakeups': 1}, 'owner')
+        self.store.close()
+        self.store = Store(self.db)
+        quota = self.quota(limits=limits)
+        # A replay under a new charge key does not create a new reservation.
+        self.assertTrue(admit('pending', 'replay')['quota']['accepted'])
+        event = self.store.get_event('pending')
+        self.assertIsNone(quota.queued_snapshot(event, 'bot', reservation))
 
     def test_global_trip_remains_visible_across_midnight_restart_and_human_work(self):
         limits = {s: dict(v) for s, v in LIMITS.items()}
