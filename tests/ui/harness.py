@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import select
 import signal
@@ -26,6 +27,8 @@ from fixture import CREW, configuration, crew_bot, supervisor
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 HELPER = HERE / 'bin' / 'AnpaiAX'
+SIGNING_IDENTITY = 'Anpai UI Test Signing (local)'
+SIGNING_IDENTIFIER = 'app.anpai.ui.ax'
 COOLDOWN = 600
 
 
@@ -48,21 +51,40 @@ def compile_helper(output, *, checks=False):
                     *flags, '-', '-o', str(output)], input=source, encoding='utf-8', check=True, timeout=90)
 
 
+def signing_identity_fingerprint():
+    message = '找不到可用的本机 UI 测试签名身份，请先运行 tests/ui/make-signing-identity.sh。'
+    try:
+        result = subprocess.run(['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'],
+                                check=True, capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        raise RuntimeError(message) from None
+    pattern = re.compile(r'^\s*\d+\)\s+([0-9A-Fa-f]{40})\s+"' +
+                         re.escape(SIGNING_IDENTITY) + r'"\s*$')
+    matches = [match.group(1).upper() for line in result.stdout.splitlines()
+               if (match := pattern.fullmatch(line))]
+    if not matches:
+        raise RuntimeError(message)
+    if len(matches) != 1:
+        raise RuntimeError('存在多个同名 UI 测试签名身份，请只保留一个。')
+    return matches[0]
+
+
 def prepare_helper():
+    fingerprint = signing_identity_fingerprint()
     source = HERE / 'AXDriver.swift'
     digest = hashlib.sha256(source.read_bytes() + AX_FIELDS.read_bytes()).hexdigest()
+    stamp_contents = f'{digest}\n{SIGNING_IDENTITY}\n{SIGNING_IDENTIFIER}\n{fingerprint}\n'
     HELPER.parent.mkdir(parents=True, exist_ok=True)
     stamp = HELPER.with_suffix('.sha256')
-    if HELPER.is_file() and stamp.is_file() and stamp.read_text().strip() == digest:
+    if HELPER.is_file() and stamp.is_file() and stamp.read_text() == stamp_contents:
         return HELPER
-    if HELPER.exists() or stamp.exists():
-        raise RuntimeError('辅助工具源码已变。请删除 tests/ui/bin 后重新准备，并重新检查授权。')
     tmp = HELPER.with_name('.AnpaiAX-building')
     try:
         compile_helper(tmp)
-        subprocess.run(['/usr/bin/codesign', '--force', '--sign', '-', str(tmp)], check=True)
+        subprocess.run(['/usr/bin/codesign', '--force', '--sign', SIGNING_IDENTITY,
+                        '--identifier', SIGNING_IDENTIFIER, str(tmp)], check=True)
         os.replace(tmp, HELPER)
-        stamp.write_text(digest + '\n')
+        stamp.write_text(stamp_contents)
     finally:
         tmp.unlink(missing_ok=True)
     return HELPER

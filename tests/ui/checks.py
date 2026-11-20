@@ -25,6 +25,227 @@ import runtime
 from fake_work import ARTIFACT, HANDOFFS, NOTES, TITLES
 
 
+class HelperSigningTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-helper-signing-', dir='/private/tmp')
+        self.addCleanup(tmp.cleanup)
+        self.helper = Path(tmp.name) / 'AnpaiAX'
+        self.stamp = self.helper.with_suffix('.sha256')
+        self.fingerprint = 'A' * 40
+        self.identity_output = self.identity_line(self.fingerprint, harness.SIGNING_IDENTITY)
+        self.commands = []
+
+    @staticmethod
+    def identity_line(fingerprint, name):
+        return f'  1) {fingerprint} "{name}"\n     1 valid identities found\n'
+
+    def fake_run(self, command, **kwargs):
+        self.commands.append(command)
+        if command[0] == '/usr/bin/security':
+            return subprocess.CompletedProcess(command, 0, self.identity_output, '')
+        if command[0] == '/usr/bin/codesign':
+            return subprocess.CompletedProcess(command, 0)
+        raise AssertionError(command)
+
+    def compile_fixture(self, path):
+        path.write_bytes(b'fixture helper')
+
+    def test_fixed_identity_identifier_and_stable_cache(self):
+        with patch.object(harness, 'HELPER', self.helper), \
+             patch.object(harness, 'compile_helper', side_effect=self.compile_fixture) as compile_mock, \
+             patch.object(harness.subprocess, 'run', side_effect=self.fake_run):
+            self.assertEqual(harness.prepare_helper(), self.helper)
+            self.assertEqual(harness.prepare_helper(), self.helper)
+        compile_mock.assert_called_once()
+        self.assertEqual(self.commands, [
+            ['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'],
+            ['/usr/bin/codesign', '--force', '--sign', harness.SIGNING_IDENTITY,
+             '--identifier', harness.SIGNING_IDENTIFIER, str(self.helper.with_name('.AnpaiAX-building'))],
+            ['/usr/bin/security', 'find-identity', '-v', '-p', 'codesigning'],
+        ])
+        self.assertEqual(self.stamp.read_text().splitlines()[1:],
+                         [harness.SIGNING_IDENTITY, harness.SIGNING_IDENTIFIER, self.fingerprint])
+
+    def test_old_stamp_and_changed_identity_or_certificate_trigger_rebuild(self):
+        self.helper.write_bytes(b'old temporary signature')
+        self.stamp.write_text('old digest\n')
+        with patch.object(harness, 'HELPER', self.helper), \
+             patch.object(harness, 'compile_helper', side_effect=self.compile_fixture) as compile_mock, \
+             patch.object(harness.subprocess, 'run', side_effect=self.fake_run):
+            harness.prepare_helper()
+            self.fingerprint = 'B' * 40
+            self.identity_output = self.identity_line(self.fingerprint, harness.SIGNING_IDENTITY)
+            harness.prepare_helper()
+            with patch.object(harness, 'SIGNING_IDENTITY', 'Another UI test identity'):
+                self.identity_output = self.identity_line(self.fingerprint, harness.SIGNING_IDENTITY)
+                harness.prepare_helper()
+                self.assertEqual(self.stamp.read_text().splitlines()[1], harness.SIGNING_IDENTITY)
+        self.assertEqual(compile_mock.call_count, 3)
+        self.assertEqual(len([command for command in self.commands if command[0] == '/usr/bin/codesign']), 3)
+
+    def test_source_and_redaction_changes_trigger_rebuild(self):
+        source_dir = self.helper.parent / 'source'
+        source_dir.mkdir()
+        source, fields = source_dir / 'AXDriver.swift', source_dir / 'fields.json'
+        source.write_text('source one')
+        fields.write_text('fields one')
+        with patch.object(harness, 'HELPER', self.helper), patch.object(harness, 'HERE', source_dir), \
+             patch.object(harness, 'AX_FIELDS', fields), \
+             patch.object(harness, 'compile_helper', side_effect=self.compile_fixture) as compile_mock, \
+             patch.object(harness.subprocess, 'run', side_effect=self.fake_run):
+            harness.prepare_helper()
+            source.write_text('source two')
+            harness.prepare_helper()
+            fields.write_text('fields two')
+            harness.prepare_helper()
+        self.assertEqual(compile_mock.call_count, 3)
+
+    def test_missing_or_untrusted_identity_refuses_without_fallback(self):
+        self.helper.write_bytes(b'existing helper')
+        self.stamp.write_text('existing stamp\n')
+        for output in ('     0 valid identities found\n',
+                       self.identity_line(self.fingerprint, harness.SIGNING_IDENTITY + ' suffix'),
+                       self.identity_line(self.fingerprint, harness.SIGNING_IDENTITY).replace('"\n',
+                                                                                             '" (untrusted)\n')):
+            with self.subTest(output=output):
+                self.identity_output = output
+                self.commands.clear()
+                with patch.object(harness, 'HELPER', self.helper), \
+                     patch.object(harness, 'compile_helper') as compile_mock, \
+                     patch.object(harness.subprocess, 'run', side_effect=self.fake_run):
+                    with self.assertRaisesRegex(RuntimeError, 'tests/ui/make-signing-identity.sh'):
+                        harness.prepare_helper()
+                compile_mock.assert_not_called()
+                self.assertEqual([cmd[0] for cmd in self.commands], ['/usr/bin/security'])
+                self.assertEqual(self.helper.read_bytes(), b'existing helper')
+                self.assertEqual(self.stamp.read_text(), 'existing stamp\n')
+
+    def test_ambiguous_or_failed_identity_query_refuses(self):
+        self.identity_output += self.identity_line('B' * 40, harness.SIGNING_IDENTITY)
+        with patch.object(harness, 'HELPER', self.helper), \
+             patch.object(harness, 'compile_helper') as compile_mock, \
+             patch.object(harness.subprocess, 'run', side_effect=self.fake_run):
+            with self.assertRaisesRegex(RuntimeError, '多个同名'):
+                harness.prepare_helper()
+            compile_mock.assert_not_called()
+        with patch.object(harness, 'HELPER', self.helper), \
+             patch.object(harness, 'compile_helper') as compile_mock, \
+             patch.object(harness.subprocess, 'run', side_effect=subprocess.CalledProcessError(1, 'security')):
+            with self.assertRaisesRegex(RuntimeError, 'tests/ui/make-signing-identity.sh'):
+                harness.prepare_helper()
+            compile_mock.assert_not_called()
+
+    def test_signing_failure_preserves_previous_helper_and_cleans_temporary_binary(self):
+        self.helper.write_bytes(b'previous helper')
+        self.stamp.write_text('previous stamp\n')
+
+        def signing_failure(command, **kwargs):
+            if command[0] == '/usr/bin/codesign':
+                raise subprocess.CalledProcessError(1, command)
+            return self.fake_run(command, **kwargs)
+
+        with patch.object(harness, 'HELPER', self.helper), \
+             patch.object(harness, 'compile_helper', side_effect=self.compile_fixture), \
+             patch.object(harness.subprocess, 'run', side_effect=signing_failure):
+            with self.assertRaises(subprocess.CalledProcessError):
+                harness.prepare_helper()
+        self.assertEqual(self.helper.read_bytes(), b'previous helper')
+        self.assertEqual(self.stamp.read_text(), 'previous stamp\n')
+        self.assertFalse(self.helper.with_name('.AnpaiAX-building').exists())
+
+
+class IdentityScriptTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix='anpai-identity-script-', dir='/private/tmp')
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.temp_dir = self.root / 'temp'
+        self.temp_dir.mkdir()
+        self.log = self.root / 'calls'
+        tool_source = '''import os
+from pathlib import Path
+import sys
+
+name = Path(sys.argv[0]).name
+args = sys.argv[1:]
+command = args[0]
+with Path(os.environ['FAKE_LOG']).open('a') as log:
+    log.write(name + ':' + command + '\\n')
+if name == 'security':
+    if command == 'login-keychain':
+        print('    "fake login.keychain-db"')
+    elif command == 'find-identity':
+        assert args[1:] == ['-p', 'codesigning', 'fake login.keychain-db']
+        if os.environ.get('FAKE_EXISTING'):
+            print('1) ' + 'A' * 40 + ' "Anpai UI Test Signing (local)"')
+        else:
+            print('0 identities found')
+    elif command == 'import':
+        assert args[args.index('-k') + 1] == 'fake login.keychain-db'
+        assert args[args.index('-T') + 1] == '/usr/bin/codesign'
+        assert len(args[args.index('-P') + 1]) == 64
+        assert Path(args[1]).is_file()
+    elif command == 'add-trusted-cert':
+        assert args[args.index('-p') + 1] == 'codeSign'
+        assert args[args.index('-r') + 1] == 'trustRoot'
+        assert args[args.index('-k') + 1] == 'fake login.keychain-db'
+        assert Path(args[-1]).is_file()
+        if os.environ.get('FAKE_TRUST_FAIL'):
+            sys.exit(1)
+    else:
+        raise AssertionError(args)
+elif name == 'openssl':
+    if command == 'req':
+        assert 'extendedKeyUsage=codeSigning' in args
+        for flag in ('-keyout', '-out'):
+            Path(args[args.index(flag) + 1]).write_text('fixture')
+    elif command == 'rand':
+        print('0' * 64)
+    elif command == 'pkcs12':
+        assert args[args.index('-passout') + 1] == 'env:ANPAI_UI_P12_PASSWORD'
+        assert len(os.environ['ANPAI_UI_P12_PASSWORD']) == 64
+        Path(args[args.index('-out') + 1]).write_text('fixture')
+    else:
+        raise AssertionError(args)
+else:
+    raise AssertionError(name)
+'''
+        for name in ('security', 'openssl'):
+            tool = self.root / name
+            tool.write_text('#!' + sys.executable + '\n' + tool_source)
+            tool.chmod(0o700)
+        script = (harness.HERE / 'make-signing-identity.sh').read_text()
+        script = script.replace('/usr/bin/security', str(self.root / 'security'))
+        script = script.replace('/usr/bin/openssl', str(self.root / 'openssl'))
+        self.script = self.root / 'script.sh'
+        self.script.write_text(script)
+
+    def run_script(self, **extra_env):
+        env = {'PATH': '/usr/bin:/bin', 'FAKE_LOG': str(self.log), 'TMPDIR': str(self.temp_dir), **extra_env}
+        result = subprocess.run(['/bin/bash', str(self.script)], env=env, capture_output=True, text=True)
+        self.assertNotIn('0' * 64, result.stdout + result.stderr)
+        self.assertEqual(list(self.temp_dir.iterdir()), [])
+        return result
+
+    def test_creation_imports_codesign_only_and_trusts_code_signing(self):
+        result = self.run_script()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('系统会要求确认', result.stdout)
+        self.assertEqual(self.log.read_text().splitlines(), [
+            'security:login-keychain', 'security:find-identity', 'openssl:req', 'openssl:rand',
+            'openssl:pkcs12', 'security:import', 'security:add-trusted-cert'])
+
+    def test_existing_identity_does_nothing(self):
+        result = self.run_script(FAKE_EXISTING='1')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.log.read_text().splitlines(), ['security:login-keychain', 'security:find-identity'])
+
+    def test_failed_trust_reports_partial_import_and_cleans_up(self):
+        result = self.run_script(FAKE_TRUST_FAIL='1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('身份已导入，但未完成信任', result.stderr)
+
+
 class GateTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(dir='/private/tmp')
