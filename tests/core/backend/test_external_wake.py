@@ -186,6 +186,76 @@ class ExternalWakeTests(unittest.TestCase):
         self.assertEqual(self.store.get_event(fresh)['processing']['status'], 'recovered')
         self.assertEqual(len(self.connectors['fake'].external_starts), 1)
 
+    def test_clock_rollback_keeps_single_real_start_for_spent_thread(self):
+        at = datetime(2026, 3, 8, 12, tzinfo=timezone.utc)
+        clock = [at]
+        limits = LIMITS | {'thread': {'turns': 1, 'hops': 8}}
+        self.backend.m3.quota = Quota(self.store, limits, clock=lambda: clock[0], elapsed=lambda: 0)
+
+        def receive(key):
+            with patch('core.store.sqlite._now', return_value=clock[0].isoformat()):
+                event = self.backend.intake.receive(source='synthetic', sender_id='sender',
+                    dedupe_key=key, raw_text=key, principal='local', thread_id='shared-thread')
+            self.backend.m3.schedule(event['id'])
+            return event['id']
+
+        first = receive('first')
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=first)['items'])
+        thread_before = [r for r in self.store.list_limits() if r['scope'] == 'thread']
+        self.assertEqual([(r['metric'], r['used'], r['tripped']) for r in thread_before],
+                         [('hops', 1, False), ('turns', 1, True)])
+        clock[0] += timedelta(days=4000)
+        far = receive('far')
+        self.wait_for(lambda: self.store.get_event(far)['processing']['status'] == 'limited')
+        self.assertEqual([r for r in self.store.list_limits() if r['scope'] == 'thread'], thread_before)
+        clock[0] = at
+        back = receive('back')
+        self.wait_for(lambda: self.store.get_event(back)['processing']['status'] == 'limited')
+        tripped = [r for r in self.store.list_limits() if r['scope'] == 'thread' and r['tripped']]
+        self.assertEqual([(r['metric'], r['used']) for r in tripped], [('turns', 1)])
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+
+    def test_queued_clock_refusal_keeps_marks_and_never_starts(self):
+        clock = [datetime(2026, 3, 8, 12, tzinfo=timezone.utc)]
+        self.backend.m3.quota = Quota(self.store, LIMITS, clock=lambda: clock[0], elapsed=lambda: 0)
+        self.backend.intake.busy = lambda _: True
+        with patch('core.store.sqlite._now', return_value=clock[0].isoformat()):
+            queued = self.event('queued')
+            self.wait_for(lambda: self.store.get_event(queued)['processing'].get('reason') == 'QUEUED')
+        clock[0] -= timedelta(days=2)
+        self.backend.intake.busy = lambda _: False
+        self.backend.m3.turn_finished('bot')
+        self.wait_for(lambda: self.store.get_event(queued)['processing']['status'] == 'limited')
+        self.assertEqual(self.connectors['fake'].external_starts, [])
+        marked = rows(self.store, "SELECT key FROM idempotency WHERE principal='@anpai-clock' AND key LIKE ?", '%' + queued + '%')
+        self.assertTrue(any('"source"' in r['key'] and '"window"' in r['key'] for r in marked))
+
+    def test_started_turn_settles_on_admission_snapshot_after_midnight(self):
+        clock = [datetime(2026, 3, 8, 23, 59, tzinfo=timezone.utc)]
+        elapsed = [0]
+        self.backend.m3.quota = Quota(self.store, LIMITS, clock=lambda: clock[0], elapsed=lambda: elapsed[0])
+        fake = self.connectors['fake']
+        send, held = fake.send, []
+        fake.send = lambda turn, message: held.append((turn, message))
+        with patch('core.store.sqlite._now', return_value=clock[0].isoformat()):
+            event = self.event('before-midnight')
+            self.wait_for(lambda: held)
+        elapsed[0] += 120
+        clock[0] += timedelta(minutes=2)
+        fake.send = send
+        send(*held[0])
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=event)['items'])
+        report = self.store.list_event_usage(event)[0]
+        self.assertEqual({r['window_start'] for r in report['charges'] if r['period'] == 'day'},
+                         {'2026-03-08T00:00:00Z'})
+        self.assertEqual({r['amount'] for r in report['charges'] if r['metric'] == 'tokens'}, {5})
+        with patch('core.store.sqlite._now', return_value=clock[0].isoformat()):
+            after = self.event('after-midnight')
+            self.wait_for(lambda: self.store.list_action_invocations(event_id=after)['items'])
+        self.assertEqual(len(fake.external_starts), 2)
+        self.assertEqual([(r['window_start'], r['used']) for r in self.store.list_limits() if r['scope'] == 'source'],
+                         [('2026-03-08T00:00:00Z', 1), ('2026-03-09T00:00:00Z', 1)])
+
     def test_missing_triage_is_visible_list_not_failure(self):
         self.backend.intake.triage = None
         event_id = self.event('no-triage')

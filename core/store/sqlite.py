@@ -82,6 +82,7 @@ class Store:
         self.backup_keep = backup_keep
         self.stream_max_events = stream_max_events
         self._lock = threading.RLock()
+        self._clock_refs = {}
         self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -129,11 +130,13 @@ class Store:
                 yield
                 return
             self._observed_expiries = {}
+            self._pending_clock_refs = {}
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
                 self._conn.execute("SAVEPOINT store_write")
                 yield
                 self._conn.commit()
+                self._clock_refs.update(self._pending_clock_refs)
             except Exception as error:
                 try:
                     if self._observed_expiries and self._conn.in_transaction:
@@ -699,20 +702,24 @@ class Store:
             return result
 
     def event_thread(self, event_id):
-        """Resolve the service-authorized opaque source tuple; never infer identity."""
+        key, started, _ = self.event_thread_origin(event_id)
+        return key, started
+
+    def event_thread_origin(self, event_id):
+        """Resolve the service-authorized source tuple and its first receipt."""
         with self._lock:
             event = self.get_event(event_id)
             if "thread_id" not in event:
-                return "event-" + event_id, event["received_at"]
+                return "event-" + event_id, event["received_at"], event_id
             group = event.get("group_id", "")
             key = "source-" + hashlib.sha256(_json([event["source"], group, event["thread_id"]]).encode()).hexdigest()
             first = self._conn.execute(
-                "SELECT e.received_at FROM events e JOIN event_operations o ON o.event_id=e.id "
+                "SELECT e.id,e.received_at FROM events e JOIN event_operations o ON o.event_id=e.id "
                 "WHERE e.source=? AND o.kind='source_context' AND o.operation_key='context' "
                 "AND json_extract(o.response,'$.thread_id')=? "
                 "AND coalesce(json_extract(o.response,'$.group_id'),'')=? ORDER BY e.rowid LIMIT 1",
                 (event["source"], event["thread_id"], group)).fetchone()
-            return key, first["received_at"]
+            return key, first["received_at"], first["id"]
 
     def _check_content_ref(self, ref):
         if not isinstance(ref, dict) or set(ref) != {"path", "sha256"}:
@@ -1005,7 +1012,7 @@ class Store:
                 (admission,))
             return any(tuple(reset) in keys for reset in resets)
 
-    def reset_limits(self, scope, key, maximums, principal):
+    def reset_limits(self, scope, key, maximums, principal, *, clock_window=None):
         """Owner authorization belongs to the caller; reset and audit commit together."""
         with self._write():
             if self._conn.execute("SELECT 1 FROM events WHERE json_extract(processing,'$.reason')='USAGE_UNRECORDED' LIMIT 1").fetchone():
@@ -1028,6 +1035,10 @@ class Store:
                                    (maximum, scope, key, row["metric"]))
             result = {"scope": scope, "key": key, "principal": principal, "reset_at": _now(), "before": before,
                       "limits": [r for r in self.list_limits() if r["scope"] == scope and r["key"] == key]}
+            result["through_operation"] = self._conn.execute(
+                "SELECT coalesce(max(rowid),0) FROM event_operations").fetchone()[0]
+            if clock_window:
+                result["clock_window"] = clock_window
             self.execute_idempotent("@anpai-limits", "INTERNAL", "/limits/reset", secrets.token_hex(16),
                                     result, lambda: (200, result), expires_at=_FOREVER)
             return result

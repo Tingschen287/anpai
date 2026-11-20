@@ -241,7 +241,7 @@ def reset_limit(backend, params, query, body, headers):
                 raise APIError(409, 'CONFLICT', 'USAGE_UNRECORDED：等待用量结清后解除')
             maximums = {metric: value for (scope, metric), value in backend.quota.limits.items()
                         if scope == body['scope']}
-            result = backend.store.reset_limits(body['scope'], body['key'], maximums, who['principal'])
+            result = backend.quota.reset_limits(body['scope'], body['key'], maximums, who['principal'])
             return 200, {'items': result['limits'], 'next_after': None}
     return backend.once('post_limits_reset', params, headers, body, reset)[:2]
 

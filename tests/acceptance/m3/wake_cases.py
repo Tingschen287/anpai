@@ -1,5 +1,6 @@
 """Strict headless checks for shadow actions, event turns and quota accounting."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import copy
 import json
 import http.client
@@ -186,6 +187,7 @@ class WakeCases:
                 for n in range(count):
                     first = (self.thread_event('first-' + str(n)) if scope == 'thread' else
                              self.post_event('first-' + str(n), uid())[0])
+                    self.assertEqual(first['received_at'], self.cfg['point13_clock'])
                     self.settled_event(first['id'])
                     self.assertEqual(len(self.observe()['external_starts']), n + 1)
                 before = len(self.observe()['external_starts'])
@@ -298,7 +300,8 @@ class WakeCases:
         self.assertEqual(event['received_at'], '2026-11-12T23:59:59-08:00')
         self.settled_event(event['id'])
         original = [r for r in self.http('GET', '/v1/limits')['items'] if r['scope'] == 'thread']
-        self.m3('f4', clock='2026-11-13T00:00:01-08:00')
+        new_day = '2026-11-13T00:00:01-08:00'
+        self.m3('f4', clock=new_day, elapsed_seconds=2)
         event = self.thread_event('new-day')
         self.assertEqual(event['received_at'], '2026-11-13T00:00:01-08:00')
         self.settled_event(event['id'])
@@ -315,18 +318,22 @@ class WakeCases:
         self.assertEqual({r['key'] for r in shared}, {r['key'] for r in original})
         self.assertEqual({r['window_start'] for r in shared}, {r['window_start'] for r in original})
         self.assertEqual({r['used'] for r in shared}, {2})
-        self.m3('f4', clock='2027-11-07T01:30:00-07:00')
+        first_fold = '2027-11-07T01:30:00-07:00'
+        elapsed = datetime.fromisoformat(first_fold) - datetime.fromisoformat(new_day)
+        self.m3('f4', clock=first_fold, elapsed_seconds=elapsed.total_seconds())
         event = self.thread_event('dst-before')
         self.assertEqual(event['received_at'], '2027-11-07T01:30:00-07:00')
         self.settled_event(event['id'])
         self.assertEqual(len(self.observe()['external_starts']), 3)
-        self.m3('f4', clock='2027-11-07T01:30:00-08:00')
+        self.m3('f4', clock='2027-11-07T01:30:00-08:00', elapsed_seconds=3600)
         event = self.thread_event('dst-after')
         self.assertEqual(event['received_at'], '2027-11-07T01:30:00-08:00')
         self.assertEqual(self.settled_event(event['id'])['processing']['status'], 'limited')
         rows = self.http('GET', '/v1/limits')['items']
         self.assertEqual(next(r['used'] for r in rows if r['scope'] == 'thread' and r['metric'] == 'turns'), 3)
         self.assertEqual(len(self.observe()['external_starts']), 3, '产品缺陷: thread 额度跨日重置')
+        # Revisit the first fold with the wall clock only. Both instants
+        # belong to the same local day as the elapsed-time floor.
         for key, clock in [('fold-one', '2027-11-07T01:30:00-07:00'), ('fold-two', '2027-11-07T01:30:00-08:00')]:
             self.m3('f4', clock=clock)
             event = self.thread_event(key, thread='dst')

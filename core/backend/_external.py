@@ -2,7 +2,6 @@
 import asyncio
 import json
 import uuid
-from datetime import datetime
 
 from core.channel import Channel
 from core.intake import Intake
@@ -10,13 +9,10 @@ from core.api import APIError
 from core.connectors.policy import account_home
 from core.connectors import policy as external_policy
 from core.store import StoreError
+from core.store._clock import parsed
 
 from .events import atomic, rows
 from .sessions import Turn, connector, dispatch, isolation_tier, live, now, save_text, set_state
-
-
-def timestamp(value):
-    return datetime.fromisoformat(value.replace('Z', '+00:00'))
 
 
 class ServiceIntake(Intake):
@@ -83,7 +79,7 @@ class EventStore:
         event = self.get_event(event_id)
         thread, started = self.event_thread(event_id)
         return self.runtime.quota.admit_event_route(event_id, charge_id, route,
-            bot=plan['bot'], thread=thread, thread_started_at=timestamp(started),
+            bot=plan['bot'], thread=thread, thread_started_at=parsed(started),
             amounts={'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1},
             links=links, processing=processing)
 
@@ -233,7 +229,7 @@ class ExternalWork:
             "(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) LIMIT 1", bot_id))
 
     def busy(self, bot_id, *, include_quota=True):
-        if (self.unrecorded() or (include_quota and self.runtime.quota.status()['tripped'])
+        if (self.unrecorded() or (include_quota and self.runtime.quota.global_tripped())
                 or self.backend.inbox.ledger.reserving(bot_id)):
             return True
         return bool(rows(self.backend.store, "SELECT t.id FROM session_turns t JOIN sessions s ON s.id=t.session_id "
@@ -379,7 +375,7 @@ class ExternalWork:
                         total, completed = 0, 0
                 thread, started = store.event_thread(event_id)
                 self.runtime.quota.commit_usage(event_id, turn_id, bot=bot_id, source=event['source'],
-                    thread=thread, thread_started_at=timestamp(started), snapshot=snapshot,
+                    thread=thread, thread_started_at=parsed(started), snapshot=snapshot,
                     amounts={'tokens': total, 'runs': completed, 'wakeups': 0, 'turns': 0, 'hops': 0})
         except Exception:
             store.set_event_processing(event_id, {'stage': 'routed', 'status': 'failed', 'reason': 'USAGE_UNRECORDED'})

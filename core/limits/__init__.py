@@ -1,6 +1,11 @@
 """Automatic-work admission using the store's atomic quota and route transaction."""
-from datetime import datetime, time, timezone
+import json
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
+
+from core.store._clock import WindowCheck, parsed
+
+from ._clock import FIELDS, day_window, domain, evidence
 
 
 _METRICS = {'bot': ('tokens', 'runs'), 'source': ('wakeups',),
@@ -20,10 +25,10 @@ class Quota:
     Owner 2026-11-11: startup file, manual reset, plugin-supplied thread identity.
     Trips stay latched, including across restart and local-midnight changes.
     """
-    def __init__(self, store, limits=None, *, tz='UTC', clock=None, probe=None):
+    def __init__(self, store, limits=None, *, tz='UTC', clock=None, probe=None, elapsed=None):
         self.store, self.zone = store, ZoneInfo(tz)
         self.clock = clock or (lambda: datetime.now(timezone.utc))
-        self.probe = probe
+        self.probe, self.elapsed = probe, elapsed
         supplied = {} if limits is None else limits
         if not isinstance(supplied, dict) or set(supplied) - _METRICS.keys():
             raise ValueError('invalid limit configuration')
@@ -38,7 +43,48 @@ class Quota:
                     raise ValueError('invalid limit configuration')
                 self.limits[scope, metric] = min(maximum, 8) if metric == 'hops' else maximum
 
-    def buckets(self, *, bot, source, thread, thread_started_at, amounts, at=None, allow_unknown=False):
+    def _check(self, at=None):
+        wall = at if at is not None else self.clock()
+        _utc(wall)
+        return WindowCheck(self.store, wall, self.elapsed)
+
+    def buckets(self, *, bot, source, thread, thread_started_at, amounts, at=None, event_id=None):
+        """Return the verified buckets, or None when the window cannot be established."""
+        with self.store._write():
+            return self._checked_buckets(self._check(at), event_id, dict(
+                bot=bot, source=source, thread=thread, thread_started_at=thread_started_at, amounts=amounts))
+
+    def _checked_buckets(self, check, event_id, dimensions):
+        started = dimensions['thread_started_at']
+        buckets = self._buckets(**(dimensions | {'thread_started_at': started or check.wall}),
+                                at=check.wall)
+        keys = {domain(bucket) for bucket in buckets}
+        starts, unsafe = evidence(check, keys, self.zone, self.store.list_limits())
+        thread = next(key for key in keys if key[0] == 'thread')
+        origin = event_id or thread[1]
+        if event_id is not None:
+            verified, _, first = self.store.event_thread_origin(event_id)
+            if verified == thread[1]:
+                origin = first
+        start = started.astimezone(timezone.utc) if started is not None else None
+        bad_start = check.invalid(['thread', origin], _utc(start) if start else None,
+                                  start is not None and start <= check.wall)
+        original = starts[thread]
+        if unsafe or len(original) > 1 or (not original and bad_start):
+            return None
+        if original:
+            start = next(iter(original))
+        for key in keys:
+            window = (start if key == thread else
+                      check.select(key, day_window(self.zone), max(starts[key], default=None)))
+            if window is None:
+                return None
+        for bucket in buckets:
+            if bucket['scope'] == 'thread':
+                bucket['window_start'] = _utc(start)
+        return buckets
+
+    def _buckets(self, *, bot, source, thread, thread_started_at, amounts, at=None, allow_unknown=False):
         """Resolve all dimensions from authenticated service context and actual usage."""
         if any(not isinstance(x, str) or not x for x in (bot, source, thread)):
             raise ValueError('bot, source and verified thread are required')
@@ -49,10 +95,8 @@ class Quota:
             raise ValueError('invalid usage')
         now = at if at is not None else self.clock()
         _utc(now)
-        day = datetime.combine(now.astimezone(self.zone).date(), time.min, tzinfo=self.zone)
-        starts = {'day': _utc(day), 'thread': _utc(thread_started_at)}
-        if thread_started_at > now:
-            raise ValueError('thread starts in the future')
+        starts = {'day': _utc(day_window(self.zone)(now.astimezone(timezone.utc))),
+                  'thread': _utc(thread_started_at)}
         keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
         result = []
         for scope, metrics in _METRICS.items():
@@ -67,7 +111,7 @@ class Quota:
     def _charges(self, buckets, *, replay=False):
         """When a zero-usage dimension is exhausted, probe it without charging it."""
         rows = self.store.list_limits()
-        identity = lambda row: tuple(row[k] for k in ('scope', 'key', 'metric', 'period', 'timezone', 'window_start'))
+        identity = lambda row: tuple(row[k] for k in FIELDS)
         existing = {identity(row): row for row in rows}
         charges = []
         for item in buckets:
@@ -89,8 +133,26 @@ class Quota:
         return charges
 
     def status(self):
-        rows = self.store.list_limits()
-        return {'tripped': any(row['scope'] == 'global' and row['tripped'] for row in rows), 'limits': rows}
+        with self.store._write():
+            rows = self.store.list_limits()
+            evidence(self._check(), {('global', '*', 'day', self.zone.key)}, self.zone, rows)
+            return {'tripped': self.global_tripped(rows), 'limits': rows}
+
+    def global_tripped(self, rows=None):
+        return any(row['scope'] == 'global' and row['tripped']
+                   for row in (self.store.list_limits() if rows is None else rows))
+
+    def reset_limits(self, scope, key, maximums, principal):
+        with self.store._write():
+            check = self._check()
+            name = (scope, key, 'day', self.zone.key)
+            starts, unsafe = evidence(check, {name}, self.zone, self.store.list_limits())
+            previous = max(starts[name], default=None)
+            boundary = check.select(name, day_window(self.zone), previous) if previous and not unsafe else None
+            if boundary:
+                check.charged(name, boundary)
+            return self.store.reset_limits(scope, key, maximums, principal,
+                clock_window={self.zone.key: _utc(boundary)} if boundary else None)
 
     def _boundary(self, name):
         if self.probe is not None:
@@ -123,19 +185,44 @@ class Quota:
                 or set(amounts) != {'tokens', 'runs', 'wakeups', 'turns', 'hops'}
                 or amounts.get('wakeups') != 1):
             raise ValueError('automatic wake admission requires known usage and one wakeup')
-        request = {'route': route, 'bot': bot, 'thread': thread, 'thread_started_at': _utc(thread_started_at),
+        request = {'route': route, 'bot': bot, 'thread': thread,
+                   'thread_started_at': _utc(thread_started_at) if thread_started_at is not None else None,
                    'amounts': amounts, 'links': list(links), 'processing': processing,
                    'at': _utc(at) if at is not None else None}
         def apply():
             event = self.store.get_event(event_id)
-            buckets = self.buckets(bot=bot, source=event['source'], thread=thread,
-                thread_started_at=thread_started_at, amounts=amounts, at=at)
-            charges = self._charges(buckets, replay=event['route'] is not None)
-            result = self.store.admit_event_route(event_id, charge_id, charges, route,
+            dimensions = dict(bot=bot, source=event['source'], thread=thread,
+                              thread_started_at=thread_started_at, amounts=amounts)
+            if event['route'] is not None:
+                prior = self.store._conn.execute(
+                    "SELECT response FROM idempotency WHERE principal='@anpai-quota' AND method='INTERNAL' "
+                    "AND path=? AND json_extract(response,'$.quota.accepted')=1 ORDER BY rowid LIMIT 1",
+                    ('/quota/route/' + event_id,)).fetchone()
+                if prior:
+                    saved = json.loads(prior['response'])
+                    keys = {'bot': bot, 'source': event['source'], 'thread': thread, 'global': '*'}
+                    buckets = [{**bucket, 'key': keys[bucket['scope']], 'amount': amounts[bucket['metric']]}
+                               for bucket in saved['usage_buckets']]
+                    self.store.admit_event_route(event_id, charge_id, self._charges(buckets, replay=True),
+                                                 route, links=request['links'], processing=processing)
+                    return saved
+            check = self._check(at)
+            buckets = self._checked_buckets(check, event_id, dimensions)
+            if buckets is None:
+                check.invalid(['refusal', '/quota/route/' + event_id, charge_id, 'decision'],
+                              _utc(check.wall), False)
+                state = dict(event.get('processing', {'stage': 'received'}))
+                state.update(status='limited', reason='quota window cannot be verified')
+                event = self.store.set_event_processing(event_id, state)
+                return {'quota': {'accepted': False, 'limits': []}, 'event': event,
+                        '_decision_at': _utc(check.wall)}
+            result = self.store.admit_event_route(event_id, charge_id, self._charges(buckets), route,
                                                   links=request['links'], processing=processing)
-            # Persist every bucket, not just the positive admission charges. The
-            # outer idempotency transaction commits this with the route.
-            result['usage_buckets'] = buckets
+            if result['quota']['accepted']:
+                for debit in result['quota']['limits']:
+                    if debit['period'] == 'day':
+                        check.charged(domain(debit), parsed(debit['window_start']))
+            result.update(usage_buckets=buckets, _decision_at=_utc(check.wall))
             return result
         # execute_idempotent holds the store transaction across breaker check and routing.
         return self._once(event_id, charge_id, 'route', request, apply)
@@ -145,7 +232,8 @@ class Quota:
         """Record actual usage even after overage; unknown dimensions remain null."""
         if not automatic:
             return {'accepted': True, 'limits': []}
-        request = {'bot': bot, 'source': source, 'thread': thread, 'thread_started_at': _utc(thread_started_at),
+        request = {'bot': bot, 'source': source, 'thread': thread,
+                   'thread_started_at': _utc(thread_started_at) if thread_started_at is not None else None,
                    'amounts': amounts, 'at': _utc(at) if at is not None else None}
         if snapshot is not None:
             request['snapshot'] = snapshot
@@ -154,7 +242,7 @@ class Quota:
             if event['source'] != source:
                 raise ValueError('source mismatch')
             if snapshot is None:
-                buckets = self.buckets(bot=bot, source=source, thread=thread,
+                buckets = self._buckets(bot=bot, source=source, thread=thread,
                     thread_started_at=thread_started_at, amounts=amounts, at=at, allow_unknown=True)
             else:
                 keys = {'bot': bot, 'source': source, 'thread': thread, 'global': '*'}
@@ -166,7 +254,18 @@ class Quota:
                         or any(v is not None and (type(v) is not int or v < 0) for v in amounts.values())):
                     raise ValueError('invalid usage snapshot')
                 buckets = [{**b, 'amount': amounts.get(b['metric'])} for b in snapshot]
-            return self.store.record_event_usage(event_id, charge_id, buckets)
+            result = self.store.record_event_usage(event_id, charge_id, buckets)
+            # A verified start can settle into its old window after midnight.
+            # Transfer time evidence only from the same verified day.
+            refs = self.store._clock_refs
+            for bucket in buckets:
+                if snapshot is not None and bucket['scope'] == 'bot' and bucket['amount']:
+                    shared = refs.get(('global', '*', 'day', bucket['timezone']))
+                    name = domain(bucket)
+                    start = parsed(bucket['window_start'])
+                    if shared and shared[0] == start and (name not in refs or start > refs[name][0]):
+                        self.store._pending_clock_refs[name] = shared
+            return result
         return self._once(event_id, charge_id, 'usage', request, apply)
 
     def queued_snapshot(self, event, bot, admission):
@@ -175,18 +274,21 @@ class Quota:
         The original charge cannot be silently moved into another quota window.
         Call while holding the store transaction that creates the event turn.
         """
+        if not admission.get('quota', {}).get('accepted'):
+            return None
         thread, started = self.store.event_thread(event['id'])
-        start = datetime.fromisoformat(started.replace('Z', '+00:00'))
         amounts = {'tokens': 0, 'runs': 0, 'wakeups': 1, 'turns': 1, 'hops': 1}
         current = self.buckets(bot=bot, source=event['source'], thread=thread,
-                               thread_started_at=start, amounts=amounts)
+                               thread_started_at=parsed(started), amounts=amounts, event_id=event['id'])
+        if current is None:
+            return None
         original = admission.get('usage_buckets')
-        fields = ('scope', 'key', 'metric', 'period', 'timezone', 'window_start')
-        identity = lambda b: tuple(b[k] for k in fields)
+        identity = lambda b: tuple(b[k] for k in FIELDS)
         if not isinstance(original, list) or {identity(b) for b in original} != {identity(b) for b in current}:
             return None
         rows = self.store.list_limits()
-        if any(b['scope'] == 'global' and b['tripped'] for b in rows):
+        if any(b['tripped'] and (b['scope'], b['key']) in {(c['scope'], c['key']) for c in current}
+               for b in rows):
             return None
         if self.store.limits_reset_after_admission(event['id'], {(b['scope'], b['key']) for b in current}):
             return None  # old reservations were cleared; never start them for free

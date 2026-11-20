@@ -1,5 +1,6 @@
 """Unified channel: one target session, mid dedupe, hop cap and the auto-wake throttle."""
 import hashlib
+import json
 import tempfile
 import unittest
 import uuid
@@ -15,12 +16,14 @@ START = datetime(2026, 11, 10, 9, 0, 0, tzinfo=timezone.utc)
 class Clock:
     def __init__(self, value=START):
         self.value = value
+        self.tick = 0
 
     def __call__(self):
         return self.value
 
     def advance(self, seconds):
         self.value += timedelta(seconds=seconds)
+        self.tick += seconds
 
 
 class ChannelTests(unittest.TestCase):
@@ -31,7 +34,7 @@ class ChannelTests(unittest.TestCase):
         self.store = Store(self.path, epoch='channel-test')
         self.addCleanup(self._close)
         self.clock = Clock()
-        self.channel = Channel(self.store, clock=self.clock)
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick)
         self.lead = self.bot('lead', 'owner')
         self.worker = self.bot('worker', 'external')
         self.peer = self.bot('peer', 'external')
@@ -128,7 +131,7 @@ class ChannelTests(unittest.TestCase):
         first = self.channel.deliver(self.body(), actor=self.owner(), session_id=self.s_worker)
         self.store.close()
         self.store = Store(self.path, epoch='channel-test')
-        self.channel = Channel(self.store, clock=self.clock)
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick)
         again = self.channel.deliver(self.body(), actor=self.owner(), session_id=self.s_worker)
         self.assertEqual((again['fresh'], again['seq'], len(self.messages(self.s_worker))),
                          (False, first['seq'], 1))
@@ -186,7 +189,7 @@ class ChannelTests(unittest.TestCase):
 
     # -- forwarding and loops ---------------------------------------------------
     def test_forward_walks_hops_and_stops_at_the_ninth(self):
-        self.channel = Channel(self.store, clock=self.clock,
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick,
                                wake_limit=WakeLimit(maximum=100, window_seconds=600))
         self.channel.deliver(self.body(mid='h0'), actor=self.owner(), session_id=self.s_worker)
         current = 'h0'
@@ -233,7 +236,7 @@ class ChannelTests(unittest.TestCase):
 
     # -- auto-wake throttle -----------------------------------------------------
     def test_auto_wake_limit_opens_one_decision_and_stops_delivery(self):
-        self.channel = Channel(self.store, clock=self.clock,
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick,
                                wake_limit=WakeLimit(maximum=2, window_seconds=60))
         self.channel.deliver(self.body(mid='w1'), actor=self.owner(),
                              session_id=self.s_worker, auto_wake=True)
@@ -272,8 +275,81 @@ class ChannelTests(unittest.TestCase):
         self.assertTrue(after_window['fresh'])
         self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['w1', 'w4'])
 
+    def test_legacy_slot_uses_message_window_when_written_in_next_window(self):
+        limit = WakeLimit(maximum=1, window_seconds=60)
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick, wake_limit=limit)
+        self.channel.deliver(self.body(mid='old'), actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        with self.store._write():
+            self.store._conn.execute(
+                "UPDATE idempotency SET response=json_remove(json_set(response,'$.at',?), '$.window_seconds') "
+                "WHERE path LIKE '/channel/wake/%'", ((START + timedelta(seconds=61)).isoformat(),))
+        self.store.close()
+        self.store = Store(self.path)
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick, wake_limit=limit)
+        result = self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid='same-slot'),
+                            actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        self.assertEqual((result.details['used'], result.details['window_start']),
+                         (1, '2026-11-10T09:00:00Z'))
+        markers = self.store._conn.execute(
+            "SELECT response FROM idempotency WHERE principal='@anpai-clock'").fetchall()
+        self.assertEqual([json.loads(r[0])['reason'] for r in markers], ['invalid time or window'])
+        self.clock.advance(60)
+        delivered = self.channel.deliver(self.body(mid='new-slot'), actor=self.owner(),
+                                         session_id=self.s_worker, auto_wake=True)
+        self.assertTrue(delivered['fresh'])
+        self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['old', 'new-slot'])
+
+    def test_future_slot_mark_is_durable_on_direct_and_forward_refusals(self):
+        for hours, direction in ((24, 'direct'), (25, 'direct'), (26, 'direct'), (26, 'forward')):
+            with self.subTest(hours=hours, direction=direction):
+                peer = self.bot(f'peer-{hours}-{direction}')
+                session = self.session(peer)
+                self.clock.value = START
+                self.channel.deliver(self.body(mid=peer), actor=self.owner(), session_id=session, auto_wake=True)
+                self.clock.value -= timedelta(hours=hours)
+                mid = 'blocked-' + peer
+                if direction == 'forward':
+                    refusal = self.fails('RATE_LIMITED', self.channel.forward, peer,
+                        {'mid': mid, 'body_ref': self.ref}, actor=self.owner(), session_id=session)
+                else:
+                    refusal = self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid=mid),
+                        actor=self.owner(), session_id=session, auto_wake=True)
+                self.assertNotIn('used', refusal.details)
+                marker = self.store._conn.execute(
+                    "SELECT key FROM idempotency WHERE principal='@anpai-clock' AND key LIKE ?",
+                    ('%' + peer + '%window%',)).fetchone()
+                self.assertEqual(marker is not None, hours == 26)
+                if marker:
+                    self.store.close()
+                    self.store = Store(self.path)
+                    self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick)
+                    self.clock.advance(3600)
+                    for delay in (0, 4 * 24 * 3600):
+                        self.clock.advance(delay)
+                        self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid=mid),
+                                   actor=self.owner(), session_id=session, auto_wake=True)
+                self.assertEqual([m['mid'] for m in self.messages(session)], [peer])
+        self.assertFalse(self.store.list_decisions())
+        self.assertEqual(self.store._conn.execute(
+            "SELECT count(*) FROM idempotency WHERE path LIKE '/channel/wake/%'").fetchone()[0], 4)
+
+    def test_decision_without_slot_does_not_anchor_pair(self):
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick,
+                               wake_limit=WakeLimit(maximum=0, window_seconds=60))
+        self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid='decision-only'),
+                   actor=self.owner(), session_id=self.s_worker, auto_wake=True)
+        self.assertEqual(len(self.store.list_decisions()), 1)
+        self.assertFalse(self.messages(self.s_worker))
+        self.assertIsNone(self.store._conn.execute(
+            "SELECT 1 FROM idempotency WHERE path LIKE '/channel/wake/%'").fetchone())
+        self.clock.value -= timedelta(days=2)
+        fresh = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick,
+                        wake_limit=WakeLimit(maximum=1, window_seconds=60))
+        self.assertTrue(fresh.deliver(self.body(mid='first-slot'), actor=self.owner(),
+                                      session_id=self.s_worker, auto_wake=True)['fresh'])
+
     def test_human_driven_messages_are_not_throttled(self):
-        self.channel = Channel(self.store, clock=self.clock,
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick,
                                wake_limit=WakeLimit(maximum=0, window_seconds=60))
         self.channel.deliver(self.body(mid='h1'), actor=self.owner(), session_id=self.s_worker)
         refused = self.fails('RATE_LIMITED', self.channel.deliver, self.body(mid='h2'),
@@ -282,7 +358,7 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['h1'])
 
     def test_failed_delivery_does_not_consume_the_auto_wake_allowance(self):
-        self.channel = Channel(self.store, clock=self.clock,
+        self.channel = Channel(self.store, clock=self.clock, elapsed=lambda: self.clock.tick,
                                wake_limit=WakeLimit(maximum=1, window_seconds=60))
         self.fails('INVALID_REQUEST', self.channel.deliver,
                    self.body(mid='bad', ref={'path': 'content/none.txt', 'sha256': '0' * 64}),
