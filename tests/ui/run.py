@@ -10,7 +10,7 @@ import tempfile
 
 from evidence import app_log_summary, safe_bind
 from fixture import MARKER, RESUMED_MARKER, SECOND_MARKER
-from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper
+from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper, screen_lock_status
 from milestones import MISSING_STAFF, MISSING_WORK, m2_staff, m2_work
 from runtime import RESULTS, Suite, UI, require, wait_for
 
@@ -143,12 +143,29 @@ def scenarios(ui, bot):
     return suite
 
 
+LOCKED_MESSAGE = '屏幕已锁定，界面验收不开跑；解锁后重试'
+UNKNOWN_LOCK_MESSAGE = '无法判断屏幕锁定状态，界面验收不开跑；请检查 ioreg 后重试'
+
+
+def require_screen_unlocked():
+    status = screen_lock_status()
+    if status is True:
+        raise RuntimeError(LOCKED_MESSAGE)
+    if status is not False:
+        raise RuntimeError(UNKNOWN_LOCK_MESSAGE)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='只检查辅助功能授权，不打开窗口')
     parser.add_argument('--milestone', action='store_true', help='明确手动执行里程碑验收')
     parser.add_argument('--recover-after-crash', action='store_true', help='确认没有 App 后，从现在开始重新计算冷却')
     args = parser.parse_args()
+    lock_status = screen_lock_status()
+    print('屏幕未锁定' if lock_status is False else
+          LOCKED_MESSAGE if lock_status is True else UNKNOWN_LOCK_MESSAGE)
+    if not args.check and lock_status is not False:
+        return 1
     prepare_helper()
     ax = AX()
     try:
@@ -158,7 +175,7 @@ def main():
             return 2
         print('辅助功能权限已授权：' + str(HELPER))
         if args.check:
-            return 0
+            return 0 if lock_status is False else 1
         if os.environ.get('CI'):
             raise RuntimeError('CI 中禁止运行界面验收')
         if not args.milestone and not args.recover_after_crash:
@@ -192,6 +209,7 @@ def main():
                     running = ax.call('running')
                     if not running.get('ok') or running.get('running') is not False:
                         raise RuntimeError('已有 Anpai App 运行，拒绝启动测试')
+                    require_screen_unlocked()
                     gate.record('active')
                     started = True
                     with (root / 'app.log').open('wb') as log:
