@@ -19,7 +19,10 @@ def emit(value, split=False):
 args = sys.argv[1:]
 message = json.loads(sys.stdin.readline())  # --input-format stream-json: one user message
 assert "--input-format" in args and message["type"] == "user" and message["message"]["role"] == "user"
-request = json.loads(message["message"]["content"])
+content = message["message"]["content"]
+if content.startswith("岗位说明 · Bot v"):
+    content = content.split("\n\n", 1)[1]
+request = json.loads(content)
 mode = request.get("mode", "basic")
 flag = next((f for f in ("--resume", "--session-id") if f in args), None)
 native = args[args.index(flag) + 1] if flag else "synthetic-native"

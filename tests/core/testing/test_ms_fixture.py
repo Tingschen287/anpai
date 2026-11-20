@@ -51,6 +51,7 @@ class MSFixtureTests(SafeCLI, Base):
         self.addCleanup(tmp.cleanup)
         self.service = Service(tmp.name, CONFIG)
         self.addCleanup(self.service.stop)
+        (self.service.root / 'ws' / BOT['brief']).write_text('Synthetic job brief', encoding='utf-8')
 
     def ms(self, cmd, **fields):
         return self.service.control(op='ms', cmd=cmd, **fields)

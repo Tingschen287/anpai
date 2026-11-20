@@ -62,6 +62,7 @@ class InboxTests(unittest.TestCase):
                                                                          if sys.platform == 'darwin' else None)))
         (self.root / 'ws' / 'studio').mkdir(parents=True)
         (self.root / 'ws' / 'worker').mkdir()
+        (self.root / 'ws' / BOT['brief']).write_text('Synthetic job brief', encoding='utf-8')
         self.data = self.root / 'data'
         self.state = self.data / 'run' / 'test'
         self.config = self.root / 'fixture.json'

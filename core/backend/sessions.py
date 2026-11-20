@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from core.api.events import APIError
 from core.store import StoreError, TerminalLeaseUnconfirmed
 
+from .briefs import supervisor_input
 from .events import atomic, rows
 from .processes import observe as observe_process, running as process_running
 from .redact import redact, split_stream
@@ -574,7 +575,7 @@ def send(backend, params, query, body, headers):
         if content_ref(backend, body['body_ref']['sha256'], principal)['path'] != body['body_ref']['path']:
             raise APIError(400, 'INVALID_REQUEST')
         message = {**body, 'from': principal, 'trust': 'owner', 'hop': 0}
-        accepted['text'] = load_text(backend, body['body_ref'])
+        accepted['text'] = supervisor_input(backend, session, load_text(backend, body['body_ref']))
         turn_id = uuid.uuid4().hex
         store.append_message(sid, message, turn_id=turn_id)
         turn = store.create_turn(turn_id, sid)

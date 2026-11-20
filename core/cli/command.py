@@ -8,7 +8,7 @@ import stat
 import sys
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 ALLOWED_DECISION_FIELDS = {'context', 'options', 'recommend', 'action', 'action_approve_option'}
 ENV_HELP = """
@@ -332,7 +332,7 @@ def build_parser():
     commands.add_parser('status', parents=[common_parser()], help='本机服务状态', description=STATUS_HELP,
                         epilog=ENV_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name, help_text in (('task', '从标准输入建 Task'), ('run', '从标准输入派 Run'),
-                            ('dispatch', '从标准输入派 Run'), ('review', '从标准输入提交 Review')):
+                            ('dispatch', '从标准输入派工，提交 role 时由服务选人'), ('review', '从标准输入提交 Review')):
         command = commands.add_parser(name, parents=[common_parser()], help=help_text,
                                       epilog=ENV_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
         command.add_argument('--idempotency-key', default=None, help='写操作幂等键；原样重试返回原结果')
@@ -416,14 +416,23 @@ def stdin_object(name):
 
 def cmd_write(args):
     body = stdin_object(args.command)
+    role_dispatch = args.command == 'dispatch' and 'role' in body
     if args.command in ('dispatch', 'review'):
         if body.setdefault('task_id', args.task_id) != args.task_id:
             raise CliError('INVALID_REQUEST', '位置参数和标准输入里的 task_id 不一致')
     paths = {'task': '/v1/tasks', 'run': '/v1/runs', 'dispatch': '/v1/runs', 'review': '/v1/reviews'}
+    path = paths[args.command]
+    if role_dispatch:
+        task = body.pop('task_id')
+        if not task or '/' in task or any(char.isspace() for char in task):
+            raise CliError('INVALID_REQUEST', 'Task id 必须是不含空白和斜杠的非空字符串')
+        path = '/v1/tasks/' + quote(task, safe='') + '/dispatch'
     session = session_value(True)
     host, port, token, timeout = endpoint(args)
-    status, payload = exchange(host, port, 'POST', paths[args.command], token, session, timeout,
+    status, payload = exchange(host, port, 'POST', path, token, session, timeout,
                                body, idempotency_key(args.idempotency_key))
+    if role_dispatch and status == 201:
+        payload = payload.get('run')
     return finish(status, payload, True)
 
 
