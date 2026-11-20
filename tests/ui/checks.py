@@ -1365,6 +1365,89 @@ class E1Tests(unittest.TestCase):
                 recovered = next(s for s in service.get('/v1/sessions')['items'] if s['id'] == sid)
                 self.assertEqual(recovered['state'], 'unknown')
 
+    def test_e1_fake_ask_ends_the_turn_and_takes_the_answer_as_a_new_message(self):
+        with tempfile.TemporaryDirectory(prefix='aui-ask-', dir='/private/tmp') as tmp:
+            service = harness.Service(tmp, '/unused/Anpai.app')
+            self.addCleanup(service.close)
+            config = json.loads(service.config.read_text())
+            # The private MS fixtures are opt-in per service; they only sign synthetic proofs.
+            config['ms'] = {'fake_external_only': True}
+            service.config.write_text(json.dumps(config))
+            with patch.object(service, 'signing', return_value=[]):
+                service.start()
+                bot = service.seed()
+                code, session = service.request('POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': 'ui'})
+                self.assertEqual(code, 201)
+                sid = session['id']
+                code, lease = service.request('POST', f'/v1/sessions/{sid}/lease/acquire', {'holder': 'window'})
+                self.assertEqual(code, 201)
+
+                def send(prompt):
+                    code, ref = service.request('POST', '/v1/content', {'text': prompt, 'media_type': 'text/plain'})
+                    self.assertEqual(code, 201)
+                    code, receipt = service.request(
+                        'POST', f'/v1/sessions/{sid}/messages',
+                        {'mid': os.urandom(16).hex(), 'thread': sid, 'to': bot['id'],
+                         'kind': 'question', 'body_ref': ref},
+                        {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])})
+                    self.assertEqual(code, 201)
+                    return receipt['turn']['id']
+
+                def state(turn_id):
+                    return service.get(f'/v1/sessions/{sid}/turns/{turn_id}')['state']
+
+                def tool_results(turn_id, cursor):
+                    epoch, after, found = cursor['epoch'], cursor['high_watermark'], []
+                    while True:
+                        page = service.get(f'/v1/stream/events?epoch={epoch}&after={after}&limit=100')
+                        for event in page['items']:
+                            after, data = event['seq'], event['data']
+                            if (event['type'] == 'session.turn_event' and data['session_id'] == sid
+                                    and data['turn_id'] == turn_id and data['kind'] == 'tool_result'
+                                    and not data['late']):
+                                found.append(data['payload'])
+                        if not page['items']:
+                            return found
+
+                cursor = service.get('/v1/snapshot')
+                asking = send('UI要你定')
+                run.wait_for(lambda: state(asking) not in ('running', 'cancel_pending'), '提问轮结束', 20)
+                self.assertEqual(state(asking), 'succeeded')
+                record = json.loads((service.root / 'ask-wait.json').read_text())
+                self.assertEqual(record['context'], 'UI签名问题：先做 A 还是 B')
+                self.assertNotEqual(record['wait']['returncode'], 0)
+                self.assertLess(record['wait']['seconds'], 3)
+                self.assertTrue(record['wait']['forbidden'] and record['wait']['ends_turn'])
+                asked = tool_results(asking, cursor)
+                self.assertEqual([result['is_error'] for result in asked], [False])
+                self.assertIn('UI提问已发出，按新规则结束本轮', asked[0]['content'])
+                decision = next(d for d in service.get('/v1/decisions')['items'] if d['id'] == record['id'])
+                self.assertEqual(decision['state'], 'open')
+
+                cursor = service.get('/v1/snapshot')
+                proof = service.control({'op': 'ms', 'cmd': 'proof', 'use': 'issue',
+                                         'decision_id': decision['id'], 'answer': 'B'})['proof']
+                code, answered = service.request('POST', f'/v1/decisions/{decision["id"]}/answer',
+                                                 {'answer': 'B', 'proof': proof})
+                self.assertEqual(code, 201)
+                self.assertEqual((answered['state'], answered['answer'], answered['answered_via']),
+                                 ('answered', 'B', 'mac_signed'))
+
+                def delivery():
+                    for row in service.get(f'/v1/sessions/{sid}/messages?after=0&limit=100')['items']:
+                        if row.get('turn_id') and row['turn_id'] != asking:
+                            text = service.get('/v1/content/' + row['message']['body_ref']['sha256'])['text']
+                            if '待收答复' in text and '签答：B' in text:
+                                return row, text
+
+                row, body = run.wait_for(delivery, '答复作为新消息送达', 20)
+                self.assertIn('待收答复\nDecision-ID: ' + decision['id'] + '\n问题：UI签名问题：先做 A 还是 B\n签答：B', body)
+                run.wait_for(lambda: state(row['turn_id']) not in ('running', 'cancel_pending'), '回送轮结束', 20)
+                self.assertEqual(state(row['turn_id']), 'succeeded')
+                delivered = tool_results(row['turn_id'], cursor)
+                self.assertEqual([result['is_error'] for result in delivered], [False])
+                self.assertIn('UI主管收到：B', delivered[0]['content'])
+
     def test_m2_fake_tools_dispatch_switch_handoff_and_review_without_window(self):
         with tempfile.TemporaryDirectory(prefix='aui-m2-', dir='/private/tmp') as tmp:
             service = harness.Service(tmp, '/unused/Anpai.app')

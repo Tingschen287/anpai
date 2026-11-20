@@ -14,13 +14,19 @@ SUPERVISOR_CAPABILITIES = ['conversation', 'decision', 'task', 'dispatch', 'ledg
 
 def configuration(root=None):
     ask = str(Path(__file__).with_name('fake_ask_wait.py').resolve())
+    tail = [] if root is None else [str(root)]
+
+    def ask_steps(operation):
+        return [sys.executable, '-B', ask, operation, *tail]
+
     scripts = [
         {'match': 'UI首轮', 'steps': [
             {'text': '中文第一行\n'}, {'sleep': 2}, {'text': '第二行🙂\n'},
             {'sleep': 1}, {'text': MARKER}, {'result': 'success'}]},
         {'match': 'UI上一轮', 'steps': [{'text': SECOND_MARKER}, {'result': 'success'}]},
-        {'match': 'UI要你定', 'steps': [{'run': [sys.executable, '-B', ask]},
-                                     {'text': '请查看工具结果'}, {'result': 'success'}]},
+        # 主管问完就结束本轮；旧 wait 必须被拒。答复在下一轮的新消息里核对。
+        {'match': 'UI要你定', 'steps': [{'run': ask_steps('ask')},
+                                     {'text': 'UI按新规则结束本轮'}, {'result': 'success'}]},
         {'match': 'UI持续', 'steps': [{'stream': '旧轮 {n}\n', 'interval': .15, 'count': STREAM_LINES},
                                     {'result': 'success'}],
          'on_interrupt': [{'result': 'error'}, {'text': '迟到旧轮'}, {'result': 'success'}, {'exit': 0}]},
@@ -30,6 +36,8 @@ def configuration(root=None):
         {'match': 'UI续接', 'steps': [{'text': RESUMED_MARKER}, {'result': 'success'}]},
     ]
     if root is not None:
+        scripts.append({'match': '待收答复', 'steps': [{'run': ask_steps('answered')},
+                                                    {'text': 'UI答复已作为新消息送达'}, {'result': 'success'}]})
         tool = [sys.executable, '-B', str(Path(__file__).with_name('fake_work.py').resolve()), str(root)]
         cases = [(r'(?:\A|\n\n)UI派活\Z', 'dispatch'), ('^UI主管门禁探测$', 'probe'),
                  ('^UI整理交回$', 'summarize'), ('^UI收尾$', 'finish'),
