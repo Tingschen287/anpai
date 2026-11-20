@@ -13,7 +13,8 @@ SUBROLES = frozenset(FIELDS['subroles'])
 REDACTED = '[已隐去]'
 LOG_EXCEPTIONS = frozenset(('OSError', 'TimeoutError', 'RuntimeError', 'ValueError', 'APIError',
                             'BrokenPipeError', 'ConnectionResetError', 'PermissionError', 'FileNotFoundError'))
-DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'WINDOW_NOT_FOUND', 'NO_FOCUS'))
+DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'BINDING_EXPIRED',
+                               'WINDOW_NOT_FOUND', 'NO_FOCUS'))
 BIND_STAGES = frozenset("""
     BINDING_EXPIRED INVALID_REQUEST ACCESSIBILITY_DENIED ALREADY_BOUND BUNDLE_PATH_MISSING
     BUNDLE_PATH_FORMAT_INVALID BUNDLE_PATH_VALIDATION_FAILED NOT_ENUMERATED MULTIPLE_MATCHES

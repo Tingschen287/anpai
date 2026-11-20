@@ -416,22 +416,32 @@ class AXBoundaryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='anpai-ui-', dir='/private/tmp') as tmp:
             self.check_swift('binding', tmp)
 
-    def test_recovery_does_not_press_when_there_is_no_known_cancel(self):
+    def test_recovery_uses_targeted_escape_when_top_modal_has_no_known_cancel(self):
         source = (harness.HERE / 'AXDriver.swift').read_text()
         dismiss = source.split('func dismiss(', 1)[1].split('func error(', 1)[0]
         self.assertIn('["bot-cancel", "work-content-close"]', dismiss)
         self.assertIn('kAXCancelButtonAttribute', dismiss)
-        self.assertNotIn('kAXCancelAction', source)
-        self.assertNotIn('dropFirst()', dismiss)
+        self.assertIn('tree.modals.last', dismiss)
         self.assertNotIn('"title":', dismiss)
-        self.assertNotIn('.first', dismiss)
+        self.assertIn('.postToPid(', source)
+        self.assertNotIn('.post(tap:', source)
 
         ax = Mock()
-        ax.call.return_value = {'ok': False, 'error': 'MODAL_UNCLOSABLE'}
+        ax.call.side_effect = [
+            {'ok': False, 'error': 'MODAL_UNCLOSABLE'},
+            {'ok': True, 'state': 'escape'},
+            {'ok': True, 'state': 'closed'},
+            {'ok': True, 'state': 'clear'},
+        ]
         ui = runtime.UI(ax, None, {'id': 'supervisor'})
-        with self.assertRaisesRegex(runtime.CheckFailed, '缺少已知的取消或关闭控件'):
+        with patch.object(runtime.time, 'sleep'), patch.object(runtime, 'wait_for', probe_now), \
+             patch.object(ui, 'press') as press, patch.object(ui, 'lead') as lead, \
+             patch.object(ui, 'element', return_value={'role': 'AXTextArea'}):
             ui.recover()
-        ax.call.assert_called_once_with('dismiss')
+        self.assertEqual(ax.call.call_args_list, [call('dismiss'), call('escape_modal'),
+                                                 call('dismiss'), call('dismiss')])
+        press.assert_called_once_with('section-conversation', timeout=8)
+        lead.assert_called_once_with({'id': 'supervisor'})
 
     def test_stop_requires_the_current_owned_session_and_turn(self):
         self.check_swift('turn')
@@ -949,8 +959,7 @@ class ResultTests(unittest.TestCase):
     def test_other_trees_and_ax_errors_keep_original_failure_and_continue(self):
         replies = ({'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXWindow'}]},
                    {'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXButton'}]},
-                   {'ok': True, 'nodes': []}, {'ok': False, 'error': 'ACCESSIBILITY_DENIED'},
-                   {'ok': False, 'error': 'INVALID_APP'})
+                   {'ok': True, 'nodes': []}, {'ok': False, 'error': 'ACCESSIBILITY_DENIED'})
         for reply in replies:
             with self.subTest(reply=reply), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
                 root = Path(tmp)
@@ -969,6 +978,50 @@ class ResultTests(unittest.TestCase):
                 self.assertEqual(suite.rows[1][2], '通过')
                 ui.recover.assert_called_once_with()
                 later.assert_called_once_with()
+
+    def test_lost_app_binding_stops_m2_without_recovery_or_m2_work(self):
+        for error in ('INVALID_APP', 'BINDING_EXPIRED'):
+            with self.subTest(error=error), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+                root = Path(tmp)
+                (root / 'service.log').write_text('')
+                service = Mock(root=root)
+                ui = Mock(run_id='safe', notes=[])
+                ui.ax.call.return_value = {'ok': False, 'error': error}
+                later = Mock(return_value='通过')
+                with patch.object(runtime, 'RESULTS', root):
+                    suite = runtime.Suite(ui, service)
+                    suite.run('m2-19', Mock(side_effect=runtime.CheckFailed('等待超时：新建 bot 表单')))
+                    suite.run('m2-20', later)
+                self.assertIn(error, suite.rows[0][3])
+                self.assertEqual(suite.rows[1][2:4], ('未执行', '本轮 App 的 AX 绑定已失效，提前结束本轮'))
+                ui.ax.call.assert_called_once_with('tree')
+                ui.recover.assert_not_called()
+                later.assert_not_called()
+                self.assertEqual(json.loads((root / 'safe-m2-19-ax.json').read_text())['error'], error)
+
+    def test_residual_modal_skips_later_independent_steps_after_one_escape(self):
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            root = Path(tmp)
+            (root / 'service.log').write_text('')
+            service = Mock(root=root)
+            ax = Mock()
+            replies = {'tree': {'ok': True, 'nodes': [{'role': 'AXApplication'}, {'role': 'AXWindow'},
+                                                     {'role': 'AXSheet'}]},
+                       'focus': {'ok': False}, 'dismiss': {'ok': False, 'error': 'MODAL_UNCLOSABLE'},
+                       'escape_modal': {'ok': True, 'state': 'escape'}}
+            ax.call.side_effect = lambda command: replies[command]
+            ui = runtime.UI(ax, service, {'id': 'supervisor'})
+            later = Mock(return_value='通过')
+            with patch.object(runtime, 'RESULTS', root), patch.object(runtime.time, 'sleep'):
+                suite = runtime.Suite(ui, service)
+                suite.run('m2-19', Mock(side_effect=runtime.CheckFailed('预期步骤失败')))
+                suite.run('m2-20', later)
+            self.assertIn('界面恢复失败', suite.rows[0][3])
+            self.assertEqual(suite.rows[1][2:4], ('未执行', '上一步残留弹层，提前结束本轮'))
+            self.assertEqual([c.args[0] for c in ax.call.call_args_list],
+                             ['tree', 'focus', 'dismiss', 'escape_modal', 'dismiss', 'tree', 'focus'])
+            later.assert_not_called()
+            self.assertTrue((root / f'{ui.run_id}-m2-19-recovery-ax.json').is_file())
 
     def test_failure_saves_redacted_artifacts_before_recovery_and_runs_independent_steps(self):
         class App:
@@ -1089,6 +1142,21 @@ class M2StaffTests(unittest.TestCase):
                 with self.assertRaisesRegex(runtime.CheckFailed, 'bot-name'):
                     ui.set_bot_fields(fields)
 
+    def test_bot_form_requires_editor_controls_in_the_same_sheet(self):
+        rows = [
+            {'role': 'AXWindow', 'parent': None},
+            {'role': 'AXSheet', 'parent': 0},
+            {'role': 'AXGroup', 'parent': 1},
+            {'role': 'AXTextField', 'id': 'bot-name', 'parent': 2},
+            {'role': 'AXPopUpButton', 'id': 'bot-role-lead', 'parent': 2},
+            {'role': 'AXButton', 'id': 'bot-cancel', 'parent': 2},
+            {'role': 'AXButton', 'id': 'bot-save', 'parent': 2},
+        ]
+        self.assertTrue(milestones.bot_form_present(rows))
+        self.assertFalse(milestones.bot_form_present([*rows[:-1], {**rows[-1], 'parent': 0}]))
+        other_sheet = {'role': 'AXSheet', 'parent': 0}
+        self.assertFalse(milestones.bot_form_present([*rows[:-1], other_sheet, {**rows[-1], 'parent': 6}]))
+
     def test_m2_staff_reports_sheet_validation_after_accepted_save(self):
         # m2-19: accepted clicks leave an enabled save button and a 28-character
         # static text in the form. The live helper returns only exact-match bits.
@@ -1104,14 +1172,16 @@ class M2StaffTests(unittest.TestCase):
             {'id': 'bot-brief', 'role': 'AXTextField', 'parent': 3, 'value_length': 11, 'enabled': True},
             {'role': 'AXStaticText', 'parent': 3, 'value_length': 28, 'enabled': True},
             {'id': 'bot-save', 'role': 'AXButton', 'parent': 3, 'description_length': 2, 'enabled': True},
+            {'id': 'bot-cancel', 'role': 'AXButton', 'parent': 3, 'enabled': True},
         ]
         for error_parent in (3, 1):
             with self.subTest(error_parent=error_parent):
                 ui = Mock(notes=[])
                 ui.service.get.return_value = {'items': []}
                 ui.press_once.return_value = {'ok': True}
+                ui.wait_text.side_effect = lambda text, **_: self.assertEqual(text, '员工')
                 rows[8]['parent'] = error_parent
-                ui.nodes.side_effect = lambda labels: [
+                ui.nodes.side_effect = lambda labels=(): [
                     {**row, 'matches': [label == validation and i == 8 for label in labels]}
                     for i, row in enumerate(rows)
                 ]
@@ -1140,6 +1210,12 @@ class M2StaffTests(unittest.TestCase):
         edited = {**worker, 'name': 'UI改名执行', 'version': 2,
                   'executors': [{**executor, 'effort': 'medium'}, fallback]}
         ui = Mock(notes=[])
+        ui.nodes.return_value = [
+            {'role': 'AXSheet', 'parent': None},
+            {'role': 'AXTextField', 'id': 'bot-name', 'parent': 0},
+            {'role': 'AXButton', 'id': 'bot-cancel', 'parent': 0},
+            {'role': 'AXButton', 'id': 'bot-save', 'parent': 0},
+        ]
         ui.service.workspace = Path('/fixture')
         ui.send.return_value.session_id = 'old'
         ui.bot_sessions.return_value = [{'id': 'old', 'bot_version': 1, 'cli': 'fake'}]

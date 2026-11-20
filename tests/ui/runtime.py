@@ -27,6 +27,10 @@ class CheckFailed(AssertionError):
     """The message is a fixed test label, safe to save in the report."""
 
 
+class ResidualModal(CheckFailed):
+    """Recovery could still see a modal after trying to dismiss it."""
+
+
 def require(condition, label):
     if not condition:
         raise CheckFailed(label)
@@ -136,14 +140,26 @@ class UI:
         self.bot = bot
 
     def recover(self):
-        for _ in range(4):
+        escaped = False
+        for _ in range(5):
             reply = self.ax.call('dismiss')
-            require(reply.get('ok') is True, '弹层缺少已知的取消或关闭控件')
-            if reply.get('state') == 'clear':
-                break
+            if reply.get('ok') is True:
+                if reply.get('state') == 'clear':
+                    break
+            else:
+                error = reply.get('error', '')
+                require(error == 'MODAL_UNCLOSABLE' or error.startswith('AX_-'), '无法检查本轮窗口的弹层')
+                if escaped:
+                    raise ResidualModal('尝试 Esc 后弹层仍未关闭')
+                escaped = True
+                if self.ax.call('escape_modal').get('ok') is not True:
+                    raise ResidualModal('本轮窗口的弹层无法通过 Esc 关闭')
             time.sleep(.15)
         else:
-            raise CheckFailed('已知弹层未关闭')
+            reply = self.ax.call('dismiss', inspect_only=True)
+            require(reply.get('ok') is True, '无法确认弹层已关闭')
+            if reply.get('state') != 'clear':
+                raise ResidualModal('弹层未关闭')
         self.press('section-conversation', timeout=8)
         self.lead(self.supervisor)
         wait_for(lambda: self.element('conversation-input') is not None, '恢复后回到会话', 8)
@@ -307,7 +323,18 @@ class UI:
 class Suite:
     def __init__(self, ui, service):
         self.ui, self.service, self.rows, self.ok = ui, service, [], {}
-        self.stopped = False
+        self.stop_reason = None
+
+    def window_failure(self, tree):
+        error = tree.get('error')
+        if error in ('INVALID_APP', 'BINDING_EXPIRED'):
+            self.stop_reason = '本轮 App 的 AX 绑定已失效，提前结束本轮'
+            return f'本轮 App 的 AX 绑定已失效（{error}）'
+        nodes = tree.get('nodes', [])
+        if error == 'WINDOW_NOT_FOUND' or (error is None and len(nodes) == 1 and nodes[0].get('role') == 'AXApplication'):
+            self.stop_reason = '窗口不可见，提前结束本轮'
+            return '窗口不可见（可能锁屏或熄屏）'
+        return None
 
     def failure(self, name, title, exc, *, ax=None):
         if self.ui:
@@ -315,18 +342,14 @@ class Suite:
         stamp = self.ui.run_id if self.ui else run_id()
         detail = str(exc) if isinstance(exc, CheckFailed) else type(exc).__name__
         evidence, tree = record(RESULTS, stamp, name, self.service, ax)
-        nodes = tree.get('nodes', [])
-        if (tree.get('error') == 'WINDOW_NOT_FOUND' or
-                ('error' not in tree and len(nodes) == 1 and nodes[0].get('role') == 'AXApplication')):
-            detail = '窗口不可见（可能锁屏或熄屏）'
-            self.stopped = True
+        detail = self.window_failure(tree) or detail
         self.ok[name] = False
         return (name, title, '失败', detail, '脱敏元素树', evidence)
 
     def run(self, name, action, *, limitations=None):
         title, depends = STEPS[name]
-        if self.stopped:
-            self.rows.append((name, title, '未执行', '窗口不可见，提前结束本轮', '无', '无'))
+        if self.stop_reason:
+            self.rows.append((name, title, '未执行', self.stop_reason, '无', '无'))
             self.ok[name] = False
             return
         blocked = [item for item in depends if not self.ok.get(item)]
@@ -339,12 +362,15 @@ class Suite:
             detail = action()
         except Exception as exc:
             row = self.failure(name, title, exc)
-            if not self.stopped:
+            if not self.stop_reason:
                 try:
                     self.ui.recover()
                 except Exception as recovery:
-                    evidence, _ = record(RESULTS, self.ui.run_id, name + '-recovery', self.service, self.ui.ax)
+                    evidence, tree = record(RESULTS, self.ui.run_id, name + '-recovery', self.service, self.ui.ax)
                     detail = str(recovery) if isinstance(recovery, CheckFailed) else type(recovery).__name__
+                    if isinstance(recovery, ResidualModal):
+                        self.stop_reason = '上一步残留弹层，提前结束本轮'
+                    detail = self.window_failure(tree) or detail
                     row = (*row[:3], row[3] + '；界面恢复失败：' + detail, row[4], row[5] + '，' + evidence)
         else:
             self.ok[name] = True
