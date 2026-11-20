@@ -53,15 +53,22 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             parse_config({'unknown': True})
 
-    async def test_point_14_clock_is_scoped_and_validated(self):
+    async def test_point_13_and_14_clocks_are_scoped_and_validated(self):
         with tempfile.TemporaryDirectory(prefix='m3c-', dir='/private/tmp' if sys.platform == 'darwin' else None) as root:
-            with patch.dict(os.environ, {'ANPAI_M3_POINT14_CLOCK': '2027-11-18T12:00:00+00:00'}):
-                fixture = configure(Path(root) / '14', '14')
-                self.assertEqual(fixture['point14_clock'], '2027-11-18T12:00:00+00:00')
-                self.assertNotIn('point14_clock', configure(Path(root) / '13', '13'))
-            with patch.dict(os.environ, {'ANPAI_M3_POINT14_CLOCK': '2027-11-18T12:00:00'}):
-                with self.assertRaisesRegex(ValueError, 'needs a timezone'):
-                    configure(Path(root) / 'invalid', '14')
+            with patch.dict(os.environ, {'ANPAI_M3_POINT13_CLOCK': '2027-11-18T12:00:00+00:00',
+                                         'ANPAI_M3_POINT14_CLOCK': '2027-11-19T12:00:00+00:00'}):
+                thirteen = configure(Path(root) / '13', '13')
+                fourteen = configure(Path(root) / '14', '14')
+                self.assertEqual(thirteen['point13_clock'], '2027-11-18T12:00:00+00:00')
+                self.assertEqual(fourteen['point14_clock'], '2027-11-19T12:00:00+00:00')
+                self.assertNotIn('point14_clock', thirteen)
+                self.assertNotIn('point13_clock', fourteen)
+                self.assertNotIn('point13_clock', configure(Path(root) / '12', '12'))
+            for point in ('13', '14'):
+                with self.subTest(point=point):
+                    with patch.dict(os.environ, {'ANPAI_M3_POINT' + point + '_CLOCK': '2027-11-18T12:00:00'}):
+                        with self.assertRaisesRegex(ValueError, 'needs a timezone'):
+                            configure(Path(root) / ('invalid-' + point), point)
 
     async def test_no_real_connector_even_with_ambient_opt_in(self):
         with tempfile.TemporaryDirectory() as root:

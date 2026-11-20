@@ -263,6 +263,28 @@ class WakeCases:
         self.assertEqual(observed['external_inputs'], [])
         self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
 
+        self.fresh_wake()
+        bot = self.wake_setup()
+        self.m3('f2', action='delivery', paused=True)
+        self.m3('f4', clock='2026-11-11T23:59:59+00:00')
+        event, _ = self.post_event('utc-midnight', 'admit before midnight')
+        self.assertEqual(event['received_at'], '2026-11-11T23:59:59+00:00')
+        self.wait(lambda: next(e for e in self.events() if e['id'] == event['id'])
+                  ['processing'].get('reason') == 'QUEUED', '午夜前完成额度准入')
+        self.m3('f4', clock='2026-11-12T00:00:01+00:00')
+        self.m3('f2', action='delivery', paused=False)
+        self.m3('f2', action='drain', bot_id=bot['id'])
+        blocked = self.settled_event(event['id'])
+        self.assertEqual(blocked['processing']['status'], 'limited')
+        self.assertEqual(blocked['processing']['reason'], '当前额度不足或准入窗口已变化')
+        self.assertEqual(self.observe()['external_starts'], [])
+        self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
+        source_rows = [r for r in self.http('GET', '/v1/limits')['items']
+                       if r['scope'] == 'source' and r['metric'] == 'wakeups']
+        self.assertEqual([(r['window_start'], r['used']) for r in source_rows],
+                         [('2026-11-11T00:00:00Z', 1)],
+                         '跨日复核不得把原准入扣账移到新窗口')
+
     def test_14_quota_restart_and_clock(self):
         from quota_recovery import check_quota_crashes
         check_quota_crashes(self)

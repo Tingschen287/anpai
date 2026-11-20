@@ -46,13 +46,12 @@ def configure(root, point):
     (root / 'workspace/m3/brief.md').write_text('M3 acceptance fixture\n', encoding='utf-8')
     cfg.update(studio='m3', brief='m3/brief.md', real_enabled=False, claude=None,
                control_argv=[sys.executable, '-B', str(HERE / 'driver.py'), str(root / 'config.json')])
-    if point == '13':
-        cfg['point13_clock'] = '2026-11-12T23:59:59+00:00'
-    if point == '14':
-        clock = datetime.fromisoformat(os.getenv('ANPAI_M3_POINT14_CLOCK', '2026-11-11T12:00:00+00:00'))
+    if point in ('13', '14'):
+        variable = 'ANPAI_M3_POINT' + point + '_CLOCK'
+        clock = datetime.fromisoformat(os.getenv(variable, '2026-11-11T12:00:00+00:00'))
         if clock.tzinfo is None or clock.utcoffset() is None:
-            raise ValueError('point 14 fixture clock needs a timezone')
-        cfg['point14_clock'] = clock.isoformat()
+            raise ValueError('point ' + point + ' fixture clock needs a timezone')
+        cfg['point' + point + '_clock'] = clock.isoformat()
     m1.dump(root / 'config.json', cfg)
     # No M3 fault is armed here. An unwired boundary refuses to start.
     m1.dump(root / 'test-config.json', {

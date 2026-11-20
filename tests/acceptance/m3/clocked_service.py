@@ -40,6 +40,18 @@ def main():
             return original_record(*args, **kwargs)
 
         store.record_event = record_with_clock
+        original_reset = store.reset_limits
+
+        def reset_with_clock(*args, **kwargs):
+            from core.store import sqlite
+            original_now = sqlite._now
+            sqlite._now = lambda: quota.clock().isoformat().replace('+00:00', 'Z')
+            try:
+                return original_reset(*args, **kwargs)
+            finally:
+                sqlite._now = original_now
+
+        store.reset_limits = reset_with_clock
 
     M3.bind, M3.f4 = bind_with_clock, f4_with_clock
     sys.argv = ['core.api', *sys.argv[3:]]
