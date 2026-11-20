@@ -243,7 +243,7 @@ class WakeCases:
         self.settled_event(event['id'])
         self.assertEqual(self.observe()['external_starts'], [])
         self.fresh_wake()
-        # Exercise the startup default without wake_setup/F4 or an injected clock.
+        # Exercise the startup default without wake_setup/F4; the clock wrapper does not configure limits.
         limits_path = self.root / 'data/limits.json'
         self.assertFalse(limits_path.exists())
         fixture = json.loads((self.root / 'test-config.json').read_text())
