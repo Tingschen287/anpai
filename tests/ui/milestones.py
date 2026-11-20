@@ -6,6 +6,7 @@ BOT_FIELDS = {'bot-name': 'name', 'bot-studio': 'studio', 'bot-brief': 'brief'}
 EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
 BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'waiting': '等待中', 'done': '已完成',
                 'unknown': '状态未知', 'dropped': '已取消'}
+BOT_FORM_VALIDATION = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
 MISSING_STAFF = '界面没有这个入口：员工页新建及编辑 bot'
 MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
 
@@ -14,6 +15,28 @@ def named_bot(service, name):
     matches = [bot for bot in service.get('/v1/bots')['items'] if bot['name'] == name]
     require(len(matches) <= 1, '重复保存生成了多个同名 bot')
     return matches[0] if matches else None
+
+
+def created_bot(ui, name):
+    saved = named_bot(ui.service, name)
+    if saved is not None:
+        return saved
+
+    sheet_by_node, saves, validation_errors = [], set(), set()
+    for index, row in enumerate(ui.nodes((BOT_FORM_VALIDATION,))):
+        parent = row.get('parent')
+        sheet = sheet_by_node[parent] if type(parent) is int and 0 <= parent < index else None
+        if row.get('role') == 'AXSheet':
+            sheet = index
+        sheet_by_node.append(sheet)
+        if sheet is None:
+            continue
+        if row.get('id') == 'bot-save':
+            saves.add(sheet)
+        if row.get('role') == 'AXStaticText' and row.get('matches') == [True]:
+            validation_errors.add(sheet)
+    require(not saves & validation_errors, '新建 bot 表单校验拒绝保存：' + BOT_FORM_VALIDATION)
+    return None
 
 
 def m2_staff(ui):
@@ -55,7 +78,7 @@ def m2_staff(ui):
         else:
             click = 'AX 点击失败'
         ui.notes.append(attempt + click)
-        saved = wait_for(lambda: named_bot(service, name), 'HTTP 读回新建 bot')
+        saved = wait_for(lambda: created_bot(ui, name), 'HTTP 读回新建 bot')
         require(saved['type'] == role and saved['version'] == 1 and saved['studio'] == 'ui'
                 and saved['brief'] == 'ui/brief.md', '新建 bot 类型、版本、工作目录和说明')
         expected = [{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}]

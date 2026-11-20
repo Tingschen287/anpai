@@ -113,7 +113,7 @@ def scenarios(ui, bot):
         wait_for(lambda: any(s['state'] == 'unknown' and s['id'] == turn.session_id
                              for s in ui.bot_sessions(bot)), '重启后状态未知')
         ui.wait_text('状态未知', 40)
-        ui.open_session(bot, lambda: ui.confirm('resume', 'conversation-resume'))
+        ui.open_session(bot, 'conversation-resume', resume_from=turn.session_id)
         resumed = ui.send('UI续接：最初的标记？')
         ui.wait_text(RESUMED_MARKER, label='续接后的标记')
         ui.reply(resumed, RESUMED_MARKER)
@@ -127,7 +127,7 @@ def scenarios(ui, bot):
         wait_for(lambda: any(s['id'] == turn.session_id and s['state'] == 'unknown' for s in ui.bot_sessions(bot)),
                  '新建前旧会话在服务重启后状态未知')
         ui.wait_text('状态未知', 40)
-        ui.open_session(bot, lambda: ui.press('conversation-start'))
+        ui.open_session(bot, 'conversation-start')
         return '从状态未知的新建会话按钮建立新会话。'
 
     suite.run('m1-2', default_bot)

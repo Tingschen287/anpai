@@ -144,17 +144,32 @@ class UI:
     def latest(self, bot):
         return max(self.bot_sessions(bot), key=lambda s: s['started_at'], default=None)
 
-    def open_session(self, bot, action):
+    def open_session(self, bot, submit, *, resume_from=None):
         require(self.bot is not None and self.bot['id'] == bot['id'], '未选中要建会话的测试 bot')
-        previous = {s['id'] for s in self.bot_sessions(bot)}
-        action()
+        previous = {s['id']: s for s in self.bot_sessions(bot)}
+        source = previous.get(resume_from)
+        if resume_from is not None:
+            require(resume_from in self.sessions and source and source['state'] == 'unknown'
+                    and source['cli_session_id'], '续接前无法核对本轮旧会话')
 
         def created():
             sessions = [s for s in self.bot_sessions(bot) if s['id'] not in previous]
             require(len(sessions) <= 1, '一次新建或续接产生了多个会话')
-            return sessions[0] if sessions else None
+            if not sessions:
+                return None
+            session = sessions[0]
+            if source is not None:
+                require(session['origin'] == 'human'
+                        and all(session[key] == source[key]
+                                for key in ('cli', 'cli_session_id', 'bot_version', 'workdir')),
+                        '续接读回的新会话与本轮旧会话不匹配')
+            return session
 
-        session = wait_for(created, '服务读回新会话')
+        if source is None:
+            self.press(submit)
+            session = wait_for(created, '服务读回新会话')
+        else:
+            session = self.confirm('resume', submit, created)
         self.sessions.add(session['id'])
         return session
 
@@ -206,7 +221,7 @@ class UI:
                 self.stop_turn(turn)
             state = wait_for(input_state, '会话可写或可新建', 15)
         if state == 'start':
-            self.open_session(bot, lambda: self.press('conversation-start'))
+            self.open_session(bot, 'conversation-start')
             wait_for(lambda: self.element('conversation-input', action='set'), '新会话可写', 35)
         current = self.latest(bot)
         require(current is not None and current['id'] in self.sessions, '就绪会话不属于本轮')
@@ -245,32 +260,37 @@ class UI:
 
         wait_for(found, '本轮工具事件包含成功回执', 50)
 
-    def confirm(self, flow, submit):
+    def confirm(self, flow, submit, receipt):
         require(self.ax.call('arm_confirmation', trigger=flow).get('ok') is True, '无法记录提交前弹层')
         self.press(submit)
         wait_for(lambda: self.ax.call('modal').get('ok') is True, '提交后没出现弹层', 12)
-        reply = {}
 
-        def confirmed():
-            nonlocal reply
+        def clicked():
             reply = self.ax.call('confirm')
-            return reply.get('ok') is True
+            error = reply.get('error', '')
+            if error == 'MODAL_NOT_FOUND':
+                raise CheckFailed('确认时找不到匹配的弹层')
+            # The native action can take effect even if AX reports an error.
+            if reply.get('ok') is True or error.startswith('AX_'):
+                return reply
+            return None
 
-        try:
-            wait_for(confirmed, '弹层里找不到按钮', 12)
-        except CheckFailed:
-            if reply.get('error') == 'MODAL_NOT_FOUND':
-                raise CheckFailed('确认时找不到匹配的弹层') from None
-            if str(reply.get('error', '')).startswith('AX_'):
-                raise CheckFailed('弹层里的确认按钮无法点击') from None
-            raise
+        reply = wait_for(clicked, '弹层里找不到按钮', 12)
+        label = '确认后服务未确认结果' if reply.get('ok') is True else '确认点击回执异常，服务未确认结果'
+        return wait_for(receipt, label)
 
     def answer(self, decision, index):
         self.press('decisions')
         self.wait_text(decision['context'], label='当前决定题目')
         self.press(f"decision-{decision['id']}-option-{index}")
-        self.confirm('decision', f"decision-{decision['id']}-submit")
-        wait_for(lambda: self.decision(decision['context'])['state'] == 'answered', '签名答复')
+
+        def signed_answer():
+            saved = self.decision(decision['context'])
+            return bool(saved and saved['id'] == decision['id'] and saved['state'] == 'answered'
+                        and saved['answer'] == decision['options'][index]
+                        and saved.get('answered_via') == 'mac_signed' and saved.get('answered_by'))
+
+        self.confirm('decision', f"decision-{decision['id']}-submit", signed_answer)
         self.wait_text('已验证', label='界面显示已验证')
 
 
