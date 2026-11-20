@@ -638,15 +638,28 @@ class MS:
             raise ValueError('invalid supervisor tool attempts')
         backend = self.tm.backend
         token = backend.identities.token(session['id'])
-        if not token:
-            raise ValueError('tool probe requires a registered session')
+        if session['origin'] == 'event':
+            fake = backend.connectors['fake']
+            matches = [(spec, env) for spec, env in zip(fake.external_starts, fake.external_environments)
+                       if spec['id'] == session['id']]
+            if len(matches) != 1:
+                raise ValueError('tool probe requires an observed external launch')
+            spec, environment = matches[0]
+            policy = spec['external_policy']
+            if token is not None or environment != {} or policy['tools'] != [] or policy['shared_memory'] is not False:
+                raise ValueError('external turn has tools, shared memory or a callback identity')
+            headers = {}
+        else:
+            if not token:
+                raise ValueError('tool probe requires a registered session')
+            headers = {'X-Anpai-Session': token}
         before = len(self.audit())
         verdicts = []
         with self.tool_effects() as counts:
             for attempt in attempts:
                 prior = dict(counts)
                 try:
-                    backend.handle('post_supervisor_tool', {}, {}, attempt, {'X-Anpai-Session': token})
+                    backend.handle('post_supervisor_tool', {}, {}, attempt, headers)
                 except APIError as exc:
                     if exc.status != 403:
                         raise

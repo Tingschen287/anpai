@@ -171,7 +171,7 @@ class M3Runtime:
             return
         if not self.bindings.may_triage(event_id):
             return
-        text = self.intake.files.read(event['raw_ref'])
+        text = self.intake.event_text(event)
         matched = []
         for row in rows(store, 'SELECT id FROM bots ORDER BY rowid'):
             bot = store.get_bot(row['id'])

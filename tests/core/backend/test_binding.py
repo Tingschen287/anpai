@@ -1,5 +1,6 @@
 """Binding authorization, session isolation and delivery receipts."""
 import asyncio
+import json
 import tempfile
 import unittest
 import uuid
@@ -168,6 +169,72 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(runtime.bindings.ledger.delivery(followup)['state'], 'queued')
         self.assertEqual(len(self.driver.sent), 1)
 
+    def test_followup_filters_text_using_current_policy(self):
+        self.driver.hold = True
+        first, _ = self.first_assignment()
+        runtime = self.backend.m3
+        marker = 'synthetic-filter-marker'
+        followup = self.emit('filtered', 'Public follow-up ' + marker)
+        asyncio.run(runtime.process(followup))
+        self.assertEqual(runtime.bindings.ledger.delivery(followup)['state'], 'queued')
+        self.assertEqual(len(self.driver.sent), 1)
+        self.backend.intake.files.secrets = (marker,)
+        first_turn, _ = self.driver.sent[0]
+        self.driver.hold = False
+        self.driver.complete(first_turn)
+        asyncio.run(runtime.work.finish(first, 'worker', first_turn.id))
+
+        turn, payload = self.driver.sent[-1]
+        self.assertEqual(turn.event_id, followup)
+        self.assertTrue(marker not in payload, 'connector input contains the synthetic secret')
+        envelope = json.loads(payload)
+        self.assertEqual(envelope['raw_text'], 'Public follow-up [REDACTED]')
+        files = self.backend.intake.files
+        self.assertEqual(files.read(envelope['raw_ref']), envelope['raw_text'])
+        message, = self.store.list_messages(turn.session['id'])['items']
+        self.assertTrue(marker not in files.read(message['body_ref']), 'message contains the synthetic secret')
+
+    def test_tripped_global_quota_keeps_followups_limited(self):
+        self.first_assignment()
+        quota = self.backend.m3.quota
+        quota.limits['global', 'wakeups'] = 1
+        self.store.configure_limits(quota.limits)
+        over = self.emit('trip-limit', 'Trip the global bucket')
+        asyncio.run(self.backend.m3.process(over))
+        self.assertEqual(self.store.get_event(over)['processing']['status'], 'limited')
+        self.assertTrue(quota.status()['tripped'])
+
+        followup = self.emit('latched-limit', 'Global bucket is already tripped')
+        asyncio.run(self.backend.m3.process(followup))
+        self.assertEqual(self.store.get_event(followup)['processing']['status'], 'limited')
+        delivery = self.backend.m3.bindings.ledger.delivery(followup)
+        self.assertEqual((delivery['final_route'], delivery['reason']), ('denied', 'RATE_LIMITED'))
+        self.assertEqual(len(self.driver.sent), 1)
+
+    def test_prepared_followup_rechecks_quota_at_send(self):
+        self.first_assignment()
+        runtime = self.backend.m3
+        work = runtime.work
+        launch = work.launch
+
+        def limit_before_send(turn, prompt):
+            quota = runtime.quota
+            quota.limits['thread', 'turns'] = 1
+            self.store.configure_limits(quota.limits)
+            launch(turn, prompt)
+
+        event_id = self.emit('late-limit', 'Prepared before its ceiling changed')
+        with patch.object(work, 'launch', limit_before_send):
+            asyncio.run(runtime.process(event_id))
+
+        self.assertEqual(len(self.driver.sent), 1)
+        row = runtime.bindings.ledger.delivery(event_id)
+        self.assertEqual((row['state'], row['final_route'], row['reason']), ('blocked', 'denied', 'RATE_LIMITED'))
+        self.assertEqual(self.store.get_event(event_id)['processing']['status'], 'limited')
+        asyncio.run(work.finish(event_id, 'worker', row['turn_id'], drain=False))
+        report, = self.store.list_event_usage(event_id)
+        self.assertEqual({charge['amount'] for charge in report['charges']}, {0})
+
     def test_launch_without_input_confirmation_stays_blocked(self):
         self.first_assignment()
         self.driver.acknowledge = False
@@ -180,8 +247,8 @@ class BindingTests(unittest.TestCase):
         self.assertIsNone(row['final_route'])
         self.assertEqual(len(self.driver.sent), 2)
 
-    def backlog(self):
-        event_id = self.emit('backlog', 'Pending follow-up')
+    def backlog(self, text='Pending follow-up'):
+        event_id = self.emit('backlog', text)
         with patch.object(self.backend.m3.work, 'busy', return_value=True):
             asyncio.run(self.backend.m3.process(event_id))
         row = self.backend.m3.bindings.ledger.delivery(event_id)
@@ -211,6 +278,71 @@ class BindingTests(unittest.TestCase):
         self.assertEqual((row['state'], row['final_route'], row['turn_id']), ('rerouted', 'triage', None))
         self.assertEqual(self.store.get_event(event_id)['route'], 'list')
         self.assertEqual(len(self.driver.sent), 1)
+
+    def normal_wake_listener(self):
+        definition = self.store.get_bot('worker')['definition']
+        listen = {'version': 1, 'rules': [{'match': {'source': 'source'}, 'route': 'wake'}]}
+        self.store.create_bot('other-worker', 'Other worker', {**definition, 'listen': listen})
+        seen = []
+
+        async def triage(data):
+            seen.append(data['text'])
+            return {'summary': 'Rerouted summary', 'category': 'note', 'urgency': 'normal'}
+
+        self.backend.m3.intake.triage = triage
+        return seen
+
+    def drop_task(self):
+        self.backend.handle('patch_tasks_id', {'id': 'task'}, {}, {'state': 'dropped'},
+                            {'Idempotency-Key': 'drop', 'If-Match': '"1"'})
+
+    def test_task_cancel_reroutes_through_current_filters_and_normal_quota(self):
+        self.first_assignment()
+        runtime = self.backend.m3
+        marker = 'synthetic-backlog-filter-marker'
+        event_id, original = self.backlog('Pending follow-up ' + marker)
+        runtime.intake.files.secrets = (marker,)
+        seen = self.normal_wake_listener()
+        runtime.quota.limits['thread', 'turns'] = 1
+        self.store.configure_limits(runtime.quota.limits)
+        self.drop_task()
+        asyncio.run(runtime.process(event_id))
+        asyncio.run(runtime.process(event_id))
+
+        self.assertEqual(seen, ['Pending follow-up [REDACTED]'])
+        event = self.store.get_event(event_id)
+        self.assertEqual((event['route'], event['processing']['status']), (None, 'limited'))
+        row = runtime.bindings.ledger.delivery(event_id)
+        self.assertEqual((row['id'], row['state'], row['turn_id']), (original['id'], 'rerouted', None))
+        self.assertEqual(len(self.driver.sent), 1)
+        self.assertEqual(self.store.list_action_invocations(event_id=event_id)['items'], [])
+
+    def test_rerouted_backlog_rechecks_source_at_send(self):
+        self.first_assignment()
+        runtime = self.backend.m3
+        event_id, _ = self.backlog()
+        self.normal_wake_listener()
+        self.drop_task()
+        work = runtime.work
+        launch = work.launch
+        prepared = []
+
+        def revoke_before_send(turn, prompt):
+            prepared.append(turn.id)
+            self.store.update_plugin_access('plugin', expected_revision=2, grants=[])
+            launch(turn, prompt)
+
+        with patch.object(work, 'launch', revoke_before_send):
+            asyncio.run(runtime.process(event_id))
+
+        turn_id, = prepared
+        self.assertEqual(len(self.driver.sent), 1)
+        event = self.store.get_event(event_id)
+        self.assertEqual(event['processing'], {'stage': 'routed', 'status': 'limited', 'reason': 'FORBIDDEN'})
+        asyncio.run(work.finish(event_id, 'other-worker', turn_id, drain=False))
+        report, = self.store.list_event_usage(event_id)
+        self.assertEqual({charge['amount'] for charge in report['charges']}, {0})
+        self.assertEqual(self.store.list_action_invocations(event_id=event_id)['items'], [])
 
     def test_revoke_denies_backlog_and_preserves_confirmed_delivery(self):
         _, binding = self.first_assignment()

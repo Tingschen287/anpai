@@ -157,6 +157,9 @@ class Intake:
             processing['reason'] = reason
         return self.store.set_event_processing(event_id, processing, **kwargs)
 
+    def event_text(self, event):
+        return self.files.filter(self.files.read(event['raw_ref']))
+
     async def process(self, event_id, bot_id, *, retry=False):
         """Explicit processing/retry; failures never schedule their own retry."""
         async with self._processing:
@@ -169,7 +172,7 @@ class Intake:
                 raise StoreError('CONFLICT')
             self.store.link_event(event_id, {'bot_id': bot_id}, link_key='intake-target')
             try:
-                text = self.files.read(event['raw_ref'])
+                text = self.event_text(event)
                 if event['triage'] is None:
                     self._state(event_id, 'received', 'processing')
                     if self.triage is None:

@@ -1,5 +1,6 @@
 """Test-only observations at call boundaries and CPython network/process audit exits."""
 import asyncio
+from pathlib import Path
 import socket
 import subprocess
 import sys
@@ -29,7 +30,21 @@ class Effects:
         sys.addaudithook(self.audit)
 
     def record(self, kind, args=()):
+        checking = getattr(self.local, 'checking', None)
+        if checking is not None:
+            checking.append(kind)
+            raise ProbeHit(kind)
         item = {'kind': kind}
+        if kind == 'plugin._send' and len(args) == 2:
+            packet = args[1]
+            if (isinstance(packet, dict) and set(packet) == {'jsonrpc', 'id', 'result'}
+                    and packet['jsonrpc'] == '2.0'
+                    and type(packet['id']) is int and packet['result'] == {'accepted': True}):
+                item['event_ack_id'] = packet['id']
+        if kind == 'socket.sendto' and args[0].family == socket.AF_UNIX and isinstance(args[1], str):
+            address = Path(args[1])
+            if address.name == 'kick.sock' and address.parent.parent == self.fixture.plugins:
+                item['synthetic_kick'] = True
         if kind == 'subprocess.Popen' and len(args) >= 2:
             item['argv'] = list(args[1])
         if kind.startswith('connector.') and args:
@@ -38,8 +53,6 @@ class Effects:
             item['origin'] = session.get('origin')
         with self.lock:
             self.calls.append(item)
-        if getattr(self.local, 'checking', False):
-            raise ProbeHit(kind)
 
     def wrap(self, obj, name, kind):
         original = getattr(obj, name)
@@ -71,8 +84,8 @@ class Effects:
             operations['socket.sendmsg'] = lambda: self.datagram_test(True)
         operations['socket.getaddrinfo'] = lambda: socket.getaddrinfo('127.0.0.1', 0)
         for kind, call in operations.items():
-            self.calls.clear()
-            self.local.checking = True
+            observed = []
+            self.local.checking = observed
             try:
                 if asyncio.iscoroutinefunction(call):
                     asyncio.run(call())
@@ -81,11 +94,10 @@ class Effects:
             except ProbeHit:
                 pass  # Raised only AFTER the real instrumented boundary was counted.
             finally:
-                self.local.checking = False
-            checked[kind] = sum(c['kind'] == kind for c in self.calls)
-            if checked[kind] != 1 or len(self.calls) != 1:
+                del self.local.checking
+            if observed != [kind]:
                 raise AssertionError('effect probe selftest: ' + kind)
-        self.calls.clear()
+            checked[kind] = len(observed)
         return checked
 
     @staticmethod
