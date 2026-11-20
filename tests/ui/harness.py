@@ -74,7 +74,8 @@ def compile_helper(output, *, checks=False):
               + 'let redactedID = "' + REDACTED + '"\n')
     source = schema + (HERE / 'AXDriver.swift').read_text(encoding='utf-8')
     flags = ['-D', 'AX_DRIVER_CHECKS'] if checks else ['-O']
-    subprocess.run(['/usr/bin/swiftc', '-module-cache-path', '/private/tmp/anpai-ui-swift-cache',
+    cache = output.parent / 'module-cache' if checks else '/private/tmp/anpai-ui-swift-cache'
+    subprocess.run(['/usr/bin/swiftc', '-module-cache-path', str(cache),
                     *flags, '-', '-o', str(output)], input=source, encoding='utf-8', check=True, timeout=90)
 
 
@@ -200,20 +201,15 @@ class AX:
             self.stdin, self.stdout = self.process.stdin, self.process.stdout
 
     def call(self, command, **args):
-        self.sequence += 1
-        self.stdin.write(json.dumps({'command': command, 'request': self.sequence, **args}, ensure_ascii=False) + '\n')
-        self.stdin.flush()
-        deadline = time.monotonic() + 8
+        now = time.monotonic()
+        deadline = now + 8
+        retry_until = now + 1
         while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0 or not select.select([self.stdout], [], [], remaining)[0]:
-                raise RuntimeError('辅助功能工具无响应')
-            line = self.stdout.readline()
-            if not line:
-                raise RuntimeError('辅助功能工具已退出')
-            result = json.loads(line)
-            if result.get('request') == self.sequence:
+            result = self._request(command, args, deadline)
+            # The helper sends this only before performing an action.
+            if result.get('error') != 'BINDING_UNAVAILABLE' or time.monotonic() + .1 >= retry_until:
                 break
+            time.sleep(.1)
         if command == 'trusted':
             if self.uses_own_identity:
                 print('辅助功能授权按这个固定文件检查：' + str(HELPER))
@@ -224,6 +220,21 @@ class AX:
                 if not result.get('trusted'):
                     print('若固定文件已启用仍未通过，请给启动它的终端或负责程序授权。')
         return result
+
+    def _request(self, command, args, deadline):
+        self.sequence += 1
+        self.stdin.write(json.dumps({'command': command, 'request': self.sequence, **args}, ensure_ascii=False) + '\n')
+        self.stdin.flush()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([self.stdout], [], [], remaining)[0]:
+                raise RuntimeError('辅助功能工具无响应')
+            line = self.stdout.readline()
+            if not line:
+                raise RuntimeError('辅助功能工具已退出')
+            result = json.loads(line)
+            if result.get('request') == self.sequence:
+                return result
 
     def close(self):
         try:
@@ -318,6 +329,30 @@ class Gate:
             finally:
                 if os.path.exists(name):
                     os.unlink(name)
+
+
+class _ProcBSDInfo(ctypes.Structure):
+    # Darwin's struct proc_bsdinfo (sys/proc_info.h).
+    _fields_ = [('flags_status_xstatus', ctypes.c_uint32 * 3),
+                ('pid', ctypes.c_uint32), ('ppid', ctypes.c_uint32),
+                ('uids_gids_reserved', ctypes.c_uint32 * 7),
+                ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32),
+                ('files_groups_tty_nice', ctypes.c_uint32 * 6),
+                ('seconds', ctypes.c_uint64), ('microseconds', ctypes.c_uint64)]
+
+
+def app_start_time(pid):
+    info = _ProcBSDInfo()
+    try:
+        proc_pidinfo = ctypes.CDLL('/usr/lib/libproc.dylib').proc_pidinfo
+    except OSError:
+        return None
+    proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p, ctypes.c_int)
+    size = ctypes.sizeof(info)
+    if (proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) == size  # PROC_PIDTBSDINFO
+            and (info.pid, info.ppid) == (pid, os.getpid())
+            and info.seconds > 0 and info.microseconds < 1_000_000):
+        return info.seconds, info.microseconds
 
 
 def clean_env():

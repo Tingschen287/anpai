@@ -13,13 +13,13 @@ SUBROLES = frozenset(FIELDS['subroles'])
 REDACTED = '[已隐去]'
 LOG_EXCEPTIONS = frozenset(('OSError', 'TimeoutError', 'RuntimeError', 'ValueError', 'APIError',
                             'BrokenPipeError', 'ConnectionResetError', 'PermissionError', 'FileNotFoundError'))
-DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'BINDING_EXPIRED',
+DIAGNOSTIC_ERRORS = frozenset(('ACCESSIBILITY_DENIED', 'INVALID_APP', 'BINDING_EXPIRED', 'BINDING_UNAVAILABLE',
                                'WINDOW_NOT_FOUND', 'NO_FOCUS'))
 BIND_STAGES = frozenset("""
     BINDING_EXPIRED INVALID_REQUEST ACCESSIBILITY_DENIED ALREADY_BOUND BUNDLE_PATH_MISSING
     BUNDLE_PATH_FORMAT_INVALID BUNDLE_PATH_VALIDATION_FAILED NOT_ENUMERATED MULTIPLE_MATCHES
     PROCESS_START_TIME_UNAVAILABLE PROCESS_START_TIME_MISMATCH DRIVER_PARENT_INVALID APP_NOT_RUNNING
-    BUNDLE_ID_MISMATCH BUNDLE_URL_MISMATCH EXECUTABLE_URL_MISMATCH PARENT_PID_MISMATCH EXIT_WATCH_FAILED
+    BUNDLE_ID_MISMATCH BUNDLE_URL_MISMATCH EXECUTABLE_URL_MISMATCH PARENT_PID_MISMATCH EXIT_WATCH_FAILED PROCESS_EXITED
 """.split())
 BIND_FACTS = ('multiple_enumerated', 'url_present', 'path_matches', 'realpath_matches')
 APP_LOG_LABELS = {
@@ -140,6 +140,10 @@ def record(results, run_id, step, service, ax=None):
             if not reply.get('ok'):
                 code = reply.get('error')
                 tree['error'] = code if code in DIAGNOSTIC_ERRORS else 'AX_ERROR'
+                if code in ('BINDING_EXPIRED', 'BINDING_UNAVAILABLE'):
+                    stage = reply.get('stage')
+                    if isinstance(stage, str) and stage in BIND_STAGES:
+                        tree['stage'] = stage
         except Exception:
             tree = {'error': 'AX_UNAVAILABLE', 'nodes': [], 'focus': None}
     else:

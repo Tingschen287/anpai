@@ -327,9 +327,11 @@ class Suite:
 
     def window_failure(self, tree):
         error = tree.get('error')
-        if error in ('INVALID_APP', 'BINDING_EXPIRED'):
-            self.stop_reason = '本轮 App 的 AX 绑定已失效，提前结束本轮'
-            return f'本轮 App 的 AX 绑定已失效（{error}）'
+        if error in ('INVALID_APP', 'BINDING_EXPIRED', 'BINDING_UNAVAILABLE'):
+            problem = '暂无法验证' if error == 'BINDING_UNAVAILABLE' else '已失效'
+            stage = ' / ' + tree['stage'] if 'stage' in tree else ''
+            self.stop_reason = f'本轮 App 的 AX 绑定{problem}，提前结束本轮'
+            return f'本轮 App 的 AX 绑定{problem}（{error}{stage}）'
         nodes = tree.get('nodes', [])
         if error == 'WINDOW_NOT_FOUND' or (error is None and len(nodes) == 1 and nodes[0].get('role') == 'AXApplication'):
             self.stop_reason = '窗口不可见，提前结束本轮'
@@ -379,11 +381,11 @@ class Suite:
         notes = [*self.ui.notes, limitations] if limitations else self.ui.notes
         self.rows.append((*row[:3], '；'.join([row[3], *notes]), *row[4:]))
 
-    def report(self, normal_exit):
+    def report(self, normal_exit, *, exit_detail=None):
+        exit_detail = exit_detail or ('正常退出。' if normal_exit else '未确认正常退出。')
         lines = ['# 单窗口界面测试结果', '',
                  '时间：' + datetime.now(timezone.utc).isoformat(timespec='seconds'), '',
-                 '本轮为隔离 E1 fake；一次启动，' + ('正常退出。' if normal_exit else '未确认正常退出。') +
-                 'fake 固定答复不能证明真实模型的语义记忆。', '',
+                 '本轮为隔离 E1 fake。' + exit_detail + 'fake 固定答复不能证明真实模型的语义记忆。', '',
                  '| 编号 | 内容 | 结果 | 证据与限制 | 界面证据 | 失败现场 |', '|---|---|---|---|---|---|']
         lines.extend('| ' + ' | '.join(str(x).replace('|', '/').replace('\n', ' ') for x in row) + ' |'
                      for row in self.rows)
