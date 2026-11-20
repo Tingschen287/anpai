@@ -32,6 +32,11 @@ final class ProcessExit {
     }
 }
 
+struct BindFailure: Error {
+    let stage: String
+    var facts: [String: Bool] = [:]
+}
+
 struct Target {
     let pid: pid_t
     let parent: pid_t
@@ -44,48 +49,70 @@ struct Target {
         return String(cString: resolved) == expected
     }
 
-    private static func matchesAppPath(_ url: URL?, _ expected: String) -> Bool {
+    private static func checkAppPath(_ url: URL?, _ expected: String, _ stage: String) throws(BindFailure) {
         guard let path = url?.path,
-              path == expected || path == String(expected.dropFirst("/private".count)) else { return false }
-        return resolves(path, to: expected)
+              path == expected || path == String(expected.dropFirst("/private".count)) else {
+            throw BindFailure(stage: stage, facts: ["url_present": url != nil, "path_matches": false])
+        }
+        guard resolves(path, to: expected) else {
+            throw BindFailure(stage: stage, facts: ["url_present": true, "path_matches": true, "realpath_matches": false])
+        }
     }
 
-    static func bundlePath(_ path: String) -> URL? {
+    static func bundlePath(_ path: String) throws(BindFailure) -> URL {
         let parts = path.split(separator: "/", omittingEmptySubsequences: false)
         guard parts.count == 5, parts[0].isEmpty, parts[1] == "private", parts[2] == "tmp",
               parts[4] == "Anpai.app",
-              parts[3].range(of: #"\Aanpai-ui-[a-z0-9_]{8}\z"#, options: .regularExpression) != nil else { return nil }
+              parts[3].range(of: #"\Aanpai-ui-[a-z0-9_]{8}\z"#, options: .regularExpression) != nil else {
+            throw BindFailure(stage: "BUNDLE_PATH_FORMAT_INVALID")
+        }
         let directory = "/private/tmp/" + parts[3]
         var info = stat()
         guard lstat(directory, &info) == 0, info.st_uid == getuid(),
               info.st_mode & (S_IFMT | 0o777) == (S_IFDIR | 0o700),
               lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-              resolves(path, to: path) else { return nil }
+              resolves(path, to: path) else { throw BindFailure(stage: "BUNDLE_PATH_VALIDATION_FAILED") }
         return URL(fileURLWithPath: path, isDirectory: true)
     }
 
-    static func find(_ path: String) -> Target? {
-        guard let bundle = bundlePath(path) else { return nil }
+    static func find(_ path: String) throws(BindFailure) -> Target {
+        let bundle = try bundlePath(path)
         let parent = getppid()
-        let matches = NSRunningApplication.runningApplications(withBundleIdentifier: "app.anpai.mac").compactMap { app -> Target? in
-            guard let launched = app.launchDate else { return nil }
-            let target = Target(pid: app.processIdentifier, parent: parent, bundle: bundle, launched: launched)
-            return target.application() == nil ? nil : target
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "app.anpai.mac")
+        var firstFailure: BindFailure?
+        let matches = apps.compactMap { app -> Target? in
+            do throws(BindFailure) {
+                guard let launched = app.launchDate else { throw BindFailure(stage: "LAUNCH_DATE_MISSING") }
+                let target = Target(pid: app.processIdentifier, parent: parent, bundle: bundle, launched: launched)
+                _ = try target.application()
+                return target
+            } catch {
+                if firstFailure == nil { firstFailure = error }
+                return nil
+            }
         }
-        return matches.count == 1 ? matches[0] : nil
+        if matches.count == 1 { return matches[0] }
+        var failure = matches.isEmpty ? firstFailure ?? BindFailure(stage: "NOT_ENUMERATED")
+                                      : BindFailure(stage: "MULTIPLE_MATCHES")
+        failure.facts["multiple_enumerated"] = apps.count > 1
+        throw failure
     }
 
-    func application() -> NSRunningApplication? {
-        guard parent > 1, getppid() == parent,
-              let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
-              app.bundleIdentifier == "app.anpai.mac", app.launchDate == launched,
-              Self.matchesAppPath(app.bundleURL, bundle.path),
-              Self.matchesAppPath(app.executableURL, bundle.path + "/Contents/MacOS/Anpai") else { return nil }
+    func application() throws(BindFailure) -> NSRunningApplication {
+        guard parent > 1, getppid() == parent else { throw BindFailure(stage: "DRIVER_PARENT_INVALID") }
+        guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated else {
+            throw BindFailure(stage: "APP_NOT_RUNNING")
+        }
+        guard app.bundleIdentifier == "app.anpai.mac" else { throw BindFailure(stage: "BUNDLE_ID_MISMATCH") }
+        guard app.launchDate == launched else { throw BindFailure(stage: "LAUNCH_DATE_MISMATCH") }
+        try Self.checkAppPath(app.bundleURL, bundle.path, "BUNDLE_URL_MISMATCH")
+        try Self.checkAppPath(app.executableURL, bundle.path + "/Contents/MacOS/Anpai", "EXECUTABLE_URL_MISMATCH")
         var query = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.stride
         guard sysctl(&query, u_int(query.count), &info, &size, nil, 0) == 0,
-              size == MemoryLayout<kinfo_proc>.stride, info.kp_eproc.e_ppid == parent else { return nil }
+              size == MemoryLayout<kinfo_proc>.stride else { throw BindFailure(stage: "PARENT_PID_LOOKUP_FAILED") }
+        guard info.kp_eproc.e_ppid == parent else { throw BindFailure(stage: "PARENT_PID_MISMATCH") }
         return app
     }
 }
@@ -353,30 +380,38 @@ struct Driver {
     var confirmation: Confirmation?
 
     mutating func response(_ request: [String: Any]) -> [String: Any] {
+        let command = request["command"] as? String ?? ""
+        func reject(_ stage: String, code: String = "INVALID_APP", facts: [String: Bool] = [:]) -> [String: Any] {
+            guard command == "bind" else { return error(code) }
+            return ["ok": false, "error": code, "stage": stage, "facts": facts]
+        }
         var bound: (Target, NSRunningApplication)?
         switch binding {
         case .unbound: break
-        case .expired: return error("INVALID_APP")
+        case .expired: return reject("BINDING_EXPIRED")
         case let .bound(target, exit):
-            guard exit.isAlive(), let app = target.application() else {
+            guard exit.isAlive(), let app = try? target.application() else {
                 binding = .expired
                 confirmation = nil
-                return error("INVALID_APP")
+                return reject("BINDING_EXPIRED")
             }
             bound = (target, app)
         }
-        let command = request["command"] as? String ?? ""
-        guard request["pid"] == nil else { return error("INVALID_REQUEST") }
+        guard request["pid"] == nil else { return reject("INVALID_REQUEST", code: "INVALID_REQUEST") }
         if command == "trusted" { return ["ok": true, "trusted": AXIsProcessTrusted()] }
         if command == "running" {
             return ["ok": true, "running": !NSRunningApplication.runningApplications(withBundleIdentifier: "app.anpai.mac").isEmpty]
         }
-        guard AXIsProcessTrusted() else { return error("ACCESSIBILITY_DENIED") }
+        guard AXIsProcessTrusted() else { return reject("ACCESSIBILITY_DENIED", code: "ACCESSIBILITY_DENIED") }
         if command == "bind" {
-            guard bound == nil, let path = request["bundle"] as? String,
-                  let selected = Target.find(path), let exit = ProcessExit(selected.pid) else { return error("INVALID_APP") }
-            binding = .bound(selected, exit)
-            return ["ok": true, "bound_pid": Int(selected.pid)]
+            guard bound == nil else { return reject("ALREADY_BOUND") }
+            guard let path = request["bundle"] as? String else { return reject("BUNDLE_PATH_MISSING") }
+            do throws(BindFailure) {
+                let selected = try Target.find(path)
+                guard let exit = ProcessExit(selected.pid) else { return reject("EXIT_WATCH_FAILED") }
+                binding = .bound(selected, exit)
+                return ["ok": true, "bound_pid": Int(selected.pid)]
+            } catch { return reject(error.stage, facts: error.facts) }
         }
         guard let (target, app) = bound else { return error("INVALID_APP") }
         if command == "quit" { return ["ok": app.terminate()] }
@@ -504,11 +539,11 @@ case "binding":
     let folder = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
     let bundle = folder.appendingPathComponent("Anpai.app", isDirectory: true)
     try files.createDirectory(at: bundle, withIntermediateDirectories: false)
-    precondition(Target.bundlePath(bundle.path)?.path == bundle.path)
-    precondition(Target.bundlePath(folder.path + "/../" + folder.lastPathComponent + "/Anpai.app") == nil)
+    precondition((try? Target.bundlePath(bundle.path))?.path == bundle.path)
+    precondition((try? Target.bundlePath(folder.path + "/../" + folder.lastPathComponent + "/Anpai.app")) == nil)
     try files.removeItem(at: bundle)
     try files.createSymbolicLink(atPath: bundle.path, withDestinationPath: "/")
-    precondition(Target.bundlePath(bundle.path) == nil)
+    precondition((try? Target.bundlePath(bundle.path)) == nil)
 
     let child = Process()
     let input = Pipe()

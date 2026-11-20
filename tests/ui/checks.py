@@ -229,33 +229,57 @@ class AXBoundaryTests(unittest.TestCase):
 
 class PreflightTests(unittest.TestCase):
     def test_binding_mismatch_only_terminates_the_spawn_handle(self):
-        for bind in ({'ok': True, 'bound_pid': 82}, {'ok': False}):
+        rejected = {'ok': False, 'stage': 'BUNDLE_URL_MISMATCH', 'title': 'SECRET',
+                    'facts': {'path_matches': False, 'url_present': 'SECRET', 'path': 'SECRET'}}
+        for bind in ({'ok': True, 'bound_pid': 82}, rejected):
             with self.subTest(bind=bind), tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
                 results = Path(tmp)
                 ax, service, process = Mock(), Mock(), Mock(pid=81, returncode=0)
                 ax.call.side_effect = [{'trusted': True}, {'ok': True, 'running': False},
-                                       {'ok': True, 'running': False}, bind]
-                process.poll.side_effect = [None, 0, 0]
+                                       {'ok': True, 'running': False},
+                                       {'ok': False, 'stage': 'NOT_ENUMERATED'}, bind]
+                process.poll.side_effect = [None, None, 0]
 
                 def probe(action, label, _timeout):
-                    if not action():
+                    if not (action() or action()):
                         raise runtime.CheckFailed(label)
+
+                def spawn(_argv, *, stdout, **_):
+                    stdout.write(b'Anpai service ready: existing\nAnpai service error: SECRET\n'
+                                 b'Swift/Array.swift:3: Fatal error: SECRET\n'
+                                 b'dyld[81]: Library not loaded: SECRET\nSECRET unknown\n')
+                    return process
 
                 with patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
                      patch.object(run, 'Gate'), patch.object(run, 'Service', return_value=service), \
                      patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
                      patch.object(run, 'wait_for', probe), patch.object(run.subprocess, 'run'), \
-                     patch.object(run.subprocess, 'Popen', return_value=process), \
+                     patch.object(run.subprocess, 'Popen', side_effect=spawn), \
                      patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
                      patch.object(sys, 'argv', ['run.py', '--milestone']), contextlib.redirect_stdout(io.StringIO()):
                     with self.assertRaises(runtime.CheckFailed):
                         run.main()
                 self.assertEqual([item.args[0] for item in ax.call.call_args_list],
-                                 ['trusted', 'running', 'running', 'bind'])
+                                 ['trusted', 'running', 'running', 'bind', 'bind'])
                 process.terminate.assert_called_once_with()
                 process.wait.assert_called_once_with(timeout=20)
                 [tree] = results.glob('*-setup-ax.json')
                 self.assertEqual(json.loads(tree.read_text())['error'], 'NO_APP')
+                report = (results / 'LAST-RUN.md').read_text()
+                setup = next(line for line in report.splitlines() if line.startswith('| setup |'))
+                self.assertNotIn('SECRET', report)
+                details = json.loads(setup.split('；启动诊断 ', 1)[1].split(' | ', 1)[0])
+                self.assertEqual(details, {
+                    'bind': {'stage': 'BOUND_PID_MISMATCH' if bind['ok'] else bind['stage'],
+                             'facts': {} if bind['ok'] else {'path_matches': False}},
+                    'poll': None, 'exit_code': 0,
+                    'app_log': {'labels': ['CRASH', 'SERVICE_ERROR', 'SERVICE_READY', 'SIGNING_OR_LAUNCH_FAILURE'],
+                                'unknown_lines': 1},
+                })
+
+    def test_bind_evidence_drops_unknown_stages(self):
+        self.assertEqual(evidence.safe_bind({'stage': 'SECRET'}), {'stage': 'UNKNOWN_BIND_STAGE', 'facts': {}})
+        self.assertEqual(evidence.safe_bind(None), {'stage': 'NO_BIND_REPLY', 'facts': {}})
 
     def test_no_permission_exits_before_service_or_app(self):
         class DeniedAX:

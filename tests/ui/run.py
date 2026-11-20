@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Manual milestone test. A run owns exactly one App process and one normal quit."""
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 
+from evidence import app_log_summary, safe_bind
 from fixture import MARKER, RESUMED_MARKER, SECOND_MARKER
 from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper
 from milestones import MISSING_STAFF, MISSING_WORK, m2_staff, m2_work
@@ -183,6 +185,7 @@ def main():
                 subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
                 service = Service(root, app)
                 process, suite, started, binding_verified = None, None, False, False
+                last_bind, bind_details = None, {}
                 try:
                     service.start()
                     bot = service.seed()
@@ -196,11 +199,11 @@ def main():
                                                    env=service.app_env(), stdin=subprocess.DEVNULL,
                                                    stdout=log, stderr=log)
                     def bound():
-                        nonlocal binding_verified
-                        reply = ax.call('bind', bundle=str(app))
-                        if not reply.get('ok'):
+                        nonlocal binding_verified, last_bind
+                        last_bind = ax.call('bind', bundle=str(app))
+                        if not last_bind.get('ok'):
                             return False
-                        pid = reply.get('bound_pid')
+                        pid = last_bind.get('bound_pid')
                         require(type(pid) is int and pid == process.pid, '辅助程序绑定的进程与本轮启动进程不同')
                         binding_verified = True
                         return True
@@ -211,6 +214,8 @@ def main():
                     suite = scenarios(ui, bot)
                 except Exception as exc:
                     if started and suite is None:
+                        if process is not None and not binding_verified:
+                            bind_details = {'bind': safe_bind(last_bind), 'poll': process.poll()}
                         suite = Suite(None, service)
                         suite.rows.append(suite.failure('setup', '启动或执行', exc,
                                                         ax=ax if binding_verified else None))
@@ -230,6 +235,11 @@ def main():
                         gate.record('complete')
                     service.close()
                     if suite:
+                        if suite.rows and suite.rows[0][0] == 'setup':
+                            row = suite.rows[0]
+                            details = {**bind_details, 'exit_code': process.returncode if process else None,
+                                       'app_log': app_log_summary(root / 'app.log')}
+                            suite.rows[0] = (*row[:3], row[3] + '；启动诊断 ' + json.dumps(details), *row[4:])
                         suite.report(process is not None and process.returncode == 0)
                 if process and process.poll() is None:
                     return 1
