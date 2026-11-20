@@ -155,17 +155,23 @@ class Quota:
         with self.store._write():
             check = self._check()
             name = (scope, key, 'day', self.zone.key)
-            starts, unsafe, latest = evidence(check, {name}, self.zone, self.store.list_limits())
+            reference = check.reference(self._day_ref)
+            keys = {name}
+            if reference is not None and reference[0] is None:
+                # The reference is shared, so include the global admission history.
+                keys.add(self._day_ref)
+            starts, unsafe, latest = evidence(check, keys, self.zone, self.store.list_limits())
             previous = max(starts[name], default=None)
             boundary, unverified = None, False
-            reference = check.reference(self._day_ref)
-            if previous is not None and not unsafe and reference is not None:
+            if previous is not None and name not in unsafe and reference is not None:
                 floor, gap = reference
                 behind_gap = gap is not None and previous < gap
                 day = day_window(self.zone)
                 candidate = day(check.wall)
-                if not behind_gap and (floor is not None or candidate == previous):
+                if not behind_gap:
                     boundary = check.select(day, previous, latest, reference)
+                    if boundary is not None and floor is None:
+                        check.save_reference(self._day_ref, check.wall, gap)
                 if (boundary is None and candidate > previous and (gap is None or candidate >= gap)
                         and (floor is None or (behind_gap and day(floor) == candidate))):
                     # The existing owner reset clears this settled key. Keep a
