@@ -130,7 +130,13 @@ class ClaudeCode(Connector):
             return missing_executable(self.claude.command, 'claude')
 
     async def triage(self, data):
+        from .claude import claude_executable
         from .triage import classify
+        command = self.claude.command
+        # A custom command is for human sessions. Do not silently run a
+        # different executable when an automatic classifier was requested.
+        if len(command) != 1 or Path(command[0]).resolve() != Path(claude_executable()).resolve():
+            raise Refused('default Claude classifier is unavailable for the configured command')
         return await classify(self.data_dir, data['text'])
 
     def _session(self, spec, executor, native, fresh, resource=None):
