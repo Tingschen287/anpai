@@ -21,6 +21,12 @@ private func bot() -> [String: Any] {
      "listen": ["version": 1, "rules": []], "trust": "owner", "version": 1]
 }
 private func ref(_ char: String) -> [String: String] { ["path": "content/" + char, "sha256": String(repeating: char, count: 64)] }
+private let claudeLoginFailure = "检测到 CI，Claude 连接器只支持默认登录"
+private func turnErrorJSON(_ seq: Int, payload: [String: String], late: Bool = false) -> [String: Any] {
+    let data: [String: Any] = ["session_id": "s1", "turn_id": "t1", "kind": "error", "late": late, "payload": payload]
+    return ["version": 1, "epoch": "e", "seq": seq, "type": "session.turn_event", "data": data]
+}
+
 private func msg(_ id: String, from: String, to: String, body: String) -> [String: Any] {
     ["mid": id, "thread": "s1", "from": from, "to": to, "kind": "question", "body_ref": ref(body), "trust": "owner", "hop": 0]
 }
@@ -72,8 +78,12 @@ private actor ConversationTransport: APITransport {
     var interruptFailurePublished = false
     var catchupHasGap = false
     var turnState = "succeeded"
-    var historyWithTurns = false
+    var replayTurnFailure = false
+    var historyTurnID: String?
     var historyWithBackgroundRun = false
+    var holdHistory = false
+    var historyResponse: CheckedContinuation<Void, Never>?
+    var historyReadFails = false
     var newHistory = false
     var failFirstBody = false
     var paginateHistory = false
@@ -93,9 +103,14 @@ private actor ConversationTransport: APITransport {
     func finishCalibration() { calibrationResponse?.resume(); calibrationResponse = nil }
     func breakMessageMetadata() { malformedMessage = true; paginateHistory = true }
     func failNextBody() { failFirstBody = true; paginateHistory = true }
-    func prepareCalibration(withTurns: Bool = true) { calibrationState = "busy"; snapshotWatermark = 4; historyWithTurns = withTurns }
-    func includeTurns() { historyWithTurns = true }
+    func prepareCalibration(withTurns: Bool = true) {
+        calibrationState = "busy"; snapshotWatermark = 4; historyTurnID = withTurns ? "unresolved" : nil
+    }
+    func includeTurns(_ id: String = "unresolved") { historyTurnID = id }
     func includeBackgroundRun() { historyWithBackgroundRun = true }
+    func pauseHistory() { holdHistory = true }
+    func finishHistory() { historyResponse?.resume(); historyResponse = nil }
+    func failHistory() { historyReadFails = true }
     func appendHistory() { newHistory = true }
     var ownLease = false
     var leaseTime: Date?
@@ -143,6 +158,10 @@ private actor ConversationTransport: APITransport {
     func failInterruptQueries() { failInterruptChecks = true }
     func restoreInterruptQueries() { failInterruptChecks = false }
     func keepRunning() { turnState = "running" }
+    func failTurn(replay: Bool = false) {
+        turnState = "failed"
+        replayTurnFailure = replay
+    }
     func rejectInterrupts(_ count: Int, expireLease: Bool = false, transferLease: Bool = false) {
         interruptConflicts = count; expireOnInterruptConflict = expireLease; transferOnInterruptConflict = transferLease
     }
@@ -202,6 +221,11 @@ private actor ConversationTransport: APITransport {
             }
         case ("/v1/stream/events", false):
             let after = Int(URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value ?? "0") ?? 0
+            if replayTurnFailure {
+                let event = turnErrorJSON(1, payload: ["code": "CLAUDE_NON_DEFAULT_LOGIN", "reason": claudeLoginFailure])
+                object = ["items": after == 0 ? [event] : [], "next_after": NSNull()]
+                break
+            }
             let first = after == 0 && !catchupHasGap
             let target = first ? "s2" : "s1", seq = first ? 1 : 2
             let data: [String: Any] = ["session_id": target, "turn_id": "t1", "kind": "error", "late": false,
@@ -222,6 +246,11 @@ private actor ConversationTransport: APITransport {
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
             object = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
         case ("/v1/sessions/s1/messages", false):
+            if historyReadFails { throw URLError(.networkConnectionLost) }
+            if holdHistory {
+                holdHistory = false
+                await withCheckedContinuation { historyResponse = $0 }
+            }
             if historyWithBackgroundRun {
                 var dispatch = msg("dispatch-t1", from: "supervisor", to: "bot", body: "a")
                 dispatch["kind"] = "dispatch"
@@ -230,7 +259,7 @@ private actor ConversationTransport: APITransport {
                 break
             }
             let rows: [[String: Any]] = [
-                ["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z", "turn_id": historyWithTurns ? "unresolved" as Any : NSNull(), "message": msg("m1", from: "human", to: "bot", body: "a")],
+                ["seq": 1, "session_id": "s1", "created_at": "2026-11-09T00:00:00Z", "turn_id": historyTurnID as Any? ?? NSNull(), "message": msg("m1", from: "human", to: "bot", body: "a")],
                 ["seq": 2, "session_id": "s1", "created_at": "2026-11-09T00:00:01Z", "message": msg("m2", from: "bot", to: "human", body: "b")]
             ]
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value
@@ -282,6 +311,86 @@ private actor ConversationTransport: APITransport {
 }
 
 @MainActor struct ConversationTests {
+    @Test func ordinaryFailedTurnKeepsServiceReason() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.failTurn()
+        await transport.failHistory()
+        model.draft = "问题"
+        await model.send()
+        #expect(model.currentTurns.first?.displayedFailureReason == nil)
+        let event = turnErrorJSON(1, payload: [
+            "code": "CLAUDE_NON_DEFAULT_LOGIN", "reason": claudeLoginFailure, "stderr": "fixture stderr",
+        ])
+        model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, event)))
+        for _ in 0..<100 where model.currentTurns.first?.state != "failed" {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let turn = try #require(model.currentTurns.first)
+        #expect(turn.state == "failed")
+        #expect(turn.failureReason == claudeLoginFailure)
+        #expect(turn.displayedFailureReason == claudeLoginFailure)
+    }
+    @Test func conversationTimelineCarriesFailureReasonUnderItsTurn() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.failTurn(replay: true)
+        await transport.includeTurns("t1")
+        #expect(await model.loadHistory("s1"))
+        await model.restoreTools("s1", cursor: .init(epoch: "e", seq: 1))
+        #expect(model.timeline.map(\.id) == ["message-m1", "turn-t1", "message-m2"])
+        guard case .turn(let row) = model.timeline.first(where: { $0.id == "turn-t1" }) else {
+            Issue.record("Missing conversation turn")
+            return
+        }
+        #expect(row.displayedFailureReason == claudeLoginFailure)
+    }
+    @Test func backgroundFailureHidesReasonWhileHistoryIsPending() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.includeBackgroundRun()
+        await transport.failTurn()
+        await transport.pauseHistory()
+        let event = turnErrorJSON(1, payload: ["reason": claudeLoginFailure])
+        model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, event)))
+        for _ in 0..<100 where await transport.historyResponse == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(await transport.historyResponse != nil)
+        #expect(model.currentTurns.first?.state == "failed")
+        #expect(model.currentTurns.first?.failureReason == claudeLoginFailure)
+        #expect(model.currentTurns.first?.displayedFailureReason == nil)
+        await transport.finishHistory()
+        for _ in 0..<100 where model.history.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.history.map(\.id) == ["dispatch-t1"])
+        #expect(model.currentTurns.first?.displayedFailureReason == nil)
+    }
+    @Test func backgroundFailureHidesReasonWhenHistoryReadFails() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.includeBackgroundRun()
+        await transport.failTurn()
+        await transport.failHistory()
+        let event = turnErrorJSON(1, payload: ["reason": claudeLoginFailure])
+        model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, event)))
+        for _ in 0..<100 where model.message == nil { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.message == "对话历史读取失败")
+        let turn = try #require(model.currentTurns.first)
+        #expect(turn.state == "failed")
+        #expect(turn.failureReason == claudeLoginFailure)
+        #expect(turn.displayedFailureReason == nil)
+    }
+    @Test func ordinaryFailedTurnNeedsAnExplicitNonLateReason() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.failTurn()
+        model.applyTurnState(session: "s1", turn: "t1", state: "failed")
+        let events = [
+            turnErrorJSON(1, payload: ["code": "CONNECTOR_ERROR", "stderr": "fixture stderr at /fixture/config"]),
+            turnErrorJSON(2, payload: ["reason": " \n"]),
+            turnErrorJSON(3, payload: ["reason": claudeLoginFailure], late: true),
+        ]
+        for event in events {
+            model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, event)))
+            #expect(model.currentTurns.first?.failureReason == nil)
+            #expect(model.currentTurns.first?.displayedFailureReason == nil)
+        }
+    }
     @Test func sendUsesServiceContentAndFenceAndRestoresHistory() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.draft = "中文🙂\n第一轮"

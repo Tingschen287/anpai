@@ -33,6 +33,13 @@ struct ToolActivity: Identifiable, Equatable {
     }
 }
 
+extension ConversationModel.Turn {
+    var displayedFailureReason: String? {
+        guard state == "failed", kind == .conversation else { return nil }
+        return failureReason.map(DisplayText.clean)
+    }
+}
+
 enum ConversationRow: Identifiable, Equatable {
     case message(ConversationModel.History)
     case turn(ConversationModel.Turn)
