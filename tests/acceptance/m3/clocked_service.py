@@ -1,5 +1,5 @@
 """Run the isolated quota acceptance service with wall and elapsed clocks."""
-from datetime import datetime
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 import runpy
@@ -11,10 +11,11 @@ def install(M3, at):
 
     The wrapper owns a single `state` instant shared by quota.clock, event
     received_at and F4's clock command. F4 also advances the elapsed clock.
-    The fixture's restore baseline
-    (policy_saved) is pinned to this simulated clock, so a fault clear never
-    brings back the real clock after simulated-window charges were persisted.
-    reset_limits runs with sqlite._now swapped only for that one call.
+    Pin the restore baseline (policy_saved) to the simulated wall clock so a
+    fault clear cannot bring back the real clock after charges are persisted.
+    reset_limits receives the simulated instant as an explicit, call-scoped
+    injection; sqlite._now is never replaced, so concurrent threads of the
+    same process keep reading the real clock.
     """
     original_bind = M3.bind
 
@@ -58,15 +59,8 @@ def install(M3, at):
         original_reset = store.reset_limits
 
         def reset_with_clock(*args, **kwargs):
-            from core.store import sqlite
-            original_now = sqlite._now
-            # Scoped to this call: reset_at and its idempotency row must match
-            # the simulated clock, while every other request keeps real time.
-            sqlite._now = lambda: clock().isoformat().replace('+00:00', 'Z')
-            try:
-                return original_reset(*args, **kwargs)
-            finally:
-                sqlite._now = original_now
+            kwargs.setdefault('reset_at', clock().astimezone(timezone.utc).isoformat().replace('+00:00', 'Z'))
+            return original_reset(*args, **kwargs)
 
         store.reset_limits = reset_with_clock
 

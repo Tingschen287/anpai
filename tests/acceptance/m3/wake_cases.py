@@ -273,7 +273,8 @@ class WakeCases:
         self.assertEqual(control['received_at'], '2026-11-11T12:00:00+00:00')
         self.wait(lambda: next(e for e in self.events() if e['id'] == control['id'])
                   ['processing'].get('reason') == 'QUEUED', '同日对照: 午夜前完成额度准入')
-        self.m3('f4', clock='2026-11-11T23:59:59+00:00')
+        control_thread_key = 'event-' + control['id']
+        self.m3('f4', clock='2026-11-11T23:59:59+00:00', elapsed_seconds=43199)
         self.m3('f2', action='delivery', paused=False)
         self.m3('f2', action='drain', bot_id=bot['id'])
         allowed = self.settled_event(control['id'])
@@ -283,18 +284,22 @@ class WakeCases:
                          '产品缺陷: 同日排队事件未按原准入启动轮次')
         self.wait(lambda: self.http('GET', '/v1/action-invocations')['items'], '同日对照完成草稿')
         same_day = self.http('GET', '/v1/limits')['items']
-        control_windows = {r['window_start'] for r in same_day if r['period'] == 'day'}
-        self.assertEqual(control_windows, {'2026-11-11T00:00:00Z'},
-                         '产品缺陷: 同日用量未记入当日窗口')
-        control_threads = {r['window_start'] for r in same_day if r['period'] == 'thread'}
-        self.assertEqual(control_threads, {'2026-11-11T12:00:00Z'},
-                         '产品缺陷: 同日事件的 thread 窗口起点不正确')
-        control_used = {(r['scope'], r['metric']): (r['used'], r['tripped']) for r in same_day}
-        self.assertEqual(control_used, {('bot', 'tokens'): (5, False), ('bot', 'runs'): (1, False),
-                                        ('source', 'wakeups'): (1, False), ('thread', 'turns'): (1, False),
-                                        ('thread', 'hops'): (1, False), ('global', 'tokens'): (5, False),
-                                        ('global', 'runs'): (1, False), ('global', 'wakeups'): (1, False)},
-                         '产品缺陷: 同日放行后的完整额度账目不正确')
+        def account(rows):
+            return sorted((r['scope'], r['key'], r['metric'], r['period'], r['timezone'],
+                           r['window_start'], r['maximum'], r['used'], r['tripped']) for r in rows)
+
+        day_start = '2026-11-11T00:00:00Z'
+        thread_start = '2026-11-11T12:00:00Z'
+        self.assertEqual(account(same_day), [
+            ('bot', bot['id'], 'runs', 'day', 'UTC', day_start, 100, 1, False),
+            ('bot', bot['id'], 'tokens', 'day', 'UTC', day_start, 1000, 5, False),
+            ('global', '*', 'runs', 'day', 'UTC', day_start, 100, 1, False),
+            ('global', '*', 'tokens', 'day', 'UTC', day_start, 10000, 5, False),
+            ('global', '*', 'wakeups', 'day', 'UTC', day_start, 100, 1, False),
+            ('source', 'S', 'wakeups', 'day', 'UTC', day_start, 100, 1, False),
+            ('thread', control_thread_key, 'hops', 'thread', 'UTC', thread_start, 8, 1, False),
+            ('thread', control_thread_key, 'turns', 'thread', 'UTC', thread_start, 100, 1, False),
+        ], '产品缺陷: 同日放行后的八项额度账目或归属键不正确')
 
         # 跨 UTC 午夜：午夜前准入并排队，跨日后复核拒绝，原扣账留在旧窗口。
         self.fresh_wake()
@@ -306,10 +311,16 @@ class WakeCases:
         self.wait(lambda: next(e for e in self.events() if e['id'] == event['id'])
                   ['processing'].get('reason') == 'QUEUED', '午夜前完成额度准入')
         before = self.http('GET', '/v1/limits')['items']
-        account = lambda rows: sorted((r['scope'], r['key'], r['metric'], r['period'],
-                                       r['timezone'], r['window_start'], r['maximum'], r['used'], r['tripped'])
-                                      for r in rows)
-        self.m3('f4', clock='2026-11-12T00:00:01+00:00')
+        midnight_key = 'event-' + event['id']
+        thread_start = '2026-11-11T23:59:59Z'
+        before_account = account(before)
+        self.assertEqual(before_account, [
+            ('global', '*', 'wakeups', 'day', 'UTC', day_start, 100, 1, False),
+            ('source', 'S', 'wakeups', 'day', 'UTC', day_start, 100, 1, False),
+            ('thread', midnight_key, 'hops', 'thread', 'UTC', thread_start, 8, 1, False),
+            ('thread', midnight_key, 'turns', 'thread', 'UTC', thread_start, 100, 1, False),
+        ], '产品缺陷: 午夜准入后的四笔扣账或归属键不正确')
+        self.m3('f4', clock='2026-11-12T00:00:01+00:00', elapsed_seconds=2)
         self.m3('f2', action='delivery', paused=False)
         self.m3('f2', action='drain', bot_id=bot['id'])
         blocked = self.settled_event(event['id'])
@@ -318,12 +329,8 @@ class WakeCases:
         self.assertEqual(self.observe()['external_starts'], [])
         self.assertEqual(self.http('GET', '/v1/action-invocations')['items'], [])
         after = self.http('GET', '/v1/limits')['items']
-        self.assertEqual(account(after), account(before),
+        self.assertEqual(account(after), before_account,
                          '产品缺陷: 跨日复核改变了完整额度账目（所有桶）')
-        self.assertEqual([(r['window_start'], r['used']) for r in after
-                          if r['scope'] == 'source' and r['metric'] == 'wakeups'],
-                         [('2026-11-11T00:00:00Z', 1)],
-                         '跨日复核不得把原准入扣账移到新窗口')
 
     def test_14_quota_restart_and_clock(self):
         from quota_recovery import check_quota_crashes

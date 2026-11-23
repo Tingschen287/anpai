@@ -1,5 +1,6 @@
 """Headless fixture self-checks; these are not numbered product acceptance."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import json
 import os
@@ -87,9 +88,10 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
     async def test_clocked_service_restores_simulated_clock_and_scopes_reset(self):
         from clocked_service import install
         from core.store import sqlite
-        real_now = sqlite._now
         at = datetime.fromisoformat('2026-11-11T23:59:59+00:00')
         resets = []
+        observed = []
+        real_now = sqlite._now
 
         class Quota:
             def __init__(self):
@@ -102,7 +104,10 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
                 return kwargs
 
             def reset_limits(self, *args, **kwargs):
-                resets.append(('reset_at', sqlite._now()))
+                # Read the clock from another thread before this call returns.
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    observed.append(executor.submit(lambda: sqlite._now()).result(timeout=3))
+                resets.append(('reset_at', kwargs.get('reset_at')))
                 return kwargs
 
         def stub_f4(r):
@@ -138,9 +143,14 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
         backend.store.record_event('e', source='S', sender_id='U', raw_ref={},
                                    dedupe_key='k', trust='external')
         self.assertEqual(resets[0], ('record', '2026-11-12T00:00:01+00:00'))
+        real_before = datetime.now(timezone.utc)
         backend.store.reset_limits('source', 'S', {}, 'tester')
+        real_after = datetime.now(timezone.utc)
+        concurrent = datetime.fromisoformat(observed[0])
+        self.assertTrue(real_before <= concurrent <= real_after,
+                        '驱动缺陷: reset_limits 调用期间并发线程读到了模拟时间')
         self.assertEqual(resets[1], ('reset_at', '2026-11-12T00:00:01Z'))
-        self.assertIs(sqlite._now, real_now, '驱动缺陷: reset_limits 之外 sqlite._now 未还原真实时钟')
+        self.assertIs(sqlite._now, real_now)
 
 
 if __name__ == '__main__':
