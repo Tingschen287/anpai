@@ -12,7 +12,7 @@ from core.api.events import APIError
 from core.api.service import (BINDING_PATHS, DISPATCH_PATHS, INBOX_PATHS, RUN_RESOLUTION_PATHS,
                               SCORECARD_PATHS, SPEC, SUPERVISOR_PATHS)
 from core.identity import ProofError, SessionIdentities
-from core.gate.supervisor import SupervisorGate
+from core.gate.supervisor import SupervisorGate, SupervisorRoleChanged
 from core.store import StoreError
 from core.store.dispatch import DispatchLedger
 from core.store.run_resolution import RunResolutionLedger
@@ -209,8 +209,11 @@ class Backend:
             if session_callback and (session is None or session['origin'] == 'event'
                                      or session['state'] in ('ended', 'unknown')):
                 raise APIError(403, 'FORBIDDEN')
+            key = header(headers, 'Idempotency-Key')
+            if isinstance(key, str) and key and any(credential in key for credential in self.identities.redaction_values()):
+                raise APIError(400, 'INVALID_REQUEST')
             if operation_id == 'post_supervisor_tool':
-                if session is None or not self.supervisor_gate.applies(session):
+                if session is None or not self.supervisor_gate.applies(session, require_matching_role=True):
                     raise APIError(403, 'FORBIDDEN')
                 operation_id, params, body = self._supervisor_tool(body)
                 query = {}
@@ -218,9 +221,11 @@ class Backend:
                 try:
                     supervisor = self.supervisor_gate.authorize_request(
                         session, operation_id, headers, session_callback=session_callback)
-                except StoreError:
+                except StoreError as exc:
                     if operation_id == 'post_limits_reset':
                         self.m3.audit_limit_denial(identity)
+                    elif operation_id == 'post_runs' and isinstance(exc, SupervisorRoleChanged):
+                        self._audit_dispatch_role_denial(identity, body, headers)
                     raise
                 if session_callback and operation_id == 'get_status' and not supervisor:
                     return 200, {'service': 'anpai', 'contract_version': API['info']['version'],
@@ -237,6 +242,18 @@ class Backend:
             raise APIError(STATUS[code], code, reason) from None
         except ProofError:
             raise APIError(403, 'HUMAN_PROOF_REQUIRED') from None
+
+    def _audit_dispatch_role_denial(self, identity, body, headers):
+        from .dispatching import REASONS, _audit_denial
+        from .redact import redact
+
+        try:
+            validate('RunInput', body)
+        except APIError:
+            return
+        if any(reason in body for reason in REASONS):
+            safe = redact(body, secrets=self.identities.redaction_values(), exact_only=True)
+            _audit_denial(self, identity, safe, headers)
 
     def _supervisor_tool(self, request):
         """Translate typed tools to existing handlers without command execution."""

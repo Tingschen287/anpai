@@ -41,12 +41,12 @@ Memory POST 始终生成 Candidate，不能直接写共享记忆；接受候选�
 
 ## 鉴权边界
 
-服务只监听 127.0.0.1；启动时生成令牌，0600 写入用户 run 目录。
-HTTP 使用 Authorization: Bearer；验证 Host 为配置的 loopback authority；浏览器 Origin 必须在精确白名单。
+服务只监听 127.0.0.1；启动时生成窗口 bearer，0600 写入用户 run 目录。
+HTTP 使用 `Authorization: Bearer`。请求验证 Host 为配置的 loopback authority，浏览器 Origin 必须在精确白名单。
 WS 浏览器不能设 Authorization：使用同源安全 HttpOnly/SameSite=Strict cookie bootstrap（需 HTTP bearer 换取，短时有效，禁止 query token）；原生 WS 可用 bearer。
 WS upgrade 同样验证 Host/Origin 和权限；认证失败 HTTP 401/403 后拒绝升级，升级后过期以 4401 关闭。
-POST /v1/auth/browser 用本机 bearer 换取仅供 WS 的短时 cookie；所有 HTTP 请求仍使用 bearer。真实身份后端待实现。
-ANPAI_SESSION 是服务生成的会话关联值；必须同时校验本机认证及注册会话，不能由它推断人身份。
+`POST /v1/auth/browser` 用窗口 bearer 换取仅供 WS 的短时 cookie；HTTP 继续使用 bearer。
+服务为非事件会话的 CLI 签发回调凭据 `ANPAI_SESSION`。`Authorization: Bearer` 与 `X-Anpai-Session` 必须携带同一凭据，服务从已登记的会话推导 bot principal。
 同 OS 用户不是强隔离安全边界；不得宣称能防恶意本机进程。
 
 只有服务验证的 human principal 能答 Decision。Mac 走下文签名桥；网页 Passkey 未验证，默认拒绝。
@@ -133,10 +133,12 @@ SQL 约束不是认证系统，principals 表只能由真实身份适配器写�
 HTTP `/v1/snapshot` 返回原子快照、epoch、high_watermark；客户端从该游标订阅 `/v1/stream?epoch=...&after=...`。
 `POST /v1/auth/browser` 以本机 bearer 换取 300 秒 HttpOnly/SameSite=Strict cookie；仅允许配置的同源窗口。
 网页无需把 bearer 长期存入 localStorage。cookie 仅用于 WS upgrade；HTTP GET 仍用本机 bearer。cookie 不能当人类答复证明。
-CLI 每次传 `X-Anpai-Session: <ANPAI_SESSION>`；服务查询注册表绑定 bot principal，过期或未知值403。
-无 session 的 bearer 只能走窗口读取/本机配置操作；带 session 的调用始终取 bot 权限，不能降级省略身份来答复。
-外部 session 只允许 status、有限事件读取、task/run 查询、提交结构化输出；拒绝 bots PUT/POST、distribution 写入、memory 读取与所有 Decision 答复。
-owner session 可创建 Task/Run/Review/Event/Decision/Message/候选、调用动作闸门；不能直接改 trust、principals 或绕过 Review。
+会话凭据漏传或错配 `X-Anpai-Session` 时返回 `401`；绑定会话已结束或状态为 `unknown` 时返回 `403`。窗口 bearer 若附带 `X-Anpai-Session`，处理器使用登记的 bot 身份。
+`GET /v1/status` 的 `200` 响应有两种结构。窗口和通过能力校验的主管读取 `Status`；普通与审查回调只读取 `{service,contract_version,session_id,state}`。
+普通会话回调白名单包含状态及 Decision 列表和创建。Decision 列表仅含该会话发起的 Decision；Decision 创建要求会话身份、锁定版本和当前 Bot 都具备 owner 信任。
+锁定角色和当前角色均为 reviewer 时，回调还可读取 Task 列表、Task 和 Run 详情、Task 的 Run 和 Review 历史以及 `/v1/runs/{id}/scorecard`，并可提交独立 Review。读取沿用任务资源鉴权，提交要求会话身份、锁定版本和当前 Bot 都具备 owner 信任。
+主管权限要求会话锁定角色与当前角色一致，并通过连接器能力白名单。角色变化或无法确认时返回 `403`，要求新建会话。每轮可查询一次活账。
+含任何已签发会话凭据的 `Idempotency-Key` 返回 `400 INVALID_REQUEST`。账本与错误响应均省略凭据原值。
 插件只允许其注册 source 的 event.emit、声明面板 panel.update、获 grant 的动作；不能写 bot 配置或答复 Decision。
 Mac 证明句柄由代码签名身份适配器在本机验证用户答复后签发；网页 Passkey 路径关闭，B2 不得把任意 proof 字符串当有效。
 If-Match 格式为双引号包围的十进制 version/revision，如 `"3"`，必须等于读取时值。

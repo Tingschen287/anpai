@@ -71,16 +71,19 @@ class IntegrationTests(unittest.TestCase):
         self.token = self.service.token
 
     def http(self, method, path, body=None, expected=200, headers=None):
+        status, value = self.request(method, path, body, headers)
+        self.assertEqual(status, expected, value)
+        return value
+
+    def request(self, method, path, body, headers):
         conn = http.client.HTTPConnection(*self.service.address, timeout=10)
         h = {'Authorization': 'Bearer ' + self.token, **({} if method == 'GET' else {'Idempotency-Key': uuid.uuid4().hex})}
         try:
             conn.request(method, path, None if body is None else json.dumps(body).encode(), {**h, **(headers or {})})
             response = conn.getresponse()
-            status, value = response.status, json.loads(response.read())
+            return response.status, json.loads(response.read())
         finally:
             conn.close()
-        self.assertEqual(status, expected, value)
-        return value
 
     def proof(self, **request):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -331,6 +334,23 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(status, {'service': 'anpai', 'contract_version': window['contract_version'],
                                   'session_id': worker['id'], 'state': 'busy'})
 
+    def test_old_worker_callback_cannot_gain_supervisor_access_after_promotion(self):
+        for method, path, body in (('GET', '/v1/status', None),
+                                   ('POST', '/v1/supervisor/tools', {'tool': 'status'})):
+            with self.subTest(path=path):
+                worker, _ = self.session(type='worker')
+                callback = self.callback(worker)
+                self.store.create_turn(uuid.uuid4().hex, worker['id'])
+                if method == 'GET':
+                    self.assertEqual(self.http(method, path, headers=callback)['session_id'], worker['id'])
+                else:
+                    self.http(method, path, body, 403, callback)
+                self.http('PUT', '/v1/bots/' + worker['bot_id'], BOT | {'type': 'supervisor'},
+                          200, {'If-Match': '"1"'})
+                error = self.http(method, path, body, 403, callback)['error']
+                self.assertEqual(error['code'], 'FORBIDDEN')
+                self.assertIn('新建会话', error['message'])
+
     def test_downgraded_bot_cannot_write_with_its_issued_owner_credential(self):
         owner, _ = self.session(type='worker')
         task = self.http('POST', '/v1/tasks', {'owner_bot': owner['bot_id'], 'title': 'review',
@@ -369,18 +389,41 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(review['reviewer_bot'], reviewer['bot_id'])
         self.http('POST', '/v1/reviews', body, 403, self.callback(worker))
         task_path = '/v1/tasks/' + task['id']
+        scorecard_path = '/v1/runs/' + run['id'] + '/scorecard'
         for path, expected in ((task_path, self.store.get_task(task['id'])), ('/v1/runs/' + run['id'], run),
                                (task_path + '/runs', {'items': [run], 'next_after': None}),
-                               (task_path + '/reviews', {'items': [review], 'next_after': None})):
+                               (task_path + '/reviews', {'items': [review], 'next_after': None}),
+                               (scorecard_path, self.http('GET', scorecard_path))):
             with self.subTest(path=path.rsplit('/', 1)[-1]):
                 self.assertEqual(self.http('GET', path, headers=callback), expected)
                 self.http('GET', path, expected=403, headers=self.callback(worker))
 
         external, _ = self.session(type='reviewer', trust='external')
         self.assertEqual(self.http('GET', '/v1/tasks', headers=self.callback(external))['items'], [])
-        for path in (task_path, '/v1/runs/' + run['id'], task_path + '/runs', task_path + '/reviews'):
+        for path in (task_path, '/v1/runs/' + run['id'], task_path + '/runs', task_path + '/reviews', scorecard_path):
             with self.subTest(external_path=path.rsplit('/', 1)[-1]):
                 self.http('GET', path, expected=403, headers=self.callback(external))
+
+    def test_decision_and_review_reject_issued_credentials_in_idempotency_keys(self):
+        worker, _ = self.session(type='worker')
+        reviewer, _ = self.session(type='reviewer')
+        task = self.http('POST', '/v1/tasks', {'owner_bot': worker['bot_id'], 'title': 'review',
+                                              'change': False}, 201)
+        notes = self.http('POST', '/v1/content', {'text': 'review notes', 'media_type': 'text/plain'}, 201)
+        review = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes}
+        credential = self.callback(worker)['X-Anpai-Session']
+        for path, body, session, key in (('/v1/decisions', ASK, worker, credential),
+                                         ('/v1/reviews', review, reviewer, 'review-' + credential)):
+            headers = self.callback(session) | {'Idempotency-Key': key}
+            status, value = self.request('POST', path, body, headers)
+            with self.subTest(path=path, check='ledger'):
+                self.assertFalse(rows(self.store, 'SELECT 1 FROM idempotency WHERE path=? AND '
+                                      '(instr(key, ?) > 0 OR instr(response, ?) > 0)', path, credential, credential),
+                                 'issued credential reached the idempotency ledger')
+            with self.subTest(path=path, check='response'):
+                self.assertFalse(credential in json.dumps(value), 'issued credential reached the response')
+                self.assertEqual(status, 400)
+                self.assertTrue(value.get('error', {}).get('code') == 'INVALID_REQUEST')
 
     def test_issued_credential_is_masked_before_turn_publish_and_persistence(self):
         credential = 'fixture-' + 'a' * 35
