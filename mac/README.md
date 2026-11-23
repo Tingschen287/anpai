@@ -87,7 +87,10 @@ swift test --disable-automatic-resolution --disable-keychain --disable-netrc --d
 
 `swift test` 默认不显示窗口（真实 NSWindow 的测试会跳过）；`ANPAI_WINDOW_TESTS=1 swift test` 只在里程碑验收时手动跑，两次间隔至少 10 分钟。
 
-本机 `scripts/checks/smoke.sh` 只运行明确列出的无窗口测试类，不运行 `InteractionTests`；GitHub Actions 跳过 Swift。
+合并前在本机运行 `scripts/checks/local-ci.sh <PR号|提交SHA>`，只对已审阅、可信的提交运行。
+脚本在临时工作树安装开发依赖，并执行 `scripts/checks/smoke.sh` 中列出的无窗口 Swift 测试类。
+日志保存在 `~/ai/tmp/local-ci/<SHA>.log`。用 SHA 运行时先推送该提交，脚本会把结果写到该提交的 `local/smoke` 状态。
+合并前在 PR 页面确认当前 head 的 `local/smoke` 为绿色。PR 更新后要重新运行。
 
 测试用 Swift Testing（本机没有 XCTest 可跑）。除布局、偏好、额度交互、对比度外，
 `SourceBoundaryTests` 会扫描 `Sources/`：不许出现网络 API 与项目事实文件名；钥匙串

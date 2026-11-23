@@ -121,20 +121,34 @@ class StatusProbeTests(unittest.TestCase):
         self.assertEqual(code, 1, err)
         self.assertIn("返回 500", err)
 
-    def test_smoke_script_and_workflow(self):
-        script = ROOT / "scripts" / "checks" / "smoke.sh"
-        subprocess.run(["bash", "-n", str(script)], check=True)
-        text = script.read_text(encoding="utf-8")
-        self.assertIn("GITHUB_ACTIONS", text)
-        self.assertIn("SKIP swift", text)
-        self.assertNotIn("${CI:-}", text)
-        self.assertIn("swift build --disable-automatic-resolution", text)
-        workflow = (ROOT / ".github" / "workflows" / "smoke.yml").read_text(encoding="utf-8")
-        self.assertIn("push:", workflow)
-        self.assertIn("pull_request:", workflow)
-        self.assertIn("bash scripts/checks/smoke.sh", workflow)
-        self.assertIn("requirements-dev.txt", workflow)
-        self.assertNotIn("swift build", workflow)
+    def test_smoke_shell_syntax(self):
+        checks = ROOT / "scripts" / "checks"
+        for name in ("smoke.sh", "local-ci.sh"):
+            subprocess.run(["bash", "-n", str(checks / name)], check=True)
+
+        smoke = (checks / "smoke.sh").read_text(encoding="utf-8")
+        self.assertNotIn("${CI:-}", smoke)
+        self.assertIn("swift build --disable-automatic-resolution", smoke)
+        self.assertIn("env -u ANPAI_WINDOW_TESTS", smoke)
+        self.assertIn("--filter ", smoke)
+
+    def test_local_ci_rejects_missing_sha_without_github_call(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = Path(tmp)
+            marker = scratch / "gh-called"
+            gh = scratch / "gh"
+            gh.write_text('#!/bin/sh\n: > "$GH_CALL_MARKER"\n', encoding="utf-8")
+            gh.chmod(0o700)
+            sha = "f" * 40
+            result = subprocess.run(
+                ["bash", str(ROOT / "scripts" / "checks" / "local-ci.sh"), sha],
+                env={**os.environ, "PATH": f"{tmp}{os.pathsep}{os.environ['PATH']}",
+                     "GH_CALL_MARKER": str(marker)},
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("unknown commit", result.stderr)
+            self.assertFalse(marker.exists())
 
     def run_probe(self, root: Path, timeout: float = 5):
         from contextlib import redirect_stderr, redirect_stdout

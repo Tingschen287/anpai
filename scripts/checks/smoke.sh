@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 冒烟：契约测试、tests/ 单元测试、依赖规矩、/v1/status、本机 swift build。
-# 任一失败退出非零。GitHub Actions 里跳过 Swift；本机不跳过。
+# 冒烟：契约测试、tests/ 单元测试、依赖规矩、/v1/status、Swift 构建及无窗口测试。
+# 任一失败退出非零。合并门槛入口：scripts/checks/local-ci.sh。
 #
-# 本机先装开发依赖（与 CI 同一份 requirements-dev.txt）：
+# 直接运行本脚本前先装开发依赖：
 #   ~/.local/bin/python3.12 -m venv .venv-dev
 #   .venv-dev/bin/python -m pip install -r requirements-dev.txt
 set -euo pipefail
@@ -64,78 +64,74 @@ echo "== deps =="
 echo "== /v1/status =="
 "$PY" "$ROOT/scripts/checks/status_probe.py"
 
-if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
-  echo "SKIP swift: GitHub Actions 不跑 Swift 构建与测试"
-else
-  echo "== swift build =="
-  # mac/scripts/check-liang.sh 钉住量仓提交。显式 ANPAI_LIANG_PATH 原样使用。
-  # 否则用已经对上这颗提交的检出；对不上就从本机量仓取出该提交再编译。
-  pin="$(sed -n 's/^expected=//p' "$ROOT/mac/scripts/check-liang.sh")"
-  source_repo="$HOME/ai/05.code/github/Tingschen287/liang"
-  liang="${ANPAI_LIANG_PATH:-}"
-  pin_ok() {
-    [[ -n "${1:-}" ]] && ANPAI_LIANG_PATH="$1" "$ROOT/mac/scripts/check-liang.sh" >/dev/null 2>&1
-  }
-  if [[ -z "$liang" ]]; then
-    sibling=""
-    if [[ -f "$ROOT/mac/../../liang/Package.swift" ]]; then
-      sibling="$(CDPATH= cd -- "$ROOT/mac/../../liang" && pwd)"
-    fi
-    if pin_ok "$sibling"; then
-      liang="$sibling"
-    elif pin_ok "$source_repo"; then
-      liang="$source_repo"
-    elif [[ -n "$pin" && -d "$source_repo/.git" ]] && git -C "$source_repo" rev-parse --verify --quiet "${pin}^{commit}" >/dev/null; then
-      cache="${TMPDIR:-/tmp}/anpai-liang-${pin}"
-      if [[ ! -f "${cache}.ok" ]]; then
-        rm -rf "$cache"
-        mkdir -p "$cache"
-        git -C "$source_repo" archive "$pin" | tar -x -C "$cache"
-        touch "${cache}.ok"
-      fi
-      liang="$cache"
-      echo "量仓检出不是 ${pin}，用该提交的归档编译"
-    elif [[ -n "$sibling" ]]; then
-      liang="$sibling"
-    elif [[ -f "$source_repo/Package.swift" ]]; then
-      liang="$source_repo"
-    fi
+echo "== swift build =="
+# mac/scripts/check-liang.sh 钉住量仓提交。显式 ANPAI_LIANG_PATH 原样使用。
+# 否则用已经对上这颗提交的检出；对不上就从本机量仓取出该提交再编译。
+pin="$(sed -n 's/^expected=//p' "$ROOT/mac/scripts/check-liang.sh")"
+source_repo="$HOME/ai/05.code/github/Tingschen287/liang"
+liang="${ANPAI_LIANG_PATH:-}"
+pin_ok() {
+  [[ -n "${1:-}" ]] && ANPAI_LIANG_PATH="$1" "$ROOT/mac/scripts/check-liang.sh" >/dev/null 2>&1
+}
+if [[ -z "$liang" ]]; then
+  sibling=""
+  if [[ -f "$ROOT/mac/../../liang/Package.swift" ]]; then
+    sibling="$(CDPATH= cd -- "$ROOT/mac/../../liang" && pwd)"
   fi
-  if [[ -n "$liang" ]]; then
-    export ANPAI_LIANG_PATH="$liang"
+  if pin_ok "$sibling"; then
+    liang="$sibling"
+  elif pin_ok "$source_repo"; then
+    liang="$source_repo"
+  elif [[ -n "$pin" && -d "$source_repo/.git" ]] && git -C "$source_repo" rev-parse --verify --quiet "${pin}^{commit}" >/dev/null; then
+    cache="${TMPDIR:-/tmp}/anpai-liang-${pin}"
+    if [[ ! -f "${cache}.ok" ]]; then
+      rm -rf "$cache"
+      mkdir -p "$cache"
+      git -C "$source_repo" archive "$pin" | tar -x -C "$cache"
+      touch "${cache}.ok"
+    fi
+    liang="$cache"
+    echo "量仓检出不是 ${pin}，用该提交的归档编译"
+  elif [[ -n "$sibling" ]]; then
+    liang="$sibling"
+  elif [[ -f "$source_repo/Package.swift" ]]; then
+    liang="$source_repo"
   fi
-  echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
-  (
-    cd "$ROOT/mac"
-    frameworks=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
-    swift build --disable-automatic-resolution --build-tests --disable-keychain --disable-netrc \
-      -Xswiftc -F -Xswiftc "$frameworks" \
-      -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
-      -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
-
-    # Explicit allowlist: never execute InteractionTests, even if window tests are enabled outside smoke.
-    suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
-      M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
-      QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests)
-    suite_pattern="$(IFS='|'; echo "${suites[*]}")"
-    swift_log="$(mktemp)"
-    trap 'rm -f "$swift_log"' EXIT
-    swift_started=$SECONDS
-    echo "== swift test (无窗口测试类) =="
-    env -u ANPAI_WINDOW_TESTS ANPAI_CONTRACT_PYTHON="$PY" \
-      swift test --skip-build --disable-xctest --disable-automatic-resolution --disable-keychain --disable-netrc \
-      --disable-prefetching --filter "AnpaiShellTests\.(${suite_pattern})/" \
-      -Xswiftc -F -Xswiftc "$frameworks" \
-      -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
-      -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks" 2>&1 | tee "$swift_log"
-    for suite in "${suites[@]}"; do
-      if ! grep -F "Suite ${suite} passed" "$swift_log" >/dev/null; then
-        echo "smoke: Swift 测试类 ${suite} 未通过或未运行" >&2
-        exit 1
-      fi
-    done
-    echo "swift test: ok ($((SECONDS - swift_started))s)"
-  )
 fi
+if [[ -n "$liang" ]]; then
+  export ANPAI_LIANG_PATH="$liang"
+fi
+echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
+(
+  cd "$ROOT/mac"
+  frameworks=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
+  swift build --disable-automatic-resolution --build-tests --disable-keychain --disable-netrc \
+    -Xswiftc -F -Xswiftc "$frameworks" \
+    -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
+    -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
+
+  # Explicit allowlist: never execute InteractionTests, even if window tests are enabled outside smoke.
+  suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
+    M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
+    QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests)
+  suite_pattern="$(IFS='|'; echo "${suites[*]}")"
+  swift_log="$(mktemp)"
+  trap 'rm -f "$swift_log"' EXIT
+  swift_started=$SECONDS
+  echo "== swift test (无窗口测试类) =="
+  env -u ANPAI_WINDOW_TESTS ANPAI_CONTRACT_PYTHON="$PY" \
+    swift test --skip-build --disable-xctest --disable-automatic-resolution --disable-keychain --disable-netrc \
+    --disable-prefetching --filter "AnpaiShellTests\.(${suite_pattern})/" \
+    -Xswiftc -F -Xswiftc "$frameworks" \
+    -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
+    -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks" 2>&1 | tee "$swift_log"
+  for suite in "${suites[@]}"; do
+    if ! grep -F "Suite ${suite} passed" "$swift_log" >/dev/null; then
+      echo "smoke: Swift 测试类 ${suite} 未通过或未运行" >&2
+      exit 1
+    fi
+  done
+  echo "swift test: ok ($((SECONDS - swift_started))s)"
+)
 
 echo "smoke: ok"
