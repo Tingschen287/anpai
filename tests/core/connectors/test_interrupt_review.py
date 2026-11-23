@@ -56,6 +56,10 @@ else:
 class SharedExceptionParityTests(unittest.TestCase):
     lease = dict(lease_id="window", generation=1, principal="owner")
 
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop("CI", None)
+
     def families(self):
         if os.environ.get("ANPAI_ONLY_BASELINE_CLAUDE") == "1":
             return (("claude", ClaudeConnector, LeaseGate),)

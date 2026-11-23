@@ -19,7 +19,8 @@ if [[ ! -x "$PY" ]]; then
 fi
 
 # 不用外部环境的 PYTHONPATH，避免再捡到 uv 缓存里的 jsonschema。
-unset PYTHONPATH
+# 普通假 CLI 用例不继承 CI；专门的拒绝用例会自行设置。
+unset PYTHONPATH CI
 export PYTHONDONTWRITEBYTECODE=1
 
 echo "== contracts.test_contracts =="

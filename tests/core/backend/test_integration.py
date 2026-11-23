@@ -37,6 +37,8 @@ ASK = {'context': 'pick', 'options': ['yes', 'no'], 'recommend': 'yes'}
 
 class IntegrationTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('CI', None)
         tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)

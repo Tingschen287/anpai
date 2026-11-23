@@ -52,7 +52,10 @@ class RuntimeTests(unittest.TestCase):
         tracked = subprocess.run(['git', 'ls-files', '--', *release], cwd=repository, check=True,
                                  capture_output=True, text=True).stdout.splitlines()
         for relative in tracked:
-            shutil.copy2(repository / relative, source / Path(relative).name)
+            path = repository / relative
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('内置插件发布文件必须是非链接普通文件')
+            shutil.copy2(path, source / Path(relative).name, follow_symlinks=False)
         return bundle, source
 
     def start_with_bundle(self, bundle):

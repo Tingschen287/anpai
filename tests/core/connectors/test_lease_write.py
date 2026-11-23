@@ -65,6 +65,10 @@ if Path(path).read_text():
 
 
 class LeaseWriteTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('CI', None)
+
     def wait_prompt(self, turn):
         deadline = time.monotonic() + 5
         while not turn.prompt_sent and time.monotonic() < deadline:

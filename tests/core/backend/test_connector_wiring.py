@@ -29,6 +29,7 @@ class ConnectorWiringTests(unittest.TestCase):
         self.bin = root / 'bin'
         self.bin.mkdir()
         self.enterContext(patch.dict(os.environ, {'PATH': str(self.bin)}))
+        os.environ.pop('CI', None)
         self.enterContext(patch('core.connectors.wiring.account_home', return_value=root))
         self.install('grok')
         self.install('claude')
@@ -439,7 +440,7 @@ class ConnectorWiringTests(unittest.TestCase):
                 events = rows(self.store, 'SELECT payload FROM turn_events WHERE turn_id=? AND kind=?', tid, 'error')
                 self.assertEqual(json.loads(events[-1]['payload']), {
                     'code': 'CLAUDE_NON_DEFAULT_LOGIN',
-                    'reason': 'Claude 仅支持默认登录：启动环境不得设置自定义配置目录、网关或环境认证变量',
+                    'reason': f'检测到 {name}，Claude 连接器只支持默认登录',
                 })
 
     def test_native_child_environment_only_accepts_fixed_names(self):
