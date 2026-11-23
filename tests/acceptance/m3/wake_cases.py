@@ -1,6 +1,7 @@
 """Strict headless checks for shadow actions, event turns and quota accounting."""
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from itertools import product
 import copy
 import json
 import http.client
@@ -368,6 +369,26 @@ class WakeCases:
         self.assertEqual(self.http('GET', '/v1/bots/' + bot['id']), bot_before)
         self.assert_no_effects(generation=True)
 
+        # A native supervisor without a proven tool allowlist must be refused
+        # before the adapter can start a CLI or perform an action.
+        self.fresh_wake()
+        bot = self.wake_setup(bot_type='supervisor')
+        definition = {k: v for k, v in bot.items() if k not in ('id', 'version')}
+        definition['executors'] = [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}]
+        self.http('PUT', '/v1/bots/' + bot['id'], definition, 200, {'If-Match': '\"%d\"' % bot['version']})
+        self.install_probe()
+        self.assertTrue(self.m3('wake', action='install_cli_fixture')['installed'])
+        capability = self.http('GET', '/v1/connectors/claude-code/supervisor-capability')
+        self.assertFalse(capability['effective'])
+        event, _ = self.post_event('native-supervisor', 'must remain visible')
+        saved = self.settled_event(event['id'])
+        self.assertEqual(saved['trust'], 'external')
+        self.assertEqual(saved['route'], 'list')
+        self.assertEqual(saved['processing']['status'], 'limited')
+        self.assertEqual(saved['processing']['reason'], capability['reason'])
+        self.assertEqual(self.observe()['external_cli_calls'], [])
+        self.assertEqual(self.http('GET', '/v1/action-invocations?event_id=' + event['id'])['items'], [])
+
         # Exercise the native adapter's isolation with an offline worker.
         # Supervisor sessions also require a proven tool allowlist.
         self.fresh_wake()
@@ -469,14 +490,14 @@ class WakeCases:
         action = self.http('GET', '/v1/action-invocations?event_id=' + restored['id'])['items'][0]
         self.assertEqual((action['shadow'], action['executed']), (True, False))
 
-        for cli in ('acp', 'codex', 'grok'):
+        for bot_type, cli in product(('supervisor', 'worker'), ('acp', 'codex', 'grok')):
             for path in ('route', 'queue', 'recovery'):
-                with self.subTest(cli=cli, path=path):
+                with self.subTest(bot_type=bot_type, cli=cli, path=path):
                     self.fresh_wake()
                     registered = self.m3('wake', action='install_none_connectors')['registered']
                     self.assertEqual(registered, {'acp': 'ACPConnector', 'codex': 'CodexConnector',
                                                   'grok': 'GrokConnector'})
-                    bot = self.wake_setup(bot_type='worker')
+                    bot = self.wake_setup(bot_type=bot_type)
                     self.install_probe()
 
                     def switch(executor):
@@ -508,6 +529,10 @@ class WakeCases:
                     if path == 'route':
                         self.assertEqual(saved['route'], 'list')
                     self.assertEqual(saved['processing']['status'], 'limited')
+                    if bot_type == 'supervisor':
+                        capability = self.http('GET', '/v1/connectors/' + cli + '/supervisor-capability')
+                        self.assertFalse(capability['effective'])
+                        self.assertEqual(saved['processing']['reason'], capability['reason'])
                     calls = self.observe()['calls']
                     self.assertEqual([c for c in calls if c['kind'].startswith('connector.' + cli + '.')], [])
                     for entry in ('start', 'send', 'resume'):

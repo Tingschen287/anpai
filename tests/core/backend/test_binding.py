@@ -75,6 +75,11 @@ class BindingTests(unittest.TestCase):
                                    {'task_id': 'task', 'task_revision': 1, 'worker_bot_id': 'worker'},
                                    {'Idempotency-Key': key})
 
+    def assign_limited(self, event_id, key='assign'):
+        status, result = self.assign(event_id, key)
+        self.assertEqual((status, result['error']['code']), (429, 'RATE_LIMITED'))
+        return status, result
+
     def emit(self, key, text):
         runtime = self.backend.m3
         asyncio.run(runtime.emit('plugin', {
@@ -120,20 +125,38 @@ class BindingTests(unittest.TestCase):
         event_id, _ = self.first_assignment()
         self.assertFalse(self.store.limits_reset_after_admission(event_id, {('global', '*')}))
 
-    def test_assignment_requires_verified_window_and_records_fresh_receipt(self):
+    def test_assignment_preserves_invalid_window_evidence_without_binding(self):
         clock = [datetime(2026, 6, 1, 12, tzinfo=timezone.utc)]
         self.backend.m3.quota = Quota(self.store, LIMITS, clock=lambda: clock[0], elapsed=lambda: 0)
         with patch('core.store.sqlite._now', side_effect=lambda: clock[0].isoformat()):
             clock[0] += timedelta(days=1)
             event_id = self.listed_event()
+            before = self.store.get_event(event_id)
             clock[0] -= timedelta(days=1)
-            with self.assertRaises(APIError) as caught:
-                self.assign(event_id)
-            self.assertEqual(caught.exception.status, 429)
+            self.assign_limited(event_id)
             self.assertEqual(self.driver.sent, [])
             self.assertEqual(self.store.list_limits(), [])
+            markers = self.store._conn.execute(
+                "SELECT key FROM idempotency WHERE principal='@anpai-clock' AND path='/clock/invalid'"
+            ).fetchall()
+            self.assertIn(['thread', event_id], [json.loads(row['key']) for row in markers])
+            self.assertEqual(self.store.get_event(event_id), before)
+            self.assertIsNone(self.backend.m3.bindings.ledger.initial(event_id))
+            self.assertEqual(self.store._conn.execute(
+                "SELECT count(*) FROM sessions WHERE bot_id='worker' AND origin='event'"
+            ).fetchone()[0], 0)
 
             clock[0] += timedelta(days=1)
+            for key in ('assign', 'retry'):
+                self.assign_limited(event_id, key)
+        self.assertEqual(self.driver.sent, [])
+        self.assertEqual(self.store.get_event(event_id), before)
+
+    def test_assignment_records_a_fresh_admission_receipt(self):
+        clock = datetime(2026, 6, 1, 12, tzinfo=timezone.utc)
+        self.backend.m3.quota = Quota(self.store, LIMITS, clock=lambda: clock, elapsed=lambda: 0)
+        with patch('core.store.sqlite._now', return_value=clock.isoformat()):
+            event_id = self.listed_event()
             status, binding = self.assign(event_id)
             self.assertEqual(status, 201)
             self.assertEqual(self.assign(event_id), (201, binding))
@@ -141,6 +164,79 @@ class BindingTests(unittest.TestCase):
         self.assertEqual(self.store.get_event(event_id)['route'], 'list')
         self.assertFalse(self.store.limits_reset_after_admission(event_id, {('global', '*')}))
         self.assertEqual([r['used'] for r in self.store.list_limits() if r['metric'] == 'wakeups'], [1, 1])
+
+    def test_assignment_preserves_new_breaker_without_binding(self):
+        limits = {**LIMITS, 'source': {'wakeups': 0}}
+        self.backend.m3.quota = Quota(self.store, limits)
+        event_id = self.listed_event()
+        before_links = self.store.get_event(event_id)['links']
+
+        self.assign_limited(event_id)
+        tripped = [row for row in self.store.list_limits() if row['tripped']]
+        self.assertEqual([(row['scope'], row['key'], row['metric']) for row in tripped],
+                         [('source', 'source', 'wakeups')])
+        self.assertEqual(self.store.get_event(event_id)['links'], before_links)
+        self.assertIsNone(self.backend.m3.bindings.ledger.initial(event_id))
+        self.assertEqual(self.store._conn.execute(
+            "SELECT count(*) FROM sessions WHERE bot_id='worker' AND origin='event'"
+        ).fetchone()[0], 0)
+        self.assertEqual(self.driver.sent, [])
+
+    def test_assignment_refusal_replays_after_breaker_reset(self):
+        limits = {**LIMITS, 'source': {'wakeups': 0}}
+        quota = Quota(self.store, limits)
+        self.backend.m3.quota = quota
+        event_id = self.listed_event()
+        refusal = self.assign(event_id, 'limited')
+        self.assertEqual((refusal[0], refusal[1]['error']['code']), (429, 'RATE_LIMITED'))
+
+        quota.limits['source', 'wakeups'] = 1
+        self.store.configure_limits(quota.limits)
+        quota.reset_limits('source', 'source', {'wakeups': 1}, 'local')
+        self.assertEqual(self.assign(event_id, 'limited'), refusal)
+        with self.assertRaises(APIError) as caught:
+            self.backend.handle('post_event_assign', {'id': event_id}, {},
+                {'task_id': 'task', 'task_revision': 1, 'worker_bot_id': 'lead'},
+                {'Idempotency-Key': 'limited'})
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'IDEMPOTENCY_CONFLICT'))
+        self.assertIsNone(self.backend.m3.bindings.ledger.initial(event_id))
+        self.assertEqual(self.driver.sent, [])
+
+    def test_assignment_snapshot_refusal_keeps_evidence_without_linking_worker(self):
+        clock = [datetime(2026, 6, 2, 12, tzinfo=timezone.utc)]
+        quota = Quota(self.store, LIMITS, clock=lambda: clock[0], elapsed=lambda: 0)
+        self.backend.m3.quota = quota
+        with patch('core.store.sqlite._now', side_effect=lambda: clock[0].isoformat()):
+            event_id = self.listed_event()
+            before_links = self.store.get_event(event_id)['links']
+            snapshot = quota.queued_snapshot
+
+            def rollback_before_snapshot(*args):
+                clock[0] -= timedelta(days=1)
+                return snapshot(*args)
+
+            with patch.object(quota, 'queued_snapshot', side_effect=rollback_before_snapshot):
+                self.assign_limited(event_id)
+            markers = self.store._conn.execute(
+                "SELECT key FROM idempotency WHERE principal='@anpai-clock' AND path='/clock/invalid'"
+            ).fetchall()
+            self.assertIn(['thread', event_id], [json.loads(row['key']) for row in markers])
+            self.assertEqual(self.store.get_event(event_id)['links'], before_links)
+            self.assertIsNone(self.backend.m3.bindings.ledger.initial(event_id))
+            self.assertEqual(self.store.list_limits(), [])
+            self.assertIsNone(self.store._conn.execute(
+                "SELECT 1 FROM event_operations WHERE event_id=? AND kind='quota'", (event_id,)
+            ).fetchone())
+            self.assertIsNone(self.store._conn.execute(
+                "SELECT 1 FROM idempotency WHERE principal='@anpai-quota' AND path=?",
+                ('/quota/route/' + event_id,)
+            ).fetchone())
+            self.assertEqual(self.store._conn.execute(
+                "SELECT count(*) FROM sessions WHERE bot_id='worker' AND origin='event'"
+            ).fetchone()[0], 0)
+            clock[0] += timedelta(days=1)
+            self.assign_limited(event_id, 'retry')
+        self.assertEqual(self.driver.sent, [])
 
     def test_direct_followup_rechecks_the_accepted_window_before_send(self):
         clock = [datetime(2026, 6, 1, 23, 58, tzinfo=timezone.utc)]
