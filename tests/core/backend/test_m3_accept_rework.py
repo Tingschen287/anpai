@@ -125,6 +125,40 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
                     self.configured, issued, window, label)), 'synthetic marker was persisted or returned')
                 self.assertIn('[REDACTED]', serialized)
 
+    async def test_legacy_action_receipt_and_history_are_filtered_on_reopen(self):
+        issued = 'synthetic issued opaque marker'
+        request = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': f'prefix {issued}'}}
+        root = self.root / 'legacy'
+        with ledger(root) as store:
+            store.register_principal('local', 'human', 'mac_signed')
+            writer = Backend(store, root)
+            try:
+                # The base writer did not supply issued values to the action gate.
+                with patch.object(writer.action_gate, '_issued_secrets', tuple):
+                    status, saved = writer.handle('post_actions', {}, {}, request, {'Idempotency-Key': 'legacy'})
+                self.assertEqual(status, 201)
+                self.assertEqual(saved['arguments'], request['arguments'])
+            finally:
+                writer.close()
+
+        with ledger(root) as store:
+            reader = Backend(store, root)
+            try:
+                reader.set_window_redaction_value(issued)
+                for op, params, body, headers, status in (
+                    ('post_actions', {}, request, {'Idempotency-Key': 'legacy'}, 201),
+                    ('get_action_invocation', {'id': saved['id']}, None, {}, 200),
+                    ('get_action_invocations', {}, None, {}, 200),
+                ):
+                    with self.subTest(operation=op):
+                        code, result = reader.handle(op, params, {}, body, headers)
+                        self.assertEqual(code, status)
+                        if op == 'get_action_invocations':
+                            result, = result['items']
+                        self.assertEqual(result, {**saved, 'arguments': {'text': 'prefix [REDACTED]'}})
+            finally:
+                reader.close()
+
     async def test_revoke_after_event_precheck_rejects_uncommitted_legacy_event(self):
         save = self.backend.intake.files.save
 

@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """有 core/api 时启动本机服务，打 GET /v1/status，再停掉。
 
-入口与 core/api 的 __main__ 一致：
-
-    python -m core.api --data-dir <临时目录> --port 0
+通过 core/api 的测试模式注入 fake 连接器，使用临时数据目录和随机端口。
 
 进程往 stdout 打一行 JSON ``{"host","port"}``（必须 flush），
 令牌写在 ``<data-dir>/run/token``，内容是裸令牌。
@@ -15,6 +13,7 @@ import argparse
 import json
 import os
 import queue
+import shlex
 import signal
 import subprocess
 import sys
@@ -107,7 +106,8 @@ def _status(port: int, token: str, timeout: float) -> tuple[int, bytes]:
 
 
 def _run(root: Path, python: str, timeout: float) -> int:
-    env = os.environ.copy()
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ANPAI_")}
+    env["ANPAI_TEST_MODE"] = "1"
     env["PYTHONPATH"] = str(root)
     env["PYTHONUNBUFFERED"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -116,11 +116,16 @@ def _run(root: Path, python: str, timeout: float) -> int:
     drain: threading.Thread | None = None
     code = 1
     with tempfile.TemporaryDirectory(prefix="anpai-smoke-") as tmp:
-        data_dir = Path(tmp) / "data"
+        scratch = Path(tmp)
+        data_dir = scratch / "data"
         data_dir.mkdir()
+        config = scratch / "test.json"
+        config.write_text("{}", encoding="utf-8")
         try:
             proc = subprocess.Popen(
-                [python, "-m", "core.api", "--data-dir", str(data_dir), "--port", "0"],
+                [python, "-m", "core.api", "--data-dir", str(data_dir), "--port", "0",
+                 "--workspace", str(scratch), "--test-config", str(config),
+                 "--claude-command", shlex.quote(str(scratch / "disabled-claude"))],
                 cwd=root,
                 env=env,
                 stdout=subprocess.PIPE,

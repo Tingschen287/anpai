@@ -113,7 +113,7 @@ class ClaudeCode(Connector):
 
     external_isolation = 'tool_policy'
 
-    def __init__(self, store, workspace, *, check_executable=False, **options):
+    def __init__(self, store, workspace, *, check_executable=False, default_triage=False, **options):
         gate = LeaseGate(store.lease_status)
         # Lease writes hold the store lock, so the check before a spawn cannot race a takeover.
         gate.lock = store._lock
@@ -123,6 +123,7 @@ class ClaudeCode(Connector):
         self.workspace = Path(workspace).resolve()
         self.data_dir = Path(store.path).parent.resolve()
         self.check_executable = check_executable
+        self.default_triage = default_triage
         self.sessions = {}  # backend session id -> ClaudeConnector Session
 
     def unavailable_reason(self):
@@ -132,12 +133,12 @@ class ClaudeCode(Connector):
     async def triage(self, data):
         from .claude import claude_executable
         from .triage import classify
+        executable = Path(claude_executable()).resolve()
         command = self.claude.command
-        # A custom command is for human sessions. Do not silently run a
-        # different executable when an automatic classifier was requested.
-        if len(command) != 1 or Path(command[0]).resolve() != Path(claude_executable()).resolve():
+        # An explicit override must resolve to the fixed classifier without extra arguments.
+        if not self.default_triage and (len(command) != 1 or Path(command[0]).resolve() != executable):
             raise Refused('default Claude classifier is unavailable for the configured command')
-        return await classify(self.data_dir, data['text'])
+        return await classify(self.data_dir, data['text'], executable=str(executable))
 
     def _session(self, spec, executor, native, fresh, resource=None):
         external = spec.get('origin') == 'event'

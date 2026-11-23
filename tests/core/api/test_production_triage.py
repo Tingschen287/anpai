@@ -1,4 +1,5 @@
 """The normal core.api entrypoint drives the default classifier through a fake CLI."""
+import asyncio
 import contextlib
 import io
 import json
@@ -14,8 +15,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import LocalService
-from core.backend import seed
+from core.backend import ledger, seed
 from core.connectors.policy import ManagedSettings
+from core.connectors.wiring import production_connectors
 
 from test_service import request
 
@@ -57,12 +59,21 @@ LIMITS = {'bot': {'tokens': 100, 'runs': 3}, 'source': {'wakeups': 3},
 
 class ProductionTriageTests(unittest.TestCase):
     def test_normal_entry_triages_and_wakes_using_fake_cli(self):
+        self.check_entry(explicit=True)
+
+    def test_omitted_command_triages_using_fixed_candidate(self):
+        self.check_entry(explicit=False)
+
+    def check_entry(self, *, explicit):
         tmp_root = '/private/tmp' if sys.platform == 'darwin' else None
         with tempfile.TemporaryDirectory(prefix='anpai-triage-entry-', dir=tmp_root) as tmp:
             directory = Path(tmp).resolve()
             executable = directory / 'fake-claude'
             executable.write_text(f'#!{sys.executable} -B\n' + FAKE)
             executable.chmod(0o700)
+            other = directory / 'claude'
+            other.write_text('#!/bin/sh\nexit 99\n')
+            other.chmod(0o700)
             data_dir = directory / 'data'
             data_dir.mkdir(mode=0o700)
             (data_dir / 'limits.json').write_text(json.dumps({'timezone': 'UTC', 'limits': LIMITS}))
@@ -82,17 +93,43 @@ class ProductionTriageTests(unittest.TestCase):
                     super().close()
 
             argv = ['core.api', '--port', '0', '--data-dir', str(data_dir),
-                    '--workspace', str(directory), '--claude-command', str(executable)]
+                    '--workspace', str(directory)]
+            if explicit:
+                argv += ['--claude-command', str(executable)]
             previous_sigterm = signal.getsignal(signal.SIGTERM)
             self.addCleanup(signal.signal, signal.SIGTERM, previous_sigterm)
             child_environment = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'LC_ALL')
                                  if key in os.environ}
+            child_environment['PATH'] = os.pathsep.join((str(directory), child_environment['PATH']))
             with (patch('core.api.service.LocalService', ProbeService),
                   patch('core.connectors.claude.claude_executable', return_value=str(executable)),
                   patch('core.connectors.policy.read_managed_settings', return_value=ManagedSettings()),
                   patch.dict(os.environ, child_environment, clear=True),
                   patch.object(sys, 'argv', argv), contextlib.redirect_stdout(io.StringIO())):
                 runpy.run_module('core.api', run_name='__main__')
+
+    def test_override_launches_the_validated_path_when_candidate_changes(self):
+        tmp_root = '/private/tmp' if sys.platform == 'darwin' else None
+        with tempfile.TemporaryDirectory(prefix='anpai-triage-entry-', dir=tmp_root) as tmp:
+            directory = Path(tmp).resolve()
+            first, second = (directory / candidate / 'claude' for candidate in ('first', 'second'))
+            for path, script in ((first, f'#!{sys.executable} -B\n' + FAKE),
+                                 (second, '#!/bin/sh\nexit 99\n')):
+                path.parent.mkdir()
+                path.write_text(script)
+                path.chmod(0o700)
+            store = ledger(directory)
+            try:
+                with (patch.dict(os.environ, {'PATH': str(first.parent)}),
+                      patch('core.connectors.claude.claude_executable', side_effect=[str(first), str(second)]) as lookup,
+                      patch('core.connectors.policy.read_managed_settings', return_value=ManagedSettings())):
+                    adapter = production_connectors(store, directory, ['claude'])['claude-code']
+                    os.environ['PATH'] = str(second.parent)
+                    result = asyncio.run(adapter.triage({'text': 'synthetic inbound text'}))
+                lookup.assert_called_once_with()
+                self.assertEqual(json.loads(result)['summary'], 'synthetic summary')
+            finally:
+                store.close()
 
     def check_wake(self, service):
         def call(method, path, body=None, key='fixture'):

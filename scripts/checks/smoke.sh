@@ -20,7 +20,11 @@ fi
 
 # 不用外部环境的 PYTHONPATH，避免再捡到 uv 缓存里的 jsonschema。
 # 普通假 CLI 用例不继承 CI；专门的拒绝用例会自行设置。
-unset PYTHONPATH CI
+# 烟测始终用假连接器，不继承真测和打包 App 开关。
+unset PYTHONPATH CI ANPAI_CLAUDE_COMMAND ANPAI_TEST_MODE ANPAI_PACKAGE_TEST_APP ANPAI_WINDOW_TESTS
+for flag in ${!ANPAI_REAL_@} ${!ANPAI_M1_REAL_@} ${!ANPAI_M2_REAL_@}; do
+  unset "$flag"
+done
 export PYTHONDONTWRITEBYTECODE=1
 
 echo "== contracts.test_contracts =="

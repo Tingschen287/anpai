@@ -199,6 +199,9 @@ class ClaudeConnector:
         if session.native_id:
             self.gate.bind(session.native_id, resource)
 
+    def _external_executable(self):
+        return claude_executable()
+
     def send(self, session, turn_id, text, *, lease_id, generation, principal):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
@@ -239,7 +242,7 @@ class ClaudeConnector:
                 argv += ["--safe-mode", "--restricted", "--strict-mcp-config", "--no-chrome",
                          "--disable-slash-commands", "--no-session-persistence", "--system-prompt",
                          self.external_system_prompt]
-                argv[0] = claude_executable()
+                argv[0] = self._external_executable()
             elif self.allowed_tools:
                 argv += ["--allowedTools", ",".join(self.allowed_tools)]
             if session.native_id:

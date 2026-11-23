@@ -134,10 +134,12 @@ class NativeCLI(Connector):
 
 
 def production_connectors(store, workspace, claude_command):
-    if list(claude_command) == ['claude']:
+    default_triage = claude_command is None
+    if default_triage or list(claude_command) == ['claude']:
         claude_command = _command('claude', '.local/bin')
     return {
         'claude-code': ClaudeCode(store, workspace, command=claude_command,
+                                 default_triage=default_triage,
                                  allowed_tools=('Bash(anpai:*)',), check_executable=True),
         'acp': NativeCLI('acp', 'kimi', ACPConnector(LeaseGate(store.lease_status),
                         model='kimi-code/kimi-for-coding'), workspace, directory='.kimi-code/bin',

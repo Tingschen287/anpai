@@ -1,5 +1,7 @@
 import importlib.util
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,16 +20,19 @@ FAKE = textwrap.dedent("""\
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--workspace")
+    parser.add_argument("--test-config")
+    parser.add_argument("--claude-command")
     args = parser.parse_args()
-    if os.environ.get("ANPAI_ARGS_FILE"):
-        Path(os.environ["ANPAI_ARGS_FILE"]).write_text(" ".join(sys.argv), encoding="utf-8")
+    if os.environ.get("PROBE_ARGS_FILE"):
+        Path(os.environ["PROBE_ARGS_FILE"]).write_text(" ".join(sys.argv), encoding="utf-8")
     run = args.data_dir / "run"
     run.mkdir(parents=True)
     token = "probe-token"
     (run / "token").write_text(token + "\\n", encoding="utf-8")
     os.chmod(run / "token", 0o600)
-    if os.environ.get("ANPAI_PID_FILE"):
-        Path(os.environ["ANPAI_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+    if os.environ.get("PROBE_PID_FILE"):
+        Path(os.environ["PROBE_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
 
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -87,13 +92,13 @@ class StatusProbeTests(unittest.TestCase):
             self.write_fake(root, FAKE)
             pid_file = root / "pid"
             args_file = root / "args"
-            os.environ["ANPAI_PID_FILE"] = str(pid_file)
-            os.environ["ANPAI_ARGS_FILE"] = str(args_file)
+            os.environ["PROBE_PID_FILE"] = str(pid_file)
+            os.environ["PROBE_ARGS_FILE"] = str(args_file)
             try:
                 code, out, err = self.run_probe(root, timeout=5)
             finally:
-                os.environ.pop("ANPAI_PID_FILE", None)
-                os.environ.pop("ANPAI_ARGS_FILE", None)
+                os.environ.pop("PROBE_PID_FILE", None)
+                os.environ.pop("PROBE_ARGS_FILE", None)
             self.assertEqual(code, 0, err)
             self.assertIn("GET /v1/status 200", out)
             argv = args_file.read_text(encoding="utf-8")
@@ -131,6 +136,57 @@ class StatusProbeTests(unittest.TestCase):
         self.assertIn("swift build --disable-automatic-resolution", smoke)
         self.assertIn("env -u ANPAI_WINDOW_TESTS", smoke)
         self.assertIn("--filter ", smoke)
+
+    def test_smoke_keeps_inherited_live_checks_and_native_clis_disabled(self):
+        with tempfile.TemporaryDirectory(prefix="anpai-smoke-test-") as tmp:
+            scratch = Path(tmp)
+            checks = scratch / "scripts" / "checks"
+            checks.mkdir(parents=True)
+            shutil.copyfile(ROOT / "scripts" / "checks" / "smoke.sh", checks / "smoke.sh")
+            mac = scratch / "mac" / "scripts"
+            mac.mkdir(parents=True)
+            (mac / "check-liang.sh").touch()
+            bin_dir = scratch / "bin"
+            bin_dir.mkdir()
+            invoked = scratch / "native-invoked"
+
+            def executable(path, script):
+                path.write_text(script, encoding="utf-8")
+                path.chmod(0o700)
+
+            for cli in ("claude", "codex", "grok", "kimi"):
+                executable(bin_dir / cli, f"#!/bin/sh\nprintf '%s\\n' {cli} >> {shlex.quote(str(invoked))}\n"
+                           "echo 'fixture 1.0'\n")
+            executable(bin_dir / "swift", "#!/bin/sh\nexit 73\n")
+            python = scratch / ".venv-dev" / "bin" / "python"
+            python.parent.mkdir(parents=True)
+            inherited = scratch / "inherited-flags"
+            flags = ("ANPAI_REAL_CLAUDE", "ANPAI_REAL_CODEX", "ANPAI_REAL_KIMI", "ANPAI_REAL_GROK",
+                     "ANPAI_REAL_FUTURE", "ANPAI_M1_REAL_CLAUDE", "ANPAI_M2_REAL_ACP", "ANPAI_PACKAGE_TEST_APP")
+            executable(python, f"#!{sys.executable}\n" + textwrap.dedent(f"""\
+                import os, sys
+                from pathlib import Path
+                args = sys.argv[1:]
+                if args[:2] == ['-m', 'unittest']:
+                    Path({str(inherited)!r}).write_text(','.join(key for key in {flags!r} if key in os.environ))
+                    print('Ran 1 test')
+                elif Path(args[0]).name == 'test_groups.py':
+                    print('tests')
+                elif Path(args[0]).name == 'status_probe.py':
+                    os.execv(sys.executable, [sys.executable, {str(PROBE)!r}, '--root', {str(ROOT)!r}])
+                """))
+            result = subprocess.run(
+                ["bash", str(checks / "smoke.sh")],
+                env={**os.environ, **dict.fromkeys(flags, "1"), "HOME": tmp, "TMPDIR": "/tmp",
+                     "ANPAI_LIANG_PATH": tmp, "PATH": f"{bin_dir}{os.pathsep}{os.defpath}"},
+                capture_output=True, text=True, timeout=20,
+            )
+            self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+            self.assertIn("GET /v1/status 200", result.stdout)
+            with self.subTest(boundary="inherited flags"):
+                self.assertEqual(inherited.read_text(), "")
+            with self.subTest(boundary="native probes"):
+                self.assertFalse(invoked.exists())
 
     def test_local_ci_rejects_missing_sha_without_github_call(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -29,7 +29,7 @@ parser.add_argument('--runtime-dir', type=Path, default=os.environ.get('ANPAI_RU
                     help='human-proof bridge; default <data-dir>/run, or the Mac App default without --data-dir')
 parser.add_argument('--workspace', type=Path, default=os.environ.get('ANPAI_WORKSPACE', Path.home()),
                     help='session workdirs are relative to it')
-parser.add_argument('--claude-command', default=os.environ.get('ANPAI_CLAUDE_COMMAND', 'claude'))
+parser.add_argument('--claude-command', default=os.environ.get('ANPAI_CLAUDE_COMMAND'))
 parser.add_argument('--decision-ttl', type=float, default=7 * 86400, help='seconds; 0 never expires')
 parser.add_argument('--stream-max-events', type=int, default=os.environ.get('ANPAI_STREAM_MAX_EVENTS', '10000'),
                     help='maximum retained stream events (default 10000)')
@@ -114,9 +114,10 @@ try:
     runtime = args.runtime_dir or (MAC_RUNTIME if args.data_dir is None and sys.platform == 'darwin'
                                    else service.data_dir / 'run')
     authority = ProofAuthority(store, LOCAL, load_key(runtime))
-    claude_command = shlex.split(args.claude_command)
+    claude_command = None if args.claude_command is None else shlex.split(args.claude_command)
     if test:
-        connectors = {'claude-code': ClaudeCode(store, args.workspace, command=claude_command,
+        connectors = {'claude-code': ClaudeCode(store, args.workspace,
+                                               command=('claude',) if claude_command is None else claude_command,
                                                allowed_tools=('Bash(anpai:*)',))}
         connectors.update(test.connectors(store, args.workspace, service.data_dir))
         m3_config.update({k: v for k, v in (test.config.get('m3') or {}).items()

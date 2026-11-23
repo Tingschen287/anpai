@@ -16,6 +16,9 @@ class _Classifier(ClaudeConnector):
         'Urgency must be low, normal or high. Write a one-sentence summary.'
     )
 
+    def _external_executable(self):
+        return self.command[0]
+
 
 def _result(turn):
     chunks = []
@@ -35,7 +38,7 @@ def _result(turn):
     return ''.join(chunks)
 
 
-async def classify(data_dir, text):
+async def classify(data_dir, text, *, executable):
     data_dir = Path(data_dir)
     if data_dir.is_relative_to(account_home() / 'ai'):
         raise ValueError('external triage requires an isolated data directory')
@@ -47,7 +50,8 @@ async def classify(data_dir, text):
     def status(session_id, **lease):
         return {'resource_id': sid, 'can_write': session_id == sid and lease == handle}
 
-    driver = _Classifier(LeaseGate(status), model='claude-haiku-4-5', turn_timeout=20, cancel_timeout=2)
+    driver = _Classifier(LeaseGate(status), command=(executable,), model='claude-haiku-4-5',
+                         turn_timeout=20, cancel_timeout=2)
     with TemporaryDirectory(dir=data_dir, prefix='triage-') as directory:
         session = Session(sid, directory, sid, sid, fresh=True, external=True,
                           external_dir_identity=external_directory_identity(directory))
