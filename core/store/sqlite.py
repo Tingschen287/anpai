@@ -13,6 +13,7 @@ from pathlib import Path
 from .backup import daily as copy_ledger
 
 
+_LEASE_EXPIRY = ("@anpai-leases", "INTERNAL", "/leases/expired")
 _TURN_LINK = ("@anpai-turns", "INTERNAL", "/messages/turn")
 _FOREVER = "9999-12-31T23:59:59Z"
 _UNSET = object()
@@ -127,15 +128,29 @@ class Store:
             if self._conn.in_transaction:
                 yield
                 return
+            self._observed_expiries = {}
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("SAVEPOINT store_write")
                 yield
                 self._conn.commit()
-            except sqlite3.Error as error:
-                self._conn.rollback()
-                raise _sql_error(error) from error
-            except Exception:
-                self._conn.rollback()
+            except Exception as error:
+                try:
+                    if self._observed_expiries and self._conn.in_transaction:
+                        # A rejected operation must roll back its changes, while
+                        # observed expiries must survive under the same writer lock.
+                        self._conn.execute("ROLLBACK TO store_write")
+                        for (resource, lease_id, deadline), observed_at in self._observed_expiries.items():
+                            if self._conn.execute(
+                                "SELECT 1 FROM input_leases WHERE resource_id=? AND lease_id=? AND expires_at=?",
+                                (resource, lease_id, deadline),
+                            ).fetchone():
+                                self._remember_lease_expiry(lease_id, observed_at)
+                        self._conn.commit()
+                finally:
+                    self._conn.rollback()
+                if isinstance(error, sqlite3.Error):
+                    raise _sql_error(error) from error
                 raise
 
     def _migrate(self, schema):
@@ -973,14 +988,22 @@ class Store:
                 self._conn.execute("UPDATE limits SET maximum=? WHERE scope=? AND metric=?",
                                    (maximum, scope, metric))
 
-    def limits_reset_after(self, scope, key, since):
-        """An old queued admission cannot consume a manually reset reservation."""
+    def limits_reset_after_admission(self, event_id, keys):
+        """Compare permanent receipts in the same ledger, including pre-upgrade receipts."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT response FROM idempotency WHERE principal='@anpai-limits' AND method='INTERNAL' "
-                "AND path='/limits/reset' AND json_extract(response,'$.scope')=? "
-                "AND json_extract(response,'$.key')=?", (scope, key)).fetchall()
-            return any(_parse_time(json.loads(row["response"])["reset_at"]) > _parse_time(since) for row in rows)
+            # SQLite serializes these writes. A successful replay may add another
+            # receipt, so use the first successful admission's insertion order.
+            admission = self._conn.execute(
+                "SELECT min(rowid) FROM idempotency WHERE principal='@anpai-quota' AND method='INTERNAL' "
+                "AND path=? AND json_extract(response,'$.quota.accepted')=1",
+                ("/quota/route/" + event_id,)).fetchone()[0]
+            if admission is None:
+                return True
+            resets = self._conn.execute(
+                "SELECT json_extract(response,'$.scope'),json_extract(response,'$.key') FROM idempotency "
+                "WHERE principal='@anpai-limits' AND method='INTERNAL' AND path='/limits/reset' AND rowid>?",
+                (admission,))
+            return any(tuple(reset) in keys for reset in resets)
 
     def reset_limits(self, scope, key, maximums, principal):
         """Owner authorization belongs to the caller; reset and audit commit together."""
@@ -1568,14 +1591,31 @@ class Store:
         with self._write():
             self._conn.execute("INSERT INTO session_input_resources VALUES(?,?)", (session_id, resource_id))
 
+    def _remember_lease_expiry(self, lease_id, observed_at):
+        self.execute_idempotent(*_LEASE_EXPIRY, lease_id, {}, lambda: (200, {}),
+                                created_at=observed_at, expires_at=_FOREVER)
+
+    def _lease_expired(self, lease, now):
+        if self._conn.execute(
+            "SELECT 1 FROM idempotency WHERE principal=? AND method=? AND path=? AND key=?",
+            (*_LEASE_EXPIRY, lease["lease_id"]),
+        ).fetchone():
+            return True
+        if _parse_time(lease["expires_at"]) > _parse_time(now):
+            return False
+        key = lease["resource_id"], lease["lease_id"], lease["expires_at"]
+        self._observed_expiries[key] = now
+        self._remember_lease_expiry(lease["lease_id"], now)
+        return True
+
     def check_lease_available(self, resource_id, holder):
         """Apply the same reclaim checks before acquiring or replacing a session."""
         with self._write():
             if not self._conn.execute("SELECT 1 FROM input_resources WHERE id=?", (resource_id,)).fetchone():
                 raise StoreError("NOT_FOUND")
-            previous = self._conn.execute("SELECT holder,expires_at FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone()
+            previous = self._conn.execute("SELECT * FROM input_leases WHERE resource_id=?", (resource_id,)).fetchone()
             if previous:
-                if _parse_time(previous["expires_at"]) > _parse_time(_now()):
+                if not self._lease_expired(previous, _now()):
                     raise StoreError("CONFLICT", "resource already leased")
                 if previous["holder"] == "terminal":
                     raise TerminalLeaseUnconfirmed()
@@ -1613,7 +1653,7 @@ class Store:
     def renew_lease(self, resource_id, lease_id, generation, expires_at, *, now=None):
         with self._write():
             lease = self._lease(resource_id, lease_id, generation)
-            if _parse_time(lease["expires_at"]) <= _parse_time(now or _now()):
+            if self._lease_expired(lease, now or _now()):
                 raise StoreError("CONFLICT", "expired lease")
             self._conn.execute(
                 "UPDATE input_leases SET expires_at=? WHERE resource_id=?", (expires_at, resource_id)
@@ -1626,20 +1666,20 @@ class Store:
             self._conn.execute("DELETE FROM input_leases WHERE resource_id=?", (resource_id,))
 
     def lease_status(self, session_id, *, lease_id=None, generation=None, principal=None, now=None):
-        with self._lock:
+        with self._write():
             row = self._conn.execute(
                 "SELECT r.id resource_id,r.generation resource_generation,l.* FROM session_input_resources sr JOIN input_resources r ON r.id=sr.resource_id LEFT JOIN input_leases l ON l.resource_id=r.id WHERE sr.session_id=?",
                 (session_id,),
             ).fetchone()
-        if not row:
-            raise StoreError("NOT_FOUND")
+            if not row:
+                raise StoreError("NOT_FOUND")
+            expired = row["lease_id"] is None or self._lease_expired(row, now or _now())
         owned = (row["lease_id"] is not None and row["lease_id"] == lease_id and row["generation"] == generation
                  and (principal is None or row["principal"] == principal))
-        current = _parse_time(now or _now())
         return {
             "resource_id": row["resource_id"],
             "generation": row["resource_generation"],
-            "can_write": bool(owned and _parse_time(row["expires_at"]) > current),
+            "can_write": bool(owned and not expired),
             "lease_id": row["lease_id"] if owned else None,
             "holder": row["holder"] if owned else None,
             "expires_at": row["expires_at"] if owned else None,

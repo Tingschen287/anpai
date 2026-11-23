@@ -107,6 +107,13 @@ class BindingTests(unittest.TestCase):
             asyncio.run(self.backend.m3.work.finish(event_id, 'worker', turn.id, drain=False))
         return event_id, binding
 
+    def test_fresh_assignment_is_not_cleared_by_an_earlier_reset_receipt(self):
+        self.store.execute_idempotent('@anpai-limits', 'INTERNAL', '/limits/reset', 'earlier-reset',
+            {'scope': 'global', 'key': '*'}, lambda: (200, {'scope': 'global', 'key': '*'}),
+            expires_at='9999-12-31T23:59:59Z')
+        event_id, _ = self.first_assignment()
+        self.assertFalse(self.store.limits_reset_after_admission(event_id, {('global', '*')}))
+
     def test_followup_is_confirmed_once_in_a_new_session(self):
         first, binding = self.first_assignment()
         existing = self.store.get_session('existing')

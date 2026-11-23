@@ -7,6 +7,7 @@ import tempfile
 import time
 import unittest
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -136,6 +137,54 @@ class ExternalWakeTests(unittest.TestCase):
         self.wait_for(lambda: all(self.store.list_action_invocations(event_id=e)['items'] for e in (first, second)))
         self.assertEqual(len(self.connectors['fake'].external_starts), 2)
         self.assertEqual([len(self.store.list_event_usage(e)) for e in (first, second)], [1, 1])
+
+    def _reset_source_after_queued_wake(self, *, rollback_before_reset):
+        at = datetime(2026, 3, 8, 12, tzinfo=timezone.utc)
+        clock = [at - timedelta(minutes=2)]
+        limits = LIMITS | {'source': {'wakeups': 1}}
+        self.backend.m3.quota = Quota(self.store, limits, clock=lambda: clock[0])
+        self.backend.intake.busy = lambda _: True
+
+        def receive(key, *, schedule=True):
+            with patch('core.store.sqlite._now', return_value=clock[0].isoformat()):
+                event = self.backend.intake.receive(source='synthetic', sender_id='sender',
+                    dedupe_key=key, raw_text=key, principal='local', thread_id='shared-thread')
+            if schedule:
+                self.backend.m3.schedule(event['id'])
+            return event['id']
+
+        receive('thread-seed', schedule=False)
+        clock[0] = at
+        pending = receive('pending')
+        self.wait_for(lambda: self.store.get_event(pending)['processing'].get('reason') == 'QUEUED')
+        trip = receive('trip')
+        self.wait_for(lambda: self.store.get_event(trip)['processing']['status'] == 'limited')
+        clock[0] += timedelta(minutes=-1 if rollback_before_reset else 1)
+        with patch('core.store.sqlite._now', return_value=clock[0].isoformat()):
+            self.store.reset_limits('source', 'synthetic', {'wakeups': 1}, 'local')
+        self.backend.intake.busy = lambda _: False
+        return pending, receive, clock
+
+    def test_reset_after_rollback_allows_only_the_fresh_wake(self):
+        pending, receive, _ = self._reset_source_after_queued_wake(rollback_before_reset=True)
+        self.backend.m3.turn_finished('bot')
+        self.wait_for(lambda: self.store.get_event(pending)['processing']['status'] in ('limited', 'recovered'))
+        if self.store.get_event(pending)['processing']['status'] == 'recovered':
+            self.wait_for(lambda: self.store.list_action_invocations(event_id=pending)['items'])
+        fresh = receive('fresh')
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=fresh)['items'])
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
+        self.assertEqual(self.store.get_event(pending)['processing']['status'], 'limited')
+
+    def test_admission_after_reset_survives_rollback(self):
+        pending, receive, clock = self._reset_source_after_queued_wake(rollback_before_reset=False)
+        self.backend.m3.turn_finished('bot')
+        self.wait_for(lambda: self.store.get_event(pending)['processing']['status'] == 'limited')
+        clock[0] -= timedelta(minutes=2)
+        fresh = receive('fresh')
+        self.wait_for(lambda: self.store.get_event(fresh)['processing']['status'] in ('limited', 'recovered'))
+        self.assertEqual(self.store.get_event(fresh)['processing']['status'], 'recovered')
+        self.assertEqual(len(self.connectors['fake'].external_starts), 1)
 
     def test_missing_triage_is_visible_list_not_failure(self):
         self.backend.intake.triage = None
