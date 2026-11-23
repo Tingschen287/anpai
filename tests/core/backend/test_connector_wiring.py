@@ -418,6 +418,29 @@ class ConnectorWiringTests(unittest.TestCase):
         self.assertEqual(run.call_args.kwargs['timeout'], 2)
         self.assertNotIn('ANPAI_SESSION', run.call_args.kwargs['env'])
 
+    def test_claude_auth_refusal_reaches_service_turn_with_reason(self):
+        executor = {'cli': 'claude-code', 'model': 'test-model', 'effort': 'low'}
+        bot = self.call('post_bots', {**seed.DEFAULT, 'type': 'worker', 'executors': [executor]})
+        sid = self.call('post_sessions', {'bot_id': bot['id'], 'workdir': '.'})['id']
+        lease = self.call('post_session_lease_acquire', {'holder': 'window'}, id=sid)
+        headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        ref = self.call('post_v1_content', {'text': 'input', 'media_type': 'text/plain'})
+        environment = {'HOME': str(self.root), 'PATH': str(self.bin),
+                       'ANTHROPIC_PROFILE': 'synthetic-non-default'}
+        with patch.dict(os.environ, environment, clear=True), \
+                patch('core.connectors.claude.subprocess.Popen') as spawn:
+            receipt = self.call('post_sessions_id_messages', {
+                'mid': uuid.uuid4().hex, 'thread': sid, 'to': bot['id'], 'kind': 'question', 'body_ref': ref,
+            }, headers=headers, id=sid)
+        spawn.assert_not_called()
+        tid = receipt['turn']['id']
+        self.assertEqual(self.store.get_turn(tid)['state'], 'failed')
+        events = rows(self.store, 'SELECT payload FROM turn_events WHERE turn_id=? AND kind=?', tid, 'error')
+        self.assertEqual(json.loads(events[-1]['payload']), {
+            'code': 'CLAUDE_NON_DEFAULT_LOGIN',
+            'reason': 'Claude 仅支持默认登录：启动环境不得设置自定义配置目录、网关或环境认证变量',
+        })
+
     def test_native_child_environment_only_accepts_fixed_names(self):
         for cli, home in [('acp', 'KIMI_CODE_HOME'), ('codex', 'CODEX_HOME'), ('grok', 'GROK_HOME')]:
             with self.subTest(cli=cli):

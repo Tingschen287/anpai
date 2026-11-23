@@ -5,7 +5,7 @@ ANPAI_TEST_MODE=1 python3.12 -m core.api --data-dir D --test-config CFG.json [�
 ```
 
 三样缺一就拒绝启动（退出码 2，不取锁、不写令牌、不监听）：`--test-config`、`ANPAI_TEST_MODE=1`、显式 `--data-dir`。
-只设环境变量、只给参数、环境变量不是 `1`、配置有未知字段或坏步骤，都拒绝。App 只传 `--data-dir --port`，
+只设环境变量、只给参数、环境变量不是 `1`、配置有未知字段或坏步骤，都拒绝。App 只传 `--data-dir --port` 和可选的 `--m3-config`，
 正式启动不导入本目录。公开接口与契约一字不差：`/v1/status` 不加 `test_mode`。
 `fake`（version `test-fake`）符合契约 Connector（`id` 为非空字符串），留在 `/v1/status` 的 `connectors` 和 `GET /v1/connectors`。
 控制口 `run/test/control.sock` 存在即测试模式。

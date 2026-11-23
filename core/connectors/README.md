@@ -7,9 +7,10 @@
 - 人工会话 workdir 相对服务的 `--workspace`，必须是其中已有目录，否则建会话 409。
 - 建会话时服务先定 native id；第一轮用 `--session-id <id>` 让 Claude 建会话，之后 `--resume <id>`。
   执行器的 model、effort（low…max）按会话传。
-- 子进程环境来自 `turn.environment()`：`ANPAI_SESSION`（服务签发）、`ANPAI_BASE_URL`、
-  `ANPAI_TOKEN_FILE`、`ANPAI_PYTHON`，`PATH` 前加仓库 `bin/`，所以主管能直接跑 `anpai`。
-  只多传一个 `--allowedTools "Bash(anpai:*)"`，允许跑 `anpai` 这一个命令；不改 Claude 全局配置。
+- 子进程只继承下文白名单，再由 `turn.environment()` 加本轮回调：`ANPAI_SESSION`（服务签发）、
+  `ANPAI_BASE_URL`、`ANPAI_PYTHON`，以及按会话下发的 `ANPAI_TOKEN_FILE` 或 `ANPAI_SESSION_AUTH`；
+  `PATH` 前加仓库 `bin/`，所以主管能直接跑 `anpai`。主管的会话值是绑定该会话的代理凭据，
+  不能当窗口 bearer 使用。只多传一个 `--allowedTools "Bash(anpai:*)"`，允许跑 `anpai` 这一个命令；不改 Claude 全局配置。
 - `LeaseGate` 绑定账本锁；每次向 CLI 写入或发送打断前，在同一把锁下核验资源、主体、句柄、有效期和 generation。
 - 进程组确认消失时记 `execution_stopped` 证据，unknown 轮次才能经 owner 签名续接。
 
@@ -29,8 +30,8 @@ ACP 按配置传模型，`effort: default` 和旧配置中的 `low` 都使用 CL
 - 运行环境：`HOME`、`PATH`、`USER`、`LOGNAME`、`SHELL`、`TMPDIR`、`LANG`、`TERM`。
 - locale：`LC_ALL`、`LC_ADDRESS`、`LC_COLLATE`、`LC_CTYPE`、`LC_IDENTIFICATION`、`LC_MEASUREMENT`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NAME`、`LC_NUMERIC`、`LC_PAPER`、`LC_TELEPHONE`、`LC_TIME`。
 - 出网：`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和对应小写变量，及 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`。
-- CLI 路径：Kimi `KIMI_CODE_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`；Codex `CODEX_HOME`；Grok `GROK_HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`。变量名经本机 CLI 实现核对。Kimi 的 `doctor config --help`、Codex 的 `--config` 帮助和 Grok 的 `du --help` 分别说明默认配置或数据目录的用途。
-- 会话回调另由本轮服务传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_TOKEN_FILE`（路径）、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。探测没有会话回调。CLI 登录使用原有本机认证，白名单无 CLI 密钥变量。
+- CLI 路径：Claude 无额外专有变量；Kimi `KIMI_CODE_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`；Codex `CODEX_HOME`；Grok `GROK_HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`。变量名经本机 CLI 实现核对。Kimi 的 `doctor config --help`、Codex 的 `--config` 帮助和 Grok 的 `du --help` 分别说明默认配置或数据目录的用途。
+- 会话回调另由本轮服务传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH` 或 `ANPAI_TOKEN_FILE`（路径）、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。探测没有会话回调。主管只拿绑定会话的代理凭据，不拿窗口 bearer。Claude 只支持 `HOME` 下原有的默认登录；启动环境设置 `CLAUDE_CONFIG_DIR`、环境认证、替代认证提供方或自定义网关变量时，启动前以固定错误拒绝，不剥离变量后回退到默认账号。其他 CLI 的白名单同样不含密钥变量。
 
 ## 接口
 
@@ -51,7 +52,7 @@ new = connector.resume(session, new_session_id, lease_id=lease_id,
 使用 `claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages`。
 提示作为一条 stream-json 用户消息经 stdin 发送（纯文本 stdin 会被 Claude Code 当作管道材料，不算用户本人的话）；
 第二轮起加 `--resume <native id>`。
-人工会话只注入 `Session.env` 里服务签发的变量，继承现有登录环境；不读、复制认证或改写 CLI 配置。
+人工会话只继承上述白名单，并注入 `Session.env` 里服务签发的本轮变量，不整体继承服务环境；CLI 使用 `HOME` 下现有登录，不读、复制认证或改写 CLI 配置。
 人工会话不传 sandbox/MCP 参数；权限只按 `allowed_tools` 放开（服务只放 `anpai`）。sandbox 能力声明 unknown。
 
 ## 外部事件档
@@ -123,6 +124,7 @@ Claude 沿用主线的停止路径。它扫描私有系统会话时只纳入当�
    连接器另有 native/resource 冲突检查。裸终端 Claude 不受本服务控制，须代理输入或只读。
    进程内 gate 不能替代服务单实例锁和持久 store 约束。
 3. 服务负责消息幂等、唯一 turn_id、正文过滤/秘密遮蔽、历史及 Session/Turn 状态落账。
+   过滤只是兜底；跨事件或跨行拆开、无固定形状、经编码的秘密不保证能识别，必须先做源头隔离。
    保存取消回执或停稳证据再转换账本终态；连接器本身不写 SQLite 或日志文件。
 4. `confirmed=True` 是受信内部调用，服务必须先验证并消费绑定的 owner 签名证明，
    保存 unknown resolution，再创建新 Session；不能直接映射客户端传来的布尔值。
@@ -149,7 +151,7 @@ ANPAI_REAL_CLAUDE=1 python3.12 -m unittest discover -s tests/core/connectors -v
 sandbox 声明 unknown：不传 `-s`，也不传任何跳过确认的参数
 （`--dangerously-bypass-approvals-and-sandbox`、`--dangerously-bypass-hook-trust`、
 `--approve-for-me`、`--full-auto`）。不读、不复制认证，不改 `~/.codex`。
-子进程继承现有登录环境，只额外带上 `Session.env`。
+子进程按上述白名单使用现有登录环境，只额外带上本轮允许的 `Session.env` 回调变量。
 
 每次 `send` 起一个进程，提示从 stdin 送（参数是 `-`），不放进 argv。
 模型必须显式 `-m`，思考程度必须是 low / medium / high / xhigh / max 之一，

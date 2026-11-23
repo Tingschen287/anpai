@@ -1,10 +1,12 @@
 """Real macOS audit-token and code-signature checks using headless peers."""
 from datetime import datetime, timedelta, timezone
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import socket
 import subprocess
 import sys
@@ -58,6 +60,81 @@ class SigningConfigurationTests(unittest.TestCase):
         for value in ('adhoc:', 'adhoc:' + 'a' * 39, 'adhoc:' + 'a' * 40 + '" or true'):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 MacSignedPeer('app.anpai.mac', test_anchor_sha1=value)
+
+    def service_exec_arguments(self, mode):
+        config = Path(self.tmp.name) / 'm3.json'
+        config.write_text(json.dumps({'secrets': ['synthetic-secret']}))
+        config.chmod(mode)
+        argv = ['service-launch.py', '--data-dir', self.tmp.name,
+                '--port', '18761', '--m3-config', str(config)]
+        stderr = io.StringIO()
+        with mock.patch.object(launcher, 'signing_arguments', return_value=[]), \
+                mock.patch.object(launcher.os, 'chdir'), \
+                mock.patch.object(launcher.os, 'execv') as execv, \
+                mock.patch.object(launcher.sys, 'argv', argv), \
+                mock.patch.object(launcher.sys, 'stderr', stderr):
+            code = launcher.main()
+        return code, execv, stderr.getvalue()
+
+    def test_service_launcher_forwards_private_m3_config(self):
+        code, execv, _ = self.service_exec_arguments(0o600)
+        self.assertIsNone(code)
+        config = Path(self.tmp.name) / 'm3.json'
+        expected = [sys.executable, '-m', 'core.api', '--data-dir', self.tmp.name,
+                    '--port', '18761', '--m3-config', str(config)]
+        self.assertEqual(execv.call_args.args, (sys.executable, expected))
+
+    def test_service_launcher_opens_m3_config_without_blocking(self):
+        config = Path(self.tmp.name) / 'm3.json'
+        config.write_text('{}')
+        config.chmod(0o600)
+        with mock.patch.object(launcher.os, 'open', wraps=os.open) as open_file:
+            self.assertEqual(launcher.m3_arguments(config), ['--m3-config', str(config)])
+        flags = open_file.call_args.args[1]
+        self.assertTrue(flags & os.O_NONBLOCK)
+
+    def test_api_reads_m3_config_from_validated_descriptor(self):
+        config = Path(self.tmp.name) / 'm3.json'
+        config.write_text(json.dumps({'plugin_sources': {}}))
+        config.chmod(0o600)
+        validated = os.open(config, os.O_RDONLY)
+        replacement = Path(self.tmp.name) / 'replacement.json'
+        replacement.write_text(json.dumps({'unexpected': 'synthetic-secret'}))
+        os.replace(replacement, config)
+        real_open, opens = os.open, []
+
+        def open_validated(path, flags, mode=0o777, **kwargs):
+            if Path(path) == config:
+                opens.append(flags)
+                return os.dup(validated)
+            return real_open(path, flags, mode, **kwargs)
+
+        missing = Path(self.tmp.name) / 'missing-test-config.json'
+        argv = ['core.api', '--data-dir', str(Path(self.tmp.name) / 'data'),
+                '--m3-config', str(config), '--test-config', str(missing)]
+        stderr = io.StringIO()
+        try:
+            with mock.patch('os.open', side_effect=open_validated), \
+                    mock.patch.dict(os.environ, {'ANPAI_TEST_MODE': '1'}, clear=True), \
+                    mock.patch.object(sys, 'argv', argv), \
+                    mock.patch.object(sys, 'stderr', stderr), \
+                    self.assertRaises(SystemExit) as exit_error:
+                runpy.run_module('core.api', run_name='__main__')
+        finally:
+            os.close(validated)
+        self.assertEqual(exit_error.exception.code, 2)
+        self.assertNotIn('invalid M3 configuration', stderr.getvalue())
+        self.assertIn(missing.name, stderr.getvalue())
+        self.assertNotIn('synthetic-secret', stderr.getvalue())
+        self.assertEqual(len(opens), 1)
+        self.assertTrue(opens[0] & os.O_NONBLOCK)
+
+    def test_service_launcher_rejects_non_0600_m3_config(self):
+        code, execv, stderr = self.service_exec_arguments(0o644)
+        self.assertEqual(code, 1)
+        execv.assert_not_called()
+        self.assertIn('0600', stderr)
+        self.assertNotIn('synthetic-secret', stderr)
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'macOS Security.framework and audit tokens')

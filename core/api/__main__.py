@@ -4,6 +4,7 @@ import json
 import os
 import shlex
 import signal
+import stat
 import sys
 from pathlib import Path
 
@@ -44,8 +45,17 @@ if args.stream_max_events < 1:
     parser.error('--stream-max-events must be positive')
 m3_config = {}
 if args.m3_config:
+    descriptor = None
     try:
-        m3_config = json.loads(args.m3_config.read_text(encoding='utf-8'))
+        descriptor = os.open(args.m3_config, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) |
+                             getattr(os, 'O_NONBLOCK', 0))
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError('invalid M3 configuration')
+        with os.fdopen(descriptor, 'r', encoding='utf-8') as stream:
+            descriptor = None
+            m3_config = json.loads(stream.read())
         if not isinstance(m3_config, dict) or set(m3_config) - {'limits', 'timezone', 'plugin_sources', 'secrets'}:
             raise ValueError('invalid M3 configuration')
         sources = m3_config.get('plugin_sources', {})
@@ -57,6 +67,9 @@ if args.m3_config:
             raise ValueError('invalid secret filters')
     except (OSError, ValueError):
         parser.error('invalid M3 configuration')
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
 from core.limits import load_config
 try:
     quota_config = load_config((args.data_dir or Path.home() / '.anpai') / 'limits.json')

@@ -19,6 +19,25 @@ from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
 
+_PLUGIN_RELEASE_FILES = frozenset({'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson'})
+
+
+def _copy_plugin_release(source, destination):
+    if source.is_symlink() or not source.is_dir():
+        raise ValueError('内置插件源必须是非链接目录')
+    release = []
+    for name in _PLUGIN_RELEASE_FILES:
+        path = source / name
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError('内置插件发布文件必须是非链接普通文件')
+        if path.is_file():
+            release.append(path)
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for path in release:
+        target = destination / path.name
+        if not target.exists() and not target.is_symlink():
+            shutil.copy2(path, target, follow_symlinks=False)
+
 
 class _SyncProbe:
     def __init__(self, probe):
@@ -74,9 +93,10 @@ class M3Runtime:
         bundled = Path(__file__).resolve().parents[2] / 'plugins'
         if 'plugin_dir' not in self.config and bundled.is_dir():
             for source in bundled.iterdir():
-                if source.is_dir() and (source / 'manifest.json').is_file() and not (directory / source.name).exists():
-                    shutil.copytree(source, directory / source.name,
-                                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', 'data'))
+                if source.is_symlink():
+                    raise ValueError('内置插件源必须是非链接目录')
+                if source.is_dir() and (source / 'manifest.json').is_file():
+                    _copy_plugin_release(source, directory / source.name)
         self.host.discover(directory)
         for plugin_id, connection in self.host.connections.items():
             manifest = connection.cwd / 'manifest.json'

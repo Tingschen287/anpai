@@ -531,6 +531,7 @@ class ExternalWakeTests(unittest.TestCase):
             self.assertEqual(error.exception.code, 'INVALID_REQUEST')
         path = self.root / 'production.json'
         path.write_text(json.dumps({'external_isolation': 'verified'}))
+        path.chmod(0o600)
         env = dict(os.environ, ANPAI_EXTERNAL_ISOLATION='verified')
         result = subprocess.run([sys.executable, '-m', 'core.api', '--data-dir', str(self.root / 'prod'),
                                  '--m3-config', str(path)], env=env, capture_output=True, text=True, timeout=10)

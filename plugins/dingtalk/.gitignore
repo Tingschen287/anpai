@@ -1,2 +1,4 @@
 data/
 __pycache__/
+credentials.json
+m3.json

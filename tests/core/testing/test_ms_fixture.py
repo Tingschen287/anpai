@@ -585,10 +585,11 @@ class MSProjectionTests(SafeCLI, unittest.TestCase):
                 '_hash': hashlib.sha256(text.encode()).hexdigest(), '_status': 'spawned'}))
         fake = Path(__file__).resolve().parents[3] / 'core/testing/fake_claude.py'
         for observation_id in (*observations, observations[0]):
-            env = {**os.environ, 'ANPAI_MS_TURN_ID': turn, 'ANPAI_MS_OBSERVATION_ID': observation_id}
+            write_private(state / 'ms-context-synthetic-native.json',
+                          json.dumps({'turn_id': turn, 'observation_id': observation_id}))
             done = subprocess.run([sys.executable, '-I', '-B', str(fake), '--state', str(state),
                                    '--session-id', 'synthetic-native'], input=json.dumps({'message': {'content': text}}),
-                                  text=True, capture_output=True, env=env, timeout=10)
+                                  text=True, capture_output=True, env=os.environ, timeout=10)
             self.assertEqual(done.returncode, 0)
         actual = observer.launches({'turn_id': turn})['items']
         self.assertEqual(len(actual), 3)

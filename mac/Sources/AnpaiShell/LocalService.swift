@@ -28,6 +28,15 @@ public struct LocalServiceConfiguration {
         return parts.url!
     }
     public var tokenFile: URL { dataDirectory.appendingPathComponent("run/token") }
+    public var m3Configuration: URL { dataDirectory.appendingPathComponent("plugins/dingtalk/m3.json") }
+
+    public func serviceArguments(launcher: URL, fileManager: FileManager = .default) -> [String] {
+        var arguments = [launcher.path, "--data-dir", dataDirectory.path, "--port", String(port)]
+        if fileManager.fileExists(atPath: m3Configuration.path) {
+            arguments += ["--m3-config", m3Configuration.path]
+        }
+        return arguments
+    }
 }
 
 /// Owns only the process it starts. A pre-existing service is never terminated here.
@@ -86,8 +95,7 @@ public final class LocalServiceLauncher {
         let process = Process()
         let output = Pipe()
         process.executableURL = configuration.python
-        process.arguments = [serviceLauncher.path, "--data-dir", configuration.dataDirectory.path,
-                             "--port", String(configuration.port)]
+        process.arguments = configuration.serviceArguments(launcher: serviceLauncher)
         process.currentDirectoryURL = configuration.resources
         var environment = ProcessInfo.processInfo.environment
         for key in ["PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__", "ANPAI_SESSION", "ANPAI_TOKEN_FILE"] {

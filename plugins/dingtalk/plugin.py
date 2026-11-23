@@ -162,7 +162,10 @@ def main(argv=None):
     parser.add_argument("--data-dir", default="data")
     args = parser.parse_args(argv)
     if args.adapter == "real":
-        RealUpstream()
+        try:
+            RealUpstream()
+        except (OSError, ValueError, RuntimeError):
+            sys.stderr.write("dingtalk: 真实钉钉上游尚未接入，拒绝启动\n")
         return 2
 
     cursor_path = Path(args.data_dir) / "cursor.json"
