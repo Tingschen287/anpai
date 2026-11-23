@@ -218,7 +218,15 @@ struct ConversationView: View {
                                 }
                             }.font(.system(size: 12)).foregroundStyle(.secondary)
                         }
-                        if turn.state != "succeeded" && turn.state != "history" { Text(status(turn.state)).font(.system(size: 11)).foregroundStyle(.secondary) }
+                        if turn.state != "succeeded" && turn.state != "history" {
+                            VStack(alignment: .leading, spacing: Space.xs) {
+                                Text(status(turn.state))
+                                if let reason = turn.displayedFailureReason {
+                                    Text(verbatim: reason)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }.font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
                       }
                     }
                     Color.clear.frame(height: 1).id("conversation-bottom")

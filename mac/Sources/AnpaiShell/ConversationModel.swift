@@ -27,13 +27,16 @@ final class ConversationModel {
         var id: String { cursor.epoch + ":" + String(cursor.seq) }
     }
     struct Turn: Identifiable, Equatable {
+        enum Kind { case unknown, conversation, background }
+
         let id: String, sessionID: String
         var chunks: [Int: String] = [:]
         var tools: [ToolActivity] = []
         var toolEvents: [Int: AnpaiAPI.TurnEvent] = [:]
         var state = "running"
+        var failureReason: String?
         var inputMID: String?
-        var isBackgroundRun = false
+        var kind: Kind = .unknown
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
     }
     private struct PendingSend {
@@ -316,7 +319,10 @@ final class ConversationModel {
                 } else if event.kind == "error" {
                     if event.payload["code"] == .string("INTERRUPT_NOT_DISPATCHED") {
                         interruptNotDispatched(event, epoch: stream.epoch, seq: stream.seq)
-                    } else { work.recordReason(event) }
+                    } else {
+                        recordFailureReason(event, index: i)
+                        work.recordReason(event)
+                    }
                 }
                 poll(event.session_id, event.turn_id)
             case .task(let task): work.update(task)
@@ -434,6 +440,13 @@ final class ConversationModel {
             if existing != output.chunk { message = "输出片段冲突" }
         } else { turns[index].chunks[output.offset] = output.chunk }
     }
+    private func recordFailureReason(_ event: AnpaiAPI.TurnEvent, index: Int? = nil) {
+        guard !event.late, event.payload["code"] != .string("INTERRUPT_NOT_DISPATCHED"),
+              case .string(let reason) = event.payload["reason"],
+              !reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let i = index ?? historyTurnIndex(event.turn_id, sessionID: event.session_id)
+        if turns[i].failureReason == nil { turns[i].failureReason = reason }
+    }
     private func recordTool(_ event: AnpaiAPI.TurnEvent, seq: Int, index: Int) {
         guard turns[index].toolEvents[seq] == nil else { return }
         turns[index].toolEvents[seq] = event
@@ -463,6 +476,8 @@ final class ConversationModel {
                         && ["tool_call", "tool_result"].contains(event.kind):
                         let index = historyTurnIndex(event.turn_id, sessionID: event.session_id)
                         recordTool(event, seq: seq, index: index)
+                    case .turn(let event) where event.kind == "error" && sessionIDs.contains(event.session_id):
+                        recordFailureReason(event)
                     default: break
                     }
                 }
@@ -549,17 +564,23 @@ final class ConversationModel {
             }
             // Message seq is global and persistent, including across resumed Sessions.
             records.sort { $0.seq < $1.seq }
-            var restored: [(AnpaiAPI.SessionTurn, Bool)] = []
+            let bot = sessions.first { $0.id == id }?.bot_id
+            var restored: [(AnpaiAPI.SessionTurn, Turn.Kind)] = []
             var seen: Set<String> = []
             for record in records {
                 if let turn = record.turn_id, seen.insert(turn).inserted,
                    let status = try? await client.get(["v1", "sessions", record.session_id, "turns", turn], as: AnpaiAPI.SessionTurn.self),
                    status.id == turn, status.session_id == record.session_id {
-                    restored.append((status, record.message.kind == "dispatch"))
+                    let kind: Turn.Kind
+                    switch record.message.kind {
+                    case "dispatch": kind = .background
+                    case "question" where record.message.to == bot: kind = .conversation
+                    default: kind = .unknown
+                    }
+                    restored.append((status, kind))
                 }
             }
             var rows: [History] = []
-            let bot = sessions.first { $0.id == id }?.bot_id
             for record in records {
                 try Task.checkCancellation()
                 let ref = record.message.body_ref
@@ -569,12 +590,14 @@ final class ConversationModel {
                                     failedBody: text == nil ? ref : nil))
             }
             if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
-                for (turn, isBackgroundRun) in restored {
+                for (turn, kind) in restored {
                     applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state)
-                    if isBackgroundRun {
-                        let index = turnIndex(turn.id, sessionID: turn.session_id)
-                        turns[index].isBackgroundRun = true
-                        if ["running", "cancel_pending"].contains(turn.state) { poll(turn.session_id, turn.id) }
+                    let index = turnIndex(turn.id, sessionID: turn.session_id)
+                    if kind == .background || turns[index].kind == .unknown {
+                        turns[index].kind = kind
+                    }
+                    if kind == .background, ["running", "cancel_pending"].contains(turn.state) {
+                        poll(turn.session_id, turn.id)
                     }
                 }
                 history = rows
@@ -716,6 +739,7 @@ final class ConversationModel {
             pendingSend = nil; draft = ""; message = nil
             let i = turnIndex(receipt.turn.id, sessionID: pending.sessionID)
             turns[i].state = receipt.turn.state; turns[i].inputMID = receipt.message.mid
+            turns[i].kind = .conversation
             await loadHistory(pending.sessionID); poll(pending.sessionID, receipt.turn.id)
         } catch let error as APIClientError {
             if rejected(error) {
@@ -731,7 +755,7 @@ final class ConversationModel {
         let turnKey = TurnKey(sessionID: id, turnID: turn.id)
         guard pendingInterrupts[turnKey] == nil else { return }
         busy = true; defer { busy = false }
-        if turn.isBackgroundRun {
+        if turn.kind == .background {
             await requestRunInterrupt(turn)
             return
         }
