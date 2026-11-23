@@ -1009,8 +1009,12 @@ class Store:
                 (admission,))
             return any(tuple(reset) in keys for reset in resets)
 
-    def reset_limits(self, scope, key, maximums, principal, *, clock_window=None, unverified_window=False):
-        """Owner authorization belongs to the caller; reset and audit commit together."""
+    def reset_limits(self, scope, key, maximums, principal, *, clock_window=None,
+                     unverified_window=False, reset_at=None):
+        """Owner authorization belongs to the caller; reset and audit commit together.
+
+        Tests may pass reset_at to timestamp the audit and its idempotency row.
+        """
         with self._write():
             if self._conn.execute("SELECT 1 FROM events WHERE json_extract(processing,'$.reason')='USAGE_UNRECORDED' LIMIT 1").fetchone():
                 raise StoreError("CONFLICT", "USAGE_UNRECORDED")
@@ -1030,14 +1034,15 @@ class Store:
                     raise StoreError("INVALID_REQUEST")
                 self._conn.execute("UPDATE limits SET used=0,tripped=0,maximum=? WHERE scope=? AND key=? AND metric=?",
                                    (maximum, scope, key, row["metric"]))
-            result = {"scope": scope, "key": key, "principal": principal, "reset_at": _now(), "before": before,
+            result = {"scope": scope, "key": key, "principal": principal, "reset_at": reset_at or _now(), "before": before,
                       "limits": [r for r in self.list_limits() if r["scope"] == scope and r["key"] == key]}
             result["through_operation"] = self._conn.execute(
                 "SELECT coalesce(max(rowid),0) FROM event_operations").fetchone()[0]
             if clock_window:
                 result["clock_window"] = clock_window
             self.execute_idempotent("@anpai-limits", "INTERNAL", "/limits/reset", secrets.token_hex(16),
-                                    result, lambda: (200, result), expires_at=_FOREVER)
+                                    result, lambda: (200, result), expires_at=_FOREVER,
+                                    created_at=reset_at)
             return result
 
     def admit_event_route(self, event_id, charge_id, charges, route, *, links=(), processing=None):

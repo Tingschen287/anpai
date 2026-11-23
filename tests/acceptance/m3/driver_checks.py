@@ -1,5 +1,7 @@
 """Headless fixture self-checks; these are not numbered product acceptance."""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -8,6 +10,7 @@ import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from core.plugin_host import Authorization, PluginHost
@@ -53,15 +56,22 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             parse_config({'unknown': True})
 
-    async def test_point_14_clock_is_scoped_and_validated(self):
+    async def test_point_13_and_14_clocks_are_scoped_and_validated(self):
         with tempfile.TemporaryDirectory(prefix='m3c-', dir='/private/tmp' if sys.platform == 'darwin' else None) as root:
-            with patch.dict(os.environ, {'ANPAI_M3_POINT14_CLOCK': '2027-11-18T12:00:00+00:00'}):
-                fixture = configure(Path(root) / '14', '14')
-                self.assertEqual(fixture['point14_clock'], '2027-11-18T12:00:00+00:00')
-                self.assertNotIn('point14_clock', configure(Path(root) / '13', '13'))
-            with patch.dict(os.environ, {'ANPAI_M3_POINT14_CLOCK': '2027-11-18T12:00:00'}):
-                with self.assertRaisesRegex(ValueError, 'needs a timezone'):
-                    configure(Path(root) / 'invalid', '14')
+            with patch.dict(os.environ, {'ANPAI_M3_POINT13_CLOCK': '2027-11-18T12:00:00+00:00',
+                                         'ANPAI_M3_POINT14_CLOCK': '2027-11-19T12:00:00+00:00'}):
+                thirteen = configure(Path(root) / '13', '13')
+                fourteen = configure(Path(root) / '14', '14')
+                self.assertEqual(thirteen['point13_clock'], '2027-11-18T12:00:00+00:00')
+                self.assertEqual(fourteen['point14_clock'], '2027-11-19T12:00:00+00:00')
+                self.assertNotIn('point14_clock', thirteen)
+                self.assertNotIn('point13_clock', fourteen)
+                self.assertNotIn('point13_clock', configure(Path(root) / '12', '12'))
+            for point in ('13', '14'):
+                with self.subTest(point=point):
+                    with patch.dict(os.environ, {'ANPAI_M3_POINT' + point + '_CLOCK': '2027-11-18T12:00:00'}):
+                        with self.assertRaisesRegex(ValueError, 'needs a timezone'):
+                            configure(Path(root) / ('invalid-' + point), point)
 
     async def test_no_real_connector_even_with_ambient_opt_in(self):
         with tempfile.TemporaryDirectory() as root:
@@ -74,6 +84,73 @@ class FixtureChecks(unittest.IsolatedAsyncioTestCase):
                     os.environ.pop('ANPAI_M1_REAL_CLAUDE', None)
                 else:
                     os.environ['ANPAI_M1_REAL_CLAUDE'] = old
+
+    async def test_clocked_service_restores_simulated_clock_and_scopes_reset(self):
+        from clocked_service import install
+        from core.store import sqlite
+        at = datetime.fromisoformat('2026-11-11T23:59:59+00:00')
+        resets = []
+        observed = []
+        real_now = sqlite._now
+
+        class Quota:
+            def __init__(self):
+                self.limits, self.zone = {}, ZoneInfo('UTC')
+                self.clock = lambda: datetime.now(timezone.utc)
+
+        class Store:
+            def record_event(self, *args, **kwargs):
+                resets.append(('record', kwargs.get('received_at')))
+                return kwargs
+
+            def reset_limits(self, *args, **kwargs):
+                # Read the clock from another thread before this call returns.
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    observed.append(executor.submit(lambda: sqlite._now()).result(timeout=3))
+                resets.append(('reset_at', kwargs.get('reset_at')))
+                return kwargs
+
+        def stub_f4(r):
+            bound['f4'] = r
+            return {'retry': False}
+
+        class M3Stub:
+            @staticmethod
+            def bind(target):
+                bound['saved'] = ({}, quota.zone, quota.clock, {})
+                target.policy_saved = bound['saved']
+
+            def f4(self, r):
+                return stub_f4(r)
+
+        quota = Quota()
+        backend = SimpleNamespace(quota=quota, store=Store(), intake=SimpleNamespace())
+        fixture = SimpleNamespace(tm=SimpleNamespace(backend=backend), policy_saved=None,
+                                  f4=stub_f4)
+        bound = {}
+
+        stub = M3Stub()
+        install(stub, at)
+        stub.bind(fixture)  # the service start path calls the wrapped bind
+
+        self.assertEqual(quota.clock(), at)
+        self.assertIs(fixture.policy_saved[2], quota.clock,
+                      '驱动缺陷: 夹具恢复基准不是模拟时钟')
+        # F4 advancing the clock must move both the live clock and the baseline.
+        fixture.f4({'clock': '2026-11-12T00:00:01+00:00', 'limits': {'source': {'wakeups': 1}}})
+        self.assertEqual(bound['f4']['clock'], '2026-11-12T00:00:01+00:00')
+        self.assertEqual(quota.clock(), datetime.fromisoformat('2026-11-12T00:00:01+00:00'))
+        backend.store.record_event('e', source='S', sender_id='U', raw_ref={},
+                                   dedupe_key='k', trust='external')
+        self.assertEqual(resets[0], ('record', '2026-11-12T00:00:01+00:00'))
+        real_before = datetime.now(timezone.utc)
+        backend.store.reset_limits('source', 'S', {}, 'tester')
+        real_after = datetime.now(timezone.utc)
+        concurrent = datetime.fromisoformat(observed[0])
+        self.assertTrue(real_before <= concurrent <= real_after,
+                        '驱动缺陷: reset_limits 调用期间并发线程读到了模拟时间')
+        self.assertEqual(resets[1], ('reset_at', '2026-11-12T00:00:01Z'))
+        self.assertIs(sqlite._now, real_now)
 
 
 if __name__ == '__main__':
