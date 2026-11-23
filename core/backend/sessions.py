@@ -56,7 +56,7 @@ class Connector:
     start/resume run inside the ledger transaction: return promptly, never call Turn there.
     send/interrupt run after commit, must not block, and report through the Turn from any
     thread; an exception they raise makes the turn unknown. A CLI child gets
-    turn.environment(): service address, token file and the session's ANPAI_SESSION.
+    turn.environment(): service address and the session's callback credential.
     """
     version = None
     capabilities = {}

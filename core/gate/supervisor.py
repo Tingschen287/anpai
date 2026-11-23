@@ -1,4 +1,4 @@
-"""Server-side supervisor capability checks and durable per-turn read receipts."""
+"""Session tool permissions and durable per-turn supervisor read receipts."""
 from core.connectors.supervisor import configuration
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
@@ -6,6 +6,8 @@ from core.store.sqlite import SUPERVISOR_TYPES
 _INTERNAL = '@anpai-supervisor-gate'
 _READ_PATH = '/supervisor/ledger-read'
 _FOREVER = '9999-12-31T23:59:59Z'
+_SESSION_TOOLS = frozenset({'get_status', 'get_decisions', 'post_decisions'})
+_REVIEW_TOOLS = frozenset({'get_tasks', 'post_reviews'})
 
 
 class SupervisorGate:
@@ -43,9 +45,16 @@ class SupervisorGate:
             if not capability['effective']:
                 raise StoreError('FORBIDDEN', capability['reason'])
 
-    def authorize_request(self, session, operation, headers):
+    def authorize_request(self, session, operation, headers, *, session_callback=False):
         if not self.applies(session):
-            return
+            if not session_callback or operation in _SESSION_TOOLS:
+                return
+            if operation in _REVIEW_TOOLS:
+                bot = self.store.get_bot(session['bot_id'])
+                locked = self.store._session_bot_definition(session, bot)
+                if locked and locked.get('type') == bot['definition'].get('type') == 'reviewer':
+                    return
+            raise StoreError('FORBIDDEN', '此操作超出会话能力白名单。')
         capability = self.capability(session['cli'])
         if not capability['effective']:
             raise StoreError('FORBIDDEN', capability['reason'])

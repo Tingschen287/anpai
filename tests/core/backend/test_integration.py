@@ -24,6 +24,7 @@ from core.backend.decisions import expire_due
 from core.backend.dispatching import _usage
 from core.backend.events import rows
 from core.backend.registry import LOCAL
+from core.connectors._environment import child_environment
 from core.connectors.service import ClaudeCode
 from core.identity import ProofAuthority
 from core.identity.bridge import HumanProofBridge, load_key
@@ -66,7 +67,7 @@ class IntegrationTests(unittest.TestCase):
         # Test-only peer check; the service uses MacSignedPeer (signed App, same OS user).
         self.bridge = HumanProofBridge(run, authority, lambda connection: b'test-peer').start()
         self.addCleanup(self.bridge.close)
-        self.token = (run / 'token').read_text().strip()
+        self.token = self.service.token
 
     def http(self, method, path, body=None, expected=200, headers=None):
         conn = http.client.HTTPConnection(*self.service.address, timeout=10)
@@ -263,6 +264,67 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual((states[asked['id']]['state'], states[asked['id']]['answer']), ('expired', None))
         self.assertEqual((states[d['id']]['state'], states[d['id']]['answer']), ('expired', 'yes'))
         self.assertEqual(self.proof(type='issue', decision_id=asked['id'], answer='a')['code'], 'CONFLICT')
+
+    def test_worker_callback_never_exports_window_credential(self):
+        for cli, family in (('claude-code', 'claude'), ('acp', 'acp'), ('codex', 'codex'), ('grok', 'grok')):
+            with self.subTest(cli=cli):
+                sid = 'worker-' + cli
+                self.store.create_bot(sid, sid, {'type': 'worker', 'trust': 'owner'})
+                self.store.create_session(sid, sid, cli, 'human', 'studio')
+                token = self.backend.identities.issue(sid, sid, 'owner')
+                with patch.dict(os.environ, {'ANPAI_TOKEN_FILE': '/parent/window-token',
+                                             'ANPAI_SESSION': 'stale-parent-session'}):
+                    env = child_environment(family, self.backend.environment(sid))
+                self.assertFalse('ANPAI_TOKEN_FILE' in env)
+                self.assertEqual(env.get('ANPAI_SESSION_AUTH'), '1')
+                self.assertTrue(env.get('ANPAI_SESSION') == token)
+
+    def test_worker_callback_is_bound_to_its_session_and_operations(self):
+        s, _ = self.session(type='worker')
+        other = self.http('POST', '/v1/sessions', {'bot_id': s['bot_id'], 'workdir': 'studio'}, 201)
+        token = self.backend.identities.token(s['id'])
+        bearer = {'Authorization': 'Bearer ' + token}
+        callback = bearer | {'X-Anpai-Session': token}
+        self.http('POST', '/v1/decisions', ASK, 201, {
+            'X-Anpai-Session': self.backend.identities.token(other['id'])})
+
+        self.http('GET', '/v1/status', headers=callback)
+        child = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')}
+        child.update(self.backend.environment(s['id']))
+        run = subprocess.run(['anpai', 'status'], env=child, capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(json.loads(run.stdout)['service'], 'anpai')
+        decision = self.http('POST', '/v1/decisions', ASK, 201, callback)
+        self.assertEqual(self.http('GET', '/v1/decisions', headers=callback | {
+            'X-Anpai-Wait': decision['id']})['items'], [decision])
+        self.http('GET', '/v1/status', expected=401, headers=bearer)
+        self.http('GET', '/v1/status', expected=401, headers=bearer | {
+            'X-Anpai-Session': self.backend.identities.token(other['id'])})
+        self.http('POST', '/v1/limits/reset', {'scope': 'global', 'key': '*'}, 403, callback)
+        self.http('PUT', '/v1/dispatch/rules', {'roles': {}, 'rules': []}, 403,
+                  callback | {'If-Match': '"0"'})
+        self.http('POST', '/v1/bots', BOT, 403, callback)
+        self.http('GET', '/v1/tasks', expected=403, headers=callback)
+        self.http('GET', '/v1/snapshot', expected=403, headers=callback)
+        self.http('POST', '/v1/auth/browser', {}, 403, callback | {'Origin': self.service.origin})
+        self.http('GET', '/v1/stream?after=0&epoch=fixture', expected=401, headers=callback)
+
+    def test_reviewer_callback_retains_review_tools(self):
+        worker, _ = self.session(type='worker')
+        reviewer, _ = self.session(type='reviewer')
+        task = self.http('POST', '/v1/tasks', {'owner_bot': worker['bot_id'], 'title': 'review',
+                                              'change': True}, 201)
+        notes = self.http('POST', '/v1/content', {'text': 'review notes', 'media_type': 'text/plain'}, 201)
+        body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes}
+
+        def callback(session):
+            token = self.backend.identities.token(session['id'])
+            return {'Authorization': 'Bearer ' + token, 'X-Anpai-Session': token}
+
+        self.assertEqual(self.http('GET', '/v1/tasks', headers=callback(reviewer))['items'], [task])
+        review = self.http('POST', '/v1/reviews', body, 201, callback(reviewer))
+        self.assertEqual(review['reviewer_bot'], reviewer['bot_id'])
+        self.http('POST', '/v1/reviews', body, 403, callback(worker))
 
     def test_action_answers_pass_the_shadow_gate(self):
         action = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': '中文'}}

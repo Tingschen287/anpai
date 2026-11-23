@@ -7,10 +7,8 @@
 - 人工会话 workdir 相对服务的 `--workspace`，必须是其中已有目录，否则建会话 409。
 - 建会话时服务先定 native id；第一轮用 `--session-id <id>` 让 Claude 建会话，之后 `--resume <id>`。
   执行器的 model、effort（low…max）按会话传。
-- 子进程只继承下文白名单，再由 `turn.environment()` 加本轮回调：`ANPAI_SESSION`（服务签发）、
-  `ANPAI_BASE_URL`、`ANPAI_PYTHON`，以及按会话下发的 `ANPAI_TOKEN_FILE` 或 `ANPAI_SESSION_AUTH`；
-  `PATH` 前加仓库 `bin/`，所以主管能直接跑 `anpai`。主管的会话值是绑定该会话的代理凭据，
-  不能当窗口 bearer 使用。只多传一个 `--allowedTools "Bash(anpai:*)"`，允许跑 `anpai` 这一个命令；不改 Claude 全局配置。
+- 子进程只继承下文白名单。`turn.environment()` 为支持回调的会话提供地址和绑定本会话的代理凭据。
+  `PATH` 前加仓库 `bin/`，会话能直接跑 `anpai`。启动时传 `--allowedTools "Bash(anpai:*)"` 放行该命令。
 - `LeaseGate` 绑定账本锁；每次向 CLI 写入或发送打断前，在同一把锁下核验资源、主体、句柄、有效期和 generation。
 - 进程组确认消失时记 `execution_stopped` 证据，unknown 轮次才能经 owner 签名续接。
 
@@ -31,7 +29,8 @@ ACP 按配置传模型，`effort: default` 和旧配置中的 `low` 都使用 CL
 - locale：`LC_ALL`、`LC_ADDRESS`、`LC_COLLATE`、`LC_CTYPE`、`LC_IDENTIFICATION`、`LC_MEASUREMENT`、`LC_MESSAGES`、`LC_MONETARY`、`LC_NAME`、`LC_NUMERIC`、`LC_PAPER`、`LC_TELEPHONE`、`LC_TIME`。
 - 出网：`HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 和对应小写变量，及 `SSL_CERT_FILE`、`SSL_CERT_DIR`、`NODE_EXTRA_CA_CERTS`。
 - CLI 路径：Claude 无额外专有变量；Kimi `KIMI_CODE_HOME`、`XDG_CONFIG_HOME`、`XDG_CACHE_HOME`；Codex `CODEX_HOME`；Grok `GROK_HOME`、`XDG_CONFIG_HOME`、`XDG_DATA_HOME`。变量名经本机 CLI 实现核对。Kimi 的 `doctor config --help`、Codex 的 `--config` 帮助和 Grok 的 `du --help` 分别说明默认配置或数据目录的用途。
-- 会话回调另由本轮服务传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH` 或 `ANPAI_TOKEN_FILE`（路径）、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。探测没有会话回调。主管只拿绑定会话的代理凭据，不拿窗口 bearer。Claude 只支持 `HOME` 下原有的默认登录；启动环境设置 `CLAUDE_CONFIG_DIR`、环境认证、替代认证提供方或自定义网关变量时，启动前以固定错误拒绝，不剥离变量后回退到默认账号。其他 CLI 的白名单同样不含密钥变量。
+- 本轮回调传入 `ANPAI_BASE_URL`、`ANPAI_SESSION`、`ANPAI_SESSION_AUTH=1`、`ANPAI_PYTHON` 和前置 `bin/` 的 `PATH`。外部事件会话和版本探测没有回调。CLI 用同一个会话值填 HTTP bearer 和 `X-Anpai-Session`，仅可访问服务允许的会话接口。普通执行者可查状态，并按会话 trust 发起或查询自己的决定。审查会话可查询任务和提交 Review。主管按已有能力白名单。窗口令牌文件路径仅供窗口客户端使用。
+- Claude 只支持 `HOME` 下原有的默认登录；启动环境设置 `CLAUDE_CONFIG_DIR`、环境认证、替代认证提供方或自定义网关变量时，启动前以固定错误拒绝，不剥离变量后回退到默认账号。其他 CLI 的白名单同样不含密钥变量。
 
 ## 接口
 

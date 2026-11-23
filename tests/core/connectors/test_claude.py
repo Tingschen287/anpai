@@ -149,9 +149,10 @@ class ClaudeTests(unittest.TestCase):
         callback = {
             'ANPAI_SESSION': 'synthetic-session', 'ANPAI_SESSION_AUTH': '1',
             'ANPAI_BASE_URL': 'http://127.0.0.1:18761', 'ANPAI_PYTHON': sys.executable,
-            'ANPAI_TOKEN_FILE': '/fixture/agent-token', 'PATH': '/callback/bin',
+            'PATH': '/callback/bin',
         }
-        self.session.env = {**callback, 'SAMPLE_SECRET': 'not-inherited',
+        self.session.env = {**callback, 'ANPAI_TOKEN_FILE': '/fixture/window-token',
+                            'SAMPLE_SECRET': 'not-inherited',
                             'CLAUDE_CONFIG_DIR': '/not-inherited',
                             'ANTHROPIC_API_KEY': 'synthetic-key'}
         original, observed = subprocess.Popen, {}

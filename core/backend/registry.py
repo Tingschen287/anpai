@@ -79,7 +79,7 @@ class Backend:
     consume(...) for answers and consume_resume(proof, principal, session_id, lease_id,
     generation) -> owner id for resume, both inside the ledger transaction; without it
     human-only operations stay closed. identities issues ANPAI_SESSION per started session;
-    callback holds the variables a CLI child needs to reach this service (address, token file).
+    callback holds the common variables a CLI child needs to reach this service.
     """
     local_principal = LOCAL  # decisions.py: the bearer holder answers only with a signed proof
     probe = None  # fault hooks at commit boundaries; set only by core.testing in test mode
@@ -189,27 +189,26 @@ class Backend:
         except StoreError:
             return None
 
-    def authenticate_supervisor(self, token):
-        identity = self.authenticate_session(token)
-        return bool(identity and self.supervisor_gate.applies(self.store.get_session(identity['session_id'])))
-
     def environment(self, session_id):
-        """Variables for a CLI child of this session: callback plus its ANPAI_SESSION."""
+        """Variables for a CLI child to authenticate as its own session."""
+        if self.store.get_session(session_id)['origin'] == 'event':
+            return {}
         token = self.identities.token(session_id)
-        callback = dict(self.callback)
-        if self.supervisor_gate.applies(self.store.get_session(session_id)):
-            callback.pop('ANPAI_TOKEN_FILE', None)
-            callback['ANPAI_SESSION_AUTH'] = '1'
-        if token:
-            callback['ANPAI_SESSION'] = token
+        if not token:
+            return {}
+        callback = dict(self.callback, ANPAI_SESSION=token, ANPAI_SESSION_AUTH='1')
+        callback.pop('ANPAI_TOKEN_FILE', None)
         return callback
 
-    def handle(self, operation_id, params, query, body, headers):
+    def handle(self, operation_id, params, query, body, headers, *, session_callback=False):
         try:
             from .tasks import header
             token = header(headers, 'X-Anpai-Session')
             identity = self.authenticate_session(token) if token else None
             session = self.store.get_session(identity['session_id']) if identity else None
+            if session_callback and (session is None or session['origin'] == 'event'
+                                     or session['state'] in ('ended', 'unknown')):
+                raise APIError(403, 'FORBIDDEN')
             if operation_id == 'post_supervisor_tool':
                 if session is None or not self.supervisor_gate.applies(session):
                     raise APIError(403, 'FORBIDDEN')
@@ -217,7 +216,8 @@ class Backend:
                 query = {}
             if session:
                 try:
-                    self.supervisor_gate.authorize_request(session, operation_id, headers)
+                    self.supervisor_gate.authorize_request(
+                        session, operation_id, headers, session_callback=session_callback)
                 except StoreError:
                     if operation_id == 'post_limits_reset':
                         self.m3.audit_limit_denial(identity)

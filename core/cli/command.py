@@ -15,7 +15,7 @@ ENV_HELP = """
 环境变量（令牌和会话不放进命令参数）：
   ANPAI_SESSION          服务注入的会话值。ask、wait 和写命令必须有。
                          命令把它放进请求头 X-Anpai-Session。
-  ANPAI_SESSION_AUTH     服务给主管会话设为 1，使用会话值认证。
+  ANPAI_SESSION_AUTH     服务给允许回调的会话设为 1，使用会话值认证。
   ANPAI_BASE_URL         本机服务，默认 http://127.0.0.1:18761。
                          只接受 http://127.0.0.1 或 http://localhost，主机必须等于服务监听地址。
   ANPAI_TOKEN_FILE       令牌文件路径。未设置时依次用 ANPAI_DATA_DIR/run/token、

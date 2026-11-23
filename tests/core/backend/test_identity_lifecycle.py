@@ -155,7 +155,7 @@ def start(backend):
     backend.store.create_session('synthetic-session', 'synthetic-bot', 'fake', 'human', 'workspace')
     token = backend.identities.issue('synthetic-session', 'synthetic-bot', 'owner')
     address = urlsplit(backend.callback['ANPAI_BASE_URL'])
-    bearer = Path(backend.callback['ANPAI_TOKEN_FILE']).read_text().strip()
+    bearer = Path(data_dir, 'run', 'token').read_text().strip()
     connection = http.client.HTTPConnection(address.hostname, address.port, timeout=5)
     connection.request('GET', '/v1/status', headers={'Authorization': 'Bearer ' + bearer,
                                                       'X-Anpai-Session': token})

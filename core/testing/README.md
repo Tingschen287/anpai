@@ -18,8 +18,8 @@ unix socket 路径不能超过 104 字节，数据目录放短路径（如 `/pri
 
 bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适配器（`ClaudeCode`），只把 `claude`
 换成 `fake_claude.py`：每轮起一个真子进程，走真实的 stream-json 解析、SIGINT 回执、迟到事件、进程组收尸和
-停稳证据。子进程拿到服务注入的会话身份和地址，`PATH` 里有 `bin/anpai`。主管会话使用独立会话凭据，
-设置 `ANPAI_SESSION_AUTH=1` 且不下发服务令牌文件；其他会话沿用原有注入。fake 开局把本次临时会话身份
+停稳证据。支持回调的会话收到服务地址和会话凭据，`PATH` 里有 `bin/anpai`。
+`ANPAI_SESSION_AUTH=1` 让 CLI 使用会话凭据认证。fake 开局把本次临时会话身份
 写进 `identity-<native>.json`。不调用真实模型。
 
 ## 配置文件
