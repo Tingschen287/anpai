@@ -53,16 +53,18 @@ def _mask_json_string(match, secrets):
     return json.dumps(masked) if masked != decoded else match[0]
 
 
-def redact(text, *, secrets=()):
+def redact(text, *, secrets=(), exact_only=False):
     """Mask complete credentials in text and in JSON-compatible tool output."""
     if isinstance(text, dict):
-        return {redact(key, secrets=secrets): _MASK if _SECRET_FIELD.fullmatch(key)
-                else redact(value, secrets=secrets) for key, value in text.items()}
+        return {redact(key, secrets=secrets, exact_only=exact_only):
+                _MASK if not exact_only and _SECRET_FIELD.fullmatch(key)
+                else redact(value, secrets=secrets, exact_only=exact_only) for key, value in text.items()}
     if isinstance(text, (list, tuple)):
-        return [redact(item, secrets=secrets) for item in text]
+        return [redact(item, secrets=secrets, exact_only=exact_only) for item in text]
     if not isinstance(text, str):
         return text
-    text = _JSON_FIELD.sub(_mask_json_field, text)
+    if not exact_only:
+        text = _JSON_FIELD.sub(_mask_json_field, text)
     if secrets and '\\' in text:
         configured = sorted(filter(None, secrets), key=len, reverse=True)
         text = _JSON_QUOTED.sub(lambda match: _mask_json_string(match, configured), text)
@@ -70,6 +72,8 @@ def redact(text, *, secrets=()):
         secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]))
     for value in sorted(dict.fromkeys(spellings), key=len, reverse=True):
         text = text.replace(value, _MASK)
+    if exact_only:
+        return text
     text = _PEM_CLOSED.sub(_MASK, text)
     text = _PEM_OPEN.sub('[REDACTED]', text)
     text = SECRET.sub(_mask_labeled, text)

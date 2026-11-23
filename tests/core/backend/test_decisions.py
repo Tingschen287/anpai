@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 from core.api import APIError
 from core.backend.decisions import (OPERATIONS, delivery_for_session, expire_decision)
-from core.identity import ProofAuthority, ProofError
+from core.identity import ProofAuthority, ProofError, SessionIdentities
 from core.store import Store
 
 
@@ -16,12 +16,12 @@ class DecisionTests(unittest.TestCase):
         self.store = Store(self.db)
         self.store.register_principal('owner', 'human', 'mac_signed')
         self.store.register_owner('owner')
-        self.store.create_bot('bot', 'Lead', {})
+        self.store.create_bot('bot', 'Lead', {'trust': 'owner'})
         self.store.create_session('s1', 'bot', 'claude', 'human', '/work')
         self.store.create_session('s2', 'bot', 'claude', 'human', '/work')
         self.now = 1000.0
         self.key = b'k' * 32
-        self.ctx = SimpleNamespace(store=self.store, local_principal='owner')
+        self.ctx = SimpleNamespace(store=self.store, local_principal='owner', identities=SessionIdentities())
         self.ctx.authenticate_session = lambda token: {
             'principal': 'bot-' + token, 'role': 'owner', 'bot_id': 'bot', 'session_id': token
         } if token in ('s1', 's2') else None

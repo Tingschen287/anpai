@@ -24,6 +24,8 @@ from core.backend.decisions import expire_due
 from core.backend.dispatching import _usage
 from core.backend.events import rows
 from core.backend.registry import LOCAL
+from core.backend.sessions import Turn
+from core.connectors._environment import child_environment
 from core.connectors.service import ClaudeCode
 from core.identity import ProofAuthority
 from core.identity.bridge import HumanProofBridge, load_key
@@ -66,19 +68,22 @@ class IntegrationTests(unittest.TestCase):
         # Test-only peer check; the service uses MacSignedPeer (signed App, same OS user).
         self.bridge = HumanProofBridge(run, authority, lambda connection: b'test-peer').start()
         self.addCleanup(self.bridge.close)
-        self.token = (run / 'token').read_text().strip()
+        self.token = self.service.token
 
     def http(self, method, path, body=None, expected=200, headers=None):
+        status, value = self.request(method, path, body, headers)
+        self.assertEqual(status, expected, value)
+        return value
+
+    def request(self, method, path, body, headers):
         conn = http.client.HTTPConnection(*self.service.address, timeout=10)
         h = {'Authorization': 'Bearer ' + self.token, **({} if method == 'GET' else {'Idempotency-Key': uuid.uuid4().hex})}
         try:
             conn.request(method, path, None if body is None else json.dumps(body).encode(), {**h, **(headers or {})})
             response = conn.getresponse()
-            status, value = response.status, json.loads(response.read())
+            return response.status, json.loads(response.read())
         finally:
             conn.close()
-        self.assertEqual(status, expected, value)
-        return value
 
     def proof(self, **request):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -92,6 +97,10 @@ class IntegrationTests(unittest.TestCase):
                                                'workdir': 'studio'}, 201)
         lease = self.http('POST', f'/v1/sessions/{s["id"]}/lease/acquire', {'holder': 'window'}, 201)
         return s, {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+
+    def callback(self, session):
+        token = self.backend.identities.token(session['id'])
+        return {'Authorization': 'Bearer ' + token, 'X-Anpai-Session': token}
 
     def send(self, s, fence, request):
         ref = self.http('POST', '/v1/content', {'text': json.dumps(request), 'media_type': 'text/plain'}, 201)
@@ -263,6 +272,195 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual((states[asked['id']]['state'], states[asked['id']]['answer']), ('expired', None))
         self.assertEqual((states[d['id']]['state'], states[d['id']]['answer']), ('expired', 'yes'))
         self.assertEqual(self.proof(type='issue', decision_id=asked['id'], answer='a')['code'], 'CONFLICT')
+
+    def test_worker_callback_never_exports_window_credential(self):
+        for cli, family in (('claude-code', 'claude'), ('acp', 'acp'), ('codex', 'codex'), ('grok', 'grok')):
+            with self.subTest(cli=cli):
+                sid = 'worker-' + cli
+                self.store.create_bot(sid, sid, {'type': 'worker', 'trust': 'owner'})
+                self.store.create_session(sid, sid, cli, 'human', 'studio')
+                token = self.backend.identities.issue(sid, sid, 'owner')
+                with patch.dict(os.environ, {'ANPAI_TOKEN_FILE': '/parent/window-token',
+                                             'ANPAI_SESSION': 'stale-parent-session'}):
+                    env = child_environment(family, self.backend.environment(sid))
+                self.assertFalse('ANPAI_TOKEN_FILE' in env)
+                self.assertEqual(env.get('ANPAI_SESSION_AUTH'), '1')
+                self.assertTrue(env.get('ANPAI_SESSION') == token)
+
+    def test_worker_callback_is_bound_to_its_session_and_operations(self):
+        s, _ = self.session(type='worker')
+        other = self.http('POST', '/v1/sessions', {'bot_id': s['bot_id'], 'workdir': 'studio'}, 201)
+        token = self.backend.identities.token(s['id'])
+        bearer = {'Authorization': 'Bearer ' + token}
+        callback = bearer | {'X-Anpai-Session': token}
+        self.http('POST', '/v1/decisions', ASK, 201, {
+            'X-Anpai-Session': self.backend.identities.token(other['id'])})
+
+        self.http('GET', '/v1/status', headers=callback)
+        child = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')}
+        child.update(self.backend.environment(s['id']))
+        run = subprocess.run(['anpai', 'status'], env=child, capture_output=True, text=True, timeout=10)
+        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(json.loads(run.stdout)['service'], 'anpai')
+        decision = self.http('POST', '/v1/decisions', ASK, 201, callback)
+        self.assertEqual(self.http('GET', '/v1/decisions', headers=callback | {
+            'X-Anpai-Wait': decision['id']})['items'], [decision])
+        self.http('GET', '/v1/status', expected=401, headers=bearer)
+        self.http('GET', '/v1/status', expected=401, headers=bearer | {
+            'X-Anpai-Session': self.backend.identities.token(other['id'])})
+        self.http('POST', '/v1/limits/reset', {'scope': 'global', 'key': '*'}, 403, callback)
+        self.http('PUT', '/v1/dispatch/rules', {'roles': {}, 'rules': []}, 403,
+                  callback | {'If-Match': '"0"'})
+        self.http('POST', '/v1/bots', BOT, 403, callback)
+        self.http('GET', '/v1/tasks', expected=403, headers=callback)
+        self.http('GET', '/v1/snapshot', expected=403, headers=callback)
+        self.http('POST', '/v1/auth/browser', {}, 403, callback | {'Origin': self.service.origin})
+        self.http('GET', '/v1/stream?after=0&epoch=fixture', expected=401, headers=callback)
+
+    def test_worker_status_only_describes_the_bound_session(self):
+        worker, _ = self.session(type='worker')
+        supervisor, _ = self.session()
+        self.store.transition_session(worker['id'], 'busy')
+        self.store.create_turn('supervisor-status-turn', supervisor['id'])
+        host = self.backend.m3.host
+        with patch.object(host, 'connections', {'fixture-plugin': object()}), \
+                patch.object(host, 'status', return_value={'state': 'running'}), \
+                patch.object(self.backend.quota, 'global_tripped', return_value=True):
+            window = self.http('GET', '/v1/status')
+            self.assertEqual(window['plugins'], ['fixture-plugin'])
+            self.assertIs(window['tripped'], True)
+            self.assertEqual(self.http('GET', '/v1/status', headers=self.callback(supervisor)), window)
+            status = self.http('GET', '/v1/status', headers=self.callback(worker))
+        self.assertEqual(status, {'service': 'anpai', 'contract_version': window['contract_version'],
+                                  'session_id': worker['id'], 'state': 'busy'})
+
+    def test_old_worker_callback_cannot_gain_supervisor_access_after_promotion(self):
+        for method, path, body in (('GET', '/v1/status', None),
+                                   ('POST', '/v1/supervisor/tools', {'tool': 'status'})):
+            with self.subTest(path=path):
+                worker, _ = self.session(type='worker')
+                callback = self.callback(worker)
+                self.store.create_turn(uuid.uuid4().hex, worker['id'])
+                if method == 'GET':
+                    self.assertEqual(self.http(method, path, headers=callback)['session_id'], worker['id'])
+                else:
+                    self.http(method, path, body, 403, callback)
+                self.http('PUT', '/v1/bots/' + worker['bot_id'], BOT | {'type': 'supervisor'},
+                          200, {'If-Match': '"1"'})
+                error = self.http(method, path, body, 403, callback)['error']
+                self.assertEqual(error['code'], 'FORBIDDEN')
+                self.assertIn('新建会话', error['message'])
+
+    def test_downgraded_bot_cannot_write_with_its_issued_owner_credential(self):
+        owner, _ = self.session(type='worker')
+        task = self.http('POST', '/v1/tasks', {'owner_bot': owner['bot_id'], 'title': 'review',
+                                              'change': False}, 201)
+        notes = self.http('POST', '/v1/content', {'text': 'review notes', 'media_type': 'text/plain'}, 201)
+        review = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes}
+        for role, path, body in (('worker', '/v1/decisions', ASK), ('reviewer', '/v1/reviews', review)):
+            with self.subTest(path=path):
+                session, _ = self.session(type=role)
+                callback = self.callback(session)
+                replay = callback | {'Idempotency-Key': uuid.uuid4().hex}
+                self.http('POST', path, body, 201, replay)
+                self.http('PUT', '/v1/bots/' + session['bot_id'], BOT | {'type': role, 'trust': 'external'},
+                          200, {'If-Match': '"1"'})
+                for label, headers in (('fresh', callback), ('replay', replay)):
+                    with self.subTest(write=label):
+                        self.http('POST', path, body, 403, headers)
+
+    def test_reviewer_callback_retains_review_tools(self):
+        worker, _ = self.session(type='worker')
+        reviewer, _ = self.session(type='reviewer')
+        task = self.http('POST', '/v1/tasks', {'owner_bot': worker['bot_id'], 'title': 'review',
+                                              'change': True}, 201)
+        notes = self.http('POST', '/v1/content', {'text': 'review notes', 'media_type': 'text/plain'}, 201)
+        body = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes}
+
+        callback = self.callback(reviewer)
+        self.assertEqual(self.http('GET', '/v1/tasks', headers=callback)['items'], [task])
+        run = self.store.create_run('review-run', {'task_id': task['id'], 'session_id': worker['id'],
+                                    'executor': worker['bot_id'], 'bot_version': worker['bot_version'],
+                                    'task_revision': task['revision'], 'model': BOT['executors'][0]['model'],
+                                    'effort': 'low'}, workspace=self.root / 'ws')
+        self.store.transition_run(run['id'], 'running')
+        run = self.store.transition_run(run['id'], 'done')
+        review = self.http('POST', '/v1/reviews', body, 201, callback)
+        self.assertEqual(review['reviewer_bot'], reviewer['bot_id'])
+        self.http('POST', '/v1/reviews', body, 403, self.callback(worker))
+        task_path = '/v1/tasks/' + task['id']
+        scorecard_path = '/v1/runs/' + run['id'] + '/scorecard'
+        for path, expected in ((task_path, self.store.get_task(task['id'])), ('/v1/runs/' + run['id'], run),
+                               (task_path + '/runs', {'items': [run], 'next_after': None}),
+                               (task_path + '/reviews', {'items': [review], 'next_after': None}),
+                               (scorecard_path, self.http('GET', scorecard_path))):
+            with self.subTest(path=path.rsplit('/', 1)[-1]):
+                self.assertEqual(self.http('GET', path, headers=callback), expected)
+                self.http('GET', path, expected=403, headers=self.callback(worker))
+
+        external, _ = self.session(type='reviewer', trust='external')
+        self.assertEqual(self.http('GET', '/v1/tasks', headers=self.callback(external))['items'], [])
+        for path in (task_path, '/v1/runs/' + run['id'], task_path + '/runs', task_path + '/reviews', scorecard_path):
+            with self.subTest(external_path=path.rsplit('/', 1)[-1]):
+                self.http('GET', path, expected=403, headers=self.callback(external))
+
+    def test_decision_and_review_reject_issued_credentials_in_idempotency_keys(self):
+        worker, _ = self.session(type='worker')
+        reviewer, _ = self.session(type='reviewer')
+        task = self.http('POST', '/v1/tasks', {'owner_bot': worker['bot_id'], 'title': 'review',
+                                              'change': False}, 201)
+        notes = self.http('POST', '/v1/content', {'text': 'review notes', 'media_type': 'text/plain'}, 201)
+        review = {'task_id': task['id'], 'revision': task['revision'], 'verdict': 'pass', 'notes_ref': notes}
+        credential = self.callback(worker)['X-Anpai-Session']
+        for path, body, session, key in (('/v1/decisions', ASK, worker, credential),
+                                         ('/v1/reviews', review, reviewer, 'review-' + credential)):
+            headers = self.callback(session) | {'Idempotency-Key': key}
+            status, value = self.request('POST', path, body, headers)
+            with self.subTest(path=path, check='ledger'):
+                self.assertFalse(rows(self.store, 'SELECT 1 FROM idempotency WHERE path=? AND '
+                                      '(instr(key, ?) > 0 OR instr(response, ?) > 0)', path, credential, credential),
+                                 'issued credential reached the idempotency ledger')
+            with self.subTest(path=path, check='response'):
+                self.assertFalse(credential in json.dumps(value), 'issued credential reached the response')
+                self.assertEqual(status, 400)
+                self.assertTrue(value.get('error', {}).get('code') == 'INVALID_REQUEST')
+
+    def test_issued_credential_is_masked_before_turn_publish_and_persistence(self):
+        credential = 'fixture-' + 'a' * 35
+        lookalike = 'fixture-' + 'b' * 35
+        with patch('core.identity.sessions.secrets.token_urlsafe', return_value=credential):
+            worker, _ = self.session(type='worker')
+        raw = f'example {lookalike} value={credential}'
+        filtered = f'example {lookalike} value=[REDACTED]'
+        turn_id = 'redaction-turn'
+        self.store.create_turn(turn_id, worker['id'])
+        turn = Turn(self.backend, worker, turn_id, None, include_tool_results=True)
+        turn.output(raw[:-12])
+        self.assertFalse(rows(self.store, 'SELECT 1 FROM turn_events WHERE turn_id=?', turn_id))
+        turn.output(raw[-12:] + '\n')
+        turn.event('tool_result', {'content': raw, 'nested': [{credential: credential}]})
+        tool = {'content': filtered, 'nested': [{'[REDACTED]': '[REDACTED]'}]}
+        stored = rows(self.store, 'SELECT payload FROM turn_events WHERE turn_id=? ORDER BY seq', turn_id)
+        stream = self.http('GET', '/v1/stream/events?after=0')['items']
+        output = next(event for event in stream if event['type'] == 'session.output')
+        result = next(event for event in stream if event['type'] == 'session.turn_event')
+        content = self.http('POST', '/v1/content', {'text': raw, 'media_type': 'text/plain'}, 201)
+        saved = self.http('GET', '/v1/content/' + content['sha256'])['text']
+        decision = self.http('POST', '/v1/decisions', ASK | {'context': raw}, 201, self.callback(worker))
+        decision_event = next(event for event in self.http('GET', '/v1/stream/events?after=0')['items']
+                              if event['type'] == 'decision.created')
+        for where, actual, expected in (
+            ('turn text', json.loads(stored[0]['payload']), {'chunk': filtered + '\n', 'offset': 0}),
+            ('turn tool result', json.loads(stored[1]['payload']), tool),
+            ('stream text', output['data']['chunk'], filtered + '\n'),
+            ('stream tool result', result['data']['payload'], tool),
+            ('saved content', saved, filtered),
+            ('decision response', decision['context'], filtered),
+            ('decision ledger', self.store.get_decision(decision['id'])['context'], filtered),
+            ('decision stream', decision_event['data']['context'], filtered),
+        ):
+            with self.subTest(where=where):
+                self.assertTrue(actual == expected, 'expected only the issued credential to be masked')
 
     def test_action_answers_pass_the_shadow_gate(self):
         action = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': '中文'}}

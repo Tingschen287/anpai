@@ -106,6 +106,8 @@ class SessionIdentities:
         self._tokens, self._identities = {}, {}  # only used by the in-memory variant
         self._migration_records = None
         self.path = Path(path) if path is not None else None
+        self._redaction_tokens = set()
+        self._redaction_loaded = self.path is None
         self.reclamation_ready = self.path is None
         if self.path is not None:
             self.directory = self.path.with_name(self.path.name + '.d')
@@ -320,6 +322,7 @@ class SessionIdentities:
                     self._tokens[session_id] = token
                     self._identities[_key(token)] = {'principal': 'session:' + session_id, 'role': role,
                                                     'session_id': session_id, 'bot_id': bot_id}
+                self._redaction_tokens.add(token)
                 return token
             digest = self._pointer(session_id)
             if digest is not None:
@@ -327,6 +330,7 @@ class SessionIdentities:
                 if record and record['identity']['session_id'] == session_id and self._verified(record):
                     _sync_dir(self.records)
                     _sync_dir(self.sessions)
+                    self._redaction_tokens.add(record['token'])
                     return record['token']
                 raise ValueError('unreadable session identity')
             if os.path.lexists(self.sessions / _key(session_id)):
@@ -339,7 +343,28 @@ class SessionIdentities:
                 record['issued'] = True
             if not self._put(session_id, record):
                 raise ValueError('unreadable session identity')
+            self._redaction_tokens.add(token)
             return token
+
+    def redaction_values(self):
+        """Exact issued values, retained in memory to cover late output after revocation."""
+        with self._lock:
+            if not self._redaction_loaded:
+                # Still valid after a service restart, even before the next connector launch.
+                try:
+                    with os.scandir(self.records) as entries:
+                        for entry in entries:
+                            if not _DIGEST.fullmatch(entry.name):
+                                continue
+                            record = self._record(entry.name)
+                            if record and self._verified(record) and self._pointer(
+                                    record['identity']['session_id']) == entry.name:
+                                self._redaction_tokens.add(record['token'])
+                except OSError:
+                    _warn()
+                else:
+                    self._redaction_loaded = True
+            return tuple(self._redaction_tokens)
 
     def token(self, session_id):
         if not isinstance(session_id, str) or not session_id:

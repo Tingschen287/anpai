@@ -47,9 +47,9 @@ class Intake:
     or None to refuse. busy(bot_id) defaults True. No callback starts by default.
     """
     def __init__(self, store, directory, *, triage=None, quota=None, busy=None,
-                 deliver=None, timeout=1, configured_secrets=(), probe=None):
+                 deliver=None, timeout=1, configured_secrets=(), issued_secrets=tuple, probe=None):
         self.store = store
-        self.files = ContentFiles(directory, secrets=configured_secrets)
+        self.files = ContentFiles(directory, secrets=configured_secrets, issued_secrets=issued_secrets)
         self.triage, self.quota, self.deliver = triage, quota, deliver
         self.busy = busy or (lambda bot_id: True)
         self.timeout, self.probe = timeout, probe

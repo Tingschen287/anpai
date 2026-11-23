@@ -62,7 +62,8 @@ if sys.argv[1:] == ["--version"]:
     print("fixture-version")
     raise SystemExit(0)
 assert os.environ.get("ANPAI_SESSION") and os.environ.get("ANPAI_BASE_URL")
-assert os.environ.get("ANPAI_TOKEN_FILE") and os.environ.get("ANPAI_PYTHON")
+assert "ANPAI_TOKEN_FILE" not in os.environ
+assert os.environ.get("ANPAI_SESSION_AUTH") == "1" and os.environ.get("ANPAI_PYTHON")
 assert all(os.environ.get(k) == {FAKE_PROXY!r} for k in {PROXY_NAMES!r})
 assert not any(k in os.environ for k in {FAKE_UNRELATED!r})
 ''' + '''

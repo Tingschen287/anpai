@@ -450,11 +450,12 @@ class ConnectorWiringTests(unittest.TestCase):
                           'SSL_CERT_FILE': '/cert', 'LC_CTYPE': 'C', 'FAKE': 'no', 'SAMPLE_KEY': 'no',
                           'SAMPLE_TOKEN': 'no', 'SAMPLE_SECRET': 'no', 'SAMPLE_PASSWORD': 'no',
                           'LC_SECRET': 'no', 'ANPAI_SESSION': 'wrong-session'}
-                callback = {'ANPAI_SESSION': 'test-session', 'ANPAI_TOKEN_FILE': '/fixture/token',
+                callback = {'ANPAI_SESSION': 'test-session', 'ANPAI_SESSION_AUTH': '1',
                             'ANPAI_BASE_URL': 'http://127.0.0.1:8080', 'ANPAI_PYTHON': '/bin/python',
                             'PATH': '/fixture/bin'}
                 with patch.dict(os.environ, parent, clear=True):
-                    env = child_environment(cli, {**callback, 'SAMPLE_TOKEN': 'no', 'HOME': '/ignored'})
+                    env = child_environment(cli, {**callback, 'ANPAI_TOKEN_FILE': '/fixture/token',
+                                                  'SAMPLE_TOKEN': 'no', 'HOME': '/ignored'})
                 self.assertEqual(env, {**callback, **{k: parent[k] for k in
                                  (home, 'HTTPS_PROXY', 'https_proxy', 'SSL_CERT_FILE', 'LC_CTYPE')}})
 

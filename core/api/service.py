@@ -230,15 +230,15 @@ class LocalService:
         if auth:
             authorization = auth[0].encode('latin-1')
             if hmac.compare_digest(authorization, ('Bearer ' + self.token).encode('ascii')):
-                return None
+                return None, False
             # A session credential is usable only with its matching session
             # header. Dropping that header cannot acquire window privileges.
             session = headers.get_all('X-Anpai-Session', [])
-            supervisor = getattr(self.backend, 'authenticate_supervisor', None)
+            authenticate = getattr(self.backend, 'authenticate_session', None)
             if (not is_ws and len(session) == 1 and session[0]
                     and hmac.compare_digest(authorization, ('Bearer ' + session[0]).encode('latin-1'))
-                    and supervisor and supervisor(session[0])):
-                return None
+                    and authenticate and authenticate(session[0])):
+                return None, True
             raise APIError(401, 'UNAUTHENTICATED')
         if is_ws and origins == [self.origin]:
             cookie = SimpleCookie()
@@ -251,7 +251,7 @@ class LocalService:
                 with self._cookie_lock:
                     expires = self._cookies.get(token)
                 if expires and time.monotonic() < expires:
-                    return expires
+                    return expires, False
             except (KeyError, ValueError):
                 pass
         raise APIError(401, 'UNAUTHENTICATED')
@@ -350,7 +350,7 @@ class Handler(BaseHTTPRequestHandler):
             if target.scheme or target.netloc or target.fragment or not target.path.startswith('/'):
                 raise APIError(400, 'INVALID_REQUEST')
             is_ws = self.command == 'GET' and target.path == '/v1/stream'
-            expires = svc.authorize(self, is_ws)
+            expires, session_callback = svc.authorize(self, is_ws)
             sessions = self.headers.get_all('X-Anpai-Session', [])
             if sessions:
                 # Only a value the backend issued to a live session; it never adds window rights.
@@ -395,7 +395,8 @@ class Handler(BaseHTTPRequestHandler):
                           'post_run_interrupt', 'get_run_resolution', 'post_run_resolution'):
                     raise APIError(403, 'HUMAN_PROOF_REQUIRED')
                 raise APIError(501, 'NOT_IMPLEMENTED')
-            status, result = svc.backend.handle(op, params, query, body, self.headers)
+            auth = {'session_callback': True} if session_callback else {}
+            status, result = svc.backend.handle(op, params, query, body, self.headers, **auth)
             return self.respond(status, result)
         except APIError as exc:
             self.respond(exc.status, {'error': {'code': exc.code, 'message': exc.message,

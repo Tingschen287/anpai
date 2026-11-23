@@ -125,9 +125,8 @@ try:
         connectors = production_connectors(store, args.workspace, claude_command)
     backend = Backend(store, service.data_dir, connectors, authority,
                       decision_ttl=args.decision_ttl or None, m3_config=m3_config)
-    # A supervisor's tool calls reach this service through bin/anpai with these variables.
+    # Session tools reach this service through bin/anpai with these variables.
     backend.callback = {'ANPAI_BASE_URL': 'http://%s:%d' % service.address,
-                        'ANPAI_TOKEN_FILE': str(service.data_dir / 'run' / 'token'),
                         'ANPAI_PYTHON': sys.executable,
                         'PATH': os.pathsep.join([str(ROOT / 'bin'), os.environ.get('PATH', os.defpath)])}
     if test:

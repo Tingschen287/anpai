@@ -1,4 +1,4 @@
-"""Server-side supervisor capability checks and durable per-turn read receipts."""
+"""Session tool permissions and durable per-turn supervisor read receipts."""
 from core.connectors.supervisor import configuration
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
@@ -6,19 +6,28 @@ from core.store.sqlite import SUPERVISOR_TYPES
 _INTERNAL = '@anpai-supervisor-gate'
 _READ_PATH = '/supervisor/ledger-read'
 _FOREVER = '9999-12-31T23:59:59Z'
+_SESSION_TOOLS = frozenset({'get_status', 'get_decisions', 'post_decisions'})
+_REVIEW_TOOLS = frozenset({'get_tasks', 'get_tasks_id', 'get_runs_id', 'get_v1_tasks_id_runs',
+                           'get_run_scorecard', 'get_v1_tasks_id_reviews', 'post_reviews'})
+
+
+class SupervisorRoleChanged(StoreError):
+    def __init__(self):
+        super().__init__('FORBIDDEN', '主管角色已变更或无法确认。请按当前岗位新建会话。')
 
 
 class SupervisorGate:
     def __init__(self, store, connectors):
         self.store, self.connectors = store, connectors
 
-    def applies(self, session):
+    def applies(self, session, *, require_matching_role=False):
         bot = self.store.get_bot(session['bot_id'])
-        locked = self.store._session_bot_definition(session, bot)
-        # A role change must not grant an old supervisor session execution rights.
-        # A missing historical definition cannot establish an unrestricted role.
-        return (not locked or locked.get('type') in SUPERVISOR_TYPES
-                or bot['definition'].get('type') in SUPERVISOR_TYPES)
+        locked_role = self.store._session_bot_definition(session, bot).get('type')
+        current_role = bot['definition'].get('type')
+        restricted = locked_role is None or locked_role in SUPERVISOR_TYPES or current_role in SUPERVISOR_TYPES
+        if restricted and require_matching_role and (locked_role is None or locked_role != current_role):
+            raise SupervisorRoleChanged()
+        return restricted
 
     def capability(self, cli):
         config = configuration()
@@ -43,9 +52,17 @@ class SupervisorGate:
             if not capability['effective']:
                 raise StoreError('FORBIDDEN', capability['reason'])
 
-    def authorize_request(self, session, operation, headers):
-        if not self.applies(session):
-            return
+    def authorize_request(self, session, operation, headers, *, session_callback=False):
+        """Authorize the operation and report whether the supervisor allowlist applied."""
+        if not self.applies(session, require_matching_role=True):
+            if not session_callback or operation in _SESSION_TOOLS:
+                return False
+            if operation in _REVIEW_TOOLS:
+                bot = self.store.get_bot(session['bot_id'])
+                locked = self.store._session_bot_definition(session, bot)
+                if locked and locked.get('type') == bot['definition'].get('type') == 'reviewer':
+                    return False
+            raise StoreError('FORBIDDEN', '此操作超出会话能力白名单。')
         capability = self.capability(session['cli'])
         if not capability['effective']:
             raise StoreError('FORBIDDEN', capability['reason'])
@@ -56,7 +73,7 @@ class SupervisorGate:
                     if any(key.lower() == 'x-anpai-wait' for key in headers):
                         raise StoreError('FORBIDDEN', '结束本轮，答复或结果会作为新消息送达。')
                     self._read_once(session, operation)
-                return
+                return True
         raise StoreError('FORBIDDEN', '此操作超出主管能力白名单。')
 
     def tool_operation(self, name):

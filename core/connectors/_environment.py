@@ -18,7 +18,7 @@ _CLI = {
     'codex': frozenset({'CODEX_HOME'}),
     'grok': frozenset({'GROK_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME'}),
 }
-_CALLBACK = frozenset({'PATH', 'ANPAI_BASE_URL', 'ANPAI_TOKEN_FILE', 'ANPAI_PYTHON',
+_CALLBACK = frozenset({'PATH', 'ANPAI_BASE_URL', 'ANPAI_PYTHON',
                        'ANPAI_SESSION', 'ANPAI_SESSION_AUTH'})
 _CLAUDE_NON_DEFAULT_LOGIN = frozenset({
     'CLAUDE_CONFIG_DIR', 'ANTHROPIC_CONFIG_DIR', 'CI',
