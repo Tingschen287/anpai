@@ -73,13 +73,35 @@ class M2Acceptance(Case):
             'task_id': tasks[0]['id'], 'executor': worker['id'], 'status': 'done',
             'session_id': hand['id'], 'bot_version': worker['version']}])
         self.assertEqual(len(self.starts(hand['cli_session_id'])), 1)
-        messages = self.sql('SELECT mid, kind, "to", hop, body_ref FROM messages;')
+        # The worker's original handoff and the supervisor's inbox input have
+        # separate message IDs. The receipt links the one delivery to its source.
+        messages_sql = ('SELECT m.mid, m.kind, m."to", m.body_ref, sm.session_id '
+                        'FROM messages m JOIN session_messages sm ON sm.mid = m.mid;')
+        messages = self.sql(messages_sql)
         self.assertEqual(sum(m['kind'] == 'dispatch' for m in messages), 1)
-        handoffs = [m for m in messages if m['kind'] == 'handoff' and m['to'] == supervisor['id']]
-        self.assertEqual(len(handoffs), 1)
-        body = json.loads(handoffs[0]['body_ref'])
-        self.assertIn(marker, self.http('GET', '/v1/content/' + body['sha256'])['text'])
-        self.assertEqual(len(self.starts(hand['cli_session_id'])), 1, '交回只能发生一次')
+        originals = [m for m in messages if m['kind'] == 'handoff'
+                     and m['to'] == supervisor['id'] and m['session_id'] == hand['id']]
+        self.assertEqual(len(originals), 1)
+        original = originals[0]
+
+        def delivered_handoff():
+            items = self.http('GET', f'/v1/inbox/{supervisor["id"]}/items')['items']
+            return next((item for item in items if item['source_kind'] == 'handoff'
+                         and item['source_id'] == original['mid'] and item.get('receipt')), None)
+
+        item = self.wait(delivered_handoff, '主管收到原始交回')
+        self.assertEqual(item['state'], 'delivered')
+        receipt = item['receipt']
+        self.assertEqual(receipt['target_session_id'], lead['id'])
+        self.assertNotEqual(receipt['message_id'], original['mid'])
+        handoffs = [m for m in self.sql(messages_sql) if m['kind'] == 'handoff'
+                    and m['to'] == supervisor['id']]
+        self.assertCountEqual([(m['mid'], m['session_id']) for m in handoffs],
+                              [(original['mid'], hand['id']), (receipt['message_id'], lead['id'])])
+        for message in handoffs:
+            body = json.loads(message['body_ref'])
+            self.assertIn(marker, self.http('GET', '/v1/content/' + body['sha256'])['text'])
+        self.assertEqual(len(self.starts(hand['cli_session_id'])), 1, '执行 bot 只能启动一次')
 
     def test_02_settings_do_not_rewrite_inflight_runs(self):
         worker, body = self.bot('worker', studio='m2/b')
@@ -504,13 +526,15 @@ class M2Acceptance(Case):
         task = self.task(owner)
         worker, _ = self.bot('worker', studio='m2/b')
         run = self.dispatch_run(task, worker, self.session(worker, 'm2/b'))
+        self.assertEqual(run['model'], 'fixture')  # Requested at dispatch.
         self.assertEqual(self.wait_run(run)['status'], 'done')
         rows = self.sql('SELECT executor, model, effort, tokens_in, tokens_out FROM runs WHERE task_id='
                         f"'{task['id']}';")
         self.assertTrue(rows, '缺 usage 时仍应有执行记录')
         self.assertTrue(all(row['tokens_in'] is None and row['tokens_out'] is None for row in rows), rows)
+        # The fake CLI reports its actual model as "fake" independently of usage.
         self.assertEqual([(row['executor'], row['model'], row['effort']) for row in rows],
-                         [(worker['id'], 'fixture', 'low')])
+                         [(worker['id'], 'fake', 'low')])
         for sample, expected in (({'kind': 'unknown'}, (None, None)),
                                  ({'kind': 'sample', 'input_tokens': 17, 'output_tokens': 9}, (17, 9))):
             with self.subTest(usage=sample['kind']):
