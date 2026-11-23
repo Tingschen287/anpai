@@ -12,8 +12,10 @@ from core.api import APIError
 from core.identity import ProofError
 from core.store import StoreError
 
-from .events import rows
+from .events import atomic, rows
+from .redact import redact
 from .registry import STATUS
+from .tasks import active, require_owner_trust
 
 
 _INTERNAL = '@anpai-decisions'
@@ -127,9 +129,10 @@ def post_decisions(ctx, path_params, query, body, headers):
     created = []
 
     def create():
+        safe = redact(body, secrets=ctx.identities.redaction_values(), exact_only=True)
         decision_id = 'd-' + secrets.token_hex(16)
-        decision = ctx.store.create_decision(decision_id, body['context'], body['options'], body['recommend'],
-                                             action=body.get('action'), action_approve_option=body.get('action_approve_option'))
+        decision = ctx.store.create_decision(decision_id, safe['context'], safe['options'], safe['recommend'],
+                                             action=safe.get('action'), action_approve_option=safe.get('action_approve_option'))
         origin = {k: caller.get(k) for k in ('principal', 'session_id', 'bot_id')}
         _internal(ctx, 'origin', decision_id, {}, lambda: (201, origin))
         if getattr(ctx, 'inbox', None):
@@ -138,7 +141,10 @@ def post_decisions(ctx, path_params, query, body, headers):
         created.append(decision_id)
         return 201, decision
 
-    result = ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions', key, body, create)
+    with atomic(ctx.store):
+        active(ctx, caller)
+        require_owner_trust(ctx.store, caller)
+        result = ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions', key, body, create)
     probe = getattr(ctx, 'probe', None)
     if created and probe is not None:  # test mode only (core.testing)
         probe.reached('decision_saved')

@@ -62,7 +62,8 @@ class M3Runtime:
         self.work = ExternalWork(self)
         self.intake = ServiceIntake(EventStore(self), backend.data_dir, triage=config.get('triage'),
                                     quota=self.work.plan, busy=self.work.busy, deliver=self.work.deliver,
-                                    configured_secrets=config.get('secrets', ()))
+                                    configured_secrets=config.get('secrets', ()),
+                                    issued_secrets=backend.identities.redaction_values)
         self.intake.work = self.work
         self.host = ServicePluginHost(authorize=self.authorize, emit=self.emit, panel=self.panel,
                                       project=self.project, gate=self.action_gate.plugin_gate)

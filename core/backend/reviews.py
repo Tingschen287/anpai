@@ -1,8 +1,9 @@
 """Independent reviews; the authenticated session supplies the reviewer bot."""
 import uuid
 
+from .events import atomic
 from .registry import validate
-from .tasks import active, history, identity, once
+from .tasks import active, history, identity, once, require_owner_trust
 
 
 def create(backend, params, query, body, headers):
@@ -16,7 +17,9 @@ def create(backend, params, query, body, headers):
         created.append(True)
         return 201, review
 
-    result = once(backend, who, 'POST', '/v1/reviews', headers, body, commit)
+    with atomic(backend.store):
+        require_owner_trust(backend.store, who)
+        result = once(backend, who, 'POST', '/v1/reviews', headers, body, commit)
     if created and backend.probe is not None:
         backend.probe.reached('review_saved')
     return result

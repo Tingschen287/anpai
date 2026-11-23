@@ -7,7 +7,8 @@ _INTERNAL = '@anpai-supervisor-gate'
 _READ_PATH = '/supervisor/ledger-read'
 _FOREVER = '9999-12-31T23:59:59Z'
 _SESSION_TOOLS = frozenset({'get_status', 'get_decisions', 'post_decisions'})
-_REVIEW_TOOLS = frozenset({'get_tasks', 'post_reviews'})
+_REVIEW_TOOLS = frozenset({'get_tasks', 'get_tasks_id', 'get_runs_id', 'get_v1_tasks_id_runs',
+                           'get_v1_tasks_id_reviews', 'post_reviews'})
 
 
 class SupervisorGate:
@@ -46,14 +47,15 @@ class SupervisorGate:
                 raise StoreError('FORBIDDEN', capability['reason'])
 
     def authorize_request(self, session, operation, headers, *, session_callback=False):
+        """Authorize the operation and report whether the supervisor allowlist applied."""
         if not self.applies(session):
             if not session_callback or operation in _SESSION_TOOLS:
-                return
+                return False
             if operation in _REVIEW_TOOLS:
                 bot = self.store.get_bot(session['bot_id'])
                 locked = self.store._session_bot_definition(session, bot)
                 if locked and locked.get('type') == bot['definition'].get('type') == 'reviewer':
-                    return
+                    return False
             raise StoreError('FORBIDDEN', '此操作超出会话能力白名单。')
         capability = self.capability(session['cli'])
         if not capability['effective']:
@@ -65,7 +67,7 @@ class SupervisorGate:
                     if any(key.lower() == 'x-anpai-wait' for key in headers):
                         raise StoreError('FORBIDDEN', '结束本轮，答复或结果会作为新消息送达。')
                     self._read_once(session, operation)
-                return
+                return True
         raise StoreError('FORBIDDEN', '此操作超出主管能力白名单。')
 
     def tool_operation(self, name):

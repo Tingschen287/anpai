@@ -216,12 +216,15 @@ class Backend:
                 query = {}
             if session:
                 try:
-                    self.supervisor_gate.authorize_request(
+                    supervisor = self.supervisor_gate.authorize_request(
                         session, operation_id, headers, session_callback=session_callback)
                 except StoreError:
                     if operation_id == 'post_limits_reset':
                         self.m3.audit_limit_denial(identity)
                     raise
+                if session_callback and operation_id == 'get_status' and not supervisor:
+                    return 200, {'service': 'anpai', 'contract_version': API['info']['version'],
+                                 'session_id': session['id'], 'state': session['state']}
             handler = self.operations.get(operation_id)
             if handler is None:
                 if operation_id in HUMAN_ONLY:

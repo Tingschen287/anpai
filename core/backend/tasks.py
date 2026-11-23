@@ -43,6 +43,17 @@ def active(backend, who):
         raise APIError(409, 'CONFLICT')
 
 
+def require_owner_trust(store, who):
+    """Check trust while holding the same ledger transaction as the write or replay."""
+    if who['session_id'] is None:
+        return
+    session = store.get_session(who['session_id'])
+    bot = store.get_bot(session['bot_id'])
+    locked = store._session_bot_definition(session, bot)
+    if locked.get('trust') != 'owner' or bot['definition'].get('trust') != 'owner':
+        raise APIError(403, 'FORBIDDEN')
+
+
 def once(backend, who, operation, path, headers, request, callback):
     key = header(headers, 'Idempotency-Key')
     if not isinstance(key, str) or not key:

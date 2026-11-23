@@ -11,9 +11,18 @@ from core.store import StoreError
 
 
 class ContentFiles:
-    def __init__(self, directory, *, secrets=()):
+    def __init__(self, directory, *, secrets=(), issued_secrets=tuple):
         self.root = Path(directory).resolve()
-        self.secrets = tuple(sorted((s for s in secrets if s), key=len, reverse=True))
+        self._issued_secrets = issued_secrets
+        self.secrets = secrets
+
+    @property
+    def secrets(self):
+        return self._configured_secrets + self._issued_secrets()
+
+    @secrets.setter
+    def secrets(self, values):
+        self._configured_secrets = tuple(sorted((s for s in values if s), key=len, reverse=True))
 
     def filter(self, text):
         if not isinstance(text, str) or len(text) > 1048576:
