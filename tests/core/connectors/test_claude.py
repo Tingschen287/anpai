@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 from core.connectors import ClaudeConnector, ConnectorError, LeaseGate, Session
+from core.connectors._environment import child_environment
 from core.connectors.policy import account_home, external_directory_identity
 
 
@@ -182,10 +183,42 @@ class ClaudeTests(unittest.TestCase):
                         with self.assertRaises(ValueError) as error:
                             self.send()
                         self.assertEqual(str(error.exception), message)
+                        self.assertEqual(error.exception.code, 'CLAUDE_NON_DEFAULT_LOGIN')
+                        self.assertEqual(error.exception.reason, message)
                         spawn.assert_not_called()
                     finally:
                         if len(self.turns) > previous_turns:
                             self.output(self.turns[-1])
+
+    def test_claude_authentication_environment_denylist_is_explicit(self):
+        names = (
+            'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SKIP_AUTH_LOGIN',
+            'CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
+            'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
+            'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
+            'CLAUDE_CODE_USE_MANTLE', 'CLAUDE_CODE_SKIP_BEDROCK_AUTH',
+            'CLAUDE_CODE_SKIP_VERTEX_AUTH', 'CLAUDE_CODE_SKIP_FOUNDRY_AUTH',
+            'CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH', 'CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH',
+            'CLAUDE_CODE_SKIP_MANTLE_AUTH', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
+            'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'ANTHROPIC_PROFILE',
+            'ANTHROPIC_FEDERATION_RULE_ID', 'ANTHROPIC_ORGANIZATION_ID', 'ANTHROPIC_WORKSPACE_ID',
+            'ANTHROPIC_AWS_API_KEY', 'ANTHROPIC_AWS_BASE_URL', 'ANTHROPIC_AWS_WORKSPACE_ID',
+            'ANTHROPIC_GOOGLE_CLOUD_BASE_URL', 'ANTHROPIC_GOOGLE_CLOUD_PROJECT',
+            'ANTHROPIC_GOOGLE_CLOUD_WORKSPACE_ID', 'ANTHROPIC_FOUNDRY_API_KEY',
+            'ANTHROPIC_FOUNDRY_AUTH_TOKEN', 'ANTHROPIC_FOUNDRY_BASE_URL', 'ANTHROPIC_FOUNDRY_RESOURCE',
+            'ANTHROPIC_BEDROCK_BASE_URL', 'ANTHROPIC_BEDROCK_MANTLE_BASE_URL',
+            'ANTHROPIC_VERTEX_BASE_URL', 'ANTHROPIC_VERTEX_PROJECT_ID', 'AWS_BEARER_TOKEN_BEDROCK',
+        )
+        message = 'Claude 仅支持默认登录：启动环境不得设置自定义配置目录、网关或环境认证变量'
+        for name in names:
+            for value in ('synthetic-value', ''):
+                with self.subTest(name=name, empty=not value), \
+                        patch.dict(os.environ, {'HOME': self.tmp.name, name: value}, clear=True):
+                    with self.assertRaises(ValueError) as error:
+                        child_environment('claude')
+                    self.assertEqual(str(error.exception), message)
+                    self.assertEqual(error.exception.code, 'CLAUDE_NON_DEFAULT_LOGIN')
+                    self.assertEqual(error.exception.reason, message)
 
     def test_human_launch_drops_unreplaced_parent_callbacks(self):
         parent = {'HOME': self.tmp.name, 'PATH': '/parent/bin',

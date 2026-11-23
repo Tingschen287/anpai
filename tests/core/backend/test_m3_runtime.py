@@ -31,7 +31,6 @@ class RuntimeTests(unittest.TestCase):
         bot = dict(seed.DEFAULT)
         bot['listen'] = {'version': 1, 'rules': [{'match': {'source': 'dingtalk'}, 'route': 'list'}]}
         self.store.create_bot('bot1', 'Bot', bot)
-        self.backend.start()
 
     def wait_for(self, check):
         deadline = time.monotonic() + 10
@@ -42,25 +41,61 @@ class RuntimeTests(unittest.TestCase):
             time.sleep(.02)
         self.fail('timed out waiting for plugin event')
 
+    def bundled_source(self):
+        bundle = self.root / 'bundle'
+        source = bundle / 'plugins' / 'dingtalk'
+        shutil.copytree(Path(__file__).resolve().parents[3] / 'plugins' / 'dingtalk', source)
+        return bundle, source
+
+    def start_with_bundle(self, bundle):
+        module = bundle / 'core' / 'backend' / '_m3_runtime.py'
+        with mock.patch('core.backend._m3_runtime.__file__', str(module)):
+            self.backend.start()
+
     def test_source_start_copies_only_plugin_release_files(self):
-        original_copytree = shutil.copytree
-        snapshot = self.root / 'source-with-private-files'
-
-        def copy_with_private_files(source, destination, **kwargs):
-            original_copytree(source, snapshot)
-            (snapshot / 'credentials.json').write_text('{"app_key":"synthetic-key"}')
-            (snapshot / 'm3.json').write_text('{"secrets":["synthetic-key"]}')
-            return original_copytree(snapshot, destination, **kwargs)
-
-        with mock.patch('core.backend._m3_runtime.shutil.copytree', side_effect=copy_with_private_files):
-            self.backend.m3.start()
+        bundle, source = self.bundled_source()
+        (source / 'credentials.json').write_text('{"app_key":"synthetic-key"}')
+        (source / 'm3.json').write_text('{"secrets":["synthetic-key"]}')
+        self.start_with_bundle(bundle)
         copied = self.root / 'plugins' / 'dingtalk'
         self.assertEqual({path.name for path in copied.iterdir()},
                          {'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson'})
         self.assertFalse((copied / 'credentials.json').exists())
         self.assertFalse((copied / 'm3.json').exists())
 
+    def test_source_start_rejects_symlinked_release_file(self):
+        bundle, source = self.bundled_source()
+        target = self.root / 'synthetic-private.py'
+        target.write_text('synthetic-private = True\n')
+        (source / 'upstream.py').unlink()
+        (source / 'upstream.py').symlink_to(target)
+        with self.assertRaises(ValueError):
+            self.start_with_bundle(bundle)
+        self.assertFalse((self.root / 'plugins' / 'dingtalk' / 'upstream.py').exists())
+
+    def test_source_start_rejects_symlinked_plugin_directory(self):
+        bundle = self.root / 'bundle'
+        (bundle / 'plugins').mkdir(parents=True)
+        (bundle / 'plugins' / 'dingtalk').symlink_to(
+            Path(__file__).resolve().parents[3] / 'plugins' / 'dingtalk', target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.start_with_bundle(bundle)
+        self.assertFalse((self.root / 'plugins' / 'dingtalk').exists())
+
+    def test_source_start_fills_missing_files_and_preserves_preseeded_config(self):
+        configured = self.root / 'plugins' / 'dingtalk'
+        configured.mkdir(parents=True)
+        config = configured / 'm3.json'
+        config.write_text('{"plugin_sources":{"dingtalk":["dingtalk"]}}')
+        config.chmod(0o600)
+        self.backend.start()
+        self.assertEqual(config.read_text(), '{"plugin_sources":{"dingtalk":["dingtalk"]}}')
+        self.assertEqual((configured / 'plugin.py').read_bytes(),
+                         (Path(__file__).resolve().parents[3] / 'plugins' / 'dingtalk' / 'plugin.py').read_bytes())
+        self.assertIn('dingtalk', self.backend.m3.host.connections)
+
     def test_offline_plugin_requires_grant_and_commits_before_cursor(self):
+        self.backend.start()
         access = self.store.get_plugin_access('dingtalk')
         self.assertFalse(access['enabled'])
         self.assertEqual(self.backend.m3.host.status('dingtalk')['state'], 'stopped')

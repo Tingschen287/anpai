@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 from core.plugin_host import Authorization, PluginHost
 from core.plugin_host.schema import validate_manifest
@@ -44,6 +45,14 @@ def install(root):
     manifest["run"] = [sys.executable, "plugin.py", "--adapter", "offline", "--input", "synthetic.ndjson"]
     (directory / "manifest.json").write_text(json.dumps(manifest))
     return directory
+
+
+def load_upstream(directory):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("dingtalk_upstream", Path(directory) / "upstream.py")
+    upstream = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(upstream)
+    return upstream
 
 
 class Peer:
@@ -130,18 +139,29 @@ class MappingTests(unittest.TestCase):
         mapped = mapping.map_message(message("context"))
         self.assertEqual((mapped["group_id"], mapped["thread_id"]), ("group-1", "thread-1"))
 
-    def test_real_adapter_reads_0600_credentials_but_remains_offline(self):
-        import importlib.util
+    def test_load_credentials_decodes_utf8_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plugin = install(tmp)
+            path = plugin / "credentials.json"
+            synthetic = {"app_key": "synthetic-key", "display_name": "合成凭据"}
+            path.write_text(json.dumps(synthetic, ensure_ascii=False), encoding="utf-8")
+            path.chmod(0o600)
+            upstream = load_upstream(plugin)
+            self.assertEqual(upstream.load_credentials(path), synthetic)
+
+    def test_real_adapter_refuses_without_reading_disk_credentials(self):
         with tempfile.TemporaryDirectory() as tmp:
             plugin = install(tmp)
             path = plugin / "credentials.json"
             synthetic = {"app_key": "synthetic-key", "app_secret": "synthetic-secret"}
             path.write_text(json.dumps(synthetic))
             path.chmod(0o600)
-            spec = importlib.util.spec_from_file_location("dingtalk_upstream", plugin / "upstream.py")
-            upstream = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(upstream)
-            self.assertEqual(upstream.load_credentials(path), synthetic)
+            upstream = load_upstream(plugin)
+            with mock.patch.object(upstream, "load_credentials") as load:
+                with self.assertRaises(RuntimeError) as error:
+                    upstream.RealUpstream()
+            load.assert_not_called()
+            self.assertEqual(str(error.exception), "真实钉钉上游尚未接入，拒绝启动")
             result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
                                     capture_output=True, text=True, timeout=3, check=False)
         self.assertNotEqual(result.returncode, 0)
@@ -155,6 +175,10 @@ class MappingTests(unittest.TestCase):
             path = plugin / "credentials.json"
             path.write_bytes(b'{"app_key":"synthetic-key","app_secret":"synthetic-secret-\xff"}')
             path.chmod(0o600)
+            upstream = load_upstream(plugin)
+            with self.assertRaises(ValueError) as error:
+                upstream.load_credentials(path)
+            self.assertEqual(str(error.exception), "钉钉凭据必须是可读取的有效 UTF-8 JSON 对象，拒绝启动")
             result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
                                     capture_output=True, text=True, timeout=3, check=False)
         self.assertNotEqual(result.returncode, 0)
@@ -178,9 +202,13 @@ class MappingTests(unittest.TestCase):
             plugin = install(tmp)
             path = plugin / "credentials.json"
             path.write_text(json.dumps({"app_key": "synthetic-key", "app_secret": "synthetic-secret"}))
+            upstream = load_upstream(plugin)
             for mode in (0o644, 0o400, 0o601):
                 with self.subTest(mode=oct(mode)):
                     path.chmod(mode)
+                    with self.assertRaises(ValueError) as error:
+                        upstream.load_credentials(path)
+                    self.assertEqual(str(error.exception), "钉钉凭据文件权限必须正好为 0600，拒绝启动")
                     result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
                                             capture_output=True, text=True, timeout=3, check=False)
                     self.assertNotEqual(result.returncode, 0)
@@ -195,6 +223,10 @@ class MappingTests(unittest.TestCase):
             target.write_text(json.dumps({"app_key": "synthetic-key"}))
             target.chmod(0o600)
             (plugin / "credentials.json").symlink_to(target)
+            upstream = load_upstream(plugin)
+            with self.assertRaises(ValueError) as error:
+                upstream.load_credentials(plugin / "credentials.json")
+            self.assertEqual(str(error.exception), "钉钉凭据必须是当前用户可读取的普通文件，拒绝启动")
             result = subprocess.run([sys.executable, "plugin.py", "--adapter", "real"], cwd=plugin,
                                     capture_output=True, text=True, timeout=3, check=False)
         self.assertNotEqual(result.returncode, 0)
