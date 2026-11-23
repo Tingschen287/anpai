@@ -98,7 +98,7 @@ finish() {
       /^== contracts[.]test_contracts ==$/ { in_contracts=1; next }
       /^== tests ==$/ { in_contracts=0 }
       in_contracts && /^Ran [0-9]+ test/ { contracts=$2 }
-      $1=="合计:" { python=$2; skips=$4 }
+      $1=="合计:" { python=$2; skips=$NF }
       /^.*Test run with [0-9]+ tests? in .* passed/ {
         sub(/^.*Test run with /, ""); swift=$1
       }

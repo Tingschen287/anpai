@@ -126,6 +126,12 @@ class StatusProbeTests(unittest.TestCase):
         for name in ("smoke.sh", "local-ci.sh"):
             subprocess.run(["bash", "-n", str(checks / name)], check=True)
 
+        smoke = (checks / "smoke.sh").read_text(encoding="utf-8")
+        self.assertNotIn("${CI:-}", smoke)
+        self.assertIn("swift build --disable-automatic-resolution", smoke)
+        self.assertIn("env -u ANPAI_WINDOW_TESTS", smoke)
+        self.assertIn("--filter ", smoke)
+
     def test_local_ci_rejects_missing_sha_without_github_call(self):
         with tempfile.TemporaryDirectory() as tmp:
             scratch = Path(tmp)
