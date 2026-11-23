@@ -151,6 +151,19 @@ class Quota:
         return any(row['scope'] == 'global' and row['tripped']
                    for row in (self.store.list_limits() if rows is None else rows))
 
+    def global_runs_pending(self, snapshot=None, *, except_event=None):
+        """Distinguish an in-flight reservation from a spent, tripped bucket."""
+        if snapshot is None:
+            window = _utc(day_window(self.zone)(self._check().wall.astimezone(timezone.utc)))
+            zone, maximum = self.zone.key, self.limits['global', 'runs']
+        else:
+            bucket = next(row for row in snapshot if row['scope'] == 'global' and row['metric'] == 'runs')
+            zone, window, maximum = bucket['timezone'], bucket['window_start'], bucket['maximum']
+        used = next((row['used'] for row in self.store.list_limits()
+                     if (row['scope'], row['metric'], row['timezone'], row['window_start'])
+                     == ('global', 'runs', zone, window)), 0)
+        return used < maximum <= used + self.store.reserved_global_runs(zone, window, except_event=except_event)
+
     def reset_limits(self, scope, key, maximums, principal):
         with self.store._write():
             check = self._check()
@@ -336,7 +349,9 @@ class Quota:
             used = row['used'] if row else 0
             if (row and row['tripped']) or (used > bucket['maximum'] if bucket['amount'] else used >= bucket['maximum']):
                 return None
-        return current
+        # The start receipt, event link and Turn are written in one transaction
+        # after this check; until known settlement they occupy the slot.
+        return None if self.global_runs_pending(current, except_event=event['id']) else current
 
 
 def load_config(path):

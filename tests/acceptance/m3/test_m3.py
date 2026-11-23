@@ -146,8 +146,11 @@ class M3Acceptance(ProtocolCases, WakeCases, RecoveryCases, Case):
                 item, _ = self.post_event(uid(), 'retain')
                 self.wait(lambda: next((e for e in self.events() if e['id'] == item['id'] and e['processing']['status'] == 'failed'), None), '非法分诊保留')
                 self.triage()
-                self.m3('f2', action='process', event_id=item['id'], bot_id=bot['id'], retry=True)
-                self.assertEqual(next(e for e in self.events() if e['id'] == item['id'])['route'], 'list')
+                retry = self.http('POST', '/v1/events/' + item['id'] + '/retry', {}, 200)
+                self.assertEqual(retry['id'], item['id'])
+                self.assertEqual(retry['processing']['status'], 'pending')
+                self.wait(lambda: next((e for e in self.events() if e['id'] == item['id']
+                                       and e['route'] == 'list'), None), '窗口 API 请求分诊重试')
         self.m3('f2', action='triage', triage={'mode': 'timeout'}, timeout=.05)
         item, _ = self.post_event('timeout', 'retain')
         self.wait(lambda: next((e for e in self.events() if e['id'] == item['id'] and e['processing']['status'] == 'failed'), None), '分诊超时保留')

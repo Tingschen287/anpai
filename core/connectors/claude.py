@@ -172,6 +172,8 @@ class Connector(Protocol):
 
 class ClaudeConnector:
     external_isolation = "none"  # The service adapter enforces the event workdir and origin.
+    external_tools = EXTERNAL_TOOLS
+    external_system_prompt = EXTERNAL_SYSTEM_PROMPT
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
                         json_schema=None, sandbox="unknown",
                         native_resume_exclusive=False, plan_mode_read_only=None,
@@ -230,10 +232,13 @@ class ClaudeConnector:
             if session.external:
                 # These options select built-ins, disable customizations and confine file tools.
                 # This is a CLI policy, not an operating-system sandbox.
-                argv += ["--tools", ",".join(EXTERNAL_TOOLS), "--allowedTools", ",".join(EXTERNAL_TOOLS),
-                         "--safe-mode", "--restricted", "--strict-mcp-config", "--no-chrome",
+                tools = ",".join(self.external_tools)
+                argv += ["--tools", tools]
+                if tools:
+                    argv += ["--allowedTools", tools]
+                argv += ["--safe-mode", "--restricted", "--strict-mcp-config", "--no-chrome",
                          "--disable-slash-commands", "--no-session-persistence", "--system-prompt",
-                         EXTERNAL_SYSTEM_PROMPT]
+                         self.external_system_prompt]
                 argv[0] = claude_executable()
             elif self.allowed_tools:
                 argv += ["--allowedTools", ",".join(self.allowed_tools)]

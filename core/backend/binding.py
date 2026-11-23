@@ -78,6 +78,8 @@ class ThreadBindings:
     def record_source(self, plugin_id, event, fresh):
         """Called by intake inside the receive transaction, or to validate a replay."""
         self.require_source(plugin_id, event['source'])
+        if 'group_id' not in event or 'thread_id' not in event:
+            return
         binding = self.ledger.active_for(event)
         if binding and binding['source_plugin_id'] != plugin_id:
             raise StoreError('FORBIDDEN')
@@ -324,7 +326,8 @@ class ThreadBindings:
             # Keep the idle check, claim and turn reservation serialized with
             # other work for this bot. Quota admission commits its own transaction.
             with self.store._lock:
-                if self.runtime.work.busy(bot_id, include_quota=False):
+                if (self.runtime.work.busy(bot_id, include_quota=False)
+                        or self.runtime.quota.global_runs_pending()):
                     return
                 delivery = self.ledger.claim_next(bot_id)
                 if delivery is None:

@@ -78,6 +78,17 @@ struct EventCenterView: View {
                     Text(SessionDate.label(EventText.clean(event.received_at)))
                         .accessibilityIdentifier("event-detail-\(event.id)-time")
                 }.font(.caption)
+                if model.canRetry(event) {
+                    Button(model.retrying.contains(event.id) ? "重试中" : "重试") {
+                        Task { await model.retry(event.id) }
+                    }
+                    .disabled(model.retrying.contains(event.id))
+                    .accessibilityIdentifier("event-retry-\(event.id)")
+                    if model.retryFailures.contains(event.id) {
+                        Text("重试请求失败").foregroundStyle(.red)
+                            .accessibilityIdentifier("event-retry-error-\(event.id)")
+                    }
+                }
                 section("从哪来", id: "event-detail-\(event.id)-origin") {
                     field("来源", event.source, id: "event-detail-\(event.id)-source")
                     field("发送者", event.sender_id, id: "event-detail-\(event.id)-sender")

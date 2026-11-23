@@ -32,10 +32,11 @@ def _key(target, action):
 
 class ActionGate:
     """Catalog and policy come only from trusted startup configuration, never event text."""
-    def __init__(self, catalog=None, *, secrets=(), probe=None):
+    def __init__(self, catalog=None, *, secrets=(), issued_secrets=tuple, probe=None):
         self._lock = threading.RLock()
         self.catalog = copy.deepcopy(_NOTIFY if catalog is None else catalog)
         self.secrets = tuple(s for s in secrets if isinstance(s, str) and s)
+        self._issued_secrets = issued_secrets
         self.probe = probe
         for key, item in self.catalog.items():
             if (not isinstance(key, tuple) or len(key) != 3
@@ -76,26 +77,21 @@ class ActionGate:
         return False
 
     def _filter(self, value):
-        if isinstance(value, str):
-            from core.backend.redact import redact
-            for secret in self.secrets:
-                value = value.replace(secret, '[REDACTED]')
-            return redact(value)
-        if isinstance(value, list):
-            return [self._filter(item) for item in value]
-        if isinstance(value, dict):
-            if any(not isinstance(key, str) or self._filter(key) != key for key in value):
-                raise ValueError('unsafe argument key')
-            return {key: self._filter(item) for key, item in value.items()}
-        return value
+        from core.backend.redact import redact
+        return redact(value, secrets=(*self.secrets, *self._issued_secrets()), preserve_keys=True)
+
+    def filter_request(self, request):
+        if (self._filter(request['target']) != request['target']
+                or self._filter(request['action']) != request['action']):
+            raise ValueError('unsafe action identity')
+        return {**request, 'arguments': self._filter(request['arguments'])}
 
     def record_action(self, store, principal, request, *, decision_id=None, path=None,
                       declared_effect=None):
         """Persist a registered action and its initial check, without executing it."""
         if not isinstance(request, dict) or set(request) != {'target', 'action', 'arguments'}:
             raise ValueError('invalid action')
-        request = copy.deepcopy(request)
-        request['arguments'] = self._filter(request['arguments'])
+        request = self.filter_request(request)
         key = _key(request['target'], request['action'])
         item = self.catalog.get(key)
         if (item is None or not isinstance(request['arguments'], dict)
@@ -117,37 +113,40 @@ class ActionGate:
             outcome=verdict['outcome'], status=verdict['status'], shadow=True, decision_id=decision_id)
 
     def save_draft(self, store, event_id, principal, request, text, save_content, *,
-                   draft_key='default', decision_id=None, path=None, declared_effect=None):
+                   draft_key='default', decision_id=None, create_decision=None, path=None, declared_effect=None):
         """Filter external text, save its content reference and atomically link the shadow draft.
 
         save_content(filtered_text, principal) must fsync, register and return the content ref.
-        Authentication, content ownership and creation of a pending Decision belong to F.
+        create_decision(filtered_request) may create a needed decision inside the draft transaction.
         """
-        if not isinstance(text, str) or not isinstance(request, dict):
+        if (not isinstance(text, str) or not isinstance(request, dict)
+                or set(request) != {'target', 'action', 'arguments'}
+                or create_decision is not None and decision_id is not None):
             raise ValueError('invalid draft')
         if self.probe is not None and store._conn.in_transaction:
             raise RuntimeError('fault probes require the outermost transaction')
-        request = copy.deepcopy(request)
-        if 'arguments' in request:
-            request['arguments'] = self._filter(request['arguments'])
-        verdict = self.evaluate(request, path=path, declared_effect=declared_effect)
-        key = _key(request.get('target'), request.get('action'))
-        # Invalid and unregistered requests must not be persisted as fabricated actions.
-        if key not in self.catalog or verdict['outcome'] == 'deny':
+        request = self.filter_request(request)
+        if self.evaluate(request, path=path, declared_effect=declared_effect)['outcome'] == 'deny':
             raise ValueError('draft denied')
-        if verdict['outcome'] == 'decision':
-            if not decision_id:
-                raise ValueError('pending decision required')
-            decision = store.get_decision(decision_id)
-            if decision['state'] != 'open' or decision['action'] != request:
-                raise ValueError('decision binding mismatch')
-        elif decision_id is not None:
-            raise ValueError('unexpected decision')
         ref = save_content(self._filter(text), principal)
-        result = store.save_event_draft(event_id, uuid.uuid4().hex, principal, request['target'],
-            request['action'], request['arguments'], effect=verdict['effect'],
-            outcome=verdict['outcome'], status=verdict['status'], shadow=True,
-            output_ref=ref, decision_id=decision_id, draft_key=draft_key)
+        with store._write(), self._lock:
+            verdict = self.evaluate(request, path=path, declared_effect=declared_effect)
+            if verdict['outcome'] == 'deny':
+                raise ValueError('draft denied')
+            if verdict['outcome'] == 'decision':
+                if create_decision is not None:
+                    decision_id = create_decision(request)
+                if not decision_id:
+                    raise ValueError('pending decision required')
+                decision = store.get_decision(decision_id)
+                if decision['state'] != 'open' or decision['action'] != request:
+                    raise ValueError('decision binding mismatch')
+            elif decision_id is not None:
+                raise ValueError('unexpected decision')
+            result = store.save_event_draft(event_id, uuid.uuid4().hex, principal, request['target'],
+                request['action'], request['arguments'], effect=verdict['effect'],
+                outcome=verdict['outcome'], status=verdict['status'], shadow=True,
+                output_ref=ref, decision_id=decision_id, draft_key=draft_key)
         if self.probe is not None:
             self.probe.reached('draft_committed')
         return result

@@ -92,6 +92,7 @@ class Backend:
         self.identities = identities or SessionIdentities(self.data_dir / 'run' / 'session-identities.json')
         self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
         self._identity_reaper = None
+        self._window_redaction_value = None
         from ._m3_runtime import M3Runtime
         from .inbox import Inbox
         self.inbox = Inbox(self)
@@ -181,6 +182,16 @@ class Backend:
 
     record_decision_gate = staticmethod(gate.record_decision_gate)
 
+    def set_window_redaction_value(self, value):
+        self._window_redaction_value = value
+
+    def issued_redaction_values(self):
+        window = (self._window_redaction_value,) if self._window_redaction_value else ()
+        return (*self.identities.redaction_values(), *window)
+
+    def redaction_values(self):
+        return self.intake.files.secrets
+
     def authenticate_session(self, token):
         """An issued identity whose session still exists in this ledger, else None."""
         identity = self.identities.authenticate(token)
@@ -210,7 +221,7 @@ class Backend:
                                      or session['state'] in ('ended', 'unknown')):
                 raise APIError(403, 'FORBIDDEN')
             key = header(headers, 'Idempotency-Key')
-            if isinstance(key, str) and key and any(credential in key for credential in self.identities.redaction_values()):
+            if isinstance(key, str) and key and any(credential in key for credential in self.redaction_values()):
                 raise APIError(400, 'INVALID_REQUEST')
             if operation_id == 'post_supervisor_tool':
                 if session is None or not self.supervisor_gate.applies(session, require_matching_role=True):

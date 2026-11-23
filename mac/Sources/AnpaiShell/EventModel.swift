@@ -37,6 +37,10 @@ final class EventModel {
     var actionsError = false
     var unreadableActions = 0
     var loading = false
+    private(set) var retrying: Set<String> = []
+    private(set) var retryFailures: Set<String> = []
+    private var retryKeys: [String: String] = [:]
+    private var retrySuperseded: Set<String> = []
     private var generation = 0
 
     init(client: APIClient) { self.client = client }
@@ -48,17 +52,66 @@ final class EventModel {
         // A snapshot is the complete authorized set at its high watermark.
         var byID: [String: AnpaiAPI.Event] = [:]
         for event in events { byID[event.id] = event }
+        for id in retrying where byID[id] != items.first(where: { $0.id == id }) {
+            retrySuperseded.insert(id)
+        }
+        let eligible = Set(byID.values.filter(canRetry).map(\.id))
+        retryKeys = retryKeys.filter { eligible.contains($0.key) }
+        retryFailures.formIntersection(eligible)
         items = Array(byID.values)
         if let id = selectedID {
             if byID[id] != nil { select(id) } else { clear() }
         }
     }
     func update(_ event: AnpaiAPI.Event) {
+        if retrying.contains(event.id) { retrySuperseded.insert(event.id) }
+        if !canRetry(event) {
+            retryKeys[event.id] = nil
+            retryFailures.remove(event.id)
+        }
         if let index = items.firstIndex(where: { $0.id == event.id }) {
             items[index] = event
         } else { items.append(event) }
         if selectedID == event.id { select(event.id) }
     }
+    func canRetry(_ event: AnpaiAPI.Event) -> Bool {
+        let reasons: Set = ["PROCESSING_FAILED", "PROCESSING_INTERRUPTED", "RECOVERY_REQUIRED", "TRIAGE_NOT_CONFIGURED"]
+        guard event.triage == nil, event.route == nil, event.processing?.stage == "received",
+              event.processing?.status == "failed", let reason = event.processing?.reason,
+              reasons.contains(reason), let links = event.links, let botID = links.first?.bot_id else { return false }
+        return links.allSatisfy {
+            $0.bot_id == botID && $0.session_id == nil && $0.message_id == nil
+                && $0.action_id == nil && $0.decision_id == nil
+        }
+    }
+
+    private struct RetryBody: Encodable, Sendable {}
+
+    func retry(_ id: String) async {
+        guard let event = items.first(where: { $0.id == id }), canRetry(event),
+              retrying.insert(id).inserted else { return }
+        defer {
+            retrying.remove(id)
+            retrySuperseded.remove(id)
+        }
+        retryFailures.remove(id)
+        let key = retryKeys[id] ?? UUID().uuidString
+        retryKeys[id] = key
+        do {
+            let queued = try await client.write(["v1", "events", id, "retry"], body: RetryBody(), key: key,
+                                                as: AnpaiAPI.Event.self)
+            guard queued.id == id, queued.processing?.reason == "TRIAGE_RETRY_REQUESTED" else {
+                throw APIClientError.invalidResponse
+            }
+            retryKeys[id] = nil
+            // The stream can publish processing and the final state before the HTTP receipt arrives.
+            if !retrySuperseded.contains(id) { update(queued) }
+        } catch {
+            if !retrySuperseded.contains(id) { retryFailures.insert(id) }
+            if case APIClientError.remote(let status, _) = error, status < 500 { retryKeys[id] = nil }
+        }
+    }
+
     func clear() {
         generation += 1; selectedID = nil; raw = nil; actions = []; drafts = [:]
         rawError = false; actionsError = false; unreadableActions = 0; draftFailures = []; loading = false

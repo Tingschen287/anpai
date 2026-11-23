@@ -53,14 +53,23 @@ def _mask_json_string(match, secrets):
     return json.dumps(masked) if masked != decoded else match[0]
 
 
-def redact(text, *, secrets=(), exact_only=False):
+def redact(text, *, secrets=(), exact_only=False, preserve_keys=False):
     """Mask complete credentials in text and in JSON-compatible tool output."""
     if isinstance(text, dict):
-        return {redact(key, secrets=secrets, exact_only=exact_only):
-                _MASK if not exact_only and _SECRET_FIELD.fullmatch(key)
-                else redact(value, secrets=secrets, exact_only=exact_only) for key, value in text.items()}
+        result = {}
+        for key, value in text.items():
+            if preserve_keys and not isinstance(key, str):
+                raise ValueError('unsafe object key')
+            safe_key = redact(key, secrets=secrets, exact_only=exact_only)
+            if preserve_keys and safe_key != key:
+                raise ValueError('unsafe object key')
+            result[safe_key] = (_MASK if not exact_only and _SECRET_FIELD.fullmatch(key)
+                                else redact(value, secrets=secrets, exact_only=exact_only,
+                                            preserve_keys=preserve_keys))
+        return result
     if isinstance(text, (list, tuple)):
-        return [redact(item, secrets=secrets, exact_only=exact_only) for item in text]
+        return [redact(item, secrets=secrets, exact_only=exact_only, preserve_keys=preserve_keys)
+                for item in text]
     if not isinstance(text, str):
         return text
     if not exact_only:

@@ -18,15 +18,17 @@ class CallbackTests(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.tmp.cleanup)
         self.store = ledger(self.tmp.name)
         self.addCleanup(self.store.close)
-        self.backend = Backend(self.store, Path(self.tmp.name))
+        self.backend = Backend(self.store, Path(self.tmp.name),
+                               m3_config={'plugin_sources': {'p': ['synthetic']}})
         self.addCleanup(self.backend.close)
-        self.manifest = {'id': 'p', 'name': 'Plugin', 'version': '1', 'activation': [], 'events': [],
+        self.manifest = {'id': 'p', 'name': 'Plugin', 'version': '1', 'activation': [], 'events': ['synthetic'],
             'panels': [{'id': 'list', 'title': 'List', 'slot': 'right', 'kind': 'list'}],
-            'actions': [], 'permissions': ['panels.update'], 'subscriptions': []}
+            'actions': [], 'permissions': ['panels.update', 'events.emit'], 'subscriptions': []}
         self.backend.m3.host.connections['p'] = SimpleNamespace(manifest=self.manifest, state='running',
                                                                reason=None, attempts=1, retry_at=0,
                                                                process=None)
-        self.store.register_plugin('p', 'a' * 64, enabled=True, declared_permissions=['panels.update'])
+        self.store.register_plugin('p', 'a' * 64, enabled=True, declared_permissions=self.manifest['permissions'])
+        self.store.update_plugin_access('p', expected_revision=1, grants=self.manifest['permissions'])
         self.auth = Authorization(True, frozenset({'panels.update'}), frozenset(), 'external')
 
     async def test_panel_updates_are_filtered_persisted_and_readable(self):

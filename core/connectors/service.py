@@ -129,6 +129,10 @@ class ClaudeCode(Connector):
         if self.check_executable:
             return missing_executable(self.claude.command, 'claude')
 
+    async def triage(self, data):
+        from .triage import classify
+        return await classify(self.data_dir, data['text'])
+
     def _session(self, spec, executor, native, fresh, resource=None):
         external = spec.get('origin') == 'event'
         if external:

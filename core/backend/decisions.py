@@ -118,6 +118,22 @@ def _input(body):
             raise _error('INVALID_REQUEST')
 
 
+def create_decision(ctx, context, options, recommend, *, action=None, action_approve_option=None,
+                    caller=None):
+    origin = {'principal': ctx.local_principal, 'session_id': None, 'bot_id': None}
+    if caller is not None:
+        origin.update({key: caller[key] for key in origin if key in caller})
+    with atomic(ctx.store):
+        decision_id = 'd-' + secrets.token_hex(16)
+        decision = ctx.store.create_decision(decision_id, context, options, recommend,
+                                             action=action, action_approve_option=action_approve_option)
+        _internal(ctx, 'origin', decision_id, {}, lambda: (201, origin))
+        if getattr(ctx, 'inbox', None):
+            ctx.inbox.ledger.link_origin('decision_answer', decision_id, origin['session_id'])
+        ctx.store.append_stream_event('decision.created', decision)
+        return decision
+
+
 @_handler
 def post_decisions(ctx, path_params, query, body, headers):
     caller = _caller(ctx, headers)
@@ -129,16 +145,21 @@ def post_decisions(ctx, path_params, query, body, headers):
     created = []
 
     def create():
-        safe = redact(body, secrets=ctx.identities.redaction_values(), exact_only=True)
-        decision_id = 'd-' + secrets.token_hex(16)
-        decision = ctx.store.create_decision(decision_id, safe['context'], safe['options'], safe['recommend'],
-                                             action=safe.get('action'), action_approve_option=safe.get('action_approve_option'))
-        origin = {k: caller.get(k) for k in ('principal', 'session_id', 'bot_id')}
-        _internal(ctx, 'origin', decision_id, {}, lambda: (201, origin))
-        if getattr(ctx, 'inbox', None):
-            ctx.inbox.ledger.link_origin('decision_answer', decision_id, origin['session_id'])
-        ctx.store.append_stream_event('decision.created', decision)
-        created.append(decision_id)
+        secrets_for_redaction = getattr(ctx, 'redaction_values', ctx.identities.redaction_values)
+        try:
+            safe = redact(body, secrets=secrets_for_redaction(), preserve_keys=True)
+        except ValueError:
+            raise _error('INVALID_REQUEST') from None
+        protected = ('options', 'recommend', 'action_approve_option')
+        action = body.get('action')
+        if (any(safe.get(key) != body.get(key) for key in protected)
+                or (action is not None and any(safe['action'][key] != action[key]
+                                               for key in ('target', 'action')))):
+            raise _error('INVALID_REQUEST')
+        decision = create_decision(ctx, safe['context'], safe['options'], safe['recommend'],
+                                   action=safe.get('action'), action_approve_option=safe.get('action_approve_option'),
+                                   caller=caller)
+        created.append(decision['id'])
         return 201, decision
 
     with atomic(ctx.store):
@@ -256,9 +277,24 @@ def expire_due(ctx, ttl, now=None):
     """Expire open or answered decisions created more than ttl seconds ago. An answer stays
     as audit; expiry never revokes or replays it."""
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=ttl)
-    due = rows(ctx.store, "SELECT d.id, i.created_at FROM decisions d JOIN idempotency i ON i.principal=?"
-               " AND i.method='INTERNAL' AND i.path='/decisions/origin' AND i.key=d.id"
-               " WHERE d.state IN ('open','answered') ORDER BY d.rowid", _INTERNAL)
+    # Older M3 decisions did not register an origin, but their creation
+    # transactions left a dated decision or action receipt.
+    due = rows(ctx.store, """
+        SELECT d.id, MIN(receipt.created_at) AS created_at
+        FROM decisions d JOIN (
+            SELECT key AS decision_id, created_at FROM idempotency
+              WHERE principal=? AND method='INTERNAL' AND path='/decisions/origin'
+            UNION ALL
+            SELECT json_extract(response, '$.decision_id'), created_at FROM idempotency
+              WHERE principal='@anpai-intake' AND method='INTERNAL' AND path='/intake/escalate'
+            UNION ALL
+            SELECT json_extract(response, '$.id'), created_at FROM idempotency
+              WHERE principal='@anpai-external' AND method='INTERNAL' AND path='/event/draft-decision'
+            UNION ALL
+            SELECT decision_id, created_at FROM action_invocations WHERE decision_id IS NOT NULL
+        ) receipt ON receipt.decision_id=d.id
+        WHERE d.state IN ('open','answered') GROUP BY d.id ORDER BY d.rowid
+    """, _INTERNAL)
     return [expire_decision(ctx, row['id']) for row in due
             if datetime.fromisoformat(row['created_at'].replace('Z', '+00:00')) <= cutoff]
 

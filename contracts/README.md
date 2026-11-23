@@ -261,6 +261,8 @@ Session 可选 `external_isolation` 为 `none`、`tool_policy` 或 `verified`，
 
 Event 可选 `processing`：`stage` 是 received、triaged、routed，`status` 是 pending、processing、failed、limited、recovered，`reason` 可选且须过滤秘密；阶段与处理状态分开记录，恢复不抹掉事件。可选 `links` 是关联数组，每项可以记录目标 `bot_id`、`session_id`、`message_id`、草稿 `action_id` 和 `decision_id`；Action 和 Decision 可选 `event_id` 提供反向关联。不存在关联时不编造 ID。理由：公开处理进度和去向，同时保留旧 Event 形状（设计 §7、§8）。
 
+窗口可用 `POST /v1/events/{id}/retry`、空 JSON 对象和 `Idempotency-Key` 手动重试。只接受仍未分诊、未路由且只有单个目标 bot 关联的分诊失败；其他状态返回 `409 CONFLICT`。成功返回 `200` 和已排队的 Event，处理结果通过 `event.received` 发布。同一幂等键返回原回执；重复投递原事件不会触发重试。
+
 `event.received` 除初次接收外，也在分诊、排队、路由、草稿和受限状态发生变化时发布完整 Event；对象和对应增量同事务提交。客户端按同一 epoch 的 seq 顺序，用 Event.id 替换投影，而不是把每条视作新消息。Snapshot.objects 可选 `events`，M3 服务快照应返回授权范围内该高水位的一致事件集；无此字段的旧快照依然合法。理由：复用已有类型，兼容严格枚举客户端并支持断线恢复（设计 §4.2、§7）。
 
 `GET /v1/action-invocations` 是动作调用历史，支持 `limit`、`after` 和可选 `event_id`，返回 `{items,next_after}`；每个 Action 仍按对象权限过滤，原 `GET /v1/actions` 仍是动作目录。理由：按事件找到已持久化的影子草稿和关联决定（设计 §7、§8）。

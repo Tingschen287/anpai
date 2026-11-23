@@ -1,0 +1,158 @@
+"""M3 acceptance regressions using an isolated ledger and synthetic callbacks."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from core.api import APIError
+from core.api.service import LocalService
+from core.backend import Backend, ledger, seed
+from core.backend.events import rows
+from core.store import StoreError
+
+
+class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.store = ledger(self.root)
+        self.addCleanup(self.store.close)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_principal('plugin:fixture', 'plugin', 'stdio')
+        self.configured = 'synthetic configured opaque marker'
+        self.backend = Backend(self.store, self.root, m3_config={
+            'plugin_sources': {'fixture': ['synthetic']}, 'secrets': [self.configured]})
+        self.addCleanup(self.backend.close)
+        self.runtime = self.backend.m3
+        self.permissions = ['events.emit', 'panels.update']
+        self.panel = {'id': 'list', 'title': 'Items', 'slot': 'right', 'kind': 'list'}
+        self.runtime.host.connections['fixture'] = SimpleNamespace(process=None, manifest={
+            'id': 'fixture', 'events': ['synthetic'], 'permissions': self.permissions, 'panels': [self.panel]})
+        self.store.register_plugin('fixture', 'a' * 64, enabled=True,
+                                   declared_permissions=self.permissions)
+        self.store.update_plugin_access('fixture', expected_revision=1, grants=self.permissions)
+        self.params = dict(source='synthetic', sender_id='sender', dedupe_key='one', raw_text='合成事件')
+
+    def call(self, operation, body, key, *, event_id=None, headers=None):
+        return self.backend.handle(operation, {'id': event_id} if event_id else {}, {}, body,
+                                   {'Idempotency-Key': key, **(headers or {})})
+
+    def revoke(self, permission):
+        revision = self.store.get_plugin_access('fixture')['revision']
+        self.store.update_plugin_access('fixture', expected_revision=revision,
+                                        grants=[item for item in self.permissions if item != permission])
+
+    async def test_retry_failed_triage_is_window_only_and_idempotent(self):
+        calls = []
+
+        async def triage(data):
+            calls.append(data['text'])
+            if len(calls) == 1:
+                raise TimeoutError
+            return {'category': 'message', 'urgency': 'normal', 'summary': '合成摘要'}
+
+        self.backend.intake.triage = triage
+        bot = {**seed.DEFAULT, 'listen': {'version': 1, 'rules': [
+            {'match': {'source': 'synthetic'}, 'route': 'list'}]}}
+        self.store.create_bot('listener', 'Listener', bot)
+        event = self.backend.intake.receive(**self.params, principal='local')
+        eid = event['id']
+        await self.runtime.process(eid)
+        self.assertEqual(self.store.get_event(eid)['processing']['status'], 'failed')
+        await self.runtime.process(eid)
+        self.assertEqual(calls, [self.params['raw_text']])
+
+        op = 'post_events_id_retry'
+        with patch.object(self.runtime, 'schedule') as schedule:
+            status, claimed = self.call(op, {}, 'retry', event_id=eid)
+            self.assertEqual(status, 200)
+            self.assertEqual(claimed['processing']['status'], 'pending')
+            self.assertEqual(self.call(op, {}, 'retry', event_id=eid), (200, claimed))
+            with self.assertRaises(APIError) as busy:
+                self.call(op, {}, 'retry-again', event_id=eid)
+            self.assertEqual((busy.exception.status, busy.exception.code), (409, 'CONFLICT'))
+            schedule.assert_called_once_with(eid)
+
+        await self.runtime.process(eid)
+        await self.runtime.process(eid)
+        self.assertEqual(calls, [self.params['raw_text']] * 2)
+        recovered = self.store.get_event(eid)
+        self.assertEqual((recovered['route'], recovered['triage']['summary']), ('list', '合成摘要'))
+        self.assertEqual(recovered['raw_ref'], event['raw_ref'])
+        self.assertEqual(self.store.list_events()['items'], [recovered])
+        with self.assertRaises(APIError) as routed:
+            self.call(op, {}, 'now-routed', event_id=eid)
+        self.assertEqual((routed.exception.status, routed.exception.code), (409, 'CONFLICT'))
+        with self.assertRaises(APIError) as session:
+            self.call(op, {}, 'as-session', event_id=eid, headers={'X-Anpai-Session': 'synthetic'})
+        self.assertEqual((session.exception.status, session.exception.code), (403, 'FORBIDDEN'))
+
+    async def test_shared_redaction_covers_event_action_panel_decision_and_receipts(self):
+        issued = 'synthetic issued opaque marker'
+        window = 'synthetic-window-opaque-marker'
+        label = 'synthetic-labeled-value'
+        service = LocalService(self.root, self.backend, self.backend.events)
+        with patch('core.api.service.secrets.token_urlsafe', return_value=window):
+            service.start()
+        self.addCleanup(service.close)
+        with patch.object(self.backend.identities, 'redaction_values', return_value=(issued,)):
+            message = f'{self.configured}, {issued}, {window}, password={label}'
+            await self.runtime.emit('fixture', {**self.params, 'raw_text': message},
+                                    self.runtime.authorize('fixture'))
+            await self.runtime.panel('fixture', {**self.panel, 'data': {'items': [
+                {'id': '1', 'label': message}]}}, self.runtime.authorize('fixture'))
+            action = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': message}}
+            action_result = self.call('post_actions', action, 'action')[1]
+            self.assertEqual(self.call('post_actions', action, 'action')[1], action_result)
+            decision = {'context': message, 'options': ['继续', '停止'], 'recommend': '停止', 'action': action,
+                        'action_approve_option': '继续'}
+            decision_result = self.call('post_decisions', decision, 'decision')[1]
+            self.assertEqual(self.call('post_decisions', decision, 'decision')[1], decision_result)
+
+        event, = self.store.list_events()['items']
+        stored = [self.backend.intake.files.read(event['raw_ref']), action_result, decision_result,
+                  self.store.get_action_invocation(action_result['id']),
+                  self.store.get_decision(decision_result['id']),
+                  self.store.stream_panel('fixture', 'list'), self.store.stream_events(),
+                  rows(self.store, 'SELECT key,response FROM idempotency')]
+        for index, value in enumerate(stored):
+            with self.subTest(surface=index):
+                serialized = json.dumps(value)
+                self.assertTrue(all(marker not in serialized for marker in (
+                    self.configured, issued, window, label)), 'synthetic marker was persisted or returned')
+                self.assertIn('[REDACTED]', serialized)
+
+    async def test_revoke_after_event_precheck_rejects_uncommitted_legacy_event(self):
+        save = self.backend.intake.files.save
+
+        def save_then_revoke(text):
+            result = save(text)
+            self.revoke('events.emit')
+            return result
+
+        with patch.object(self.backend.intake.files, 'save', side_effect=save_then_revoke):
+            with self.assertRaises(StoreError) as denied:
+                await self.runtime.emit('fixture', self.params, self.runtime.authorize('fixture'))
+        self.assertEqual(denied.exception.code, 'FORBIDDEN')
+        self.assertEqual(self.store.list_events()['items'], [])
+        self.assertEqual(self.store.stream_events()['items'], [])
+        self.assertEqual(rows(self.store, 'SELECT key FROM idempotency'), [])
+
+    async def test_revoke_after_panel_precheck_rejects_uncommitted_update(self):
+        original = self.runtime.action_gate._filter
+
+        def filter_then_revoke(value):
+            result = original(value)
+            self.revoke('panels.update')
+            return result
+
+        panel = {**self.panel, 'data': {'items': []}}
+        with patch.object(self.runtime.action_gate, '_filter', side_effect=filter_then_revoke):
+            with self.assertRaises(StoreError) as denied:
+                await self.runtime.panel('fixture', panel, self.runtime.authorize('fixture'))
+        self.assertEqual(denied.exception.code, 'FORBIDDEN')
+        self.assertIsNone(self.store.stream_panel('fixture', 'list'))
+        self.assertEqual(self.store.stream_events()['items'], [])

@@ -976,6 +976,26 @@ class Store:
                                       (event_id,)).fetchall()
             return [json.loads(row["response"]) for row in rows]
 
+    def reserved_global_runs(self, timezone, window_start, *, except_event=None):
+        """Count committed event starts in this bucket with no known run settlement yet."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT count(DISTINCT t.id) FROM event_links l "
+                "JOIN sessions s ON s.id=l.session_id AND s.origin='event' "
+                "JOIN session_turns t ON t.session_id=s.id "
+                "JOIN idempotency i ON i.path='/quota/start/' || l.event_id "
+                "JOIN json_each(i.response, '$.snapshot') b "
+                "WHERE i.principal='@anpai-quota' AND i.method='INTERNAL' AND i.key='start' "
+                "AND l.message_id IS NOT NULL AND (? IS NULL OR l.event_id<>?) "
+                "AND json_extract(b.value,'$.scope')='global' AND json_extract(b.value,'$.metric')='runs' "
+                "AND json_extract(b.value,'$.timezone')=? AND json_extract(b.value,'$.window_start')=? "
+                "AND NOT EXISTS (SELECT 1 FROM event_operations o, json_each(o.response, '$.charges') c "
+                "WHERE o.event_id=l.event_id AND o.kind='usage' AND o.operation_key=t.id "
+                "AND json_extract(c.value,'$.scope')='global' AND json_extract(c.value,'$.metric')='runs' "
+                "AND json_type(c.value,'$.amount')='integer')",
+                (except_event, except_event, timezone, window_start),
+            ).fetchone()[0]
+
     def list_limits(self):
         with self._lock:
             result = [dict(row) for row in self._conn.execute("SELECT * FROM limits ORDER BY scope,key,metric,window_start")]

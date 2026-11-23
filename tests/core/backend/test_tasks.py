@@ -236,6 +236,51 @@ class TaskTests(TaskFixture):
         self.error('FORBIDDEN', 'get_tasks', query={'bot': owner['id']}, headers=headers)
         self.error('NOT_FOUND', 'get_task_projection', id=visible['id'], headers=headers)
 
+    def test_r10_downgraded_reviewer_reads_only_related_tasks(self):
+        owner = self.bot('owner')
+        reviewer = self.bot('reviewer', kind='reviewer')
+        _, headers = self.session(reviewer)
+        worker, _ = self.session(self.bot('worker'))
+        owned, hidden = self.task(reviewer), self.task(owner)
+        run = self.store.create_run('unrelated-run', self.run_input(hidden, worker), status='running')
+        self.store.transition_run(run['id'], 'done')
+        review = self.review(hidden, headers)
+
+        def read(operation, *, id=None, query=None):
+            params = {} if id is None else {'id': id}
+            return self.backend.handle(operation, params, query or {}, None, headers,
+                                       session_callback=True)[1]
+
+        protected = [
+            ('get_tasks_id', hidden['id']),
+            ('get_runs_id', run['id']),
+            ('get_v1_tasks_id_runs', hidden['id']),
+            ('get_v1_tasks_id_reviews', hidden['id']),
+            ('get_run_scorecard', run['id']),
+        ]
+        self.assertEqual({item['id'] for item in read('get_tasks')['items']},
+                         {owned['id'], hidden['id']})
+        for operation, resource in protected:
+            self.assertTrue(read(operation, id=resource))
+        self.assertEqual(read('get_v1_tasks_id_reviews', id=hidden['id'])['items'], [review])
+
+        replacement = {key: value for key, value in reviewer.items() if key not in ('id', 'version')}
+        self.call('put_bots_id', {**replacement, 'trust': 'external'}, id=reviewer['id'],
+                  headers={'If-Match': '"1"'})
+
+        with self.subTest(operation='get_tasks'):
+            self.assertEqual([item['id'] for item in read('get_tasks')['items']], [owned['id']])
+        with self.subTest(operation='get_tasks with foreign bot'):
+            with self.assertRaises(APIError) as denied:
+                read('get_tasks', query={'bot': owner['id']})
+            self.assertEqual((denied.exception.status, denied.exception.code), (403, 'FORBIDDEN'))
+        for operation, resource in protected:
+            with self.subTest(operation=operation):
+                with self.assertRaises(APIError) as denied:
+                    read(operation, id=resource)
+                self.assertEqual((denied.exception.status, denied.exception.code), (403, 'FORBIDDEN'))
+        self.assertEqual(read('get_tasks_id', id=owned['id']), owned)
+
     def test_projection_reports_only_real_review_blocks(self):
         owner, reviewer = self.bot('owner'), self.bot('reviewer')
         _, headers = self.session(reviewer)

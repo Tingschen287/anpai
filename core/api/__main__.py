@@ -123,8 +123,10 @@ try:
                           if k in ('limits', 'timezone')})
     else:
         connectors = production_connectors(store, args.workspace, claude_command)
+        m3_config.update(triage=connectors['claude-code'].triage, triage_timeout=30)
     backend = Backend(store, service.data_dir, connectors, authority,
                       decision_ttl=args.decision_ttl or None, m3_config=m3_config)
+    backend.set_window_redaction_value(service.token)
     # Session tools reach this service through bin/anpai with these variables.
     backend.callback = {'ANPAI_BASE_URL': 'http://%s:%d' % service.address,
                         'ANPAI_PYTHON': sys.executable,
