@@ -1,4 +1,8 @@
 """Assign a triaged event and dispatch trusted follow-ups through external sessions."""
+from copy import copy
+import json
+import secrets
+
 from core.api import APIError
 from core.intake.intake import external_summary, match_route
 from core.store import StoreError
@@ -10,6 +14,51 @@ from .sessions import now
 
 
 TASK_END_REASONS = {'done': 'TASK_COMPLETED', 'dropped': 'TASK_DROPPED'}
+
+
+class _AssignmentLimited(Exception):
+    """An admission refusal whose quota evidence must outlive the request."""
+
+
+class _AssignmentQuota:
+    """Link the worker only after both assignment quota checks succeed."""
+    def __init__(self, quota, store):
+        self.quota, self.store = quota, store
+
+    def __getattr__(self, name):
+        return getattr(self.quota, name)
+
+    def assignment_admission(self, event_id, bot):
+        db = self.store._conn
+        db.execute('SAVEPOINT binding_assignment_quota')
+        self.mark_after = db.execute('SELECT coalesce(max(rowid), 0) FROM idempotency').fetchone()[0]
+        admission = self.quota.assignment_admission(event_id, bot)
+        if admission is None:
+            # The first check may have created a breaker or clock mark.
+            db.execute('RELEASE binding_assignment_quota')
+        return admission
+
+    def queued_snapshot(self, event, bot, admission):
+        snapshot = self.quota.queued_snapshot(event, bot, admission)
+        db = self.store._conn
+        if snapshot is None:
+            # Undo the unconsumed reservation, while retaining any clock marks
+            # observed during either check with their original timestamps.
+            marks = db.execute(
+                "SELECT key,response,created_at,expires_at FROM idempotency "
+                "WHERE rowid>? AND principal='@anpai-clock' AND method='INTERNAL' "
+                "AND path='/clock/invalid' ORDER BY rowid", (self.mark_after,)
+            ).fetchall()
+            db.execute('ROLLBACK TO binding_assignment_quota')
+            db.execute('RELEASE binding_assignment_quota')
+            for mark in marks:
+                self.store.execute_idempotent('@anpai-clock', 'INTERNAL', '/clock/invalid',
+                    mark['key'], {}, lambda mark=mark: (200, json.loads(mark['response'])),
+                    created_at=mark['created_at'], expires_at=mark['expires_at'])
+            return None
+        db.execute('RELEASE binding_assignment_quota')
+        self.store.link_event(event['id'], {'bot_id': bot}, link_key='thread-assignment')
+        return snapshot
 
 
 class ThreadBindings:
@@ -55,9 +104,15 @@ class ThreadBindings:
             raise StoreError('FORBIDDEN')
         worker_id = body['worker_bot_id']
         self.store.require_dispatch_executor(worker_id)
-        self.store.link_event(event_id, {'bot_id': worker_id}, link_key='thread-assignment')
-        work = self.runtime.work
+        # Isolate the assignment-specific link hook from concurrent deliveries.
+        # Quota checks emit no successful event, so the link remains the first
+        # published assignment event and is absent on a quota refusal.
+        work = copy(self.runtime.work)
+        work.runtime = copy(self.runtime)
+        work.runtime.quota = _AssignmentQuota(self.runtime.quota, self.store)
         turn, prompt = work.prepare(worker_id, external_summary(event), assigned=True)
+        if turn is None:
+            raise _AssignmentLimited(prompt)
         binding = self.ledger.grant(event, plugin_id, worker_id, principal, task, turn.session['id'], now())
         turn.binding_id = binding['id']
         return binding, turn, prompt
@@ -202,7 +257,7 @@ class ThreadBindings:
         workspace = self.runtime.backend.data_dir / turn.session['workdir']
         if self.runtime.work.restriction(bot, workspace):
             raise StoreError('FORBIDDEN')
-        if self.runtime.quota.queued_snapshot(event, bot_id, {'usage_buckets': turn.admission_snapshot}) is None:
+        if self.runtime.quota.queued_snapshot(event, bot_id, turn.delivery_admission) is None:
             raise StoreError('RATE_LIMITED')
 
     def deny_prepared_delivery(self, event_id, code):
@@ -221,7 +276,7 @@ class ThreadBindings:
         raw, text = self.check_followup_policy(binding, event, bot)
         if work.restriction(bot):
             raise StoreError('FORBIDDEN')
-        if self.runtime.quota.status()['tripped']:
+        if self.runtime.quota.global_tripped():
             raise StoreError('RATE_LIMITED')
         if work.busy(bot_id):
             raise StoreError('CONFLICT', 'WORKER_BUSY')
@@ -280,8 +335,11 @@ class ThreadBindings:
                     envelope = self.prepare_delivery(binding, self.store.get_event(event_id))
                     with atomic(self.store):
                         turn, prompt = self.runtime.work.prepare(bot_id, envelope, direct=True)
-                        self.ledger.link_turn(event_id, turn.session['id'], turn.message['mid'], turn.id)
-                        turn.binding_id, turn.direct_delivery = binding['id'], True
+                        if turn is not None:
+                            self.ledger.link_turn(event_id, turn.session['id'], turn.message['mid'], turn.id)
+                            turn.binding_id, turn.direct_delivery = binding['id'], True
+                    if turn is None:
+                        raise StoreError('RATE_LIMITED', prompt)
                 except Exception as exc:
                     self.block_delivery(event_id, exc)
                     continue
@@ -327,12 +385,17 @@ def assign(backend, params, query, body, headers):
     launch = []
 
     def commit():
-        binding, turn, prompt = bindings.assign(params['id'], body, principal)
+        try:
+            binding, turn, prompt = bindings.assign(params['id'], body, principal)
+        except _AssignmentLimited:
+            # Commit the rejection and its evidence under the same HTTP key.
+            return 429, {'error': {'code': 'RATE_LIMITED', 'message': 'RATE_LIMITED',
+                                   'request_id': secrets.token_hex(16)}}
         launch.append((turn, prompt))
         return 201, public_binding(binding)
 
     status, result, fresh = backend.once('post_event_assign', params, headers, body, commit)
-    if fresh:
+    if fresh and status == 201:
         backend.m3.work.launch(*launch[0])
     return status, result
 

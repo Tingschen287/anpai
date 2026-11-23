@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from core.store import StoreError
+from core.store._clock import FOREVER, WindowCheck, parsed, stamp
 
 KINDS = ('dispatch', 'handoff', 'notice', 'question', 'receipt')
 TRUST = ('external', 'colleague', 'owner')  # ascending: forwarding keeps or lowers it
@@ -47,7 +48,7 @@ class ChannelError(Exception):
 
 
 class _Refuse(Exception):
-    """Internal: the auto-wake cap is reached; the delivery transaction rolls back."""
+    """Internal: refuse before adding a message or a wake slot."""
 
 
 class _Missing(Exception):
@@ -95,10 +96,6 @@ def _now_utc(clock):
     return value.astimezone(timezone.utc)
 
 
-def _stamp(value):
-    return value.isoformat().replace('+00:00', 'Z')
-
-
 def pair_id(first, second):
     """One unordered pair per two bots, so A->B and B->A share the anti-loop allowance."""
     return '|'.join(sorted((first, second)))
@@ -121,10 +118,11 @@ class Channel:
     runs in one ledger transaction.
     """
 
-    def __init__(self, store, *, clock=None, wake_limit=None):
+    def __init__(self, store, *, clock=None, wake_limit=None, elapsed=None):
         self.store = store
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self.wake_limit = wake_limit or WakeLimit()
+        self.elapsed = elapsed
         self._lock = threading.RLock()
 
     # -- delivery ---------------------------------------------------------------
@@ -222,31 +220,38 @@ class Channel:
         def operation():
             ran.append(True)
             if auto_wake:
-                window = self._window()
-                used = self._wake_used(pair, window)
+                check = WindowCheck(self.store, _now_utc(self.clock), self.elapsed)
+                window, used = self._wake_window(pair, check)
+                if window is None:
+                    refusal.update(pair=pair, maximum=self.wake_limit.maximum)
+                    raise _Refuse()
                 if used >= self.wake_limit.maximum:
                     refusal.update(pair=pair, window_start=window, used=used,
                                    maximum=self.wake_limit.maximum)
                     raise _Refuse()
             stored = self.store.append_message(session['id'], envelope, turn_id=turn_id)
             if auto_wake:
-                self._record_wake(pair, window, used + 1, envelope)
+                self._record_wake(pair, window, used + 1, envelope, stamp(check.wall))
+                check.charged(('pair', pair, self.wake_limit.window_seconds))
             return 201, {'message': envelope, 'session_id': session['id'], 'seq': stored['seq']}
 
         request = {**envelope, 'session_id': session['id'], 'auto_wake': bool(auto_wake)}
         if turn_id is not None:
             request['turn_id'] = turn_id
         try:
-            with self._lock:
-                _, receipt = self.store.execute_idempotent(
-                    actor.bot_id, 'MESSAGE', _MESSAGE_PATH, envelope['mid'], request, operation)
-        except _Refuse:
-            decision = self._wake_decision(refusal, envelope)
-            raise ChannelError('RATE_LIMITED', 'auto-wake limit reached', reason='WAKE_LIMIT',
-                               decision_id=decision, mid=envelope['mid'], **refusal) from None
+            with self._lock, self.store._write():
+                try:
+                    _, receipt = self.store.execute_idempotent(
+                        actor.bot_id, 'MESSAGE', _MESSAGE_PATH, envelope['mid'], request, operation)
+                except _Refuse:
+                    if 'window_start' in refusal:
+                        refusal['decision_id'] = self._wake_decision(refusal, envelope)
+                else:
+                    return {**receipt, 'fresh': bool(ran)}
         except StoreError as error:
             raise ChannelError(error.code, str(error)) from None
-        return {**receipt, 'fresh': bool(ran)}
+        message = 'auto-wake limit reached' if 'window_start' in refusal else 'auto-wake window cannot be verified'
+        raise ChannelError('RATE_LIMITED', message, reason='WAKE_LIMIT', mid=envelope['mid'], **refusal)
 
     def _message(self, mid):
         if not isinstance(mid, str) or not mid:
@@ -319,10 +324,10 @@ class Channel:
                 'from': actor.bot_id, 'trust': trust, 'hop': hop}
 
     # -- anti-loop ledger -------------------------------------------------------
-    def _window(self):
+    def _window(self, at):
         seconds = self.wake_limit.window_seconds
-        start = int(_now_utc(self.clock).timestamp()) // seconds * seconds
-        return _stamp(datetime.fromtimestamp(start, timezone.utc))
+        start = at.timestamp() // seconds * seconds
+        return datetime.fromtimestamp(start, timezone.utc)
 
     def _internal(self, path, key, operation=None):
         """Internal rows in the store's idempotency table (same pattern as
@@ -332,22 +337,45 @@ class Channel:
             raise _Missing()
         try:
             return self.store.execute_idempotent(INTERNAL, 'INTERNAL', path, key, {},
-                                                 operation or absent)[1]
+                operation or absent, expires_at=FOREVER if path.startswith(_WAKE_PATH) else None)[1]
         except _Missing:
             return None
 
-    def _wake_used(self, pair, window):
-        used = 0
-        while used <= self.wake_limit.maximum:
-            if self._internal(_WAKE_PATH + pair, f'{window}|{used + 1}') is None:
-                return used
-            used += 1
-        return used
+    def _wake_window(self, pair, check):
+        path = _WAKE_PATH + pair
+        slots, unsafe = {}, False
+        latest = None
+        for row in self.store._conn.execute("""
+            SELECT i.key,i.response,m.mid,m."from",m."to" FROM idempotency i
+            LEFT JOIN messages m ON m.mid=json_extract(i.response,'$.mid')
+            WHERE i.principal=? AND i.method='INTERNAL' AND i.path=?
+        """, (INTERNAL, path)):
+            slot = json.loads(row['response'])
+            start = parsed(slot.get('window_start'))
+            number = slot.get('number')
+            fits = (start is not None and self._window(start) == start
+                    and slot.get('window_seconds', self.wake_limit.window_seconds) == self.wake_limit.window_seconds
+                    and type(number) is int and number > 0 and row['key'] == f"{stamp(start)}|{number}"
+                    and row['mid'] is not None and slot.get('pair') == pair
+                    and slot.get('from') == row['from'] and slot.get('to') == row['to']
+                    and pair_id(row['from'], row['to']) == pair)
+            if check.invalid([INTERNAL, path, row['key'], 'window'], slot.get('window_start'), fits):
+                unsafe = True
+                continue
+            when = parsed(slot.get('at'))
+            bad_time = check.invalid([INTERNAL, path, row['key'], 'at'], slot.get('at'),
+                                     when is not None and self._window(when) == start)
+            accepted_at = start if bad_time else when
+            latest = max(latest or accepted_at, accepted_at)
+            slots[start] = max(slots.get(start, 0), number)
+        reference = check.reference(('pair', pair, self.wake_limit.window_seconds))
+        selected = None if unsafe else check.select(self._window, max(slots, default=None), latest, reference)
+        return (stamp(selected), slots.get(selected, 0)) if selected is not None else (None, 0)
 
-    def _record_wake(self, pair, window, number, envelope):
+    def _record_wake(self, pair, window, number, envelope, at):
         record = {'pair': pair, 'window_start': window, 'number': number,
                   'mid': envelope['mid'], 'from': envelope['from'], 'to': envelope['to'],
-                  'at': _stamp(_now_utc(self.clock))}
+                  'at': at, 'window_seconds': self.wake_limit.window_seconds}
         self._internal(_WAKE_PATH + pair, f'{window}|{number}', lambda: (201, record))
 
     def _wake_decision(self, refusal, envelope):

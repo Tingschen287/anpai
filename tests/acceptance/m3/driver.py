@@ -46,6 +46,8 @@ def configure(root, point):
     (root / 'workspace/m3/brief.md').write_text('M3 acceptance fixture\n', encoding='utf-8')
     cfg.update(studio='m3', brief='m3/brief.md', real_enabled=False, claude=None,
                control_argv=[sys.executable, '-B', str(HERE / 'driver.py'), str(root / 'config.json')])
+    if point == '13':
+        cfg['point13_clock'] = '2026-11-12T23:59:59+00:00'
     if point == '14':
         clock = datetime.fromisoformat(os.getenv('ANPAI_M3_POINT14_CLOCK', '2026-11-11T12:00:00+00:00'))
         if clock.tzinfo is None or clock.utcoffset() is None:
@@ -79,8 +81,9 @@ class Driver(m1.Driver):
                     settings = json.loads((self.root / 'config.json').read_text())
                     if 'stream_max_events' in settings:
                         kwargs['env']['ANPAI_STREAM_MAX_EVENTS'] = str(settings['stream_max_events'])
-                    if settings.get('point') == '14':
-                        kwargs['env']['ANPAI_M3_POINT14_CLOCK'] = settings['point14_clock']
+                    clock = settings.get('point' + settings.get('point', '') + '_clock')
+                    if clock:
+                        kwargs['env']['ANPAI_M3_FIXTURE_CLOCK'] = clock
                         argv = [*argv[:2], str(HERE / 'clocked_service.py'), *argv[2:]]
                 return popen(argv, **kwargs)
             # M1 strips ambient ANPAI_* variables. Supply only these explicit

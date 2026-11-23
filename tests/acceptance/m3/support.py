@@ -61,8 +61,8 @@ class Case(m2.Case):
         self.m3('f2', action='triage', triage={'mode': 'fixed', 'result': result or
                 {'category': 'note', 'urgency': 'normal', 'summary': 'synthetic'}})
 
-    def bot(self, route='list'):
-        body = dict(name='m3', avatar='M3', type='supervisor', mode='resident',
+    def bot(self, route='list', *, bot_type='supervisor'):
+        body = dict(name='m3', avatar='M3', type=bot_type, mode='resident',
                     executors=[{'cli': 'fake', 'model': 'fixture', 'effort': 'low'}],
                     studio='m3', brief='m3/brief.md', trust='owner',
                     listen={'version': 1, 'rules': [{'match': {'source': 'S'}, 'route': route}]})
