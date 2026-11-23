@@ -21,7 +21,8 @@ _CLI = {
 _CALLBACK = frozenset({'PATH', 'ANPAI_BASE_URL', 'ANPAI_TOKEN_FILE', 'ANPAI_PYTHON',
                        'ANPAI_SESSION', 'ANPAI_SESSION_AUTH'})
 _CLAUDE_NON_DEFAULT_LOGIN = frozenset({
-    'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SKIP_AUTH_LOGIN',
+    'CLAUDE_CONFIG_DIR', 'ANTHROPIC_CONFIG_DIR', 'CI',
+    'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SKIP_AUTH_LOGIN',
     'CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
     'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
     'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
@@ -38,21 +39,23 @@ _CLAUDE_NON_DEFAULT_LOGIN = frozenset({
     'ANTHROPIC_BEDROCK_BASE_URL', 'ANTHROPIC_BEDROCK_MANTLE_BASE_URL',
     'ANTHROPIC_VERTEX_BASE_URL', 'ANTHROPIC_VERTEX_PROJECT_ID', 'AWS_BEARER_TOKEN_BEDROCK',
 })
-_CLAUDE_LOGIN_ERROR = 'Claude 仅支持默认登录：启动环境不得设置自定义配置目录、网关或环境认证变量'
+_CLAUDE_LOGIN_ERROR = '检测到 {}，Claude 连接器只支持默认登录'
 
 
 class ClaudeLoginError(ValueError):
     code = 'CLAUDE_NON_DEFAULT_LOGIN'
-    reason = _CLAUDE_LOGIN_ERROR
 
-    def __init__(self):
-        super().__init__(_CLAUDE_LOGIN_ERROR)
+    def __init__(self, name):
+        self.reason = _CLAUDE_LOGIN_ERROR.format(name)
+        super().__init__(self.reason)
 
 
 def child_environment(cli, callback=None):
     """Inherit only named runtime variables; callback values come from this turn."""
-    if cli == 'claude' and any(name in os.environ for name in _CLAUDE_NON_DEFAULT_LOGIN):
-        raise ClaudeLoginError()
+    if cli == 'claude':
+        name = next((name for name in sorted(_CLAUDE_NON_DEFAULT_LOGIN) if name in os.environ), None)
+        if name is not None:
+            raise ClaudeLoginError(name)
     env = {name: os.environ[name] for name in _RUNTIME | _LOCALE | _CLI[cli] if name in os.environ}
     if callback is not None:
         env.update({name: callback[name] for name in _CALLBACK if name in callback})

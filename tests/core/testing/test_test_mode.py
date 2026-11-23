@@ -52,7 +52,7 @@ class Service:
     def __init__(self, root, config=None, flag='1', data_dir=True, m3=None):
         self.root, self.data = Path(root), Path(root) / 'data'
         (self.root / 'ws/m1').mkdir(parents=True, exist_ok=True)
-        env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')}
+        env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_') and k != 'CI'}
         env |= {'PYTHONDONTWRITEBYTECODE': '1', 'HOME': str(self.root)}
         if flag is not None:
             env['ANPAI_TEST_MODE'] = flag

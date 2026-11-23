@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -44,7 +45,17 @@ class RuntimeTests(unittest.TestCase):
     def bundled_source(self):
         bundle = self.root / 'bundle'
         source = bundle / 'plugins' / 'dingtalk'
-        shutil.copytree(Path(__file__).resolve().parents[3] / 'plugins' / 'dingtalk', source)
+        source.mkdir(parents=True)
+        repository = Path(__file__).resolve().parents[3]
+        names = ('manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson')
+        release = (f'plugins/dingtalk/{name}' for name in names)
+        tracked = subprocess.run(['git', 'ls-files', '--', *release], cwd=repository, check=True,
+                                 capture_output=True, text=True).stdout.splitlines()
+        for relative in tracked:
+            path = repository / relative
+            if path.is_symlink() or not path.is_file():
+                raise ValueError('内置插件发布文件必须是非链接普通文件')
+            shutil.copy2(path, source / Path(relative).name, follow_symlinks=False)
         return bundle, source
 
     def start_with_bundle(self, bundle):
@@ -81,6 +92,24 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.start_with_bundle(bundle)
         self.assertFalse((self.root / 'plugins' / 'dingtalk').exists())
+
+    def test_source_start_rejects_symlinked_plugin_root(self):
+        target = self.root / 'plugin-root-target'
+        target.mkdir()
+        (self.root / 'plugins').symlink_to(target, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.backend.start()
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_source_start_rejects_symlinked_plugin_target(self):
+        plugins = self.root / 'plugins'
+        plugins.mkdir()
+        target = self.root / 'plugin-target'
+        target.mkdir()
+        (plugins / 'dingtalk').symlink_to(target, target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.backend.start()
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_source_start_fills_missing_files_and_preserves_preseeded_config(self):
         configured = self.root / 'plugins' / 'dingtalk'

@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 import uuid
 
 
@@ -58,6 +59,8 @@ def script(match, steps):
 
 class InboxTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ))
+        os.environ.pop('CI', None)
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='msi-', dir='/private/tmp'
                                                                          if sys.platform == 'darwin' else None)))
         (self.root / 'ws' / 'studio').mkdir(parents=True)
