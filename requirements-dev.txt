@@ -6,9 +6,7 @@
 #   ~/.local/bin/python3.12 -m venv .venv-dev
 #   .venv-dev/bin/python -m pip install -r requirements-dev.txt
 #
-# CI（.github/workflows/smoke.yml）用 Actions 的 Python 3.12 做同样两步：
-#   python -m venv .venv-dev
-#   .venv-dev/bin/python -m pip install -r requirements-dev.txt
+# 本机合并门槛 scripts/checks/local-ci.sh 会在临时工作树安装这些依赖。
 #
 # 然后：bash scripts/checks/smoke.sh
 
