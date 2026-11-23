@@ -32,6 +32,8 @@ def _copy_plugin_release(source, destination):
             raise ValueError('内置插件发布文件必须是非链接普通文件')
         if path.is_file():
             release.append(path)
+    if destination.is_symlink():
+        raise ValueError('内置插件目标必须是非链接目录')
     destination.mkdir(mode=0o700, parents=True, exist_ok=True)
     for path in release:
         target = destination / path.name
@@ -89,6 +91,8 @@ class M3Runtime:
         if self.started:
             return
         directory = Path(self.config.get('plugin_dir', self.backend.data_dir / 'plugins'))
+        if directory.is_symlink():
+            raise ValueError('插件根目录必须是非链接目录')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         bundled = Path(__file__).resolve().parents[2] / 'plugins'
         if 'plugin_dir' not in self.config and bundled.is_dir():

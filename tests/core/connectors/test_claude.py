@@ -170,9 +170,9 @@ class ClaudeTests(unittest.TestCase):
 
     def test_human_launch_rejects_non_default_claude_authentication(self):
         message = 'Claude 仅支持默认登录：启动环境不得设置自定义配置目录、网关或环境认证变量'
-        names = ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN',
-                 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS', 'CLAUDE_CODE_USE_BEDROCK',
-                 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
+        names = ('CLAUDE_CONFIG_DIR', 'ANTHROPIC_CONFIG_DIR', 'CI', 'ANTHROPIC_API_KEY',
+                 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_CUSTOM_HEADERS',
+                 'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY')
         for name in names:
             for value in ('synthetic-value', ''):
                 with self.subTest(name=name, empty=not value), \
@@ -192,7 +192,8 @@ class ClaudeTests(unittest.TestCase):
 
     def test_claude_authentication_environment_denylist_is_explicit(self):
         names = (
-            'CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SKIP_AUTH_LOGIN',
+            'CLAUDE_CONFIG_DIR', 'ANTHROPIC_CONFIG_DIR', 'CI',
+            'CLAUDE_CODE_OAUTH_TOKEN', 'CLAUDE_CODE_SKIP_AUTH_LOGIN',
             'CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST',
             'CLAUDE_CODE_USE_BEDROCK', 'CLAUDE_CODE_USE_VERTEX', 'CLAUDE_CODE_USE_FOUNDRY',
             'CLAUDE_CODE_USE_ANTHROPIC_AWS', 'CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD',
