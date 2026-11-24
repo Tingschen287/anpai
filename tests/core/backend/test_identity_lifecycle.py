@@ -147,6 +147,7 @@ class IdentityLifecycleTests(unittest.TestCase):
 import http.client, json, runpy, sys
 from pathlib import Path
 from urllib.parse import urlsplit
+from unittest.mock import patch
 from core.backend import Backend
 probe, data_dir = sys.argv[1:]
 real_start = Backend.start
@@ -167,8 +168,11 @@ def start(backend):
                                        'bearer': bearer, 'session': token}))
     return real_start(backend)
 Backend.start = start
-sys.argv = ['core.api', '--data-dir', data_dir, '--workspace', data_dir, '--port', '0']
-runpy.run_module('core.api', run_name='__main__')
+sys.argv = ['core.api', '--data-dir', data_dir, '--workspace', data_dir, '--port', '0',
+            '--runtime-dir', str(Path(data_dir, 'run')),
+            '--claude-command', str(Path(data_dir, 'no-claude'))]
+with patch('core.connectors.wiring._search_directories', return_value=()):
+    runpy.run_module('core.api', run_name='__main__')
 '''
         env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(self.root),
                'TMPDIR': '/private/tmp', 'PYTHONDONTWRITEBYTECODE': '1'}

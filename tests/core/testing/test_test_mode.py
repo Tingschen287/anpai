@@ -61,6 +61,11 @@ class Service:
             entry = ['-c', 'import runpy, sys; from core.connectors import claude; '
                      'executable = sys.argv.pop(1); claude.claude_executable = lambda: executable; '
                      'runpy.run_module("core.api", run_name="__main__")', str(classifier)]
+        elif config is None and flag is None:
+            # Exercise production registration with all model CLIs unavailable.
+            entry = ['-c', 'import runpy\nfrom unittest.mock import patch\n'
+                     'with patch("core.connectors.wiring._search_directories", return_value=()):\n'
+                     '    runpy.run_module("core.api", run_name="__main__")']
         argv = [sys.executable, *entry, *(['--data-dir', str(self.data)] if data_dir else []), '--port', '0',
                 '--workspace', str(self.root / 'ws'), '--claude-command', str(self.root / 'no-claude')]
         if config is not None:
@@ -323,6 +328,7 @@ class GateTests(Base):
         strict(listing, schema)
         claude = next(item for item in listing['items'] if item['id'] == 'claude-code')
         self.assertEqual(claude['unavailable_reason'], 'claude CLI executable not found or not executable')
+        self.assertTrue(all(item['unavailable_reason'] for item in listing['items']))
         self.assertFalse(self.service.state.exists())
 
 
