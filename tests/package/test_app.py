@@ -11,6 +11,8 @@ import time
 import unittest
 import uuid
 
+from core.testing.m4_graph_ready import PARENT, write_project
+
 APP = os.environ.get('ANPAI_PACKAGE_TEST_APP')
 
 
@@ -134,6 +136,70 @@ with ledger(data) as store:
 """
         subprocess.run([str(self.python), '-I', '-B', '-c', script, str(self.data)],
                        cwd=self.resources, env=self.env, check=True)
+
+    def test_bundle_graph_emits_ready_node_from_packaged_controller(self):
+        for file in ('plugins/graph/manifest.json', 'plugins/graph/plugin.py',
+                     'project-control/projectctl.py', 'project-control/vendor/yaml/__init__.py',
+                     'project-control/schemas/work-graph.schema.json'):
+            self.assertTrue((self.resources / file).is_file(), file)
+        project_id = 'package-graph'
+        project = self.data / project_id
+        write_project(project, project_id)
+        config = self.data / 'plugins/graph/projects.json'
+        config.parent.mkdir(parents=True)
+        config.write_text(json.dumps({project_id: project_id}), encoding='utf-8')
+        script = """
+import json
+from pathlib import Path
+import runpy
+import sys
+import time
+
+sys.path.insert(0, str(Path.cwd()))
+from core.backend import Backend, ledger
+
+project, node = sys.argv[1:]
+controller = Path.cwd() / 'project-control/projectctl.py'
+sys.path.insert(0, str(controller.parent / 'vendor'))
+try:
+    main = runpy.run_path(str(controller))['main']
+    sys.argv = [str(controller), '--project', project, 'init', '--actor', 'package-fixture']
+    assert main() == 0
+finally:
+    sys.path.pop(0)
+
+data = Path(project).parent
+with ledger(data) as store:
+    store.register_principal('local', 'human', 'mac_signed')
+    store.register_owner('local')
+    backend = Backend(store, data)
+    try:
+        backend.m3.start()
+        assert backend.m3.graph_builtin is backend.m3.host.connections['graph']
+        _, graph = backend.handle('get_v1_plugins_id', {'id': 'graph'}, {}, None, {})
+        backend.handle('patch_v1_plugins_id', {'id': 'graph'}, {},
+                       {'enabled': True, 'grants': ['events.emit']},
+                       {'If-Match': f'"{graph["revision"]}"', 'Idempotency-Key': 'bundle-enable-graph'})
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            _, listing = backend.handle('get_events', {}, {}, None, {})
+            events = [row for row in listing['items'] if row['source'] == 'graph']
+            if events:
+                break
+            time.sleep(.05)
+        else:
+            status = data / 'plugins/graph/scan-status.json'
+            raise AssertionError(status.read_text() if status.exists() else 'Graph did not scan')
+        [event] = events
+        assert event['dedupe_key'] == f'node.ready:{Path(project).name}:{node}', event
+        assert json.loads(backend.intake.event_text(event)) == {
+            'kind': 'node.ready', 'graph_ref': {'project': Path(project).name, 'node': node},
+        }
+    finally:
+        backend.close()
+"""
+        subprocess.run([str(self.python), '-I', '-B', '-S', '-c', script, str(project), PARENT],
+                       cwd=self.resources, env=self.env, check=True, timeout=25)
 
     def test_service_status_and_data_survive_restart(self):
         # Hostile inherited signer settings must not override the signed app's identity.
