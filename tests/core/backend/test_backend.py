@@ -2,6 +2,8 @@
 import hashlib
 import http.client
 import json
+import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -756,16 +758,47 @@ class BackendTests(unittest.TestCase):
 
     def test_python_m_core_api_serves_the_ledger(self):  # 02, 06 over real HTTP
         data = self.dir / 'service'
+        inherited = self.dir / 'inherited'
+        inherited_bin = self.dir / 'inherited-bin'
+        inherited_bin.mkdir()
+        bypassed = self.dir / 'cli-bypassed'
+        for name in ('claude', 'codex', 'grok', 'kimi'):
+            candidate = inherited_bin / name
+            candidate.write_text(f'#!/bin/sh\n: > {shlex.quote(str(bypassed))}\necho fixture 1.0\n')
+            candidate.chmod(0o700)
+        env = {'LC_ALL': 'C', 'TMPDIR': str(self.dir), 'ANPAI_RUNTIME_DIR': str(inherited),
+               'PATH': str(inherited_bin) + os.pathsep + os.defpath}
+        runtime = self.dir / 'run'
+        fixtures = self.dir / 'fixtures'
+        fixtures.mkdir()
+        probed = self.dir / 'cli-fixtures-probed'
+        for name in ('codex', 'grok', 'kimi'):
+            fixture = fixtures / name
+            fixture.write_text(
+                f'#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = --version ] || exit 99\n'
+                f'echo {name} >> {shlex.quote(str(probed))}\necho fixture 1.0\n')
+            fixture.chmod(0o700)
         executable = self.dir / 'claude'
         executable.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
         executable.chmod(0o700)
         (self.dir / 'm1').mkdir()
         (self.dir / BOT['brief']).write_text('Synthetic job brief', encoding='utf-8')
 
+        entry = """
+import runpy
+import sys
+from unittest.mock import patch
+
+fixtures = sys.argv.pop(1)
+with patch('core.connectors.wiring._search_directories', return_value=(fixtures,)):
+    runpy.run_module('core.api', run_name='__main__', alter_sys=True)
+"""
+
         def launch():
-            proc = subprocess.Popen([sys.executable, '-m', 'core.api', '--data-dir', str(data), '--port', '0',
+            proc = subprocess.Popen([sys.executable, '-B', '-c', entry, str(fixtures),
+                                     '--data-dir', str(data), '--runtime-dir', str(runtime), '--port', '0',
                                      '--workspace', str(self.dir), '--claude-command', str(executable)],
-                                    cwd=ROOT, stdout=subprocess.PIPE, text=True)
+                                    cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
             self.addCleanup(proc.stdout.close)
             self.addCleanup(lambda: proc.poll() is None and (proc.kill(), proc.wait()))
             return proc, json.loads(proc.stdout.readline())
@@ -782,6 +815,12 @@ class BackendTests(unittest.TestCase):
                 conn.close()
         proc, address = launch()
         self.assertEqual(request('GET', '/v1/status')[1]['service'], 'anpai')
+        with self.subTest(boundary='CLI'):
+            self.assertFalse(bypassed.exists())
+            self.assertCountEqual(probed.read_text().splitlines(), ('codex', 'grok', 'kimi'))
+        with self.subTest(boundary='runtime'):
+            self.assertFalse(inherited.exists())
+            self.assertTrue((runtime / 'human-proof.sock').exists())
         lead = request('GET', '/v1/bots')[1]['items'][0]
         refusal, reason = request('POST', '/v1/sessions', {'bot_id': lead['id'], 'workdir': 'm1'})
         self.assertEqual((refusal, reason['error']['code']), (403, 'FORBIDDEN'))

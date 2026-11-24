@@ -1,5 +1,8 @@
 """M3 acceptance regressions using an isolated ledger and synthetic callbacks."""
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +14,36 @@ from core.api.service import LocalService
 from core.backend import Backend, ledger, seed
 from core.backend.events import rows
 from core.store import StoreError
+
+ROOT = Path(__file__).resolve().parents[3]
+BASE = '53f47d36c0e63320c2fcad515a89756f3cf811b7'
+LEGACY_WRITER = """
+import json
+import sys
+from pathlib import Path
+from unittest.mock import patch
+
+from core.api.service import LocalService
+from core.backend import Backend, ledger
+
+root = Path(sys.argv[1])
+window, session, action = json.load(sys.stdin)
+with ledger(root) as store:
+    store.register_principal('local', 'human', 'mac_signed')
+    backend = Backend(store, root)
+    backend.action_gate.set_outcome(('core', None, 'notify'), 'decision')
+    with patch('core.identity.sessions.secrets.token_urlsafe', return_value=session):
+        backend.identities.issue('synthetic-session', 'synthetic-bot', 'owner')
+    with patch('core.api.service.secrets.token_urlsafe', return_value=window):
+        service = LocalService(root, backend, backend.events).start()
+    try:
+        status, saved = backend.handle('post_actions', {}, {}, action, {'Idempotency-Key': 'legacy'})
+        assert status == 201 and saved['decision_id'] and saved['arguments'] == action['arguments']
+        print(json.dumps({'id': saved['id'], 'decision_id': saved['decision_id']}))
+    finally:
+        service.close()
+        backend.close()
+"""
 
 
 class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
@@ -157,6 +190,58 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
                             result, = result['items']
                         self.assertEqual(result, {**saved, 'arguments': {'text': 'prefix [REDACTED]'}})
             finally:
+                reader.close()
+
+    async def test_base_approval_ledger_reopens_without_issued_values(self):
+        window = 'fixture-window-' + 'W' * 27 + 'A'
+        session = 'fixture-session-' + 'S' * 26 + 'A'
+        action = {'target': {'kind': 'core'}, 'action': 'notify',
+                  'arguments': {'text': f'prefix ({window}) and ({session}) suffix'}}
+        root = self.root / 'legacy'
+        base_tree = self.root / 'base'
+        base_tree.mkdir()
+        archive = subprocess.check_output(['git', 'archive', BASE, 'contracts', 'core'], cwd=ROOT)
+        subprocess.run(['tar', '-xf', '-', '-C', str(base_tree)], input=archive, check=True)
+        recorded = subprocess.check_output(
+            [sys.executable, '-B', '-c', LEGACY_WRITER, str(root)], cwd=base_tree,
+            env={'PATH': os.defpath, 'LC_ALL': 'C'}, text=True,
+            input=json.dumps([window, session, action]))
+        saved = json.loads(recorded)
+
+        with ledger(root) as store:
+            reader = Backend(store, root)
+            with patch('core.api.service.secrets.token_urlsafe', return_value='fixture-new-window'):
+                service = LocalService(root, reader, reader.events).start()
+            try:
+                def request(op, *, params=None, body=None, headers=None):
+                    return reader.handle(op, params or {}, {}, body, headers or {})[1]
+
+                snapshot = reader.events.snapshot()
+                increment, = reader.events.page(0, 50, snapshot['epoch'])['items']
+                self.assertEqual(increment['type'], 'decision.created')
+                receipts = {
+                    'receipt': request('post_actions', body=action, headers={'Idempotency-Key': 'legacy'}),
+                    'detail': request('get_action_invocation', params={'id': saved['id']}),
+                    'history': request('get_action_invocations')['items'][0],
+                }
+                decisions = {
+                    'decision list': request('get_decisions')['items'][0],
+                    'snapshot': snapshot['objects']['decisions'][0],
+                    'increment': increment['data'],
+                }
+                expected = {'text': 'prefix ([REDACTED]) and ([REDACTED]) suffix'}
+                for surface, value in receipts.items():
+                    with self.subTest(surface=surface):
+                        self.assertEqual(value['id'], saved['id'])
+                        self.assertEqual(value['decision_id'], saved['decision_id'])
+                        self.assertTrue(value['arguments'] == expected, 'legacy action disclosed an issued value')
+                for surface, value in decisions.items():
+                    with self.subTest(surface=surface):
+                        self.assertEqual(value['id'], saved['decision_id'])
+                        self.assertTrue(value['action']['arguments'] == expected,
+                                        'legacy decision disclosed an issued value')
+            finally:
+                service.close()
                 reader.close()
 
     async def test_revoke_after_event_precheck_rejects_uncommitted_legacy_event(self):

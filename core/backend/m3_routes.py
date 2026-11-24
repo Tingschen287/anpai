@@ -6,7 +6,7 @@ from core.gate import gate_for
 
 from .decisions import create_decision
 from .events import rows
-from .redact import redact
+from .redact import action_history as safe_action_history
 from .registry import caller, if_match, page_args, validate
 from .sessions import content_ref
 from .tasks import header
@@ -174,15 +174,6 @@ def _action_view(backend, value):
     return result
 
 
-def _filter_action_response(backend, value):
-    secrets = backend.redaction_values()
-    target = dict(value['target'])
-    if 'plugin_id' in target:
-        target['plugin_id'] = redact(target['plugin_id'], secrets=secrets)
-    return {**value, 'target': target, 'action': redact(value['action'], secrets=secrets),
-            'arguments': redact(value['arguments'], secrets=secrets)}
-
-
 def _descriptor(backend, request, path):
     target = request['target']
     if path is not None and (target != {'kind': 'plugin', 'plugin_id': path[0]}
@@ -225,21 +216,22 @@ def action(backend, params, query, body, headers):
 
     op = 'post_plugins_id_actions_action' if path is not None else 'post_actions'
     status, result, _ = backend.once(op, params, headers, body, record)
-    return status, _filter_action_response(backend, result)
+    return status, safe_action_history(result, backend.redaction_values())
 
 
 def action_read(backend, params, query, body, headers):
     caller(headers)
     result = _action_view(backend, backend.store.get_action_invocation(params['id']))
-    return 200, _filter_action_response(backend, result)
+    return 200, safe_action_history(result, backend.redaction_values())
 
 
 def action_history(backend, params, query, body, headers):
     caller(headers)
     after, limit = page_args(query)
     page = backend.store.list_action_invocations(after=after, limit=limit, event_id=query.get('event_id'))
-    page['items'] = [_filter_action_response(backend, _action_view(
-                         backend, backend.store.get_action_invocation(item['id'])))
+    secrets = backend.redaction_values()
+    page['items'] = [safe_action_history(_action_view(
+                         backend, backend.store.get_action_invocation(item['id'])), secrets)
                      for item in page['items']]
     return 200, page
 

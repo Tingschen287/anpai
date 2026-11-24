@@ -111,7 +111,7 @@ class Backend:
             loaders.update(getattr(module, 'SNAPSHOT', {}))
             if hasattr(module, 'startup'):
                 self._startup.append(module.startup)
-        self.events = StoreEvents(store, loaders)
+        self.events = StoreEvents(store, loaders, self.redaction_values)
 
     def _prune_identities(self):
         """Discard ended identities after their existing idempotency windows, or orphans.

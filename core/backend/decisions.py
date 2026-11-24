@@ -13,7 +13,7 @@ from core.identity import ProofError
 from core.store import StoreError
 
 from .events import atomic, rows
-from .redact import redact
+from .redact import decision_history, redact
 from .registry import STATUS
 from .tasks import active, require_owner_trust
 
@@ -118,6 +118,13 @@ def _input(body):
             raise _error('INVALID_REQUEST')
 
 
+def _redaction_values(ctx):
+    provide = getattr(ctx, 'redaction_values', None)
+    if provide is None:
+        provide = getattr(getattr(ctx, 'identities', None), 'redaction_values', tuple)
+    return provide()
+
+
 def create_decision(ctx, context, options, recommend, *, action=None, action_approve_option=None,
                     caller=None):
     origin = {'principal': ctx.local_principal, 'session_id': None, 'bot_id': None}
@@ -145,9 +152,8 @@ def post_decisions(ctx, path_params, query, body, headers):
     created = []
 
     def create():
-        secrets_for_redaction = getattr(ctx, 'redaction_values', ctx.identities.redaction_values)
         try:
-            safe = redact(body, secrets=secrets_for_redaction(), preserve_keys=True)
+            safe = redact(body, secrets=_redaction_values(ctx), preserve_keys=True)
         except ValueError:
             raise _error('INVALID_REQUEST') from None
         protected = ('options', 'recommend', 'action_approve_option')
@@ -169,7 +175,7 @@ def post_decisions(ctx, path_params, query, body, headers):
     probe = getattr(ctx, 'probe', None)
     if created and probe is not None:  # test mode only (core.testing)
         probe.reached('decision_saved')
-    return result
+    return result[0], decision_history(result[1], _redaction_values(ctx))
 
 
 def _param(query, name, default):
@@ -207,7 +213,8 @@ def get_decisions(ctx, path_params, query, body, headers):
         selected.append((index, item))
         if len(selected) > limit:
             break
-    return 200, {'items': [item for _, item in selected[:limit]],
+    secrets = _redaction_values(ctx)
+    return 200, {'items': [decision_history(item, secrets) for _, item in selected[:limit]],
                  'next_after': selected[limit - 1][0] if len(selected) > limit else None}
 
 
@@ -260,7 +267,7 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
     result = ctx.store.execute_idempotent(caller['principal'], 'POST', '/v1/decisions/' + decision_id + '/answer', key, body, answer)
     if getattr(ctx, 'inbox', None):
         ctx.inbox.ready.set()
-    return result
+    return result[0], decision_history(result[1], _redaction_values(ctx))
 
 
 @_handler

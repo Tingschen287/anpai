@@ -138,6 +138,14 @@ class StatusProbeTests(unittest.TestCase):
         self.assertIn("--filter ", smoke)
 
     def test_smoke_keeps_inherited_live_checks_and_native_clis_disabled(self):
+        self.check_smoke()
+
+    def test_smoke_rejects_cli_bypass_in_every_test_phase(self):
+        for phase in ("contract", "unit", "status", "swift"):
+            with self.subTest(phase=phase):
+                self.check_smoke(bypass=phase)
+
+    def check_smoke(self, *, bypass=None):
         with tempfile.TemporaryDirectory(prefix="anpai-smoke-test-") as tmp:
             scratch = Path(tmp)
             checks = scratch / "scripts" / "checks"
@@ -157,32 +165,45 @@ class StatusProbeTests(unittest.TestCase):
             for cli in ("claude", "codex", "grok", "kimi"):
                 executable(bin_dir / cli, f"#!/bin/sh\nprintf '%s\\n' {cli} >> {shlex.quote(str(invoked))}\n"
                            "echo 'fixture 1.0'\n")
-            executable(bin_dir / "swift", "#!/bin/sh\nexit 73\n")
+            swift = ("#!/bin/sh\nif [ \"$1\" = test ]; then codex --version; else exit 0; fi\nexit 73\n"
+                     if bypass == "swift" else "#!/bin/sh\nexit 73\n")
+            executable(bin_dir / "swift", swift)
             python = scratch / ".venv-dev" / "bin" / "python"
             python.parent.mkdir(parents=True)
             inherited = scratch / "inherited-flags"
             flags = ("ANPAI_REAL_CLAUDE", "ANPAI_REAL_CODEX", "ANPAI_REAL_KIMI", "ANPAI_REAL_GROK",
-                     "ANPAI_REAL_FUTURE", "ANPAI_M1_REAL_CLAUDE", "ANPAI_M2_REAL_ACP", "ANPAI_PACKAGE_TEST_APP")
+                     "ANPAI_REAL_FUTURE", "ANPAI_M1_REAL_CLAUDE", "ANPAI_M2_REAL_ACP",
+                     "ANPAI_PACKAGE_TEST_APP", "ANPAI_RUNTIME_DIR")
             executable(python, f"#!{sys.executable}\n" + textwrap.dedent(f"""\
-                import os, sys
+                import os, subprocess, sys
                 from pathlib import Path
                 args = sys.argv[1:]
                 if args[:2] == ['-m', 'unittest']:
+                    phase = 'unit' if args[2] == 'discover' else 'contract'
+                    if phase == {bypass!r}:
+                        subprocess.run(['codex', '--version'])
                     Path({str(inherited)!r}).write_text(','.join(key for key in {flags!r} if key in os.environ))
                     print('Ran 1 test')
                 elif Path(args[0]).name == 'test_groups.py':
                     print('tests')
                 elif Path(args[0]).name == 'status_probe.py':
+                    if {bypass!r} == 'status':
+                        subprocess.run(['codex', '--version'])
                     os.execv(sys.executable, [sys.executable, {str(PROBE)!r}, '--root', {str(ROOT)!r}])
                 """))
             result = subprocess.run(
                 ["bash", str(checks / "smoke.sh")],
                 env={**os.environ, **dict.fromkeys(flags, "1"), "HOME": tmp, "TMPDIR": "/tmp",
+                     "ANPAI_RUNTIME_DIR": str(scratch / "inherited-run"),
                      "ANPAI_LIANG_PATH": tmp, "PATH": f"{bin_dir}{os.pathsep}{os.defpath}"},
                 capture_output=True, text=True, timeout=20,
             )
-            self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
-            self.assertIn("GET /v1/status 200", result.stdout)
+            if bypass:
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("smoke: CLI bypass: codex", result.stderr)
+            else:
+                self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+                self.assertIn("GET /v1/status 200", result.stdout)
             with self.subTest(boundary="inherited flags"):
                 self.assertEqual(inherited.read_text(), "")
             with self.subTest(boundary="native probes"):

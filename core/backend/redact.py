@@ -31,6 +31,10 @@ _PEM_OPEN = re.compile(r'-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY-----[\s\S]*\Z')
 _PEM_BEGIN = re.compile(r'-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY-----')
 _PEM_END = re.compile(r'-----END ((?:[A-Z0-9]+ )*)PRIVATE KEY-----')
 _BARE = (_SK, _GHP, _GITHUB_PAT, _SLACK, _AWS, _JWT)
+# Window and session values are unpadded base64url encodings of 32 bytes.
+# A historical value can begin inside a longer URL-safe string. Consume the
+# rest of that run too so a partial credential cannot survive.
+_ISSUED = re.compile(r'[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048][A-Za-z0-9_-]*')
 
 
 def _mask_labeled(match):
@@ -44,39 +48,42 @@ def _mask_json_field(match):
     return match[0]
 
 
-def _mask_json_string(match, secrets):
+def _mask_json_string(match, secrets, historical):
     if '\\' not in match[0]:
         return match[0]
     decoded = masked = json.loads(match[0])
     for secret in secrets:
         masked = masked.replace(secret, _MASK)
+    if historical:
+        masked = _ISSUED.sub(_MASK, masked)
     return json.dumps(masked) if masked != decoded else match[0]
 
 
-def redact(text, *, secrets=(), exact_only=False, preserve_keys=False):
+def redact(text, *, secrets=(), exact_only=False, preserve_keys=False, historical=False):
     """Mask complete credentials in text and in JSON-compatible tool output."""
     if isinstance(text, dict):
         result = {}
         for key, value in text.items():
             if preserve_keys and not isinstance(key, str):
                 raise ValueError('unsafe object key')
-            safe_key = redact(key, secrets=secrets, exact_only=exact_only)
+            safe_key = redact(key, secrets=secrets, exact_only=exact_only, historical=historical)
             if preserve_keys and safe_key != key:
                 raise ValueError('unsafe object key')
             result[safe_key] = (_MASK if not exact_only and _SECRET_FIELD.fullmatch(key)
                                 else redact(value, secrets=secrets, exact_only=exact_only,
-                                            preserve_keys=preserve_keys))
+                                            preserve_keys=preserve_keys, historical=historical))
         return result
     if isinstance(text, (list, tuple)):
-        return [redact(item, secrets=secrets, exact_only=exact_only, preserve_keys=preserve_keys)
+        return [redact(item, secrets=secrets, exact_only=exact_only, preserve_keys=preserve_keys,
+                       historical=historical)
                 for item in text]
     if not isinstance(text, str):
         return text
     if not exact_only:
         text = _JSON_FIELD.sub(_mask_json_field, text)
-    if secrets and '\\' in text:
+    if (secrets or historical) and '\\' in text:
         configured = sorted(filter(None, secrets), key=len, reverse=True)
-        text = _JSON_QUOTED.sub(lambda match: _mask_json_string(match, configured), text)
+        text = _JSON_QUOTED.sub(lambda match: _mask_json_string(match, configured, historical), text)
     spellings = (value for secret in secrets if secret for value in (
         secret, json.dumps(secret)[1:-1], json.dumps(secret, ensure_ascii=False)[1:-1]))
     for value in sorted(dict.fromkeys(spellings), key=len, reverse=True):
@@ -88,7 +95,25 @@ def redact(text, *, secrets=(), exact_only=False, preserve_keys=False):
     text = SECRET.sub(_mask_labeled, text)
     for pattern in _BARE:
         text = pattern.sub('[REDACTED]', text)
-    return text
+    return _ISSUED.sub(_MASK, text) if historical else text
+
+
+def action_history(value, secrets):
+    """Publish action fields without relying on the current window's bearer."""
+    target = dict(value['target'])
+    if 'plugin_id' in target:
+        target['plugin_id'] = redact(target['plugin_id'], secrets=secrets, historical=True)
+    return {**value, 'target': target,
+            'action': redact(value['action'], secrets=secrets, historical=True),
+            'arguments': redact(value['arguments'], secrets=secrets, historical=True)}
+
+
+def decision_history(value, secrets):
+    """Action-backed decisions and their increments carry a copy of the action."""
+    if value.get('action') is None:
+        return value
+    return {**value, 'context': redact(value['context'], secrets=secrets, historical=True),
+            'action': action_history(value['action'], secrets)}
 
 
 def _matching_end(text, begin):
