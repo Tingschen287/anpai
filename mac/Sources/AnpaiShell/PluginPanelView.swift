@@ -1,0 +1,100 @@
+import SwiftUI
+
+/// Preserve every node and its order even when a plugin sends an orphan,
+/// duplicate ID or a cycle. A node is displayed at most once.
+struct PanelTreeRow: Equatable {
+    let index: Int
+    let depth: Int
+
+    static func flatten(_ nodes: [PluginPanel.TreeNode]) -> [PanelTreeRow] {
+        let ids = Set(nodes.map(\.id))
+        var children: [String: [Int]] = [:]
+        for (index, node) in nodes.enumerated() {
+            if let parent = node.parentID { children[parent, default: []].append(index) }
+        }
+        let roots = nodes.indices.filter { nodes[$0].parentID.map { !ids.contains($0) } ?? true }
+        var visited: Set<Int> = [], expanded: Set<String> = [], result: [PanelTreeRow] = []
+        for root in roots + Array(nodes.indices) where !visited.contains(root) {
+            var stack: [(Int, Int)] = [(root, 0)]
+            while let (index, depth) = stack.popLast() {
+                guard visited.insert(index).inserted else { continue }
+                result.append(PanelTreeRow(index: index, depth: depth))
+                if expanded.insert(nodes[index].id).inserted {
+                    for child in (children[nodes[index].id] ?? []).reversed() where !visited.contains(child) {
+                        stack.append((child, depth + 1))
+                    }
+                }
+            }
+        }
+        return result
+    }
+}
+
+struct PluginPanelView: View {
+    let panel: PluginPanel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            Text(verbatim: panel.title).font(.system(size: 13, weight: .semibold))
+            content.font(.system(size: 12))
+            if panel.isTruncated {
+                Text(verbatim: "内容已截断").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private var content: some View {
+        switch panel.content {
+        case .list(let items):
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                ForEach(Array(items.enumerated()), id: \.offset) { _, item in
+                    Text(verbatim: item.label)
+                }
+            }
+        case .tree(let nodes):
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                ForEach(PanelTreeRow.flatten(nodes), id: \.index) { row in
+                    Text(verbatim: nodes[row.index].label)
+                        .padding(.leading, CGFloat(min(row.depth, 20)) * 12)
+                }
+            }
+        case .table(let columns, let rows):
+            ScrollView(.horizontal) {
+                Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.xxs) {
+                    GridRow {
+                        ForEach(Array(columns.enumerated()), id: \.offset) { _, value in
+                            Text(verbatim: value).fontWeight(.semibold)
+                        }
+                    }
+                    ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                        GridRow {
+                            ForEach(Array(row.enumerated()), id: \.offset) { _, value in
+                                Text(verbatim: value)
+                            }
+                        }
+                    }
+                }
+            }
+        case .kv(let entries):
+            Grid(alignment: .leading, horizontalSpacing: Space.m, verticalSpacing: Space.xxs) {
+                ForEach(Array(entries.enumerated()), id: \.offset) { _, entry in
+                    GridRow {
+                        Text(verbatim: entry.key).fontWeight(.medium)
+                        Text(verbatim: entry.value)
+                    }
+                }
+            }
+        case .markdown(let text):
+            // Treat Markdown and embedded HTML/resources as inert, selectable text.
+            Text(verbatim: text).textSelection(.enabled)
+        case .buttons(let buttons):
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                ForEach(Array(buttons.enumerated()), id: \.offset) { _, button in
+                    // Action-gate binding is provided by the subsequent M4 action task.
+                    Button(action: {}) { Text(verbatim: button.title) }.disabled(true)
+                }
+            }
+        }
+    }
+}
