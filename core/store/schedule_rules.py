@@ -73,6 +73,9 @@ class Cron:
 
     def latest(self, after, through, zone):
         """Return the last nominal instant in (after, through], or None."""
+        # Comparing wall times with the same tzinfo ignores fold. Search and
+        # compare on the UTC timeline even when the clock supplies local times.
+        after, through = after.astimezone(UTC), through.astimezone(UTC)
         if through <= after:
             return None
         # Any UTC offset is strictly less than a day. Include the neighboring
@@ -132,6 +135,7 @@ class Plan:
         return cls(plan_id, kind, Cron.parse(schedule), parsed_zone)
 
     def latest(self, after, through):
+        """Select once after the confirmed watermark, including after a clock jump."""
         return self.cron.latest(after, through, self.timezone)
 
     def event(self, nominal):
