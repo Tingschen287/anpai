@@ -337,7 +337,7 @@ struct M4SidebarPanelTests {
     }
 
     @Test func longTextUsesOnePanelBudget() throws {
-        let long = String(repeating: "x", count: 500_000)
+        let long = String(repeating: "x", count: 32_000)
         let panel = try decodedPanel("markdown", ["text": long], title: long)
         guard case .markdown(let text) = panel.content else { Issue.record("expected markdown"); return }
         #expect(panel.isTruncated)
@@ -360,6 +360,29 @@ struct M4SidebarPanelTests {
         #expect(!safe.contains("synthetic"))
         let exact = try decodedPanel("markdown", ["text": String(repeating: "a", count: PluginPanel.maxFieldScalars)])
         #expect(!exact.isTruncated)
+    }
+
+    @Test func cleaningPrecedesTextTruncation() throws {
+        let payload = String(repeating: "x", count: 5_000)
+        for terminator in ["\u{07}", "\u{1b}\\"] {
+            let control = "\u{1b}]0;" + payload + terminator
+            let panel = try decodedPanel("markdown", ["text": "before" + control + "after"])
+            #expect(panel.content == .markdown("beforeafter"))
+
+            let prefix = String(repeating: "v", count: PluginPanel.maxFieldScalars - 4)
+            let crossed = try decodedPanel("markdown", ["text": prefix + control + "end"])
+            #expect(crossed.content == .markdown(prefix + "end"))
+        }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("markdown", ["text": "before\u{1b}]0;" + payload])
+        }
+        // Repeated openers used to make the shared cleaner's regex quadratic.
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("markdown", ["text": String(repeating: "\u{1b}]", count: 8_192)])
+        }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("list", ["items": [["id": "i", "label": "ok"]]], title: "before\u{1b}]0;" + payload)
+        }
     }
 
     @Test func entriesAndTableCellsAreBounded() throws {
@@ -392,6 +415,66 @@ struct M4SidebarPanelTests {
         #expect(table.isTruncated)
         #expect(columns.count + rows.count + rows.reduce(0) { $0 + $1.count } <= count)
         #expect(rows.first?.count == count - 2)
+    }
+
+    @Test func invalidEntriesBeyondDisplayBudgetRejectPanel() throws {
+        let count = PluginPanel.maxEntries
+        let items = (0..<count).map { ["id": "\($0)", "label": "ok"] }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("list", ["items": items + [["id": "missing-label"]]])
+        }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("list", ["items": items + [["id": "wrong-type", "label": 1] as [String: Any]]])
+        }
+        let hiddenControl = try decodedPanel("list", ["items": items + [["id": "hidden", "label": "\u{1b}]open"]]])
+        guard case .list(let shown) = hiddenControl.content else { Issue.record("expected list"); return }
+        #expect(hiddenControl.isTruncated && shown.count == count)
+
+        let nodes: [[String: Any]] = (0..<count).map { ["id": "\($0)", "label": "ok", "parent_id": NSNull()] }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("tree", ["nodes": nodes + [["id": "bad", "label": "ok", "parent_id": 1]]])
+        }
+
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("table", ["columns": Array(repeating: "ok", count: count) + [1] as [Any], "rows": []])
+        }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("table", ["columns": ["ok"], "rows": Array(repeating: ["ok"], count: count) + [[1]] as [[Any]]])
+        }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("table", ["columns": ["ok"], "rows": [Array(repeating: "ok", count: count) + [1] as [Any]]])
+        }
+
+        let entries = Array(repeating: ["key": "k", "value": "v"], count: count)
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("kv", ["entries": entries + [["key": "missing-value"]]])
+        }
+        let buttons = Array(repeating: ["id": "i", "title": "t", "action": "a"], count: count)
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("buttons", ["buttons": buttons + [["id": "i", "title": "t", "action": 1] as [String: Any]]])
+        }
+    }
+
+    @Test func oversizedInputRejectsWholePanel() throws {
+        let metadataBytes = ["fixture", "panel", "Panel", "right", "markdown", "text"]
+            .reduce(0) { $0 + $1.utf8.count }
+        let maxTextBytes = PluginPanel.maxInputBytes - metadataBytes
+        let atLimit = try decodedPanel("markdown", ["text": String(repeating: "x", count: maxTextBytes)])
+        #expect(atLimit.content == .markdown(String(repeating: "x", count: PluginPanel.maxFieldScalars)))
+        #expect(atLimit.isTruncated)
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("markdown", ["text": String(repeating: "x", count: maxTextBytes + 1)])
+        }
+        #expect(throws: PluginPanel.ParseError.invalidData) {
+            try decodedPanel("markdown", ["text": String(repeating: "界", count: maxTextBytes / 3 + 1)])
+        }
+
+        var items = Array(repeating: ["id": "i", "label": "ok"], count: PluginPanel.maxEntries)
+        items.append(["id": "hidden", "label": String(repeating: "x", count: PluginPanel.maxInputBytes)])
+        #expect(throws: PluginPanel.ParseError.invalidData) { try decodedPanel("list", ["items": items]) }
+        // Each item contributes an object and two string values, even when hidden.
+        let manyItems = Array(repeating: ["id": "i", "label": "ok"], count: PluginPanel.maxInputValues / 3 + 1)
+        #expect(throws: PluginPanel.ParseError.invalidData) { try decodedPanel("list", ["items": manyItems]) }
     }
 
     @Test func repeatedIDsExpandChildrenOnlyOnce() {
