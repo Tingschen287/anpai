@@ -33,7 +33,9 @@ window, session, action = json.load(sys.stdin)
 with ledger(root) as store:
     store.register_principal('local', 'human', 'mac_signed')
     backend = Backend(store, root)
-    backend.action_gate.set_outcome(('core', None, 'notify'), 'decision')
+    notify = ('core', None, 'notify')
+    backend.action_gate.catalog[notify]['parameters'] = {'type': 'object'}
+    backend.action_gate.set_outcome(notify, 'decision')
     with patch('core.identity.sessions.secrets.token_urlsafe', return_value=session):
         backend.identities.issue('synthetic-session', 'synthetic-bot', 'owner')
     with patch('core.api.service.secrets.token_urlsafe', return_value=window):
@@ -197,8 +199,16 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
     async def test_base_approval_ledger_reopens_without_issued_values(self):
         window = 'fixture-window-' + 'W' * 27 + 'A'
         session = 'fixture-session-' + 'S' * 26 + 'A'
-        action = {'target': {'kind': 'core'}, 'action': 'notify',
-                  'arguments': {'text': f'prefix\n{window} and\t{session} suffix'}}
+        action = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {
+            window: 'window argument',
+            session: 'session argument',
+            '[REDACTED]': {'text': f'prefix\n{window} and\t{session} suffix'},
+        }}
+        expected = {
+            '[REDACTED]': {'text': 'prefix\n[REDACTED] and\t[REDACTED] suffix'},
+            '[REDACTED]#2': 'session argument',
+            '[REDACTED]#3': 'window argument',
+        }
         root = self.root / 'legacy'
         base_tree = self.root / 'base'
         base_tree.mkdir()
@@ -210,8 +220,10 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
             input=json.dumps([window, session, action]))
         saved = json.loads(recorded)
 
-        fields = (('action_invocations', 'arguments'), ('idempotency', 'response'),
-                  ('decisions', 'action'), ('stream_events', 'data'))
+        fields = (('action_invocations', 'arguments', ()),
+                  ('idempotency', 'response', ('arguments',)),
+                  ('decisions', 'action', ('arguments',)),
+                  ('stream_events', 'data', ('action', 'arguments')))
 
         def hits(db, table, field):
             return db.execute(f'SELECT count(*) FROM {table} WHERE instr({field}, ?) OR instr({field}, ?)',
@@ -220,11 +232,34 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
         def increment_ids(db):
             return db.execute('SELECT seq, epoch, type FROM stream_events ORDER BY seq').fetchall()
 
+        def stored_columns(db):
+            return [db.execute(f'SELECT {field} FROM {table}').fetchall() for table, field, _ in fields]
+
         db_uri = (root / 'ledger.sqlite3').as_uri() + '?mode=ro'
         with closing(sqlite3.connect(db_uri, uri=True)) as db:
-            self.assertEqual([hits(db, *field) for field in fields], [1, 1, 1, 1])
+            self.assertEqual([hits(db, table, field) for table, field, _ in fields], [1, 1, 1, 1])
             legacy_increments = increment_ids(db)
+            legacy_columns = stored_columns(db)
         (root / 'backups').rename(self.root / 'base-backups')
+
+        connect = sqlite3.connect
+
+        def connect_with_failed_stream_update(*args, **kwargs):
+            def authorizer(operation, table, column, *_):
+                if (operation, table, column) == (sqlite3.SQLITE_UPDATE, 'stream_events', 'data'):
+                    return sqlite3.SQLITE_DENY
+                return sqlite3.SQLITE_OK
+
+            db = connect(*args, **kwargs)
+            db.set_authorizer(authorizer)
+            return db
+
+        with patch('core.store.sqlite.sqlite3.connect', side_effect=connect_with_failed_stream_update):
+            with self.assertRaisesRegex(StoreError, 'not authorized'):
+                ledger(root)
+        with closing(sqlite3.connect(db_uri, uri=True)) as db:
+            self.assertTrue(stored_columns(db) == legacy_columns, 'failed scrub changed legacy rows')
+        self.assertFalse((root / 'backups').exists())
 
         with ledger(root) as store:
             reader = Backend(store, root)
@@ -247,28 +282,34 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
                     'snapshot': snapshot['objects']['decisions'][0],
                     'increment': increment['data'],
                 }
-                expected = {'text': 'prefix\n[REDACTED] and\t[REDACTED] suffix'}
                 for surface, value in receipts.items():
                     with self.subTest(surface=surface):
                         self.assertEqual(value['id'], saved['id'])
                         self.assertEqual(value['decision_id'], saved['decision_id'])
-                        self.assertTrue(value['arguments'] == expected, 'legacy action disclosed an issued value')
+                        self.assertTrue(value['arguments'] == expected, 'legacy action arguments changed')
                 for surface, value in decisions.items():
                     with self.subTest(surface=surface):
                         self.assertEqual(value['id'], saved['decision_id'])
-                        self.assertTrue(value['action']['arguments'] == expected,
-                                        'legacy decision disclosed an issued value')
+                        self.assertTrue(value['action']['arguments'] == expected, 'legacy decision arguments changed')
             finally:
                 service.close()
                 reader.close()
 
         backup, = (root / 'backups').glob('ledger-*.sqlite')
+        with closing(sqlite3.connect(db_uri, uri=True)) as db:
+            upgraded_columns = stored_columns(db)
         for location, uri in (('ledger', db_uri), ('daily backup', backup.as_uri() + '?mode=ro')):
             with closing(sqlite3.connect(uri, uri=True)) as db:
                 self.assertEqual(increment_ids(db), legacy_increments)
-                for table, field in fields:
+                for (table, field, path), entries in zip(fields, stored_columns(db)):
                     with self.subTest(location=location, column=f'{table}.{field}'):
                         self.assertEqual(hits(db, table, field), 0)
+                        (payload,), = entries
+                        arguments = json.loads(payload)
+                        for part in path:
+                            arguments = arguments[part]
+                        self.assertEqual(len(arguments), len(expected))
+                        self.assertTrue(arguments == expected, 'stored legacy arguments changed')
         backup_bytes = backup.read_bytes()
         self.assertTrue(all(value.encode() not in backup_bytes for value in (window, session)),
                         'daily backup retained an issued value outside the active rows')
@@ -279,6 +320,8 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(invocation['decision_id'], decision['id'])
             self.assertTrue(invocation['arguments'] == expected, 'action arguments changed on a second open')
             self.assertTrue(decision['action']['arguments'] == expected, 'decision arguments changed on a second open')
+        with closing(sqlite3.connect(db_uri, uri=True)) as db:
+            self.assertTrue(stored_columns(db) == upgraded_columns, 'ledger rows changed on a second open')
 
     async def test_revoke_after_event_precheck_rejects_uncommitted_legacy_event(self):
         save = self.backend.intake.files.save

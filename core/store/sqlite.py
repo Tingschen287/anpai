@@ -58,7 +58,26 @@ def _mask_issued(value):
     if isinstance(value, str):
         return _ISSUED.sub("[REDACTED]", value)
     if isinstance(value, dict):
-        return {_mask_issued(key): _mask_issued(item) for key, item in value.items()}
+        masked = {}
+        pending = {}
+        for key, item in value.items():
+            masked_key = _mask_issued(key)
+            if masked_key == key:
+                masked[key] = _mask_issued(item)
+            else:
+                pending[key] = masked_key
+
+        # Reserve unchanged keys first and assign placeholders the same way in every copy.
+        next_suffix = {}
+        for key in sorted(pending):
+            masked_key = unique_key = pending[key]
+            suffix = next_suffix.get(masked_key, 2)
+            while unique_key in masked:
+                unique_key = f"{masked_key}#{suffix}"
+                suffix += 1
+            next_suffix[masked_key] = suffix
+            masked[unique_key] = _mask_issued(value[key])
+        return masked
     if isinstance(value, list):
         return [_mask_issued(item) for item in value]
     return value
