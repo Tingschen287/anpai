@@ -91,6 +91,19 @@ class CutoverFixture:
         for name, base in (("assets-cutover.patch", self.assets),
                            ("workspace-docs.patch", self.workspace)):
             self.documents.update(self.make_preimages(self.patches[name], base))
+        # Derive the forward README from the verified original patch in a
+        # separate copy, before the system under test applies that patch.
+        readme = self.assets / "project-control/README.md"
+        before = readme.read_bytes()
+        with tempfile.TemporaryDirectory(prefix="patch-reference-", dir=case.root) as tmp:
+            reference = Path(tmp)
+            reference_readme = reference / "project-control/README.md"
+            reference_readme.parent.mkdir(parents=True)
+            reference_readme.write_bytes(before)
+            self.git_apply("assets-cutover.patch", reference,
+                           "--include=project-control/README.md")
+            self.forward_readme = reference_readme.read_bytes()
+        case.assertTrue(self.forward_readme != before, "patch does not change README")
         self.switches = 0
 
     def make_preimages(self, patch, base):
@@ -201,6 +214,9 @@ class CutoverFixture:
                      for path in self.documents.values()},
             "project": tree(self.project),
             "history": history,
+            # Includes all affected directories, so extra files such as .rej
+            # cannot disappear from the comparison of known preimage paths.
+            "workspace": tree(self.workspace),
         }
 
     def assert_unchanged(self, baseline):
@@ -212,6 +228,8 @@ class CutoverFixture:
         entry_dir = self.assets / "project-control"
         self.case.assertEqual(sorted(path.name for path in entry_dir.iterdir()),
                               ["README.md", "projectctl.py"])
+        self.case.assertTrue((entry_dir / "README.md").read_bytes() == self.forward_readme,
+                             "forward README differs from verified patch target")
         historical = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "show",
              f"{N080_IMPLEMENTATION}:project-control/compat/projectctl.py"],
@@ -1097,10 +1115,16 @@ class M4MigrationTests(unittest.TestCase):
         cutover.assert_unchanged(baseline)
 
     def test_corrupt_chain_rejected(self):
-        self.cutover_project()
+        gate, _, _, _, _ = self.cutover_project()
         healthy = self.assert_valid_chain()
         with self.assertRaises(AssertionError):
             self.assert_rejected_chain(healthy)
+        gate.paused = True
+        cutover = CutoverFixture(self, gate)
+        cutover.check_forward()
+        cutover.apply_assets()
+        cutover.assert_forwarder()
+        self.assert_valid_chain()  # The old entry now executes the new controller.
         project = self.stages["original"]["project"]
         ledger = project / LEDGER
         lines = ledger.read_text().splitlines()
@@ -1113,6 +1137,49 @@ class M4MigrationTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assert_rejected_chain(subprocess.CompletedProcess(result.args, 0,
                                                                     result.stdout, result.stderr))
+
+    def test_switched_controller_accepting_bad_chain_is_detected(self):
+        target = self.stages["original"]["checkout"] / "project-control/projectctl.py"
+        source = target.read_text(encoding="utf-8")
+        expected = 'if isinstance(result, dict) and result.get("audit_failed"):\n        return 2'
+        self.assertEqual(source.count(expected), 1)
+        target.write_text(source.replace(expected, expected.replace("return 2", "return 0")),
+                          encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "0 == 0"):
+            self.test_corrupt_chain_rejected()
+
+    def test_cutover_leaving_old_readme_is_detected(self):
+        apply = CutoverFixture.git_apply
+        applied = []
+
+        def omit_readme(fixture, name, base, *flags, expected=0):
+            if (name == "assets-cutover.patch" and base == fixture.assets
+                    and ("--check" not in flags or "--reverse" in flags)):
+                flags = (*flags, "--exclude=project-control/README.md")
+                if "--reverse" not in flags:
+                    applied.append(True)
+            return apply(fixture, name, base, *flags, expected=expected)
+
+        with mock.patch.object(CutoverFixture, "git_apply", new=omit_readme):
+            with self.assertRaisesRegex(AssertionError, "forward README differs"):
+                self.test_apply_patch_and_inject_partial_cutover_failure()
+        self.assertEqual(applied, [True])
+
+    def test_rollback_leaving_reject_file_is_detected(self):
+        unlink = Path.unlink
+        rejected = []
+
+        def keep_reject(path, *args, **kwargs):
+            if path.name == "AGENTS.md.rej":
+                rejected.append(path)
+                return None
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", new=keep_reject):
+            with self.assertRaisesRegex(AssertionError, "workspace"):
+                self.test_apply_patch_and_inject_partial_cutover_failure()
+        self.assertEqual(len(rejected), 1)
+        self.assertTrue(rejected[0].is_file())
 
     def test_background_invocation_checks_the_final_project_path(self):
         for arguments in (["--project", "/outside-synthetic-project", "start", "build"],
