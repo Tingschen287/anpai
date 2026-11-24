@@ -5,6 +5,8 @@
 # 直接运行本脚本前先装开发依赖：
 #   ~/.local/bin/python3.12 -m venv .venv-dev
 #   .venv-dev/bin/python -m pip install -r requirements-dev.txt
+#   PROJECTCTL_REAL_PROJECT=/private/tmp/project-copy bash scripts/checks/smoke.sh
+# 合并门槛：scripts/checks/local-ci.sh PR_OR_SHA /private/tmp/project-copy
 set -euo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
@@ -93,6 +95,9 @@ echo "== tests 各组 =="
 printf '  %s\n' "${summary[@]}"
 echo "  合计: ${total}（跳过 ${skipped_total}）"
 
+echo "== project-control/tests =="
+"$PY" "$ROOT/scripts/checks/controller_tests.py"
+
 echo "== deps =="
 "$PY" "$ROOT/scripts/checks/deps.py"
 
@@ -100,6 +105,8 @@ echo "== /v1/status =="
 "$PY" "$ROOT/scripts/checks/status_probe.py"
 
 echo "== swift build =="
+# Keep SwiftPM output out of the source tree; callers may supply an offline cache copy.
+swift_scratch="${ANPAI_SWIFT_SCRATCH:-$guard/swift-build}"
 # mac/scripts/check-liang.sh 钉住量仓提交。显式 ANPAI_LIANG_PATH 原样使用。
 # 否则用已经对上这颗提交的检出；对不上就从本机量仓取出该提交再编译。
 pin="$(sed -n 's/^expected=//p' "$ROOT/mac/scripts/check-liang.sh")"
@@ -140,7 +147,7 @@ echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
 (
   cd "$ROOT/mac"
   frameworks=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
-  swift build --disable-automatic-resolution --build-tests --disable-keychain --disable-netrc \
+  swift build --disable-automatic-resolution --scratch-path "$swift_scratch" --build-tests --disable-keychain --disable-netrc \
     -Xswiftc -F -Xswiftc "$frameworks" \
     -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
     -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
@@ -155,7 +162,7 @@ echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
   swift_started=$SECONDS
   echo "== swift test (无窗口测试类) =="
   env -u ANPAI_WINDOW_TESTS ANPAI_CONTRACT_PYTHON="$PY" \
-    swift test --skip-build --disable-xctest --disable-automatic-resolution --disable-keychain --disable-netrc \
+    swift test --skip-build --scratch-path "$swift_scratch" --disable-xctest --disable-automatic-resolution --disable-keychain --disable-netrc \
     --disable-prefetching --filter "AnpaiShellTests\.(${suite_pattern})/" \
     -Xswiftc -F -Xswiftc "$frameworks" \
     -Xswiftc -Xfrontend -Xswiftc -disable-cross-import-overlays \
