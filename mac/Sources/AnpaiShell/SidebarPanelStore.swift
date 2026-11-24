@@ -1,0 +1,164 @@
+import Foundation
+import Observation
+
+/// The API stream applies checkpoints synchronously. Deliver them to the UI in
+/// that same order, including reconnect notifications.
+private final class PanelMailbox: @unchecked Sendable {
+    enum Item: Sendable { case update(APIStream.Update), reconnect }
+    private let lock = NSLock()
+    private var items: [Item] = []
+    func put(_ item: Item) { lock.lock(); items.append(item); lock.unlock() }
+    func take() -> [Item] {
+        lock.lock(); defer { lock.unlock() }
+        let result = items; items.removeAll(); return result
+    }
+}
+
+@MainActor @Observable
+final class SidebarPanelStore {
+    private let client: APIClient
+    private var byKey: [PanelKey: PluginPanel] = [:]
+    private var changedAt: [PanelKey: Int] = [:]
+    private var revision = 0
+    private var epoch: String?
+    private var refreshing = false
+    private var refreshAgain = false
+    private var refreshTask: Task<Void, Never>?
+    private var mailbox: PanelMailbox?
+    private var running = false
+    private(set) var loading = true
+    private(set) var hasError = false
+
+    var panels: [PluginPanel] {
+        byKey.values.sorted {
+            if $0.id.pluginID != $1.id.pluginID { return $0.id.pluginID < $1.id.pluginID }
+            return $0.id.panelID < $1.id.panelID
+        }
+    }
+
+    init(client: APIClient) { self.client = client }
+
+    static func local() -> SidebarPanelStore {
+        let configuration = LocalServiceConfiguration(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL)
+        return SidebarPanelStore(client: try! APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile))
+    }
+
+    /// Snapshot does not contain panels. Read the directory and every declared
+    /// right-hand panel; a 404 means that panel has not published data yet.
+    func refresh() async {
+        if refreshing { refreshAgain = true; return }
+        refreshing = true
+        defer { refreshing = false }
+        repeat {
+            refreshAgain = false
+            let startedAt = revision, startedEpoch = epoch
+            do {
+                let fetched = try await readPanels()
+                try Task.checkCancellation()
+                guard epoch == startedEpoch else { refreshAgain = true; continue }
+                // An event received while HTTP was in flight wins for its key.
+                for key in Array(byKey.keys) where fetched[key] == nil && (changedAt[key] ?? 0) <= startedAt {
+                    byKey.removeValue(forKey: key)
+                    changedAt.removeValue(forKey: key)
+                }
+                for (key, panel) in fetched where (changedAt[key] ?? 0) <= startedAt { byKey[key] = panel }
+                loading = false
+                hasError = false
+            } catch is CancellationError {
+                return
+            } catch {
+                loading = false
+                hasError = true
+            }
+        } while refreshAgain && !Task.isCancelled
+    }
+
+    private func readPanels() async throws -> [PanelKey: PluginPanel] {
+        var result: [PanelKey: PluginPanel] = [:]
+        var after = 0
+        while true {
+            let page = try await client.get(["v1", "plugins"], query: ["after": String(after), "limit": "100"],
+                                            as: AnpaiAPI.Page<AnpaiAPI.Plugin>.self)
+            for plugin in page.items where plugin.enabled {
+                for descriptor in plugin.panels where descriptor.slot == "right" {
+                    let panel: AnpaiAPI.Panel
+                    do {
+                        panel = try await client.get(["v1", "plugins", plugin.id, "panels", descriptor.id], as: AnpaiAPI.Panel.self)
+                    } catch APIClientError.remote(status: 404, code: _) {
+                        continue
+                    }
+                    guard panel.id == descriptor.id, panel.kind == descriptor.kind, panel.slot == descriptor.slot else {
+                        throw APIClientError.invalidResponse
+                    }
+                    let item = try PluginPanel(update: .init(plugin_id: plugin.id, panel: panel))
+                    guard result.updateValue(item, forKey: item.id) == nil else { throw APIClientError.invalidResponse }
+                }
+            }
+            guard let next = page.next_after else { return result }
+            guard next > after else { throw APIClientError.invalidResponse }
+            after = next
+        }
+    }
+
+    private func requestRefresh() {
+        guard refreshTask == nil else { refreshAgain = true; return }
+        refreshTask = Task { [weak self] in
+            guard let self else { return }
+            await self.refresh()
+            self.refreshTask = nil
+        }
+    }
+
+    private func apply(_ item: PanelMailbox.Item) {
+        switch item {
+        case .reconnect:
+            requestRefresh()
+        case .update(.snapshot(let snapshot)):
+            if epoch != snapshot.epoch {
+                epoch = snapshot.epoch
+                revision += 1
+                byKey.removeAll(); changedAt.removeAll()
+            }
+            requestRefresh()
+        case .update(.skipped):
+            requestRefresh()
+        case .update(.event(let event)):
+            guard case .panel(let update) = event.payload else { return }
+            guard epoch == event.epoch else { requestRefresh(); return }
+            guard let panel = try? PluginPanel(update: update) else { requestRefresh(); return }
+            revision += 1
+            changedAt[panel.id] = revision
+            byKey[panel.id] = panel
+        }
+    }
+
+    func run() async {
+        guard !running else { return }
+        running = true
+        let mailbox = PanelMailbox()
+        self.mailbox = mailbox
+        defer {
+            running = false
+            if self.mailbox === mailbox { self.mailbox = nil }
+            refreshTask?.cancel(); refreshTask = nil
+        }
+        let stream = APIStream(client: client)
+        let deliver: @Sendable (PanelMailbox.Item) -> Void = { [weak self] item in
+            mailbox.put(item)
+            Task { @MainActor [weak self] in
+                guard let self, self.mailbox === mailbox else { return }
+                for item in mailbox.take() { self.apply(item) }
+            }
+        }
+        while !Task.isCancelled {
+            do {
+                try await stream.run(onConnected: { deliver(.reconnect) }) { update, _ in deliver(.update(update)) }
+            } catch is CancellationError {
+                return
+            } catch {
+                hasError = true
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+    }
+}

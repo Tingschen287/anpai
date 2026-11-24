@@ -517,6 +517,14 @@ public enum AnpaiAPI {
     public struct PanelUpdate: Codable, Sendable, Equatable {
         public var plugin_id: String
         public var panel: Panel
+        enum CodingKeys: String, CodingKey { case plugin_id, panel }
+        public init(plugin_id: String, panel: Panel) { self.plugin_id = plugin_id; self.panel = panel }
+        public init(from decoder: any Decoder) throws {
+            try requireKeys(decoder, ["plugin_id", "panel"])
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            plugin_id = try c.decode(String.self, forKey: .plugin_id)
+            panel = try c.decode(Panel.self, forKey: .panel)
+        }
     }
     public struct Panel: Codable, Sendable, Equatable {
         public var id: String
@@ -524,5 +532,15 @@ public enum AnpaiAPI {
         public var slot: String
         public var kind: String
         public var data: [String: JSONValue]
+        enum CodingKeys: String, CodingKey { case id, title, slot, kind, data }
+        public init(from decoder: any Decoder) throws {
+            try requireKeys(decoder, ["id", "title", "slot", "kind", "data"])
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            id = try c.decode(String.self, forKey: .id)
+            title = try c.decode(String.self, forKey: .title)
+            slot = try c.decode(String.self, forKey: .slot)
+            kind = try c.decode(String.self, forKey: .kind)
+            data = try c.decode([String: JSONValue].self, forKey: .data)
+        }
     }
 }
