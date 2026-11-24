@@ -184,6 +184,42 @@ class SchemaTests(unittest.TestCase):
         for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
             self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)
 
+    def test_schedule_plan_http_shapes(self):
+        route = '/v1/plugins/schedule/plans'
+        post = API['paths'][route]['post']
+        self.assertEqual([p['name'] for p in post['parameters'] if p.get('required')], ['Idempotency-Key'])
+        self.assertEqual([p['name'] for p in API['paths'][route]['get']['parameters']], ['limit', 'after'])
+        plan = next(f['request'] for f in FIXTURES if f['path'] == route and f['method'] == 'post')
+        schema = post['requestBody']['content']['application/json']['schema']
+        validate(schema, plan | {'timezone': 'UTC', 'schedule': '0,5-15/2 * * * 0,7'})
+        for patch in ({'timezone': ''}, {'timezone': None}, {'timezone': 'localtime'},
+                      {'timezone': '/etc/localtime'}, {'timezone': '../UTC'}, {'kind': 'other'},
+                      {'id': 'bad:id'}, {'id': 'p' * 65}, {'revision': 1},
+                      {'schedule': '@daily'}, {'schedule': '0 * * *'}, {'schedule': '1/2 * * * *'}):
+            with self.subTest(patch=patch), self.assertRaises(ValidationError):
+                validate(schema, plan | patch)
+
+    def test_schedule_scan_rpc_shapes(self):
+        schema = Draft202012Validator(read('plugin-rpc.schema.json'), format_checker=FormatChecker())
+        route = '/v1/plugins/schedule/plans'
+        plan = next(f['request'] for f in FIXTURES if f['path'] == route and f['method'] == 'post')
+        params = {'utc': '2026-11-22T16:10:00Z',
+                  'plans': [plan | {'after_utc': '2026-11-22T15:59:00Z'}]}
+        request = {'jsonrpc': '2.0', 'id': 7, 'method': 'schedule.scan', 'params': params}
+        schema.validate(request)
+        schema.validate(request | {'params': params | {'plans': []}})
+        for accepted in (True, False):
+            schema.validate({'jsonrpc': '2.0', 'id': 7, 'result': {'accepted': accepted}})
+        for malformed in (params | {'utc': '2026-11-22T16:10:00+00:00'},
+                          params | {'utc': '2026-11-22T16:10:00.1Z'},
+                          params | {'plans': [plan]},
+                          params | {'plans': [params['plans'][0] | {'revision': 1}]},
+                          params | {'plugin_id': 'schedule'}):
+            with self.subTest(params=malformed), self.assertRaises(ValidationError):
+                schema.validate(request | {'params': malformed})
+        with self.assertRaises(ValidationError):
+            schema.validate({'jsonrpc': '2.0', 'id': 7, 'result': {'accepted': 'true'}})
+
     def test_versioned_rules_accept_known_fields_and_reject_unknown_grammar(self):
         rules = {'version': 1, 'rules': [
             {'match': {'source': 'dingtalk', 'text_contains': 'urgent'}, 'route': 'wake'},

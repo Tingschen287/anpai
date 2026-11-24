@@ -113,6 +113,28 @@ class PackagedAppTests(unittest.TestCase):
             self.assertTrue((self.resources / name).is_file(), name)
         subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(self.app)], check=True)
 
+    def test_bundle_discovers_schedule_as_builtin(self):
+        for name in ('manifest.json', 'plugin.py'):
+            self.assertTrue((self.resources / 'plugins/schedule' / name).is_file(), name)
+        script = """
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd()))
+from core.backend import Backend, ledger
+
+data = Path(sys.argv[1])
+with ledger(data) as store:
+    backend = Backend(store, data)
+    try:
+        backend.m3.start()
+        assert backend.m3.is_schedule_builtin(), 'packaged schedule was not discovered as built-in'
+    finally:
+        backend.close()
+"""
+        subprocess.run([str(self.python), '-I', '-B', '-c', script, str(self.data)],
+                       cwd=self.resources, env=self.env, check=True)
+
     def test_service_status_and_data_survive_restart(self):
         # Hostile inherited signer settings must not override the signed app's identity.
         first = self.launch({'ANPAI_SIGNER_BUNDLE_ID': 'wrong.app', 'ANPAI_SIGNER_TEAM_ID': 'BAD',

@@ -3,13 +3,18 @@ import copy
 
 from core.api import APIError
 from core.gate import gate_for
+from core.plugin_host.schema import valid
+from core.store import schedule_rules
 
 from .decisions import create_decision
 from .events import rows
 from .redact import action_history as safe_action_history
-from .registry import caller, if_match, page_args, validate
+from .registry import API, caller, if_match, page_args, validate
 from .sessions import content_ref
 from .tasks import header
+
+
+_PLAN_INPUT = API['paths']['/v1/plugins/schedule/plans']['post']['requestBody']['content']['application/json']['schema']
 
 
 def _m3(backend):
@@ -30,7 +35,7 @@ def receive(backend, params, query, body, headers):
     validate('EventInput', body)
     # HTTP window writes have no host-verified source binding. Only event.emit
     # from an enabled, granted source plugin may join an upstream conversation.
-    if any(k in body for k in ('group_id', 'thread_id')):
+    if body['source'] == 'schedule' or any(k in body for k in ('group_id', 'thread_id')):
         raise APIError(403, 'FORBIDDEN')
     ref = content_ref(backend, body['raw_ref']['sha256'], principal)
     if ref != body['raw_ref']:
@@ -160,6 +165,46 @@ def update_plugin(backend, params, query, body, headers):
     return status, {**result, 'runtime': _plugin(backend, plugin_id)['runtime']}
 
 
+def _schedule_window(headers):
+    if header(headers, 'X-Anpai-Session') is not None:
+        raise APIError(403, 'FORBIDDEN')
+    caller(headers)
+
+
+def create_schedule_plan(backend, params, query, body, headers):
+    _schedule_window(headers)
+    if not header(headers, 'Idempotency-Key'):
+        raise APIError(400, 'INVALID_REQUEST')
+    if not valid(_PLAN_INPUT, body, API):
+        raise APIError(400, 'INVALID_REQUEST')
+    m3 = _m3(backend)
+
+    def create():
+        try:
+            schedule_rules.Plan.parse(body)
+        except ValueError:
+            raise APIError(400, 'INVALID_REQUEST') from None
+        if any(secret in field for secret in backend.redaction_values() for field in body.values()):
+            raise APIError(400, 'INVALID_REQUEST')
+        return 201, m3.plans.create(body, schedule_rules.utc_stamp(m3.schedule_now()))
+
+    return backend.once('post_schedule_plans', params, headers, body, create)[:2]
+
+
+def schedule_plans(backend, params, query, body, headers):
+    _schedule_window(headers)
+    after, limit = page_args(query)
+    return 200, _m3(backend).plans.page(after, limit)
+
+
+def schedule_plan(backend, params, query, body, headers):
+    _schedule_window(headers)
+    plan_id = params['id']
+    if not schedule_rules.PLAN_ID.fullmatch(plan_id):
+        raise APIError(400, 'INVALID_REQUEST')
+    return 200, _m3(backend).plans.get(plan_id)
+
+
 def _action_view(backend, value):
     target = {'kind': value['target_kind']}
     if value['plugin_id'] is not None:
@@ -285,6 +330,8 @@ def reset_limit(backend, params, query, body, headers):
 OPERATIONS = {
     'get_events': events, 'post_events': receive, 'post_events_id_retry': retry_event,
     'get_plugins': plugins, 'get_v1_plugins_id': plugin, 'patch_v1_plugins_id': update_plugin,
+    'post_schedule_plans': create_schedule_plan, 'get_schedule_plans': schedule_plans,
+    'get_schedule_plan': schedule_plan,
     'get_plugins_id_panels_panel': panel,
     'post_actions': action, 'post_plugins_id_actions_action': action,
     'get_action_invocation': action_read, 'get_action_invocations': action_history,

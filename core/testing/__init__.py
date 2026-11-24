@@ -25,6 +25,7 @@ from core.store import StoreError
 from .control import ControlServer
 from .fake_claude import write_private
 from .m3fix import M3, M3_BOUNDARIES, TEXT, missing, parse_config, product_scan
+from .m4fix import M4
 from .msfix import MS
 
 ENV = 'ANPAI_TEST_MODE'
@@ -259,6 +260,7 @@ class TestMode:
         self.backend = self.state = self.server = self.recovery = self.connector_fault = None
         self.commands, self.timeouts, self.fixtures = [], [], {}
         self.m3 = M3(self)
+        self.m4 = M4(self)
         self.ms = MS(self)
 
     def connectors(self, store, workspace, data_dir):
@@ -342,6 +344,8 @@ class TestMode:
             return self.status()
         if op == 'm3':
             return self.m3.handle(request)
+        if op == 'm4':
+            return self.m4.handle(request)
         if op == 'ms':
             if not self.config['ms_fake_external_only']:
                 raise ValueError('MS fixture requires explicit ms.fake_external_only=true')
