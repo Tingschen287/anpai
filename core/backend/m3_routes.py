@@ -205,6 +205,21 @@ def schedule_plan(backend, params, query, body, headers):
     return 200, _m3(backend).plans.get(plan_id)
 
 
+def schedule_attempts(backend, params, query, body, headers):
+    _schedule_window(headers)
+    plan_id = params['id']
+    if not schedule_rules.PLAN_ID.fullmatch(plan_id) or query.keys() - {'limit', 'after', 'nominal_utc'}:
+        raise APIError(400, 'INVALID_REQUEST')
+    nominal = query.get('nominal_utc')
+    if 'nominal_utc' in query:
+        try:
+            schedule_rules.parse_utc(nominal)
+        except ValueError:
+            raise APIError(400, 'INVALID_REQUEST') from None
+    after, limit = page_args(query)
+    return 200, _m3(backend).plans.attempts_page(plan_id, nominal, after, limit)
+
+
 def _action_view(backend, value):
     target = {'kind': value['target_kind']}
     if value['plugin_id'] is not None:
@@ -331,7 +346,7 @@ OPERATIONS = {
     'get_events': events, 'post_events': receive, 'post_events_id_retry': retry_event,
     'get_plugins': plugins, 'get_v1_plugins_id': plugin, 'patch_v1_plugins_id': update_plugin,
     'post_schedule_plans': create_schedule_plan, 'get_schedule_plans': schedule_plans,
-    'get_schedule_plan': schedule_plan,
+    'get_schedule_plan': schedule_plan, 'get_schedule_attempts': schedule_attempts,
     'get_plugins_id_panels_panel': panel,
     'post_actions': action, 'post_plugins_id_actions_action': action,
     'get_action_invocation': action_read, 'get_action_invocations': action_history,

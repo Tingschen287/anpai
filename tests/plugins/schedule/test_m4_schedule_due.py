@@ -253,6 +253,51 @@ class HostTests(unittest.TestCase):
         self.assertEqual(self.runtime.plans.get("daily")["last_confirmed_nominal_utc"],
                          schedule_rules.utc_stamp(due))
 
+    def test_noncompact_raw_text_is_preserved_and_replayed_byte_for_byte(self):
+        self.mode.handle(SETUP)
+        self.tick(START)
+        self.create(plan())
+        due = START.replace(hour=16, minute=5)
+        nominal = schedule_rules.utc_stamp(due)
+        raw = '\r\n' + json.dumps({"kind": "daily", "plan_id": "daily", "nominal_utc": nominal}, indent=2) + '\n'
+        emit = self.runtime.host.handlers["event.emit"]
+
+        async def noncompact(plugin_id, params, auth):
+            self.assertEqual(json.loads(params["raw_text"]), json.loads(raw))
+            return await emit(plugin_id, params | {"raw_text": raw}, auth)
+
+        def rescan():
+            return asyncio.run_coroutine_threadsafe(
+                self.runtime.host.scan_schedule(self.runtime.schedule_builtin, scan_input(START, due, plan())),
+                self.runtime.loop).result(5)
+
+        with patch.object(self.runtime, "schedule") as route:
+            with patch.dict(self.runtime.host.handlers, {"event.emit": noncompact}):
+                self.assertEqual(self.tick(due), {"idle": True})
+                original, = self.store.list_events()["items"]
+                self.assertEqual(self.backend.intake.event_text(original), raw)
+                self.assertEqual(rescan(), {"accepted": True})
+            self.assertEqual(rescan(), {"accepted": False})
+            route.assert_called_once_with(original["id"])
+        self.assertEqual(self.store.list_events()["items"], [original])
+
+    def test_plan_created_during_clock_rollback_fires_at_its_first_slot(self):
+        self.mode.handle(SETUP)
+        top = START.replace(hour=10, minute=0)
+        self.tick(top - timedelta(seconds=1))
+        self.create(plan(id="existing", schedule="0 * * * *"))
+        self.tick(top)
+        self.tick(top - timedelta(minutes=50))
+        self.create(plan(id="new", schedule="15 * * * *"), key="new")
+        due = top - timedelta(minutes=45)
+        self.tick(due - timedelta(seconds=1))
+        self.assertEqual([event["dedupe_key"] for event in self.store.list_events()["items"]],
+                         ["existing:2026-11-22T10:00:00Z"])
+        self.tick(due)
+        self.tick(due)
+        self.assertCountEqual([event["dedupe_key"] for event in self.store.list_events()["items"]],
+                              ["existing:2026-11-22T10:00:00Z", "new:2026-11-22T09:15:00Z"])
+
     def test_schedule_rejects_forged_and_ungranted_sources(self):
         through = START.replace(hour=16, minute=5)
         event, = MODULE.occurrences(scan_input(START, through, plan()))
@@ -268,17 +313,24 @@ class HostTests(unittest.TestCase):
         self.assertEqual(error.exception.status, 403)
         self.assertEqual(self.store.list_events()["items"], [])
 
-    def test_watermark_failure_rolls_back_event_and_scan_reports_failure(self):
+    def test_event_commit_precedes_confirmation(self):
         self.mode.handle(SETUP)
         self.tick(START)
         self.create(plan())
         due = START.replace(hour=16, minute=5)
-        with patch.object(self.runtime.plans, "confirm", side_effect=StoreError("CONFLICT")):
-            self.assertEqual(self.tick(due), {"idle": False})
-        self.assertEqual(self.store.list_events()["items"], [])
-        self.assertIsNone(self.runtime.plans.get("daily")["last_confirmed_nominal_utc"])
-        self.assertEqual(self.tick(due + timedelta(seconds=1)), {"idle": True})
-        self.assertEqual(self.store.list_events()["items"], [])
+        emit = self.runtime.host.handlers["event.emit"]
+
+        async def verify_commit(plugin_id, params, auth):
+            response = await emit(plugin_id, params, auth)
+            self.assertEqual(len(self.store.list_events()["items"]), 1)
+            self.assertIsNone(self.runtime.plans.get("daily")["last_confirmed_nominal_utc"])
+            self.assertEqual(self.runtime.plans.attempts_page("daily", None, 0, 50)["items"], [])
+            return response
+
+        with patch.dict(self.runtime.host.handlers, {"event.emit": verify_commit}):
+            self.assertEqual(self.tick(due), {"idle": True})
+        self.assertEqual(self.runtime.plans.get("daily")["last_confirmed_nominal_utc"],
+                         schedule_rules.utc_stamp(due))
 
     def test_permission_revoked_between_rpc_authorization_and_commit(self):
         self.mode.handle(SETUP)

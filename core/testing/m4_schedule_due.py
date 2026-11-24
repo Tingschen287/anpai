@@ -1,9 +1,13 @@
 """Drive the production schedule scanner from the private test socket."""
 
 import asyncio
+from concurrent.futures import Future
 from pathlib import Path
 
+from core.identity.bridge import runtime_directory
 from core.store.schedule_rules import parse_utc
+
+from .fake_claude import write_private
 
 
 class ScheduleDue:
@@ -32,14 +36,20 @@ class ScheduleDue:
     def clock(self, request):
         if request.keys() != {'op', 'cmd', 'utc', 'wake'} or request['wake'] is not False:
             raise ValueError('expected a UTC clock advance for M4 point 12')
+        self.submit(request['utc'])
+        return {'process_timezone': self.process_timezone}
+
+    def submit(self, utc):
         if self.pending is not None and not self.pending.done():
             raise ValueError('settle the pending schedule scan first')
-        through = parse_utc(request['utc'])
+        through = parse_utc(utc)
         self.runtime.schedule_override = through
         self.runtime._ensure_loop()
         self.pending = asyncio.run_coroutine_threadsafe(
-            self.runtime.scan_schedules(through, manual=True), self.runtime.loop)
-        return {'process_timezone': self.process_timezone}
+            self.scan(through), self.runtime.loop)
+
+    async def scan(self, through):
+        return await self.runtime.scan_schedules(through, manual=True)
 
     def settle(self, request):
         if request.keys() != {'op', 'cmd'}:
@@ -68,3 +78,61 @@ class ScheduleDue:
         changes = sum(current.get(path) != self.installations.get(path)
                       for path in current.keys() | self.installations.keys())
         return {'observation': {'system_schedule_changes': changes}}
+
+
+class PersistentScheduleClock(ScheduleDue):
+    def __init__(self, testmode, point):
+        super().__init__(testmode)
+        self.point = point
+        self.root = self.backend.data_dir / 'run' / 'test'
+        self.clock_file = self.root / f'm4-schedule-{point}-clock'
+        self.started = Future()
+
+    def restore(self):
+        try:
+            utc = self.clock_file.read_text(encoding='utf-8')
+        except FileNotFoundError:
+            return False
+        # Restore before backend.start() so the production poll never sees wall time.
+        self.runtime.schedule_override = parse_utc(utc)
+        self.process_timezone = 'UTC'
+        self.watch_start()
+        return True
+
+    def enable(self, utc):
+        runtime_directory(self.root)
+        self.runtime.schedule_override = parse_utc(utc)
+        self.watch_start()
+        result = super().setup({'op': 'm4', 'cmd': 'setup', 'point': '12', 'process_timezone': 'UTC'})
+        write_private(self.clock_file, utc)
+        return result
+
+    def watch_start(self):
+        host = self.runtime.host
+        start = host.start
+
+        async def observe_start(plugin_id):
+            try:
+                return await start(plugin_id)
+            finally:
+                if (plugin_id == 'schedule' and self.runtime.schedule_builtin.state != 'initializing'
+                        and not self.started.done()):
+                    self.started.set_result(None)
+
+        host.start = observe_start
+
+    def create(self, plan):
+        self.backend.handle('post_schedule_plans', {}, {}, plan,
+                            {'Idempotency-Key': f"m4-{self.point}-plan-{plan['id']}"})
+
+    async def scan(self, through):
+        if self.runtime.schedule_builtin.state == 'initializing':
+            await asyncio.wait_for(asyncio.wrap_future(self.started), timeout=30)
+        return await super().scan(through)
+
+    def clock(self, request):
+        if request.keys() != {'op', 'cmd', 'utc', 'wake'} or type(request['wake']) is not bool:
+            raise ValueError('expected a UTC schedule clock tick')
+        self.submit(request['utc'])
+        write_private(self.clock_file, request['utc'])
+        return {'process_timezone': self.process_timezone}

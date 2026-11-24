@@ -16,6 +16,12 @@ SETUP = {
 }
 BEFORE_SLEEP = {"A:2026-11-22T15:05:00Z", "B:2026-11-22T15:15:00Z"}
 LATEST = {"A:2026-11-22T19:05:00Z", "B:2026-11-22T18:15:00Z"}
+LATE_A = "A:2026-11-22T19:05:00Z"
+NEXT_B = "B:2026-11-22T19:15:00Z"
+
+
+def deliveries(slots, phase):
+    return [[*slot.split(":", 1), phase] for slot in slots]
 
 
 class RecoveryTests(unittest.TestCase):
@@ -68,7 +74,7 @@ class RecoveryTests(unittest.TestCase):
 
     def attempts(self):
         result = self.mode.m4.handle({"op": "m4", "cmd": "observe", "name": "recovery"})
-        return result["observation"]["attempt_counts"]
+        return result["observation"]
 
     def watermark(self, plan_id):
         return self.backend.m3.plans.get(plan_id)["last_confirmed_nominal_utc"]
@@ -78,51 +84,65 @@ class RecoveryTests(unittest.TestCase):
         self.tick("2026-11-22T15:50:00Z")
         before = self.events()
         self.assertEqual(before.keys(), BEFORE_SLEEP)
+        seeds = self.attempts()["attempts"]
+        self.assertCountEqual(seeds, deliveries(BEFORE_SLEEP, "seed"))
         self.tick("2026-11-22T19:10:00Z", wake=True)
         recovered = self.events()
         self.assertEqual(recovered.keys(), BEFORE_SLEEP | LATEST)
         self.assertEqual({slot: recovered[slot] for slot in before}, before)
-        self.assertEqual(self.attempts(), {"A": 1, "B": 1})
+        observation = self.attempts()
+        self.assertEqual(observation["attempt_counts"], {"A": 1, "B": 1})
+        self.assertEqual(observation["attempts"][:len(seeds)], seeds)
+        self.assertCountEqual(observation["attempts"][len(seeds):], deliveries(LATEST, "recovery"))
         self.tick("2026-11-22T19:10:00Z", wake=True)
         self.tick("2026-11-22T17:50:00Z")
         self.tick("2026-11-22T19:10:00Z", wake=True)
         self.assertEqual(self.events(), recovered)
-        self.assertEqual(self.attempts(), {"A": 1, "B": 1})
+        self.assertEqual(self.attempts(), observation)
         self.tick("2026-11-22T19:15:00Z")
-        self.assertEqual(self.events().keys(), recovered.keys() | {"B:2026-11-22T19:15:00Z"})
+        self.assertEqual(self.events().keys(), recovered.keys() | {NEXT_B})
+        self.assertEqual(self.attempts()["attempts"], observation["attempts"] + deliveries([NEXT_B], "normal"))
+        self.assertEqual(self.attempts()["attempt_counts"], {"A": 1, "B": 1})
 
     def test_service_starts_at_frozen_clock_and_recovers_unconfirmed_plan(self):
         self.mode.m4.handle(SETUP | {"latest_already_confirmed": False})
         sleep = "2026-11-22T15:50:00Z"
         self.tick(sleep)
+        seeds = self.attempts()["attempts"]
         self.restart()
         self.assertEqual(self.backend.m3.schedule_override, parse_utc(sleep))
         self.assertEqual(self.events().keys(), BEFORE_SLEEP)
+        self.assertEqual(self.attempts()["attempts"], seeds)
         self.tick("2026-11-22T19:10:00Z", wake=True)
         recovered = self.events()
         self.assertEqual(recovered.keys(), BEFORE_SLEEP | LATEST)
-        self.assertEqual(self.attempts(), {"A": 1, "B": 1})
+        observation = self.attempts()
+        self.assertEqual(observation["attempt_counts"], {"A": 1, "B": 1})
         self.restart()
         self.tick("2026-11-22T17:50:00Z")
         self.assertEqual(self.events(), recovered)
         self.tick("2026-11-22T19:10:00Z", wake=True)
         self.assertEqual(self.events(), recovered)
-        self.assertEqual(self.attempts(), {"A": 1, "B": 1})
+        self.assertEqual(self.attempts(), observation)
 
     def test_confirmation_ahead_of_scan_cursor_blocks_every_older_slot(self):
         self.mode.m4.handle(SETUP | {"latest_already_confirmed": True})
         self.tick("2026-11-22T15:50:00Z")
         before = self.events()
-        self.assertEqual(before.keys(), BEFORE_SLEEP | {"A:2026-11-22T19:05:00Z"})
+        self.assertEqual(before.keys(), BEFORE_SLEEP | {LATE_A})
+        seeds = self.attempts()["attempts"]
+        self.assertCountEqual(seeds, deliveries(BEFORE_SLEEP | {LATE_A}, "seed"))
         self.assertEqual(self.watermark("A"), "2026-11-22T19:05:00Z")
-        self.assertEqual(self.backend.m3._schedule_through, "2026-11-22T15:50:00Z")
+        self.assertLess(self.backend.m3._schedule_through["A"], self.watermark("A"))
         self.tick("2026-11-22T19:10:00Z", wake=True)
         self.assertEqual(self.events().keys(), BEFORE_SLEEP | LATEST)
-        self.assertEqual(self.attempts(), {"A": 0, "B": 1})
+        observation = self.attempts()
+        self.assertEqual(observation, {"attempt_counts": {"A": 0, "B": 1},
+                                       "attempts": seeds + deliveries(LATEST - {LATE_A}, "recovery")})
         self.restart()
         self.tick("2026-11-22T19:10:00Z", wake=True)
         self.assertEqual({slot: self.events()[slot] for slot in before}, before)
-        self.assertEqual(self.attempts(), {"A": 0, "B": 1})
+        self.assertEqual(self.attempts(), observation)
 
     def test_dst_gap_and_fold_through_production_scanner(self):
         self.mode.m4.handle({"op": "m4", "cmd": "setup", "point": "12", "process_timezone": "UTC"})
