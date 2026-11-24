@@ -20,6 +20,8 @@ _UNSET = object()
 _LOG = logging.getLogger(__name__)
 DEFAULT_STREAM_MAX_EVENTS = 10000
 SUPERVISOR_TYPES = frozenset(("supervisor", "lead"))
+# As in backend.redact, match 32-byte unpadded base64url values embedded in text.
+_ISSUED = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048][A-Za-z0-9_-]*")
 
 # Keep the v1 definition used for seeding and historical hash checks identical.
 _DEFAULT_SUPERVISOR_V1 = {
@@ -50,6 +52,24 @@ class TerminalLeaseUnconfirmed(StoreError):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _mask_issued(value):
+    if isinstance(value, str):
+        return _ISSUED.sub("[REDACTED]", value)
+    if isinstance(value, dict):
+        return {_mask_issued(key): _mask_issued(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_mask_issued(item) for item in value]
+    return value
+
+
+def _mask_issued_json(text):
+    if not isinstance(text, str) or len(text) < 43:
+        return text
+    value = json.loads(text)
+    masked = _mask_issued(value)
+    return _json(masked) if masked != value else text
 
 
 def _now():
@@ -233,7 +253,37 @@ class Store:
                         ORDER BY seq""")
                     self._conn.execute("INSERT INTO schema_migrations VALUES(3,'stream-retention-1',?)", (_now(),))
                     self._conn.execute("PRAGMA user_version=3")
+                self._scrub_legacy_action_arguments()
             validate(3)
+
+    def _scrub_legacy_action_arguments(self):
+        # Already-version-3 ledgers can contain these values. Scrub only argument
+        # payloads and their copies, leaving action identities and references intact.
+        triggers = sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER
+        triggers_enabled = self._conn.getconfig(triggers)
+        secure_delete = self._conn.execute("PRAGMA secure_delete").fetchone()[0]
+        self._conn.create_function("mask_issued", 1, _mask_issued_json, deterministic=True)
+        try:
+            # The migration holds the writer lock. Restore the connection's guards
+            # after these payload-only updates to otherwise immutable records.
+            self._conn.setconfig(triggers, False)
+            self._conn.execute("PRAGMA secure_delete=ON")
+            self._conn.execute("""UPDATE action_invocations SET arguments=mask_issued(arguments)
+                WHERE arguments != mask_issued(arguments)""")
+            for table, column, path in (
+                ("decisions", "action", "$.arguments"),
+                ("idempotency", "response", "$.arguments"),
+                ("idempotency", "response", "$.action.arguments"),
+                ("stream_events", "data", "$.action.arguments"),
+            ):
+                arguments = f"CASE WHEN json_type({column}, '{path}')='object' THEN json_extract({column}, '{path}') END"
+                self._conn.execute(f"""UPDATE {table}
+                    SET {column}=json_set({column}, '{path}', json(mask_issued({arguments})))
+                    WHERE {arguments} != mask_issued({arguments})""")
+        finally:
+            self._conn.setconfig(triggers, triggers_enabled)
+            self._conn.execute(f"PRAGMA secure_delete={secure_delete}")
+            self._conn.create_function("mask_issued", 1, None)
 
     def _migration_backup(self, version):
         """Back up the pre-migration database while the writer lock is held."""

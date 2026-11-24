@@ -1,10 +1,12 @@
 """M3 acceptance regressions using an isolated ledger and synthetic callbacks."""
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -196,7 +198,7 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
         window = 'fixture-window-' + 'W' * 27 + 'A'
         session = 'fixture-session-' + 'S' * 26 + 'A'
         action = {'target': {'kind': 'core'}, 'action': 'notify',
-                  'arguments': {'text': f'prefix ({window}) and ({session}) suffix'}}
+                  'arguments': {'text': f'prefix\n{window} and\t{session} suffix'}}
         root = self.root / 'legacy'
         base_tree = self.root / 'base'
         base_tree.mkdir()
@@ -207,6 +209,22 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
             env={'PATH': os.defpath, 'LC_ALL': 'C'}, text=True,
             input=json.dumps([window, session, action]))
         saved = json.loads(recorded)
+
+        fields = (('action_invocations', 'arguments'), ('idempotency', 'response'),
+                  ('decisions', 'action'), ('stream_events', 'data'))
+
+        def hits(db, table, field):
+            return db.execute(f'SELECT count(*) FROM {table} WHERE instr({field}, ?) OR instr({field}, ?)',
+                              (window, session)).fetchone()[0]
+
+        def increment_ids(db):
+            return db.execute('SELECT seq, epoch, type FROM stream_events ORDER BY seq').fetchall()
+
+        db_uri = (root / 'ledger.sqlite3').as_uri() + '?mode=ro'
+        with closing(sqlite3.connect(db_uri, uri=True)) as db:
+            self.assertEqual([hits(db, *field) for field in fields], [1, 1, 1, 1])
+            legacy_increments = increment_ids(db)
+        (root / 'backups').rename(self.root / 'base-backups')
 
         with ledger(root) as store:
             reader = Backend(store, root)
@@ -229,7 +247,7 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
                     'snapshot': snapshot['objects']['decisions'][0],
                     'increment': increment['data'],
                 }
-                expected = {'text': 'prefix ([REDACTED]) and ([REDACTED]) suffix'}
+                expected = {'text': 'prefix\n[REDACTED] and\t[REDACTED] suffix'}
                 for surface, value in receipts.items():
                     with self.subTest(surface=surface):
                         self.assertEqual(value['id'], saved['id'])
@@ -243,6 +261,24 @@ class M3AcceptReworkTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 service.close()
                 reader.close()
+
+        backup, = (root / 'backups').glob('ledger-*.sqlite')
+        for location, uri in (('ledger', db_uri), ('daily backup', backup.as_uri() + '?mode=ro')):
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                self.assertEqual(increment_ids(db), legacy_increments)
+                for table, field in fields:
+                    with self.subTest(location=location, column=f'{table}.{field}'):
+                        self.assertEqual(hits(db, table, field), 0)
+        backup_bytes = backup.read_bytes()
+        self.assertTrue(all(value.encode() not in backup_bytes for value in (window, session)),
+                        'daily backup retained an issued value outside the active rows')
+
+        with ledger(root) as store:
+            invocation = store.get_action_invocation(saved['id'])
+            decision = store.get_decision(saved['decision_id'])
+            self.assertEqual(invocation['decision_id'], decision['id'])
+            self.assertTrue(invocation['arguments'] == expected, 'action arguments changed on a second open')
+            self.assertTrue(decision['action']['arguments'] == expected, 'decision arguments changed on a second open')
 
     async def test_revoke_after_event_precheck_rejects_uncommitted_legacy_event(self):
         save = self.backend.intake.files.save
