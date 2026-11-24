@@ -36,6 +36,9 @@ fi
 sed 's/choices=("offline", "real")/choices=("offline",)/' \
     "$root/plugins/dingtalk/plugin.py" > "$plugin/plugin.py"
 : > "$plugin/synthetic.ndjson"
+plugin="$app/Contents/Resources/plugins/schedule"
+mkdir -p "$plugin"
+cp "$root/plugins/schedule/manifest.json" "$root/plugins/schedule/plugin.py" "$plugin/"
 cp "$root/bin/anpai" "$app/Contents/Resources/libexec/anpai"
 cp "$root/mac/Resources/anpai" "$app/Contents/Resources/bin/anpai"
 # SwiftPM resource bundles, if any, are looked up from the app Resources directory.

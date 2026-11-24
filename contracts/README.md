@@ -221,9 +221,9 @@ Bot.listen 和 Line.inputs 使用 `{version:1,rules:[...]}`，不再接受任意
 
 `GET /v1/plugins/schedule/plans` 接受 `limit` 和 `after`，返回 `{items,next_after}`。`GET /v1/plugins/schedule/plans/{id}` 返回计划，未知 ID 返回 `404`。两者仅接受本机窗口身份。确认水位反映投递状态，配置 revision 不随水位推进。
 
-`timezone` 须为 tzdb 可识别的显式 IANA 名称，允许 UTC。缺失、空值、未知名称、本机隐式时区和文件路径返回 `400 INVALID_REQUEST`。`schedule` 最长 256 字符，按分钟、小时、月日、月、星期填写五段数字 cron。允许逗号列表、闭区间、通配符，以及区间和通配符上的正整数步长。周日为 0 或 7。月日和星期都不是裸 `*` 时取 OR，其余取 AND。DST 跳过不存在的本地时刻，重复的本地时刻对应两个不同的 UTC 时段。非法登记不改变计划、版本或 Event 数量。
+`timezone` 须与 tzdb 名录中的显式 IANA 名称大小写完全一致，允许 UTC。缺失、空值、未知名称、本机隐式时区和文件路径返回 `400 INVALID_REQUEST`。`schedule` 最长 256 字符，按分钟、小时、月日、月、星期填写五段数字 cron。允许逗号列表、闭区间、通配符，以及区间和通配符上的正整数步长。周日为 0 或 7。月日和星期都不是裸 `*` 时取 OR，其余取 AND。DST 跳过不存在的本地时刻，重复的本地时刻对应两个不同的 UTC 时段。非法登记不改变计划、版本或 Event 数量。
 
-宿主经私有 stdio 发 `schedule.scan`，参数为 `{utc,plans:[{id,kind,schedule,timezone,after_utc}]}`。扫描窗口为 `(after_utc,utc]`，首次以下达计划的登记时间为下界。每次推进每个计划只选择最近一个匹配时段。插件通过既有 `event.emit` 投递，source 和 sender_id 为 schedule，原文对象含 `kind`、`plan_id`、`nominal_utc`，业务键为 `<plan_id>:<nominal_utc>`。UTC 时刻用秒精度的 `Z` 表示。宿主检查内置插件身份、启用状态、权限、计划和候选时段。Event 与确认水位同事务写入，重复投递保留原 Event ID。`schedule.scan` 仅在本批应投递事件均获得持久 ACK 时回 `{accepted:true}`。
+宿主经私有 stdio 发 `schedule.scan`，参数为 `{utc,plans:[{id,kind,schedule,timezone,after_utc}]}`。扫描窗口为 `(after_utc,utc]`，首次以下达计划的登记时间为下界。每次推进每个计划只选择最近一个匹配时段。插件通过既有 `event.emit` 投递，source 和 sender_id 为 schedule，原文对象含 `kind`、`plan_id`、`nominal_utc`，业务键为 `<plan_id>:<nominal_utc>`。UTC 时刻用秒精度的 `Z` 表示。宿主检查内置插件身份、启用状态、权限、计划和候选时段。Event 与确认水位同事务写入，同一业务键和已存原文完全相同时，重复投递复用原 Event 并确认，无需再次路由。原文不同则拒绝。`schedule.scan` 仅在本批应投递事件均获得持久 ACK 时回 `{accepted:true}`。
 
 动作 parameters 是 JSON Schema 的受限子集：object、具名标量属性（string/integer/number/boolean）、required、additionalProperties=false；服务校验声明中 required 必须属于 properties，枚举值类型与声明一致，拒绝引用、脚本、嵌套或未知关键词，并在调用前按该 schema 验证 arguments。插件动作 HTTP 路径中的 id/action 必须与请求体完全一致，并且动作在该插件清单中声明；否则拒绝调用。扩展参数类型须另行版本化。面板清单只声明描述，实时数据用 `GET /v1/plugins/{id}/panels/{panel}` 获取。
 

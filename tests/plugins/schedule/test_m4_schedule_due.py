@@ -182,6 +182,17 @@ class HostTests(unittest.TestCase):
             self.call("get_schedule_plan", params={"id": "missing"})
         self.assertEqual(error.exception.status, 404)
 
+    def test_wrong_timezone_case_is_rejected_without_writes(self):
+        changes = self.store._conn.total_changes
+        for zone in ("asia/taipei", "Asia/TAIPEI", "utc"):
+            with self.subTest(zone=zone):
+                with self.assertRaises(APIError) as error:
+                    self.create(plan(timezone=zone))
+                self.assertEqual((error.exception.status, error.exception.code), (400, "INVALID_REQUEST"))
+                self.assertEqual(self.store._conn.total_changes, changes)
+        self.assertEqual(self.call("get_schedule_plans")[1], {"items": [], "next_after": None})
+        self.assertEqual(self.store.list_events()["items"], [])
+
     def test_m4_clock_runs_real_stdio_and_persists_events_and_watermarks(self):
         with self.assertRaisesRegex(ValueError, "unsupported M4 test point"):
             self.mode.handle({**SETUP, "point": "99"})
@@ -217,6 +228,30 @@ class HostTests(unittest.TestCase):
             self.assertEqual({e["id"]: e["dedupe_key"] for e in reopened.list_events()["items"]}, retained)
             self.assertEqual(ScheduleLedger(reopened).get("weekly")["last_confirmed_nominal_utc"],
                              "2026-11-22T16:10:00Z")
+
+    def test_real_stdio_replay_after_scan_reuses_confirmed_event(self):
+        self.mode.handle(SETUP)
+        self.tick(START)
+        self.create(plan())
+        due = START.replace(hour=16, minute=5)
+        self.assertEqual(self.tick(due), {"idle": True})
+        original, = self.store.list_events()["items"]
+        watermark = self.store.stream_high_watermark()
+
+        def rescan(item):
+            connection = self.runtime.schedule_builtin
+            return asyncio.run_coroutine_threadsafe(
+                self.runtime.host.scan_schedule(connection, scan_input(START, due, item)),
+                self.runtime.loop).result(5)
+
+        with patch.object(self.runtime, "schedule", wraps=self.runtime.schedule) as route:
+            self.assertEqual(rescan(plan()), {"accepted": True})
+            self.assertEqual(rescan(plan() | {"kind": "weekly"}), {"accepted": False})
+            route.assert_not_called()
+        self.assertEqual(self.store.list_events()["items"], [original])
+        self.assertEqual(self.store.stream_high_watermark(), watermark)
+        self.assertEqual(self.runtime.plans.get("daily")["last_confirmed_nominal_utc"],
+                         schedule_rules.utc_stamp(due))
 
     def test_schedule_rejects_forged_and_ungranted_sources(self):
         through = START.replace(hour=16, minute=5)

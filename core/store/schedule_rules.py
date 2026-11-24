@@ -6,7 +6,8 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+from functools import cache
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
 
 
 UTC = timezone.utc
@@ -97,6 +98,12 @@ PLAN_FIELDS = ("id", "kind", "schedule", "timezone")
 ZONE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*")
 
 
+@cache
+def _timezone_names():
+    # ZoneInfo can open the wrong casing on a case-insensitive filesystem.
+    return frozenset(available_timezones())
+
+
 @dataclass(frozen=True)
 class Plan:
     id: str
@@ -116,6 +123,8 @@ class Plan:
         if (not isinstance(zone, str) or len(zone) > 128 or not ZONE.fullmatch(zone)
                 or zone in {"localtime", "posixrules"} or zone.startswith(("right/", "posix/"))):
             raise ValueError("expected explicit IANA timezone")
+        if zone not in _timezone_names():
+            raise ValueError("unknown IANA timezone")
         try:
             parsed_zone = ZoneInfo(zone)
         except (ValueError, ZoneInfoNotFoundError):

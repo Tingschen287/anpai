@@ -181,10 +181,8 @@ class SchemaTests(unittest.TestCase):
                     validate({'$ref': '#/components/schemas/' + schema}, base | patch)
 
     def test_embedded_components_match_openapi(self):
-        http_only = {'SchedulePlanInput', 'SchedulePlan'}
-        shared = {name: schema for name, schema in API['components']['schemas'].items() if name not in http_only}
         for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
-            self.assertEqual(read(name)['components'], {'schemas': shared}, name)
+            self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)
 
     def test_schedule_plan_http_shapes(self):
         route = '/v1/plugins/schedule/plans'

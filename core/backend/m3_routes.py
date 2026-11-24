@@ -3,14 +3,18 @@ import copy
 
 from core.api import APIError
 from core.gate import gate_for
+from core.plugin_host.schema import valid
 from core.store import schedule_rules
 
 from .decisions import create_decision
 from .events import rows
 from .redact import action_history as safe_action_history
-from .registry import caller, if_match, page_args, validate
+from .registry import API, caller, if_match, page_args, validate
 from .sessions import content_ref
 from .tasks import header
+
+
+_PLAN_INPUT = API['paths']['/v1/plugins/schedule/plans']['post']['requestBody']['content']['application/json']['schema']
 
 
 def _m3(backend):
@@ -171,7 +175,8 @@ def create_schedule_plan(backend, params, query, body, headers):
     _schedule_window(headers)
     if not header(headers, 'Idempotency-Key'):
         raise APIError(400, 'INVALID_REQUEST')
-    validate('SchedulePlanInput', body)
+    if not valid(_PLAN_INPUT, body, API):
+        raise APIError(400, 'INVALID_REQUEST')
     m3 = _m3(backend)
 
     def create():

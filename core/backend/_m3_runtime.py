@@ -281,17 +281,19 @@ class M3Runtime:
             return complete
 
     async def _emit_schedule(self, plugin_id, params):
-        expected = self._schedule_expected.get(params['dedupe_key'])
-        if (plugin_id != 'schedule' or not self.is_schedule_builtin() or expected is None
-                or params.keys() != expected.keys()
-                or any(params[key] != expected[key] for key in ('source', 'sender_id'))):
+        if (plugin_id != 'schedule' or not self.is_schedule_builtin()
+                or params.keys() != {'source', 'sender_id', 'dedupe_key', 'raw_text'}
+                or params['source'] != 'schedule' or params['sender_id'] != 'schedule'):
             raise StoreError('FORBIDDEN')
-        body = json.loads(expected['raw_text'])
-        try:
-            if loads(params['raw_text']) != body:
-                raise ValueError
-        except (ValueError, RecursionError):
-            raise StoreError('INVALID_REQUEST') from None
+        expected = self._schedule_expected.get(params['dedupe_key'])
+        event, fresh = await asyncio.to_thread(self._receive_schedule, params, expected)
+        if expected is not None:
+            self._schedule_acked.add(params['dedupe_key'])
+        if fresh:
+            self.schedule(event['id'])
+        return {'accepted': True}
+
+    def _receive_schedule(self, params, expected):
         fresh = False
 
         def receipt(event, inserted):
@@ -302,13 +304,28 @@ class M3Runtime:
             if inserted:
                 self.plans.confirm(body['plan_id'], body['nominal_utc'])
                 fresh = True
+            elif (event['sender_id'] != params['sender_id'] or event['trust'] != 'external'
+                  or 'group_id' in event or 'thread_id' in event
+                  or self.intake.files.read(event['raw_ref']) != params['raw_text']):
+                raise StoreError('CONFLICT')
 
-        event = await asyncio.to_thread(self.intake.receive, **expected, principal='plugin:schedule',
-                                        trust='external', source_receipt=receipt)
-        self._schedule_acked.add(expected['dedupe_key'])
-        if fresh:
-            self.schedule(event['id'])
-        return {'accepted': True}
+        with self.backend.store._lock:
+            event = self.plans.event_by_key(params['dedupe_key'])
+            if event is not None:
+                receipt(event, False)
+                return event, False
+
+        if expected is None:
+            raise StoreError('FORBIDDEN')
+        body = json.loads(expected['raw_text'])
+        try:
+            if loads(params['raw_text']) != body:
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise StoreError('INVALID_REQUEST') from None
+        event = self.intake.receive(**expected, principal='plugin:schedule',
+                                    trust='external', source_receipt=receipt)
+        return event, fresh
 
     async def panel(self, plugin_id, params, authorization):
         if not authorization.enabled or 'panels.update' not in authorization.grants:

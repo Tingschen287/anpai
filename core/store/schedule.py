@@ -55,6 +55,12 @@ class ScheduleLedger:
                 SELECT id,kind,schedule,timezone,coalesce(last_confirmed_nominal_utc,created_utc) AS after_utc
                 FROM schedule_plans ORDER BY rowid""")]
 
+    def event_by_key(self, dedupe_key):
+        with self.store._lock:
+            row = self.db.execute("SELECT id FROM events WHERE source='schedule' AND dedupe_key=?",
+                                  (dedupe_key,)).fetchone()
+            return self.store.get_event(row['id']) if row else None
+
     def confirm(self, plan_id, nominal_utc):
         with self.store._write():
             updated = self.db.execute("""
