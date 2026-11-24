@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import argparse
 import copy
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,7 @@ import test_projectctl as fixture_module
 CONTROLLER = Path(__file__).resolve().parents[1]
 REPO = CONTROLLER.parent
 SPLIT = "f2203aec68819648e84b9ea0cc933fa76f6d728b"
+N080_IMPLEMENTATION = "e773f6175e618914890dae4601628931648f97e4"
 LEDGER = Path("4.eval/control/events.jsonl")
 HEAD = Path("4.eval/control/ledger-head.json")
 TIMESTAMP = re.compile(r"\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)\b")
@@ -42,6 +46,195 @@ def digest(value):
 def canonical(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False,
                       separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+class DrainGate:
+    """Fixture admission gate, tracking the actual controller processes."""
+
+    def __init__(self, case):
+        self.case = case
+        self.paused = False
+        self.processes = []
+        self.accepted = 0
+        self.rejected = 0
+
+    def launch(self, arguments):
+        if self.paused:
+            self.rejected += 1
+            raise RuntimeError("controller callers are paused")
+        process = self.case.invoke("original", arguments, background=True)
+        self.processes.append(process)
+        self.accepted += 1
+        return process
+
+    def require_drained(self):
+        if not self.paused or any(process.poll() is None for process in self.processes):
+            raise RuntimeError("controller callers have not drained")
+
+
+class CutoverFixture:
+    """Apply the original patches to synthetic preimages, never to the workspace."""
+
+    def __init__(self, case, gate):
+        self.case = case
+        self.gate = gate
+        self.workspace = case.stages["original"]["workspace"]
+        self.assets = self.workspace / "01.assets"
+        self.project = case.stages["original"]["project"]
+        self.evidence = Path(os.environ["ANPAI_M4_N080_EVIDENCE"]).resolve()
+        manifest = json.loads((self.evidence / "evidence-manifest.json").read_text())
+        self.patches = {name: self.evidence / name for name in
+                        ("assets-cutover.patch", "workspace-docs.patch")}
+        for name, path in self.patches.items():
+            case.assertEqual(digest(path.read_bytes()), manifest[name]["sha256"], name)
+        self.documents = {}
+        for name, base in (("assets-cutover.patch", self.assets),
+                           ("workspace-docs.patch", self.workspace)):
+            self.documents.update(self.make_preimages(self.patches[name], base))
+        # Derive the forward README from the verified original patch in a
+        # separate copy, before the system under test applies that patch.
+        readme = self.assets / "project-control/README.md"
+        before = readme.read_bytes()
+        with tempfile.TemporaryDirectory(prefix="patch-reference-", dir=case.root) as tmp:
+            reference = Path(tmp)
+            reference_readme = reference / "project-control/README.md"
+            reference_readme.parent.mkdir(parents=True)
+            reference_readme.write_bytes(before)
+            self.git_apply("assets-cutover.patch", reference,
+                           "--include=project-control/README.md")
+            self.forward_readme = reference_readme.read_bytes()
+        case.assertTrue(self.forward_readme != before, "patch does not change README")
+        self.switches = 0
+
+    def make_preimages(self, patch, base):
+        # The real workspace documents are never copied. Reconstruct only the
+        # unchanged/deleted lines in the patch, padding gaps with synthetic text.
+        # The eight original controller files were already reconstructed from
+        # their frozen Git commit and verified against the n080 manifest.
+        lines = patch.read_text().splitlines(keepends=True)
+        files = {}
+        current = None
+        index = 0
+        while index < len(lines):
+            line = lines[index]
+            if line.startswith("--- a/") and index + 1 < len(lines) and lines[index + 1].startswith("+++ b/"):
+                relative = Path(line[6:].strip())
+                self.case.assertFalse(relative.is_absolute() or ".." in relative.parts)
+                current = relative if relative.parts[0] != "project-control" else None
+                if current is not None:
+                    files.setdefault(current, [])
+                index += 2
+                continue
+            match = re.match(r"@@ -(\d+)(?:,(\d+))? \+\d+(?:,\d+)? @@", line)
+            if match and current is not None:
+                start, count = int(match[1]), int(match[2] or 1)
+                content = files[current]
+                self.case.assertLessEqual(len(content), start - 1)
+                content.extend(["synthetic padding\n"] * (start - 1 - len(content)))
+                consumed = 0
+                index += 1
+                while consumed < count:
+                    item = lines[index]
+                    if item.startswith((" ", "-")):
+                        content.append(item[1:])
+                        consumed += 1
+                    else:
+                        self.case.assertTrue(item.startswith("+"), item[:40])
+                    index += 1
+                continue
+            index += 1
+        paths = {}
+        for relative, content in files.items():
+            path = base / relative
+            self.case.assertTrue(path.resolve().is_relative_to(self.case.root))
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("".join(content), encoding="utf-8")
+            paths[(base, relative)] = path
+        self.case.assertTrue(paths)
+        return paths
+
+    def git_apply(self, name, base, *flags, expected=0):
+        self.case.assertTrue(base.resolve().is_relative_to(self.case.root))
+        self.case.assertTrue(base.resolve().is_relative_to(Path("/private/tmp").resolve()))
+        result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "apply",
+                                 "--no-index", *flags, str(self.patches[name])],
+                                cwd=base, env=self.case.env, capture_output=True, text=True,
+                                timeout=30)
+        if expected is not None:
+            self.case.assertEqual(result.returncode, expected, result.stderr)
+        return result
+
+    def check_forward(self):
+        self.git_apply("assets-cutover.patch", self.assets, "--check")
+        self.git_apply("workspace-docs.patch", self.workspace, "--check")
+
+    def apply_assets(self):
+        self.gate.require_drained()
+        self.git_apply("assets-cutover.patch", self.assets, "--check")
+        self.git_apply("assets-cutover.patch", self.assets)
+        self.switches += 1
+
+    def apply_docs(self, *flags, expected=0):
+        self.gate.require_drained()
+        return self.git_apply("workspace-docs.patch", self.workspace, *flags, expected=expected)
+
+    def reverse(self, name, base, *flags):
+        self.gate.require_drained()
+        self.git_apply(name, base, "--reverse", "--check", *flags)
+        self.git_apply(name, base, "--reverse", *flags)
+
+    def hashes(self):
+        def tree(root):
+            result = {}
+            for path in sorted(root.rglob("*")):
+                self.case.assertFalse(path.is_symlink(), str(path))
+                if path.is_file():
+                    result[str(path.relative_to(root))] = digest(path.read_bytes())
+            return result
+
+        history = {}
+        for name in ("commit.txt", "history-map.json", "live-controller-before.json",
+                     "evidence-manifest.json"):
+            history[name] = digest((self.evidence / name).read_bytes())
+        # Read the original n080 node's historical records without copying
+        # the real project or retaining/printing any record contents.
+        source_ledger = self.evidence.parents[2] / LEDGER
+        records = []
+        for line in source_ledger.read_bytes().splitlines():
+            if line.strip() and json.loads(line).get("node_id") == "n080_projectctl_home":
+                records.append(digest(line))
+        self.case.assertTrue(records, "n080 node history is missing")
+        history["n080-node-events"] = digest(canonical(records))
+        history["split-revisions"] = digest(subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "rev-list", SPLIT],
+            cwd=REPO, env=self.case.env, capture_output=True, check=True).stdout)
+        return {
+            "entry": tree(self.assets / "project-control"),
+            "docs": {str(path.relative_to(self.workspace)): digest(path.read_bytes())
+                     for path in self.documents.values()},
+            "project": tree(self.project),
+            "history": history,
+            # Includes all affected directories, so extra files such as .rej
+            # cannot disappear from the comparison of known preimage paths.
+            "workspace": tree(self.workspace),
+        }
+
+    def assert_unchanged(self, baseline):
+        actual = self.hashes()
+        for category in baseline:
+            self.case.assertEqual(actual[category], baseline[category], category)
+
+    def assert_forwarder(self):
+        entry_dir = self.assets / "project-control"
+        self.case.assertEqual(sorted(path.name for path in entry_dir.iterdir()),
+                              ["README.md", "projectctl.py"])
+        self.case.assertTrue((entry_dir / "README.md").read_bytes() == self.forward_readme,
+                             "forward README differs from verified patch target")
+        historical = subprocess.run(
+            ["git", "-c", "core.hooksPath=/dev/null", "show",
+             f"{N080_IMPLEMENTATION}:project-control/compat/projectctl.py"],
+            cwd=REPO, env=self.case.env, capture_output=True, check=True).stdout
+        self.case.assertEqual((entry_dir / "projectctl.py").read_bytes(), historical)
 
 
 class M4MigrationTests(unittest.TestCase):
@@ -127,7 +320,7 @@ class M4MigrationTests(unittest.TestCase):
         self.assertFalse(data["project"].is_symlink())
 
     def invoke(self, stage, arguments, *, cwd=None, explicit_project=True, env=None,
-               relative_entry=False):
+               relative_entry=False, background=False):
         self.assert_safe_stage(stage)
         data = self.stages[stage]
         self.assertTrue(Path(cwd or data["project"]).resolve().is_relative_to(self.root))
@@ -151,6 +344,19 @@ class M4MigrationTests(unittest.TestCase):
         self.assertTrue((project / "work-graph.yaml").is_file())
         self.assertTrue(final_path.is_relative_to(project), final_path)
         self.assertTrue(final_path.is_relative_to(Path("/private/tmp").resolve()), final_path)
+        if background:
+            process = subprocess.Popen(command, cwd=working_dir,
+                                       env=self.env if env is None else env,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                       text=True, start_new_session=True)
+
+            def reap():
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.communicate(timeout=10)
+
+            self.addCleanup(reap)
+            return process
         return subprocess.run(command, cwd=working_dir,
                               env=self.env if env is None else env,
                               capture_output=True, text=True, timeout=30)
@@ -690,6 +896,299 @@ class M4MigrationTests(unittest.TestCase):
                 self.assertEqual(changed, [fault])
                 if fault == "fallback":
                     self.assertEqual(counter.read_text(), "1")
+
+    def cutover_project(self, *, blocking=False):
+        """Build a genuine running attempt entirely in the original-stage copy."""
+        stage = "original"
+        self.assert_safe_stage(stage)
+        project = self.stages[stage]["project"]
+        fixture = fixture_module.ProjectCtlTests("runTest")
+        fixture.root = project
+        ready = project / "4.eval/verification-ready"
+        release = project / "4.eval/verification-release"
+        finished = project / "4.eval/verification-finished"
+        if blocking:
+            script = project / "0.context/blocking-check.py"
+            script.write_text(
+                "from pathlib import Path\nimport time\n"
+                "ready = Path('4.eval/verification-ready')\n"
+                "release = Path('4.eval/verification-release')\n"
+                "ready.write_text('running')\n"
+                "deadline = time.monotonic() + 50\n"
+                "while not release.exists() and time.monotonic() < deadline:\n"
+                "    time.sleep(0.02)\n"
+                "assert release.exists(), 'verification barrier timed out'\n"
+                "assert Path('2.code/out.txt').read_text() == 'ok'\n"
+                "Path('4.eval/verification-finished').write_text('finished')\n",
+                encoding="utf-8")
+            graph = fixture._load_graph()
+            graph["nodes"][0]["verification"]["commands"] = [
+                f"{shlex.quote(sys.executable)} 0.context/blocking-check.py"]
+            fixture._save_graph(graph)
+            self.set_stable_mtime(project / "work-graph.yaml")
+        for arguments in (["init", "--project-id", "demo-project", "--actor", "planner"],
+                          ["start", "build", "--actor", "worker-a", "--model", "glm"]):
+            result = self.invoke(stage, ["--format", "json", *arguments])
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        fixture._write("2.code/out.txt", "ok")
+        fixture._record_build_loop("synthetic attempt finished")
+        for relative in ("2.code/out.txt", "4.eval/loops/build.md"):
+            self.set_stable_mtime(project / relative)
+        arguments = ["--format", "json", "submit", "build", "--actor", "worker-a",
+                     "--summary", "synthetic verification"]
+        gate = DrainGate(self)
+        if not blocking:
+            result = self.invoke(stage, arguments)
+            self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+            self.assertTrue((project / "4.eval/control/evidence").is_dir())
+        return gate, arguments, ready, release, finished
+
+    def assert_valid_chain(self):
+        result = self.invoke("original", ["--format", "json", "verify-chain"])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        chain = json.loads(result.stdout)["result"]
+        self.assertTrue(chain["chain_ok"] and chain["spec_ok"])
+        return result
+
+    def assert_rejected_chain(self, result):
+        self.assertNotEqual(result.returncode, 0)
+        details = json.loads(result.stdout)["result"]
+        self.assertFalse(details["chain_ok"])
+        self.assertTrue(any("event_sha256 mismatch" in error
+                            for error in details["chain_errors"]))
+
+    def test_pause_and_drain_inflight_verification(self):
+        gate, arguments, ready, release, finished = self.cutover_project(blocking=True)
+        process = gate.launch(arguments)
+        deadline = time.monotonic() + 20
+        while not ready.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(ready.is_file(), "real verification did not reach the barrier")
+        self.assertIsNone(process.poll(), "submit exited before the barrier was released")
+        # The controller intentionally releases this lock while checks run.
+        lock = self.stages["original"]["project"] / "4.eval/control/.projectctl.lock"
+        with lock.open("r+") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        before = (self.stages["original"]["project"] / LEDGER).read_bytes()
+        gate.paused = True
+        with self.assertRaisesRegex(RuntimeError, "paused"):
+            gate.launch(["--format", "json", "validate"])
+        self.assertEqual((gate.accepted, gate.rejected), (1, 1))
+        cutover = CutoverFixture(self, gate)
+        cutover.check_forward()
+        original_entry = digest(self.stages["original"]["entry"].read_bytes())
+        with self.assertRaisesRegex(RuntimeError, "not drained"):
+            cutover.apply_assets()
+        self.assertEqual(cutover.switches, 0)
+        self.assertEqual(digest(self.stages["original"]["entry"].read_bytes()), original_entry)
+        self.assertEqual((self.stages["original"]["project"] / LEDGER).read_bytes(), before)
+        release.write_text("continue", encoding="ascii")
+        stdout, stderr = process.communicate(timeout=30)
+        self.assertEqual(process.returncode, 0, stdout + stderr)
+        self.assertTrue(finished.is_file())
+        self.assertNotEqual((self.stages["original"]["project"] / LEDGER).read_bytes(), before)
+        events = [json.loads(line) for line in
+                  (self.stages["original"]["project"] / LEDGER).read_text().splitlines()]
+        self.assertEqual(events[-1]["event_type"], "node_submitted")
+        self.assert_valid_chain()
+        baseline = cutover.hashes()
+        gate.require_drained()
+        cutover.apply_assets()
+        self.assertEqual(cutover.switches, 1)
+        cutover.assert_forwarder()
+        cutover.reverse("assets-cutover.patch", cutover.assets)
+        cutover.assert_unchanged(baseline)
+
+    def test_apply_patch_and_inject_partial_cutover_failure(self):
+        gate, _, _, _, _ = self.cutover_project()
+        gate.paused = True
+        cutover = CutoverFixture(self, gate)
+        cutover.check_forward()
+        baseline = cutover.hashes()
+        doc = cutover.workspace / "AGENTS.md"
+        before = doc.read_bytes()
+        original_validation = self.invoke("original", ["--format", "json", "validate"])
+        self.assertEqual(original_validation.returncode, 0)
+        cutover.apply_assets()
+        cutover.assert_forwarder()
+        forwarded = self.invoke("original", ["--format", "json", "validate"])
+        self.assertEqual((forwarded.returncode, forwarded.stdout, forwarded.stderr),
+                         (original_validation.returncode, original_validation.stdout,
+                          original_validation.stderr))
+        # Break a real hunk only after both original patches have passed --check.
+        # --reject applies other documents and returns a real nonzero exit.
+        doc.write_text("synthetic injected hunk mismatch\n", encoding="utf-8")
+        failed = cutover.apply_docs("--reject", expected=None)
+        self.assertNotEqual(failed.returncode, 0)
+        rejected = doc.with_name(doc.name + ".rej")
+        self.assertTrue(rejected.is_file())
+        self.assertEqual(doc.read_text(), "synthetic injected hunk mismatch\n")
+        applied = []
+        for (base, relative), path in cutover.documents.items():
+            if base != cutover.workspace or path == doc:
+                continue
+            self.assertNotEqual(digest(path.read_bytes()), baseline["docs"][str(relative)])
+            applied.append(relative)
+        self.assertEqual(len(applied), 4)
+        # Reverse each successfully applied file, then restore the failed
+        # preimage from the recorded bytes and remove Git's rejection file.
+        for relative in applied:
+            cutover.reverse("workspace-docs.patch", cutover.workspace,
+                            f"--include={relative.as_posix()}")
+        doc.write_bytes(before)
+        rejected.unlink()
+        cutover.reverse("assets-cutover.patch", cutover.assets)
+        cutover.assert_unchanged(baseline)
+        restored = self.invoke("original", ["--format", "json", "validate"])
+        self.assertEqual((restored.returncode, restored.stdout, restored.stderr),
+                         (original_validation.returncode, original_validation.stdout,
+                          original_validation.stderr))
+        self.assert_valid_chain()
+
+    def test_restore_entry_docs_and_protected_artifacts(self):
+        gate, _, _, _, _ = self.cutover_project()
+        cutover = CutoverFixture(self, gate)
+        cutover.check_forward()
+        baseline = cutover.hashes()
+        self.assertIn(str(LEDGER), baseline["project"])
+        self.assertIn(str(HEAD), baseline["project"])
+        self.assertIn("work-graph.yaml", baseline["project"])
+        self.assertTrue(any(name.startswith("4.eval/control/evidence/") for name in baseline["project"]))
+        original = self.assert_valid_chain()
+        with self.assertRaisesRegex(RuntimeError, "not drained"):
+            cutover.apply_assets()  # A completed process is insufficient without pausing callers.
+        self.assertEqual(cutover.switches, 0)
+        gate.paused = True
+        cutover.apply_assets()
+        cutover.apply_docs()
+        cutover.assert_forwarder()
+        forwarded = self.assert_valid_chain()
+        self.assertEqual((forwarded.returncode, forwarded.stdout, forwarded.stderr),
+                         (original.returncode, original.stdout, original.stderr))
+        self.assertNotEqual(cutover.hashes()["docs"], baseline["docs"])
+        self.assertEqual(cutover.hashes()["project"], baseline["project"])
+        self.assertEqual(cutover.hashes()["history"], baseline["history"])
+        # A changed document prevents a destructive reverse; restore it and retry.
+        doc = cutover.workspace / "AGENTS.md"
+        patched = doc.read_bytes()
+        doc.write_text("synthetic later edit\n", encoding="utf-8")
+        conflict = cutover.git_apply("workspace-docs.patch", cutover.workspace,
+                                    "--reverse", "--check", expected=None)
+        self.assertNotEqual(conflict.returncode, 0)
+        self.assertEqual(doc.read_text(), "synthetic later edit\n")
+        doc.write_bytes(patched)
+        cutover.reverse("workspace-docs.patch", cutover.workspace)
+        cutover.reverse("assets-cutover.patch", cutover.assets)
+        cutover.assert_unchanged(baseline)
+        restored = self.assert_valid_chain()
+        self.assertEqual((restored.returncode, restored.stdout, restored.stderr),
+                         (original.returncode, original.stdout, original.stderr))
+
+        # Each protected category must detect a real changed file. History is
+        # read-only evidence, so corrupt the recorded comparison value instead.
+        candidates = [cutover.assets / "project-control/projectctl.py",
+                      cutover.workspace / "AGENTS.md",
+                      cutover.project / LEDGER, cutover.project / HEAD,
+                      cutover.project / "work-graph.yaml",
+                      next(path for path in (cutover.project / "4.eval/control/evidence").rglob("*")
+                           if path.is_file())]
+        for path in candidates:
+            with self.subTest(changed=path.relative_to(self.root)):
+                original_bytes, stat = path.read_bytes(), path.stat()
+                path.write_bytes(original_bytes + b"synthetic tamper\n")
+                with self.assertRaises(AssertionError):
+                    cutover.assert_unchanged(baseline)
+                path.write_bytes(original_bytes)
+                os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        missing = candidates[0]
+        saved = missing.read_bytes()
+        missing.unlink()
+        with self.assertRaises(AssertionError):
+            cutover.assert_unchanged(baseline)
+        missing.write_bytes(saved)
+        for name in ("split-revisions", "n080-node-events"):
+            history_fault = copy.deepcopy(baseline)
+            history_fault["history"][name] = "0" * 64
+            with self.subTest(history=name), self.assertRaises(AssertionError):
+                cutover.assert_unchanged(history_fault)
+        cutover.assert_unchanged(baseline)
+
+    def test_corrupt_chain_rejected(self):
+        gate, _, _, _, _ = self.cutover_project()
+        healthy = self.assert_valid_chain()
+        with self.assertRaises(AssertionError):
+            self.assert_rejected_chain(healthy)
+        gate.paused = True
+        cutover = CutoverFixture(self, gate)
+        cutover.check_forward()
+        cutover.apply_assets()
+        cutover.assert_forwarder()
+        self.assert_valid_chain()  # The old entry now executes the new controller.
+        project = self.stages["original"]["project"]
+        ledger = project / LEDGER
+        lines = ledger.read_text().splitlines()
+        first = json.loads(lines[0])
+        first["event_sha256"] = "0" * 64
+        lines[0] = json.dumps(first, ensure_ascii=False, sort_keys=True)
+        ledger.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        result = self.invoke("original", ["--format", "json", "verify-chain"])
+        self.assert_rejected_chain(result)
+        with self.assertRaises(AssertionError):
+            self.assert_rejected_chain(subprocess.CompletedProcess(result.args, 0,
+                                                                    result.stdout, result.stderr))
+
+    def test_switched_controller_accepting_bad_chain_is_detected(self):
+        target = self.stages["original"]["checkout"] / "project-control/projectctl.py"
+        source = target.read_text(encoding="utf-8")
+        expected = 'if isinstance(result, dict) and result.get("audit_failed"):\n        return 2'
+        self.assertEqual(source.count(expected), 1)
+        target.write_text(source.replace(expected, expected.replace("return 2", "return 0")),
+                          encoding="utf-8")
+        with self.assertRaisesRegex(AssertionError, "0 == 0"):
+            self.test_corrupt_chain_rejected()
+
+    def test_cutover_leaving_old_readme_is_detected(self):
+        apply = CutoverFixture.git_apply
+        applied = []
+
+        def omit_readme(fixture, name, base, *flags, expected=0):
+            if (name == "assets-cutover.patch" and base == fixture.assets
+                    and ("--check" not in flags or "--reverse" in flags)):
+                flags = (*flags, "--exclude=project-control/README.md")
+                if "--reverse" not in flags:
+                    applied.append(True)
+            return apply(fixture, name, base, *flags, expected=expected)
+
+        with mock.patch.object(CutoverFixture, "git_apply", new=omit_readme):
+            with self.assertRaisesRegex(AssertionError, "forward README differs"):
+                self.test_apply_patch_and_inject_partial_cutover_failure()
+        self.assertEqual(applied, [True])
+
+    def test_rollback_leaving_reject_file_is_detected(self):
+        unlink = Path.unlink
+        rejected = []
+
+        def keep_reject(path, *args, **kwargs):
+            if path.name == "AGENTS.md.rej":
+                rejected.append(path)
+                return None
+            return unlink(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "unlink", new=keep_reject):
+            with self.assertRaisesRegex(AssertionError, "workspace"):
+                self.test_apply_patch_and_inject_partial_cutover_failure()
+        self.assertEqual(len(rejected), 1)
+        self.assertTrue(rejected[0].is_file())
+
+    def test_background_invocation_checks_the_final_project_path(self):
+        for arguments in (["--project", "/outside-synthetic-project", "start", "build"],
+                          ["--proj=/outside-synthetic-project", "start", "build"],
+                          ["--project=.", "start", "build"]):
+            with self.subTest(arguments=arguments), mock.patch.object(subprocess, "Popen") as spawn:
+                with self.assertRaises(AssertionError):
+                    self.invoke("original", arguments, background=True)
+                spawn.assert_not_called()
 
 
 if __name__ == "__main__":
