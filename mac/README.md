@@ -87,7 +87,7 @@ swift test --disable-automatic-resolution --disable-keychain --disable-netrc --d
 
 `swift test` 默认不显示窗口（真实 NSWindow 的测试会跳过）；`ANPAI_WINDOW_TESTS=1 swift test` 只在里程碑验收时手动跑，两次间隔至少 10 分钟。
 
-合并前在本机运行 `scripts/checks/local-ci.sh <PR号|提交SHA>`，只对已审阅、可信的提交运行。
+合并前在本机运行 `scripts/checks/local-ci.sh <PR号|提交SHA> /private/tmp/project-copy`，只对已审阅、可信的提交运行。第二个参数是 `/tmp` 下的项目隔离副本，准备方法见 [`docs/projectctl-migration.md`](../docs/projectctl-migration.md)。
 脚本在临时工作树安装开发依赖，并执行 `scripts/checks/smoke.sh` 中列出的无窗口 Swift 测试类。
 日志保存在 `~/ai/tmp/local-ci/<SHA>.log`。用 SHA 运行时先推送该提交，脚本会把结果写到该提交的 `local/smoke` 状态。
 合并前在 PR 页面确认当前 head 的 `local/smoke` 为绿色。PR 更新后要重新运行。
