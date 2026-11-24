@@ -39,6 +39,40 @@ sed 's/choices=("offline", "real")/choices=("offline",)/' \
 plugin="$app/Contents/Resources/plugins/schedule"
 mkdir -p "$plugin"
 cp "$root/plugins/schedule/manifest.json" "$root/plugins/schedule/plugin.py" "$plugin/"
+plugin="$app/Contents/Resources/plugins/graph"
+mkdir -p "$plugin"
+cp "$root/plugins/graph/manifest.json" "$root/plugins/graph/plugin.py" "$plugin/"
+
+controller="$app/Contents/Resources/project-control"
+mkdir -p "$controller/schemas" "$controller/vendor"
+cp "$root/project-control/projectctl.py" "$root/project-control/LICENSE" \
+    "$root/project-control/requirements.txt" "$controller/"
+cp "$root"/project-control/schemas/*.json "$controller/schemas/"
+# projectctl uses yaml.safe_load. Ship PyYAML's portable Python code and license.
+package_python="$root/.venv-dev/bin/python"
+if [ ! -x "$package_python" ]; then package_python="$HOME/.local/bin/python3.12"; fi
+"$package_python" -I -B - "$controller/vendor" <<'PY'
+from importlib.metadata import PackageNotFoundError, distribution
+from pathlib import Path
+from shutil import copyfile
+import sys
+
+try:
+    package = distribution("PyYAML")
+except PackageNotFoundError:
+    raise SystemExit("打包需要安装 project-control/requirements.txt") from None
+if package.version.split(".")[0] != "6" or not package.files:
+    raise SystemExit("打包需要有完整文件清单的 PyYAML 6.x")
+target = Path(sys.argv[1])
+for entry in package.files:
+    if (entry.parts[0] == "yaml" and entry.suffix == ".py") or entry.name == "LICENSE":
+        destination = target / entry
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        copyfile(package.locate_file(entry), destination)
+if not (target / "yaml/__init__.py").is_file():
+    raise SystemExit("打包缺少 PyYAML 源文件")
+PY
+
 cp "$root/bin/anpai" "$app/Contents/Resources/libexec/anpai"
 cp "$root/mac/Resources/anpai" "$app/Contents/Resources/bin/anpai"
 # SwiftPM resource bundles, if any, are looked up from the app Resources directory.
