@@ -57,7 +57,7 @@ class ScheduleRoute(ScheduleDue):
         self.m3 = testmode.m3
 
     def setup(self, request):
-        if (request.keys() != {'op', 'cmd', 'point', 'process_timezone', 'route'}
+        if (request.keys() - {'listener_sender_id'} != {'op', 'cmd', 'point', 'process_timezone', 'route'}
                 or request['process_timezone'] != 'UTC'
                 or request['route'] not in ('ignore', 'list', 'wake', 'exhausted')
                 or self.runtime.schedule_override is not None):
@@ -88,17 +88,18 @@ class ScheduleRoute(ScheduleDue):
                                'source': {'wakeups': 0 if exhausted else 10},
                                'thread': {'turns': 10, 'hops': 8},
                                'global': {'tokens': 100, 'runs': 10, 'wakeups': 10}}})
-        self.backend.handle('post_bots', {}, {}, {
+        _, bot = self.backend.handle('post_bots', {}, {}, {
             'name': 'schedule fixture', 'avatar': 'S', 'type': 'worker', 'mode': 'resident',
             'executors': [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}],
             'studio': 'm3', 'brief': 'm3/brief.md', 'trust': 'owner',
             'listen': {'version': 1, 'rules': [
-                {'match': {'source': 'schedule', 'sender_id': 'schedule'}, 'route': route}]}},
+                {'match': {'source': 'schedule', 'sender_id': request.get('listener_sender_id', 'schedule')},
+                 'route': route}]}},
             {'Idempotency-Key': 'm4-15-listener'})
         self.backend.handle('post_schedule_plans', {}, {}, PLAN,
                             {'Idempotency-Key': 'm4-15-plan'})
         self.limit_before = self.source_usage()
-        return {'plan': PLAN['id']}
+        return {'plan': PLAN['id'], 'bot_id': bot['id']}
 
     def source_usage(self):
         return sum(row['used'] for row in self.backend.store.list_limits()

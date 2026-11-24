@@ -71,8 +71,9 @@ class ScheduleRouteTests(unittest.TestCase):
         self.hook('clock', utc=instant, wake=False)
         self.assertTrue(self.hook('settle')['idle'])
 
-    def exercise(self, route):
-        fixture = self.hook('setup', point='15', process_timezone='UTC', route=route)['fixture']
+    def exercise(self, route, **fixture_options):
+        fixture = self.hook('setup', point='15', process_timezone='UTC', route=route,
+                            **fixture_options)['fixture']
         self.tick(BEFORE)
         self.assertEqual(self.get_items('/v1/events'), [])
         self.tick(DUE)
@@ -107,12 +108,19 @@ class ScheduleRouteTests(unittest.TestCase):
             self.assertEqual(self.get_items(actions_path), actions)
             self.assertEqual(self.get_items('/v1/limits'), usage)
             self.assertEqual(self.hook('observe', name='dispatch')['observation'], audit)
+        return event, fixture['bot_id']
 
     def test_ignore(self):
         self.exercise('ignore')
 
     def test_list(self):
-        self.exercise('list')
+        event, bot_id = self.exercise('list')
+        self.assertEqual(self.get_items(f'/v1/events?bot={bot_id}'), [event])
+
+    def test_list_with_unmatched_sender(self):
+        event, bot_id = self.exercise('list', listener_sender_id='other-schedule')
+        self.assertEqual(event['processing']['reason'], 'NO_LISTENER')
+        self.assertEqual(self.get_items(f'/v1/events?bot={bot_id}'), [])
 
     def test_wake_and_redelivery(self):
         self.exercise('wake')
