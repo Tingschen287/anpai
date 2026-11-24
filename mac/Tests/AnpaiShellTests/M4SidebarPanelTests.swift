@@ -73,8 +73,10 @@ private final class PanelFixture {
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let parent = env["ANPAI_M4_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0) }
             ?? URL(fileURLWithPath: "/private/tmp", isDirectory: true)
-        let root = parent.appendingPathComponent("panel-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true,
+        // Leave enough room for the nested AF_UNIX plugin sockets on macOS.
+        let identifier = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
+        let root = parent.appendingPathComponent("p-\(identifier)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         self.root = root
         let guards = root.appendingPathComponent("guard", isDirectory: true)
