@@ -10,6 +10,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 
 from core.backend import Backend, ledger
+from core.testing import activate
 
 
 PLUGIN = Path(__file__).resolve().parents[3] / "plugins" / "schedule"
@@ -166,6 +167,22 @@ class HostTests(unittest.TestCase):
         self.store.update_plugin_access("schedule", expected_revision=1, enabled=True, grants=[])
         runtime.sync_plugin("schedule")
         self.assertEqual(runtime.host.status("schedule")["state"], "running")
+        self.assertEqual(self.store.list_events()["items"], [])
+
+    def test_private_m4_setup_uses_discovered_plugin_and_rejects_unwired_clock(self):
+        self.start()
+        config = self.data / "test-config.json"
+        config.write_text("{}")
+        mode = activate(config, {"ANPAI_TEST_MODE": "1"}, self.data)
+        mode.backend = self.backend
+        setup = {"op": "m4", "cmd": "setup", "point": "12", "process_timezone": "UTC"}
+        with self.assertRaisesRegex(ValueError, "unsupported M4 test point"):
+            mode.handle({**setup, "point": "99"})
+        with self.assertRaisesRegex(ValueError, "requires the UTC fixture"):
+            mode.handle({**setup, "process_timezone": "Asia/Taipei"})
+        self.assertEqual(mode.handle(setup), {"fixture": {"plugin_id": "schedule"}})
+        with self.assertRaisesRegex(ValueError, "unsupported M4 test command"):
+            mode.handle({"op": "m4", "cmd": "clock", "utc": "2026-11-22T15:59:00Z", "wake": False})
         self.assertEqual(self.store.list_events()["items"], [])
 
     def test_stdio_uses_the_real_m3_host_and_writes_the_event_once(self):
