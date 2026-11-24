@@ -5,6 +5,7 @@ import uuid
 
 from core.channel import Channel
 from core.intake import Intake
+from core.intake.intake import DeliveryNotStarted
 from core.api import APIError
 from core.connectors.policy import account_home
 from core.connectors import policy as external_policy
@@ -19,7 +20,12 @@ class ServiceIntake(Intake):
     WAIT_USAGE = '等待未结清用量入账'
     WAIT_UNKNOWN = '等待处理结果不明的上一轮'
     WAIT_LIMIT = '等待额度熔断处理'
-    QUEUE_REASONS = ('QUEUED', WAIT_USAGE, WAIT_UNKNOWN, WAIT_LIMIT)
+    WAIT_RUN = '等待全局运行名额结算'
+    QUEUE_REASONS = ('QUEUED', WAIT_USAGE, WAIT_UNKNOWN, WAIT_LIMIT, WAIT_RUN)
+
+    def _create_escalation_decision(self, context):
+        from .decisions import create_decision
+        return create_decision(self.work.backend, context, ['稍后处理'], '稍后处理')
 
     def filtered_ref(self, ref, raw, text):
         if raw == text:
@@ -48,6 +54,9 @@ class ServiceIntake(Intake):
         if self.work.runtime.quota.global_tripped():
             self.mark_queue(bot_id, self.WAIT_LIMIT, 'limited')
             return
+        if self.work.runtime.quota.global_runs_pending():
+            self.mark_queue(bot_id, self.WAIT_RUN)
+            return
         self.mark_queue(bot_id, 'QUEUED')
         try:
             return await super().drain(bot_id)
@@ -57,7 +66,9 @@ class ServiceIntake(Intake):
                 raise
             event_id, reason = deferred
             self._active.discard(bot_id)
-            if reason:
+            if reason == self.WAIT_RUN:
+                self._state(event_id, 'routed', 'pending', reason)
+            elif reason:
                 self._state(event_id, 'routed', 'limited', reason)
             else:
                 wait = (self.WAIT_USAGE if self.work.unrecorded() else self.WAIT_UNKNOWN if self.work.unknown(bot_id)
@@ -157,8 +168,11 @@ class ExternalTurn(Turn):
             self.backend.m3.bindings.block_unconfirmed(self.event_id)
         if state == 'succeeded':
             try:
-                result = self.backend.action_gate._filter(structured(self.result_text))
-                self._text(json.dumps(result, ensure_ascii=False, sort_keys=True))
+                result = structured(self.result_text)
+                gate = self.backend.action_gate
+                filtered = {'draft': gate._filter(result['draft']),
+                            'action': gate.filter_request(result['action'])}
+                self._append_text(json.dumps(filtered, ensure_ascii=False, sort_keys=True))
             except (ValueError, TypeError, UnicodeError):
                 pass
         self.message = None  # no unstructured handoff or automatic external reply
@@ -237,8 +251,14 @@ class ExternalWork:
             "(SELECT 1 FROM turn_unknown_resolutions r WHERE r.turn_id=t.id) LIMIT 1", bot_id))
 
     async def deliver(self, bot_id, envelope):
-        with atomic(self.backend.store):
-            turn, text = self.prepare(bot_id, envelope)
+        try:
+            with atomic(self.backend.store):
+                turn, text = self.prepare(bot_id, envelope)
+        except Exception:
+            if bot_id in self.deferred:
+                raise
+            # No connector input can start until the prepared Turn commits.
+            raise DeliveryNotStarted() from None
         if turn is None:
             self.deferred[bot_id] = (envelope['event_id'], text)
             raise StoreError('RATE_LIMITED', text)
@@ -288,6 +308,9 @@ class ExternalWork:
                     if admission else None)
         if snapshot is None:
             reason = '当前额度不足或准入窗口已变化' if admission or assigned else '缺少额度准入记录'
+            if not assigned and not direct and admission and self.runtime.quota.global_runs_pending(
+                    admission['usage_buckets'], except_event=event_id):
+                reason = ServiceIntake.WAIT_RUN
             return None, reason
         if rerouted:
             intake = self.runtime.intake
@@ -350,11 +373,8 @@ class ExternalWork:
                 tokens = [counts.get('input_tokens'), counts.get('output_tokens')]
                 total = sum(tokens) if turn['state'] != 'unknown' and all(type(n) is int and n >= 0 for n in tokens) else None
                 completed = None if turn['state'] == 'unknown' else 1
-                delivery = self.runtime.bindings.ledger.delivery(event_id)
-                if delivery and (delivery['turn_id'] == turn_id or delivery['state'] == 'rerouted'):
-                    if turn['state'] == 'failed' and rows(store, "SELECT 1 FROM turn_events WHERE turn_id=? "
-                            "AND kind='error' AND late=0 AND json_extract(payload,'$.code')='NOT_STARTED'", turn_id):
-                        total, completed = 0, 0
+                if self._never_started(turn):
+                    total, completed = 0, 0
                 thread, started = store.event_thread(event_id)
                 self.runtime.quota.commit_usage(event_id, turn_id, bot=bot_id, source=event['source'],
                     thread=thread, thread_started_at=parsed(started), snapshot=snapshot,
@@ -370,25 +390,23 @@ class ExternalWork:
                               "AND late=0 ORDER BY seq", turn_id)
                 result = structured(''.join(json.loads(item['payload'])['chunk'] for item in output))
                 action = result['action']
-                action['arguments'] = self.runtime.action_gate._filter(action.get('arguments'))
+                from .decisions import create_decision
                 from .m3_routes import _descriptor
                 target = action['target']
                 path = (target['plugin_id'], action['action']) if target.get('kind') == 'plugin' else None
                 effect = _descriptor(self.backend, action, path)
-                verdict = self.runtime.action_gate.evaluate(action, path=path, declared_effect=effect)
-                decision_id = None
-                if verdict['outcome'] == 'decision':
+
+                def pending_decision(request):
                     def make_decision():
-                        decision = store.create_decision('d-' + uuid.uuid4().hex, '确认外部事件草稿',
-                            ['批准', '拒绝'], '拒绝', action=action, action_approve_option='批准')
-                        store.append_stream_event('decision.created', decision)
-                        return 201, decision
-                    decision_id = store.execute_idempotent('@anpai-external', 'INTERNAL',
-                        '/event/draft-decision', turn_id, action, make_decision,
+                        return 201, create_decision(self.backend, '确认外部事件草稿',
+                            ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准')
+                    return store.execute_idempotent('@anpai-external', 'INTERNAL',
+                        '/event/draft-decision', turn_id, request, make_decision,
                         expires_at='9999-12-31T23:59:59Z')[1]['id']
-                self.runtime.action_gate.save_draft(store, event_id, 'local', result['action'], result['draft'],
+
+                self.runtime.action_gate.save_draft(store, event_id, 'local', action, result['draft'],
                     lambda text, owner: save_text(self.backend, text, owner), draft_key=turn_id,
-                    decision_id=decision_id, path=path, declared_effect=effect)
+                    create_decision=pending_decision, path=path, declared_effect=effect)
             except (APIError, ValueError, TypeError, KeyError, StoreError):
                 store.set_event_processing(event_id, {'stage': 'routed', 'status': 'failed',
                                                       'reason': 'STRUCTURED_RESULT_OR_DRAFT_INVALID'})
@@ -405,6 +423,27 @@ class ExternalWork:
                     for link in event.get('links', []):
                         if link.get('bot_id') and link['bot_id'] != bot_id:
                             await self.runtime.intake.drain(link['bot_id'])
+
+    def _never_started(self, turn):
+        store = self.backend.store
+        if turn['state'] == 'failed':
+            return bool(rows(store, "SELECT 1 FROM turn_events WHERE turn_id=? AND kind='error' AND late=0 "
+                "AND json_extract(payload,'$.code') IN ('NOT_STARTED','SESSION_NOT_STARTED',"
+                "'CONNECTOR_NOT_CONFIGURED','EXTERNAL_ORIGIN_MISMATCH',"
+                "'EXTERNAL_MANAGED_POLICY_REJECTED','EXTERNAL_WORKDIR_CHANGED')",
+                turn['id']))
+        if turn['state'] == 'interrupted':
+            evidence = rows(store, "SELECT evidence_ref FROM turn_stop_evidence WHERE turn_id=? "
+                            "AND kind='execution_stopped'", turn['id'])
+            if evidence:
+                try:
+                    ref = json.loads(evidence[0]['evidence_ref'])
+                    result = json.loads(self.runtime.intake.files.read(ref))
+                except (StoreError, ValueError, TypeError):
+                    return False
+                return (isinstance(result, dict) and result.get('code') == 'NOT_STARTED'
+                        and result.get('started') is False)
+        return False
 
     def recover(self):
         store = self.backend.store

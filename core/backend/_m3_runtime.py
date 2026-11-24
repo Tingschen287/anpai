@@ -57,13 +57,14 @@ class M3Runtime:
         quota_config.update({k: config[k] for k in ('limits', 'timezone') if k in config})
         self.quota = Quota(backend.store, quota_config.get('limits'), tz=quota_config.get('timezone', 'UTC'))
         backend.store.configure_limits(self.quota.limits)
-        self.action_gate = ActionGate(config.get('catalog'), secrets=config.get('secrets', ()))
+        self.action_gate = ActionGate(config.get('catalog'), issued_secrets=backend.redaction_values)
         bind_gate(backend.store, self.action_gate)
         self.work = ExternalWork(self)
         self.intake = ServiceIntake(EventStore(self), backend.data_dir, triage=config.get('triage'),
+                                    timeout=config.get('triage_timeout', 1),
                                     quota=self.work.plan, busy=self.work.busy, deliver=self.work.deliver,
                                     configured_secrets=config.get('secrets', ()),
-                                    issued_secrets=backend.identities.redaction_values)
+                                    issued_secrets=backend.issued_redaction_values)
         self.intake.work = self.work
         self.host = ServicePluginHost(authorize=self.authorize, emit=self.emit, panel=self.panel,
                                       project=self.project, gate=self.action_gate.plugin_gate)
@@ -156,9 +157,7 @@ class M3Runtime:
                 or not {'source', 'sender_id', 'dedupe_key', 'raw_text'} <= params.keys()
                 or set(params) - {'source', 'sender_id', 'dedupe_key', 'raw_text', 'group_id', 'thread_id'}):
             raise StoreError('FORBIDDEN')
-        receipt = None
-        if params.get('group_id') is not None and params.get('thread_id') is not None:
-            receipt = partial(self.bindings.record_source, plugin_id)
+        receipt = partial(self.bindings.record_source, plugin_id)
         event = await asyncio.to_thread(self.intake.receive, **params, source_receipt=receipt,
                                         principal='plugin:' + plugin_id, trust=authorization.trust)
         self.schedule(event['id'])
@@ -167,11 +166,24 @@ class M3Runtime:
     async def panel(self, plugin_id, params, authorization):
         if not authorization.enabled or 'panels.update' not in authorization.grants:
             raise StoreError('FORBIDDEN')
-        panel = self.action_gate._filter(params)
-        if not valid(SCHEMAS['Panel'], panel):
+        try:
+            panel = self.action_gate._filter(params)
+        except ValueError:
+            raise StoreError('INVALID_REQUEST') from None
+        if panel.get('id') != params.get('id') or not valid(SCHEMAS['Panel'], panel):
             raise StoreError('INVALID_REQUEST')
-        await asyncio.to_thread(self.backend.store.append_stream_event, 'panel.updated',
-                                {'plugin_id': plugin_id, 'panel': panel})
+
+        def commit():
+            store = self.backend.store
+            with atomic(store):
+                live = self.authorize(plugin_id)
+                connection = self.host.connections.get(plugin_id)
+                if (connection is None or getattr(connection, 'load_error', False)
+                        or not live.enabled or 'panels.update' not in live.grants):
+                    raise StoreError('FORBIDDEN')
+                store.append_stream_event('panel.updated', {'plugin_id': plugin_id, 'panel': panel})
+
+        await asyncio.to_thread(commit)
         return {'accepted': True}
 
     async def project(self, plugin_id, params, authorization):
@@ -188,11 +200,13 @@ class M3Runtime:
     async def process(self, event_id):
         store = self.backend.store
         event = store.get_event(event_id)
-        if event['route'] is not None:
+        state = event.get('processing', {})
+        if event['route'] is not None or state.get('status') == 'failed':
             return
+        retry = state.get('reason') == 'TRIAGE_RETRY_REQUESTED'
         delivery = self.bindings.ledger.delivery(event_id)
         rerouted = delivery and delivery['state'] == 'rerouted'
-        if not rerouted and self.bindings.route_followup(event_id):
+        if not retry and not rerouted and self.bindings.route_followup(event_id):
             return
         if not self.bindings.may_triage(event_id):
             return
@@ -205,6 +219,8 @@ class M3Runtime:
                        for key, value in rule['match'].items()):
                     matched.append(bot['id'])
                     break
+        if retry and len(matched) == 1 and matched[0] != event['links'][0]['bot_id']:
+            matched = []
         if len(matched) == 1:
             bot_id = matched[0]
             from core.intake import match_route
@@ -246,8 +262,8 @@ class M3Runtime:
                     await self.host.stop(plugin_id)
                 elif connection.state not in ('running', 'initializing'):
                     await self.host.start(plugin_id)
-            except PluginError:
-                pass
+            except PluginError as error:
+                connection.reason = str(error)
         asyncio.run_coroutine_threadsafe(sync(), self.loop).result(timeout=35)
 
     def close(self):

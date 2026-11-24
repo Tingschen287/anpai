@@ -35,7 +35,7 @@ class Connection:
     state: str = 'stopped'
     reason: str | None = None
     process: object = None
-    attempts: int = 0
+    attempts: int = 0  # Failures since the last graceful stop.
     retry_at: float = 0
     used: set = field(default_factory=set)
     pending: dict = field(default_factory=dict)
@@ -116,7 +116,6 @@ class PluginHost:
             raise PluginError('already started')
         if c.attempts >= self.max_starts or self.clock() < c.retry_at:
             raise PluginError('restart limited')
-        c.attempts += 1
         c.state, c.reason = 'initializing', None
         c.used, c.pending, c.queue = set(), {}, asyncio.Queue(maxsize=16)
         # Allowlist rather than credential-name heuristics. No HOME or service tokens.
@@ -286,6 +285,7 @@ class PluginHost:
         if c.state in ('quarantined', 'timed_out', 'lost', 'crashed'):
             return
         c.state, c.reason = state, reason
+        c.attempts += 1
         c.retry_at = self.clock() + self.backoff * 2 ** (c.attempts - 1)
         for _, f in c.pending.values():
             if not f.done():
@@ -319,9 +319,11 @@ class PluginHost:
         if c.state == 'running':
             c.state = 'stopping'
             try:
-                await self._request(c, 'shutdown', {})
+                result = await self._request(c, 'shutdown', {})
+                if not result['accepted']:
+                    self._fail(c, 'crashed', 'shutdown rejected')
             except PluginError:
-                pass
+                self._fail(c, 'crashed', 'shutdown failed')
         if c.cleanup:
             await c.cleanup
         else:
@@ -329,6 +331,7 @@ class PluginHost:
             await c.cleanup
         if c.state == 'stopping':
             c.state = 'stopped'
+            c.attempts, c.retry_at = 0, 0
 
     async def close(self):
         await asyncio.gather(*(self.stop(pid) for pid in self.connections))

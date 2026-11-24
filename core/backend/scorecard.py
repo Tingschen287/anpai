@@ -6,7 +6,7 @@ import stat
 from pathlib import Path
 
 from .events import atomic, rows
-from .tasks import authorized, identity
+from .tasks import authorized, read_identity
 
 MAX_COUNT = 2 ** 63 - 1
 DIRECTIONS = {'input': 'input_tokens', 'output': 'output_tokens', 'cached_input': 'cached_input_tokens'}
@@ -277,8 +277,8 @@ def _predecessor(store, run):
 
 
 def read(backend, params, query, body, headers):
-    who = identity(backend, headers)
     with atomic(backend.store):
+        who = read_identity(backend, headers)
         store = backend.store
         run = store.get_run(params['id'])
         authorized(store, store.get_task(run['task_id']), who)

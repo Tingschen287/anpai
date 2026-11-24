@@ -1,10 +1,11 @@
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 from core.api import APIError
-from core.backend.decisions import (OPERATIONS, delivery_for_session, expire_decision)
+from core.backend.decisions import (OPERATIONS, delivery_for_session, expire_decision, expire_due)
 from core.identity import ProofAuthority, ProofError, SessionIdentities
 from core.store import Store
 
@@ -90,6 +91,28 @@ class DecisionTests(unittest.TestCase):
         self.store.update_bot('bot', {'type': 'worker'}, 3)
         self.assertEqual(self.call('get_decisions', headers=wait_headers)[1]['items'], [decision])
         self.assertEqual(self.store.get_decision(decision['id'])['state'], 'open')
+
+    def test_expiry_includes_legacy_m3_decisions_with_durable_creation_times(self):
+        created = '2026-11-11T00:00:00Z'
+        now = datetime(2026, 11, 11, 0, 2, tzinfo=timezone.utc)
+        escalate = self.store.create_decision('legacy-escalation', '合成事件', ['查看'], '查看')
+        draft = self.store.create_decision('legacy-draft', '合成草稿', ['批准'], '批准')
+        self.store.create_decision('without-receipt', '未知形成时间', ['查看'], '查看')
+        self.store.execute_idempotent('@anpai-intake', 'INTERNAL', '/intake/escalate', 'event', {},
+                                      lambda: (201, {'decision_id': escalate['id']}), created_at=created)
+        self.store.execute_idempotent('@anpai-external', 'INTERNAL', '/event/draft-decision', 'turn', {},
+                                      lambda: (201, draft), created_at=created)
+        action = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': '合成动作'}}
+        action_decision = self.store.create_decision('legacy-action', '合成动作', ['批准'], '批准',
+            action=action, action_approve_option='批准')
+        self.store.create_action_invocation('action', 'owner', action['target'], action['action'],
+            action['arguments'], effect='external', outcome='decision', status='awaiting_decision',
+            shadow=True, decision_id=action_decision['id'], created_at=created)
+
+        self.assertEqual(expire_due(self.ctx, 180, now), [])
+        self.assertEqual({item['id'] for item in expire_due(self.ctx, 60, now)},
+                         {'legacy-escalation', 'legacy-draft', 'legacy-action'})
+        self.assertEqual(self.store.get_decision('without-receipt')['state'], 'open')
 
     def test_valid_answer_and_restart_retry_keep_audit_and_one_delivery(self):
         d = self.create()

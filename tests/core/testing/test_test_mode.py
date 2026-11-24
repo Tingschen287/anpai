@@ -49,14 +49,24 @@ class Service:
     """One core.api process; config None means no --test-config, flag None no ANPAI_TEST_MODE.
     HOME is the scratch root, so even a broken guard never reaches the real ~/.anpai."""
 
-    def __init__(self, root, config=None, flag='1', data_dir=True, m3=None):
+    def __init__(self, root, config=None, flag='1', data_dir=True, m3=None, classifier=None):
         self.root, self.data = Path(root), Path(root) / 'data'
         (self.root / 'ws/m1').mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_') and k != 'CI'}
         env |= {'PYTHONDONTWRITEBYTECODE': '1', 'HOME': str(self.root)}
         if flag is not None:
             env['ANPAI_TEST_MODE'] = flag
-        argv = [sys.executable, '-m', 'core.api', *(['--data-dir', str(self.data)] if data_dir else []), '--port', '0',
+        entry = ['-m', 'core.api']
+        if classifier is not None:
+            entry = ['-c', 'import runpy, sys; from core.connectors import claude; '
+                     'executable = sys.argv.pop(1); claude.claude_executable = lambda: executable; '
+                     'runpy.run_module("core.api", run_name="__main__")', str(classifier)]
+        elif config is None and flag is None:
+            # Exercise production registration with all model CLIs unavailable.
+            entry = ['-c', 'import runpy\nfrom unittest.mock import patch\n'
+                     'with patch("core.connectors.wiring._search_directories", return_value=()):\n'
+                     '    runpy.run_module("core.api", run_name="__main__")']
+        argv = [sys.executable, *entry, *(['--data-dir', str(self.data)] if data_dir else []), '--port', '0',
                 '--workspace', str(self.root / 'ws'), '--claude-command', str(self.root / 'no-claude')]
         if config is not None:
             (self.root / 'test.json').write_text(json.dumps(config))
@@ -256,21 +266,32 @@ class EventWakeHTTPTests(Base):
         executable = Path(tmp.name) / 'no-claude'
         executable.write_text('#!/bin/sh\nexit 99\n', encoding='utf-8')
         executable.chmod(0o700)
-        self.service = Service(tmp.name, config=None, flag=None)
+        classifier = Path(tmp.name) / 'fake-classifier'
+        marker = classifier.with_suffix('.called')
+        classifier.write_text(f'#!{sys.executable} -B\n'
+                              'from pathlib import Path\n'
+                              "Path(__file__).with_suffix('.called').touch()\n"
+                              'raise SystemExit(99)\n', encoding='utf-8')
+        classifier.chmod(0o700)
+        self.service = Service(tmp.name, config=None, flag=None, classifier=classifier)
         self.addCleanup(self.service.stop)
         bot = {**BOT, 'executors': [{'cli': 'claude-code', 'model': 'fixture', 'effort': 'low'}],
-               'listen': {'version': 1, 'rules': [{'match': {'source': 'synthetic'}, 'route': 'wake'}]}}
+               'listen': {'version': 1, 'rules': [{'match': {'source': 'synthetic'}, 'route': 'list'}]}}
         self.req('POST', '/v1/bots', bot, 201)
         ref = self.req('POST', '/v1/content', {'text': 'external source', 'media_type': 'text/plain'}, 201)
         event = self.req('POST', '/v1/events', {'source': 'synthetic', 'sender_id': 'u',
                          'dedupe_key': 'one', 'raw_ref': ref}, 201)
-        def listed():
+        def failed():
             items = self.req('GET', '/v1/events')['items']
-            return next((item for item in items if item['id'] == event['id'] and item['route']), None)
-        current = self.until(listed)
-        self.assertEqual((current['route'], current['processing']['status']), ('list', 'limited'))
+            return next((item for item in items if item['id'] == event['id']
+                         and item['processing']['status'] == 'failed'), None)
+
+        current = self.until(failed)
+        self.assertIsNone(current['route'])
+        self.assertEqual(current['raw_ref'], event['raw_ref'])
         self.assertEqual(self.req('GET', '/v1/sessions')['items'], [])
         self.assertFalse(self.service.state.exists())
+        self.assertFalse(marker.exists(), 'configured command was silently replaced by the default classifier')
 
 
 class GateTests(Base):
@@ -307,6 +328,7 @@ class GateTests(Base):
         strict(listing, schema)
         claude = next(item for item in listing['items'] if item['id'] == 'claude-code')
         self.assertEqual(claude['unavailable_reason'], 'claude CLI executable not found or not executable')
+        self.assertTrue(all(item['unavailable_reason'] for item in listing['items']))
         self.assertFalse(self.service.state.exists())
 
 

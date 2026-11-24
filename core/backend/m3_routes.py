@@ -1,13 +1,15 @@
 """M3 HTTP operations; persistence and policy live in their respective components."""
 import copy
-import uuid
 
 from core.api import APIError
 from core.gate import gate_for
 
+from .decisions import create_decision
 from .events import rows
+from .redact import action_history as safe_action_history
 from .registry import caller, if_match, page_args, validate
 from .sessions import content_ref
+from .tasks import header
 
 
 def _m3(backend):
@@ -50,6 +52,37 @@ def receive(backend, params, query, body, headers):
     if fresh:
         m3.schedule(event['id'])
     return 201, event
+
+
+def retry_event(backend, params, query, body, headers):
+    # Window bearer only, including requests with an empty session header.
+    if header(headers, 'X-Anpai-Session') is not None:
+        raise APIError(403, 'FORBIDDEN')
+    caller(headers)
+    if body != {}:
+        raise APIError(400, 'INVALID_REQUEST')
+    m3 = _m3(backend)
+    event_id = params['id']
+
+    def claim():
+        event = backend.store.get_event(event_id)
+        state = event.get('processing', {})
+        links = event.get('links', [])
+        triage_failures = {'PROCESSING_FAILED', 'PROCESSING_INTERRUPTED',
+                           'RECOVERY_REQUIRED', 'TRIAGE_NOT_CONFIGURED'}
+        if (event['route'] is not None or event['triage'] is not None
+                or state.get('stage') != 'received' or state.get('status') != 'failed'
+                or state.get('reason') not in triage_failures or not links
+                or any(set(link) != {'bot_id'} for link in links)
+                or len({link['bot_id'] for link in links}) != 1):
+            raise APIError(409, 'CONFLICT')
+        return 200, backend.store.set_event_processing(event_id, {
+            'stage': 'received', 'status': 'pending', 'reason': 'TRIAGE_RETRY_REQUESTED'})
+
+    status, result, fresh = backend.once('post_events_id_retry', params, headers, body, claim)
+    if fresh:
+        m3.schedule(event_id)
+    return status, result
 
 
 def _connections(backend):
@@ -124,7 +157,7 @@ def update_plugin(backend, params, query, body, headers):
         for event_id in rerouted:
             m3.schedule(event_id)
         m3.sync_plugin(plugin_id)
-    return status, result
+    return status, {**result, 'runtime': _plugin(backend, plugin_id)['runtime']}
 
 
 def _action_view(backend, value):
@@ -167,15 +200,14 @@ def action(backend, params, query, body, headers):
     def record():
         try:
             effect = _descriptor(backend, body, path)
-            request = copy.deepcopy(body)
-            request['arguments'] = gate._filter(request['arguments'])
+            request = gate.filter_request(body)
             verdict = gate.evaluate(request, path=path, declared_effect=effect)
             decision_id = None
             if verdict['outcome'] == 'decision':
-                decision_id = 'd-' + uuid.uuid4().hex
-                decision = backend.store.create_decision(decision_id, '确认动作 ' + request['action'],
-                    ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准')
-                backend.store.append_stream_event('decision.created', decision)
+                decision = create_decision(backend, '确认动作 ' + request['action'],
+                    ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准',
+                    caller={'principal': principal})
+                decision_id = decision['id']
             saved = gate.record_action(backend.store, principal, request, decision_id=decision_id,
                                        path=path, declared_effect=effect)
         except ValueError:
@@ -183,19 +215,23 @@ def action(backend, params, query, body, headers):
         return 201, _action_view(backend, saved)
 
     op = 'post_plugins_id_actions_action' if path is not None else 'post_actions'
-    return backend.once(op, params, headers, body, record)[:2]
+    status, result, _ = backend.once(op, params, headers, body, record)
+    return status, safe_action_history(result, backend.redaction_values())
 
 
 def action_read(backend, params, query, body, headers):
     caller(headers)
-    return 200, _action_view(backend, backend.store.get_action_invocation(params['id']))
+    result = _action_view(backend, backend.store.get_action_invocation(params['id']))
+    return 200, safe_action_history(result, backend.redaction_values())
 
 
 def action_history(backend, params, query, body, headers):
     caller(headers)
     after, limit = page_args(query)
     page = backend.store.list_action_invocations(after=after, limit=limit, event_id=query.get('event_id'))
-    page['items'] = [_action_view(backend, backend.store.get_action_invocation(item['id']))
+    secrets = backend.redaction_values()
+    page['items'] = [safe_action_history(_action_view(
+                         backend, backend.store.get_action_invocation(item['id'])), secrets)
                      for item in page['items']]
     return 200, page
 
@@ -247,7 +283,7 @@ def reset_limit(backend, params, query, body, headers):
 
 
 OPERATIONS = {
-    'get_events': events, 'post_events': receive,
+    'get_events': events, 'post_events': receive, 'post_events_id_retry': retry_event,
     'get_plugins': plugins, 'get_v1_plugins_id': plugin, 'patch_v1_plugins_id': update_plugin,
     'get_plugins_id_panels_panel': panel,
     'post_actions': action, 'post_plugins_id_actions_action': action,

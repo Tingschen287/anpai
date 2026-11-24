@@ -3,6 +3,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from core.backend import Backend, ledger, seed
+from core.backend.registry import validate
 from core.backend.sessions import content_ref, load_text
 
 
@@ -122,6 +124,56 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual((configured / 'plugin.py').read_bytes(),
                          (Path(__file__).resolve().parents[3] / 'plugins' / 'dingtalk' / 'plugin.py').read_bytes())
         self.assertIn('dingtalk', self.backend.m3.host.connections)
+
+    def start_synthetic_plugin(self, mode):
+        plugins = self.root / 'synthetic-plugins'
+        directory = plugins / 'fixture'
+        directory.mkdir(parents=True)
+        script = Path(__file__).resolve().parents[1] / 'plugin_host' / 'fixtures' / 'fake_plugin.py'
+        (directory / 'manifest.json').write_text(json.dumps({
+            'id': 'fixture', 'name': 'Synthetic', 'version': '1',
+            'run': [sys.executable, str(script), mode], 'activation': ['startup'],
+            'events': [], 'panels': [], 'subscriptions': [], 'permissions': [], 'actions': [],
+        }))
+        self.backend.m3.config['plugin_dir'] = plugins
+        self.backend.start()
+
+    def plugin_settings(self, enabled, revision=None):
+        if revision is None:
+            revision = self.store.get_plugin_access('fixture')['revision']
+        status, result = self.backend.handle('patch_v1_plugins_id', {'id': 'fixture'}, {},
+            {'enabled': enabled, 'grants': []},
+            {'If-Match': f'"{revision}"', 'Idempotency-Key': f'fixture-settings-{revision}'})
+        self.assertEqual(status, 200)
+        validate('Plugin', result)
+        return result
+
+    def test_r8_healthy_plugin_survives_repeated_manual_enable_and_disable(self):
+        self.start_synthetic_plugin('normal')
+        host = self.backend.m3.host
+        runtime = []
+        for cycle in range(host.max_starts + 1):
+            with self.subTest(cycle=cycle):
+                enabled = self.plugin_settings(True)
+                self.assertEqual(host.status('fixture')['state'], 'running')
+                process = host.connections['fixture'].process
+                disabled = self.plugin_settings(False)
+                self.assertEqual(host.status('fixture')['state'], 'stopped')
+                self.assertIsNotNone(process.returncode)
+                runtime.append((enabled.get('runtime'), disabled.get('runtime')))
+        self.assertEqual(host.status('fixture')['attempts'], 0)
+        self.assertEqual(runtime, [({'state': 'running'}, {'state': 'disconnected'})] * (host.max_starts + 1))
+
+    def test_r8_patch_reports_launch_failure_and_restart_limit(self):
+        self.start_synthetic_plugin('crash')
+        self.backend.m3.host.max_starts = 1
+        result = self.plugin_settings(True, revision=1)
+        self.assertTrue(result['enabled'])
+        self.assertEqual(result.get('runtime'), {'state': 'crashed', 'reason': 'process exited'})
+        blocked = self.plugin_settings(True)
+        self.assertEqual(blocked['runtime'], {'state': 'crashed', 'reason': 'restart limited'})
+        self.assertEqual(self.plugin_settings(True, revision=1),
+                         {**result, 'runtime': blocked['runtime']})
 
     def test_offline_plugin_requires_grant_and_commits_before_cursor(self):
         self.backend.start()

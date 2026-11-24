@@ -22,7 +22,7 @@ from core.connectors.codex import CodexConnector
 from core.connectors.grok import GrokConnector
 from core.connectors.service import ClaudeCode
 from core.limits import Quota
-from core.store import StoreError
+from core.store import Store, StoreError
 from core.testing import activate
 
 LIMITS = {'bot': {'tokens': 100, 'runs': 20}, 'source': {'wakeups': 20},
@@ -137,6 +137,144 @@ class ExternalWakeTests(unittest.TestCase):
         self.wait_for(lambda: all(self.store.list_action_invocations(event_id=e)['items'] for e in (first, second)))
         self.assertEqual(len(self.connectors['fake'].external_starts), 2)
         self.assertEqual([len(self.store.list_event_usage(e)) for e in (first, second)], [1, 1])
+
+    def _queue_two_bots_for_last_global_run(self):
+        self.backend.m3.quota = Quota(self.store, LIMITS | {
+            'global': {'tokens': 100, 'runs': 1, 'wakeups': 20}})
+        other = self.store.get_bot('bot')['definition']
+        other['listen'] = {'version': 1, 'rules': [{'match': {'source': 'other'}, 'route': 'wake'}]}
+        self.store.create_bot('other', 'Other', other)
+        fake = self.connectors['fake']
+        fake.external_release.clear()
+        first = self.event('last-run')
+        self.wait_for(lambda: fake.external_pending)
+        event = self.backend.intake.receive(source='other', sender_id='sender', dedupe_key='next-run',
+            raw_text='another bot', principal='local', trust='external')
+        asyncio.run_coroutine_threadsafe(self.backend.m3.process(event['id']), self.backend.m3.loop).result(5)
+        self.assertEqual(len(fake.external_pending), 1)
+        self.assertEqual(self.store.get_event(event['id'])['processing']['status'], 'pending')
+        return fake, first, event['id']
+
+    def test_last_global_run_is_reserved_until_consumed(self):
+        fake, first, second = self._queue_two_bots_for_last_global_run()
+        fake.complete_external(fake.external_pending[0])
+        self.wait_for(lambda: self.store.get_event(second)['processing']['status'] == 'limited')
+        self.assertEqual(len(fake.external_starts), 1)
+        self.assertEqual([c['amount'] for c in self.store.list_event_usage(first)[0]['charges']
+                          if c['scope'] == 'global' and c['metric'] == 'runs'], [1])
+
+    def test_proven_not_started_releases_global_run_reservation(self):
+        fake, first, second = self._queue_two_bots_for_last_global_run()
+        fake.external_release.set()
+        fake.external_pending[0].finish('failed', {'code': 'NOT_STARTED'})
+        self.wait_for(lambda: self.store.list_action_invocations(event_id=second)['items'])
+        self.assertEqual([c['amount'] for c in self.store.list_event_usage(first)[0]['charges']
+                          if c['scope'] == 'global' and c['metric'] == 'runs'], [0])
+        self.assertEqual(len(fake.external_starts), 2)
+
+    def test_prepare_failure_does_not_block_later_queued_event(self):
+        self.backend.intake.busy = lambda _: True
+        first, second = self.event('start-preparation-fails'), self.event('start-preparation-recovers')
+        self.wait_for(lambda: all(self.store.get_event(e)['processing'].get('reason') == 'QUEUED'
+                                  for e in (first, second)))
+        fake = self.connectors['fake']
+        start = fake.start
+        attempts = []
+
+        def fail_once(*args):
+            attempts.append(args[0]['id'])
+            if len(attempts) == 1:
+                raise OSError('synthetic preparation failure')
+            return start(*args)
+
+        self.backend.intake.busy = self.backend.m3.work.busy
+        with patch.object(fake, 'start', side_effect=fail_once):
+            future = asyncio.run_coroutine_threadsafe(self.backend.intake.turn_finished('bot'), self.backend.m3.loop)
+            try:
+                future.result(5)
+            except StoreError as exc:
+                self.assertEqual(exc.code, 'CONFLICT')
+            self.assertEqual(len(attempts), 2)
+            self.wait_for(lambda: self.store.list_action_invocations(event_id=second)['items'])
+        failed = self.store.get_event(first)
+        self.assertEqual(failed['processing']['status'], 'failed')
+        self.assertTrue(all('message_id' not in link for link in failed['links']))
+
+    def test_redacted_structured_output_can_recover_draft(self):
+        fake = self.connectors['fake']
+        fake.external_result = {'draft': 'draft password=synthetic-secret-value', 'action': {
+            'target': {'kind': 'core'}, 'action': 'notify',
+            'arguments': {'text': 'argument password=synthetic-secret-value'}}}
+        with patch.object(self.backend.m3.work, 'completed'):
+            event = self.event('redacted-draft')
+            turn = self.wait_for(lambda: rows(self.store, "SELECT id FROM session_turns WHERE state='succeeded'"))[0]
+        chunks = rows(self.store, "SELECT payload FROM turn_events WHERE turn_id=? AND kind='text'", turn['id'])
+        result = json.loads(''.join(json.loads(row['payload'])['chunk'] for row in chunks))
+        self.assertEqual(result['draft'], 'draft password=[REDACTED]')
+        self.assertEqual(result['action']['arguments']['text'], 'argument password=[REDACTED]')
+        self.backend.m3.work.recover()
+        draft = self.store.list_action_invocations(event_id=event)['items'][0]
+        self.assertEqual((self.root / draft['output_ref']['path']).read_text(), result['draft'])
+
+    def test_draft_ledger_failure_rolls_back_decision_and_publication(self):
+        self.backend.action_gate.set_outcome(('core', None, 'notify'), 'decision')
+        visible = []
+        with Store(self.root / 'ledger.sqlite3', epoch=self.store.epoch) as observer:
+            def reject_draft(*args, **kwargs):
+                visible.extend(observer.list_decisions())
+                visible.extend(rows(observer, "SELECT seq FROM stream_events WHERE type='decision.created'"))
+                raise StoreError('CONFLICT')
+
+            with patch.object(self.store, 'save_event_draft', side_effect=reject_draft):
+                event = self.event('failed-draft-transaction')
+                self.wait_for(lambda: self.store.get_event(event)['processing']['status'] == 'failed')
+        self.assertEqual(visible, [])
+        self.assertEqual(self.store.list_decisions(), [])
+        self.assertFalse(any(entry['type'] == 'decision.created' for entry in self.store.stream_events()['items']))
+        self.backend.m3.work.recover()
+        actions = self.store.list_action_invocations(event_id=event)['items']
+        self.assertEqual(len(actions), 1)
+        self.assertEqual([d['id'] for d in self.store.list_decisions()], [actions[0]['decision_id']])
+        self.assertTrue(any(link.get('decision_id') == actions[0]['decision_id']
+                            and link.get('action_id') == actions[0]['id']
+                            for link in self.store.get_event(event)['links']))
+
+    def test_all_m3_decision_creators_register_expiry_and_reject_late_answers(self):
+        from core.backend.decisions import expire_due
+
+        class Proof:
+            principal = 'local'
+
+            def consume(self, _proof, _principal, _decision, _answer, apply):
+                raise AssertionError('expiry must reject before consuming proof')
+
+        self.backend.proofs = Proof()
+        self.backend.action_gate.set_outcome(('core', None, 'notify'), 'decision')
+        definition = self.store.get_bot('bot')['definition']
+        definition['listen']['rules'].insert(0, {'match': {'text_contains': 'escalate-me'}, 'route': 'escalate'})
+        self.store.update_bot('bot', definition, 1)
+        clock = datetime.now(timezone.utc)
+        self.backend.m3.quota = Quota(self.store, LIMITS, clock=lambda: clock)
+        action_request = {'target': {'kind': 'core'}, 'action': 'notify', 'arguments': {'text': 'synthetic'}}
+        with patch('core.store.sqlite._now', return_value=clock.isoformat()):
+            _, action = self.backend.handle('post_actions', {}, {}, action_request, {'Idempotency-Key': 'expiry-action'})
+            escalated = self.event('escalate-me')
+            wake = self.event('expiry-draft')
+            escalation = self.wait_for(lambda: (e if (e := self.store.get_event(escalated))['route'] else None))
+            draft = self.wait_for(lambda: self.store.list_action_invocations(event_id=wake)['items'])[0]
+        self.assertEqual(escalation['route'], 'escalate')
+        decision_ids = {action['decision_id'], draft['decision_id'],
+                        next(link['decision_id'] for link in escalation['links'] if 'decision_id' in link)}
+        self.assertEqual(expire_due(self.backend, 60, now=clock + timedelta(seconds=59)), [])
+        self.assertEqual({d['id'] for d in expire_due(self.backend, 60, now=clock + timedelta(seconds=60))}, decision_ids)
+        for decision_id in decision_ids:
+            decision = self.store.get_decision(decision_id)
+            self.assertEqual(decision['state'], 'expired')
+            with self.assertRaises(APIError) as error:
+                self.backend.handle('post_decisions_id_answer', {'id': decision_id}, {},
+                    {'answer': decision['recommend'], 'proof': 'signed-fixture'},
+                    {'Idempotency-Key': 'expired-' + decision_id})
+            self.assertEqual(error.exception.code, 'CONFLICT')
 
     def _reset_source_after_queued_wake(self, *, rollback_before_reset):
         at = datetime(2026, 3, 8, 12, tzinfo=timezone.utc)

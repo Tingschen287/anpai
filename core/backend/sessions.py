@@ -389,7 +389,10 @@ class Turn:
             self._text(text)
 
     def _text(self, raw):
-        text = redact(raw, secrets=self.backend.intake.files.secrets)
+        self._append_text(redact(raw, secrets=self.backend.intake.files.secrets))
+
+    def _append_text(self, text):
+        """Append text already filtered in its original representation."""
         store = self.backend.store
         with atomic(store):
             late = store.append_turn_event(self.id, 'text', {'chunk': text, 'offset': self.offset})['late']

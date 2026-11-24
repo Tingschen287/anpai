@@ -139,7 +139,88 @@ private actor RacingTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
 }
 
+private actor TriageRetryTransport: APITransport {
+    let queued: Data
+    private(set) var requests: [URLRequest] = []
+    init(queued: Data) { self.queued = queued }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        if requests.count == 1 { throw URLError(.networkConnectionLost) }
+        return (queued, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+}
+
 struct M3EventTests {
+    @Test func eventDetailsWireManualTriageRetry() throws {
+        let source = root.appendingPathComponent("mac/Sources/AnpaiShell/EventViews.swift")
+        let view = try String(contentsOf: source, encoding: .utf8)
+        let guardsRetry = view.contains("model.canRetry(event)")
+        let invokesRetry = view.contains("await model.retry(event.id)")
+        #expect(guardsRetry)
+        #expect(invokesRetry)
+    }
+
+    @MainActor @Test func retriesOnlyFailedTriageAndReusesKeyAfterUnknownResponse() async throws {
+        let fixtureToken = try token()
+        defer { try? FileManager.default.removeItem(at: fixtureToken) }
+        var failed = event("e1", status: "failed", links: [["bot_id": "bot"]])
+        failed["triage"] = NSNull()
+        failed["processing"] = ["stage": "received", "status": "failed", "reason": "PROCESSING_FAILED"]
+        var queued = failed
+        queued["processing"] = ["stage": "received", "status": "pending", "reason": "TRIAGE_RETRY_REQUESTED"]
+
+        let transport = try TriageRetryTransport(queued: json(queued))
+        let model = try EventModel(client: APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!,
+                                                   tokenFile: fixtureToken, transport: transport))
+        let failure = try decode(AnpaiAPI.Event.self, failed)
+        let disallowed: [[String: Any]] = [
+            ["id": "delivered", "links": [["bot_id": "bot", "message_id": "message"]]],
+            ["id": "ambiguous", "links": [["bot_id": "bot"], ["bot_id": "other"]]],
+            ["id": "unlinked", "links": []],
+            ["id": "routed", "route": "wake"],
+            ["id": "triaged", "triage": ["category": "notice", "urgency": "normal", "summary": "fixture"]],
+            ["id": "other-failure", "processing": ["stage": "received", "status": "failed", "reason": "OTHER"]]
+        ]
+        let other = try disallowed.map { override in
+            try decode(AnpaiAPI.Event.self, failed.merging(override) { _, new in new })
+        }
+        model.replace([failure] + other)
+        #expect(model.canRetry(failure))
+        #expect(EventModel.status(failure).0 == "失败")
+        for ineligible in other {
+            #expect(!model.canRetry(ineligible))
+            await model.retry(ineligible.id)
+        }
+        let noRequests = await transport.requests.isEmpty
+        #expect(noRequests)
+
+        await model.retry(failure.id)
+        #expect(model.retryFailures == [failure.id])
+        await model.retry(failure.id)
+        let pending = try #require(model.items.first { $0.id == failure.id })
+        #expect(pending.processing?.status == "pending")
+        #expect(!model.canRetry(pending))
+        #expect(model.retryFailures.isEmpty)
+        await model.retry(failure.id)  // Pending state cannot start another request.
+        model.update(failure)  // The second classifier attempt failed, and the person can retry again.
+        await model.retry(failure.id)
+
+        let requests = await transport.requests
+        #expect(requests.count == 3)
+        for request in requests {
+            #expect(request.url?.path == "/v1/events/e1/retry")
+            #expect(request.httpMethod == "POST")
+            #expect(request.httpBody == Data("{}".utf8))
+        }
+        let keys = requests.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }
+        #expect(keys.count == 3)
+        if keys.count == 3 {
+            #expect(keys[0] == keys[1])
+            #expect(keys[1] != keys[2])
+        }
+    }
+
     @Test func contractModelsDecodeOldAndM3Fixtures() throws {
         let fixtures = try JSONSerialization.jsonObject(with: Data(contentsOf: root.appendingPathComponent("contracts/http.fixtures.json"))) as! [[String: Any]]
         func response(_ path: String) -> [String: Any] {

@@ -173,6 +173,9 @@ class LocalService:
                 self._cookies.clear()
                 self._cookie_keys.clear()
             self.token = secrets.token_urlsafe(32)
+            register = getattr(self.backend, 'set_window_redaction_value', None)
+            if register is not None:
+                register(self.token)
             token_fd = private_file(run / 'token')
             try:
                 os.ftruncate(token_fd, 0)

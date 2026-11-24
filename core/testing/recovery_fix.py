@@ -58,7 +58,6 @@ def handle(m3, request):
     if action == 'secrets':
         secrets = tuple(request['values'])
         backend.intake.files.secrets = secrets
-        backend.action_gate.secrets = secrets
         return {'configured': True}
     raise ValueError('unknown recovery fixture operation')
 

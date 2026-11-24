@@ -12,6 +12,10 @@ from .content import ContentFiles
 FOREVER = '9999-12-31T23:59:59Z'
 
 
+class DeliveryNotStarted(Exception):
+    """The delivery adapter proved that it never dispatched this event."""
+
+
 def match_route(listen, event, text):
     # owner 2026-11-11：监听不加群/类型/优先级，只用现有字段与数组顺序。
     for rule in listen['rules']:
@@ -223,15 +227,19 @@ class Intake:
 
     def _escalate(self, event):
         def commit():
-            payload = external_summary(event)
-            decision = self.store.create_decision('d-' + secrets.token_hex(16),
-                '[外部数据] ' + json.dumps(payload, ensure_ascii=False), ['稍后处理'], '稍后处理')
-            self.store.append_stream_event('decision.created', decision)
+            context = '[外部数据] ' + json.dumps(external_summary(event), ensure_ascii=False)
+            decision = self._create_escalation_decision(context)
             self.store.route_event(event['id'], 'escalate', links=[{'decision_id': decision['id']}],
                                    processing={'stage': 'routed', 'status': 'recovered'})
             return 201, {'decision_id': decision['id']}
         self.store.execute_idempotent('@anpai-intake', 'INTERNAL', '/intake/escalate',
                                       event['id'], {}, commit, expires_at=FOREVER)
+
+    def _create_escalation_decision(self, context):
+        decision = self.store.create_decision('d-' + secrets.token_hex(16), context,
+                                              ['稍后处理'], '稍后处理')
+        self.store.append_stream_event('decision.created', decision)
+        return decision
 
     def _events(self, bot_id=None):
         after = 0
@@ -262,6 +270,12 @@ class Intake:
                         raise ValueError('delivery must link a channel message')
                     self._state(event_id, 'routed', 'recovered', 'DELIVERED')
                     await self._checkpoint('intake_delivery_saved')
+                except DeliveryNotStarted:
+                    self._active.discard(bot_id)
+                    self._state(event_id, 'routed', 'failed', 'DELIVERY_NOT_STARTED')
+                    if self.busy(bot_id):
+                        return
+                    continue
                 except asyncio.CancelledError:
                     self._state(event_id, 'routed', 'failed', 'DELIVERY_UNCONFIRMED')
                     raise

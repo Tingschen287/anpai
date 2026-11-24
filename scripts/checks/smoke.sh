@@ -20,8 +20,43 @@ fi
 
 # 不用外部环境的 PYTHONPATH，避免再捡到 uv 缓存里的 jsonschema。
 # 普通假 CLI 用例不继承 CI；专门的拒绝用例会自行设置。
-unset PYTHONPATH CI
+# 烟测始终用假连接器，不继承真测和打包 App 开关。
+unset PYTHONPATH CI ANPAI_CLAUDE_COMMAND ANPAI_TEST_MODE ANPAI_PACKAGE_TEST_APP ANPAI_WINDOW_TESTS
+unset ANPAI_RUNTIME_DIR
+for flag in ${!ANPAI_REAL_@} ${!ANPAI_M1_REAL_@} ${!ANPAI_M2_REAL_@}; do
+  unset "$flag"
+done
 export PYTHONDONTWRITEBYTECODE=1
+
+# Any test reaching a model CLI through the inherited PATH missed its fixture.
+# Keep the guard active through Swift and check its log even if a test ignores
+# the command's exit code or the suite fails for another reason.
+guard="$(mktemp -d)"
+finish() {
+  local status=$? cli
+  if [[ -s "$guard/bypassed" ]]; then
+    while IFS= read -r cli; do
+      echo "smoke: CLI bypass: $cli" >&2
+    done < "$guard/bypassed"
+    status=1
+  fi
+  rm -rf -- "$guard"
+  if [[ "$status" -eq 0 ]]; then
+    echo "smoke: ok"
+  fi
+  exit "$status"
+}
+trap finish EXIT
+cat > "$guard/cli-guard" <<'SH'
+#!/bin/sh
+printf '%s\n' "${0##*/}" >> "${0%/*}/bypassed"
+exit 99
+SH
+chmod +x "$guard/cli-guard"
+for cli in claude codex grok kimi; do
+  ln -s cli-guard "$guard/$cli"
+done
+export PATH="$guard:$PATH"
 
 echo "== contracts.test_contracts =="
 "$PY" -m unittest contracts.test_contracts
@@ -33,8 +68,7 @@ echo "== tests =="
 groups=()
 while IFS= read -r g; do groups+=("$g"); done < <("$PY" "$ROOT/scripts/checks/test_groups.py")
 "$PY" "$ROOT/scripts/checks/test_groups.py" >/dev/null
-tests_log="$(mktemp)"
-trap 'rm -f "$tests_log"' EXIT
+tests_log="$guard/tests.log"
 summary=()
 total=0
 skipped_total=0
@@ -134,5 +168,3 @@ echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
   done
   echo "swift test: ok ($((SECONDS - swift_started))s)"
 )
-
-echo "smoke: ok"

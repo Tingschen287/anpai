@@ -6,6 +6,8 @@ from pathlib import Path
 from core.api.events import APIError
 from core.store import Store, StoreError
 
+from .redact import decision_history
+
 KINDS = ('bots', 'sessions', 'tasks', 'decisions', 'events')
 
 
@@ -44,8 +46,9 @@ class StoreEvents:
     """core.api event source. Objects, epoch and high watermark come from one transaction;
     domain code appends each stream event in the transaction of the change it reports."""
 
-    def __init__(self, store, loaders):
+    def __init__(self, store, loaders, redaction_values=tuple):
         self.store, self.loaders = store, loaders
+        self.redaction_values = redaction_values
 
     def snapshot(self):
         with atomic(self.store):
@@ -53,6 +56,8 @@ class StoreEvents:
             objects = {kind: (self.store.event_snapshot()['events'] if kind == 'events' else
                               list(self.loaders[kind](self.store)) if kind in self.loaders else [])
                        for kind in KINDS}
+            secrets = self.redaction_values()
+            objects['decisions'] = [decision_history(item, secrets) for item in objects['decisions']]
         return {'epoch': self.store.epoch, 'high_watermark': high, 'objects': objects}
 
     def page(self, after=0, limit=50, epoch=None):
@@ -64,5 +69,10 @@ class StoreEvents:
             if exc.code == 'CURSOR_EXPIRED':
                 raise APIError(410, 'CURSOR_EXPIRED') from None
             raise APIError(400, 'INVALID_REQUEST') from None
-        return {'items': [{'version': 1, **item} for item in result['items']],
+        secrets = self.redaction_values()
+        items = [{'version': 1, **item} for item in result['items']]
+        for item in items:
+            if item['type'] in ('decision.created', 'decision.answered'):
+                item['data'] = decision_history(item['data'], secrets)
+        return {'items': items,
                 'next_after': result['next_after']}

@@ -43,15 +43,25 @@ def active(backend, who):
         raise APIError(409, 'CONFLICT')
 
 
-def require_owner_trust(store, who):
-    """Check trust while holding the same ledger transaction as the write or replay."""
-    if who['session_id'] is None:
-        return
-    session = store.get_session(who['session_id'])
+def _owner_trusted(store, session_id):
+    session = store.get_session(session_id)
     bot = store.get_bot(session['bot_id'])
     locked = store._session_bot_definition(session, bot)
-    if locked.get('trust') != 'owner' or bot['definition'].get('trust') != 'owner':
+    return locked.get('trust') == bot['definition'].get('trust') == 'owner'
+
+
+def require_owner_trust(store, who):
+    """Check trust while holding the same ledger transaction as the write or replay."""
+    if who['session_id'] is not None and not _owner_trusted(store, who['session_id']):
         raise APIError(403, 'FORBIDDEN')
+
+
+def read_identity(backend, headers):
+    """Resolve effective trust in the transaction that reads task resources."""
+    who = identity(backend, headers)
+    if who['role'] == 'owner' and not _owner_trusted(backend.store, who['session_id']):
+        return {**who, 'role': 'external'}
+    return who
 
 
 def once(backend, who, operation, path, headers, request, callback):
@@ -116,17 +126,17 @@ def patch(backend, params, query, body, headers):
 
 
 def index(backend, params, query, body, headers):
-    who = identity(backend, headers)
-    after, limit, bot = pagination(query, who)
-    where, args = '', [after]
-    if bot:
-        where += ' AND t.owner_bot=?'
-        args.append(bot)
-    if who['role'] == 'external':
-        where += (' AND (t.owner_bot=? OR EXISTS(SELECT 1 FROM runs r WHERE r.task_id=t.id'
-                  ' AND r.executor=? AND r.session_id=?))')
-        args.extend([who['bot_id'], who['bot_id'], who['session_id']])
     with atomic(backend.store):
+        who = read_identity(backend, headers)
+        after, limit, bot = pagination(query, who)
+        where, args = '', [after]
+        if bot:
+            where += ' AND t.owner_bot=?'
+            args.append(bot)
+        if who['role'] == 'external':
+            where += (' AND (t.owner_bot=? OR EXISTS(SELECT 1 FROM runs r WHERE r.task_id=t.id'
+                      ' AND r.executor=? AND r.session_id=?))')
+            args.extend([who['bot_id'], who['bot_id'], who['session_id']])
         found = rows(backend.store, 'SELECT t.rowid AS n,t.id FROM tasks t WHERE t.rowid>?' + where +
                      ' ORDER BY t.rowid LIMIT ?', *args, limit + 1)
         items = [backend.store.get_task(row['id']) for row in found[:limit]]
@@ -139,25 +149,25 @@ def create_run(backend, params, query, body, headers):
 
 
 def read(backend, params, query, body, headers):
-    who = identity(backend, headers)
     with atomic(backend.store):
+        who = read_identity(backend, headers)
         task = backend.store.get_task(params['id'])
         authorized(backend.store, task, who)
     return 200, task
 
 
 def read_run(backend, params, query, body, headers):
-    who = identity(backend, headers)
     with atomic(backend.store):
+        who = read_identity(backend, headers)
         run = backend.store.get_run(params['id'])
         authorized(backend.store, backend.store.get_task(run['task_id']), who)
     return 200, run
 
 
 def history(backend, params, query, headers, table, bot_column, loader):
-    who = identity(backend, headers)
-    after, limit, bot = pagination(query, who)
     with atomic(backend.store):
+        who = read_identity(backend, headers)
+        after, limit, bot = pagination(query, who)
         authorized(backend.store, backend.store.get_task(params['id']), who)
         extra = ' AND ' + bot_column + '=?' if bot else ''
         args = [params['id'], after] + ([bot] if bot else []) + [limit + 1]
@@ -172,8 +182,8 @@ def run_history(backend, params, query, body, headers):
 
 
 def projection(backend, params, query, body, headers):
-    who = identity(backend, headers)
     with atomic(backend.store):
+        who = read_identity(backend, headers)
         authorized(backend.store, backend.store.get_task(params['id']), who)
         result = backend.store.get_task_projection(params['id'])
     return 200, result

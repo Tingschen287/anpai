@@ -20,6 +20,8 @@ _UNSET = object()
 _LOG = logging.getLogger(__name__)
 DEFAULT_STREAM_MAX_EVENTS = 10000
 SUPERVISOR_TYPES = frozenset(("supervisor", "lead"))
+# As in backend.redact, match 32-byte unpadded base64url values embedded in text.
+_ISSUED = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048][A-Za-z0-9_-]*")
 
 # Keep the v1 definition used for seeding and historical hash checks identical.
 _DEFAULT_SUPERVISOR_V1 = {
@@ -50,6 +52,43 @@ class TerminalLeaseUnconfirmed(StoreError):
 
 def _json(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _mask_issued(value):
+    if isinstance(value, str):
+        return _ISSUED.sub("[REDACTED]", value)
+    if isinstance(value, dict):
+        masked = {}
+        pending = {}
+        for key, item in value.items():
+            masked_key = _mask_issued(key)
+            if masked_key == key:
+                masked[key] = _mask_issued(item)
+            else:
+                pending[key] = masked_key
+
+        # Reserve unchanged keys first and assign placeholders the same way in every copy.
+        next_suffix = {}
+        for key in sorted(pending):
+            masked_key = unique_key = pending[key]
+            suffix = next_suffix.get(masked_key, 2)
+            while unique_key in masked:
+                unique_key = f"{masked_key}#{suffix}"
+                suffix += 1
+            next_suffix[masked_key] = suffix
+            masked[unique_key] = _mask_issued(value[key])
+        return masked
+    if isinstance(value, list):
+        return [_mask_issued(item) for item in value]
+    return value
+
+
+def _mask_issued_json(text):
+    if not isinstance(text, str) or len(text) < 43:
+        return text
+    value = json.loads(text)
+    masked = _mask_issued(value)
+    return _json(masked) if masked != value else text
 
 
 def _now():
@@ -233,7 +272,37 @@ class Store:
                         ORDER BY seq""")
                     self._conn.execute("INSERT INTO schema_migrations VALUES(3,'stream-retention-1',?)", (_now(),))
                     self._conn.execute("PRAGMA user_version=3")
+                self._scrub_legacy_action_arguments()
             validate(3)
+
+    def _scrub_legacy_action_arguments(self):
+        # Already-version-3 ledgers can contain these values. Scrub only argument
+        # payloads and their copies, leaving action identities and references intact.
+        triggers = sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER
+        triggers_enabled = self._conn.getconfig(triggers)
+        secure_delete = self._conn.execute("PRAGMA secure_delete").fetchone()[0]
+        self._conn.create_function("mask_issued", 1, _mask_issued_json, deterministic=True)
+        try:
+            # The migration holds the writer lock. Restore the connection's guards
+            # after these payload-only updates to otherwise immutable records.
+            self._conn.setconfig(triggers, False)
+            self._conn.execute("PRAGMA secure_delete=ON")
+            self._conn.execute("""UPDATE action_invocations SET arguments=mask_issued(arguments)
+                WHERE arguments != mask_issued(arguments)""")
+            for table, column, path in (
+                ("decisions", "action", "$.arguments"),
+                ("idempotency", "response", "$.arguments"),
+                ("idempotency", "response", "$.action.arguments"),
+                ("stream_events", "data", "$.action.arguments"),
+            ):
+                arguments = f"CASE WHEN json_type({column}, '{path}')='object' THEN json_extract({column}, '{path}') END"
+                self._conn.execute(f"""UPDATE {table}
+                    SET {column}=json_set({column}, '{path}', json(mask_issued({arguments})))
+                    WHERE {arguments} != mask_issued({arguments})""")
+        finally:
+            self._conn.setconfig(triggers, triggers_enabled)
+            self._conn.execute(f"PRAGMA secure_delete={secure_delete}")
+            self._conn.create_function("mask_issued", 1, None)
 
     def _migration_backup(self, version):
         """Back up the pre-migration database while the writer lock is held."""
@@ -975,6 +1044,26 @@ class Store:
             rows = self._conn.execute("SELECT response FROM event_operations WHERE event_id=? AND kind='usage' ORDER BY rowid",
                                       (event_id,)).fetchall()
             return [json.loads(row["response"]) for row in rows]
+
+    def reserved_global_runs(self, timezone, window_start, *, except_event=None):
+        """Count committed event starts in this bucket with no known run settlement yet."""
+        with self._lock:
+            return self._conn.execute(
+                "SELECT count(DISTINCT t.id) FROM event_links l "
+                "JOIN sessions s ON s.id=l.session_id AND s.origin='event' "
+                "JOIN session_turns t ON t.session_id=s.id "
+                "JOIN idempotency i ON i.path='/quota/start/' || l.event_id "
+                "JOIN json_each(i.response, '$.snapshot') b "
+                "WHERE i.principal='@anpai-quota' AND i.method='INTERNAL' AND i.key='start' "
+                "AND l.message_id IS NOT NULL AND (? IS NULL OR l.event_id<>?) "
+                "AND json_extract(b.value,'$.scope')='global' AND json_extract(b.value,'$.metric')='runs' "
+                "AND json_extract(b.value,'$.timezone')=? AND json_extract(b.value,'$.window_start')=? "
+                "AND NOT EXISTS (SELECT 1 FROM event_operations o, json_each(o.response, '$.charges') c "
+                "WHERE o.event_id=l.event_id AND o.kind='usage' AND o.operation_key=t.id "
+                "AND json_extract(c.value,'$.scope')='global' AND json_extract(c.value,'$.metric')='runs' "
+                "AND json_type(c.value,'$.amount')='integer')",
+                (except_event, except_event, timezone, window_start),
+            ).fetchone()[0]
 
     def list_limits(self):
         with self._lock:
