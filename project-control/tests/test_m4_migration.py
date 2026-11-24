@@ -7,6 +7,7 @@ evidence manifest. All writable projects are synthetic and live under /private/t
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import importlib.util
 import json
@@ -19,6 +20,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 import test_projectctl as fixture_module
 
@@ -29,7 +31,8 @@ SPLIT = "f2203aec68819648e84b9ea0cc933fa76f6d728b"
 LEDGER = Path("4.eval/control/events.jsonl")
 HEAD = Path("4.eval/control/ledger-head.json")
 TIMESTAMP = re.compile(r"\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)\b")
-ELAPSED = re.compile(r'("elapsed_seconds"\s*:\s*)\d+(?:\.\d+)?')
+SUBMIT_SECONDS = 7.25
+REVIEW_SECONDS = 13
 
 
 def digest(value):
@@ -123,15 +126,32 @@ class M4MigrationTests(unittest.TestCase):
         self.assertTrue(data["project"].resolve().is_relative_to(data["workspace"].resolve()))
         self.assertFalse(data["project"].is_symlink())
 
-    def invoke(self, stage, arguments, *, cwd=None, explicit_project=True, env=None):
+    def invoke(self, stage, arguments, *, cwd=None, explicit_project=True, env=None,
+               relative_entry=False):
         self.assert_safe_stage(stage)
         data = self.stages[stage]
         self.assertTrue(Path(cwd or data["project"]).resolve().is_relative_to(self.root))
-        command = [sys.executable, "-B", str(data["entry"])]
+        entry = os.path.relpath(data["entry"], cwd or data["project"]) if relative_entry else str(data["entry"])
+        command = [sys.executable, "-B", entry]
         if explicit_project:
             command += ["--project", str(data["project"])]
         command += list(arguments)
-        return subprocess.run(command, cwd=cwd or data["project"],
+        working_dir = Path(cwd or data["project"]).resolve()
+        # Parse the completed argv, including argparse's --project= and
+        # abbreviated forms. Reject duplicates instead of trusting the first.
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--project", action="append")
+        options, _ = parser.parse_known_args(command[3:])
+        projects = options.project or []
+        self.assertLessEqual(len(projects), 1, "duplicate --project")
+        candidate = projects[0] if projects and projects[0] else str(working_dir)
+        self.assertFalse(candidate.startswith("~"), "ambiguous home expansion")
+        final_path = (working_dir / candidate).resolve()
+        project = data["project"].resolve()
+        self.assertTrue((project / "work-graph.yaml").is_file())
+        self.assertTrue(final_path.is_relative_to(project), final_path)
+        self.assertTrue(final_path.is_relative_to(Path("/private/tmp").resolve()), final_path)
+        return subprocess.run(command, cwd=working_dir,
                               env=self.env if env is None else env,
                               capture_output=True, text=True, timeout=30)
 
@@ -212,6 +232,7 @@ class M4MigrationTests(unittest.TestCase):
             self.assertEqual(submitted["evidence_refs"], [metadata["manifest_path"]])
             manifest = self.checked_document(stage, metadata["manifest_path"],
                                              "manifest_sha256", metadata["manifest_sha256"])
+            self.assertEqual(submitted["usage"], manifest["usage"])
             self.assertEqual(manifest["node_id"], submitted["node_id"])
             self.assertEqual(manifest["attempt"], submitted["attempt"])
             self.assertEqual(manifest["node_spec_sha256"], metadata["node_spec_sha256"])
@@ -233,12 +254,15 @@ class M4MigrationTests(unittest.TestCase):
                 log = self.project_file(stage, check["log_path"])
                 self.assertEqual(digest(log.read_bytes()), check["log_sha256"])
                 self.assertIn("exit_code=0\ntimed_out=false\n", log.read_text())
+                elapsed = re.escape(f"{check['elapsed_seconds']:.3f}")
+                self.assertRegex(log.read_text(), rf"(?m)^elapsed_seconds={elapsed}$")
                 replacements[check["log_sha256"]] = f"<check-log-hash-{index}>"
         if "node_accepted" in by_type:
             accepted = by_type["node_accepted"]
             metadata = accepted["metadata"]
             review = self.checked_document(stage, metadata["review_path"],
                                            "review_sha256", metadata["review_sha256"])
+            self.assertEqual(accepted["usage"], review["usage"])
             self.assertEqual(review["reviewed_manifest_path"], by_type["node_submitted"]["metadata"]["manifest_path"])
             self.assertEqual(review["reviewed_manifest_sha256"], by_type["node_submitted"]["metadata"]["manifest_sha256"])
             self.assertEqual(metadata["manifest_path"], review["reviewed_manifest_path"])
@@ -254,13 +278,25 @@ class M4MigrationTests(unittest.TestCase):
         return events, head, replacements
 
     def normalized(self, stage, value, replacements):
-        # Normalize only paths, timestamps, elapsed times, generated IDs and
-        # their derived hashes, after checking the raw documents and references.
+        # Normalize only paths, timestamps, generated IDs and their hashes.
         result = value.replace(str(self.stages[stage]["workspace"]), "<workspace>")
         for original, replacement in sorted(replacements.items(), key=lambda pair: -len(pair[0])):
             result = result.replace(original, replacement)
         result = TIMESTAMP.sub("<timestamp>", result)
-        return ELAPSED.sub(r"\1<elapsed-time>", result)
+        return result
+
+    def comparable_events(self, stage, events):
+        """Remove measured verification time only, retaining declared usage."""
+        result = copy.deepcopy(events)
+        for event in result:
+            if event["event_type"] != "node_submitted":
+                continue
+            manifest = json.loads(self.project_file(stage, event["metadata"]["manifest_path"]).read_text())
+            measured = sum(check["elapsed_seconds"] for check in manifest["checks"])
+            self.assertEqual(event["usage"], manifest["usage"])
+            self.assertEqual(event["usage"]["elapsed_seconds"], SUBMIT_SECONDS + measured)
+            event["usage"]["elapsed_seconds"] = SUBMIT_SECONDS
+        return result
 
     def compare(self, results, replacements):
         signatures = {}
@@ -329,6 +365,11 @@ class M4MigrationTests(unittest.TestCase):
             review_path = events[-1]["metadata"]["review_path"]
             manifest = json.loads(self.project_file(stage, manifest_path).read_text())
             review = json.loads(self.project_file(stage, review_path).read_text())
+            measured = sum(check["elapsed_seconds"] for check in manifest["checks"])
+            self.assertEqual(manifest["usage"]["elapsed_seconds"], SUBMIT_SECONDS + measured)
+            self.assertEqual(events[-2]["usage"]["elapsed_seconds"], SUBMIT_SECONDS + measured)
+            self.assertEqual(review["usage"]["elapsed_seconds"], REVIEW_SECONDS)
+            self.assertEqual(events[-1]["usage"]["elapsed_seconds"], REVIEW_SECONDS)
             check_logs = []
             for check in manifest["checks"]:
                 content = self.project_file(stage, check["log_path"]).read_text()
@@ -336,8 +377,11 @@ class M4MigrationTests(unittest.TestCase):
                 # content too, removing only the measured execution time.
                 check_logs.append(re.sub(r"(?m)^elapsed_seconds=\d+(?:\.\d+)?$",
                                          "elapsed_seconds=<elapsed-time>", content))
+                check["elapsed_seconds"] = "<verification-time>"
+            manifest["usage"]["elapsed_seconds"] = SUBMIT_SECONDS
             normalized[stage] = self.normalized(
-                stage, json.dumps([events, head, manifest, review, check_logs], sort_keys=True), mapping)
+                stage, json.dumps([self.comparable_events(stage, events), head, manifest, review,
+                                   check_logs], sort_keys=True), mapping)
         self.assertEqual(normalized["original"], normalized["new"])
         self.assertEqual(normalized["original"], normalized["shim"])
 
@@ -373,10 +417,12 @@ class M4MigrationTests(unittest.TestCase):
             (["start", "build", "--actor", "worker-a", "--model", "glm"], 0),
             (["amend", "build", "--actor", "planner", "--owner-quote", "continue fixture",
               "--reason", "synthetic criterion change"], 0),
-            (["submit", "build", "--actor", "worker-a", "--summary", "fixture complete"], 0),
+            (["submit", "build", "--actor", "worker-a", "--summary", "fixture complete",
+              "--elapsed-seconds", str(SUBMIT_SECONDS)], 0),
             (["review", "build", "--decision", "accept", "--reviewer", "reviewer-b",
               "--route-class", "balanced", "--model", "kimi",
-              "--report", "4.eval/reports/build-review.md", "--reason", "fixture reviewed"], 0),
+              "--report", "4.eval/reports/build-review.md", "--reason", "fixture reviewed",
+              "--elapsed-seconds", str(REVIEW_SECONDS)], 0),
         ]
         self.assertEqual({args[0] for args, _ in cases}, expected)
         observations = []
@@ -420,12 +466,14 @@ class M4MigrationTests(unittest.TestCase):
         self.prepare_submission()
         results.append(self.run_three([
             "submit", "build", "--actor", "worker-a", "--summary", "fixture complete",
+            "--elapsed-seconds", str(SUBMIT_SECONDS),
         ]))
         self.prepare_review()
         results.append(self.run_three([
             "review", "build", "--decision", "accept", "--reviewer", "reviewer-b",
             "--route-class", "balanced", "--model", "kimi",
             "--report", "4.eval/reports/build-review.md", "--reason", "fixture reviewed",
+            "--elapsed-seconds", str(REVIEW_SECONDS),
         ]))
         ledgers = {stage: self.checked_ledger(stage) for stage in self.stages}
         replacements = {stage: value[2] for stage, value in ledgers.items()}
@@ -453,7 +501,8 @@ class M4MigrationTests(unittest.TestCase):
                 path = (self.stages[stage]["project"] / relative).resolve()
                 self.assertTrue(path.is_relative_to(self.stages[stage]["project"].resolve()))
                 self.assertTrue(path.is_file())
-            normalized[stage] = self.normalized(stage, json.dumps([events, head], sort_keys=True), mapping)
+            normalized[stage] = self.normalized(
+                stage, json.dumps([self.comparable_events(stage, events), head], sort_keys=True), mapping)
         self.assert_lifecycle(ledgers)
         self.assertEqual(normalized["original"], normalized["new"])
         self.assertEqual(normalized["original"], normalized["shim"])
@@ -464,23 +513,36 @@ class M4MigrationTests(unittest.TestCase):
         self.compare(verified, replacements)
 
     def test_existing_hook_skill_and_cwd_invocations(self):
-        self.run_three(["init", "--project-id", "demo-project"])
-        ledgers = {stage: self.checked_ledger(stage) for stage in self.stages}
-        replacements = {stage: value[2] for stage, value in ledgers.items()}
-        # The documented skill uses --project . from the project directory;
-        # the read-client shape uses --format json and an absolute project path.
-        for arguments in (["--project", ".", "validate", "--static-only"],
-                          ["--format", "json", "read-project"],
-                          ["next"]):
+        # Exact Phase 5 shapes from start-new-project, run before initialization.
+        skill_commands = (
+            ["--project", ".", "init", "--project-id", "demo-project", "--title", "Synthetic Project"],
+            ["--project", ".", "validate"],
+            ["--project", ".", "status"],
+        )
+        original_graphs = {stage: (data["project"] / "work-graph.yaml").read_bytes()
+                           for stage, data in self.stages.items()}
+        skill_results = []
+        for arguments in skill_commands:
             observations = {}
             for stage, data in self.stages.items():
-                self.assert_safe_stage(stage)
-                cwd = data["project"] if "--project" in arguments else data["project"] / "4.eval"
-                relative_entry = os.path.relpath(data["entry"], cwd)
-                observations[stage] = subprocess.run(
-                    [sys.executable, "-B", relative_entry, *arguments], cwd=cwd,
-                    env=self.env, capture_output=True, text=True, timeout=30,
-                )
+                observations[stage] = self.invoke(stage, arguments, cwd=data["project"],
+                                                  explicit_project=False, relative_entry=True)
+                self.assertEqual(observations[stage].returncode, 0, observations[stage].stderr)
+            skill_results.append(observations)
+        ledgers = {stage: self.checked_ledger(stage) for stage in self.stages}
+        replacements = {stage: value[2] for stage, value in ledgers.items()}
+        for stage, data in self.stages.items():
+            self.assertEqual((data["project"] / "work-graph.yaml").read_bytes(), original_graphs[stage])
+            self.assertEqual(ledgers[stage][0][0]["reason"], "Synthetic Project")
+            self.assertTrue((data["project"] / "PROJECT-STATUS.md").is_file())
+        for observations in skill_results:
+            self.compare(observations, replacements)
+        # The read-client shape uses --format json and an absolute project path.
+        for arguments in (["--format", "json", "read-project"], ["next"]):
+            observations = {}
+            for stage, data in self.stages.items():
+                observations[stage] = self.invoke(stage, arguments, cwd=data["project"] / "4.eval",
+                                                  explicit_project=False, relative_entry=True)
                 self.assertEqual(observations[stage].returncode, 0, observations[stage].stderr)
             self.compare(observations, replacements)
         # An absolute override is honored even when launched outside the
@@ -493,6 +555,27 @@ class M4MigrationTests(unittest.TestCase):
             self.assertEqual(observations[stage].returncode, 0, observations[stage].stderr)
         self.compare(observations, replacements)
 
+    def fallback_probe(self):
+        entry = self.stages["shim"]["entry"]
+        probe = entry.with_name("projectctl-original.py")
+        counter = self.root / "fallback-execution-count"
+        counter.unlink(missing_ok=True)
+        probe.write_text(
+            "from pathlib import Path\nimport sys\n"
+            f"counter = Path({str(counter)!r})\n"
+            "counter.write_text(str(int(counter.read_text()) + 1 if counter.exists() else 1))\n"
+            "print('projectctl compatibility error: Anpai controller unavailable', file=sys.stderr)\n"
+            "raise SystemExit(127)\n", encoding="utf-8")
+        return probe, counter
+
+    def assert_missing_target(self, result, counter):
+        self.assertEqual(result.returncode, 127)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("projectctl compatibility error: Anpai controller unavailable", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(int(counter.read_text()) if counter.exists() else 0, 0,
+                         "fallback execution count")
+
     def test_bad_override_or_missing_target_no_fallback(self):
         data = self.stages["shim"]
         project = data["project"]
@@ -503,10 +586,10 @@ class M4MigrationTests(unittest.TestCase):
         finally:
             data["project"] = project
         default_target = data["checkout"] / "project-control/projectctl.py"
-        marker = self.root / "fallback-executed"
-        default_target.write_text("from pathlib import Path\nPath(%r).touch()\n" % str(marker))
+        probe, counter = self.fallback_probe()
+        default_target.write_text(probe.read_text())
         empty_checkout = self.root / "empty-checkout"
-        empty_checkout.mkdir()
+        empty_checkout.mkdir(exist_ok=True)
         for value in ("", ".", "relative/checkout", str(self.root / "absent"), str(empty_checkout)):
             with self.subTest(override=value):
                 env = {**self.env, "ANPAI_HOME": value}
@@ -515,11 +598,98 @@ class M4MigrationTests(unittest.TestCase):
                 self.assertEqual(result.stdout, "")
                 self.assertIn("projectctl compatibility error:", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-                self.assertFalse(marker.exists())
+                self.assertEqual(int(counter.read_text()) if counter.exists() else 0, 0)
         default_target.unlink()
+        self.assertTrue(probe.is_file())
         result = self.invoke("shim", ["--help"], explicit_project=False)
-        self.assertEqual(result.returncode, 127)
-        self.assertFalse(marker.exists())
+        self.assert_missing_target(result, counter)
+
+    def test_final_project_argument_is_checked_before_execution(self):
+        for arguments, explicit in (
+            (["--project", "/outside-synthetic-project", "start", "build"], True),
+            (["--proj=/outside-synthetic-project", "start", "build"], True),
+            (["--project=.", "start", "build"], True),
+            (["--project", "/outside-synthetic-project", "start", "build"], False),
+        ):
+            with self.subTest(arguments=arguments, explicit=explicit):
+                with mock.patch.object(subprocess, "run") as run:
+                    with self.assertRaises(AssertionError):
+                        self.invoke("shim", arguments, explicit_project=explicit)
+                    run.assert_not_called()
+
+    def assert_declared_elapsed_mismatch_is_detected(self, command):
+        invoke = self.invoke
+        changed = []
+
+        def mismatched(stage, arguments, **kwargs):
+            args = list(arguments)
+            if stage in ("new", "shim") and command in args:
+                seconds = "30" if stage == "new" else "31"
+                if "--elapsed-seconds" in args:
+                    args[args.index("--elapsed-seconds") + 1] = seconds
+                else:
+                    args += ["--elapsed-seconds", seconds]
+                changed.append(stage)
+            return invoke(stage, args, **kwargs)
+
+        with mock.patch.object(self, "invoke", side_effect=mismatched):
+            with self.assertRaises(AssertionError):
+                self.test_write_ledger_and_references_with_narrow_normalization()
+        self.assertEqual(changed, ["new", "shim"])
+
+    def test_different_review_elapsed_is_detected(self):
+        self.assert_declared_elapsed_mismatch_is_detected("review")
+
+    def test_different_submission_elapsed_is_detected(self):
+        self.assert_declared_elapsed_mismatch_is_detected("submit")
+
+    def test_skill_command_regressions_are_detected(self):
+        invoke = self.invoke
+        for command in ("init", "validate", "status"):
+            with self.subTest(command=command):
+                changed = []
+
+                def corrupted(stage, arguments, **kwargs):
+                    result = invoke(stage, arguments, **kwargs)
+                    if stage == "shim" and list(arguments[:3]) == ["--project", ".", command]:
+                        changed.append(command)
+                        return subprocess.CompletedProcess(result.args, result.returncode,
+                                                           result.stdout + "regression\n", result.stderr)
+                    return result
+
+                with mock.patch.object(self, "invoke", side_effect=corrupted):
+                    with self.assertRaises(AssertionError):
+                        self.test_existing_hook_skill_and_cwd_invocations()
+                self.assertEqual(changed, [command])
+
+    def test_missing_target_faults_are_detected(self):
+        invoke = self.invoke
+        target = self.stages["shim"]["checkout"] / "project-control/projectctl.py"
+        for fault in ("fallback", "stdout", "stderr"):
+            with self.subTest(fault=fault):
+                probe, counter = self.fallback_probe()
+                changed = []
+
+                def faulty(stage, arguments, **kwargs):
+                    if (stage == "shim" and list(arguments) == ["--help"]
+                            and kwargs.get("env") is None and not target.exists()):
+                        changed.append(fault)
+                        if fault == "fallback":
+                            return subprocess.run([sys.executable, "-B", str(probe)], cwd=self.root,
+                                                  env=self.env, capture_output=True, text=True, timeout=30)
+                        result = invoke(stage, arguments, **kwargs)
+                        return subprocess.CompletedProcess(
+                            result.args, result.returncode,
+                            "unexpected output\n" if fault == "stdout" else result.stdout,
+                            "" if fault == "stderr" else result.stderr)
+                    return invoke(stage, arguments, **kwargs)
+
+                with mock.patch.object(self, "invoke", side_effect=faulty):
+                    with self.assertRaises(AssertionError):
+                        self.test_bad_override_or_missing_target_no_fallback()
+                self.assertEqual(changed, [fault])
+                if fault == "fallback":
+                    self.assertEqual(counter.read_text(), "1")
 
 
 if __name__ == "__main__":
