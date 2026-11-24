@@ -65,6 +65,40 @@ class CompatibilityTests(unittest.TestCase):
         self.assertEqual(actual.stdout, b"")
         self.assertIn(b"Anpai controller unavailable", actual.stderr)
 
+    def test_inaccessible_target_or_schema_fails_without_traceback(self):
+        # Inject EACCES at each filesystem boundary, even when tests run as root.
+        bootstrap = """
+import pathlib, runpy, sys
+entry, denied, operation = sys.argv[1:]
+method = 'open' if operation == 'read' else operation
+original = getattr(pathlib.Path, method)
+class FailsRead:
+    def __enter__(self): return self
+    def __exit__(self, *args): return False
+    def read(self, *args): raise PermissionError(13, 'permission denied', denied)
+def checked(path, *args, **kwargs):
+    if path == pathlib.Path(denied):
+        if operation == 'read':
+            return FailsRead()
+        raise PermissionError(13, 'permission denied', str(path))
+    return original(path, *args, **kwargs)
+setattr(pathlib.Path, method, checked)
+sys.argv = [entry]
+runpy.run_path(entry, run_name='__main__')
+"""
+        schema = self.target.parent / "schemas/work-graph.schema.json"
+        self.env["ANPAI_HOME"] = str(self.checkout)
+        for path, operation in ((self.target, "stat"), (self.target, "resolve"), (schema, "stat"),
+                                (self.target, "open"), (schema, "open"),
+                                (self.target, "read"), (schema, "read")):
+            with self.subTest(path=path, operation=operation):
+                actual = subprocess.run([sys.executable, "-c", bootstrap, str(self.entry), str(path), operation],
+                                        cwd=self.workspace, env=self.env, capture_output=True)
+                self.assertEqual(actual.returncode, 127)
+                self.assertEqual(actual.stdout, b"")
+                self.assertIn(b"Anpai controller unavailable", actual.stderr)
+                self.assertNotIn(b"Traceback", actual.stderr)
+
     def test_relative_and_empty_overrides_are_rejected(self):
         for value in ("relative/path", ""):
             with self.subTest(value=value):

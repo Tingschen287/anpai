@@ -1,13 +1,13 @@
 # projectctl — Graph Engineering V1 控制器
 
 `projectctl.py` 把项目的静态 `work-graph.yaml`、追加式事件账本、不可变证据和当前状态
-投影连成一个可校验控制面。代码、schemas、测试与依赖的唯一维护位置是安排仓的
+投影连成一个可校验控制面。迁入的代码、schemas、测试与依赖位于安排仓的
 `project-control/`。需要 Python 3.11+（Linux/WSL，沿用 `fcntl` 后端）和 PyYAML：
 
 ```bash
 python3.12 -m pip install -r project-control/requirements.txt
 python3.12 project-control/projectctl.py --project /path/to/project validate
-python3.12 -m unittest discover -s project-control/tests -v
+PROJECTCTL_REAL_PROJECT=/private/tmp/project-copy python3.12 scripts/checks/controller_tests.py
 ```
 
 上面从安排仓根目录运行；控制器接受显式 `--project`，不要求在仓根启动。
@@ -17,8 +17,8 @@ python3.12 -m unittest discover -s project-control/tests -v
 
 ## 项目入口
 
-旧工作区的兼容入口保留以下调用方式（切换必须由 owner 在场执行）。
-`01.assets/project-control/` 切换后仅留转发脚本和兼容说明，业务修改都进安排仓。
+owner 于 11-07 决定：工作区真实 `01.assets/project-control/` 保留真身，不切换。
+兼容入口和回滚只在隔离副本演练。旧工作区仍保留以下调用方式。
 从 `00.projects/<project-id>/` 运行：
 
 ```bash
@@ -269,8 +269,14 @@ python3 .../projectctl.py --project . --format json read-file <project_relative_
 ## 验证实现
 
 ```bash
-python3.12 -m unittest discover -s project-control/tests -v
+PROJECT_COPY=/private/tmp/project-copy  # 已准备好的隔离副本
+PROJECTCTL_REAL_PROJECT="$PROJECT_COPY" \
+  .venv-dev/bin/python scripts/checks/controller_tests.py
+scripts/checks/local-ci.sh PR_OR_SHA "$PROJECT_COPY"
 ```
+
+隔离副本须包含 `work-graph.yaml`，内部不含符号链接；控制器测试必须零跳过。
+`local-ci.sh` 预检副本，在临时工作树执行完整 smoke，并报告该提交的 `local/smoke`。
 
 机器约束位于 `schemas/`。控制器还执行 JSON Schema 难以表达的 DAG、路径、状态重放、
 角色、预算、Graph 版本和证据哈希门禁。

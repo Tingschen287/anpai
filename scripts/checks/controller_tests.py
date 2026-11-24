@@ -18,18 +18,14 @@ def fixture_error(value: str | None) -> str | None:
         return "PROJECTCTL_REAL_PROJECT must name an absolute isolated project copy"
     try:
         project = Path(value).resolve(strict=True)
-        temporary_roots = (
-            Path("/tmp").resolve(),
-            Path("/private/tmp").resolve(),
-            Path("/private/var/folders").resolve(),
-        )
+        temporary_roots = (Path("/tmp").resolve(), Path("/private/tmp").resolve())
         if not project.is_dir() or not any(root in project.parents for root in temporary_roots):
-            return "PROJECTCTL_REAL_PROJECT must be inside a temporary directory"
+            return "PROJECTCTL_REAL_PROJECT must be inside /tmp or /private/tmp"
         if not (project / "work-graph.yaml").is_file():
             return "isolated project copy has no work-graph.yaml"
         if any(path.is_symlink() for path in project.rglob("*")):
             return "isolated project copy must not contain symlinks"
-    except OSError:
+    except (OSError, RuntimeError):
         return "cannot inspect the isolated project copy"
     return None
 
@@ -48,10 +44,20 @@ def run_suite(suite: unittest.TestSuite, stream: TextIO) -> bool:
 
 
 def main() -> int:
-    error = fixture_error(os.environ.get("PROJECTCTL_REAL_PROJECT"))
+    args = sys.argv[1:]
+    if not args:
+        project = os.environ.get("PROJECTCTL_REAL_PROJECT")
+    elif len(args) == 2 and args[0] == "--check-fixture":
+        project = args[1]
+    else:
+        print("usage: controller_tests.py [--check-fixture <isolated project copy>]", file=sys.stderr)
+        return 2
+    error = fixture_error(project)
     if error:
         print("controller tests: " + error, file=sys.stderr)
         return 1
+    if args:
+        return 0
     try:
         suite = unittest.TestLoader().discover(str(TESTS))
     except (ImportError, OSError) as exc:

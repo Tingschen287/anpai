@@ -48,7 +48,8 @@ class ControllerSuiteGateTests(unittest.TestCase):
         self.assertIsNotNone(controller_tests.fixture_error("relative"))
 
     def test_fixture_requires_graph_and_no_symlinks(self):
-        with tempfile.TemporaryDirectory() as directory:
+        temporary_root = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+        with tempfile.TemporaryDirectory(dir=temporary_root) as directory:
             project = Path(directory) / "project"
             project.mkdir()
             self.assertIsNotNone(controller_tests.fixture_error(str(project)))
@@ -58,7 +59,19 @@ class ControllerSuiteGateTests(unittest.TestCase):
             self.assertIsNotNone(controller_tests.fixture_error(str(project)))
 
     def test_non_temporary_fixture_is_refused(self):
-        self.assertIsNotNone(controller_tests.fixture_error(str(controller_tests.ROOT)))
+        self.assertIn("must be inside /tmp", controller_tests.fixture_error("/"))
+
+    def test_macos_user_temporary_directory_is_refused(self):
+        root = Path("/private/var/folders")
+        if root.is_dir():
+            self.assertIn("must be inside /tmp", controller_tests.fixture_error(str(root)))
+
+    def test_symlink_to_outside_temporary_roots_is_refused(self):
+        temporary_root = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+        with tempfile.TemporaryDirectory(dir=temporary_root) as directory:
+            link = Path(directory) / "outside"
+            link.symlink_to("/", target_is_directory=True)
+            self.assertIn("must be inside /tmp", controller_tests.fixture_error(str(link)))
 
 
 if __name__ == "__main__":

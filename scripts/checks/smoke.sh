@@ -5,6 +5,8 @@
 # 直接运行本脚本前先装开发依赖：
 #   ~/.local/bin/python3.12 -m venv .venv-dev
 #   .venv-dev/bin/python -m pip install -r requirements-dev.txt
+#   PROJECTCTL_REAL_PROJECT=/private/tmp/project-copy bash scripts/checks/smoke.sh
+# 合并门槛：scripts/checks/local-ci.sh PR_OR_SHA /private/tmp/project-copy
 set -euo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"

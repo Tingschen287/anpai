@@ -5,12 +5,30 @@ umask 077
 
 repo=Tingschen287/anpai
 root="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
-if [[ $# -ne 1 ]]; then
-  echo "Usage: $0 <PR number|commit SHA>" >&2
+if [[ $# -ne 2 || -z "$2" ]]; then
+  # Keep the existing diagnostic for an unknown local SHA without contacting
+  # GitHub. The missing fixture is still an error regardless of the ref.
+  if [[ $# -eq 1 && "$1" =~ ^[0-9a-fA-F]{4,40}$ ]] &&
+      { [[ ! "$1" =~ ^[0-9]+$ ]] || [[ "${#1}" -eq 40 ]]; } &&
+      ! git -C "$root" rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1; then
+    echo "local-ci: unknown commit $1" >&2
+  fi
+  echo "local-ci: an absolute isolated project copy is required" >&2
+  echo "Usage: $0 <PR number|commit SHA> <absolute isolated project copy in /tmp>" >&2
   exit 2
 fi
 
 ref=$1
+project_copy=$2
+python="$HOME/.local/bin/python3.12"
+if [[ ! -x "$python" ]]; then
+  echo "local-ci: missing Python 3.12 at ~/.local/bin/python3.12" >&2
+  exit 2
+fi
+if ! "$python" "$root/scripts/checks/controller_tests.py" --check-fixture "$project_copy"; then
+  echo "local-ci: an isolated project copy is required; refusing to run smoke" >&2
+  exit 2
+fi
 if [[ "$ref" =~ ^[0-9]+$ && "${#ref}" -lt 40 ]]; then
   pr=$ref
   ref="$(gh pr view "$pr" --repo "$repo" --json headRefOid --jq .headRefOid)"
@@ -32,11 +50,12 @@ if ! sha="$(git -C "$root" rev-parse --verify --quiet "$ref^{commit}")" ||
   exit 2
 fi
 
-python="$HOME/.local/bin/python3.12"
 log_dir="$HOME/ai/tmp/local-ci"
 mkdir -p "$log_dir"
 log="$log_dir/$sha.log"
-tmp="$(mktemp -d /private/tmp/anpai-local-ci.XXXXXX)"
+temporary_root=/private/tmp
+[[ -d "$temporary_root" ]] || temporary_root=/tmp
+tmp="$(mktemp -d "$temporary_root/anpai-local-ci.XXXXXX")"
 tree="$tmp/tree"
 run_log="$tmp/smoke.log"
 worker=
@@ -193,6 +212,7 @@ set -m
 (
   unset ANPAI_WINDOW_TESTS ANPAI_CLAUDE_COMMAND ANPAI_PACKAGE_TEST_APP PYTHONHOME PYTHONPATH
   export TMPDIR="$tmp" PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+  export PROJECTCTL_REAL_PROJECT="$project_copy"
   run_smoke
 ) >>"$run_log" 2>&1 &
 worker=$!
