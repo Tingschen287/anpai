@@ -1,0 +1,17 @@
+{
+  "id": "graph",
+  "name": "Graph",
+  "version": "0.1.0",
+  "run": ["python3", "-B", "plugin.py"],
+  "activation": ["startup"],
+  "events": ["graph"],
+  "panels": [],
+  "actions": [],
+  "permissions": ["events.emit"],
+  "subscriptions": [],
+  "capabilities_v1": {
+    "activation": [{"when": "startup"}],
+    "event_sources": ["graph"],
+    "permissions": ["event.emit"]
+  }
+}

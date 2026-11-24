@@ -29,6 +29,7 @@ from .registry import SCHEMAS
 _PLUGIN_RELEASE_FILES = frozenset({
     'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
 })
+_GRAPH_RELEASE_FILES = ('manifest.json', 'plugin.py')
 _LEGACY_SCHEDULE = '9d05f8cd5ac21f1016fac673811bae688b7c3d454ace1022ba93d7e650e49f31'
 _LOG = logging.getLogger(__name__)
 
@@ -77,6 +78,15 @@ def _stage_schedule(source, destination):
     return True
 
 
+def _is_graph_release(source, destination):
+    for name in _GRAPH_RELEASE_FILES:
+        installed = destination / name
+        if (installed.is_symlink() or not installed.is_file()
+                or installed.read_bytes() != (source / name).read_bytes()):
+            return False
+    return True
+
+
 class _SyncProbe:
     def __init__(self, probe):
         self.probe = probe
@@ -106,6 +116,7 @@ class M3Runtime:
                                       project=self.project, gate=self.action_gate.plugin_gate)
         self.bindings = ThreadBindings(self)
         self.plans = ScheduleLedger(backend.store)
+        self.graph_builtin = None
         self.schedule_builtin = None
         self.schedule_override = None
         self._schedule_lock = asyncio.Lock()
@@ -127,7 +138,10 @@ class M3Runtime:
         try:
             access = self.backend.store.get_plugin_access(plugin_id)
             declared = set(access['declared_permissions'] or ())
-            sources = self.config.get('plugin_sources', {}).get(plugin_id, ())
+            sources = set(self.config.get('plugin_sources', {}).get(plugin_id, ())) - {'graph'}
+            if (plugin_id == 'graph' and self.graph_builtin is not None
+                    and self.host.connections.get(plugin_id) is self.graph_builtin):
+                sources = {'graph'}
             if plugin_id == 'schedule' and self.is_schedule_builtin():
                 sources = ('schedule',)
             return Authorization(access['enabled'], frozenset(access['grants']) & declared,
@@ -143,15 +157,18 @@ class M3Runtime:
             raise ValueError('插件根目录必须是非链接目录')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         bundled = Path(__file__).resolve().parents[2] / 'plugins'
-        schedule_root = None
+        graph_root = schedule_root = None
         if 'plugin_dir' not in self.config and bundled.is_dir():
             for source in bundled.iterdir():
                 if source.is_symlink():
                     raise ValueError('内置插件源必须是非链接目录')
                 if source.is_dir() and (source / 'manifest.json').is_file():
-                    _copy_plugin_release(source, directory / source.name)
-                    if source.name == 'schedule' and _stage_schedule(source, directory / source.name):
-                        schedule_root = (directory / source.name).resolve()
+                    destination = directory / source.name
+                    _copy_plugin_release(source, destination)
+                    if source.name == 'schedule' and _stage_schedule(source, destination):
+                        schedule_root = destination.resolve()
+                    if source.name == 'graph' and _is_graph_release(source, destination):
+                        graph_root = destination.resolve()
         self.host.discover(directory)
         for plugin_id, connection in self.host.connections.items():
             manifest = connection.cwd / 'manifest.json'
@@ -174,6 +191,17 @@ class M3Runtime:
                         self.backend.store.register_principal(principal, 'plugin', 'stdio')
             except StoreError:
                 connection.load_error = True
+            if plugin_id == 'graph':
+                if connection.cwd != graph_root:
+                    connection.load_error = True
+                elif not connection.load_error:
+                    self.graph_builtin = connection
+                    controller = bundled.parent / 'project-control' / 'projectctl.py'
+                    workspace = getattr(self.backend.connectors.get('claude-code'), 'workspace', None)
+                    connection.manifest['run'] = [
+                        sys.executable, '-I', '-B', 'plugin.py', str(controller),
+                        str(workspace or self.backend.data_dir.resolve()),
+                    ]
             if plugin_id == 'schedule' and connection.cwd == schedule_root and not connection.load_error:
                 self.schedule_builtin = connection
                 connection.manifest['run'][:1] = ['/usr/bin/env', 'TZ=UTC', sys.executable]

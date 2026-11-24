@@ -1,0 +1,18 @@
+---
+project-id: {project}
+domain: fixture
+scenario: project
+stage: design
+execution-mode: graph
+risk-tier: medium
+owner: fixture-owner
+started: 2026-11-22
+last-updated: 2026-11-22
+key-links:
+  repo: ""
+  prd: ""
+  eval-report: ""
+  dingtalk-project: ""
+---
+
+# Graph readiness fixture
