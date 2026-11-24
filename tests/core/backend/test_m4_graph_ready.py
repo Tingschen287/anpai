@@ -2,6 +2,8 @@
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -9,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from core.backend import Backend, ledger
-from core.testing.m4_graph_ready import GraphReady, PARENT, TARGET, control, write
+from core.testing.m4_graph_ready import CONTROLLER, GraphReady, PARENT, TARGET, control, write, write_project
 from plugins.graph import plugin
 
 
@@ -73,6 +75,19 @@ class GraphReadyTests(unittest.TestCase):
         ready = [row['id'] for row in control(project, 'next')]
         self.assertEqual(ready, expected)
 
+    def scan_after(self, after):
+        path = self.fixture.plugin_dir / 'scan-status.json'
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            try:
+                status = json.loads(path.read_bytes())
+                if status['started_ns'] >= after:
+                    return status
+            except FileNotFoundError:
+                pass
+            time.sleep(.05)
+        self.fail('Graph did not complete a scan after the fixture changed')
+
     def test_passive_scan_requires_acceptance_and_deduplicates_on_restart(self):
         _, plugins = self.backend.handle('get_plugins', {}, {}, None, {})
         self.assertIn('graph', {row['id'] for row in plugins['items']})
@@ -114,6 +129,37 @@ class GraphReadyTests(unittest.TestCase):
         self.assertEqual(len(self.backend.m3.host.connections['graph'].used), 2)
         self.assertEqual(self.readiness(), initial)
 
+    def test_failed_next_does_not_emit_and_can_recover(self):
+        self.setup_projects()
+        broken = self.workspace / 'missing-goal'
+        healthy = self.workspace / 'healthy-graph'
+        for root in (healthy, broken):
+            write_project(root, root.name)
+            control(root, 'init', '--actor', 'fixture-planner')
+        goal = broken / f'3.prompts/goals/{PARENT}.md'
+        goal.unlink()
+        run = subprocess.run(
+            [sys.executable, '-I', '-B', str(CONTROLLER), '--project', str(broken), '--format', 'json', 'next'],
+            capture_output=True, timeout=10,
+        )
+        self.assertEqual(run.returncode, 1)
+        self.assertIn(goal.name, json.loads(run.stdout)['error'])
+
+        connection = self.backend.m3.host.connections['graph']
+        used = set(connection.used)
+        write(self.fixture.plugin_dir, 'projects.json', json.dumps({root.name: root.name for root in (healthy, broken)}))
+        status = self.scan_after(time.monotonic_ns())
+        self.assertEqual(self.readiness(), [])
+        self.assertEqual(connection.used, used)
+        self.assertEqual(status['projects']['missing-goal'], 'unavailable')
+        self.assertEqual(status['controller_errors']['missing-goal'], {'command': 'next', 'exit_code': 1})
+
+        goal.write_text('# Synthetic goal\n', encoding='utf-8')
+        status = self.scan_after(time.monotonic_ns())
+        self.assertEqual(status['projects'], dict.fromkeys(('healthy-graph', 'missing-goal'), 'settled'))
+        self.assertCountEqual([event['dedupe_key'] for event, _ in self.readiness()],
+                              ['node.ready:healthy-graph:build', 'node.ready:missing-goal:build'])
+
     def test_invalid_binding_and_symlink_are_rejected(self):
         self.setup_projects()
         config = self.fixture.plugin_dir / 'projects.json'
@@ -123,20 +169,7 @@ class GraphReadyTests(unittest.TestCase):
                                   ({'graph-left': 'linked'}, {'@configuration': 'unavailable'})):
             with self.subTest(binding=binding):
                 write(config.parent, config.name, json.dumps(binding))
-                after = time.monotonic_ns()
-                deadline = time.monotonic() + 20
-                while time.monotonic() < deadline:
-                    try:
-                        status = json.loads((config.parent / 'scan-status.json').read_text())
-                    except FileNotFoundError:
-                        time.sleep(.05)
-                        continue
-                    if status['started_ns'] >= after:
-                        self.assertEqual(status['projects'], expected)
-                        break
-                    time.sleep(.05)
-                else:
-                    self.fail('Graph did not observe the changed project binding')
+                self.assertEqual(self.scan_after(time.monotonic_ns())['projects'], expected)
         self.assertEqual(self.readiness(), [])
 
     def test_custom_plugin_cannot_claim_graph_source(self):

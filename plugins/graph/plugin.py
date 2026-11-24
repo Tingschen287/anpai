@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from subprocess import CalledProcessError
 import sys
 from tempfile import NamedTemporaryFile
 import time
@@ -77,11 +78,17 @@ async def read_projectctl(controller, root, command):
                 pass
             await process.wait()
     if process.returncode:
-        raise ValueError("Graph controller read failed")
+        raise CalledProcessError(process.returncode, command)
     response = json.loads(output)
-    if response.get("ok") is not True or response["result"]["project_root"] != str(root):
+    if response.get("ok") is not True:
         raise ValueError("invalid Graph controller response")
-    return response["result"]
+    result = response["result"]
+    if command == "next":
+        if not isinstance(result, list):
+            raise ValueError("invalid projectctl next response")
+    elif result["project_root"] != str(root):
+        raise ValueError("invalid Graph controller project root")
+    return result
 
 
 async def ready_nodes(controller, project, root):
@@ -90,15 +97,18 @@ async def ready_nodes(controller, project, root):
     graph = root / "work-graph.yaml"
     if graph.is_symlink() or not graph.is_file():
         raise ValueError("Graph project root has no regular work-graph.yaml")
+    # next opens the controller's lock for writing. Refuse redirected or special files.
+    lock = root / "4.eval/control/.projectctl.lock"
+    if lock.resolve() != lock or (lock.exists() and not lock.is_file()):
+        raise ValueError("invalid Graph project lock path")
     summary = await read_projectctl(controller, root, "read-project")
     if summary["project"]["id"] != project:
         raise ValueError("Graph project ID does not match configuration")
-    directory = await read_projectctl(controller, root, "read-node-directory")
-    # Compare the two read-only projections before using the directory.
-    for field in ("graph", "event_cursor"):
-        if directory[field] != summary[field]:
-            raise ValueError("Graph changed during scan")
-    ready = [node["id"] for node in directory["nodes"] if node["status"] == "ready"]
+    nodes = await read_projectctl(controller, root, "next")
+    current = await read_projectctl(controller, root, "read-project")
+    if any(current[field] != summary[field] for field in ("graph", "event_cursor")):
+        raise ValueError("Graph changed during scan")
+    ready = [node["id"] for node in nodes]
     if not all(isinstance(node, str) and NODE_ID.fullmatch(node) for node in ready):
         raise ValueError("Graph controller returned an invalid node ID")
     return ready
@@ -116,9 +126,9 @@ def ready_event(project, node):
     }
 
 
-def publish_scan_status(started, projects):
+def publish_scan_status(started, projects, controller_errors):
     with NamedTemporaryFile(mode="w", dir=".", encoding="utf-8", delete_on_close=False) as staged:
-        json.dump({"started_ns": started, "projects": projects}, staged)
+        json.dump({"started_ns": started, "projects": projects, "controller_errors": controller_errors}, staged)
         staged.close()
         Path(staged.name).replace("scan-status.json")
 
@@ -155,6 +165,8 @@ class Graph:
     async def scan(self):
         started = time.monotonic_ns()
         statuses = {}
+        controller_errors = {}
+        candidates = {}
         try:
             projects = configured_projects(self.workspace)
         except (OSError, RuntimeError, ValueError):
@@ -162,24 +174,28 @@ class Graph:
             statuses["@configuration"] = "unavailable"
         for project, root in projects.items():
             try:
-                ready = await ready_nodes(self.controller, project, root)
-            except (OSError, TimeoutError, ValueError, TypeError, KeyError, AttributeError):
+                candidates[project] = await ready_nodes(self.controller, project, root)
+            except CalledProcessError as exc:
+                controller_errors[project] = {"command": exc.cmd, "exit_code": exc.returncode}
                 statuses[project] = "unavailable"
-                continue
+            except (OSError, TimeoutError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+                statuses[project] = "unavailable"
+        next_failed = any(error["command"] == "next" for error in controller_errors.values())
+        for project, ready in candidates.items():
             statuses[project] = "settled"
             for node in ready:
                 event = ready_event(project, node)
                 key = event["dedupe_key"]
                 if key in self.acked:
                     continue
-                if not await self.emit(event):
+                if next_failed or not await self.emit(event):
                     statuses[project] = "unconfirmed"
                     break
                 self.acked.add(key)
         # Keep the host ledger as the only persistent dedupe authority.
         # The scan status is a local diagnostic and never drives the scanner.
         try:
-            publish_scan_status(started, statuses)
+            publish_scan_status(started, statuses, controller_errors)
         except OSError:
             pass
 
