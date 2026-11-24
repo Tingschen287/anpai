@@ -111,7 +111,7 @@ class M3Runtime:
         self._schedule_task = None
         self._schedule_through = {}
         self._schedule_expected = {}
-        self._schedule_event_id = None
+        self._schedule_receipts = []
         self.loop = self.thread = None
         self._loop_lock = threading.Lock()
         self.started = False
@@ -286,9 +286,8 @@ class M3Runtime:
         event = plan.event(nominal)
         window = item | {'after_utc': schedule_rules.utc_stamp(nominal - timedelta(seconds=1))}
         c = self.schedule_builtin
-        acked_event_id = None
+        accepted = False
         self._schedule_expected = {event['dedupe_key']: event}
-        self._schedule_event_id = None
         try:
             # Rotate before reaching the host's per-process RPC budget.
             if len(c.used) > 3800:
@@ -296,12 +295,19 @@ class M3Runtime:
             if c.state != 'running':
                 await self.host.start('schedule')
             result = await self.host.scan_schedule(c, {'utc': slot, 'plans': [window]})
-            if result['accepted']:
-                acked_event_id = self._schedule_event_id
+            accepted = result['accepted']
         except PluginError:
             pass  # A failed RPC still consumes this persisted attempt.
         finally:
+            # Close this attempt to new receipts, then drain writes that outlived the RPC.
             self._schedule_expected.clear()
+            receipts, self._schedule_receipts = self._schedule_receipts, []
+            received = await asyncio.gather(*receipts, return_exceptions=True)
+        if c.cleanup is not None:
+            await asyncio.shield(c.cleanup)
+        acked_event_id = None
+        if accepted:
+            acked_event_id = next((value for value in received if isinstance(value, str)), None)
         return self.plans.finish_attempt(seq, acked_event_id)
 
     async def _emit_schedule(self, plugin_id, params):
@@ -310,11 +316,12 @@ class M3Runtime:
                 or params['source'] != 'schedule' or params['sender_id'] != 'schedule'):
             raise StoreError('FORBIDDEN')
         expected = self._schedule_expected.get(params['dedupe_key'])
-        event, fresh = await asyncio.to_thread(self._receive_schedule, params, expected)
+        receipt = asyncio.get_running_loop().run_in_executor(None, self._receive_schedule, params, expected)
         if expected is not None:
-            self._schedule_event_id = event['id']
-        if fresh:
-            self.schedule(event['id'])
+            self._schedule_receipts.append(receipt)
+            await asyncio.shield(receipt)
+        else:
+            await receipt
         return {'accepted': True}
 
     def _receive_schedule(self, params, expected):
@@ -335,7 +342,7 @@ class M3Runtime:
             event = self.plans.event_by_key(params['dedupe_key'])
             if event is not None:
                 receipt(event, False)
-                return event, False
+                return event['id']
 
         if expected is None:
             raise StoreError('FORBIDDEN')
@@ -347,7 +354,9 @@ class M3Runtime:
             raise StoreError('INVALID_REQUEST') from None
         event = self.intake.receive(**params, principal='plugin:schedule',
                                     trust='external', source_receipt=receipt)
-        return event, fresh
+        if fresh:
+            self.schedule(event['id'])
+        return event['id']
 
     async def panel(self, plugin_id, params, authorization):
         if not authorization.enabled or 'panels.update' not in authorization.grants:

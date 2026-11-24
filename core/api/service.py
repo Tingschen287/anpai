@@ -365,13 +365,15 @@ class Handler(BaseHTTPRequestHandler):
                             runtime.audit_limit_denial()  # never retain the untrusted credential
                     raise APIError(403, 'FORBIDDEN')
             operation, params = svc.route(self.command.lower(), target.path)
+            op = operation['operationId']
             query = parse_qs(target.query, keep_blank_values=True)
             self.parameters(operation, query)
-            query = {key: value[0] for key, value in query.items() if len(value) == 1}
+            # Declared duplicates were rejected above. The attempts route also checks all unknown keys.
+            query = {key: values[0] for key, values in query.items()
+                     if len(values) == 1 or op == 'get_schedule_attempts'}
             body = self.body()
             if operation.get('requestBody', {}).get('required') and body is None:
                 raise APIError(400, 'INVALID_REQUEST')
-            op = operation['operationId']
             if sessions and op in ('post_BrowserAuth', 'get_stream_events', 'get_Snapshot'):
                 raise APIError(403, 'FORBIDDEN')  # whole-ledger reads stay with the window
             if op == 'post_BrowserAuth':

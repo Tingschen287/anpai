@@ -1,11 +1,14 @@
 import asyncio
+import http.client
+import json
 import tempfile
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from unittest.mock import patch
 
-from core.api import APIError
+from core.api import APIError, LocalService
 from core.backend import Backend, ledger
 from core.store import StoreError
 from core.store.schedule_rules import parse_utc, utc_stamp
@@ -123,6 +126,55 @@ class RetryTests(unittest.TestCase):
         self.assertEqual((attempts[-1]["nominal_utc"], attempts[-1]["number"], attempts[-1]["result"]),
                          (stamp(24 * 60 * 60), 1, "failed"))
 
+    def test_final_attempt_waits_for_a_commit_after_rpc_timeout(self):
+        self.setup_fixture("always-fail")
+        for offset in (0, 60, 120):
+            self.tick(offset)
+        previous = self.page()["items"]
+        self.assertEqual([row["result"] for row in previous], ["failed"] * 3)
+        runtime = self.backend.m3
+        receive = runtime._receive_schedule
+        started, cancelled, release = Event(), Event(), Event()
+
+        def delayed_receive(params, expected):
+            started.set()
+            if not release.wait(5):
+                raise TimeoutError("test did not release the schedule receipt")
+            return receive(params, expected)
+
+        async def emit(plugin_id, params, auth):
+            try:
+                return await runtime.emit(plugin_id, params, auth)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        with (patch.dict(runtime.host.handlers, {"event.emit": emit}),
+              patch.object(runtime.host, "timeout", 1),
+              patch.object(runtime, "_receive_schedule", delayed_receive),
+              patch.object(runtime, "schedule") as route):
+            attempt = asyncio.run_coroutine_threadsafe(
+                runtime.scan_schedules(T0 + timedelta(seconds=180), manual=True), runtime.loop)
+            try:
+                self.assertTrue(started.wait(5))
+                self.assertTrue(cancelled.wait(5))
+                self.assertEqual(runtime.schedule_builtin.reason, "RPC deadline exceeded")
+                self.assertFalse(attempt.done())
+                self.assertEqual(self.page()["items"], previous)
+                self.assertEqual(self.store.list_events()["items"], [])
+            finally:
+                release.set()
+                accepted = attempt.result(timeout=5)
+            self.assertFalse(accepted)
+            event, = self.store.list_events()["items"]
+            self.tick(240)
+            route.assert_called_once_with(event["id"])
+        self.assertEqual(self.page()["items"], previous + [
+            {"plan_id": "daily", "nominal_utc": NOMINAL, "number": 4,
+             "at_utc": stamp(180), "result": "exhausted", "event_id": event["id"]},
+        ])
+        self.assertIsNone(self.watermark())
+
     def test_interrupted_attempt_with_an_event_is_settled_before_retry(self):
         self.setup_fixture("lose-ack", arm=False)
         with patch.object(self.backend.m3.plans, "finish_attempt", side_effect=StoreError("CONFLICT")):
@@ -200,3 +252,19 @@ class RetryTests(unittest.TestCase):
             with self.subTest(options=options), self.assertRaises(APIError) as error:
                 self.page(**options)
             self.assertEqual(error.exception.status, status)
+
+    def test_attempt_http_query_rejects_unknown_and_duplicate_parameters(self):
+        self.setup_fixture("fail-before", arm=False)
+        service = LocalService(self.data, backend=self.backend, events=self.backend.events).start()
+        self.addCleanup(service.close)
+        connection = http.client.HTTPConnection(*service.address, timeout=5)
+        self.addCleanup(connection.close)
+        path = "/v1/plugins/schedule/plans/daily/attempts"
+        headers = {"Authorization": f"Bearer {service.token}"}
+        for query in ("unknown=1", "unknown=1&unknown=2", "limit=1&limit=2"):
+            with self.subTest(query=query):
+                connection.request("GET", f"{path}?{query}", headers=headers)
+                response = connection.getresponse()
+                payload = json.loads(response.read())
+                self.assertEqual(response.status, 400)
+                self.assertEqual(payload["error"]["code"], "INVALID_REQUEST")
