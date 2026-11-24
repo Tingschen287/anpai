@@ -54,8 +54,17 @@ def configured_projects(workspace):
 
 
 async def read_projectctl(controller, root, command):
+    python = [sys.executable, "-I", "-B"]
+    vendor = Path(controller).parent / "vendor"
+    if vendor.is_dir():
+        # The signed bundle carries PyYAML next to its controller.
+        # Ignore installed site packages and load only this bundled dependency.
+        python.extend(("-S", "-c",
+                       "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                       "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
+                       str(vendor)))
     process = await asyncio.create_subprocess_exec(
-        sys.executable, "-I", "-B", controller, "--project", str(root), "--format", "json", command,
+        *python, controller, "--project", str(root), "--format", "json", command,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
     try:

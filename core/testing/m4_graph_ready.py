@@ -62,7 +62,7 @@ def node(name, deps):
     }
 
 
-def create_project(root, project):
+def write_project(root, project):
     shutil.copytree(PROJECT_SCAFFOLD, root)
     template = (root / 'README.md.in').read_text(encoding='utf-8')
     write(root, 'README.md', template.format(project=project))
@@ -89,8 +89,6 @@ def create_project(root, project):
         },
         'nodes': [node(PARENT, []), node(TARGET, [PARENT])],
     }))
-    control(root, 'init', '--actor', 'fixture-planner')
-    control(root, 'start', PARENT, '--actor', 'fixture-worker', '--model', 'fixture-model')
 
 
 class GraphReady:
@@ -121,7 +119,9 @@ class GraphReady:
         for project, root in self.projects.items():
             if root.resolve() != root:
                 raise ValueError('invalid fixture project path')
-            create_project(root, project)
+            write_project(root, project)
+            control(root, 'init', '--actor', 'fixture-planner')
+            control(root, 'start', PARENT, '--actor', 'fixture-worker', '--model', 'fixture-model')
         write(self.plugin_dir, 'projects.json', json.dumps(PROJECTS))
         _, plugin = self.backend.handle('get_v1_plugins_id', {'id': 'graph'}, {}, None, {})
         if not plugin['enabled'] or 'events.emit' not in plugin['grants']:

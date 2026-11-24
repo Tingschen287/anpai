@@ -1,11 +1,17 @@
 """Dispatch the M4 checks over the existing private test socket."""
 
+from .m4_graph_ready import GraphReady
 from .m4_schedule_due import ScheduleDue
 from .m4_schedule_recovery import ScheduleRecovery
 
 
 CLOCK_COMMANDS = ('clock', 'settle', 'observe')
-POINTS = {'12': (ScheduleDue, CLOCK_COMMANDS), '13': (ScheduleRecovery, CLOCK_COMMANDS)}
+GRAPH_COMMANDS = ('step', 'settle', 'observe')
+POINTS = {
+    '02': (GraphReady, GRAPH_COMMANDS),
+    '12': (ScheduleDue, CLOCK_COMMANDS),
+    '13': (ScheduleRecovery, CLOCK_COMMANDS),
+}
 
 
 class M4:
@@ -17,9 +23,11 @@ class M4:
         self.handlers = {name: getattr(fixture, name) for name in commands}
 
     def restore(self):
-        fixture = ScheduleRecovery(self.testmode)
-        if fixture.restore():
-            self.bind(fixture, CLOCK_COMMANDS)
+        for factory, commands in ((GraphReady, GRAPH_COMMANDS), (ScheduleRecovery, CLOCK_COMMANDS)):
+            fixture = factory(self.testmode)
+            if fixture.restore():
+                self.bind(fixture, commands)
+                return
 
     def handle(self, request):
         command = request.get('cmd')
