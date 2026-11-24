@@ -317,6 +317,7 @@ class TestMode:
         if not self.m3.saved:
             self.m3.bind()
             self.backend.m3.set_probe(self.probe)
+            self.m4.restore()
         if self.config['ms_fake_external_only']:
             self.ms.bind()
         return self

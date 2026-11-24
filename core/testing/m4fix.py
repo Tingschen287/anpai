@@ -1,15 +1,25 @@
 """Dispatch the M4 checks over the existing private test socket."""
 
 from .m4_schedule_due import ScheduleDue
+from .m4_schedule_recovery import ScheduleRecovery
 
 
-POINTS = {'12': (ScheduleDue, ('clock', 'settle', 'observe'))}
+CLOCK_COMMANDS = ('clock', 'settle', 'observe')
+POINTS = {'12': (ScheduleDue, CLOCK_COMMANDS), '13': (ScheduleRecovery, CLOCK_COMMANDS)}
 
 
 class M4:
     def __init__(self, testmode):
         self.testmode = testmode
         self.handlers = {}
+
+    def bind(self, fixture, commands):
+        self.handlers = {name: getattr(fixture, name) for name in commands}
+
+    def restore(self):
+        fixture = ScheduleRecovery(self.testmode)
+        if fixture.restore():
+            self.bind(fixture, CLOCK_COMMANDS)
 
     def handle(self, request):
         command = request.get('cmd')
@@ -20,7 +30,7 @@ class M4:
             factory, commands = POINTS[point]
             fixture = factory(self.testmode)
             result = fixture.setup(request)
-            self.handlers = {name: getattr(fixture, name) for name in commands}
+            self.bind(fixture, commands)
             return {'fixture': result}
         if not isinstance(command, str) or command not in self.handlers:
             raise ValueError('unsupported M4 test command')

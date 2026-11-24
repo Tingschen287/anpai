@@ -50,6 +50,8 @@ class ScheduleLedger:
         return {'items': items, 'next_after': next_after}
 
     def scan_plans(self):
+        # The cursor can lag or be lost when the service stops. The durable
+        # confirmation is written with the Event, and bounds every new scan.
         with self.store._lock:
             return [dict(row) for row in self.db.execute("""
                 SELECT id,kind,schedule,timezone,coalesce(last_confirmed_nominal_utc,created_utc) AS after_utc
