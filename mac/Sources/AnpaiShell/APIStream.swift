@@ -19,6 +19,7 @@ public actor APIStream {
     public func run(authentication: APIClient.StreamAuthentication = .bearer,
                     retryDelay: Duration = .seconds(1),
                     onReconnect: @Sendable () -> Void = {},
+                    onConnected: @Sendable () -> Void = {},
                     apply: @Sendable (Update, AnpaiAPI.Cursor) throws -> Void) async throws {
         guard !running else { throw APIClientError.streamAlreadyRunning }
         running = true
@@ -60,6 +61,7 @@ public actor APIStream {
                 }
                 let socket = try await client.subscribe(after: cursor!, authentication: authentication)
                 defer { socket.close() }
+                onConnected()
                 if reconnecting && !notifiedReconnect {
                     onReconnect()
                     notifiedReconnect = true
