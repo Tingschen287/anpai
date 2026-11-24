@@ -18,6 +18,7 @@ private final class PanelMailbox: @unchecked Sendable {
 final class SidebarPanelStore {
     private let client: APIClient
     private var byKey: [PanelKey: PluginPanel] = [:]
+    private var declared: Set<PanelKey> = []
     private var changedAt: [PanelKey: Int] = [:]
     private var revision = 0
     private var epoch: String?
@@ -53,11 +54,14 @@ final class SidebarPanelStore {
             refreshAgain = false
             let startedAt = revision, startedEpoch = epoch
             do {
-                let fetched = try await readPanels()
+                let (declaredKeys, fetched) = try await readPanels()
                 try Task.checkCancellation()
                 guard epoch == startedEpoch else { refreshAgain = true; continue }
-                // An event received while HTTP was in flight wins for its key.
-                for key in Array(byKey.keys) where fetched[key] == nil && (changedAt[key] ?? 0) <= startedAt {
+                declared = declaredKeys
+                // Directory membership always wins over a replay, even one received
+                // during this read. Versions only resolve content for valid keys.
+                for key in Array(byKey.keys) where !declaredKeys.contains(key)
+                    || (fetched[key] == nil && (changedAt[key] ?? 0) <= startedAt) {
                     byKey.removeValue(forKey: key)
                     changedAt.removeValue(forKey: key)
                 }
@@ -73,7 +77,8 @@ final class SidebarPanelStore {
         } while refreshAgain && !Task.isCancelled
     }
 
-    private func readPanels() async throws -> [PanelKey: PluginPanel] {
+    private func readPanels() async throws -> (Set<PanelKey>, [PanelKey: PluginPanel]) {
+        var declared: Set<PanelKey> = []
         var result: [PanelKey: PluginPanel] = [:]
         var after = 0
         while true {
@@ -81,6 +86,8 @@ final class SidebarPanelStore {
                                             as: AnpaiAPI.Page<AnpaiAPI.Plugin>.self)
             for plugin in page.items where plugin.enabled {
                 for descriptor in plugin.panels where descriptor.slot == "right" {
+                    let key = PanelKey(pluginID: plugin.id, panelID: descriptor.id)
+                    guard declared.insert(key).inserted else { throw APIClientError.invalidResponse }
                     let panel: AnpaiAPI.Panel
                     do {
                         panel = try await client.get(["v1", "plugins", plugin.id, "panels", descriptor.id], as: AnpaiAPI.Panel.self)
@@ -94,7 +101,7 @@ final class SidebarPanelStore {
                     guard result.updateValue(item, forKey: item.id) == nil else { throw APIClientError.invalidResponse }
                 }
             }
-            guard let next = page.next_after else { return result }
+            guard let next = page.next_after else { return (declared, result) }
             guard next > after else { throw APIClientError.invalidResponse }
             after = next
         }
@@ -117,7 +124,7 @@ final class SidebarPanelStore {
             if epoch != snapshot.epoch {
                 epoch = snapshot.epoch
                 revision += 1
-                byKey.removeAll(); changedAt.removeAll()
+                byKey.removeAll(); changedAt.removeAll(); declared.removeAll()
             }
             requestRefresh()
         case .update(.skipped):
@@ -125,6 +132,8 @@ final class SidebarPanelStore {
         case .update(.event(let event)):
             guard case .panel(let update) = event.payload else { return }
             guard epoch == event.epoch else { requestRefresh(); return }
+            let key = PanelKey(pluginID: update.plugin_id, panelID: update.panel.id)
+            guard declared.contains(key) else { requestRefresh(); return }
             guard let panel = try? PluginPanel(update: update) else { requestRefresh(); return }
             revision += 1
             changedAt[panel.id] = revision

@@ -13,14 +13,16 @@ struct PanelTreeRow: Equatable {
             if let parent = node.parentID { children[parent, default: []].append(index) }
         }
         let roots = nodes.indices.filter { nodes[$0].parentID.map { !ids.contains($0) } ?? true }
-        var visited: Set<Int> = [], result: [PanelTreeRow] = []
+        var visited: Set<Int> = [], expanded: Set<String> = [], result: [PanelTreeRow] = []
         for root in roots + Array(nodes.indices) where !visited.contains(root) {
             var stack: [(Int, Int)] = [(root, 0)]
             while let (index, depth) = stack.popLast() {
                 guard visited.insert(index).inserted else { continue }
                 result.append(PanelTreeRow(index: index, depth: depth))
-                for child in (children[nodes[index].id] ?? []).reversed() where !visited.contains(child) {
-                    stack.append((child, depth + 1))
+                if expanded.insert(nodes[index].id).inserted {
+                    for child in (children[nodes[index].id] ?? []).reversed() where !visited.contains(child) {
+                        stack.append((child, depth + 1))
+                    }
                 }
             }
         }
@@ -35,6 +37,9 @@ struct PluginPanelView: View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Text(verbatim: panel.title).font(.system(size: 13, weight: .semibold))
             content.font(.system(size: 12))
+            if panel.isTruncated {
+                Text(verbatim: "内容已截断").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }

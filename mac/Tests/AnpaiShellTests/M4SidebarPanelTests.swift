@@ -34,6 +34,12 @@ try:
     for rid, line in enumerate(sys.stdin, start=6000):
         try:
             request = json.loads(line)
+            if request.get('command') == 'disable':
+                info = case.http('GET', '/v1/plugins/' + request['plugin'])
+                case.http('PATCH', '/v1/plugins/' + request['plugin'], {'enabled': False, 'grants': []},
+                          200, {'If-Match': '"%d"' % info['revision']})
+                print(json.dumps({'ok': True}), flush=True)
+                continue
             panel = {**by_id[request['panel']], 'data': request['data']}
             rpc = {'id': rid, 'method': 'panel.update', 'params': panel}
             case.m3('f1', action='kick', id=request['plugin'], patch={'emits': [rpc]})
@@ -114,7 +120,15 @@ private final class PanelFixture {
     }
 
     func emit(_ plugin: String, _ panel: String, _ data: [String: Any]) throws {
-        var message = try JSONSerialization.data(withJSONObject: ["plugin": plugin, "panel": panel, "data": data])
+        try send(["plugin": plugin, "panel": panel, "data": data])
+    }
+
+    func disable(_ plugin: String) throws {
+        try send(["command": "disable", "plugin": plugin])
+    }
+
+    private func send(_ object: [String: Any]) throws {
+        var message = try JSONSerialization.data(withJSONObject: object)
         message.append(0x0A)
         try input.write(contentsOf: message)
         guard try Self.read(output)["ok"] as? Bool == true else { throw PanelFixtureError.helperFailed }
@@ -143,14 +157,30 @@ private final class PanelFixture {
 
 private actor PanelFrameAudit {
     private var seen: [PanelKey: Int] = [:]
-    func record(_ bytes: Data) {
+    private var heldKey: PanelKey?
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var held: [PanelKey: Int] = [:]
+
+    func hold(_ key: PanelKey) { heldKey = key }
+    func release() {
+        heldKey = nil
+        let continuations = waiting; waiting.removeAll()
+        continuations.forEach { $0.resume() }
+    }
+    func record(_ bytes: Data) async {
         guard let frame = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
               frame["type"] as? String == "panel.updated", let data = frame["data"] as? [String: Any],
               let plugin = data["plugin_id"] as? String, let panel = data["panel"] as? [String: Any],
               let id = panel["id"] as? String else { return }
-        seen[PanelKey(pluginID: plugin, panelID: id), default: 0] += 1
+        let key = PanelKey(pluginID: plugin, panelID: id)
+        if key == heldKey {
+            held[key, default: 0] += 1
+            await withCheckedContinuation { waiting.append($0) }
+        }
+        seen[key, default: 0] += 1
     }
     func count(_ key: PanelKey) -> Int { seen[key, default: 0] }
+    func heldCount(_ key: PanelKey) -> Int { held[key, default: 0] }
 }
 
 private struct ObservedPanelSocket: APIEventSocket {
@@ -177,10 +207,12 @@ private actor PanelLiveTransport: APITransport {
     private(set) var connections = 0
     private(set) var blockedConnections = 0
     private(set) var panelReads = 0
+    private(set) var directoryReads = 0
     private(set) var heldReads = 0
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         if request.url?.path.contains("/panels/") == true { panelReads += 1 }
+        if request.url?.path == "/v1/plugins" { directoryReads += 1 }
         let response = try await local.data(for: request)
         if request.url?.path == heldPath {
             heldPath = nil; heldReads += 1
@@ -200,7 +232,7 @@ private actor PanelLiveTransport: APITransport {
     }
     func disconnect() { paused = true; current?.close(); current = nil }
     func holdPanelRead(_ path: String) { heldPath = path }
-    func releasePanelRead() { heldRead?.resume(); heldRead = nil }
+    func releasePanelRead() { heldPath = nil; heldRead?.resume(); heldRead = nil }
     func resume() {
         paused = false
         let continuations = waiting; waiting.removeAll()
@@ -233,11 +265,13 @@ private func withPanelFixture(_ body: (PanelFixture, SidebarPanelStore, PanelLiv
     do {
         try await until { await transport.connections > 0 && !store.loading }
         try await body(fixture, store, transport)
+        await transport.audit.release()
         await transport.releasePanelRead()
         await transport.resume()
         stream.cancel(); await stream.value
         try fixture.stop()
     } catch {
+        await transport.audit.release()
         await transport.releasePanelRead()
         await transport.resume()
         stream.cancel(); await stream.value
@@ -302,6 +336,75 @@ struct M4SidebarPanelTests {
         #expect(rows.first(where: { $0.index == 2 })?.depth == 0)
     }
 
+    @Test func longTextUsesOnePanelBudget() throws {
+        let long = String(repeating: "x", count: 500_000)
+        let panel = try decodedPanel("markdown", ["text": long], title: long)
+        guard case .markdown(let text) = panel.content else { Issue.record("expected markdown"); return }
+        #expect(panel.isTruncated)
+        #expect(panel.title.unicodeScalars.count == PluginPanel.maxFieldScalars)
+        #expect(text.unicodeScalars.count == PluginPanel.maxFieldScalars)
+        #expect(panel.title.unicodeScalars.count + text.unicodeScalars.count <= PluginPanel.maxTextScalars)
+
+        let items = (0..<10).map { ["id": "\($0)", "label": String(repeating: "a", count: 3_000)] }
+        let list = try decodedPanel("list", ["items": items])
+        guard case .list(let shown) = list.content else { Issue.record("expected list"); return }
+        let visible = list.title.unicodeScalars.count + shown.reduce(0) { $0 + $1.label.unicodeScalars.count }
+        #expect(list.isTruncated)
+        #expect(visible == PluginPanel.maxTextScalars)
+        #expect(shown.allSatisfy { $0.label.unicodeScalars.count <= PluginPanel.maxFieldScalars })
+
+        let boundary = String(repeating: "a", count: PluginPanel.maxFieldScalars - 6) + " token=synthetic-only"
+        let redacted = try decodedPanel("markdown", ["text": boundary])
+        guard case .markdown(let safe) = redacted.content else { Issue.record("expected markdown"); return }
+        #expect(redacted.isTruncated)
+        #expect(!safe.contains("synthetic"))
+        let exact = try decodedPanel("markdown", ["text": String(repeating: "a", count: PluginPanel.maxFieldScalars)])
+        #expect(!exact.isTruncated)
+    }
+
+    @Test func entriesAndTableCellsAreBounded() throws {
+        let count = PluginPanel.maxEntries
+        let items = (0...count).map { ["id": "\($0)", "label": "Row \($0)"] }
+        let exact = try decodedPanel("list", ["items": Array(items.prefix(count))])
+        #expect(!exact.isTruncated)
+        let list = try decodedPanel("list", ["items": items])
+        guard case .list(let shown) = list.content else { Issue.record("expected list"); return }
+        #expect(list.isTruncated && shown.count == count)
+        #expect(shown.first?.label == "Row 0" && shown.last?.label == "Row \(count - 1)")
+
+        let nodes = (0...count).map { ["id": "\($0)", "label": "Node", "parent_id": NSNull()] as [String: Any] }
+        let tree = try decodedPanel("tree", ["nodes": nodes])
+        guard case .tree(let shownNodes) = tree.content else { Issue.record("expected tree"); return }
+        #expect(tree.isTruncated && shownNodes.count == count)
+
+        let entries = (0...count).map { ["key": "K\($0)", "value": "V"] }
+        let kv = try decodedPanel("kv", ["entries": entries])
+        guard case .kv(let shownEntries) = kv.content else { Issue.record("expected kv"); return }
+        #expect(kv.isTruncated && shownEntries.count == count)
+
+        let buttons = (0...count).map { ["id": "\($0)", "title": "Open", "action": "inspect"] }
+        let buttonPanel = try decodedPanel("buttons", ["buttons": buttons])
+        guard case .buttons(let shownButtons) = buttonPanel.content else { Issue.record("expected buttons"); return }
+        #expect(buttonPanel.isTruncated && shownButtons.count == count)
+
+        let table = try decodedPanel("table", ["columns": ["A"], "rows": [Array(repeating: "x", count: count + 20), ["y"]]])
+        guard case .table(let columns, let rows) = table.content else { Issue.record("expected table"); return }
+        #expect(table.isTruncated)
+        #expect(columns.count + rows.count + rows.reduce(0) { $0 + $1.count } <= count)
+        #expect(rows.first?.count == count - 2)
+    }
+
+    @Test func repeatedIDsExpandChildrenOnlyOnce() {
+        let nodes = (0..<4_000).map { index in
+            PluginPanel.TreeNode(id: "same", label: "Node", parentID: index == 0 ? nil : "same")
+        }
+        let rows = PanelTreeRow.flatten(nodes)
+        #expect(rows.count == nodes.count)
+        #expect(Set(rows.map(\.index)).count == nodes.count)
+        #expect(rows.first?.depth == 0)
+        #expect(rows.dropFirst().allSatisfy { $0.depth == 1 })
+    }
+
     @MainActor @Test func sixKinds() async throws {
         try await withPanelFixture { fixture, store, transport in
             let key = PanelKey(pluginID: "panel_a", panelID: "shared")
@@ -361,14 +464,82 @@ struct M4SidebarPanelTests {
             await transport.disconnect()
             try await until { await transport.blockedConnections > 0 }
             let reads = await transport.panelReads
+            let delivered = await transport.audit.count(a)
+            await transport.audit.hold(a)
             try fixture.emit("panel_a", "shared", ["text": "Changed while offline"])
             #expect(markdown(store, "panel_a") == "Before disconnect")
             await transport.resume()
-            try await until { await transport.connections >= 2 && markdown(store, "panel_a") == "Changed while offline" }
-            try await until { await transport.panelReads > reads }
+            try await until {
+                let connections = await transport.connections
+                let held = await transport.audit.heldCount(a)
+                return connections >= 2 && held > 0
+            }
+            try await until { await transport.panelReads > reads && markdown(store, "panel_a") == "Changed while offline" }
+            #expect(await transport.audit.count(a) == delivered)
             #expect(markdown(store, "panel_b") == "Other plugin")
             #expect(store.panels.count == 2)
+            await transport.audit.release()
+            try await until { await transport.audit.count(a) > delivered }
+            // Make the marker come from the ordered WS, not a concurrent panel GET.
+            await transport.holdPanelRead("/v1/plugins/panel_b/panels/shared")
+            try fixture.emit("panel_b", "shared", ["text": "After replay"])
+            try await until { markdown(store, "panel_b") == "After replay" }
+            await transport.releasePanelRead()
+            #expect(markdown(store, "panel_a") == "Changed while offline")
+            #expect(store.panels.count == 2)
             #expect(Set(store.panels.map(\.id)).count == store.panels.count)
+        }
+    }
+
+    @MainActor @Test func disabledPanelStaysHiddenAfterOldReplay() async throws {
+        try await withPanelFixture { fixture, store, transport in
+            let key = PanelKey(pluginID: "panel_a", panelID: "shared")
+            try fixture.emit("panel_a", "shared", ["text": "Initially enabled"])
+            try await until { await transport.audit.count(key) > 0 && markdown(store, "panel_a") == "Initially enabled" }
+            await transport.disconnect()
+            try await until { await transport.blockedConnections > 0 }
+            let delivered = await transport.audit.count(key)
+            let directories = await transport.directoryReads
+            await transport.audit.hold(key)
+            try fixture.emit("panel_a", "shared", ["text": "Old offline update"])
+            try fixture.disable("panel_a")
+            await transport.resume()
+            try await until { await transport.audit.heldCount(key) > 0 }
+            try await until { await transport.directoryReads > directories && markdown(store, "panel_a") == nil }
+            #expect(await transport.audit.count(key) == delivered)
+            await transport.audit.release()
+            try await until { await transport.audit.count(key) > delivered }
+            await transport.holdPanelRead("/v1/plugins/panel_b/panels/shared")
+            try fixture.emit("panel_b", "shared", ["text": "Replay finished"])
+            try await until { markdown(store, "panel_b") == "Replay finished" }
+            await transport.releasePanelRead()
+            #expect(markdown(store, "panel_a") == nil)
+            #expect(!store.panels.contains { $0.id.pluginID == "panel_a" })
+        }
+    }
+
+    @MainActor @Test func disabledPanelIsRemovedDespiteUpdateDuringRead() async throws {
+        try await withPanelFixture { fixture, store, transport in
+            let key = PanelKey(pluginID: "panel_a", panelID: "shared")
+            try fixture.emit("panel_a", "shared", ["text": "Initially enabled"])
+            try await until { await transport.audit.count(key) > 0 && markdown(store, "panel_a") == "Initially enabled" }
+            await transport.disconnect()
+            try await until { await transport.blockedConnections > 0 }
+            await transport.audit.hold(key)
+            await transport.holdPanelRead("/v1/plugins")
+            try fixture.emit("panel_a", "shared", ["text": "Old offline update"])
+            try fixture.disable("panel_a")
+            await transport.resume()
+            try await until {
+                let reads = await transport.heldReads
+                let held = await transport.audit.heldCount(key)
+                return reads > 0 && held > 0
+            }
+            await transport.audit.release()
+            try await until { markdown(store, "panel_a") == "Old offline update" }
+            await transport.releasePanelRead()
+            try await until { markdown(store, "panel_a") == nil }
+            #expect(!store.panels.contains { $0.id.pluginID == "panel_a" })
         }
     }
 
