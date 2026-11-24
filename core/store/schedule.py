@@ -1,8 +1,19 @@
-"""Plan configuration and the delivery watermark stored with the event ledger."""
+"""Schedule configuration, delivery attempts and confirmation watermarks."""
+from datetime import UTC, datetime, timedelta
+
+from .schedule_rules import utc_stamp
 from .sqlite import StoreError
 
 
 _COLUMNS = 'id,kind,schedule,timezone,revision,last_confirmed_nominal_utc'
+_ATTEMPT_FIELDS = 'plan_id,nominal_utc,number,at_utc,result,event_id'
+_MAX_ATTEMPTS = 4
+_RETRY_DELAY = timedelta(seconds=60)
+
+
+def _attempt_timestamp(instant):
+    # Fixed precision keeps deadlines comparable in SQLite, including exact seconds.
+    return instant.astimezone(UTC).isoformat(timespec='microseconds')
 
 
 class ScheduleLedger:
@@ -19,6 +30,22 @@ class ScheduleLedger:
                     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
                     last_confirmed_nominal_utc TEXT
                 )""")
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS schedule_attempts (
+                    seq INTEGER PRIMARY KEY,
+                    plan_id TEXT NOT NULL REFERENCES schedule_plans(id),
+                    nominal_utc TEXT NOT NULL,
+                    number INTEGER NOT NULL CHECK(number BETWEEN 1 AND 4),
+                    at_utc TEXT NOT NULL,
+                    result TEXT CHECK(result IN ('failed','ack_lost','confirmed','exhausted')),
+                    event_id TEXT REFERENCES events(id),
+                    retry_at TEXT,
+                    UNIQUE(plan_id,nominal_utc,number)
+                )""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS schedule_attempts_retry
+                ON schedule_attempts(retry_at) WHERE retry_at IS NOT NULL""")
+            self.db.execute("""CREATE INDEX IF NOT EXISTS schedule_attempts_pending
+                ON schedule_attempts(seq) WHERE result IS NULL""")
 
     def create(self, plan, created_utc):
         with self.store._write():
@@ -50,24 +77,101 @@ class ScheduleLedger:
         return {'items': items, 'next_after': next_after}
 
     def scan_plans(self):
-        # The cursor can lag or be lost when the service stops. The durable
-        # confirmation is written with the Event, and bounds every new scan.
+        # A selected slot survives restart even when it never gets an ACK.
         with self.store._lock:
             return [dict(row) for row in self.db.execute("""
-                SELECT id,kind,schedule,timezone,coalesce(last_confirmed_nominal_utc,created_utc) AS after_utc
-                FROM schedule_plans ORDER BY rowid""")]
+                SELECT id,kind,schedule,timezone,
+                       max(created_utc, coalesce(last_confirmed_nominal_utc, ''),
+                           coalesce((SELECT max(nominal_utc) FROM schedule_attempts
+                                     WHERE plan_id=p.id), '')) AS after_utc
+                FROM schedule_plans p ORDER BY p.rowid""")]
+
+    def attempts_page(self, plan_id, nominal_utc, after, limit):
+        self.get(plan_id)
+        if after >= 2**63 - 1:
+            return {'items': [], 'next_after': None}
+        where = ' AND nominal_utc=?' if nominal_utc is not None else ''
+        filters = [] if nominal_utc is None else [nominal_utc]
+        with self.store._lock:
+            found = self.db.execute(f"""
+                SELECT seq,{_ATTEMPT_FIELDS} FROM schedule_attempts
+                WHERE plan_id=? AND seq>? AND result IS NOT NULL{where}
+                ORDER BY seq LIMIT ?""", (plan_id, after, *filters, limit + 1)).fetchall()
+        items = [dict(row) for row in found[:limit]]
+        for item in items:
+            item.pop('seq')
+            item['at_utc'] = utc_stamp(datetime.fromisoformat(item['at_utc']))
+        return {'items': items, 'next_after': found[limit - 1]['seq'] if len(found) > limit else None}
+
+    def due_retries(self, through):
+        with self.store._lock:
+            return [(row['plan_id'], row['nominal_utc']) for row in self.db.execute("""
+                SELECT plan_id,nominal_utc FROM schedule_attempts
+                WHERE retry_at<=? ORDER BY retry_at,seq""", (_attempt_timestamp(through),))]
+
+    def next_retry(self, after):
+        with self.store._lock:
+            deadline = self.db.execute("SELECT min(retry_at) FROM schedule_attempts WHERE retry_at>?",
+                                       (_attempt_timestamp(after),)).fetchone()[0]
+        return datetime.fromisoformat(deadline) if deadline is not None else None
+
+    def claim_attempt(self, plan_id, nominal_utc, at, *, retry):
+        at_utc = _attempt_timestamp(at)
+        with self.store._write():
+            previous = self.db.execute("""
+                SELECT seq,number,retry_at FROM schedule_attempts
+                WHERE plan_id=? AND nominal_utc=? ORDER BY number DESC LIMIT 1
+                """, (plan_id, nominal_utc)).fetchone()
+            number = 1
+            if retry:
+                if previous is None or previous['retry_at'] is None or previous['retry_at'] > at_utc:
+                    return None
+                self.db.execute("UPDATE schedule_attempts SET retry_at=NULL WHERE seq=?", (previous['seq'],))
+                number = previous['number'] + 1
+            elif previous is not None:
+                return None
+            return self.db.execute("""
+                INSERT INTO schedule_attempts(plan_id,nominal_utc,number,at_utc) VALUES(?,?,?,?)
+                """, (plan_id, nominal_utc, number, at_utc)).lastrowid
+
+    def recover_attempts(self):
+        with self.store._write():
+            pending = self.db.execute("SELECT seq FROM schedule_attempts WHERE result IS NULL").fetchall()
+            for row in pending:
+                self.finish_attempt(row['seq'])
+
+    def finish_attempt(self, seq, acked_event_id=None):
+        with self.store._write():
+            attempt = self.db.execute("""
+                SELECT plan_id,nominal_utc,number,at_utc FROM schedule_attempts
+                WHERE seq=? AND result IS NULL""", (seq,)).fetchone()
+            if attempt is None:
+                raise StoreError('CONFLICT')
+            plan_id, nominal_utc, number, at_utc = attempt
+            event_id = self._event_id(f'{plan_id}:{nominal_utc}')
+            retry_at = None
+            if acked_event_id is not None and event_id == acked_event_id:
+                result = 'confirmed'
+                self.db.execute("""
+                    UPDATE schedule_plans SET last_confirmed_nominal_utc=?
+                    WHERE id=? AND (last_confirmed_nominal_utc IS NULL OR last_confirmed_nominal_utc < ?)
+                    """, (nominal_utc, plan_id, nominal_utc))
+            elif number == _MAX_ATTEMPTS:
+                result = 'exhausted'
+            else:
+                result = 'ack_lost' if event_id is not None else 'failed'
+                retry_at = _attempt_timestamp(datetime.fromisoformat(at_utc) + _RETRY_DELAY)
+            self.db.execute("""
+                UPDATE schedule_attempts SET result=?,event_id=?,retry_at=? WHERE seq=?
+                """, (result, event_id, retry_at, seq))
+            return result == 'confirmed'
+
+    def _event_id(self, dedupe_key):
+        row = self.db.execute("SELECT id FROM events WHERE source='schedule' AND dedupe_key=?",
+                              (dedupe_key,)).fetchone()
+        return row['id'] if row else None
 
     def event_by_key(self, dedupe_key):
         with self.store._lock:
-            row = self.db.execute("SELECT id FROM events WHERE source='schedule' AND dedupe_key=?",
-                                  (dedupe_key,)).fetchone()
-            return self.store.get_event(row['id']) if row else None
-
-    def confirm(self, plan_id, nominal_utc):
-        with self.store._write():
-            updated = self.db.execute("""
-                UPDATE schedule_plans SET last_confirmed_nominal_utc=?
-                WHERE id=? AND coalesce(last_confirmed_nominal_utc,created_utc) < ?
-                """, (nominal_utc, plan_id, nominal_utc)).rowcount
-            if not updated:
-                raise StoreError('CONFLICT')
+            event_id = self._event_id(dedupe_key)
+            return self.store.get_event(event_id) if event_id else None

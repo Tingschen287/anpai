@@ -199,6 +199,23 @@ class SchemaTests(unittest.TestCase):
             with self.subTest(patch=patch), self.assertRaises(ValidationError):
                 validate(schema, plan | patch)
 
+    def test_schedule_attempts_http_shapes(self):
+        route = '/v1/plugins/schedule/plans/{id}/attempts'
+        operation = API['paths'][route]['get']
+        self.assertEqual([p['name'] for p in operation['parameters']], ['id', 'limit', 'after', 'nominal_utc'])
+        schema = operation['responses']['200']['content']['application/json']['schema']
+        sample = next(f['response']['items'][0] for f in FIXTURES if f['path'] == route)
+        validate(schema, {'items': [], 'next_after': None})
+        for patch in ({'number': 4, 'result': 'confirmed'}, {'number': 4, 'result': 'exhausted'},
+                      {'number': 4, 'result': 'exhausted', 'event_id': None},
+                      {'result': 'failed', 'event_id': None}):
+            validate(schema, {'items': [sample | patch], 'next_after': None})
+        for patch in ({'number': 5}, {'at_utc': sample['at_utc'].removesuffix('Z') + '+00:00'},
+                      {'result': 'confirmed', 'event_id': None}, {'event_id': None},
+                      {'result': 'exhausted'}, {'result': 'failed'}, {'number': 4}):
+            with self.subTest(patch=patch), self.assertRaises(ValidationError):
+                validate(schema, {'items': [sample | patch], 'next_after': None})
+
     def test_schedule_scan_rpc_shapes(self):
         schema = Draft202012Validator(read('plugin-rpc.schema.json'), format_checker=FormatChecker())
         route = '/v1/plugins/schedule/plans'

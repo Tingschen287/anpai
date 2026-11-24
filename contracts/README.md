@@ -221,9 +221,15 @@ Bot.listen 和 Line.inputs 使用 `{version:1,rules:[...]}`，不再接受任意
 
 `GET /v1/plugins/schedule/plans` 接受 `limit` 和 `after`，返回 `{items,next_after}`。`GET /v1/plugins/schedule/plans/{id}` 返回计划，未知 ID 返回 `404`。两者仅接受本机窗口身份。确认水位反映投递状态，配置 revision 不随水位推进。
 
+`GET /v1/plugins/schedule/plans/{id}/attempts` 仅接受本机窗口身份。按追加顺序为该计划返回已结算的尝试，沿用 `limit`（1–100，默认 50）、`after` 和 `{items,next_after}`。可用秒精度 UTC `nominal_utc` 精确筛选。未知计划返回 `404 NOT_FOUND`，非法 ID 或查询参数返回 `400 INVALID_REQUEST`，会话身份返回 `403 FORBIDDEN`。记录含 `plan_id`、`nominal_utc`、`number`（同一时段从 1 起）、`at_utc`（实际尝试开始时刻）、`result` 和 `event_id`。结果为 `failed`（未入账）、`ack_lost`（已入账且无 ACK 证据）、`confirmed` 或 `exhausted`（第 4 次仍未确认）。已入账时返回 Event ID，其余为 null。
+
 `timezone` 须与 tzdb 名录中的显式 IANA 名称大小写完全一致，允许 UTC。缺失、空值、未知名称、本机隐式时区和文件路径返回 `400 INVALID_REQUEST`。`schedule` 最长 256 字符，按分钟、小时、月日、月、星期填写五段数字 cron。允许逗号列表、闭区间、通配符，以及区间和通配符上的正整数步长。周日为 0 或 7。月日和星期都不是裸 `*` 时取 OR，其余取 AND。DST 跳过不存在的本地时刻，重复的本地时刻对应两个不同的 UTC 时段。非法登记不改变计划、版本或 Event 数量。
 
-宿主经私有 stdio 发 `schedule.scan`，参数为 `{utc,plans:[{id,kind,schedule,timezone,after_utc}]}`。扫描窗口为 `(after_utc,utc]`，首次以下达计划的登记时间为下界。每次推进每个计划只选择最近一个匹配时段。插件通过既有 `event.emit` 投递，source 和 sender_id 为 schedule，原文对象含 `kind`、`plan_id`、`nominal_utc`，业务键为 `<plan_id>:<nominal_utc>`。UTC 时刻用秒精度的 `Z` 表示。宿主检查内置插件身份、启用状态、权限、计划和候选时段。Event 与确认水位同事务写入，同一业务键和已存原文完全相同时，重复投递复用原 Event 并确认，无需再次路由。原文不同则拒绝。`schedule.scan` 仅在本批应投递事件均获得持久 ACK 时回 `{accepted:true}`。
+宿主经私有 stdio 发 `schedule.scan`，参数为 `{utc,plans:[{id,kind,schedule,timezone,after_utc}]}`。扫描窗口为 `(after_utc,utc]`。首次以下达计划的登记时间为下界，每个计划只选最近的匹配时段。宿主为每次尝试发送一条仅覆盖原定时段的 `schedule.scan`。插件通过既有 `event.emit` 投递，source 和 sender_id 为 schedule，原文对象含 `kind`、`plan_id`、`nominal_utc`，业务键为 `<plan_id>:<nominal_utc>`。UTC 时刻用秒精度的 `Z` 表示。宿主检查内置插件身份、启用状态、权限、计划和候选时段。
+
+首次投递校验收到的 JSON 对象并保存收到的原文。Event 与接收记录同事务提交。相同业务键和逐字相同的原文复用原 Event 并回 ACK。仅首次落账时路由。原文不同则拒绝。`schedule.scan` 在应投递的 Event 获得持久 ACK 后回 `{accepted:true}`。宿主收到正向回执并核对 Event 已接收后，把 `confirmed` 与确认水位同事务提交，水位取原值与本次确认时段中较晚者。失败、丢 ACK 和耗尽时，确认水位与配置 revision 均保持原值。
+
+首次之后最多重试 3 次，两次尝试至少间隔 60 秒，从上次实际开始时间起算。时钟跳过多个间隔时，同一时段只执行当前到期的一次重试。尝试号先于调用持久化，重启按已提交的 Event 和确认结果结算中断的尝试，并沿用原业务键、到期时刻与尝试上限。时段确认或耗尽后停止自动重试，后续正常时段继续扫描。
 
 动作 parameters 是 JSON Schema 的受限子集：object、具名标量属性（string/integer/number/boolean）、required、additionalProperties=false；服务校验声明中 required 必须属于 properties，枚举值类型与声明一致，拒绝引用、脚本、嵌套或未知关键词，并在调用前按该 schema 验证 arguments。插件动作 HTTP 路径中的 id/action 必须与请求体完全一致，并且动作在该插件清单中声明；否则拒绝调用。扩展参数类型须另行版本化。面板清单只声明描述，实时数据用 `GET /v1/plugins/{id}/panels/{panel}` 获取。
 
