@@ -4,6 +4,7 @@ from .m4_graph_ready import GraphReady
 from .m4_schedule_due import ScheduleDue
 from .m4_schedule_recovery import ScheduleRecovery
 from .m4_schedule_retry import ScheduleRetry
+from .m4_schedule_route import ScheduleRoute
 
 
 CLOCK_COMMANDS = ('clock', 'settle', 'observe')
@@ -13,6 +14,7 @@ POINTS = {
     '12': (ScheduleDue, CLOCK_COMMANDS),
     '13': (ScheduleRecovery, CLOCK_COMMANDS),
     '14': (ScheduleRetry, (*CLOCK_COMMANDS, 'fault')),
+    '15': (ScheduleRoute, (*CLOCK_COMMANDS, 'step')),
 }
 
 
