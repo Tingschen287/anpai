@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import date, datetime, time, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 UTC = timezone.utc
@@ -87,3 +89,58 @@ class Cron:
                         if best < instant <= through:
                             best = instant
         return best if best > after else None
+
+
+KINDS = frozenset({"daily", "weekly", "health", "pull"})
+PLAN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+PLAN_FIELDS = ("id", "kind", "schedule", "timezone")
+ZONE = re.compile(r"[A-Za-z0-9_+-]+(?:/[A-Za-z0-9_+-]+)*")
+
+
+@dataclass(frozen=True)
+class Plan:
+    id: str
+    kind: str
+    cron: Cron
+    timezone: ZoneInfo
+
+    @classmethod
+    def parse(cls, value):
+        if not isinstance(value, dict) or value.keys() != set(PLAN_FIELDS):
+            raise ValueError("expected id, kind, schedule and timezone")
+        plan_id, kind, schedule, zone = (value[key] for key in PLAN_FIELDS)
+        if not isinstance(plan_id, str) or not PLAN_ID.fullmatch(plan_id):
+            raise ValueError("invalid plan id")
+        if not isinstance(kind, str) or kind not in KINDS:
+            raise ValueError("invalid plan kind")
+        if (not isinstance(zone, str) or len(zone) > 128 or not ZONE.fullmatch(zone)
+                or zone in {"localtime", "posixrules"} or zone.startswith(("right/", "posix/"))):
+            raise ValueError("expected explicit IANA timezone")
+        try:
+            parsed_zone = ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise ValueError("unknown IANA timezone") from None
+        return cls(plan_id, kind, Cron.parse(schedule), parsed_zone)
+
+    def latest(self, after, through):
+        return self.cron.latest(after, through, self.timezone)
+
+    def event(self, nominal):
+        nominal_utc = utc_stamp(nominal)
+        body = {"kind": self.kind, "plan_id": self.id, "nominal_utc": nominal_utc}
+        return {"source": "schedule", "sender_id": "schedule",
+                "dedupe_key": f"{self.id}:{nominal_utc}",
+                "raw_text": json.dumps(body, separators=(",", ":"))}
+
+
+def utc_stamp(instant):
+    return instant.astimezone(UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_utc(value):
+    if not isinstance(value, str):
+        raise ValueError("expected a seconds-precision UTC timestamp")
+    instant = datetime.fromisoformat(value)
+    if instant.tzinfo != UTC or utc_stamp(instant) != value:
+        raise ValueError("expected a seconds-precision UTC timestamp")
+    return instant

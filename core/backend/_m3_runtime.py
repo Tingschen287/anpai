@@ -2,16 +2,23 @@
 import asyncio
 import hashlib
 import json
+import logging
 import shutil
+import sys
 import threading
+from datetime import UTC, datetime
 from functools import partial
+from itertools import batched
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from core.gate import ActionGate, bind_gate
 from core.limits import Quota, load_config
 from core.plugin_host import Authorization, PluginError
-from core.plugin_host.schema import valid
+from core.plugin_host.schema import loads, valid
 from core.store import StoreError
+from core.store import schedule_rules
+from core.store.schedule import ScheduleLedger
 
 from .binding import ThreadBindings
 from .events import atomic, rows
@@ -20,8 +27,10 @@ from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
 
 _PLUGIN_RELEASE_FILES = frozenset({
-    'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson', 'cron.py',
+    'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
 })
+_LEGACY_SCHEDULE = '9d05f8cd5ac21f1016fac673811bae688b7c3d454ace1022ba93d7e650e49f31'
+_LOG = logging.getLogger(__name__)
 
 
 def _copy_plugin_release(source, destination):
@@ -41,6 +50,31 @@ def _copy_plugin_release(source, destination):
         target = destination / path.name
         if not target.exists() and not target.is_symlink():
             shutil.copy2(path, target, follow_symlinks=False)
+
+
+def _stage_schedule(source, destination):
+    """Stage the shared rules and recognize the service's own release."""
+    manifest = destination / 'manifest.json'
+    if manifest.is_symlink() or not manifest.is_file() or manifest.read_bytes() != (source / manifest.name).read_bytes():
+        return False
+    entry = destination / 'plugin.py'
+    if entry.is_symlink() or not entry.is_file():
+        return False
+    shipped_entry = (source / entry.name).read_bytes()
+    installed_entry = entry.read_bytes()
+    if installed_entry != shipped_entry and hashlib.sha256(installed_entry).hexdigest() != _LEGACY_SCHEDULE:
+        return False
+    rules = destination / 'schedule_rules.py'
+    if rules.is_symlink() or rules.exists() and not rules.is_file():
+        return False
+    # Publish complete files, keeping the existing manifest and its ledger grants.
+    for target, data in ((rules, Path(schedule_rules.__file__).read_bytes()), (entry, shipped_entry)):
+        if not target.exists() or target.read_bytes() != data:
+            with NamedTemporaryFile(dir=destination, delete_on_close=False) as staged:
+                staged.write(data)
+                staged.close()
+                Path(staged.name).replace(target)
+    return True
 
 
 class _SyncProbe:
@@ -71,6 +105,14 @@ class M3Runtime:
         self.host = ServicePluginHost(authorize=self.authorize, emit=self.emit, panel=self.panel,
                                       project=self.project, gate=self.action_gate.plugin_gate)
         self.bindings = ThreadBindings(self)
+        self.plans = ScheduleLedger(backend.store)
+        self.schedule_builtin = None
+        self.schedule_override = None
+        self._schedule_lock = asyncio.Lock()
+        self._schedule_task = None
+        self._schedule_through = None
+        self._schedule_expected = {}
+        self._schedule_acked = set()
         self.loop = self.thread = None
         self._loop_lock = threading.Lock()
         self.started = False
@@ -86,6 +128,8 @@ class M3Runtime:
             access = self.backend.store.get_plugin_access(plugin_id)
             declared = set(access['declared_permissions'] or ())
             sources = self.config.get('plugin_sources', {}).get(plugin_id, ())
+            if plugin_id == 'schedule' and self.is_schedule_builtin():
+                sources = ('schedule',)
             return Authorization(access['enabled'], frozenset(access['grants']) & declared,
                                  frozenset(sources), 'external')
         except (StoreError, TypeError):
@@ -99,12 +143,15 @@ class M3Runtime:
             raise ValueError('插件根目录必须是非链接目录')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         bundled = Path(__file__).resolve().parents[2] / 'plugins'
+        schedule_root = None
         if 'plugin_dir' not in self.config and bundled.is_dir():
             for source in bundled.iterdir():
                 if source.is_symlink():
                     raise ValueError('内置插件源必须是非链接目录')
                 if source.is_dir() and (source / 'manifest.json').is_file():
                     _copy_plugin_release(source, directory / source.name)
+                    if source.name == 'schedule' and _stage_schedule(source, directory / source.name):
+                        schedule_root = (directory / source.name).resolve()
         self.host.discover(directory)
         for plugin_id, connection in self.host.connections.items():
             manifest = connection.cwd / 'manifest.json'
@@ -127,6 +174,9 @@ class M3Runtime:
                         self.backend.store.register_principal(principal, 'plugin', 'stdio')
             except StoreError:
                 connection.load_error = True
+            if plugin_id == 'schedule' and connection.cwd == schedule_root and not connection.load_error:
+                self.schedule_builtin = connection
+                connection.manifest['run'][:1] = ['/usr/bin/env', 'TZ=UTC', sys.executable]
         with atomic(self.backend.store):
             self.bindings.reconcile()
         self.bindings.recover()
@@ -137,6 +187,8 @@ class M3Runtime:
                for pid, c in self.host.connections.items()):
             self._ensure_loop()
             asyncio.run_coroutine_threadsafe(self.host.activate('startup'), self.loop)
+        if self.is_schedule_builtin() and self.authorize('schedule').enabled:
+            self.loop.call_soon_threadsafe(self._start_schedule_poll)
         for event in pending:
             if event.get('processing', {}).get('status') == 'pending':
                 if event.get('route') == 'wake':
@@ -159,10 +211,103 @@ class M3Runtime:
                 or not {'source', 'sender_id', 'dedupe_key', 'raw_text'} <= params.keys()
                 or set(params) - {'source', 'sender_id', 'dedupe_key', 'raw_text', 'group_id', 'thread_id'}):
             raise StoreError('FORBIDDEN')
+        if plugin_id == 'schedule' or params['source'] == 'schedule':
+            return await self._emit_schedule(plugin_id, params)
         receipt = partial(self.bindings.record_source, plugin_id)
         event = await asyncio.to_thread(self.intake.receive, **params, source_receipt=receipt,
                                         principal='plugin:' + plugin_id, trust=authorization.trust)
         self.schedule(event['id'])
+        return {'accepted': True}
+
+    def is_schedule_builtin(self):
+        c = self.host.connections.get('schedule')
+        return c is not None and c is self.schedule_builtin and not c.load_error
+
+    def schedule_now(self):
+        return self.schedule_override or datetime.now(UTC)
+
+    def _start_schedule_poll(self):
+        if self._schedule_task is None:
+            self._schedule_task = asyncio.create_task(self._schedule_poll())
+
+    async def _schedule_poll(self):
+        while True:
+            if self.schedule_override is None:
+                try:
+                    if not await self.scan_schedules(datetime.now(UTC)):
+                        _LOG.warning('schedule scan did not complete')
+                except (PluginError, StoreError):
+                    _LOG.warning('schedule scan did not complete')
+            now = datetime.now(UTC)
+            await asyncio.sleep(60 - now.second - now.microsecond / 1_000_000)
+
+    async def scan_schedules(self, through, *, manual=False):
+        async with self._schedule_lock:
+            if not manual and self.schedule_override is not None:
+                return True
+            auth = self.authorize('schedule')
+            if not self.is_schedule_builtin() or not auth.enabled or 'events.emit' not in auth.grants:
+                return True
+            c = self.schedule_builtin
+            if c.state == 'initializing':
+                return False
+            utc = schedule_rules.utc_stamp(through)
+            if self._schedule_through is not None and utc <= self._schedule_through:
+                return True
+            cutoff = self._schedule_through or ''
+            candidates = []
+            for item in self.plans.scan_plans():
+                item['after_utc'] = max(item['after_utc'], cutoff)
+                plan = schedule_rules.Plan.parse({key: item[key] for key in schedule_rules.PLAN_FIELDS})
+                nominal = await asyncio.to_thread(plan.latest, schedule_rules.parse_utc(item['after_utc']), through)
+                if nominal is not None:
+                    candidates.append((item, plan.event(nominal)))
+            self._schedule_through = utc
+            complete = True
+            for batch in batched(candidates, 100):
+                # Rotate a long-lived child before reaching the host's per-process RPC budget.
+                if len(c.used) > 3800:
+                    await self.host.stop('schedule')
+                if c.state != 'running':
+                    await self.host.start('schedule')
+                self._schedule_expected = {event['dedupe_key']: event for _, event in batch}
+                self._schedule_acked.clear()
+                try:
+                    result = await self.host.scan_schedule(c, {'utc': utc, 'plans': [item for item, _ in batch]})
+                    complete = (result['accepted'] and self._schedule_acked == self._schedule_expected.keys()
+                                and complete)
+                finally:
+                    self._schedule_expected.clear()
+            return complete
+
+    async def _emit_schedule(self, plugin_id, params):
+        expected = self._schedule_expected.get(params['dedupe_key'])
+        if (plugin_id != 'schedule' or not self.is_schedule_builtin() or expected is None
+                or params.keys() != expected.keys()
+                or any(params[key] != expected[key] for key in ('source', 'sender_id'))):
+            raise StoreError('FORBIDDEN')
+        body = json.loads(expected['raw_text'])
+        try:
+            if loads(params['raw_text']) != body:
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise StoreError('INVALID_REQUEST') from None
+        fresh = False
+
+        def receipt(event, inserted):
+            nonlocal fresh
+            if not self.is_schedule_builtin():
+                raise StoreError('FORBIDDEN')
+            self.bindings.record_source('schedule', event, inserted)
+            if inserted:
+                self.plans.confirm(body['plan_id'], body['nominal_utc'])
+                fresh = True
+
+        event = await asyncio.to_thread(self.intake.receive, **expected, principal='plugin:schedule',
+                                        trust='external', source_receipt=receipt)
+        self._schedule_acked.add(expected['dedupe_key'])
+        if fresh:
+            self.schedule(event['id'])
         return {'accepted': True}
 
     async def panel(self, plugin_id, params, authorization):
@@ -266,7 +411,14 @@ class M3Runtime:
                     await self.host.start(plugin_id)
             except PluginError as error:
                 connection.reason = str(error)
-        asyncio.run_coroutine_threadsafe(sync(), self.loop).result(timeout=35)
+        async def sync_schedule():
+            async with self._schedule_lock:
+                await sync()
+                if self.is_schedule_builtin() and self.authorize('schedule').enabled:
+                    self._start_schedule_poll()
+
+        operation = sync_schedule if plugin_id == 'schedule' else sync
+        asyncio.run_coroutine_threadsafe(operation(), self.loop).result(timeout=35)
 
     def close(self):
         if self.loop is None:

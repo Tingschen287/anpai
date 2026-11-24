@@ -7,6 +7,13 @@ from core.store import StoreError
 
 
 class ServicePluginHost(PluginHost):
+    async def scan_schedule(self, builtin, params):
+        c = self.connections.get('schedule')
+        if c is None or c is not builtin or c.state != 'running':
+            raise PluginError('schedule scan unavailable')
+        self._auth(c, 'event.emit')
+        return await self._request(c, 'schedule.scan', params)
+
     async def _worker(self, c):
         try:
             while True:
@@ -19,7 +26,8 @@ class ServicePluginHost(PluginHost):
                     if 'error' in packet:
                         future.set_exception(PluginError('plugin RPC error'))
                         continue
-                    branch = {'initialize': 0, 'shutdown': 1, 'lifecycle.deliver': 1, 'action.invoke': 2}[method]
+                    branch = {'initialize': 0, 'shutdown': 1, 'lifecycle.deliver': 1,
+                              'schedule.scan': 1, 'action.invoke': 2}[method]
                     if not valid(RPC['oneOf'][7]['properties']['result']['oneOf'][branch], packet['result']):
                         future.set_exception(PluginError('wrong result shape'))
                         raise PluginError('wrong result shape')

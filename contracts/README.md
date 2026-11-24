@@ -100,7 +100,7 @@ WS fixtures 含11类，供本地客户端独立开发；生产 WS 握手/续订�
 UTF-8 NDJSON，一行一个 JSON-RPC 2.0 对象；stdout 只放协议，stderr 日志。
 最大单行1MiB，超限拒绝并断开；id 正整数，一连接内不可重复；响应匹配请求 id。
 initialize 必须首个请求，protocol_version=1；完成后才允许其他方法；shutdown 后不得继续。
-服务→插件 initialize/action.invoke/lifecycle.deliver/shutdown；插件→服务 event.emit/panel.update/task.project；禁止反向调用。
+服务→插件 initialize/action.invoke/lifecycle.deliver/schedule.scan/shutdown；插件→服务 event.emit/panel.update/task.project；禁止反向调用。只有宿主可向内置 schedule 发送 schedule.scan。
 全部方法使用 request/response（包括 emit/update，便于确认落盘），不允许 notification/batch。
 result/error 二选一；解析错误 id=null；未知方法 -32601，参数 -32602，未初始化 -32001，未授权 -32003。
 initialize result 为 {protocol_version,capabilities}，emit/update/lifecycle.deliver/shutdown 为 {accepted}，task.project 为 {projection,reason}，action.invoke 为 {output_ref}；按请求 method 和 id 关联。
@@ -214,6 +214,16 @@ Bot.listen 和 Line.inputs 使用 `{version:1,rules:[...]}`，不再接受任意
 ## 插件发现、管理与面板命名空间（P1-7）
 
 插件宿主从 M3 启用，钉钉来源直接由插件通过 `event.emit` 投递，不先写进核心。`GET /v1/plugins` 和 `GET /v1/plugins/{id}` 返回 name/version、启用状态、revision、activation、events、permissions/grants，以及每个面板的 id/title/slot/kind、每个动作的 id/title/parameters。`PATCH /v1/plugins/{id}` 在 If-Match 匹配 revision 时更新 enabled 和 grants，成功递增 revision；只允许授予清单声明的权限，禁用时停止投递，已安装内置插件不可卸载。安装包校验和安装发生在本机受信安装流程，配置和发现通过同一 HTTP 契约，不提供任意 URL 远程安装。插件依旧与使用者同权限，安装即信任，grants 不是 OS 沙箱。
+
+### 定时计划
+
+本机窗口可用 `POST /v1/plugins/schedule/plans` 登记计划。请求须有 `Idempotency-Key`，正文恰含 `id`、`kind`、`schedule`、`timezone`。ID 沿用插件 ID 的字符集及 64 字符上限，kind 为 daily、weekly、health 或 pull。首次返回 `201`，计划对象带 `revision=1` 和 `last_confirmed_nominal_utc=null`。相同主体、路径和幂等键重放相同正文时返回原回执，换正文返回 `409 IDEMPOTENCY_CONFLICT`。换键复用计划 ID 返回 `409 CONFLICT`。登记只创建配置，启用和授予 `events.emit` 须使用现有插件设置。
+
+`GET /v1/plugins/schedule/plans` 接受 `limit` 和 `after`，返回 `{items,next_after}`。`GET /v1/plugins/schedule/plans/{id}` 返回计划，未知 ID 返回 `404`。两者仅接受本机窗口身份。确认水位反映投递状态，配置 revision 不随水位推进。
+
+`timezone` 须为 tzdb 可识别的显式 IANA 名称，允许 UTC。缺失、空值、未知名称、本机隐式时区和文件路径返回 `400 INVALID_REQUEST`。`schedule` 最长 256 字符，按分钟、小时、月日、月、星期填写五段数字 cron。允许逗号列表、闭区间、通配符，以及区间和通配符上的正整数步长。周日为 0 或 7。月日和星期都不是裸 `*` 时取 OR，其余取 AND。DST 跳过不存在的本地时刻，重复的本地时刻对应两个不同的 UTC 时段。非法登记不改变计划、版本或 Event 数量。
+
+宿主经私有 stdio 发 `schedule.scan`，参数为 `{utc,plans:[{id,kind,schedule,timezone,after_utc}]}`。扫描窗口为 `(after_utc,utc]`，首次以下达计划的登记时间为下界。每次推进每个计划只选择最近一个匹配时段。插件通过既有 `event.emit` 投递，source 和 sender_id 为 schedule，原文对象含 `kind`、`plan_id`、`nominal_utc`，业务键为 `<plan_id>:<nominal_utc>`。UTC 时刻用秒精度的 `Z` 表示。宿主检查内置插件身份、启用状态、权限、计划和候选时段。Event 与确认水位同事务写入，重复投递保留原 Event ID。`schedule.scan` 仅在本批应投递事件均获得持久 ACK 时回 `{accepted:true}`。
 
 动作 parameters 是 JSON Schema 的受限子集：object、具名标量属性（string/integer/number/boolean）、required、additionalProperties=false；服务校验声明中 required 必须属于 properties，枚举值类型与声明一致，拒绝引用、脚本、嵌套或未知关键词，并在调用前按该 schema 验证 arguments。插件动作 HTTP 路径中的 id/action 必须与请求体完全一致，并且动作在该插件清单中声明；否则拒绝调用。扩展参数类型须另行版本化。面板清单只声明描述，实时数据用 `GET /v1/plugins/{id}/panels/{panel}` 获取。
 
