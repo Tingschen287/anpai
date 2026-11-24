@@ -19,7 +19,9 @@ from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
 
-_PLUGIN_RELEASE_FILES = frozenset({'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson'})
+_PLUGIN_RELEASE_FILES = frozenset({
+    'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson', 'cron.py',
+})
 
 
 def _copy_plugin_release(source, destination):
