@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -116,6 +117,137 @@ class GraphDispatchTests(unittest.TestCase):
         self.assertEqual(rows(self.store, 'SELECT id FROM sessions'), before)
         self.assertEqual(self.dispatch('legal', 'failed-start')[0], 409)
         self.assertEqual(self.dispatch('legal', 'new-key')[0], 201)
+        self.assertEqual(len(self.observation('legal')['starts']), 1)
+
+    def test_busy_workdir_does_not_start_graph_and_succeeds_after_release(self):
+        _, bots = self.backend.handle('get_bots', {}, {}, None, {})
+        worker = next(bot for bot in bots['items'] if bot['name'] == 'graph-worker')
+        session = self.fixture.call('post_sessions', {'bot_id': worker['id'], 'workdir': worker['studio']},
+                                    'occupying-session')
+        owner = self.store.get_task(self.cases['legal']['task'])['owner_bot']
+        other = self.fixture.call('post_tasks', {'title': 'Synthetic occupying task', 'owner_bot': owner,
+                                                 'change': True}, 'occupying-task')
+        self.store.create_run('occupying-run', {
+            'task_id': other['id'], 'task_revision': other['revision'], 'executor': worker['id'],
+            'bot_version': worker['version'], 'session_id': session['id'],
+            'model': 'fixture-model', 'effort': 'low'}, status='running', workspace=self.workspace)
+
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            status, result = self.dispatch('legal', 'busy')
+            self.assertEqual(status, 409)
+            request_id = result['error']['request_id']
+            blocks = self.backend.dispatch_ledger.blocks(self.cases['legal']['task'], request_id, 0, 10)
+            self.assertEqual(blocks['items'][0]['reason_code'], 'WORKDIR_BUSY')
+            self.assertEqual(sum(call.args[1] == 'start' for call in controller.call_args_list), 0)
+            observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+            self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (0, 0, 0))
+
+            self.store.transition_run('occupying-run', 'done')
+            status, _ = self.dispatch('legal', 'released')
+            self.assertEqual(status, 201)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not self.fixture._launches():
+                time.sleep(.02)
+            observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+            self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+            self.assertEqual(sum(call.args[1] == 'start' for call in controller.call_args_list), 1)
+
+    def test_completed_attempt_is_not_started_again_with_a_new_key(self):
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            original = self.dispatch('legal', 'completed-first')
+            self.assertEqual(original[0], 201)
+            run_id = original[1]['run']['id']
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and self.store.get_run(run_id)['status'] != 'done':
+                time.sleep(.02)
+            self.assertEqual(self.store.get_run(run_id)['status'], 'done')
+            self.assertEqual(self.dispatch('legal', 'completed-first'), original)
+            self.assertEqual(self.dispatch('legal', 'completed-new-key')[0], 409)
+            case = self.cases['legal']
+            task = self.store.get_task(case['task'])
+            reopened = ledger(self.root / 'data')
+            try:
+                self.assertEqual(DispatchLedger(reopened).graph_attempts(task['graph_ref']),
+                                 [self.backend.dispatch_ledger.graph_run(run_id)])
+            finally:
+                reopened.close()
+            duplicate = self.fixture.call('post_tasks', {
+                'title': 'Synthetic duplicate node', 'owner_bot': task['owner_bot'], 'change': True,
+                'graph_ref': task['graph_ref']}, 'duplicate-task', case['headers'])
+            status, _ = self.backend.handle('post_task_dispatch', {'id': duplicate['id']}, {},
+                                            {'task_revision': duplicate['revision'], 'role': 'code'},
+                                            {'Idempotency-Key': 'duplicate-node', **case['headers']})
+            self.assertEqual(status, 409)
+            self.assertEqual(sum(call.args[1] == 'start' for call in controller.call_args_list), 1)
+            observed = self.observation('legal')
+            self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+
+    def test_explicit_controller_rework_permits_a_new_attempt(self):
+        status, response = self.dispatch('legal', 'before-rework')
+        self.assertEqual(status, 201)
+        run = response['run']
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and self.store.get_run(run['id'])['status'] != 'done':
+            time.sleep(.02)
+        self.assertEqual(self.store.get_run(run['id'])['status'], 'done')
+        project = self.fixture.projects['dispatch-right']
+        write(project, '2.code/build.txt', 'Synthetic result\n')
+        write(project, '4.eval/loops/build.md', 'Synthetic work completed\n')
+        control(project, 'submit', 'build', '--actor', run['executor'], '--summary', 'Synthetic result')
+        write(project, '4.eval/reports/build-review.md', 'Independent synthetic rework\n')
+        control(project, 'review', 'build', '--decision', 'rework', '--reviewer', 'fixture-reviewer',
+                '--route-class', 'balanced', '--model', 'fixture-model',
+                '--report', '4.eval/reports/build-review.md', '--reason', 'Synthetic rework',
+                '--blocker', 'Synthetic revision required')
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            receipt = self.backend.dispatch_ledger.graph_run(run['id'])
+            with patch.object(self.backend.dispatch_ledger, 'graph_attempts',
+                              return_value=[{**receipt, 'event_id': 'synthetic-mismatch'}]):
+                self.assertEqual(self.dispatch('legal', 'mismatched-receipt')[0], 409)
+            self.assertFalse(any(call.args[1] == 'start' for call in controller.call_args_list))
+            self.assertEqual(self.dispatch('legal', 'after-rework')[0], 201)
+            self.assertEqual(sum(call.args[1] == 'start' for call in controller.call_args_list), 1)
+        observed = self.observation('legal')
+        self.assertEqual([item['attempt'] for item in observed['starts']], [1, 2])
+        self.assertEqual([item['attempt'] for item in observed['runs']], [1, 2])
+        self.assertEqual(len(observed['launches']), 2)
+
+    def test_session_preparation_failure_precedes_graph_start(self):
+        driver = self.backend.connectors['fake']
+        before_sessions = rows(self.store, 'SELECT id FROM sessions')
+        before_native = set(driver.sessions)
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            with patch.object(driver, 'start', side_effect=RuntimeError('synthetic session failure')):
+                self.assertEqual(self.dispatch('legal', 'failed-session')[0], 409)
+            self.assertFalse(any(call.args[1] == 'start' for call in controller.call_args_list))
+        self.assert_no_effects('legal')
+        self.assertEqual(rows(self.store, 'SELECT id FROM sessions'), before_sessions)
+        self.assertEqual(set(driver.sessions), before_native)
+        self.assertEqual(self.dispatch('legal', 'working-session')[0], 201)
+        self.assertEqual(len(self.observation('legal')['launches']), 1)
+
+    def test_leased_legacy_session_does_not_start_graph(self):
+        _, bots = self.backend.handle('get_bots', {}, {}, None, {})
+        worker = next(bot for bot in bots['items'] if bot['name'] == 'graph-worker')
+        session = self.fixture.call('post_sessions', {'bot_id': worker['id'], 'workdir': worker['studio']},
+                                    'leased-session')
+        _, lease = self.backend.handle('post_session_lease_acquire', {'id': session['id']}, {},
+                                       {'holder': 'window'}, {'Idempotency-Key': 'hold-session'})
+        case = self.cases['legal']
+        body = {'task_id': case['task'], 'task_revision': case['body']['task_revision'],
+                'executor': worker['id'], 'bot_version': worker['version'], 'session_id': session['id'],
+                'model': 'fixture-model', 'effort': 'low'}
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            with self.assertRaises(APIError) as denied:
+                self.backend.handle('post_runs', {}, {}, body, {'Idempotency-Key': 'leased-run'})
+            self.assertEqual(denied.exception.status, 409)
+            self.assertFalse(any(call.args[1] == 'start' for call in controller.call_args_list))
+        self.assert_no_effects('legal')
+        self.backend.handle('post_session_lease_release', {'id': session['id']}, {},
+                            {'lease_id': lease['lease_id'], 'generation': lease['generation']},
+                            {'Idempotency-Key': 'release-session'})
+        self.assertEqual(self.backend.handle('post_runs', {}, {}, body,
+                                             {'Idempotency-Key': 'released-run'})[0], 201)
         self.assertEqual(len(self.observation('legal')['starts']), 1)
 
     def test_bad_project_binding_and_disabled_graph_fail_closed(self):

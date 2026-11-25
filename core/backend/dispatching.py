@@ -319,16 +319,19 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
             spec['effort'] = next(k for k, v in EFFORTS.items() if v == choice.effort['effort'])
         require_executor(backend, spec)
         prepare_session = True
-    graph_receipt = (graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'])
-                     if task.get('graph_ref') is not None else None)
     if prepare_session:
+        sid = prepared_sid or uuid.uuid4().hex
         try:
-            session = _new_session(backend, bot, spec, sid=prepared_sid)
+            session = _new_session(backend, bot, spec, sid=sid)
         except APIError:
+            _discard_prepared(backend, sid)
             if prepared_sid is None:
                 raise
             raise DispatchBlocked('session', 'SESSION_UNAVAILABLE', '服务无法准备执行者会话。',
                                   '请检查执行者的连接器与工作目录设置。') from None
+        except Exception:
+            _discard_prepared(backend, sid)
+            raise
     run_id = f'{time.time_ns():016x}{uuid.uuid4().hex[:16]}'
     data = {'task_id': task['id'], 'executor': selected, 'model': spec['model'], 'effort': spec['effort'],
             'session_id': session['id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
@@ -349,12 +352,29 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                 if getattr(native, 'workdir', None):
                     workdirs[sid] = native.workdir
     try:
+        graph_receipt = None
+        if task.get('graph_ref') is not None:
+            # Check all locally knowable admission guards before writing the
+            # independent Graph ledger. create_run rechecks under the same lock.
+            store.require_dispatch_executor(selected, session)
+            backend.dispatch_ledger.check_workdir(task, session, _workspace(backend), workdirs, tracked_clis)
+            if not held:
+                resource = store.lease_status(session['id'])['resource_id']
+                store.check_lease_available(resource, 'terminal')
+            attempts = backend.dispatch_ledger.graph_attempts(task['graph_ref'])
+            graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts)
         run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
                                principal=who['principal'], workspace=_workspace(backend),
                                workdirs=workdirs, tracked_clis=tracked_clis)
     except StoreError as exc:
+        if prepare_session:
+            _discard_prepared(backend, session['id'])
         if str(exc).startswith(('TASK_RUN_ACTIVE：', 'WORKDIR_BUSY：', 'WORKDIR_UNCONFIRMED：')):
             raise APIError(409, exc.code, str(exc)) from None
+        raise
+    except Exception:
+        if prepare_session:
+            _discard_prepared(backend, session['id'])
         raise
     if graph_receipt is not None:
         backend.dispatch_ledger.link_graph_run(run_id, graph_receipt)

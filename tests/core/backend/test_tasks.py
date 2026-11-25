@@ -11,6 +11,7 @@ from core.api import APIError
 from core.backend import Backend, Connector, ledger
 from core.backend.registry import validate
 from core.store import StoreError
+from core.testing.m4_graph_ready import control, write, write_project
 
 
 class FakeConnector(Connector):
@@ -175,6 +176,37 @@ class TaskTests(TaskFixture):
         self.assertEqual(self.error('CONFLICT', 'post_runs', self.run_input(task, session),
                                     key='graph-first'), 409)
         self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [])
+        self.assertEqual(self.call('get_tasks_id', id=task['id'])[1], task)
+
+    def test_graph_owned_task_first_dispatch_preserves_graph_state(self):
+        project_temp = tempfile.TemporaryDirectory(prefix='m4-task-graph-', dir='/private/tmp')
+        self.addCleanup(project_temp.cleanup)
+        workspace = Path(project_temp.name) / 'workspace'
+        (workspace / 'test').mkdir(parents=True)
+        self.backend.connectors['fake'].workspace = workspace
+        project = workspace / 'fixture-project'
+        write_project(project, 'fixture-project')
+        control(project, 'init', '--actor', 'fixture-planner')
+        self.backend.m3.start()
+        self.addCleanup(self.backend.close)
+        connection = self.backend.m3.graph_builtin
+        write(connection.cwd, 'projects.json', json.dumps({'fixture-project': 'fixture-project'}))
+        access = self.store.get_plugin_access('graph')
+        self.call('patch_v1_plugins_id', {'enabled': True, 'grants': []}, id='graph',
+                  headers={'If-Match': f'"{access["revision"]}"'})
+        owner, worker = self.bot('owner'), self.bot('worker')
+        session, _ = self.session(worker)
+        task = self.call('post_tasks', {'title': 'graph', 'owner_bot': owner['id'], 'change': True,
+                                        'graph_ref': {'project': 'fixture-project', 'node': 'build'}})[1]
+        barrier = threading.Barrier(2)
+        def submit(_):
+            barrier.wait()
+            return self.make_run(task, session, key='graph-first')
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            runs = list(pool.map(submit, range(2)))
+        self.assertEqual(runs[0], runs[1])
+        self.assertEqual(runs[0]['status'], 'running')
+        self.assertEqual(len(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items']), 1)
         self.assertEqual(self.call('get_tasks_id', id=task['id'])[1], task)
 
     def test_retry_concurrency_and_restart_do_not_duplicate(self):

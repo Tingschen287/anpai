@@ -85,13 +85,23 @@ def _controller(root, *args):
     return result['result']
 
 
-def start(backend, ref, actor, model):
+def start(backend, ref, actor, model, prior_attempts=()):
     """Return the real start receipt, or fail closed without creating a Run."""
     try:
         root = _project_root(backend, ref)
         project = _controller(root, 'read-project')
         if project['project_root'] != str(root) or project['project']['id'] != ref['project']:
             raise ValueError('Graph project identity mismatch')
+        if prior_attempts:
+            node = _controller(root, 'read-node', ref['node'])['node']
+            history = node['status_history']
+            for receipt in prior_attempts:
+                if not any(event['event_type'] == 'node_started'
+                           and event['event_id'] == receipt['event_id']
+                           and event['attempt'] == receipt['attempt'] for event in history):
+                    raise ValueError('Graph attempt receipt mismatch')
+            if node['id'] != ref['node'] or node['status'] != 'rework':
+                raise ValueError('Graph attempt already dispatched')
         result = _controller(root, 'start', ref['node'], '--actor', actor, '--model', model)
         if (result.get('node_id') != ref['node'] or result.get('state') != 'running'
                 or type(result.get('attempt')) is not int or result['attempt'] < 1

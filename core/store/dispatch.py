@@ -1,6 +1,7 @@
 """Persistent role policy, brief digests and admission reports."""
 import json
 from contextlib import contextmanager
+from pathlib import Path
 
 from .sqlite import StoreError
 
@@ -97,3 +98,55 @@ class DispatchLedger:
                                   "AND method='INTERNAL' AND path='/graph/dispatch/run' AND key=?",
                                   (run_id,)).fetchone()
             return json.loads(row[0]) if row else None
+
+    def graph_attempts(self, ref):
+        """Find durable receipts for this node, including Runs of other Tasks."""
+        with self.store._lock:
+            found = self.db.execute(
+                "SELECT i.response FROM idempotency i JOIN runs r ON r.id=i.key "
+                "WHERE i.principal='@anpai-graph-dispatch' AND i.method='INTERNAL' "
+                "AND i.path='/graph/dispatch/run' AND json_extract(i.response,'$.project')=? "
+                "AND json_extract(i.response,'$.node')=? ORDER BY r.rowid",
+                (ref['project'], ref['node'])).fetchall()
+            return [json.loads(row[0]) for row in found]
+
+    def check_workdir(self, task, session, workspace, workdirs, tracked_clis):
+        """Apply create_run's directory guard before a Graph controller write.
+
+        The surrounding dispatch transaction holds the store writer lock until
+        create_run repeats its authoritative check and persists the Run.
+        """
+        if not task['change']:
+            return
+        with self.store._lock:
+            occupied = self.db.execute(
+                "SELECT s.id,s.cli,s.workdir FROM runs r JOIN tasks t ON t.id=r.task_id "
+                "JOIN sessions s ON s.id=r.session_id WHERE r.task_id!=? AND t.change=1 "
+                "AND r.status NOT IN ('done','failed')", (task['id'],)).fetchall()
+
+            def actual_dir(item):
+                if item['id'] in workdirs:
+                    path = Path(workdirs[item['id']])
+                    resolved = path.resolve(strict=True)
+                    if not path.is_absolute() or path != resolved or not resolved.is_dir():
+                        raise ValueError('session workdir changed')
+                    return resolved
+                if item['cli'] in tracked_clis:
+                    raise ValueError('session workdir unavailable')
+                path = (Path(workspace).resolve() / item['workdir']).resolve(strict=True)
+                if not path.is_dir():
+                    raise ValueError('session workdir unavailable')
+                return path
+
+            def identities(path):
+                info = (part.stat() for part in (path, *path.parents))
+                return [(item.st_dev, item.st_ino) for item in info]
+
+            try:
+                current = identities(actual_dir(session))
+                for other in occupied:
+                    previous = identities(actual_dir(other))
+                    if current[0] in previous or previous[0] in current:
+                        raise StoreError('CONFLICT', 'WORKDIR_BUSY：工作目录与另一件未停稳的改动任务重叠，请先停止或处理。')
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise StoreError('CONFLICT', 'WORKDIR_UNCONFIRMED：无法确认工作目录，请先检查路径。') from exc
