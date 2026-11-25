@@ -414,17 +414,31 @@ class CodexTests(InterruptChecks, unittest.TestCase):
     def test_08_interrupt_receipt_exit_zero_and_late_events(self):
         turn = self.send(mode="cancel")
         self.ready(turn)
-        self.cli.interrupt(self.session, **self.lease())
-        with self.assertRaises(ConnectorError):
-            self.send()
+        with self.gate.lock:
+            self.cli.interrupt(self.session, **self.lease())
+            with self.assertRaises(ConnectorError):
+                self.send()
         events, output = self.output(turn)
-        self.assertEqual(turn.state, "interrupted")
+        self.assertEqual(turn.state, "interrupted", self.stop_diagnostics(turn, events))
         self.assertEqual(turn.process.returncode, 0)
         self.assertEqual([e["chunk"] for e in output], ["回执前🙂", "回执后"])
         self.assertTrue(all(e["data"]["late"] for e in events))
         self.assertTrue(all(e["data"]["turn_id"] == turn.id for e in events))
         _, nxt = self.output(self.send())
         self.assertNotIn("回执", "".join(e["chunk"] for e in nxt))
+
+    def test_interrupt_drains_buffered_receipt_after_reader_delay(self):
+        turn = self.send(mode="cancel")
+        self.ready(turn)
+        with self.gate.lock:
+            self.cli.interrupt(self.session, **self.lease())
+            self.assertEqual(turn.process.wait(timeout=2), 0)
+            # Leave the exit and all its output pending past the signal deadline.
+            time.sleep(self.cli.cancel_timeout + .1)
+        events, output = self.output(turn)
+        self.assertEqual((turn.state, turn.stop_kind), ("interrupted", "cancel_receipt"),
+                         self.stop_diagnostics(turn, events))
+        self.assertEqual([e["chunk"] for e in output], ["回执前🙂", "回执后"])
 
     def test_08_success_result_uses_stop_evidence_not_cancel_receipt(self):
         turn = self.send(mode="cancel_success")

@@ -328,7 +328,7 @@ class CodexConnector(ProcessLifecycle):
     def _run(self, turn, prompt):
         proc, pending, seen = turn.process, bytearray(), {"text": {}, "tools": set(), "denials": []}
         started, failure = time.monotonic(), None
-        cleaned, cleanup_time = False, 0.0
+        drain_deadline = None
         next_sample, detached = started + 1.0, set()
 
         def map_record(line):
@@ -341,13 +341,13 @@ class CodexConnector(ProcessLifecycle):
                     selector.register(stream, selectors.EVENT_WRITE if stream is proc.stdin else selectors.EVENT_READ)
                 sent = 0
                 while selector.get_map() or self._poll(turn) is None:
-                    finished, cleaned, cleanup_time, next_sample = self._advance_lifecycle(
-                        turn, selector, cleaned, cleanup_time, next_sample, detached)
+                    finished, drain_deadline, next_sample = self._advance_lifecycle(
+                        turn, selector, drain_deadline, next_sample, detached)
                     if finished:
                         break
                     now = time.monotonic()
-                    if turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout:
-                        failure = "interrupt_timeout"
+                    failure = self._cancel_failure(turn, now, drain_deadline)
+                    if failure:
                         break
                     if now - started > self.turn_timeout:
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
@@ -382,4 +382,4 @@ class CodexConnector(ProcessLifecycle):
             if not turn.result_seen and turn.session.native_id:
                 self._usage[turn.session.native_id] = (None, None)
             self._finish_lifecycle(turn, (proc.stdin, proc.stdout, proc.stderr),
-                                   failure, cleaned, detached, pending, map_record)
+                                   failure, drain_deadline is not None, detached, pending, map_record)

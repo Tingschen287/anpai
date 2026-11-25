@@ -330,10 +330,12 @@ class M4MigrationTests(unittest.TestCase):
             command += ["--project", str(data["project"])]
         command += list(arguments)
         working_dir = Path(cwd or data["project"]).resolve()
-        # Parse the completed argv, including argparse's --project= and
-        # abbreviated forms. Reject duplicates instead of trusting the first.
+        # Match the controller's global options up to the subcommand.
+        # In the remainder, "init --proj" abbreviates --project-id.
         parser = argparse.ArgumentParser(add_help=False)
         parser.add_argument("--project", action="append")
+        parser.add_argument("--format")
+        parser.add_argument("command_and_args", nargs=argparse.REMAINDER)
         options, _ = parser.parse_known_args(command[3:])
         projects = options.project or []
         self.assertLessEqual(len(projects), 1, "duplicate --project")
@@ -822,6 +824,14 @@ class M4MigrationTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         self.invoke("shim", arguments, explicit_project=explicit)
                     run.assert_not_called()
+
+    def test_init_project_id_abbreviation_is_a_subcommand_argument(self):
+        for stage in self.stages:
+            with self.subTest(stage=stage):
+                result = self.invoke(stage, ["--fo", "json", "init", "--proj", "demo-project"])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(json.loads(result.stdout)["ok"])
+                self.assertTrue((self.stages[stage]["project"] / LEDGER).is_file())
 
     def assert_declared_elapsed_mismatch_is_detected(self, command):
         invoke = self.invoke
