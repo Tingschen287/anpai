@@ -187,21 +187,24 @@ class InterruptChecks:
         self.child_identity('reuse')
         anchor = turn.root_identity
         self.assertIsNotNone(anchor)
-        try:
-            turn.root_identity = replace(anchor, started=(*anchor.started, 1))
-            with patch('os.kill') as kill, patch('os.killpg') as killpg:
-                with self.assertRaises(ConnectorError):
-                    self.cli.interrupt(self.session, **self.lease())
-                self.cli._kill(turn)
-                kill.assert_not_called()
-                killpg.assert_not_called()
-                self.assertEqual(turn.state, 'running')
-                self.assertIsNone(turn.cancel_at)
-        finally:
-            turn.root_identity = anchor
+        # Scope the synthetic identity to the signal attempts. The background
+        # verifier must keep seeing the real identity for this live child.
+        with self.gate.lock:
+            try:
+                turn.root_identity = replace(anchor, started=(*anchor.started, 1))
+                with patch('os.kill') as kill, patch('os.killpg') as killpg:
+                    with self.assertRaises(ConnectorError):
+                        self.cli.interrupt(self.session, **self.lease())
+                    self.cli._kill(turn)
+                    kill.assert_not_called()
+                    killpg.assert_not_called()
+                    self.assertEqual(turn.state, 'running')
+                    self.assertIsNone(turn.cancel_at)
+            finally:
+                turn.root_identity = anchor
         self.cli.interrupt(self.session, **self.lease())
-        self.output(turn)
-        self.assertEqual(turn.state, 'interrupted')
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, 'interrupted', self.stop_diagnostics(turn, events))
 
     def test_identity_read_error_before_signal_keeps_running(self):
         turn = self.send(mode='real_command', tag='read-before')
