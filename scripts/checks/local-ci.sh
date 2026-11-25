@@ -25,7 +25,7 @@ if [[ ! -x "$python" ]]; then
   echo "local-ci: missing Python 3.12 at ~/.local/bin/python3.12" >&2
   exit 2
 fi
-if ! "$python" "$root/scripts/checks/controller_tests.py" --check-fixture "$project_copy"; then
+if ! "$python" -I "$root/scripts/checks/controller_tests.py" --check-fixture "$project_copy"; then
   echo "local-ci: an isolated project copy is required; refusing to run smoke" >&2
   exit 2
 fi
@@ -106,10 +106,14 @@ finish() {
     cleanup_ok=0
   fi
   if [[ "$cleanup_ok" -eq 1 ]]; then
-    rm -rf -- "$tmp" || cleanup_ok=0
+    if ! rm -rf -- "$tmp"; then
+      echo "local-ci: temporary directory cleanup failed: $tmp" >&2
+      cleanup_ok=0
+    fi
   fi
 
   if [[ "$cleanup_ok" -eq 0 ]]; then
+    if [[ "$result" -eq 0 ]]; then result=1; fi
     description="Local CI cleanup failed"
   elif [[ "$result" -eq 0 ]]; then
     state=success

@@ -161,15 +161,20 @@ class ProtocolCases:
         self.control('restart_service')
         self.assertEqual(self.sql("SELECT permission FROM grants WHERE plugin_id='granted';"), [])
         self.m3('f1', action='discover')
-        self.m3('f1', action='start', id='granted')
-        self.assertNotEqual(self.status('granted')['pid'], old_pid)
+        restarted = self.m3('f1', action='start', id='granted')['status']
+        self.assertEqual(restarted['state'], 'running')
+        self.assertNotEqual(restarted['pid'], old_pid)
         before = self.events()
         self.packet('granted', 4250, **{**normal, 'dedupe_key': 'revoked-after-restart'})
         denied = self.wait(lambda: next((x for x in self.m3('f1', action='audit', id='granted')['items']
-                          if x['id'] == 4250 and x['event'] in ('ok', 'err')), None), '重启后撤权请求回执')
+                          if x['pid'] == restarted['pid'] and x['id'] == 4250 and x['event'] in ('ok', 'err')),
+                          None), '重启后撤权请求回执')
         self.assertEqual(denied['event'], 'err', '产品缺陷: 重启后撤权未阻止新请求')
         self.assertFalse(denied['accepted'])
         self.assertEqual(self.events(), before, '产品缺陷: 重启后撤权请求仍入账')
+        audit = self.m3('f1', action='audit', id='granted')['items']
+        self.assertFalse(any(x['pid'] == restarted['pid'] and x['id'] == 4200 and x['event'] == 'tx'
+                             for x in audit), '合成插件重启后重放旧请求 4200')
         info = self.http('GET', '/v1/plugins/granted')
         self.http('PATCH', '/v1/plugins/granted', {'enabled': False, 'grants': []}, 200, {'If-Match': '"%d"' % info['revision']})
         self.assertNotEqual(self.status('granted')['state'], 'running')
