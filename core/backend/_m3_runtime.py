@@ -470,14 +470,27 @@ class M3Runtime:
         # This private handoff exposes only the references owned by the built-in
         # Graph. It gives the plugin neither a ledger path nor general Task access.
         store = self.backend.store
+        rerouted = []
         with atomic(store):
             access = self.authorize('graph')
-            enabled = access.enabled and 'tasks.project' in access.grants
+            connection = self.graph_builtin
+            enabled = (connection is not None and connection is self.host.connections.get('graph')
+                       and not connection.load_error and access.enabled and 'tasks.project' in access.grants)
             bindings = store.graph_projection.bindings('graph') if enabled else {}
-            path = self.graph_builtin.cwd / 'task-bindings.json'
-            data = json.dumps(bindings, sort_keys=True).encode()
-            if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
-                _atomic_file(path, data)
+            confirmed = store.graph_projection.confirmed('graph', bindings) if enabled else {}
+            for task_id, (params, applied) in confirmed.items():
+                if not applied:
+                    _, updated = store.graph_projection.apply(task_id, params['source_revision'])
+                    if updated and updated['state'] in ('done', 'dropped'):
+                        rerouted.extend(self.bindings.reconcile(task_id=task_id))
+            receipts = {task_id: params for task_id, (params, _) in confirmed.items()}
+            for name, contents in (('task-bindings.json', bindings), ('task-receipts.json', receipts)):
+                path = connection.cwd / name
+                data = json.dumps(contents, sort_keys=True).encode()
+                if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                    _atomic_file(path, data)
+        for event_id in rerouted:
+            self.schedule(event_id)
 
     @staticmethod
     def _graph_health(connection):

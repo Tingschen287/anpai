@@ -3,6 +3,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -10,7 +11,9 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, ledger
 from core.backend.events import rows
-from core.testing.m4_graph_projection import COMMANDS, GraphProjection
+from core.plugin_host.host import PluginError
+from core.store.sqlite import StoreError
+from core.testing.m4_graph_projection import COMMANDS, FOREIGN, GraphProjection
 from core.testing.m4_graph_ready import PARENT, control, write
 
 
@@ -83,8 +86,7 @@ class GraphProjectionTests(unittest.TestCase):
         self.assertEqual((now, current, raw['observation_count']), (original, task, count))
         self.assertFalse(raw['source_unavailable'])
         observed = [json.loads(line) for line in trace.read_text().splitlines()[before:]]
-        self.assertEqual(observed, [{key: original[key] for key in
-                                    ('task_id', 'source_ref', 'source_revision', 'source_state', 'state')}])
+        self.assertEqual(observed, [])  # The host already confirmed this exact observation.
 
         for name in ('accepted-open-run', 'accepted-no-review', 'stale-review', 'independent-review'):
             with self.subTest(name=name):
@@ -140,3 +142,102 @@ class GraphProjectionTests(unittest.TestCase):
         self.assertEqual((after['enabled'], after['grants']), (False, ['events.emit']))
         self.assertIn('tasks.project', after['declared_permissions'])
         self.assertEqual(json.loads((fresh / 'plugins/graph/projects.json').read_text()), {})
+
+    def test_offline_review_applies_saved_observation_once(self):
+        self.fixture.setup(COMMANDS)
+        self.phase('advance')
+        pending, _, _ = self.phase('accepted-open-run')
+        self.assertFalse(pending['applied'])
+        self.phase('accepted-no-review')
+        self.phase('disconnect')
+        with patch.object(self.fixture.runtime.host, 'start', side_effect=PluginError('offline')):
+            self.fixture.call_host('stop', 'graph')
+            self.fixture.record_review()
+
+            self.fixture.current()  # Still readable before the next host retry.
+            self.fixture.wait(lambda: self.store.get_task(self.fixture.task)['state'] == 'done')
+            projection = self.fixture.current()
+            task = self.store.get_task(self.fixture.task)
+            self.assertEqual((projection['applied'], projection['blocked_reason'], task['state']),
+                             (True, None, 'done'))
+            self.assertNotEqual(self.fixture.connection.state, 'running')
+            for _ in range(2):
+                self.assertEqual(self.fixture.current(), projection)
+        applications = rows(self.store, 'SELECT * FROM task_projection_applications WHERE task_id=? AND source_revision=?',
+                            self.fixture.task, projection['source_revision'])
+        notices = rows(self.store, """SELECT type FROM stream_events WHERE type='task.updated'
+                       AND json_extract(data,'$.id')=? AND json_extract(data,'$.state')='done'""", self.fixture.task)
+        self.assertEqual((len(applications), len(notices)), (1, 1))
+
+    def test_offline_retry_rechecks_current_grant(self):
+        self.fixture.setup(COMMANDS)
+        self.phase('advance')
+        self.phase('accepted-open-run')
+        self.phase('accepted-no-review')
+        self.phase('disconnect')
+        self.fixture.configure_graph(project=False)
+        self.fixture.record_review()
+        self.fixture.runtime._refresh_graph_bindings()
+        pending = self.fixture.current()
+        self.assertEqual((pending['applied'], self.store.get_task(self.fixture.task)['state']),
+                         (False, 'waiting'))
+        self.fixture.configure_graph()
+        self.fixture.wait(lambda: self.store.get_task(self.fixture.task)['state'] == 'done')
+        self.assertTrue(self.fixture.current()['applied'])
+        self.assertTrue(self.fixture.call('get_v1_plugins_id', id='graph')['runtime'].get('reason'))
+
+    def test_unregistered_source_has_grant_and_cannot_project(self):
+        self.fixture.setup(COMMANDS)
+        original, task, _ = self.phase('advance')
+        access = self.store.get_plugin_access(FOREIGN)
+        self.assertTrue(access['enabled'])
+        self.assertIn('tasks.project', access['grants'])
+        params = {key: original[key] for key in ('task_id', 'source_ref', 'source_revision', 'source_state', 'state')}
+        params['source_revision'] += 1
+        before = rows(self.store, 'SELECT * FROM task_projection_observations WHERE task_id=?', self.fixture.task)
+        self.fixture.send(params, foreign=True, error=-32003)
+        with self.assertRaises(StoreError) as denied:
+            with self.store._write():
+                self.store.graph_projection.observe(FOREIGN, params)
+        self.assertEqual(denied.exception.code, 'FORBIDDEN')
+        self.assertEqual(self.store.get_task(self.fixture.task), task)
+        self.assertEqual(rows(self.store, 'SELECT * FROM task_projection_observations WHERE task_id=?',
+                              self.fixture.task), before)
+
+    def test_bulk_bindings_progress_across_connection_budgets(self):
+        self.fixture.setup(COMMANDS)
+        self.phase('advance')
+        data = {'owner_bot': 'fixture-owner', 'change': True, 'title': 'Synthetic bulk task',
+                'graph_ref': self.fixture.ref}
+        with self.store._write():
+            for number in range(4100):
+                self.store.create_task(f'bulk-{number:04}', data, 'local')
+
+        connection = self.fixture.connection
+        pids = set()
+        deadline = time.monotonic() + 90
+        changed = time.monotonic()
+        count = -1
+        while time.monotonic() < deadline:
+            if connection.process is not None:
+                pids.add(connection.process.pid)
+            current = rows(self.store, "SELECT count(*) AS n FROM task_projection_applications WHERE task_id LIKE 'bulk-%'")[0]['n']
+            if current != count:
+                count, changed = current, time.monotonic()
+            if count == 4100:
+                break
+            if len(pids) >= 3 and time.monotonic() - changed > 8:
+                break
+            time.sleep(.2)
+        self.assertEqual(count, 4100, f'only {count} of 4100 tasks applied across {len(pids)} connections')
+        self.assertGreaterEqual(len(pids), 2)
+        self.assertEqual(self.store.get_task('bulk-4099')['state'], 'waiting')
+        previous_pid = connection.process.pid
+        self.fixture.call_host('stop', 'graph')
+        self.fixture.wait(lambda: connection.state == 'running' and connection.process.pid != previous_pid)
+        def restarted_scan():
+            status = self.fixture.read(self.fixture.plugin / 'scan-status.json')
+            return status and status.get('pid') == connection.process.pid and status['projections'].get('bulk-4099') == 'settled'
+        self.fixture.wait(restarted_scan)
+        self.assertEqual(len(rows(self.store, "SELECT task_id FROM task_projection_observations WHERE task_id LIKE 'bulk-%'")), 4100)
+        self.assertEqual(len(rows(self.store, "SELECT task_id FROM task_projection_applications WHERE task_id LIKE 'bulk-%'")), 4100)

@@ -36,6 +36,25 @@ class GraphProjection:
             return None
         return {**dict(row), "source_ref": json.loads(row["source_ref"]), "applied": bool(row["applied"])}
 
+    def confirmed(self, plugin_id, bindings):
+        """Latest durable observations for the owner's current bindings."""
+        found = self.db.execute(
+            "SELECT o.*, EXISTS(SELECT 1 FROM task_projection_applications a "
+            "WHERE a.task_id=o.task_id AND a.source_revision=o.source_revision) AS applied "
+            "FROM task_projection_observations o JOIN projection_owners p ON p.task_id=o.task_id "
+            "WHERE o.plugin_id=? AND p.plugin_id=? AND o.source_revision="
+            "(SELECT max(n.source_revision) FROM task_projection_observations n WHERE n.task_id=o.task_id)",
+            (plugin_id, plugin_id))
+        result = {}
+        for row in found:
+            ref = json.loads(row["source_ref"])
+            if bindings.get(row["task_id"]) != ref:
+                continue
+            params = {key: row[key] for key in ("task_id", "source_revision", "source_state", "state")}
+            params["source_ref"] = ref
+            result[row["task_id"]] = (params, bool(row["applied"]))
+        return result
+
     def observe(self, plugin_id, params):
         """Join the caller's transaction containing the live connection/grant check."""
         from .sqlite import StoreError, _json
@@ -109,8 +128,9 @@ class GraphProjection:
             if observation is None:
                 raise StoreError("NOT_FOUND")
             applied = observation["applied"]
-            if not applied and not self.closure_blocked(task, observation["state"]):
-                # Pending has one contracted reason. A committed observation awaiting
-                # retry with no remaining gate cannot be labeled REVIEW_REQUIRED.
+            if not applied and observation["state"] not in ("done", "dropped"):
+                # A nonterminal observation cannot be blocked by the Review gate.
                 raise StoreError("CONFLICT")
+            # The only contracted pending reason is REVIEW_REQUIRED. Keep the
+            # saved terminal observation readable while it awaits host retry.
             return {**observation, "blocked_reason": None if applied else "REVIEW_REQUIRED"}

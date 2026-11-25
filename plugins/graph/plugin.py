@@ -128,9 +128,9 @@ async def ready_nodes(controller, project, root):
     return ready
 
 
-def task_bindings():
+def task_file(name):
     try:
-        fd = os.open("task-bindings.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         return {}
     with os.fdopen(fd, "rb") as handle:
@@ -221,7 +221,8 @@ class Graph:
         statuses = {}
         grouped = {}
         try:
-            bindings = task_bindings()
+            bindings = task_file("task-bindings.json")
+            receipts = task_file("task-receipts.json")
             for task_id, ref in bindings.items():
                 grouped.setdefault(ref["project"], {})[task_id] = ref
         except READ_ERRORS:
@@ -249,7 +250,9 @@ class Graph:
                 rev, source_state, state = observation
                 params = {"task_id": task_id, "source_ref": ref, "source_revision": rev,
                           "source_state": source_state, "state": state}
-                if self.projected.get(task_id) == params:
+                # The host persists these observations and retries pending gates;
+                # the exact match prevents stale receipts hiding newer states.
+                if receipts.get(task_id) == params or self.projected.get(task_id) == params:
                     continue
                 response = await self.request("task.project", params)
                 if response == {"projection": "applied", "reason": None}:

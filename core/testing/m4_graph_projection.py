@@ -83,6 +83,9 @@ class GraphProjection:
         self.runtime.host.discover(self.foreign)
         self.store.register_plugin(FOREIGN, sha256(manifest_file.read_bytes()).hexdigest(),
                                    declared_permissions=manifest['permissions'])
+        foreign_access = self.store.get_plugin_access(FOREIGN)
+        self.store.update_plugin_access(FOREIGN, expected_revision=foreign_access['revision'],
+                                        enabled=True, grants=['tasks.project'])
         self.store.register_principal('plugin:' + FOREIGN, 'plugin', 'stdio')
         for bot in ('fixture-owner', 'fixture-worker', 'fixture-reviewer'):
             self.store.create_bot(bot, bot, {'type': 'worker', 'trust': 'owner'})
