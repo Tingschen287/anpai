@@ -11,6 +11,7 @@ from unittest.mock import patch
 from core.api import APIError
 from core.backend import Backend, graph_dispatch, ledger
 from core.backend.events import rows
+from core.store import StoreError
 from core.store.dispatch import DispatchLedger
 from core.testing import TestMode, load
 from core.testing.m4_graph_dispatch import GraphDispatch
@@ -104,6 +105,8 @@ class GraphDispatchTests(unittest.TestCase):
 
     def test_start_failure_creates_no_session_run_or_process_and_new_key_can_succeed(self):
         before = rows(self.store, 'SELECT id FROM sessions')
+        before_turns = rows(self.store, 'SELECT id FROM session_turns')
+        before_native = set(self.backend.connectors['fake'].sessions)
         original = graph_dispatch._controller
 
         def fail_start(root, *args):
@@ -115,6 +118,8 @@ class GraphDispatchTests(unittest.TestCase):
             self.assertEqual(self.dispatch('legal', 'failed-start')[0], 409)
         self.assert_no_effects('legal')
         self.assertEqual(rows(self.store, 'SELECT id FROM sessions'), before)
+        self.assertEqual(rows(self.store, 'SELECT id FROM session_turns'), before_turns)
+        self.assertEqual(set(self.backend.connectors['fake'].sessions), before_native)
         self.assertEqual(self.dispatch('legal', 'failed-start')[0], 409)
         self.assertEqual(self.dispatch('legal', 'new-key')[0], 201)
         self.assertEqual(len(self.observation('legal')['starts']), 1)
@@ -249,6 +254,130 @@ class GraphDispatchTests(unittest.TestCase):
         self.assertEqual(self.backend.handle('post_runs', {}, {}, body,
                                              {'Idempotency-Key': 'released-run'})[0], 201)
         self.assertEqual(len(self.observation('legal')['starts']), 1)
+
+    def test_legacy_session_running_turn_blocks_graph_until_stopped(self):
+        _, bots = self.backend.handle('get_bots', {}, {}, None, {})
+        worker = next(bot for bot in bots['items'] if bot['name'] == 'graph-worker')
+        session = self.fixture.call('post_sessions', {'bot_id': worker['id'], 'workdir': worker['studio']},
+                                    'running-session')
+        _, lease = self.backend.handle('post_session_lease_acquire', {'id': session['id']}, {},
+                                       {'holder': 'window'}, {'Idempotency-Key': 'running-window'})
+        self.store.create_turn('previous-running-turn', session['id'])
+        self.backend.handle('post_session_lease_release', {'id': session['id']}, {},
+                            {'lease_id': lease['lease_id'], 'generation': lease['generation']},
+                            {'Idempotency-Key': 'release-running-window'})
+        case = self.cases['legal']
+        body = {'task_id': case['task'], 'task_revision': case['body']['task_revision'],
+                'executor': worker['id'], 'bot_version': worker['version'], 'session_id': session['id'],
+                'model': 'fixture-model', 'effort': 'low'}
+        driver = self.backend.connectors['fake']
+        before_native = set(driver.sessions)
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            with self.assertRaises(APIError) as denied:
+                self.backend.handle('post_runs', {}, {}, body, {'Idempotency-Key': 'turn-busy'})
+            self.assertEqual((denied.exception.status, denied.exception.code), (409, 'TURN_STOP_UNCONFIRMED'))
+            observed = self.observation('legal')
+            busy = tuple(len(observed[key]) for key in ('starts', 'runs', 'launches'))
+            busy += (len(set(driver.sessions) - before_native),)
+            calls_while_busy = sum(call.args[1] == 'start' for call in controller.call_args_list)
+
+            self.store.transition_turn('previous-running-turn', 'succeeded')
+            try:
+                released = self.backend.handle('post_runs', {}, {}, body,
+                                               {'Idempotency-Key': 'turn-released'})[0]
+            except APIError as exc:
+                released = exc.status
+            observed = self.observation('legal')
+            after = tuple(len(observed[key]) for key in ('starts', 'runs', 'launches'))
+            self.assertEqual((busy, calls_while_busy, released, after), ((0, 0, 0, 0), 0, 201, (1, 1, 1)))
+            self.assertEqual(sum(call.args[1] == 'start' for call in controller.call_args_list), 1)
+
+    def test_role_inbox_reservation_blocks_graph_and_discards_prepared_session(self):
+        _, bots = self.backend.handle('get_bots', {}, {}, None, {})
+        worker = next(bot for bot in bots['items'] if bot['name'] == 'graph-worker')
+        session = self.fixture.call('post_sessions', {'bot_id': worker['id'], 'workdir': worker['studio']},
+                                    'inbox-session')
+        inbox = self.backend.inbox.ledger
+        with self.store._write():
+            item = inbox.enqueue('handoff', 'synthetic-inbox-source', inbox.locate(session['id']))
+            inbox.reserve({'id': item}, session['id'])
+        driver = self.backend.connectors['fake']
+        before_native = set(driver.sessions)
+        before_sessions = rows(self.store, 'SELECT id FROM sessions')
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            try:
+                status, _ = self.dispatch('legal', 'inbox-busy')
+            except APIError as exc:
+                status = exc.status
+            observed = self.observation('legal')
+            busy = tuple(len(observed[key]) for key in ('starts', 'runs', 'launches'))
+            busy += (len(set(driver.sessions) - before_native),)
+            sessions_while_busy = rows(self.store, 'SELECT id FROM sessions')
+            calls_while_busy = sum(call.args[1] == 'start' for call in controller.call_args_list)
+
+            inbox.block(item, 'SYNTHETIC_RELEASE', not_started=True)
+            released, _ = self.dispatch('legal', 'inbox-released')
+            observed = self.observation('legal')
+            after = tuple(len(observed[key]) for key in ('starts', 'runs', 'launches'))
+            self.assertEqual((status, busy, calls_while_busy, released, after),
+                             (409, (0, 0, 0, 0), 0, 201, (1, 1, 1)))
+            self.assertEqual(sessions_while_busy, before_sessions)
+            self.assertEqual(sum(call.args[1] == 'start' for call in controller.call_args_list), 1)
+
+    def test_role_later_admission_failure_also_discards_prepared_session(self):
+        driver = self.backend.connectors['fake']
+        before_native = set(driver.sessions)
+        before_sessions = rows(self.store, 'SELECT id FROM sessions')
+        before_turns = rows(self.store, 'SELECT id FROM session_turns')
+        with patch.object(self.backend.run_stops, 'record_input', side_effect=RuntimeError('synthetic failure')):
+            with self.assertRaisesRegex(RuntimeError, 'synthetic failure'):
+                self.dispatch('legal', 'later-failure')
+        self.assertEqual(rows(self.store, 'SELECT id FROM sessions'), before_sessions)
+        self.assertEqual(rows(self.store, 'SELECT id FROM session_turns'), before_turns)
+        self.assertEqual(rows(self.store, 'SELECT id FROM runs'), [])
+        self.assertEqual(set(driver.sessions) - before_native, set())
+
+    def test_turn_admission_and_graph_start_hold_one_writer_transaction(self):
+        _, bots = self.backend.handle('get_bots', {}, {}, None, {})
+        worker = next(bot for bot in bots['items'] if bot['name'] == 'graph-worker')
+        session = self.fixture.call('post_sessions', {'bot_id': worker['id'], 'workdir': worker['studio']},
+                                    'raced-session')
+        case = self.cases['legal']
+        body = {'task_id': case['task'], 'task_revision': case['body']['task_revision'],
+                'executor': worker['id'], 'bot_version': worker['version'], 'session_id': session['id'],
+                'model': 'fixture-model', 'effort': 'low'}
+        other = ledger(self.root / 'data')
+        self.addCleanup(other.close)
+        entered, finished = threading.Event(), threading.Event()
+        result = []
+
+        def compete():
+            entered.set()
+            try:
+                other.create_turn('competing-turn', session['id'])
+                result.append('created')
+            except StoreError as exc:
+                result.append(exc.code)
+            finally:
+                finished.set()
+
+        original = graph_dispatch._controller
+        thread = threading.Thread(target=compete)
+
+        def controller(root, *args):
+            if args[0] == 'start':
+                thread.start()
+                self.assertTrue(entered.wait(3))
+                self.assertFalse(finished.wait(.2), 'another writer passed during Graph start')
+            return original(root, *args)
+
+        with patch.object(graph_dispatch, '_controller', side_effect=controller), \
+                patch('core.backend.dispatching._activate'):
+            status, _ = self.backend.handle('post_runs', {}, {}, body, {'Idempotency-Key': 'race-start'})
+        self.assertEqual(status, 201)
+        self.assertTrue(finished.wait(5))
+        thread.join(timeout=5)
+        self.assertEqual(result, ['TURN_STOP_UNCONFIRMED'])
 
     def test_bad_project_binding_and_disabled_graph_fail_closed(self):
         connection = self.backend.m3.graph_builtin

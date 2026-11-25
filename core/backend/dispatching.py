@@ -268,6 +268,19 @@ def _old_spec(store, bot, session):
 
 def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None, *,
             choice=None, launch_brief='', prepared_sid=None, role_context=None):
+    prepared = []
+    try:
+        return _commit_impl(backend, who, body, selected, fresh_session, previous_run,
+                            choice=choice, launch_brief=launch_brief, prepared_sid=prepared_sid,
+                            role_context=role_context, prepared=prepared)
+    except Exception:
+        if prepared:
+            _discard_prepared(backend, prepared[0])
+        raise
+
+
+def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
+                 choice, launch_brief, prepared_sid, role_context, prepared):
     _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
@@ -321,17 +334,14 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         prepare_session = True
     if prepare_session:
         sid = prepared_sid or uuid.uuid4().hex
+        prepared.append(sid)
         try:
             session = _new_session(backend, bot, spec, sid=sid)
         except APIError:
-            _discard_prepared(backend, sid)
             if prepared_sid is None:
                 raise
             raise DispatchBlocked('session', 'SESSION_UNAVAILABLE', '服务无法准备执行者会话。',
                                   '请检查执行者的连接器与工作目录设置。') from None
-        except Exception:
-            _discard_prepared(backend, sid)
-            raise
     run_id = f'{time.time_ns():016x}{uuid.uuid4().hex[:16]}'
     data = {'task_id': task['id'], 'executor': selected, 'model': spec['model'], 'effort': spec['effort'],
             'session_id': session['id'], 'bot_version': bot['version'], 'task_revision': task['revision']}
@@ -361,20 +371,18 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
             if not held:
                 resource = store.lease_status(session['id'])['resource_id']
                 store.check_lease_available(resource, 'terminal')
+                # The existing turn triggers cover both input-resource and inbox
+                # admission. Insert under the same transaction before the
+                # independent Graph write; a rejected start rolls it back.
+                store.create_turn(run_id, session['id'])
             attempts = backend.dispatch_ledger.graph_attempts(task['graph_ref'])
             graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts)
         run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
                                principal=who['principal'], workspace=_workspace(backend),
                                workdirs=workdirs, tracked_clis=tracked_clis)
     except StoreError as exc:
-        if prepare_session:
-            _discard_prepared(backend, session['id'])
         if str(exc).startswith(('TASK_RUN_ACTIVE：', 'WORKDIR_BUSY：', 'WORKDIR_UNCONFIRMED：')):
             raise APIError(409, exc.code, str(exc)) from None
-        raise
-    except Exception:
-        if prepare_session:
-            _discard_prepared(backend, session['id'])
         raise
     if graph_receipt is not None:
         backend.dispatch_ledger.link_graph_run(run_id, graph_receipt)
@@ -400,7 +408,8 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                'kind': 'dispatch', 'body_ref': ref}
     actor = (Actor.from_bot(store, who['bot_id'], who['session_id']) if who['bot_id']
              else Actor(who['principal'], 'owner'))
-    store.create_turn(run_id, session['id'])
+    if graph_receipt is None:
+        store.create_turn(run_id, session['id'])
     backend.run_stops.record_input(run_id, run_id, lease)
     receipt = Channel(store).deliver(message, actor=actor, session_id=session['id'], turn_id=run_id)
     snapshot = _artifact_snapshot(backend, session)
