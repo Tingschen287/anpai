@@ -6,6 +6,7 @@ import logging
 import shutil
 import sys
 import threading
+import time
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -28,7 +29,10 @@ from .registry import SCHEMAS
 _PLUGIN_RELEASE_FILES = frozenset({
     'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
 })
-_GRAPH_RELEASE_FILES = ('manifest.json', 'plugin.py')
+_LEGACY_GRAPH = {
+    'manifest.json': '2f208f666d2e03535818f6d3a78cce375b07b6208c898b0a899379500fbe6f20',
+    'plugin.py': 'a9d9f898042ef18f65678ec1a45a83c14125a4c7290a7c38e95f2b7be81484f6',
+}
 _LEGACY_SCHEDULE = '9d05f8cd5ac21f1016fac673811bae688b7c3d454ace1022ba93d7e650e49f31'
 _LOG = logging.getLogger(__name__)
 
@@ -77,12 +81,31 @@ def _stage_schedule(source, destination):
     return True
 
 
-def _is_graph_release(source, destination):
-    for name in _GRAPH_RELEASE_FILES:
+def _atomic_file(path, data):
+    with NamedTemporaryFile(dir=path.parent, delete_on_close=False) as staged:
+        try:
+            staged.write(data)
+            staged.close()
+            Path(staged.name).replace(path)
+        finally:
+            Path(staged.name).unlink(missing_ok=True)
+
+
+def _stage_graph(source, destination):
+    """Recognize the shipped Graph, upgrading only the known previous release."""
+    staged = {}
+    for name, previous in _LEGACY_GRAPH.items():
         installed = destination / name
-        if (installed.is_symlink() or not installed.is_file()
-                or installed.read_bytes() != (source / name).read_bytes()):
+        if installed.is_symlink() or not installed.is_file():
             return False
+        old, new = installed.read_bytes(), (source / name).read_bytes()
+        if old != new:
+            if hashlib.sha256(old).hexdigest() != previous:
+                return False
+            staged[installed] = new
+    # Write the manifest last so an interrupted upgrade can finish on restart.
+    for target in reversed(staged):
+        _atomic_file(target, staged[target])
     return True
 
 
@@ -116,6 +139,8 @@ class M3Runtime:
         self.bindings = ThreadBindings(self)
         self.plans = ScheduleLedger(backend.store)
         self.graph_builtin = None
+        self._graph_task = None
+        self._graph_lock = asyncio.Lock()
         self.schedule_builtin = None
         self.schedule_override = None
         self._schedule_lock = asyncio.Lock()
@@ -166,14 +191,20 @@ class M3Runtime:
                     _copy_plugin_release(source, destination)
                     if source.name == 'schedule' and _stage_schedule(source, destination):
                         schedule_root = destination.resolve()
-                    if source.name == 'graph' and _is_graph_release(source, destination):
+                    if source.name == 'graph' and _stage_graph(source, destination):
                         graph_root = destination.resolve()
         self.host.discover(directory)
         for plugin_id, connection in self.host.connections.items():
             manifest = connection.cwd / 'manifest.json'
             digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
             try:
-                enabled = self.backend.store.get_plugin_access(plugin_id)['enabled']
+                access = self.backend.store.get_plugin_access(plugin_id)
+                enabled = access['enabled']
+                previous = _LEGACY_GRAPH['manifest.json']
+                if (plugin_id == 'graph' and connection.cwd == graph_root
+                        and access['manifest_hash'] == previous):
+                    self.backend.store.upgrade_bundled_plugin(
+                        plugin_id, previous, digest, connection.manifest['permissions'])
             except StoreError as error:
                 if error.code != 'NOT_FOUND':
                     raise
@@ -215,6 +246,8 @@ class M3Runtime:
                for pid, c in self.host.connections.items()):
             self._ensure_loop()
             asyncio.run_coroutine_threadsafe(self.host.activate('startup'), self.loop)
+        if self.graph_builtin is not None and self.authorize('graph').enabled:
+            self.loop.call_soon_threadsafe(self._start_graph_poll)
         if self.is_schedule_builtin() and self.authorize('schedule').enabled:
             self.loop.call_soon_threadsafe(self._start_schedule_poll)
         for event in pending:
@@ -409,10 +442,91 @@ class M3Runtime:
         await asyncio.to_thread(commit)
         return {'accepted': True}
 
+    def _start_graph_poll(self):
+        if self._graph_task is None:
+            self._graph_task = asyncio.create_task(self._graph_poll())
+
+    async def _graph_poll(self):
+        connection = self.graph_builtin
+        while True:
+            try:
+                async with self._graph_lock:
+                    await asyncio.to_thread(self._refresh_graph_bindings)
+                    if self.authorize('graph').enabled:
+                        # The stdio host bounds lifetime requests. Reconnect before
+                        # normal polling would use up the connection budget.
+                        if len(connection.used) >= 3500 and connection.state == 'running':
+                            await self.host.stop('graph')
+                        if connection.state not in ('running', 'initializing', 'stopping'):
+                            await self.host.start('graph')
+                        if connection.state == 'running':
+                            self._graph_health(connection)
+            except (OSError, PluginError, StoreError):
+                if connection.state == 'running':
+                    connection.reason = 'Graph 投影来源不可用'
+            await asyncio.sleep(1)
+
+    def _refresh_graph_bindings(self):
+        # This private handoff exposes only the references owned by the built-in
+        # Graph. It gives the plugin neither a ledger path nor general Task access.
+        store = self.backend.store
+        with atomic(store):
+            access = self.authorize('graph')
+            enabled = access.enabled and 'tasks.project' in access.grants
+            bindings = store.graph_projection.bindings('graph') if enabled else {}
+            path = self.graph_builtin.cwd / 'task-bindings.json'
+            data = json.dumps(bindings, sort_keys=True).encode()
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                _atomic_file(path, data)
+
+    @staticmethod
+    def _graph_health(connection):
+        try:
+            path = connection.cwd / 'scan-status.json'
+            if path.is_symlink() or not path.is_file():
+                raise ValueError
+            status = json.loads(path.read_bytes())
+            if (status.get('pid') != connection.process.pid
+                    or time.monotonic_ns() - status['started_ns'] > 60_000_000_000):
+                raise ValueError
+            unavailable = ('unavailable' in status['projects'].values()
+                           or 'unavailable' in status.get('projections', {}).values())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            unavailable = True
+        connection.reason = 'Graph 投影来源不可用' if unavailable else None
+
     async def project(self, plugin_id, params, authorization):
-        # Store exposes only get_task_projection; no public writer can bind/record
-        # a projection while preserving its ownership and revision constraints.
-        raise StoreError('NOT_IMPLEMENTED')
+        connection = self.host.connections.get(plugin_id)
+
+        def check_access():
+            live = self.authorize(plugin_id)
+            if (connection is None or connection is not self.graph_builtin
+                    or connection is not self.host.connections.get(plugin_id)
+                    or connection.load_error or connection.state != 'running'
+                    or not live.enabled or 'tasks.project' not in live.grants):
+                raise StoreError('FORBIDDEN')
+
+        if not authorization.enabled or 'tasks.project' not in authorization.grants:
+            raise StoreError('FORBIDDEN')
+
+        def commit():
+            store = self.backend.store
+            graph = store.graph_projection
+            with atomic(store):
+                check_access()
+                graph.observe(plugin_id, params)
+            task_id = params['task_id']
+            with atomic(store):
+                check_access()
+                applied, updated = graph.apply(task_id, params['source_revision'])
+                rerouted = (self.bindings.reconcile(task_id=task_id)
+                            if updated and updated['state'] in ('done', 'dropped') else [])
+            for event_id in rerouted:
+                self.schedule(event_id)
+            return {'projection': 'applied' if applied else 'pending',
+                    'reason': None if applied else 'REVIEW_REQUIRED'}
+
+        return await asyncio.to_thread(commit)
 
     def schedule(self, event_id):
         if self.started and not self.backend.closing.is_set():
@@ -493,7 +607,17 @@ class M3Runtime:
                 if self.is_schedule_builtin() and self.authorize('schedule').enabled:
                     self._start_schedule_poll()
 
-        operation = sync_schedule if plugin_id == 'schedule' else sync
+        async def sync_graph():
+            async with self._graph_lock:
+                await asyncio.to_thread(self._refresh_graph_bindings)
+                await sync()
+                if self.authorize('graph').enabled:
+                    self._start_graph_poll()
+
+        if plugin_id == 'graph' and self.graph_builtin is not None:
+            operation = sync_graph
+        else:
+            operation = sync_schedule if plugin_id == 'schedule' else sync
         asyncio.run_coroutine_threadsafe(operation(), self.loop).result(timeout=35)
 
     def close(self):
