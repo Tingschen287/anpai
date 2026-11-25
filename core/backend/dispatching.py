@@ -15,7 +15,7 @@ from core.dispatch.engine import CandidateQuotaError, validate_executor
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
-from . import briefs, dispatch_rules
+from . import briefs, dispatch_rules, graph_dispatch
 from .events import atomic, rows
 from .registry import validate
 from .redact import redact
@@ -284,6 +284,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         if not choice.candidates:
             raise APIError(409, 'CONFLICT')
         selected = choice.candidates[0]
+    prepare_session = False
     if not fresh_session and selected == body['executor']:
         session = store.get_session(body['session_id'])
         current = store.get_bot(selected)
@@ -310,12 +311,17 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                 and spec['effort'] != specs[0]['effort']):
             resource = store.lease_status(session['id'])['resource_id']
             store.check_lease_available(resource, 'terminal')
-            session = _new_session(backend, bot, spec)
+            prepare_session = True
     else:
         bot = store.get_bot(selected)
         spec = dict(bot['definition']['executors'][0])
         if choice and choice.effort:
             spec['effort'] = next(k for k, v in EFFORTS.items() if v == choice.effort['effort'])
+        require_executor(backend, spec)
+        prepare_session = True
+    graph_receipt = (graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'])
+                     if task.get('graph_ref') is not None else None)
+    if prepare_session:
         try:
             session = _new_session(backend, bot, spec, sid=prepared_sid)
         except APIError:
@@ -350,6 +356,8 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         if str(exc).startswith(('TASK_RUN_ACTIVE：', 'WORKDIR_BUSY：', 'WORKDIR_UNCONFIRMED：')):
             raise APIError(409, exc.code, str(exc)) from None
         raise
+    if graph_receipt is not None:
+        backend.dispatch_ledger.link_graph_run(run_id, graph_receipt)
     if role_context is not None:
         role, revision = role_context
         backend.dispatch_ledger.link_role(run_id, role, revision, choice.owner_rules)
@@ -495,6 +503,9 @@ def _fallback(backend, old):
         if original.get('reasoning'):
             return
         task = backend.store.get_task(old['task_id'])
+        if task.get('graph_ref') is not None:
+            # A new executor needs an explicit Graph attempt; never start it implicitly.
+            return
         attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
         context = old.get('dispatch_context')
         if not context:

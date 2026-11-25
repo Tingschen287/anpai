@@ -1,0 +1,105 @@
+"""Start a configured Graph node through the repository's controller."""
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+
+from core.api import APIError
+from core.store import StoreError
+
+from . import briefs
+
+CONTROLLER = Path(__file__).resolve().parents[2] / 'project-control' / 'projectctl.py'
+PROJECT = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
+NODE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,95}')
+MAX_CONFIG = 64 * 1024
+
+
+def _project_root(backend, ref):
+    if (not isinstance(ref, dict) or set(ref) != {'project', 'node'}
+            or not isinstance(ref['project'], str) or not PROJECT.fullmatch(ref['project'])
+            or not isinstance(ref['node'], str) or not NODE.fullmatch(ref['node'])):
+        raise ValueError('invalid Graph reference')
+    runtime = backend.m3
+    connection = runtime.graph_builtin
+    if connection is None or runtime.host.connections.get('graph') is not connection:
+        raise ValueError('built-in Graph unavailable')
+    access = backend.store.get_plugin_access('graph')
+    if not access['enabled']:
+        raise ValueError('Graph disabled')
+    config = connection.cwd / 'projects.json'
+    fd = os.open(config, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError('invalid Graph configuration')
+        raw = stream.read(MAX_CONFIG + 1)
+    if len(raw) > MAX_CONFIG:
+        raise ValueError('oversized Graph configuration')
+    projects = json.loads(raw)
+    if not isinstance(projects, dict):
+        raise ValueError('invalid Graph configuration')
+    workspace = briefs.workspace(backend)
+    roots = {}
+    for project, relative in projects.items():
+        if (not isinstance(project, str) or not PROJECT.fullmatch(project)
+                or not isinstance(relative, str) or not relative):
+            raise ValueError('invalid Graph binding')
+        path = Path(relative)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError('invalid Graph path')
+        root = workspace / path
+        if root.resolve() != root or not root.is_dir():
+            raise ValueError('invalid Graph project root')
+        roots[project] = root
+    if len(roots) != len(set(roots.values())) or ref['project'] not in roots:
+        raise ValueError('missing or ambiguous Graph project')
+    root = roots[ref['project']]
+    graph = root / 'work-graph.yaml'
+    lock = root / '4.eval/control/.projectctl.lock'
+    if (graph.is_symlink() or not graph.is_file() or lock.resolve() != lock
+            or (lock.exists() and not lock.is_file())):
+        raise ValueError('unsafe Graph controller path')
+    return root
+
+
+def _controller(root, *args):
+    python = [sys.executable, '-I', '-B']
+    vendor = CONTROLLER.parent / 'vendor'
+    if vendor.is_dir():
+        python.extend(('-S', '-c',
+                       "import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); "
+                       "runpy.run_path(sys.argv.pop(1), run_name='__main__')", str(vendor)))
+    process = subprocess.run(
+        [*python, str(CONTROLLER), '--project', str(root), '--format', 'json', *args],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=30, check=False,
+    )
+    if process.returncode:
+        raise ValueError('Graph controller refused request')
+    result = json.loads(process.stdout)
+    if not isinstance(result, dict) or result.get('ok') is not True or not isinstance(result.get('result'), dict):
+        raise ValueError('invalid Graph controller response')
+    return result['result']
+
+
+def start(backend, ref, actor, model):
+    """Return the real start receipt, or fail closed without creating a Run."""
+    try:
+        root = _project_root(backend, ref)
+        project = _controller(root, 'read-project')
+        if project['project_root'] != str(root) or project['project']['id'] != ref['project']:
+            raise ValueError('Graph project identity mismatch')
+        result = _controller(root, 'start', ref['node'], '--actor', actor, '--model', model)
+        if (result.get('node_id') != ref['node'] or result.get('state') != 'running'
+                or type(result.get('attempt')) is not int or result['attempt'] < 1
+                or not isinstance(result.get('event_id'), str) or not result['event_id']
+                or result.get('created') is not True):
+            raise ValueError('invalid Graph start receipt')
+        return {'project': ref['project'], 'node': ref['node'],
+                'attempt': result['attempt'], 'event_id': result['event_id']}
+    except (OSError, ValueError, TypeError, KeyError, StoreError, subprocess.SubprocessError):
+        # Controller diagnostics may contain private paths or other user data.
+        raise APIError(409, 'CONFLICT', 'Graph 控制器未确认节点开工。') from None

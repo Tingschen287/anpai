@@ -81,3 +81,19 @@ class DispatchLedger:
         with self.store._lock:
             row = self.db.execute('SELECT role FROM dispatch_roles WHERE run_id=?', (run_id,)).fetchone()
             return row[0] if row else None
+
+    def link_graph_run(self, run_id, receipt):
+        # Internal receipts use the existing durable idempotency ledger, as do
+        # clock references. Keep the Graph association for the life of the Run.
+        record = {'run_id': run_id, **receipt}
+        self.store.get_run(run_id)
+        self.store.execute_idempotent('@anpai-graph-dispatch', 'INTERNAL', '/graph/dispatch/run',
+                                      run_id, record, lambda: (201, record),
+                                      expires_at='9999-12-31T23:59:59Z')
+
+    def graph_run(self, run_id):
+        with self.store._lock:
+            row = self.db.execute("SELECT response FROM idempotency WHERE principal='@anpai-graph-dispatch' "
+                                  "AND method='INTERNAL' AND path='/graph/dispatch/run' AND key=?",
+                                  (run_id,)).fetchone()
+            return json.loads(row[0]) if row else None

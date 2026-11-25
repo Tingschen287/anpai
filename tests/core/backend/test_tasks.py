@@ -167,20 +167,14 @@ class TaskTests(TaskFixture):
         self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [settled_original, settled_newer])
         self.assertGreater(running_task['revision'], task['revision'])
 
-    def test_graph_owned_task_first_dispatch_preserves_graph_state(self):
+    def test_graph_owned_task_requires_a_configured_controller(self):
         owner, worker = self.bot('owner'), self.bot('worker')
         session, _ = self.session(worker)
         task = self.call('post_tasks', {'title': 'graph', 'owner_bot': owner['id'], 'change': True,
                                         'graph_ref': {'project': 'p', 'node': 'n'}})[1]
-        barrier = threading.Barrier(2)
-        def submit(_):
-            barrier.wait()
-            return self.make_run(task, session, key='graph-first')
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            runs = list(pool.map(submit, range(2)))
-        self.assertEqual(runs[0], runs[1])
-        self.assertEqual(runs[0]['status'], 'running')
-        self.assertEqual(len(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items']), 1)
+        self.assertEqual(self.error('CONFLICT', 'post_runs', self.run_input(task, session),
+                                    key='graph-first'), 409)
+        self.assertEqual(self.call('get_v1_tasks_id_runs', id=task['id'])[1]['items'], [])
         self.assertEqual(self.call('get_tasks_id', id=task['id'])[1], task)
 
     def test_retry_concurrency_and_restart_do_not_duplicate(self):
