@@ -245,7 +245,7 @@ class ProcessLifecycle:
                 issue = issue or observed
         return issue or ('background_cleanup_unconfirmed' if alive else None)
 
-    def _advance_lifecycle(self, turn, selector, cleaned, cleanup_time, next_sample, detached):
+    def _advance_lifecycle(self, turn, selector, drain_deadline, next_sample, detached):
         proc = turn.process
         with self.gate.lock:
             now = time.monotonic()
@@ -255,17 +255,27 @@ class ProcessLifecycle:
                 if not self._sample_descendants(turn) and proc.poll() is None:
                     turn.observation_error = 'background_snapshot_unavailable'
                 next_sample = time.monotonic() + 1
-        if returncode is not None and cancelled and not cleaned:
+        if returncode is not None and cancelled and drain_deadline is None:
             turn.cleanup_error = self._cleanup_descendants(turn)
-            return False, True, time.monotonic() - now, next_sample
+            # A delayed reader can observe an already-exited CLI with unread receipts.
+            # Give the pipes a bounded drain period after confirming the exit.
+            return False, time.monotonic() + self.cancel_timeout, next_sample
         if returncode is not None and not cancelled and not selector.select(0):
             detached.update(stream for stream in (proc.stdout, proc.stderr) if stream in selector.get_map())
             for stream in detached:
                 selector.unregister(stream)
             if detached:
                 Thread(target=self._discard_inherited_pipes, args=(tuple(detached),), daemon=True).start()
-            return True, cleaned, cleanup_time, next_sample
-        return False, cleaned, cleanup_time, next_sample
+            return True, drain_deadline, next_sample
+        return False, drain_deadline, next_sample
+
+    def _cancel_failure(self, turn, now, drain_deadline):
+        if drain_deadline is not None:
+            return 'stream_not_drained' if now > drain_deadline else None
+        if (turn.cancel_at is not None and now - turn.cancel_at > self.cancel_timeout
+                and self._poll(turn) is None):
+            return 'interrupt_timeout'
+        return None
 
     def _read_output(self, turn, selector, stream, pending, map_record):
         chunk = os.read(stream.fileno(), 65536)

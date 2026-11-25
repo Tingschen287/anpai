@@ -69,6 +69,7 @@ case "$1:$2" in
         touch "$4/.git"
         ;;
     worktree:remove)
+        if [ "${FAKE_REMOVE_FAIL:-0}" = 1 ]; then exit 1; fi
         case "$4" in
             /private/tmp/anpai-local-ci.*/tree|/tmp/anpai-local-ci.*/tree) rm -rf -- "$4" ;;
             *) exit 97 ;;
@@ -160,6 +161,28 @@ printf '%s\\n' '{"context":"local/smoke","state":"success"}'
         self.assertIn("git ", calls)
         self.assertIn("state=success", calls)
         self.assertIn("context=local/smoke", calls)
+
+    def test_fixture_preflight_ignores_pythonhome(self):
+        self.env["PYTHONHOME"] = str(self.root / "missing-python-home")
+        result = self.run_entry(SHA, str(self.fixture))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.capture.read_text(encoding="utf-8"), str(self.fixture))
+
+    def test_worktree_removal_failure_fails_the_run_and_keeps_the_log(self):
+        self.env["FAKE_REMOVE_FAIL"] = "1"
+        result = self.run_entry(SHA, str(self.fixture))
+        calls = self.calls.read_text(encoding="utf-8")
+        remove = next(line for line in calls.splitlines() if "worktree remove --force " in line)
+        tree = Path(remove.rsplit(" ", 1)[1])
+        self.assertRegex(tree.parent.name, r"^anpai-local-ci\.[A-Za-z0-9]+$")
+        self.assertIn(tree.parent.parent, (Path("/private/tmp"), Path("/tmp")))
+        self.addCleanup(shutil.rmtree, tree.parent)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"worktree cleanup failed: {tree}", result.stderr)
+        self.assertTrue((tree / ".git").exists())
+        self.assertIn("state=failure", calls)
+        log = self.home / "ai/tmp/local-ci" / f"{SHA}.log"
+        self.assertIn("smoke: ok", log.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
