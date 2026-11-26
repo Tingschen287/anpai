@@ -39,6 +39,11 @@ running/submitted -> fail
 
 一般参数见 `python3 .../projectctl.py <command> --help`；兼容用的隐藏参数见下文。
 
+`start` 可带 `--expected-status` 和 `--expected-attempt`。控制器在同一项目锁内核对
+当前状态和最新 start 的 attempt（从未 start 时为 0），不匹配就拒绝，不写事件。
+集成调用应同时提供这两个完整参数；旧参数缩写仍可使用，新增参数不接受缩写。
+不带预期参数的调用保持原有行为，隐藏参数不改变旧版帮助和 usage。
+
 `submit` 可带 `--expected-attempt` 和 `--expected-start-event-id`，在项目锁内核对
 当前节点、执行者、attempt 和 start 事件；不匹配时不运行检查、不写事件。验证结束后
 仍会再次核对 start。安排服务交回时必须同时传入 Run 持久化的两个值，不能从交回正文

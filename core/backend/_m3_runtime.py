@@ -37,6 +37,10 @@ _PREVIOUS_GRAPH = {
     'manifest.json': '1ad4426a7e7315efa8e88036127e7b9f152869003fe143d7bd2bfc5a9a1f0449',
     'plugin.py': 'daf565ad8994c8768ca7fa6f9c862d279fca1d010fd76234a654249aa65eff20',
 }
+_CURRENT_GRAPH = {
+    'manifest.json': 'e69cb0102e5ec1e9ce62fa1673cdca477f9280ef0e19b55b988cd0f88e1746d7',
+    'plugin.py': 'cfef898f310046a7f57187de2da3fcd4771c4b2de32bb03a327cbeaf64fe8ffe',
+}
 _LEGACY_SCHEDULE = '9d05f8cd5ac21f1016fac673811bae688b7c3d454ace1022ba93d7e650e49f31'
 _LOG = logging.getLogger(__name__)
 
@@ -104,7 +108,7 @@ def _stage_graph(source, destination):
             return False
         old, new = installed.read_bytes(), (source / name).read_bytes()
         if old != new:
-            if hashlib.sha256(old).hexdigest() not in (previous, _PREVIOUS_GRAPH[name]):
+            if hashlib.sha256(old).hexdigest() not in (previous, _PREVIOUS_GRAPH[name], _CURRENT_GRAPH[name]):
                 return False
             staged[installed] = new
     # Write the manifest last so an interrupted upgrade can finish on restart.
@@ -205,8 +209,9 @@ class M3Runtime:
                 access = self.backend.store.get_plugin_access(plugin_id)
                 enabled = access['enabled']
                 previous = access['manifest_hash']
-                if (plugin_id == 'graph' and connection.cwd == graph_root
-                        and previous in (_LEGACY_GRAPH['manifest.json'], _PREVIOUS_GRAPH['manifest.json'])):
+                if (plugin_id == 'graph' and connection.cwd == graph_root and previous != digest
+                        and previous in (_LEGACY_GRAPH['manifest.json'], _PREVIOUS_GRAPH['manifest.json'],
+                                         _CURRENT_GRAPH['manifest.json'])):
                     self.backend.store.upgrade_bundled_plugin(
                         plugin_id, previous, digest, connection.manifest['permissions'])
             except StoreError as error:

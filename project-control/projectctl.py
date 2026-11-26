@@ -2874,6 +2874,13 @@ def command_start(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         if transition_errors:
             raise ProjectCtlError("event history is invalid")
         state = states[node["id"]]
+        expected_status = getattr(args, "expected_status", None)
+        expected_attempt = getattr(args, "expected_attempt", None)
+        last_start = latest_start(events, node["id"])
+        if expected_status is not None and state != expected_status:
+            raise ProjectCtlError("expected status does not match current node")
+        if expected_attempt is not None and (last_start["attempt"] if last_start else 0) != expected_attempt:
+            raise ProjectCtlError("expected attempt does not match current start")
         if state not in {"ready", "rework"}:
             raise ProjectCtlError(f"node {node['id']} is {state}, not ready or rework")
         running_count = sum(1 for value in states.values() if value == "running")
@@ -4965,8 +4972,14 @@ def invoked_command(argv: list[str], *, service_read: bool = False) -> str | Non
     return None
 
 
+class ProjectArgumentParser(argparse.ArgumentParser):
+    def _get_option_tuples(self, option_string: str) -> list:
+        return [item for item in super()._get_option_tuples(option_string)
+                if item[1] not in getattr(self, "exact_only_options", ())]
+
+
 def build_parser(argv: list[str] | None = None, *, service_read: bool = False) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = ProjectArgumentParser(
         description="Validate and operate a local Graph Engineering project."
     )
     parser.add_argument(
@@ -5058,6 +5071,10 @@ def build_parser(argv: list[str] | None = None, *, service_read: bool = False) -
     start_parser.add_argument("--route-class", choices=ROUTE_CLASSES)
     start_parser.add_argument("--model")
     start_parser.add_argument("--reason", default="")
+    # The new integration flags cannot introduce ambiguity for old abbreviations.
+    start_parser.exact_only_options = {"--expected-status", "--expected-attempt"}
+    start_parser.add_argument("--expected-status", choices=NODE_STATES, help=argparse.SUPPRESS)
+    start_parser.add_argument("--expected-attempt", type=nonnegative_int, help=argparse.SUPPRESS)
     start_parser.set_defaults(handler=command_start)
 
     submit_parser = subparsers.add_parser(

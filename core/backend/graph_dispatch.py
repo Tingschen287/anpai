@@ -89,12 +89,15 @@ def _controller(root, *args, timeout=CONTROLLER_CALL_TIMEOUT_SECONDS):
     if process.returncode:
         raise ValueError('Graph controller refused request')
     result = json.loads(process.stdout)
-    if not isinstance(result, dict) or result.get('ok') is not True or not isinstance(result.get('result'), dict):
+    expected_type = list if args and args[0] == 'next' else dict
+    if (not isinstance(result, dict) or result.get('ok') is not True
+            or not isinstance(result.get('result'), expected_type)):
         raise ValueError('invalid Graph controller response')
     return result['result']
 
 
-def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None):
+def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None,
+          expected_status=None, expected_attempt=None):
     """Return the real start receipt, or fail closed without creating a Run."""
     try:
         if deadline is None:
@@ -123,7 +126,12 @@ def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None):
                     raise ValueError('Graph attempt receipt mismatch')
             if node['id'] != ref['node'] or node['status'] != 'rework':
                 raise ValueError('Graph attempt already dispatched')
-        result = call('start', ref['node'], '--actor', actor, '--model', model)
+        guards = ()
+        if expected_status is not None or expected_attempt is not None:
+            if expected_status != 'rework' or type(expected_attempt) is not int or expected_attempt < 1:
+                raise ValueError('invalid expected Graph state')
+            guards = ('--expected-status', expected_status, '--expected-attempt', str(expected_attempt))
+        result = call('start', ref['node'], '--actor', actor, '--model', model, *guards)
         if (result.get('node_id') != ref['node'] or result.get('state') != 'running'
                 or type(result.get('attempt')) is not int or result['attempt'] < 1
                 or not isinstance(result.get('event_id'), str) or not result['event_id']

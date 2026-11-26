@@ -1,5 +1,10 @@
 """M3 HTTP operations; persistence and policy live in their respective components."""
 import copy
+import asyncio
+import hashlib
+import json
+import time
+import uuid
 
 from core.api import APIError
 from core.gate import gate_for
@@ -7,11 +12,11 @@ from core.plugin_host.schema import valid
 from core.store import schedule_rules
 
 from .decisions import create_decision
-from .events import rows
+from .events import atomic, rows
 from .redact import action_history as safe_action_history
 from .registry import API, caller, if_match, page_args, validate
-from .sessions import content_ref
-from .tasks import header
+from .sessions import LEASE_SECONDS, content_ref, now
+from .tasks import header, identity
 
 
 _PLAN_INPUT = API['paths']['/v1/plugins/schedule/plans']['post']['requestBody']['content']['application/json']['schema']
@@ -271,6 +276,11 @@ def action(backend, params, query, body, headers):
     path = (params['id'], params['action']) if 'id' in params else None
     gate = getattr(backend, 'action_gate', None) or gate_for(backend.store)
 
+    if body['target'] == {'kind': 'plugin', 'plugin_id': 'graph'} and body['action'] == 'rerun_node':
+        if path != ('graph', 'rerun_node'):
+            raise APIError(400, 'INVALID_REQUEST')
+        return graph_rerun(backend, body, headers, gate)
+
     def record():
         try:
             effect = _descriptor(backend, body, path)
@@ -291,6 +301,149 @@ def action(backend, params, query, body, headers):
     op = 'post_plugins_id_actions_action' if path is not None else 'post_actions'
     status, result, _ = backend.once(op, params, headers, body, record)
     return status, safe_action_history(result, backend.redaction_values())
+
+
+def graph_rerun(backend, body, headers, gate):
+    """Record one stdio call, then recheck everything in the dispatch transaction."""
+    from . import dispatching, graph_dispatch
+    who = identity(backend, headers, write=True)
+    if (backend.local_principal != 'local'
+            or who != {'principal': 'local', 'bot_id': None, 'session_id': None, 'role': 'window'}):
+        raise APIError(403, 'FORBIDDEN')
+    if not isinstance(header(headers, 'Idempotency-Key'), str) or not header(headers, 'Idempotency-Key'):
+        raise APIError(400, 'INVALID_REQUEST')
+    args = body['arguments']
+    path = ('graph', 'rerun_node')
+    request = gate.filter_request(body)
+    if request != body or not valid(gate.catalog.get(('plugin', *path), {}).get('parameters', {}), args):
+        raise APIError(400, 'INVALID_REQUEST')
+    if (not isinstance(args.get('project'), str) or not graph_dispatch.PROJECT.fullmatch(args['project'])
+            or not isinstance(args.get('node'), str) or not graph_dispatch.NODE.fullmatch(args['node'])
+            or args.get('expected_status') != 'rework' or type(args.get('expected_attempt')) is not int
+            or not 1 <= args['expected_attempt'] <= 2**63 - 1):
+        raise APIError(400, 'INVALID_REQUEST')
+    ref = {'project': args['project'], 'node': args['node']}
+    runtime, store = _m3(backend), backend.store
+
+    def authorization():
+        effect = _descriptor(backend, request, path)
+        access = runtime.authorize('graph')
+        connection = runtime.graph_builtin
+        verdict = gate.evaluate(request, path=path, declared_effect=effect)
+        if (connection is None or runtime.host.connections.get('graph') is not connection
+                or connection.state != 'running' or not access.enabled or 'actions.invoke' not in access.grants
+                or verdict['effect'] != 'local' or verdict['outcome'] != 'allow'):
+            raise APIError(403, 'FORBIDDEN')
+        return graph_dispatch._project_root(backend, ref)
+
+    def binding():
+        matches = rows(store, "SELECT id FROM tasks WHERE json_extract(graph_ref,'$.project')=? "
+                       "AND json_extract(graph_ref,'$.node')=?", ref['project'], ref['node'])
+        if len(matches) != 1:
+            raise APIError(409, 'CONFLICT')
+        task = store.get_task(matches[0]['id'])
+        store.require_task_supervisor(task, who['principal'])
+        if task['state'] in ('done', 'dropped'):
+            raise APIError(409, 'CONFLICT')
+        return task
+
+    def state(root):
+        node = graph_dispatch._controller(root, 'read-node', ref['node'])['node']
+        attempts = node['attempts']
+        if (node['id'] != ref['node'] or node['status'] != args['expected_status'] or not attempts
+                or attempts[-1]['attempt'] != args['expected_attempt']):
+            raise APIError(409, 'CONFLICT')
+
+    with gate.local_action_lock:
+        action_id = pending = None
+        claimed = committed = False
+        try:
+            authorization()  # Replays still require current authorization.
+            def prepare():
+                root = authorization()
+                binding()
+                state(root)
+                saved = gate.record_action(store, who['principal'], request, path=path, declared_effect='local')
+                return 201, _action_view(backend, saved)
+            status, recorded, fresh = backend.once('post_plugins_id_actions_action',
+                                                    {'id': 'graph', 'action': 'rerun_node'}, headers, body, prepare)
+            action_id = recorded['id']
+            if not fresh:
+                # A different service process may still own this recorded invocation.
+                deadline = time.monotonic() + 35
+                while True:
+                    saved = store.get_action_invocation(action_id)
+                    if saved['status'] == 'succeeded':
+                        return status, safe_action_history(_action_view(backend, saved), backend.redaction_values())
+                    if saved['status'] not in ('queued', 'running') or time.monotonic() >= deadline:
+                        raise APIError(409, 'CONFLICT')
+                    time.sleep(.02)
+            store.start_local_action(action_id)
+            claimed = True
+            packet = {'invocation_id': action_id, 'action': 'rerun_node', 'arguments': args}
+            gate.arm_local(packet)
+            try:
+                future = asyncio.run_coroutine_threadsafe(runtime.host.request('graph', 'action.invoke', packet),
+                                                          runtime.loop)
+                response = future.result(timeout=35)
+                digest = hashlib.sha256(json.dumps(packet, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                if response != {'output_ref': {'path': 'action-receipts/' + action_id + '.json', 'sha256': digest}}:
+                    raise ValueError('invalid Graph invocation receipt')
+            finally:
+                gate.disarm_local(packet)
+
+            with atomic(store):
+                root = authorization()
+                task = binding()
+                state(root)
+                selected, choice, revision, brief = dispatching._choose_role(backend, task, who, {'role': 'code'})
+                pending = dispatching._commit(backend, who,
+                    {'task_id': task['id'], 'task_revision': task['revision'], 'role': 'code'},
+                    selected=selected, fresh_session=True, choice=choice, launch_brief=brief,
+                    role_context=('code', revision), expected_graph={
+                        'expected_status': args['expected_status'], 'expected_attempt': args['expected_attempt']})
+                run = pending['run']
+                # Keep the original input fence alive for all three controller reads.
+                resource = store.lease_status(run['session_id'])['resource_id']
+                store.renew_lease(resource, *pending['lease'],
+                                  now(LEASE_SECONDS + graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS))
+                receipt = backend.dispatch_ledger.graph_run(run['id'])
+                node = graph_dispatch._controller(root, 'read-node', ref['node'])['node']
+                next_nodes = graph_dispatch._controller(root, 'next')
+                events = graph_dispatch._controller(root, 'read-events', '--limit', '500')['events']
+                starts = [event for event in events if event['event_type'] == 'node_started'
+                          and event['node_id'] == ref['node'] and event['attempt'] == receipt['attempt']]
+                if (run['task_id'] != task['id'] or receipt['project'] != ref['project']
+                        or receipt['node'] != ref['node'] or receipt['attempt'] != args['expected_attempt'] + 1
+                        or node['status'] != 'running' or node['attempts'][-1]['attempt'] != receipt['attempt']
+                        or any(item['id'] == ref['node'] for item in next_nodes) or len(starts) != 1
+                        or starts[0]['event_id'] != receipt['event_id']
+                        or starts[0]['actor']['id'] != run['executor']):
+                    raise APIError(409, 'CONFLICT')
+                # Refuse an expired fence and give the CLI its ordinary lease at handoff.
+                store.renew_lease(resource, *pending['lease'], now(LEASE_SECONDS))
+            committed = True
+            dispatching._activate(backend, pending)
+            # A synchronous handoff refusal (including an expired lease) is not success.
+            # Once the handoff is accepted, later execution is reported by the Run.
+            with atomic(store):
+                turn_state = store.get_turn(run['id'])['state']
+                action_state = ('unknown' if turn_state == 'unknown' else
+                                'failed' if turn_state in ('failed', 'interrupted') else 'succeeded')
+                saved = store.record_gate_check(action_id, 'allow', shadow=False, status=action_state)
+            if action_state != 'succeeded':
+                raise APIError(409, 'CONFLICT', 'Graph 重跑未获确认。')
+            return status, safe_action_history(_action_view(backend, saved), backend.redaction_values())
+        except Exception as exc:
+            if not committed and pending:
+                dispatching.live(backend).pop(pending['turn'].id, None)
+                dispatching._discard_prepared(backend, pending['run']['session_id'])
+            if claimed and store.get_action_invocation(action_id)['status'] == 'running':
+                store.record_gate_check(action_id, 'allow', shadow=False,
+                                        status='unknown' if committed else 'failed')
+            if isinstance(exc, APIError):
+                raise
+            raise APIError(409, 'CONFLICT', 'Graph 重跑未获确认。') from None
 
 
 def action_read(backend, params, query, body, headers):

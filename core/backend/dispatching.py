@@ -267,12 +267,12 @@ def _old_spec(store, bot, session):
 
 
 def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None, *,
-            choice=None, launch_brief='', prepared_sid=None, role_context=None):
+            choice=None, launch_brief='', prepared_sid=None, role_context=None, expected_graph=None):
     prepared = []
     try:
         return _commit_impl(backend, who, body, selected, fresh_session, previous_run,
                             choice=choice, launch_brief=launch_brief, prepared_sid=prepared_sid,
-                            role_context=role_context, prepared=prepared)
+                            role_context=role_context, prepared=prepared, expected_graph=expected_graph)
     except Exception:
         if prepared:
             _discard_prepared(backend, prepared[0])
@@ -280,7 +280,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
 
 
 def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
-                 choice, launch_brief, prepared_sid, role_context, prepared):
+                 choice, launch_brief, prepared_sid, role_context, prepared, expected_graph):
     _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
@@ -375,8 +375,9 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
             lease = _lease(backend, session, who['principal'], graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS)
             store.create_turn(run_id, session['id'])
             attempts = backend.dispatch_ledger.graph_attempts(task['graph_ref'])
+            guards = expected_graph or {}
             graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts,
-                                                 deadline=deadline)
+                                                 deadline=deadline, **guards)
             # Restore the normal handoff lease without replacing its id or fence.
             from .sessions import LEASE_SECONDS
             lease.update(store.renew_lease(lease['resource_id'], lease['lease_id'], lease['generation'],

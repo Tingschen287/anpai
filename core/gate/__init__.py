@@ -13,10 +13,16 @@ _LOCK = threading.RLock()
 _GATES = weakref.WeakKeyDictionary()
 
 # The M1 signed-decision fixture already exposes this one core shadow action.
-# It has no executor. All other actions require an explicit trusted registration.
+# It has no executor. The default catalog also registers Graph's local rerun.
 _NOTIFY = {('core', None, 'notify'): {'effect': 'external', 'outcome': 'allow',
     'parameters': {'type': 'object', 'properties': {'text': {'type': 'string'}},
                    'required': ['text'], 'additionalProperties': False}}}
+GRAPH_RERUN = ('plugin', 'graph', 'rerun_node')
+GRAPH_RERUN_PARAMETERS = {'type': 'object', 'properties': {
+    'project': {'type': 'string'}, 'node': {'type': 'string'},
+    'expected_status': {'type': 'string', 'enum': ['rework']},
+    'expected_attempt': {'type': 'integer'}},
+    'required': ['project', 'node', 'expected_status', 'expected_attempt'], 'additionalProperties': False}
 
 
 def _key(target, action):
@@ -35,6 +41,11 @@ class ActionGate:
     def __init__(self, catalog=None, *, secrets=(), issued_secrets=tuple, probe=None):
         self._lock = threading.RLock()
         self.catalog = copy.deepcopy(_NOTIFY if catalog is None else catalog)
+        if catalog is None:
+            self.catalog[GRAPH_RERUN] = {'effect': 'local', 'outcome': 'allow',
+                                         'parameters': copy.deepcopy(GRAPH_RERUN_PARAMETERS)}
+        self._local_permits = {}
+        self.local_action_lock = threading.RLock()
         self.secrets = tuple(s for s in secrets if isinstance(s, str) and s)
         self._issued_secrets = issued_secrets
         self.probe = probe
@@ -69,12 +80,27 @@ class ActionGate:
                     or not valid(item['parameters'], request['arguments'])):
                 return denied
             outcome, effect = item['outcome'], item['effect']
-        return {'effect': effect, 'outcome': outcome, 'status': _STATUS[outcome],
-                'shadow': True, 'executed': False}
+        local = key == GRAPH_RERUN and effect == 'local' and outcome == 'allow'
+        return {'effect': effect, 'outcome': outcome, 'status': 'queued' if local else _STATUS[outcome],
+                'shadow': not local, 'executed': False}
 
     def plugin_gate(self, plugin_id, descriptor, params):
-        """PluginHost callback: M3 never invokes even a purportedly local plugin action."""
-        return False
+        """Consume an in-process permit for exactly one recorded Graph invocation."""
+        with self._lock:
+            permitted = self._local_permits.pop(id(params), None) is params
+        request = {'target': {'kind': 'plugin', 'plugin_id': plugin_id},
+                   'action': params.get('action'), 'arguments': params.get('arguments')}
+        verdict = self.evaluate(request, path=(plugin_id, descriptor.get('id')),
+                                declared_effect=descriptor.get('effect'))
+        return permitted and verdict['effect'] == 'local' and verdict['outcome'] == 'allow'
+
+    def arm_local(self, params):
+        with self._lock:
+            self._local_permits[id(params)] = params
+
+    def disarm_local(self, params):
+        with self._lock:
+            self._local_permits.pop(id(params), None)
 
     def _filter(self, value):
         from core.backend.redact import redact
@@ -110,7 +136,7 @@ class ActionGate:
             raise ValueError('unexpected decision')
         return store.create_action_invocation(uuid.uuid4().hex, principal, request['target'],
             request['action'], request['arguments'], effect=verdict['effect'],
-            outcome=verdict['outcome'], status=verdict['status'], shadow=True, decision_id=decision_id)
+            outcome=verdict['outcome'], status=verdict['status'], shadow=verdict['shadow'], decision_id=decision_id)
 
     def save_draft(self, store, event_id, principal, request, text, save_content, *,
                    draft_key='default', decision_id=None, create_decision=None, path=None, declared_effect=None):
