@@ -6,6 +6,7 @@ import re
 import stat
 import subprocess
 import sys
+import time
 
 from core.api import APIError
 from core.store import StoreError
@@ -16,6 +17,14 @@ CONTROLLER = Path(__file__).resolve().parents[2] / 'project-control' / 'projectc
 PROJECT = re.compile(r'[a-z0-9][a-z0-9-]{0,63}')
 NODE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,95}')
 MAX_CONFIG = 64 * 1024
+CONTROLLER_CALL_TIMEOUT_SECONDS = 30
+# A repeated attempt also needs read-node, so allow up to three calls.
+CONTROLLER_TOTAL_BUDGET_SECONDS = 3 * CONTROLLER_CALL_TIMEOUT_SECONDS
+
+
+class ControllerTimeout(APIError):
+    def __init__(self):
+        super().__init__(409, 'CONFLICT', 'Graph 控制器调用超时，未创建 Run。')
 
 
 def _project_root(backend, ref):
@@ -65,7 +74,7 @@ def _project_root(backend, ref):
     return root
 
 
-def _controller(root, *args):
+def _controller(root, *args, timeout=CONTROLLER_CALL_TIMEOUT_SECONDS):
     python = [sys.executable, '-I', '-B']
     vendor = CONTROLLER.parent / 'vendor'
     if vendor.is_dir():
@@ -75,7 +84,7 @@ def _controller(root, *args):
     process = subprocess.run(
         [*python, str(CONTROLLER), '--project', str(root), '--format', 'json', *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=30, check=False,
+        timeout=timeout, check=False,
     )
     if process.returncode:
         raise ValueError('Graph controller refused request')
@@ -85,15 +94,27 @@ def _controller(root, *args):
     return result['result']
 
 
-def start(backend, ref, actor, model, prior_attempts=()):
+def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None):
     """Return the real start receipt, or fail closed without creating a Run."""
     try:
+        if deadline is None:
+            deadline = time.monotonic() + CONTROLLER_TOTAL_BUDGET_SECONDS
         root = _project_root(backend, ref)
-        project = _controller(root, 'read-project')
+
+        def call(*args):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError('Graph controller budget exhausted')
+            result = _controller(root, *args, timeout=min(CONTROLLER_CALL_TIMEOUT_SECONDS, remaining))
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Graph controller budget exhausted')
+            return result
+
+        project = call('read-project')
         if project['project_root'] != str(root) or project['project']['id'] != ref['project']:
             raise ValueError('Graph project identity mismatch')
         if prior_attempts:
-            node = _controller(root, 'read-node', ref['node'])['node']
+            node = call('read-node', ref['node'])['node']
             history = node['status_history']
             for receipt in prior_attempts:
                 if not any(event['event_type'] == 'node_started'
@@ -102,7 +123,7 @@ def start(backend, ref, actor, model, prior_attempts=()):
                     raise ValueError('Graph attempt receipt mismatch')
             if node['id'] != ref['node'] or node['status'] != 'rework':
                 raise ValueError('Graph attempt already dispatched')
-        result = _controller(root, 'start', ref['node'], '--actor', actor, '--model', model)
+        result = call('start', ref['node'], '--actor', actor, '--model', model)
         if (result.get('node_id') != ref['node'] or result.get('state') != 'running'
                 or type(result.get('attempt')) is not int or result['attempt'] < 1
                 or not isinstance(result.get('event_id'), str) or not result['event_id']
@@ -110,6 +131,8 @@ def start(backend, ref, actor, model, prior_attempts=()):
             raise ValueError('invalid Graph start receipt')
         return {'project': ref['project'], 'node': ref['node'],
                 'attempt': result['attempt'], 'event_id': result['event_id']}
+    except (TimeoutError, subprocess.TimeoutExpired):
+        raise ControllerTimeout() from None
     except (OSError, ValueError, TypeError, KeyError, StoreError, subprocess.SubprocessError):
         # Controller diagnostics may contain private paths or other user data.
         raise APIError(409, 'CONFLICT', 'Graph 控制器未确认节点开工。') from None

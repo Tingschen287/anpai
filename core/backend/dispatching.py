@@ -239,11 +239,11 @@ def _new_session(backend, bot, executor=None, *, sid=None):
     return set_state(backend.store, sid, 'idle')
 
 
-def _lease(backend, session, principal):
+def _lease(backend, session, principal, extra_seconds=0):
     store, sid = backend.store, session['id']
     resource = store.lease_status(sid)['resource_id']
     from .sessions import LEASE_SECONDS, now
-    return store.acquire_lease(resource, principal, 'terminal', now(LEASE_SECONDS))
+    return store.acquire_lease(resource, principal, 'terminal', now(LEASE_SECONDS + extra_seconds))
 
 
 def _old_spec(store, bot, session):
@@ -371,10 +371,16 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
             store.require_dispatch_executor(selected, session)
             backend.dispatch_ledger.check_workdir(task, session, _workspace(backend), workdirs, tracked_clis)
             backend.dispatch_ledger.check_turn_available(session['id'], run_id)
-            lease = _lease(backend, session, who['principal'])
+            deadline = time.monotonic() + graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS
+            lease = _lease(backend, session, who['principal'], graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS)
             store.create_turn(run_id, session['id'])
             attempts = backend.dispatch_ledger.graph_attempts(task['graph_ref'])
-            graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts)
+            graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts,
+                                                 deadline=deadline)
+            # Restore the normal handoff lease without replacing its id or fence.
+            from .sessions import LEASE_SECONDS
+            lease.update(store.renew_lease(lease['resource_id'], lease['lease_id'], lease['generation'],
+                                           now(LEASE_SECONDS)))
         run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
                                principal=who['principal'], workspace=_workspace(backend),
                                workdirs=workdirs, tracked_clis=tracked_clis)
@@ -690,6 +696,9 @@ def _record_block(backend, task, request, exc):
     request_id = uuid.uuid4().hex
     if isinstance(exc, DispatchBlocked):
         stage, reason, summary, next_action = exc.stage, exc.reason, exc.message, exc.next_action
+    elif isinstance(exc, graph_dispatch.ControllerTimeout):
+        reason, summary = exc.code, exc.message
+        next_action = '请先检查 Graph 节点是否已开工，再决定如何处理。'
     else:
         # Only known server-owned reason codes enter the report. Connector and
         # database error strings may contain runtime paths or credentials.

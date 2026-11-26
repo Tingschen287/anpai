@@ -109,10 +109,10 @@ class GraphDispatchTests(unittest.TestCase):
         before_native = set(self.backend.connectors['fake'].sessions)
         original = graph_dispatch._controller
 
-        def fail_start(root, *args):
+        def fail_start(root, *args, **kwargs):
             if args[0] == 'start':
                 raise ValueError('synthetic controller rejection')
-            return original(root, *args)
+            return original(root, *args, **kwargs)
 
         with patch.object(graph_dispatch, '_controller', side_effect=fail_start):
             self.assertEqual(self.dispatch('legal', 'failed-start')[0], 409)
@@ -210,8 +210,12 @@ class GraphDispatchTests(unittest.TestCase):
                               return_value=[{**receipt, 'event_id': 'synthetic-mismatch'}]):
                 self.assertEqual(self.dispatch('legal', 'mismatched-receipt')[0], 409)
             self.assertFalse(any(call.args[1] == 'start' for call in controller.call_args_list))
+            controller.reset_mock()
             self.assertEqual(self.dispatch('legal', 'after-rework')[0], 201)
             self.assertEqual(sum(call.args[1] == 'start' for call in controller.call_args_list), 1)
+            self.assertEqual([call.args[1] for call in controller.call_args_list],
+                             ['read-project', 'read-node', 'start'])
+            self.assertTrue(all(0 < call.kwargs['timeout'] <= 30 for call in controller.call_args_list))
         observed = self.observation('legal')
         self.assertEqual([item['attempt'] for item in observed['starts']], [1, 2])
         self.assertEqual([item['attempt'] for item in observed['runs']], [1, 2])
@@ -364,12 +368,12 @@ class GraphDispatchTests(unittest.TestCase):
         original = graph_dispatch._controller
         thread = threading.Thread(target=compete)
 
-        def controller(root, *args):
+        def controller(root, *args, **kwargs):
             if args[0] == 'start':
                 thread.start()
                 self.assertTrue(entered.wait(3))
                 self.assertFalse(finished.wait(.2), 'another writer passed during Graph start')
-            return original(root, *args)
+            return original(root, *args, **kwargs)
 
         with patch.object(graph_dispatch, '_controller', side_effect=controller), \
                 patch('core.backend.dispatching._activate'):

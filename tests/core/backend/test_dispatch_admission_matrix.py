@@ -156,6 +156,106 @@ class GraphAdmissionMatrix(MatrixCases, unittest.TestCase):
                      'model': 'fixture-model', 'effort': 'low'}
         self.driver = self.backend.connectors['fake']
 
+    def delayed_controller(self, read_delay, start_delay=0, after_start_delay=0):
+        """Delay real controller subprocesses against the isolated synthetic project."""
+        from core.backend import graph_dispatch
+        original = graph_dispatch.CONTROLLER
+        shim = self.fixture.root / 'delayed-controller.py'
+        shim.write_text(
+            'import runpy, sys, time\n'
+            f'sys.path.insert(0, {str(original.parent / "vendor")!r})\n'
+            f'target = {str(original)!r}\n'
+            "command = sys.argv[sys.argv.index('--format') + 2]\n"
+            f"time.sleep({read_delay!r} if command == 'read-project' else "
+            f"{start_delay!r} if command == 'start' else 0)\n"
+            'try:\n'
+            "    runpy.run_path(target, run_name='__main__')\n"
+            'except SystemExit as exc:\n'
+            f"    if command == 'start' and exc.code in (0, None): time.sleep({after_start_delay!r})\n"
+            '    raise\n', encoding='utf-8')
+        return patch.object(graph_dispatch, 'CONTROLLER', shim)
+
+    def test_slow_controller_keeps_same_lease_until_cli_handoff(self):
+        self.initial_sessions = set(self.driver.sessions)
+        acquired, renewed = [], []
+        acquire_lease, renew_lease = self.store.acquire_lease, self.store.renew_lease
+
+        def acquire(*args, **kwargs):
+            result = acquire_lease(*args, **kwargs)
+            acquired.append(result.copy())
+            return result
+
+        def renew(*args, **kwargs):
+            result = renew_lease(*args, **kwargs)
+            renewed.append(result.copy())
+            return result
+
+        started = time.monotonic()
+        with self.delayed_controller(15.6, 15.6), \
+                patch.object(self.store, 'acquire_lease', side_effect=acquire), \
+                patch.object(self.store, 'renew_lease', side_effect=renew):
+            status = self.call_dispatch('slow-controller')
+        duration = time.monotonic() - started
+        deadline = time.monotonic() + 10
+        run_status = None
+        while time.monotonic() < deadline:
+            actual = self.counts()
+            runs = rows(self.store, 'SELECT id,status FROM runs WHERE task_id=?', self.case['task'])
+            run_status = runs[0]['status'] if runs else None
+            if run_status in ('done', 'failed', 'unknown'):
+                break
+            time.sleep(.02)
+        print(f'SLOW {duration:.2f}s: {status} {actual}; run={run_status}', flush=True)
+        self.assertGreaterEqual(duration, 31.2)
+        self.assertEqual((status, actual, run_status), (201, (1, 1, 1, 0), 'done'))
+        self.assertEqual(len(acquired), 1)
+        self.assertEqual(len(renewed), 1)
+        self.assertEqual(tuple(acquired[0][key] for key in ('resource_id', 'lease_id', 'generation')),
+                         tuple(renewed[0][key] for key in ('resource_id', 'lease_id', 'generation')))
+
+    def test_controller_total_budget_expires_after_start_without_local_residue(self):
+        from core.backend import graph_dispatch
+        self.initial_sessions = set(self.driver.sessions)
+        tables = ('sessions', 'input_resources', 'session_input_resources', 'input_leases',
+                  'input_lease_history', 'session_turns', 'runs', 'run_input_leases',
+                  'messages', 'session_messages')
+        before = {table: rows(self.store, f'SELECT * FROM {table}') for table in tables}
+        with self.delayed_controller(.8, after_start_delay=1.5), \
+                patch.object(graph_dispatch, 'CONTROLLER_TOTAL_BUDGET_SECONDS', 1.5, create=True):
+            with self.assertRaises(APIError) as failure:
+                self.backend.handle('post_runs', {}, {}, self.body, {'Idempotency-Key': 'controller-budget'})
+            status = failure.exception.status
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            actual = self.counts()
+            if actual[0] == 1 and (status != 201 or actual[2] == 1):
+                break
+            time.sleep(.02)
+        print(f'OVER_BUDGET {status} {actual}', flush=True)
+        self.assertEqual((status, actual), (409, (1, 0, 0, 0)))
+        self.assertIn('超时', failure.exception.message)
+        self.assertEqual({table: rows(self.store, f'SELECT * FROM {table}') for table in tables}, before)
+        self.assertEqual(set(self.driver.sessions), self.initial_sessions)
+
+    def test_role_controller_budget_discards_prepared_session(self):
+        from core.backend import graph_dispatch
+        self.initial_sessions = set(self.driver.sessions)
+        tables = ('sessions', 'input_resources', 'session_input_resources', 'input_leases',
+                  'input_lease_history', 'session_turns', 'runs', 'run_input_leases',
+                  'messages', 'session_messages')
+        before = {table: rows(self.store, f'SELECT * FROM {table}') for table in tables}
+        with self.delayed_controller(.8, after_start_delay=1.5), \
+                patch.object(graph_dispatch, 'CONTROLLER_TOTAL_BUDGET_SECONDS', 1.5):
+            status, result = self.backend.handle(
+                'post_task_dispatch', {'id': self.case['task']}, {}, self.case['body'],
+                {'Idempotency-Key': 'role-controller-budget', **self.case['headers']})
+        actual = self.counts()
+        print(f'ROLE_OVER_BUDGET {status} {actual}', flush=True)
+        self.assertEqual((status, actual), (409, (1, 0, 0, 0)))
+        self.assertIn('超时', result['error']['message'])
+        self.assertEqual({table: rows(self.store, f'SELECT * FROM {table}') for table in tables}, before)
+        self.assertEqual(set(self.driver.sessions), self.initial_sessions)
+
     def counts(self):
         obs = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
         return tuple(len(obs[key]) for key in ('starts', 'runs', 'launches')) + (
