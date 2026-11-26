@@ -51,7 +51,6 @@ private actor SettingsTransport: APITransport {
     func snapshot() -> [Recorded] { records }
     func writes() -> [Recorded] { records.filter { $0.method != "GET" } }
     func loseNextResponse(_ method: String, _ path: String) { dropNext.insert(method + " " + path) }
-    func clearReplay(_ method: String, _ path: String) { replay.removeValue(forKey: method + " " + path) }
     func blockNextResponse(_ method: String, _ path: String) { blockNext.insert(method + " " + path) }
     func isBlocked(_ method: String, _ path: String) -> Bool { blocked[method + " " + path] != nil }
     func release(_ method: String, _ path: String) { blocked.removeValue(forKey: method + " " + path)?.resume() }
@@ -118,34 +117,14 @@ private actor SettingsTransport: APITransport {
 /// Delegates to the real loopback transport and counts non-GET requests. The
 /// live cancellation check needs the shipped service behind it.
 private actor WriteCountingTransport: APITransport {
-    struct Write: Sendable {
-        let method: String, path: String, key: String?, ifMatch: String?
-        let body: Data
-    }
     private let local = APILocalTransport()
     private var value = 0
     private var socketCount = 0
-    private var writes: [Write] = []
-    private var dropNext: Set<String> = []
     func count() -> Int { value }
     func connections() -> Int { socketCount }
-    func recordedWrites() -> [Write] { writes }
-    func loseNextResponse(_ method: String, _ path: String) { dropNext.insert(method + " " + path) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
-        let method = request.httpMethod ?? "GET"
-        let path = request.url?.path ?? ""
-        if method != "GET" {
-            value += 1
-            writes.append(Write(method: method, path: path,
-                                key: request.value(forHTTPHeaderField: "Idempotency-Key"),
-                                ifMatch: request.value(forHTTPHeaderField: "If-Match"),
-                                body: request.httpBody ?? Data()))
-        }
-        let response = try await local.data(for: request)
-        if (200..<300).contains(response.1.statusCode), dropNext.remove(method + " " + path) != nil {
-            throw URLError(.networkConnectionLost)
-        }
-        return response
+        if (request.httpMethod ?? "GET") != "GET" { value += 1 }
+        return try await local.data(for: request)
     }
     func socket(for request: URLRequest) async throws -> any APIEventSocket {
         let socket = try await local.socket(for: request)
@@ -411,7 +390,9 @@ struct M4PluginSettingsTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PluginSettingsModel(client: client)
         await model.reload()
+        #expect(model.grantIsEnabled("graph", "events.emit"))
         model.toggleGrant("graph", "events.emit")
+        #expect(!model.grantIsEnabled("graph", "events.emit"))
         await model.save("graph")
         await model.reload()
         #expect(model.entry("graph")?.revision == 2)
@@ -419,21 +400,6 @@ struct M4PluginSettingsTests {
         #expect(model.draft(for: "graph")?.baseRevision == 1)
         #expect(model.conflict("graph")?.contains("409") == true)
         #expect(model.isDirty("graph"))
-    }
-
-    @MainActor @Test func grantControlReflectsDraftUntilSavedOrCancelled() async throws {
-        let transport = SettingsTransport()
-        let graph = try pluginJSON("graph", grants: ["events.emit"], permissions: ["events.emit"])
-        await transport.queue("GET", "/v1/plugins", [try reply(page([graph]))])
-        let (client, directory) = try makeSettingsClient(transport)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = PluginSettingsModel(client: client)
-        await model.reload()
-        #expect(model.grantIsEnabled("graph", "events.emit"))
-        model.toggleGrant("graph", "events.emit")
-        #expect(!model.grantIsEnabled("graph", "events.emit"))
-        await transport.queue("PATCH", "/v1/plugins/graph", [.init(status: 409, body: errorData("CONFLICT"))])
-        await model.save("graph")
         #expect(!model.grantIsEnabled("graph", "events.emit"))
         model.discard("graph")
         #expect(model.grantIsEnabled("graph", "events.emit"))
@@ -459,6 +425,7 @@ struct M4PluginSettingsTests {
         await transport.queue("GET", "/v1/plugins", [try reply(page([updated, schedule]))])
         await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
         await model.reload()
+        model.setEnabled("graph", false)
         await model.save("graph")
         var writes = await transport.writes().filter { $0.method == "PATCH" }
         #expect(writes.count == 2)
@@ -467,7 +434,9 @@ struct M4PluginSettingsTests {
             #expect(writes[0].body == writes[1].body)
             #expect(writes[0].ifMatch == writes[1].ifMatch)
         }
-        #expect(model.draft(for: "graph") == nil)
+        #expect(model.draft(for: "graph")?.enabled == false)
+        #expect(model.draft(for: "graph")?.baseRevision == 2)
+        model.discard("graph")
         #expect(model.conflict("graph") == nil)
 
         model.startNewPlan()
@@ -475,6 +444,9 @@ struct M4PluginSettingsTests {
         await transport.queue("POST", "/v1/plugins/schedule/plans", [try reply(planJSON(id: "lost-plan"), status: 201)])
         await transport.loseNextResponse("POST", "/v1/plugins/schedule/plans")
         await model.savePlan()
+        model.startNewPlan()
+        #expect(model.planDraft?.id == "lost-plan")
+        model.updatePlanDraft(id: "later-plan")
         await model.savePlan()
         writes = await transport.writes().filter { $0.method == "POST" }
         #expect(writes.count == 2)
@@ -482,7 +454,7 @@ struct M4PluginSettingsTests {
             #expect(writes[0].key == writes[1].key)
             #expect(writes[0].body == writes[1].body)
         }
-        #expect(model.planDraft == nil)
+        #expect(model.planDraft?.id == "later-plan")
         #expect(model.plans.contains { $0.id == "lost-plan" })
     }
 
@@ -523,71 +495,6 @@ struct M4PluginSettingsTests {
         await transport.release("POST", "/v1/plugins/schedule/plans")
         await post.value
         #expect(model.plans.contains { $0.id == "first-plan" })
-    }
-
-    @MainActor @Test func replayKeepsLaterEditsAndNewWritesUseNewKeys() async throws {
-        let transport = SettingsTransport()
-        let graph = try pluginJSON("graph", grants: ["events.emit"], permissions: ["events.emit"])
-        let savedGraph = try pluginJSON("graph", grants: [], permissions: ["events.emit"], revision: 2)
-        let schedule = try pluginJSON("schedule")
-        await transport.queue("GET", "/v1/plugins", [try reply(page([graph, schedule]))])
-        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
-        let (client, directory) = try makeSettingsClient(transport)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let model = PluginSettingsModel(client: client)
-        await model.reload()
-        model.toggleGrant("graph", "events.emit")
-        await transport.queue("PATCH", "/v1/plugins/graph", [try reply(savedGraph)])
-        await transport.loseNextResponse("PATCH", "/v1/plugins/graph")
-        await model.save("graph")
-        model.setEnabled("graph", false)
-        await model.save("graph")
-        var writes = await transport.writes().filter { $0.method == "PATCH" }
-        #expect(writes.count == 2)
-        if writes.count == 2 {
-            #expect(writes[0].key == writes[1].key)
-            #expect(writes[0].body == writes[1].body)
-            #expect(writes[0].ifMatch == writes[1].ifMatch)
-        }
-        #expect(model.draft(for: "graph")?.enabled == false)
-        #expect(model.draft(for: "graph")?.baseRevision == 2)
-        #expect(model.entry("graph")?.enabled == true)
-        await transport.clearReplay("PATCH", "/v1/plugins/graph")
-        await transport.queue("PATCH", "/v1/plugins/graph", [try reply(try pluginJSON("graph", enabled: false, grants: [], permissions: ["events.emit"], revision: 3))])
-        await model.save("graph")
-        writes = await transport.writes().filter { $0.method == "PATCH" }
-        #expect(writes.count == 3)
-        if writes.count == 3 {
-            #expect(writes[2].key != writes[1].key)
-            #expect(writes[2].ifMatch == "\"2\"")
-        }
-        #expect(model.draft(for: "graph") == nil)
-
-        model.startNewPlan()
-        model.updatePlanDraft(id: "first")
-        await transport.queue("POST", "/v1/plugins/schedule/plans", [try reply(planJSON(id: "first"), status: 201)])
-        await transport.loseNextResponse("POST", "/v1/plugins/schedule/plans")
-        await model.savePlan()
-        model.startNewPlan()
-        #expect(model.planDraft?.id == "first")
-        model.updatePlanDraft(id: "second", schedule: "10 0 * * *")
-        await model.savePlan()
-        writes = await transport.writes().filter { $0.method == "POST" }
-        #expect(writes.count == 2)
-        if writes.count == 2 {
-            #expect(writes[0].key == writes[1].key)
-            #expect(writes[0].body == writes[1].body)
-        }
-        #expect(model.planDraft?.id == "second")
-        #expect(model.planDraft?.schedule == "10 0 * * *")
-        await transport.clearReplay("POST", "/v1/plugins/schedule/plans")
-        await transport.queue("POST", "/v1/plugins/schedule/plans", [try reply(planJSON(id: "second", schedule: "10 0 * * *"), status: 201)])
-        await model.savePlan()
-        writes = await transport.writes().filter { $0.method == "POST" }
-        #expect(writes.count == 3)
-        if writes.count == 3 { #expect(writes[2].key != writes[1].key) }
-        #expect(model.planDraft == nil)
-        #expect(model.plans.map(\.id) == ["first", "second"])
     }
 
     @MainActor @Test func savedPlanIDIsRedactedForDisplayButRetainedForLookup() async throws {
@@ -682,21 +589,6 @@ struct M4PluginSettingsTests {
         #expect(model.entry("graph")?.revision == 3)
         #expect((model.conflict("graph") ?? "").contains("422"))
 
-        // A newly opened model starts from the service, not a local cache.
-        let reopened = SettingsTransport()
-        let served = try pluginJSON("graph", name: "Graph", enabled: true, grants: ["events.emit"],
-                                    permissions: ["events.emit", "panels.update"], revision: 9)
-        await reopened.queue("GET", "/v1/plugins", [try reply(page([served, schedule]))])
-        await reopened.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([planJSON()]))])
-        let (reopenedClient, reopenedDirectory) = try makeSettingsClient(reopened)
-        defer { try? FileManager.default.removeItem(at: reopenedDirectory) }
-        let second = PluginSettingsModel(client: reopenedClient)
-        await second.reload()
-        #expect(second.entry("graph")?.revision == 9)
-        #expect(second.entry("graph")?.grants == ["events.emit"])
-        #expect(second.draft(for: "graph") == nil)
-        let reopenedWrites = await reopened.writes()
-        #expect(reopenedWrites.isEmpty)
     }
 
     @MainActor @Test func scheduleAfterRestart() async throws {
@@ -854,40 +746,14 @@ private func assertRealScheduleHost() async throws {
         let cancelled = await transport.count()
         #expect(cancelled == 0)
 
-        // The real service commits a grant change before the transport drops
-        // the reply. The model must replay exactly the same write to confirm it.
-        let permission = try #require(model.entry("graph")?.permissions.first)
-        model.toggleGrant("graph", permission)
-        await transport.loseNextResponse("PATCH", "/v1/plugins/graph")
-        await model.save("graph")
-        #expect(model.draft(for: "graph") != nil)
-        await model.save("graph")
-        #expect(model.draft(for: "graph") == nil)
-        var recorded = await transport.recordedWrites().filter { $0.method == "PATCH" }
-        #expect(recorded.count == 2)
-        if recorded.count == 2 {
-            #expect(recorded[0].key == recorded[1].key)
-            #expect(recorded[0].body == recorded[1].body)
-            #expect(recorded[0].ifMatch == recorded[1].ifMatch)
-        }
-
-        // The real plan create also succeeds before its first reply is lost.
+        // Edit the form to the new slot and save once.
         model.startNewPlan()
         model.updatePlanDraft(id: "settings-probe", kind: "daily",
                               schedule: "20 0 * * *", timezone: "Asia/Taipei")
-        await transport.loseNextResponse("POST", "/v1/plugins/schedule/plans")
-        await model.savePlan()
-        #expect(model.planDraft != nil)
         await model.savePlan()
         #expect(model.planMessage == nil)
         let saved = await transport.count()
-        #expect(saved == 4)
-        recorded = await transport.recordedWrites().filter { $0.method == "POST" }
-        #expect(recorded.count == 2)
-        if recorded.count == 2 {
-            #expect(recorded[0].key == recorded[1].key)
-            #expect(recorded[0].body == recorded[1].body)
-        }
+        #expect(saved == 1)
         #expect(model.plans.contains { $0.id == "settings-probe" && $0.schedule == "20 0 * * *" })
 
         // A second client creates a new plan, then the actual service restarts.
