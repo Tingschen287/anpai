@@ -68,6 +68,150 @@ class GraphDispatchTests(unittest.TestCase):
         self.assertEqual(self.dispatch('legal', 'legal')[0], 201)
         self.assertEqual(len(self.observation('legal')['launches']), 1)
 
+    def test_handoff_start_between_audit_and_inbox_reads(self):
+        allowed = threading.Event()
+        reserve = self.backend.inbox._reserve
+
+        def gated_reserve(item):
+            return reserve(item) if allowed.is_set() else None
+
+        with patch.object(self.backend.inbox, '_reserve', side_effect=gated_reserve):
+            self.backend.inbox.start()
+            self.assertEqual(self.dispatch('legal', 'snapshot-race')[0], 201)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_items'):
+                time.sleep(.02)
+            self.assertTrue(rows(self.store, 'SELECT id FROM inbox_items'), 'handoff was not queued')
+            self.assertEqual(self.fixture.settle({'op': 'm4', 'cmd': 'settle'}), {'idle': True})
+            count_inbox = self.fixture._inbox_launch_counts
+
+            def start_after_inbox_snapshot():
+                snapshot = count_inbox()
+                allowed.set()
+                self.backend.inbox.ready.set()
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_receipts'):
+                    time.sleep(.02)
+                self.assertTrue(rows(self.store, 'SELECT id FROM inbox_receipts'), 'handoff was not delivered')
+                self.assertGreaterEqual(len(self.fixture._launches()), 2)
+                return snapshot
+
+            with patch.object(self.fixture, '_inbox_launch_counts', side_effect=start_after_inbox_snapshot):
+                observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+            self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+            observed = self.observation('legal')
+            self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+
+    def test_supervisor_handoff_launch_is_not_a_dispatch_effect(self):
+        # Production starts the inbox drain at boot. Letting it run here launches the receiving
+        # supervisor's own CLI after the handoff, the extra process the old fixture miscounted.
+        self.backend.inbox.start()
+        self.assertEqual(self.dispatch('legal', 'supervisor-handoff')[0], 201)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_receipts'):
+            time.sleep(.02)
+        self.assertTrue(rows(self.store, 'SELECT id FROM inbox_receipts'), 'handoff was not delivered')
+        inbox_natives = {row['cli_session_id'] for row in rows(
+            self.store, 'SELECT s.cli_session_id FROM inbox_receipts r '
+            'JOIN sessions s ON s.id=r.target_session_id')}
+        self.assertTrue(inbox_natives, 'delivered handoff has no inbox launch record')
+        launches = self.fixture._launches()
+        self.assertGreaterEqual(len(launches), 2, 'supervisor CLI was not launched')
+        self.assertTrue(any(row['native_id'] in inbox_natives for row in launches))
+        time.sleep(1)  # the reviewer's delayed observation must still see one dispatch launch
+        observed = self.observation('legal')
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+
+        # A receipt explains one start, not every later start of the same native session.
+        audit = self.fixture.data / 'run/test/audit.jsonl'
+        with audit.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'event': 'start', 'native_id': next(iter(inbox_natives)),
+                                     'pid': 0, 'time': time.time()}) + '\n')
+        observed = self.observation('legal')
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 2))
+        self.assertIsNone(observed['launches'][-1]['run_id'])
+
+    def test_unexplained_cli_launch_is_still_counted(self):
+        self.assertEqual(self.dispatch('legal', 'unexplained-launch')[0], 201)
+        self.observation('legal')
+        audit = self.fixture.data / 'run/test/audit.jsonl'
+        with audit.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'event': 'start', 'native_id': 'synthetic-unexplained',
+                                     'pid': 0, 'time': time.time()}) + '\n')
+        observed = self.observation('legal')
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 2))
+        self.assertIsNone(observed['launches'][-1]['run_id'])
+
+    def test_pending_inbox_turn_does_not_hide_an_earlier_unrelated_start(self):
+        allowed, entered, release = threading.Event(), threading.Event(), threading.Event()
+        reserve = self.backend.inbox._reserve
+
+        def gated_reserve(item):
+            return reserve(item) if allowed.is_set() else None
+
+        with patch.object(self.backend.inbox, '_reserve', side_effect=gated_reserve):
+            self.backend.inbox.start()
+            self.assertEqual(self.dispatch('legal', 'pending-inbox')[0], 201)
+            self.observation('legal')
+            deadline = time.monotonic() + 15
+            items = []
+            while time.monotonic() < deadline and not items:
+                items = rows(self.store, 'SELECT id,conversation_id FROM inbox_items')
+                if not items:
+                    time.sleep(.02)
+            self.assertEqual(len(items), 1, 'handoff was not queued')
+            session = self.backend.inbox.ledger.session(items[0]['conversation_id'])
+            native = session['cli_session_id']
+            self.assertTrue(native)
+            audit = self.fixture.data / 'run/test/audit.jsonl'
+            with audit.open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps({'event': 'start', 'native_id': native,
+                                         'turn_id': 'synthetic-earlier-turn',
+                                         'pid': 0, 'time': time.time()}) + '\n')
+
+            from core.backend import sessions
+            dispatch = sessions.dispatch
+
+            def gated_dispatch(backend, turn, method, *args):
+                if getattr(turn, 'inbox_item_id', None):
+                    entered.set()
+                    if not release.wait(15):
+                        raise TimeoutError('test did not release the inbox launch')
+                return dispatch(backend, turn, method, *args)
+
+            with patch.object(sessions, 'dispatch', side_effect=gated_dispatch):
+                allowed.set()
+                self.backend.inbox.ready.set()
+                try:
+                    self.assertTrue(entered.wait(15), 'inbox launch did not reach the gate')
+                    starts = rows(self.store, 'SELECT turn_id,state FROM inbox_starts')
+                    self.assertEqual(len(starts), 1)
+                    self.assertEqual(starts[0]['state'], 'unconfirmed')
+                    self.assertNotEqual(starts[0]['turn_id'], 'synthetic-earlier-turn')
+                    self.assertEqual(rows(self.store, 'SELECT id FROM inbox_receipts'), [])
+                    observed = self.observation('legal')
+                    self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')),
+                                     (1, 1, 2))
+                finally:
+                    release.set()
+
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_receipts'):
+                    time.sleep(.02)
+                self.assertTrue(rows(self.store, 'SELECT id FROM inbox_receipts'), 'handoff was not delivered')
+                observed = self.observation('legal')
+                self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 2))
+                self.assertTrue(any(row.get('turn_id') == starts[0]['turn_id'] and row['native_id'] == native
+                                    for row in self.fixture._launches()))
+                # The same inbox turn explains only one launch, and only in its own session.
+                with audit.open('a', encoding='utf-8') as stream:
+                    for other_native in (native, 'synthetic-other-session'):
+                        stream.write(json.dumps({'event': 'start', 'native_id': other_native,
+                                                 'turn_id': starts[0]['turn_id'],
+                                                 'pid': 0, 'time': time.time()}) + '\n')
+                observed = self.observation('legal')
+                self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 4))
+
     def test_concurrent_replay_binds_actual_controller_start_and_fake_process(self):
         barrier = threading.Barrier(2)
 

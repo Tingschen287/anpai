@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
@@ -296,15 +297,25 @@ class PluginHost:
     async def _reap(self, c):
         if c.reaped:
             return
-        # Kill the entire group even if the leader has already exited.
+        # Kill the group even if the leader has exited. Darwin can report EPERM
+        # for a zombie-only group, but it can also mean a live group denied the signal.
+        waited = False
         try:
             os.killpg(c.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
+        except OSError as exc:
+            if exc.errno == errno.EPERM:
+                try:
+                    await asyncio.wait_for(c.process.wait(), timeout=self.stop_timeout)
+                    waited = True
+                except TimeoutError:
+                    raise exc from None
+            elif exc.errno != errno.ESRCH:
+                raise
         for task in c.tasks:
             task.cancel()
         await asyncio.gather(*c.tasks, return_exceptions=True)
-        await c.process.wait()
+        if not waited:
+            await c.process.wait()
         c.process.stdin.close()
         c.reaped = True
         c.cleanup = None

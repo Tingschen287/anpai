@@ -1,13 +1,17 @@
 import ast
 import asyncio
 import copy
+import errno
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from core.plugin_host import Authorization, PluginError, PluginHost, validate_manifest
 from core.plugin_host.schema import MANIFEST, RPC, loads, valid
@@ -271,6 +275,92 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.host.connections['good'].manifest['actions'][0]['effect'] = 'external'
         with self.assertRaisesRegex(PluginError, 'gate denied'):
             await self.invoke('good')
+
+    async def test_reap_tolerates_zombie_only_group(self):
+        # A start_new_session child that exited but was not yet waited leaves a zombie-only
+        # group. Darwin answers killpg there with EPERM and kill(pid, 0) with success; _reap
+        # must treat that like ESRCH and still collect the child.
+        child = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait)
+        deadline = time.monotonic() + 5
+        state = ''
+        while time.monotonic() < deadline:
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', str(child.pid)], capture_output=True,
+                                   text=True, check=False).stdout.strip()
+            if state.startswith('Z'):
+                break
+            time.sleep(.01)
+        self.assertTrue(state.startswith('Z'), 'child is not an unreaped zombie')
+        os.kill(child.pid, 0)  # the zombie still answers a liveness probe
+        if sys.platform == 'darwin':
+            with self.assertRaises(PermissionError):
+                os.killpg(child.pid, 0)  # the exact errno the reaper used to raise
+
+        async def wait():
+            return child.wait()
+
+        conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[], process=SimpleNamespace(
+            pid=child.pid, stdin=child.stdin, wait=wait))
+        await self.host._reap(conn)
+        self.assertTrue(conn.reaped)
+        self.assertEqual(child.returncode, 0)
+
+    async def test_reap_does_not_swallow_other_kill_errors(self):
+        class Process:
+            pid = 1
+
+            @staticmethod
+            async def wait():  # pragma: no cover - must not run after an unexpected error
+                raise AssertionError('wait ran after an unexpected kill error')
+
+        for code in (errno.EACCES, errno.EIO):
+            with self.subTest(errno=code):
+                conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[],
+                                       process=SimpleNamespace(pid=1, stdin=None, wait=Process.wait))
+                with patch('core.plugin_host.host.os.killpg', side_effect=OSError(code, 'synthetic kill failure')):
+                    with self.assertRaises(OSError) as raised:
+                        await self.host._reap(conn)
+                self.assertEqual(raised.exception.errno, code)
+                self.assertFalse(conn.reaped)
+
+    async def test_reap_propagates_eperm_for_a_live_child_without_hanging(self):
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, '-c', 'import time; time.sleep(30)', stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[], process=child)
+        start = time.monotonic()
+        try:
+            with patch('core.plugin_host.host.os.killpg', side_effect=PermissionError(errno.EPERM, 'synthetic')):
+                try:
+                    await asyncio.wait_for(self.host._reap(conn), timeout=.5)
+                except PermissionError as exc:
+                    self.assertEqual(exc.errno, errno.EPERM)
+                except TimeoutError:
+                    self.fail('EPERM was swallowed and the live child was still being waited on after 0.5 seconds')
+                else:
+                    self.fail('EPERM was swallowed for a live child')
+            self.assertLess(time.monotonic() - start, .5)
+            self.assertIsNone(child.returncode)
+            self.assertFalse(conn.reaped)
+        finally:
+            if child.returncode is None:
+                child.kill()
+            await asyncio.wait_for(child.wait(), 2)
+            child.stdin.close()
+
+    async def test_reap_collects_child_after_eperm_or_esrch(self):
+        for code in (errno.EPERM, errno.ESRCH):
+            with self.subTest(errno=code):
+                process = SimpleNamespace(pid=1, stdin=Mock(), wait=AsyncMock())
+                conn = SimpleNamespace(reaped=False, cleanup=object(), tasks=[], process=process)
+                with patch('core.plugin_host.host.os.killpg', side_effect=OSError(code, 'synthetic failure')):
+                    await self.host._reap(conn)
+                process.wait.assert_awaited_once()
+                process.stdin.close.assert_called_once()
+                self.assertTrue(conn.reaped)
+                self.assertIsNone(conn.cleanup)
 
     async def test_process_group_cleanup(self):
         await self.start('grandchild')

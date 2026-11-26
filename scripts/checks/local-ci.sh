@@ -106,7 +106,7 @@ finish() {
     cleanup_ok=0
   fi
   if [[ "$cleanup_ok" -eq 1 ]]; then
-    if ! rm -rf -- "$tmp"; then
+    if ! rm -rf -- "${tmp:?}"; then
       echo "local-ci: temporary directory cleanup failed: $tmp" >&2
       cleanup_ok=0
     fi

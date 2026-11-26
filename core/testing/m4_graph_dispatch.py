@@ -1,5 +1,6 @@
 """Point 03: drive real dispatch and observe the controller and fake process."""
 import json
+from collections import Counter
 from pathlib import Path
 import time
 
@@ -89,6 +90,18 @@ class GraphDispatch:
         return [row for line in audit.read_text(encoding='utf-8').splitlines()
                 if (row := json.loads(line)).get('event') == 'start']
 
+    def _inbox_launch_counts(self):
+        """Count armed inbox turns by native session and turn ID.
+
+        Each armed record can explain at most one matching launch. Earlier, later, or
+        duplicate launches in the same native session still need their own explanation.
+        """
+        found = rows(self.backend.store,
+                     "SELECT s.cli_session_id,a.turn_id FROM sessions s JOIN inbox_starts a "
+                     "ON a.target_session_id=s.id WHERE a.state IN ('unconfirmed','started') "
+                     "AND s.cli_session_id IS NOT NULL")
+        return Counter((row['cli_session_id'], row['turn_id']) for row in found)
+
     def settle(self, request):
         if request != {'op': 'm4', 'cmd': 'settle'} or not self.cases:
             raise ValueError('unsupported Graph dispatch settle')
@@ -104,6 +117,9 @@ class GraphDispatch:
         if request.keys() != {'op', 'cmd', 'name'} or request['name'] not in self.cases:
             raise ValueError('unsupported Graph dispatch observation')
         case = self.cases[request['name']]
+        # An inbox start is armed before its process writes the audit. Snapshot the audit first,
+        # so any supervisor launch included here also has an inbox record when queried below.
+        audit_launches = self._launches()
         ledger = self.projects[case['project']] / '4.eval/control/events.jsonl'
         events = [json.loads(line) for line in ledger.read_text(encoding='utf-8').splitlines()]
         starts = [{'project': row['project_id'], 'node': row['node_id'], 'attempt': row['attempt'],
@@ -115,12 +131,18 @@ class GraphDispatch:
         run_rows = [{'id': row['id'], **{key: (row['graph'] or {}).get(key)
                                         for key in ('project', 'node', 'attempt')}} for row in selected]
         by_native = {row['cli_session_id']: row for row in all_runs}
+        inbox_launches = self._inbox_launch_counts()
         launches = []
-        for launch in self._launches():
+        for launch in audit_launches:
             run = by_native.get(launch['native_id'])
-            if run is None or run['task_id'] == case['task']:
-                link = (run or {}).get('graph') or {}
-                launches.append({'run_id': (run or {}).get('id'),
-                                 **{key: link.get(key) for key in ('project', 'node', 'attempt')},
-                                 'order': int(launch['time'] * 1_000_000_000)})
+            inbox_key = (launch['native_id'], launch.get('turn_id'))
+            if run is None and inbox_launches[inbox_key]:
+                inbox_launches[inbox_key] -= 1
+                continue  # the supervisor's own inbox turn, not this dispatch
+            if run is not None and run['task_id'] != case['task']:
+                continue
+            link = (run or {}).get('graph') or {}
+            launches.append({'run_id': (run or {}).get('id'),
+                             **{key: link.get(key) for key in ('project', 'node', 'attempt')},
+                             'order': int(launch['time'] * 1_000_000_000)})
         return {'observation': {'starts': starts, 'runs': run_rows, 'launches': launches}}
