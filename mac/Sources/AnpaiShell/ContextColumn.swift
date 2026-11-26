@@ -30,9 +30,9 @@ public struct ContextColumn: View {
             .frame(height: Metrics.header)
             .overlay(alignment: .bottom) { Hairline() }
 
-            if panels.loading && panels.panels.isEmpty {
+            if panels.loading && panels.entries.isEmpty {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if panels.panels.isEmpty {
+            } else if panels.entries.isEmpty {
                 Text(panels.hasError ? "面板读取失败" : "暂无面板")
                     .font(.system(size: 12)).foregroundStyle(ShellPalette.muted(dark))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -42,11 +42,21 @@ public struct ContextColumn: View {
                         if panels.hasError {
                             Text("面板读取失败").font(.caption).foregroundStyle(ShellPalette.muted(dark))
                         }
-                        ForEach(panels.panels) { panel in
-                            if panel.id == GraphPanelStore.panelKey {
-                                GraphPanelView(panel: panel, graph: panels.graph)
-                            } else {
-                                PluginPanelView(panel: panel)
+                        ForEach(panels.entries) { entry in
+                            switch entry {
+                            case .panel(let panel):
+                                if panel.id == GraphPanelStore.panelKey {
+                                    GraphPanelView(panel: panel, graph: panels.graph)
+                                } else {
+                                    PluginPanelView(panel: panel)
+                                }
+                            case .failure(let failure):
+                                VStack(alignment: .leading, spacing: Space.xxs) {
+                                    Text(verbatim: failure.title).font(.system(size: 13, weight: .semibold))
+                                    Text(verbatim: failure.message).font(.system(size: 12))
+                                        .foregroundStyle(ShellPalette.muted(dark))
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
                     }

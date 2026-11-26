@@ -14,11 +14,46 @@ private final class PanelMailbox: @unchecked Sendable {
     }
 }
 
+/// A single panel that could not be decoded. Limits apply per `(plugin_id,
+/// panel_id)`, so the failure stays local to that block.
+struct PanelFailure: Equatable, Sendable {
+    let key: PanelKey
+    let title: String
+    let message: String
+
+    init(key: PanelKey, title: String, error: PluginPanel.ParseError) {
+        self.key = key
+        self.title = PanelDisplayText.display(title)
+        switch error {
+        case .invalidData:
+            message = "面板内容无效或超出本机上限（每面板最多 \(PluginPanel.maxInputValues) 个数据值、\(PluginPanel.maxInputBytes) 字节）"
+        case .invalidPanel:
+            message = "面板格式无效"
+        case .invalidPluginID:
+            message = "插件标识无效"
+        }
+    }
+}
+
+/// One visible right-hand block: either a decoded panel or its local error.
+enum SidebarPanelEntry: Identifiable, Equatable {
+    case panel(PluginPanel)
+    case failure(PanelFailure)
+
+    var id: PanelKey {
+        switch self {
+        case .panel(let panel): panel.id
+        case .failure(let failure): failure.key
+        }
+    }
+}
+
 @MainActor @Observable
 final class SidebarPanelStore {
     private let client: APIClient
     let graph: GraphPanelStore
     private var byKey: [PanelKey: PluginPanel] = [:]
+    private var failures: [PanelKey: PanelFailure] = [:]
     private var declared: Set<PanelKey> = []
     private var changedAt: [PanelKey: Int] = [:]
     private var revision = 0
@@ -33,6 +68,15 @@ final class SidebarPanelStore {
 
     var panels: [PluginPanel] {
         byKey.values.sorted {
+            if $0.id.pluginID != $1.id.pluginID { return $0.id.pluginID < $1.id.pluginID }
+            return $0.id.panelID < $1.id.panelID
+        }
+    }
+
+    /// Decoded panels and local per-panel failures, in panel-key order.
+    var entries: [SidebarPanelEntry] {
+        let decoded = byKey.values.map(SidebarPanelEntry.panel)
+        return (decoded + failures.values.map(SidebarPanelEntry.failure)).sorted {
             if $0.id.pluginID != $1.id.pluginID { return $0.id.pluginID < $1.id.pluginID }
             return $0.id.panelID < $1.id.panelID
         }
@@ -55,7 +99,7 @@ final class SidebarPanelStore {
             refreshAgain = false
             let startedAt = revision, startedEpoch = epoch
             do {
-                let (declaredKeys, fetched) = try await readPanels()
+                let (declaredKeys, fetched, failed) = try await readPanels()
                 try Task.checkCancellation()
                 guard epoch == startedEpoch else { refreshAgain = true; continue }
                 declared = declaredKeys
@@ -67,6 +111,22 @@ final class SidebarPanelStore {
                     changedAt.removeValue(forKey: key)
                 }
                 for (key, panel) in fetched where (changedAt[key] ?? 0) <= startedAt { byKey[key] = panel }
+                // A panel that fails its own decode keeps its error here and does
+                // not disturb any other panel's result. A withdrawn panel drops
+                // both its content and its error.
+                var nextFailures = failures.filter { declaredKeys.contains($0.key) }
+                for key in nextFailures.keys where (changedAt[key] ?? 0) <= startedAt
+                    && fetched[key] == nil && failed[key] == nil {
+                    nextFailures.removeValue(forKey: key)
+                }
+                for (key, failure) in failed where (changedAt[key] ?? 0) <= startedAt {
+                    byKey.removeValue(forKey: key)
+                    nextFailures[key] = failure
+                }
+                for key in fetched.keys where (changedAt[key] ?? 0) <= startedAt {
+                    nextFailures.removeValue(forKey: key)
+                }
+                failures = nextFailures
                 if !declaredKeys.contains(GraphPanelStore.panelKey) { graph.clearAccess() }
                 loading = false
                 hasError = false
@@ -79,9 +139,10 @@ final class SidebarPanelStore {
         } while refreshAgain && !Task.isCancelled
     }
 
-    private func readPanels() async throws -> (Set<PanelKey>, [PanelKey: PluginPanel]) {
+    private func readPanels() async throws -> (Set<PanelKey>, [PanelKey: PluginPanel], [PanelKey: PanelFailure]) {
         var declared: Set<PanelKey> = []
         var result: [PanelKey: PluginPanel] = [:]
+        var failed: [PanelKey: PanelFailure] = [:]
         var after = 0
         while true {
             let page = try await client.get(["v1", "plugins"], query: ["after": String(after), "limit": "100"],
@@ -99,11 +160,15 @@ final class SidebarPanelStore {
                     guard panel.id == descriptor.id, panel.kind == descriptor.kind, panel.slot == descriptor.slot else {
                         throw APIClientError.invalidResponse
                     }
-                    let item = try PluginPanel(update: .init(plugin_id: plugin.id, panel: panel))
-                    guard result.updateValue(item, forKey: item.id) == nil else { throw APIClientError.invalidResponse }
+                    do {
+                        let item = try PluginPanel(update: .init(plugin_id: plugin.id, panel: panel))
+                        guard result.updateValue(item, forKey: item.id) == nil else { throw APIClientError.invalidResponse }
+                    } catch let error as PluginPanel.ParseError {
+                        failed[key] = PanelFailure(key: key, title: panel.title, error: error)
+                    }
                 }
             }
-            guard let next = page.next_after else { return (declared, result) }
+            guard let next = page.next_after else { return (declared, result, failed) }
             guard next > after else { throw APIClientError.invalidResponse }
             after = next
         }
@@ -127,7 +192,7 @@ final class SidebarPanelStore {
                 graph.clearAccess()
                 epoch = snapshot.epoch
                 revision += 1
-                byKey.removeAll(); changedAt.removeAll(); declared.removeAll()
+                byKey.removeAll(); failures.removeAll(); changedAt.removeAll(); declared.removeAll()
             }
             requestRefresh()
         case .update(.skipped):
@@ -137,11 +202,19 @@ final class SidebarPanelStore {
             guard epoch == event.epoch else { requestRefresh(); return }
             let key = PanelKey(pluginID: update.plugin_id, panelID: update.panel.id)
             guard declared.contains(key) else { requestRefresh(); return }
-            guard let panel = try? PluginPanel(update: update) else { requestRefresh(); return }
             revision += 1
-            changedAt[panel.id] = revision
-            byKey[panel.id] = panel
-            if panel.id == GraphPanelStore.panelKey { graph.panelUpdated() }
+            changedAt[key] = revision
+            do {
+                let panel = try PluginPanel(update: update)
+                byKey[key] = panel
+                failures.removeValue(forKey: key)
+                if key == GraphPanelStore.panelKey { graph.panelUpdated() }
+            } catch let error as PluginPanel.ParseError {
+                byKey.removeValue(forKey: key)
+                failures[key] = PanelFailure(key: key, title: update.panel.title, error: error)
+            } catch {
+                requestRefresh()
+            }
         }
     }
 
