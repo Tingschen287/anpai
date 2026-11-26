@@ -4182,9 +4182,24 @@ def read_root_session(root: Path, inherited_fd: int | None = None) -> Iterator[i
         descriptor = open_root_directory(root)
     else:
         try:
-            if inherited_fd < 3 or not stat.S_ISDIR(os.fstat(inherited_fd).st_mode):
+            if inherited_fd < 3:
                 raise ReadError("project_root_unsafe")
             descriptor = os.dup(inherited_fd)
+            try:
+                inherited = os.fstat(descriptor)
+                if not stat.S_ISDIR(inherited.st_mode):
+                    raise ReadError("project_root_unsafe")
+                # Compare before reading any project file; keep using the held descriptor afterwards.
+                declared_fd = open_root_directory(root)
+                try:
+                    declared = os.fstat(declared_fd)
+                    if (inherited.st_dev, inherited.st_ino) != (declared.st_dev, declared.st_ino):
+                        raise ReadError("project_root_unsafe")
+                finally:
+                    os.close(declared_fd)
+            except BaseException:
+                os.close(descriptor)
+                raise
         except OSError as exc:
             raise ReadError("project_root_unsafe") from exc
     token = _READ_ROOT.set((os.fspath(root), descriptor))
@@ -4873,11 +4888,12 @@ READ_HANDLERS = frozenset(
 )
 
 
-GLOBAL_VALUE_OPTIONS = ("--project", "--format", "--bound-root-fd")
+GLOBAL_VALUE_OPTIONS = ("--project", "--format")
 
 
-def invoked_command(argv: list[str]) -> str | None:
+def invoked_command(argv: list[str], *, service_read: bool = False) -> str | None:
     """First positional token of argv, i.e. the subcommand name, if any."""
+    value_options = GLOBAL_VALUE_OPTIONS + (("--bound-root-fd",) if service_read else ())
     index = 0
     while index < len(argv):
         token = argv[index]
@@ -4889,7 +4905,7 @@ def invoked_command(argv: list[str]) -> str | None:
                 token.startswith("--")
                 and "=" not in token
                 and len(token) > 2
-                and any(option.startswith(token) for option in GLOBAL_VALUE_OPTIONS)
+                and any(option.startswith(token) for option in value_options)
             ):
                 index += 1
             index += 1
@@ -4898,7 +4914,7 @@ def invoked_command(argv: list[str]) -> str | None:
     return None
 
 
-def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
+def build_parser(argv: list[str] | None = None, *, service_read: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Validate and operate a local Graph Engineering project."
     )
@@ -4906,7 +4922,8 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
         "--project",
         help="Project root or a path inside it; defaults to current directory",
     )
-    parser.add_argument("--bound-root-fd", type=int, help=argparse.SUPPRESS)
+    if service_read:
+        parser.add_argument("--bound-root-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--format", choices=("text", "json"), default="text")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -5071,7 +5088,7 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
     # The opt-in `amend` command is registered only when it is the command
     # being invoked, so --help, usage and "invalid choice" output stay
     # identical to the controller without it for every other invocation.
-    if invoked_command(sys.argv[1:] if argv is None else argv) != "amend":
+    if invoked_command(sys.argv[1:] if argv is None else argv, service_read=service_read) != "amend":
         return parser
     amend_parser = subparsers.add_parser(
         "amend",
@@ -5130,10 +5147,14 @@ def parse_read_arguments(parser: argparse.ArgumentParser, argv: list[str]) -> ar
 
 def main() -> int:
     argv = sys.argv[1:]
-    parser = build_parser(argv)
+    # Private service entry; the ordinary CLI never accepts a root descriptor.
+    service_read = bool(argv and argv[0] == "__graph_read_service")
+    if service_read:
+        argv = argv[1:]
+    parser = build_parser(argv, service_read=service_read)
     # 读取命令（read-*，含拼错的 read-xxx）：参数错误、任何异常都换成固定错误码，
     # stdout 与 stderr 都不出现原始异常或来源值。其余命令的输出与原来逐字一致。
-    read_invocation = (invoked_command(argv) or "").startswith("read-")
+    read_invocation = (invoked_command(argv, service_read=service_read) or "").startswith("read-")
     if read_invocation:
         warnings.simplefilter("ignore")
         args = parse_read_arguments(parser, argv)
@@ -5142,17 +5163,16 @@ def main() -> int:
     read_command = getattr(args, "handler", None) in READ_HANDLERS
     try:
         try:
-            if args.bound_root_fd is not None:
-                if not read_command or not args.project:
+            if service_read:
+                if not read_command or args.bound_root_fd is None or not args.project:
                     raise ReadError("argument_invalid")
-                # The caller opened the bound root. The path labels the response only.
                 root = Path(args.project)
                 if not root.is_absolute() or ".." in root.parts or "\x00" in args.project:
                     raise ReadError("project_root_unsafe")
             else:
                 root = resolve_project_root(args.project)
             if read_command:
-                with read_root_session(root, args.bound_root_fd):
+                with read_root_session(root, args.bound_root_fd if service_read else None):
                     result = args.handler(args, root)
             else:
                 result = args.handler(args, root)

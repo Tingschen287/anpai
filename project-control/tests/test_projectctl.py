@@ -2911,7 +2911,7 @@ last_error: ""
         descriptor = module.open_root_directory(nested)
         try:
             result = subprocess.run(
-                [sys.executable, str(PROJECTCTL), "--project", str(nested),
+                [sys.executable, str(PROJECTCTL), "__graph_read_service", "--project", str(nested),
                  "--bound-root-fd", str(descriptor), "--format", "json", "read-project"],
                 pass_fds=(descriptor,), capture_output=True, text=True, check=False,
             )
@@ -2920,9 +2920,126 @@ last_error: ""
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertTrue(json.loads(result.stdout)["error"].startswith("graph_unreadable:"), result.stdout)
         with (root / "README.md").open("rb") as file:
-            code, output = self._run_main_at(module, root, "--bound-root-fd", str(file.fileno()), "read-project")
-        self.assertEqual(code, 1, output)
-        self.assertTrue(json.loads(output)["error"].startswith("project_root_unsafe:"), output)
+            result = subprocess.run(
+                [sys.executable, str(PROJECTCTL), "__graph_read_service", "--project", str(root),
+                 "--bound-root-fd", str(file.fileno()), "--format", "json", "read-project"],
+                pass_fds=(file.fileno(),), capture_output=True, text=True, check=False,
+            )
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(json.loads(result.stdout)["error"].startswith("project_root_unsafe:"), result.stdout)
+
+    def _traced_root_read(self, roots, arguments, descriptor=None):
+        """Count successful regular-file opens in both synthetic project trees."""
+        identities = {}
+        for label, root in roots.items():
+            identities[label] = sorted({
+                (path.stat().st_dev, path.stat().st_ino)
+                for path in root.rglob("*") if path.is_file()
+            })
+        tracer = '''
+import os, runpy, sys
+identities = {label: set(map(tuple, values)) for label, values in %r.items()}
+real_open = os.open
+def counted(*args, **kwargs):
+    fd = real_open(*args, **kwargs)
+    info = os.fstat(fd)
+    for label, values in identities.items():
+        if (info.st_dev, info.st_ino) in values:
+            os.write(2, (label + "-body-open\\n").encode())
+    return fd
+os.open = counted
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+''' % identities
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", tracer, str(PROJECTCTL), *arguments],
+            pass_fds=() if descriptor is None else (descriptor,),
+            capture_output=True, text=True, check=False,
+        )
+        counts = {label: result.stderr.splitlines().count(label + "-body-open")
+                  for label in roots}
+        return result, counts
+
+    def test_public_cli_rejects_inherited_root_descriptors_before_reading(self) -> None:
+        self._init()
+        declared = self.root.resolve()
+        other = declared.parent / "other-project"
+        shutil.copytree(declared, other)
+        roots = {"declared": declared, "outside": other}
+        common = ["--project", str(declared), "--format", "json"]
+        control, counts = self._traced_root_read(roots, [*common, "read-project"])
+        self.assertEqual(control.returncode, 0, control.stdout + control.stderr)
+        self.assertGreater(counts["declared"], 0, "tracer must detect a real body open")
+        self.assertEqual(counts["outside"], 0)
+        for target in (declared, other):
+            with self.subTest(descriptor_target=target.name):
+                fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    result, counts = self._traced_root_read(
+                        roots, [*common, "--bound-root-fd", str(fd), "read-project"], fd
+                    )
+                finally:
+                    os.close(fd)
+                self.assertEqual((result.returncode, counts),
+                                 (2, {"declared": 0, "outside": 0}),
+                                 result.stdout + result.stderr)
+
+    def test_service_entry_checks_root_identity_before_any_body_open(self) -> None:
+        self._init()
+        declared = self.root.resolve()
+        other = declared.parent / "other-project"
+        shutil.copytree(declared, other)
+        roots = {"declared": declared, "outside": other}
+        for target in (declared, other):
+            with self.subTest(descriptor_target=target.name):
+                fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    result, counts = self._traced_root_read(
+                        roots, ["__graph_read_service", "--project", str(declared),
+                                "--bound-root-fd", str(fd), "--format", "json", "read-project"], fd
+                    )
+                finally:
+                    os.close(fd)
+                if target == declared:
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(json.loads(result.stdout)["result"]["project_root"], str(declared))
+                    self.assertGreater(counts["declared"], 0, "tracer must detect a real body open")
+                    self.assertEqual(counts["outside"], 0)
+                else:
+                    self.assertEqual((result.returncode, counts),
+                                     (1, {"declared": 0, "outside": 0}),
+                                     result.stdout + result.stderr)
+                    self.assertTrue(json.loads(result.stdout)["error"].startswith("project_root_unsafe:"))
+
+    def test_service_entry_does_not_execute_write_commands(self) -> None:
+        self._init()
+        root = self.root.resolve()
+        before = (root / "4.eval/control/events.jsonl").read_bytes()
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            result, counts = self._traced_root_read(
+                {"declared": root}, ["__graph_read_service", "--project", str(root),
+                                     "--bound-root-fd", str(fd), "--format", "json", "init"], fd
+            )
+        finally:
+            os.close(fd)
+        self.assertEqual((result.returncode, counts), (1, {"declared": 0}))
+        self.assertTrue(json.loads(result.stdout)["error"].startswith("argument_invalid:"))
+        self.assertEqual((root / "4.eval/control/events.jsonl").read_bytes(), before)
+
+    def test_inherited_session_keeps_verified_root_after_path_swap(self) -> None:
+        import types
+
+        anchor, _, outside, root = self._anchor_layout()
+        module = self._module("projectctl_verified_inherited_session")
+        descriptor = module.open_root_directory(root)
+        try:
+            with module.read_root_session(root, descriptor):
+                self._swap_to_symlink(anchor, outside)
+                result = module.command_read_file(types.SimpleNamespace(path="probe.txt"), root)
+        finally:
+            os.close(descriptor)
+        self.assertEqual(result["file"]["sha256"], hashlib.sha256(b"inside\n").hexdigest())
 
     def test_read_session_reuses_one_root_descriptor_for_the_whole_read(self) -> None:
         """R17：一次读取全程复用同一个根描述符。会话打开后再替换祖先，读到的仍是原项目；

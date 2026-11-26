@@ -166,7 +166,7 @@ class Reader:
         try:
             descriptor = open_project_root(root)
             try:
-                run = subprocess.run([*python, self.controller, '--project', str(root),
+                run = subprocess.run([*python, self.controller, '__graph_read_service', '--project', str(root),
                                       '--bound-root-fd', str(descriptor), '--format', 'json', command, *args],
                                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, pass_fds=(descriptor,), timeout=10, check=False)

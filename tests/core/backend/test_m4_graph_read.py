@@ -241,10 +241,9 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         opened.clear()
         try:
             with patch.object(graph_read.subprocess, 'run', side_effect=tracked):
-                try:
-                    summary = reader.read(parent, 'read-project')
-                except graph_read.APIError:
-                    summary = {}
+                with self.assertRaises(graph_read.APIError) as rejected:
+                    reader.read(parent, 'read-project')
+                self.assertEqual(rejected.exception.code, 'GRAPH_SOURCE_UNAVAILABLE')
                 after_open_swapped = opened.count(b'outside-open')
                 opened.clear()
                 # The next read begins with the link already in place and must reject it.
@@ -258,7 +257,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 held.rename(parent)
         self.assertEqual((missing_graph_opens, after_open_swapped, before_open_swapped), (0, 0, 0),
                          'outside opens: missing Graph, swapped after open, swapped before open')
-        self.assertEqual(summary.get('project', {}).get('id'), 'demo-project')
 
     def test_evidence_pages_cover_every_submitted_reference(self):
         route = self.evidence()
