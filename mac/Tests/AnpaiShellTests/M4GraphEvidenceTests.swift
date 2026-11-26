@@ -1,0 +1,416 @@
+import Foundation
+import Testing
+@testable import AnpaiShell
+
+// All writes are to synthetic projects under the fixture root. The controller,
+// Graph plugin, HTTP service and n075/n081 socket reader are the shipped ones.
+private let graphDriver = #"""
+import hashlib, http.client, json, os, socket, sys, threading, time
+from pathlib import Path
+from types import SimpleNamespace
+
+repo, root = map(Path, sys.argv[1:])
+sys.path.insert(0, str(repo))
+sys.path.insert(0, str(repo / 'svc'))
+from core.api import LocalService
+from core.backend import Backend, ledger
+from core.testing.m4_graph_ready import control, node, write, write_project
+from read_service import ProjectCtlClient, ReadServer
+
+workspace = root / 'workspace'
+workspace.mkdir()
+projects = {}
+for project in ('alpha-project', 'beta-project'):
+    path = workspace / project
+    write_project(path, project)
+    graph = json.loads((path / 'work-graph.yaml').read_text())
+    graph['nodes'][0]['name'] = 'Build fixture'
+    if project == 'alpha-project':
+        for i in range(55):
+            name = 'extra_%03d' % i
+            previous = 'followup' if i == 0 else 'extra_%03d' % (i - 1)
+            graph['nodes'].append(node(name, [previous]))
+            write(path, '3.prompts/goals/%s.md' % name, '# Synthetic goal\n')
+            write(path, '4.eval/loops/%s.md' % name, '# Synthetic evidence\n')
+    (path / 'work-graph.yaml').write_text(json.dumps(graph))
+    control(path, 'init', '--actor', 'fixture-planner')
+    control(path, 'start', 'build', '--actor', 'fixture-worker', '--model', 'fixture-model')
+    write(path, '2.code/build.txt', 'Synthetic artifact\n')
+    write(path, '4.eval/loops/build.md', 'Synthetic completed\n')
+    control(path, 'submit', 'build', '--actor', 'fixture-worker', '--summary', 'Fixture complete')
+    projects[project] = path
+
+store = ledger(root / 'data')
+store.register_principal('local', 'human', 'mac_signed')
+store.register_owner('local')
+backend = Backend(store, root / 'data', {'claude-code': SimpleNamespace(workspace=workspace)})
+service = None
+reader = None
+try:
+    backend.m3.start()
+    write(root / 'data/plugins/graph', 'projects.json', json.dumps({p: p for p in projects}))
+    def access(enabled, grants):
+        state = store.get_plugin_access('graph')
+        backend.handle('patch_v1_plugins_id', {'id': 'graph'}, {}, {'enabled': enabled, 'grants': grants},
+                       {'If-Match': '"%d"' % state['revision'], 'Idempotency-Key': os.urandom(8).hex()})
+    access(True, ['panels.update'])
+    service = LocalService(root / 'data', backend=backend, events=backend.events).start()
+    def panel_ready():
+        conn = http.client.HTTPConnection(*service.address, timeout=5)
+        try:
+            conn.request('GET', '/v1/plugins/graph/panels/directory',
+                         headers={'Authorization': 'Bearer ' + service.token})
+            response = conn.getresponse()
+            return response.status == 200 and len(json.loads(response.read())['data']['items']) == 2
+        finally:
+            conn.close()
+    deadline = time.monotonic() + 30
+    while not panel_ready():
+        if time.monotonic() > deadline: raise RuntimeError('panel unavailable')
+        time.sleep(.05)
+    sock = root / 'read.sock'
+    reader = ReadServer(str(sock), ProjectCtlClient(str(repo / 'project-control/projectctl.py')))
+    thread = threading.Thread(target=reader.serve_forever, daemon=True)
+    thread.start()
+    def directory(project):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.connect(str(sock))
+            conn.sendall(json.dumps({'op': 'node_directory', 'project': str(projects[project])}).encode() + b'\n')
+            response = json.loads(conn.makefile('rb').readline())
+        assert response['ok']
+        keys = ('id', 'short_name', 'status', 'latest_attempt')
+        return sorted(({k: row[k] for k in keys} for row in response['result']['nodes']), key=lambda r: r['id'])
+    artifact = projects['alpha-project'] / '2.code/build.txt'
+    original = artifact.read_bytes()
+    digest = hashlib.sha256(original).hexdigest()
+    outside = root / 'outside.txt'
+    outside.write_text('Synthetic outside content')
+    outside_identity = (outside.stat().st_dev, outside.stat().st_ino)
+    real_open = os.open
+    outside_opens = []
+    def tracked_open(*args, **kwargs):
+        fd = real_open(*args, **kwargs)
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == outside_identity: outside_opens.append(True)
+        return fd
+    print(json.dumps({'base': service.origin, 'token_file': str(root / 'data/run/token'),
+                      'expected': directory('alpha-project'), 'sha256': digest}), flush=True)
+    for line in sys.stdin:
+        try:
+            command = json.loads(line)['command']
+            if command == 'missing': artifact.unlink()
+            elif command == 'changed': artifact.write_bytes(b'changed synthetic artifact\n')
+            elif command == 'restore':
+                if artifact.is_symlink(): artifact.unlink()
+                artifact.write_bytes(original)
+            elif command == 'outside':
+                artifact.unlink()
+                artifact.symlink_to(outside)
+                os.open = tracked_open
+            elif command == 'revoke': access(True, [])
+            elif command == 'grant': access(True, ['panels.update'])
+            elif command == 'directory':
+                print(json.dumps({'items': directory('alpha-project')}), flush=True)
+                continue
+            elif command == 'review':
+                report = '4.eval/reports/review.md'
+                write(projects['alpha-project'], report, 'Synthetic review\n')
+                control(projects['alpha-project'], 'review', 'build', '--decision', 'accept',
+                        '--reviewer', 'fixture-reviewer', '--route-class', 'balanced', '--model', 'fixture-model',
+                        '--report', report, '--reason', 'Synthetic review passed')
+            elif command == 'second':
+                report = '4.eval/reports/rework.md'
+                write(projects['alpha-project'], report, 'Synthetic rework\n')
+                control(projects['alpha-project'], 'review', 'build', '--decision', 'rework',
+                        '--reviewer', 'fixture-reviewer', '--route-class', 'balanced', '--model', 'fixture-model',
+                        '--report', report, '--reason', 'Synthetic rework', '--blocker', 'Synthetic correction')
+                control(projects['alpha-project'], 'start', 'build', '--actor', 'fixture-worker', '--model', 'fixture-model')
+                write(projects['alpha-project'], '2.code/build.txt', 'Synthetic second artifact\n')
+                write(projects['alpha-project'], '4.eval/loops/build.md', 'Synthetic second attempt\n')
+                control(projects['alpha-project'], 'submit', 'build', '--actor', 'fixture-worker', '--summary', 'Second attempt')
+            elif command == 'outside-count':
+                print(json.dumps({'count': len(outside_opens)}), flush=True)
+                continue
+            else: raise ValueError('unknown command')
+            print(json.dumps({'ok': True}), flush=True)
+        except Exception as error:
+            print(json.dumps({'error': type(error).__name__}), flush=True)
+finally:
+    os.open = real_open if 'real_open' in globals() else os.open
+    if reader is not None:
+        reader.shutdown(); reader.server_close(); thread.join()
+    if service is not None: service.close()
+    backend.close(); store.close()
+"""#
+
+private enum GraphFixtureError: Error { case invalid, failed, timeout }
+
+private final class GraphFixture {
+    let root: URL
+    let base: URL
+    let token: URL
+    let expected: [GraphNode]
+    let sha256: String
+    private let process = Process()
+    private let input: FileHandle
+    private let output: FileHandle
+
+    init() throws {
+        let env = ProcessInfo.processInfo.environment
+        let repo = env["ANPAI_M4_PRODUCT_ROOT"].map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+        let parent = env["ANPAI_M4_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: "/private/tmp")
+        root = parent.appendingPathComponent("g-" + UUID().uuidString.prefix(12))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let guards = root.appendingPathComponent("guard")
+        try FileManager.default.createDirectory(at: guards, withIntermediateDirectories: false)
+        for name in ["claude", "codex", "grok", "kimi", "gemini", "opencode", "acp", "qwen", "agy"] {
+            let file = guards.appendingPathComponent(name)
+            try Data("#!/bin/sh\nexit 99\n".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        }
+        let localPython = repo.appendingPathComponent(".venv-dev/bin/python").path
+        let python = env["ANPAI_M4_PYTHON"] ?? env["ANPAI_CONTRACT_PYTHON"]
+            ?? (FileManager.default.isExecutableFile(atPath: localPython) ? localPython
+                : FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/python3.12").path)
+        let stdin = Pipe(), stdout = Pipe()
+        input = stdin.fileHandleForWriting; output = stdout.fileHandleForReading
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-B", "-c", graphDriver, repo.path, root.path]
+        process.currentDirectoryURL = repo
+        process.environment = ["HOME": root.path, "TMPDIR": root.path, "LC_ALL": "C",
+                               "PATH": guards.path + ":/usr/bin:/bin:/usr/sbin:/sbin", "PYTHONDONTWRITEBYTECODE": "1"]
+        process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
+        try process.run()
+        do {
+            let response = try Self.read(output)
+            guard let address = response["base"] as? String, let url = URL(string: address),
+                  let tokenPath = response["token_file"] as? String, let hash = response["sha256"] as? String,
+                  let rows = response["expected"] else { throw GraphFixtureError.invalid }
+            base = url; token = URL(fileURLWithPath: tokenPath); sha256 = hash
+            expected = try JSONDecoder().decode([GraphNode].self, from: JSONSerialization.data(withJSONObject: rows))
+        } catch {
+            try? input.close(); process.waitUntilExit()
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    @discardableResult func command(_ name: String) throws -> [String: Any] {
+        var data = try JSONSerialization.data(withJSONObject: ["command": name]); data.append(10)
+        try input.write(contentsOf: data)
+        let result = try Self.read(output)
+        if result["error"] != nil { throw GraphFixtureError.failed }
+        return result
+    }
+
+    func stop() throws {
+        try input.close(); process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw GraphFixtureError.failed }
+        try FileManager.default.removeItem(at: root)
+    }
+
+    private static func read(_ input: FileHandle) throws -> [String: Any] {
+        var data = Data()
+        while let byte = try input.read(upToCount: 1), !byte.isEmpty {
+            if byte[0] == 10 { break }
+            data.append(byte)
+            if data.count > 200_000 { throw GraphFixtureError.invalid }
+        }
+        guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw GraphFixtureError.invalid
+        }
+        return value
+    }
+}
+
+private actor GraphTransport: APITransport {
+    let local = APILocalTransport()
+    private var path: String?
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var held = false
+    private(set) var reads: [String: Int] = [:]
+
+    func arm(_ path: String) { self.path = path; held = false }
+    func release() { path = nil; continuation?.resume(); continuation = nil }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let path = request.url?.path ?? ""
+        reads[path, default: 0] += 1
+        let result = try await local.data(for: request)
+        if self.path == path {
+            self.path = nil; held = true
+            await withCheckedContinuation { continuation = $0 }
+        }
+        return result
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { try await local.socket(for: request) }
+}
+
+@MainActor private func waitUntil(_ body: () async -> Bool) async throws {
+    for _ in 0..<1000 {
+        if await body() { return }
+        try await Task.sleep(for: .milliseconds(20))
+    }
+    throw GraphFixtureError.timeout
+}
+
+@MainActor private func withGraph(_ body: (GraphFixture, SidebarPanelStore, GraphTransport) async throws -> Void) async throws {
+    let fixture = try GraphFixture()
+    let transport = GraphTransport()
+    let client = try APIClient(baseURL: fixture.base, tokenFile: fixture.token, transport: transport)
+    let sidebar = SidebarPanelStore(client: client)
+    do {
+        await sidebar.refresh()
+        #expect(sidebar.panels.contains { $0.id == GraphPanelStore.panelKey })
+        await sidebar.graph.checkAccess()
+        await sidebar.graph.waitForLoad()
+        try await body(fixture, sidebar, transport)
+        await transport.release()
+        sidebar.graph.clearAccess()
+        try fixture.stop()
+    } catch {
+        await transport.release()
+        sidebar.graph.clearAccess()
+        try? fixture.stop()
+        throw error
+    }
+}
+
+@MainActor private func selectArtifact(_ graph: GraphPanelStore) async throws -> GraphEvidence {
+    graph.selectProject("alpha-project"); await graph.waitForLoad()
+    graph.selectNode("build"); await graph.waitForLoad()
+    return try #require(graph.evidence.first { $0.path == "2.code/build.txt" })
+}
+
+@Suite(.serialized)
+struct M4GraphEvidenceTests {
+    @Test @MainActor func graphDirectory() async throws {
+        try await withGraph { fixture, sidebar, transport in
+            let graph = sidebar.graph
+            #expect(graph.projects.map(\.id) == ["alpha-project", "beta-project"])
+            graph.selectProject("alpha-project"); await graph.waitForLoad()
+            #expect(graph.nodes == fixture.expected)
+            #expect(graph.nodes.count > 50)
+            #expect(graph.nodes.first { $0.id == "followup" }?.latest_attempt == nil)
+            #expect(await transport.reads["/v1/plugins/graph/projects/alpha-project/nodes", default: 0] >= 2)
+            graph.selectProject("beta-project")
+            #expect(graph.nodes.isEmpty && graph.evidence.isEmpty && graph.detail == nil)
+            await graph.waitForLoad()
+            #expect(graph.projectID == "beta-project")
+            #expect(graph.nodes.count == 2)
+        }
+    }
+
+    @Test @MainActor func evidenceHash() async throws {
+        try await withGraph { fixture, sidebar, _ in
+            let graph = sidebar.graph
+            let item = try await selectArtifact(graph)
+            #expect(item.submitted_sha256 == fixture.sha256)
+            #expect(graph.attempt == 1)
+            graph.selectEvidence(item.id); await graph.waitForLoad()
+            let detail = try #require(graph.detail)
+            #expect(detail.project == "alpha-project" && detail.node == "build" && detail.attempt == 1)
+            #expect(detail.path == "2.code/build.txt" && detail.submitted_sha256 == fixture.sha256)
+            #expect(detail.current_sha256 == fixture.sha256 && detail.verified)
+            try fixture.command("missing")
+            graph.selectEvidence(item.id); await graph.waitForLoad()
+            #expect(graph.error == .evidenceNotFound && graph.detail == nil)
+            try fixture.command("changed")
+            graph.selectEvidence(item.id); await graph.waitForLoad()
+            #expect(graph.error == .evidenceChanged && graph.detail == nil)
+            try fixture.command("restore")
+            graph.selectEvidence(item.id); await graph.waitForLoad()
+            #expect(graph.detail?.verified == true)
+        }
+    }
+
+    @Test @MainActor func rejectOutsideProject() async throws {
+        try await withGraph { fixture, sidebar, _ in
+            let graph = sidebar.graph
+            let item = try await selectArtifact(graph)
+            try fixture.command("outside")
+            graph.selectEvidence(item.id); await graph.waitForLoad()
+            #expect(graph.error == .evidenceOutsideProject && graph.detail == nil)
+            #expect(try fixture.command("outside-count")["count"] as? Int == 0)
+        }
+    }
+
+    @Test @MainActor func selectionAndAuthorizationFenceLateResponses() async throws {
+        try await withGraph { fixture, sidebar, transport in
+            let graph = sidebar.graph
+            let alpha = "/v1/plugins/graph/projects/alpha-project/nodes"
+            await transport.arm(alpha)
+            graph.selectProject("alpha-project")
+            try await waitUntil { await transport.held }
+            graph.selectProject("beta-project"); await graph.waitForLoad()
+            await transport.release()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(graph.projectID == "beta-project" && graph.nodes.count == 2)
+            let item = try await selectArtifact(graph)
+            let detailPath = alpha + "/build/attempts/1/evidence/" + item.id
+            await transport.arm(detailPath)
+            graph.selectEvidence(item.id)
+            try await waitUntil { await transport.held }
+            try fixture.command("revoke")
+            await graph.checkAccess()
+            #expect(!graph.authorized && graph.projects.isEmpty && graph.nodes.isEmpty && graph.detail == nil)
+            await transport.release()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(graph.detail == nil && graph.error == .forbidden)
+            try fixture.command("grant")
+            await graph.checkAccess(); await graph.waitForLoad()
+            #expect(graph.authorized && graph.projectID == nil && graph.projects.count == 2)
+        }
+    }
+
+    @Test @MainActor func attemptChangeDiscardsLateEvidence() async throws {
+        try await withGraph { fixture, sidebar, transport in
+            let graph = sidebar.graph
+            try fixture.command("second")
+            graph.selectProject("alpha-project"); await graph.waitForLoad()
+            graph.selectNode("build"); await graph.waitForLoad()
+            #expect(graph.attempt == 2)
+            let oldPath = "/v1/plugins/graph/projects/alpha-project/nodes/build/attempts/1/evidence"
+            await transport.arm(oldPath)
+            graph.selectAttempt(1)
+            try await waitUntil { await transport.held }
+            graph.selectAttempt(2)
+            #expect(graph.evidence.isEmpty && graph.detail == nil)
+            await graph.waitForLoad()
+            let expected = graph.evidence
+            #expect(!expected.isEmpty && graph.attempt == 2)
+            await transport.release()
+            try await Task.sleep(for: .milliseconds(100))
+            #expect(graph.attempt == 2 && graph.evidence == expected)
+        }
+    }
+
+    @Test @MainActor func expiredCursorReloadsFullDirectory() async throws {
+        try await withGraph { fixture, sidebar, transport in
+            let graph = sidebar.graph
+            let path = "/v1/plugins/graph/projects/alpha-project/nodes"
+            await transport.arm(path)
+            graph.selectProject("alpha-project")
+            try await waitUntil { await transport.held }
+            try fixture.command("review")
+            await transport.release()
+            await graph.waitForLoad()
+            let rows = try #require(fixture.command("directory")["items"])
+            let expected = try JSONDecoder().decode([GraphNode].self, from: JSONSerialization.data(withJSONObject: rows))
+            #expect(graph.nodes == expected && graph.nodes.count > 50)
+            #expect(graph.error == nil)
+            #expect(await transport.reads[path, default: 0] >= 4)
+        }
+    }
+
+    @Test func explicitErrorsAreDistinct() {
+        let codes = ["EVIDENCE_NOT_FOUND", "EVIDENCE_CHANGED", "EVIDENCE_OUTSIDE_PROJECT",
+                     "GRAPH_BINDING_MISMATCH", "GRAPH_SNAPSHOT_CHANGED", "GRAPH_SOURCE_UNAVAILABLE", "CURSOR_EXPIRED"]
+        let states = codes.compactMap(GraphPanelError.init(rawValue:))
+        #expect(states.count == 7)
+        #expect(Set(states.map(\.message)).count == 7)
+    }
+}

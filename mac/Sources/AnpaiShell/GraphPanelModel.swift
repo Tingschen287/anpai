@@ -1,0 +1,302 @@
+import Foundation
+import Observation
+
+struct GraphProject: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let short_name: String?
+}
+
+struct GraphNode: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let short_name: String?
+    let status: String
+    let latest_attempt: Int?
+}
+
+struct GraphEvidence: Decodable, Equatable, Identifiable, Sendable {
+    let id: String
+    let path: String
+    let kind: String
+    let type: String
+    let submitted_sha256: String
+}
+
+struct GraphEvidenceDetail: Decodable, Equatable, Sendable {
+    let project: String
+    let node: String
+    let attempt: Int
+    let version: String
+    let id: String
+    let path: String
+    let kind: String
+    let type: String
+    let submitted_sha256: String
+    let current_sha256: String
+    let verified: Bool
+}
+
+private struct GraphPage<Item: Decodable & Sendable>: Decodable, Sendable {
+    let project: String?
+    let node: String?
+    let attempt: Int?
+    let version: String
+    let items: [Item]
+    let next_cursor: String?
+}
+
+enum GraphPanelError: String, Equatable {
+    case evidenceNotFound = "EVIDENCE_NOT_FOUND"
+    case evidenceChanged = "EVIDENCE_CHANGED"
+    case evidenceOutsideProject = "EVIDENCE_OUTSIDE_PROJECT"
+    case bindingMismatch = "GRAPH_BINDING_MISMATCH"
+    case snapshotChanged = "GRAPH_SNAPSHOT_CHANGED"
+    case sourceUnavailable = "GRAPH_SOURCE_UNAVAILABLE"
+    case cursorExpired = "CURSOR_EXPIRED"
+    case forbidden = "FORBIDDEN"
+    case unavailable
+
+    var message: String {
+        switch self {
+        case .evidenceNotFound: "证据不存在"
+        case .evidenceChanged: "证据已变化，核验失败"
+        case .evidenceOutsideProject: "证据引用超出项目范围"
+        case .bindingMismatch: "证据与项目、节点或尝试不匹配"
+        case .snapshotChanged: "Graph 数据已变化，请刷新"
+        case .sourceUnavailable: "Graph 数据源不可用"
+        case .cursorExpired: "目录已变化，请刷新"
+        case .forbidden: "Graph 面板未获授权"
+        case .unavailable: "Graph 读取失败"
+        }
+    }
+
+    init(_ error: any Error) {
+        if case APIClientError.remote(_, let code) = error {
+            self = Self(rawValue: code) ?? .unavailable
+        } else {
+            self = .unavailable
+        }
+    }
+}
+
+/// The only Graph data source is the local API. Selection generations fence
+/// every response, including responses that arrive after cancellation.
+@MainActor @Observable
+final class GraphPanelStore {
+    static let panelKey = PanelKey(pluginID: "graph", panelID: "directory")
+    private let client: APIClient
+    private var generation = 0
+    private var accessGeneration = 0
+    private var accessRevision: Int?
+    private var operation: Task<Void, Never>?
+    private(set) var projects: [GraphProject] = []
+    private(set) var nodes: [GraphNode] = []
+    private(set) var evidence: [GraphEvidence] = []
+    private(set) var detail: GraphEvidenceDetail?
+    private(set) var projectID: String?
+    private(set) var nodeID: String?
+    private(set) var attempt: Int?
+    private(set) var evidenceID: String?
+    private(set) var evidenceVersion: String?
+    private(set) var error: GraphPanelError?
+    private(set) var loading = false
+    private(set) var authorized = false
+
+    init(client: APIClient) { self.client = client }
+
+    private func invalidate() -> Int {
+        generation += 1
+        operation?.cancel()
+        operation = nil
+        loading = false
+        return generation
+    }
+
+    private func clearEvidence() {
+        evidence = []; detail = nil; evidenceID = nil; evidenceVersion = nil
+    }
+
+    private func clearSelection() {
+        projectID = nil; nodeID = nil; attempt = nil; nodes = []
+        clearEvidence()
+    }
+
+    func clearAccess() {
+        accessGeneration += 1
+        invalidate()
+        authorized = false; accessRevision = nil
+        projects = []; clearSelection(); error = nil
+    }
+
+    /// Plugin settings currently have no change event. Recheck while the panel
+    /// is mounted; a failed check also invalidates all previously read data.
+    func checkAccess() async {
+        let ticket = accessGeneration
+        do {
+            let plugin = try await client.get(["v1", "plugins", "graph"], as: AnpaiAPI.Plugin.self)
+            try Task.checkCancellation()
+            guard ticket == accessGeneration else { return }
+            let allowed = plugin.id == "graph" && plugin.enabled && plugin.grants.contains("panels.update")
+                && plugin.panels.contains { $0.id == "directory" && $0.kind == "list" && $0.slot == "right" }
+            guard allowed else { clearAccess(); error = .forbidden; return }
+            if !authorized || accessRevision != plugin.revision {
+                clearAccess()
+                authorized = true; accessRevision = plugin.revision
+                reload()
+            }
+        } catch {
+            guard ticket == accessGeneration, !(error is CancellationError) else { return }
+            clearAccess(); self.error = GraphPanelError(error)
+        }
+    }
+
+    func run() async {
+        defer { clearAccess() }
+        while !Task.isCancelled {
+            await checkAccess()
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+        }
+    }
+
+    func panelUpdated() {
+        if authorized { reload() }
+    }
+
+    func reload() {
+        let token = invalidate()
+        projects = []; clearSelection(); error = nil
+        guard authorized else { return }
+        loading = true
+        operation = Task { await self.loadProjects(token) }
+    }
+
+    func selectProject(_ id: String) {
+        let token = invalidate()
+        clearSelection(); error = nil
+        guard authorized, projects.contains(where: { $0.id == id }) else { return }
+        projectID = id; loading = true
+        operation = Task { await self.loadNodes(id, token) }
+    }
+
+    func selectNode(_ id: String) {
+        invalidate()
+        nodeID = nil; attempt = nil; clearEvidence(); error = nil
+        guard authorized, let selected = nodes.first(where: { $0.id == id }) else { return }
+        nodeID = id
+        if let latest = selected.latest_attempt { selectAttempt(latest) }
+    }
+
+    func selectAttempt(_ value: Int) {
+        let token = invalidate()
+        attempt = nil; clearEvidence(); error = nil
+        guard authorized, let projectID, let nodeID,
+              let latest = nodes.first(where: { $0.id == nodeID })?.latest_attempt,
+              value > 0, value <= latest else { return }
+        attempt = value; loading = true
+        operation = Task { await self.loadEvidence(projectID, nodeID, value, token) }
+    }
+
+    func selectEvidence(_ id: String) {
+        let token = invalidate()
+        detail = nil; evidenceID = nil; error = nil
+        guard authorized, let projectID, let nodeID, let attempt, let version = evidenceVersion,
+              let item = evidence.first(where: { $0.id == id }) else { return }
+        evidenceID = id; loading = true
+        operation = Task { await self.loadDetail(projectID, nodeID, attempt, version, item, token) }
+    }
+
+    func waitForLoad() async { await operation?.value }
+
+    private func path(_ project: String, _ node: String, _ attempt: Int) -> [String] {
+        ["v1", "plugins", "graph", "projects", project, "nodes", node, "attempts", String(attempt), "evidence"]
+    }
+
+    /// Each response has at most 50 rows. A repeated cursor, duplicate ID,
+    /// mixed version, or runaway pagination is an error, never truncation.
+    private func pages<Item: Decodable & Identifiable & Sendable>(
+        _ path: [String], project: String? = nil, node: String? = nil, attempt: Int? = nil
+    ) async throws -> (String, [Item]) where Item.ID == String {
+        var cursor: String?, version: String?, seenCursors: Set<String> = [], seenIDs: Set<String> = []
+        var items: [Item] = []
+        for _ in 0..<4096 {
+            var query = ["limit": "50"]
+            if let cursor { query["cursor"] = cursor }
+            let page = try await client.get(path, query: query, as: GraphPage<Item>.self)
+            try Task.checkCancellation()
+            guard !page.version.isEmpty, page.items.count <= 50,
+                  version == nil || version == page.version,
+                  page.project == project, page.node == node, page.attempt == attempt,
+                  page.items.allSatisfy({ seenIDs.insert($0.id).inserted }) else { throw APIClientError.invalidResponse }
+            version = page.version
+            items.append(contentsOf: page.items)
+            guard let next = page.next_cursor else { return (page.version, items) }
+            guard !next.isEmpty, seenCursors.insert(next).inserted else { throw APIClientError.invalidResponse }
+            cursor = next
+        }
+        throw APIClientError.invalidResponse
+    }
+
+    private func retry<T>(_ work: () async throws -> T) async throws -> T {
+        do { return try await work() }
+        catch APIClientError.remote(_, let code) where code == "CURSOR_EXPIRED" || code == "GRAPH_SNAPSHOT_CHANGED" {
+            try Task.checkCancellation()
+            return try await work()
+        }
+    }
+
+    private func failed(_ problem: any Error, _ token: Int) {
+        guard token == generation, !(problem is CancellationError) else { return }
+        loading = false
+        error = GraphPanelError(problem)
+        if error == .forbidden { clearAccess(); error = .forbidden }
+    }
+
+    private func loadProjects(_ token: Int) async {
+        do {
+            let (_, values): (String, [GraphProject]) = try await retry {
+                try await pages(["v1", "plugins", "graph", "projects"])
+            }
+            guard token == generation, authorized else { return }
+            projects = values; loading = false
+        } catch { failed(error, token) }
+    }
+
+    private func loadNodes(_ project: String, _ token: Int) async {
+        do {
+            let (_, values): (String, [GraphNode]) = try await retry {
+                try await pages(["v1", "plugins", "graph", "projects", project, "nodes"], project: project)
+            }
+            guard token == generation, authorized, projectID == project else { return }
+            nodes = values; loading = false
+        } catch { failed(error, token) }
+    }
+
+    private func loadEvidence(_ project: String, _ node: String, _ attempt: Int, _ token: Int) async {
+        do {
+            let (version, values): (String, [GraphEvidence]) = try await retry {
+                try await pages(path(project, node, attempt), project: project, node: node, attempt: attempt)
+            }
+            guard token == generation, authorized, projectID == project, nodeID == node, self.attempt == attempt else { return }
+            evidenceVersion = version; evidence = values; loading = false
+        } catch { failed(error, token) }
+    }
+
+    private func loadDetail(_ project: String, _ node: String, _ attempt: Int, _ version: String,
+                            _ item: GraphEvidence, _ token: Int) async {
+        do {
+            let result = try await client.get(path(project, node, attempt) + [item.id], query: ["version": version],
+                                              as: GraphEvidenceDetail.self)
+            guard token == generation, authorized, projectID == project, nodeID == node,
+                  self.attempt == attempt, evidenceID == item.id, evidenceVersion == version else { return }
+            guard result.project == project, result.node == node, result.attempt == attempt,
+                  result.version == version, result.id == item.id, result.path == item.path,
+                  result.kind == item.kind, result.type == item.type, result.submitted_sha256 == item.submitted_sha256,
+                  result.verified, result.current_sha256 == result.submitted_sha256 else { throw APIClientError.invalidResponse }
+            detail = result; loading = false
+        } catch APIClientError.remote(_, let code) where code == "GRAPH_SNAPSHOT_CHANGED" || code == "CURSOR_EXPIRED" {
+            guard token == generation else { return }
+            // The old list version is no longer a valid basis for verification.
+            clearEvidence(); error = GraphPanelError(rawValue: code); loading = true
+            operation = Task { await self.loadEvidence(project, node, attempt, token) }
+        } catch { failed(error, token) }
+    }
+}

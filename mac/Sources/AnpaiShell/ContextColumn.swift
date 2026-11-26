@@ -20,7 +20,10 @@ public struct ContextColumn: View {
                 Text("面板").font(.system(size: 15, weight: .semibold))
                     .accessibilityIdentifier("context-title")
                 Spacer()
-                SmallIconButton("arrow.clockwise", help: "刷新") { Task { await panels.refresh() } }
+                SmallIconButton("arrow.clockwise", help: "刷新") {
+                    panels.graph.reload()
+                    Task { await panels.refresh() }
+                }
                 SmallIconButton("xmark", help: "收起", action: close)
             }
             .padding(.leading, Space.m).padding(.trailing, Space.xs)
@@ -40,7 +43,11 @@ public struct ContextColumn: View {
                             Text("面板读取失败").font(.caption).foregroundStyle(ShellPalette.muted(dark))
                         }
                         ForEach(panels.panels) { panel in
-                            PluginPanelView(panel: panel)
+                            if panel.id == GraphPanelStore.panelKey {
+                                GraphPanelView(panel: panel, graph: panels.graph)
+                            } else {
+                                PluginPanelView(panel: panel)
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
