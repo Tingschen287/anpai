@@ -24,6 +24,15 @@ class DispatchLedger:
             self.db.execute(
                 'CREATE TABLE IF NOT EXISTS dispatch_roles (run_id TEXT PRIMARY KEY REFERENCES runs(id), '
                 'role TEXT NOT NULL, rules_revision INTEGER NOT NULL, applied_rules TEXT NOT NULL)')
+            self.db.execute(
+                'CREATE TABLE IF NOT EXISTS dispatch_superseded_resources ('
+                'resource_id TEXT PRIMARY KEY REFERENCES input_resources(id), '
+                'session_id TEXT NOT NULL REFERENCES sessions(id), '
+                'replacement_session_id TEXT NOT NULL REFERENCES sessions(id))')
+            self.db.execute(
+                'CREATE TRIGGER IF NOT EXISTS dispatch_superseded_no_lease BEFORE INSERT ON input_leases '
+                'WHEN EXISTS(SELECT 1 FROM dispatch_superseded_resources WHERE resource_id=NEW.resource_id) '
+                "BEGIN SELECT RAISE(ABORT,'CONFLICT'); END")
 
     def rules(self):
         with self.store._lock:
@@ -158,7 +167,7 @@ class DispatchLedger:
             return bool(row and row[0])
 
     def fence_unused_input_resource(self, old_session, new_session):
-        """Keep unused old sessions and their replacement behind the same lease."""
+        """Permanently retire the old resource when its replacement is created."""
         with self.store._write():
             if not (self.unused_input_resource(old_session) and self.unused_input_resource(new_session)):
                 raise StoreError('CONFLICT', 'original input resource is not unused')
@@ -168,7 +177,11 @@ class DispatchLedger:
                                   (new_session,)).fetchone()[0]
             if old == new:
                 raise StoreError('CONFLICT', 'replacement resource is not new')
-            self.db.execute('UPDATE session_input_resources SET resource_id=? WHERE resource_id=?', (new, old))
+            # Keep the old session readable on its original resource. Fencing
+            # the resource also covers any other session linked to that native
+            # resource, and the trigger guards every lease acquisition path.
+            self.db.execute('INSERT INTO dispatch_superseded_resources VALUES(?,?,?)',
+                            (old, old_session, new_session))
 
     def check_turn_available(self, session_id, turn_id):
         """Check the turn resource and inbox guards before taking a lease.

@@ -13,6 +13,7 @@ from core.api import APIError
 from core.backend import graph_dispatch, graph_handoff
 from core.backend import Backend, ledger
 from core.backend.events import rows
+from core.store import Store, StoreError
 from core.testing import TestMode, load
 from core.testing.m4_graph_ready import control, write
 from core.testing.m4_graph_recovery import GraphRecovery
@@ -440,6 +441,12 @@ class RecoveryFixtureTests(unittest.TestCase):
         state = self.fixture.read()
         sid = state['run_request']['session_id']
         backend, store = restart(self)
+        old = store.get_session(sid)
+        alias = 'synthetic-old-session-alias'
+        old_resource = store.lease_status(sid)['resource_id']
+        store.create_session(alias, old['bot_id'], old['cli'], 'dispatch', old['workdir'],
+                             bot_version=old['bot_version'])
+        store.link_session_resource(alias, old_resource)
         entered, proceed = threading.Event(), threading.Event()
         fence = backend.dispatch_ledger.fence_unused_input_resource
 
@@ -471,13 +478,23 @@ class RecoveryFixtureTests(unittest.TestCase):
                 with self.assertRaises(APIError) as blocked:
                     competing.result(timeout=20)
         self.assertEqual((status, blocked.exception.status), (201, 409))
-        self.assertEqual(store.lease_status(sid)['resource_id'], store.lease_status(run['session_id'])['resource_id'])
+        new_resource = store.lease_status(run['session_id'])['resource_id']
+        self.assertNotEqual(old_resource, new_resource)
+        held, = rows(store, 'SELECT lease_id,generation,principal FROM input_leases WHERE resource_id=?',
+                     new_resource)
+        handle = dict(lease_id=held['lease_id'], generation=held['generation'], principal=held['principal'])
+        self.assertFalse(store.lease_status(sid, **handle)['can_write'])
+        self.assertFalse(store.lease_status(alias, **handle)['can_write'])
+        self.assertTrue(store.lease_status(run['session_id'], **handle)['can_write'])
+        with self.assertRaises(StoreError) as blocked:
+            store.acquire_lease(old_resource, 'synthetic-principal', 'window', '2099-01-01T00:00:00Z')
+        self.assertEqual(blocked.exception.code, 'CONFLICT')
         self.fixture.wait(lambda: any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
         self.testmode.inject(run['session_id'], {'steps': []})
         self.fixture.wait(lambda: store.get_run(run['id'])['status'] == 'done'
                           and not any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
 
-    def test_recovered_sessions_share_the_lease_fence_after_restart(self):
+    def test_superseded_session_stays_read_only_after_replacement_and_restart(self):
         self.scenario('start', 'after_start_commit')
         state = self.fixture.read()
         old_sid = state['run_request']['session_id']
@@ -487,7 +504,6 @@ class RecoveryFixtureTests(unittest.TestCase):
         self.assertEqual(status, 201)
         new_sid = run['session_id']
         self.assertNotEqual(old_sid, new_sid)
-        self.assertEqual(store.lease_status(old_sid)['resource_id'], store.lease_status(new_sid)['resource_id'])
         with self.assertRaises(APIError) as blocked:
             backend.handle('post_session_lease_acquire', {'id': old_sid}, {}, {'holder': 'terminal'},
                            {'Idempotency-Key': 'old-while-new-runs'})
@@ -497,13 +513,45 @@ class RecoveryFixtureTests(unittest.TestCase):
         self.fixture.wait(lambda: store.get_run(run['id'])['status'] == 'done'
                           and not any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
         backend, store = restart(self)
-        self.assertEqual(store.lease_status(old_sid)['resource_id'], store.lease_status(new_sid)['resource_id'])
-        _, lease = backend.handle('post_session_lease_acquire', {'id': old_sid}, {}, {'holder': 'terminal'},
-                                  {'Idempotency-Key': 'old-after-restart'})
-        self.assertTrue(lease['can_write'])
+        try:
+            old_status, lease = backend.handle('post_session_lease_acquire', {'id': old_sid}, {},
+                                               {'holder': 'terminal'}, {'Idempotency-Key': 'old-after-restart'})
+        except APIError as exc:
+            old_status, lease = exc.status, None
+        if lease is None:
+            new_status, lease = backend.handle('post_session_lease_acquire', {'id': new_sid}, {},
+                                               {'holder': 'terminal'}, {'Idempotency-Key': 'new-after-restart'})
+            self.assertEqual(new_status, 201)
+        headers = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        old_view = backend.handle('get_session_lease', {'id': old_sid}, {}, None, headers)[1]
+        new_view = backend.handle('get_session_lease', {'id': new_sid}, {}, None, headers)[1]
+        print('old acquire:', old_status, 'old_can_write:', old_view['can_write'],
+              'new_can_write:', new_view['can_write'], flush=True)
+        # A shared handle cannot grant write authority to two session identities.
+        self.assertEqual(old_status, 409)
+        self.assertFalse(old_view['can_write'])
+        self.assertTrue(new_view['can_write'])
+        old_resource = store.lease_status(old_sid)['resource_id']
+        self.assertNotEqual(old_resource, store.lease_status(new_sid)['resource_id'])
+        self.assertEqual(store.get_session(old_sid)['id'], old_sid)
+        self.assertEqual(backend.handle('get_session_lease', {'id': old_sid}, {}, None, {})[0], 200)
+        # A fresh Store connection, without a DispatchLedger instance, must
+        # enforce the same durable fence as the API.
+        other = Store(store.path)
+        self.addCleanup(other.close)
+        with self.assertRaises(StoreError) as blocked_store:
+            other.acquire_lease(old_resource, 'synthetic-principal', 'window', '2099-01-01T00:00:00Z')
+        self.assertEqual(blocked_store.exception.code, 'CONFLICT')
         with self.assertRaises(APIError) as blocked:
-            backend.handle('post_session_lease_acquire', {'id': new_sid}, {}, {'holder': 'terminal'},
-                           {'Idempotency-Key': 'new-after-restart'})
+            backend.handle('post_session_lease_acquire', {'id': old_sid}, {}, {'holder': 'window'},
+                           {'Idempotency-Key': 'old-window-after-restart'})
+        self.assertEqual(blocked.exception.status, 409)
+        backend.handle('post_session_lease_release', {'id': new_sid}, {},
+                       {'lease_id': lease['lease_id'], 'generation': lease['generation']},
+                       {'Idempotency-Key': 'new-release-after-restart'})
+        with self.assertRaises(APIError) as blocked:
+            backend.handle('post_session_lease_acquire', {'id': old_sid}, {}, {'holder': 'terminal'},
+                           {'Idempotency-Key': 'old-after-new-release'})
         self.assertEqual(blocked.exception.status, 409)
 
     def test_explicit_run_replay_recovers_submit_receipt_without_checks(self):
