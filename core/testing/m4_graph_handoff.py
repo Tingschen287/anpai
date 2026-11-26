@@ -92,7 +92,7 @@ class GraphHandoff:
         ledger = self.project(case) / '4.eval/control/events.jsonl'
         return [json.loads(line) for line in ledger.read_text(encoding='utf-8').splitlines()]
 
-    def run_case(self, name):
+    def run_case(self, name, *, omit_artifact=False):
         case = self.cases[name]
         status, response = self.backend.handle('post_task_dispatch', {'id': case['task']}, {}, case['body'],
                                                {'Idempotency-Key': 'm4-04-dispatch-' + name, **self.headers})
@@ -103,7 +103,8 @@ class GraphHandoff:
         self.active = run['id']
         self.wait(lambda: any(row.name == 'anpai-run-' + run['id'][:8] for row in threading.enumerate()))
         root = self.project(case)
-        write(root, '2.code/build.txt', '' if name == 'fail' else 'Synthetic artifact\n')
+        if not omit_artifact:
+            write(root, '2.code/build.txt', '' if name == 'fail' else 'Synthetic artifact\n')
         write(root, '4.eval/loops/build.md', 'Synthetic completed work\n')
         if name in ('wrong-actor', 'stale-attempt'):
             receipt = self.backend.dispatch_ledger.graph_run(run['id'])
