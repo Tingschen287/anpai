@@ -448,12 +448,20 @@ struct M4PluginSettingsTests {
                                       grants: ["events.emit"], permissions: ["events.emit"], revision: 2)
         let other = try pluginJSON("notes", name: "Notes", enabled: true, grants: [],
                                    permissions: [], revision: 1, runtime: nil)
+        let unsafePlan = planJSON(id: "unsafe", timezone: "Asia/Taipei\u{1b}[31m")
         await transport.queue("GET", "/v1/plugins", [try reply(page([schedule, graph, other]))])
-        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([unsafePlan]))])
         let (client, directory) = try makeSettingsClient(transport)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PluginSettingsModel(client: client)
         await model.reload()
+
+        // Plan text read from the service uses the same display exit.
+        let planEntry = try #require(model.plans.first)
+        #expect(!planEntry.displayTimezone.unicodeScalars.contains { $0.value == 27 })
+        model.beginPlanEdit("unsafe")
+        #expect(model.planDraft?.timezone.unicodeScalars.contains { $0.value == 27 } == false)
+        model.cancelPlanDraft()
 
         for id in ["graph", "schedule"] {
             let entry = try #require(model.entry(id))

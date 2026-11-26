@@ -291,7 +291,8 @@ final class PluginSettingsModel {
     func beginPlanEdit(_ id: String) {
         guard let plan = plans.first(where: { $0.id == id }) else { return }
         planDraft = SchedulePlanDraft(mode: .edit, id: plan.id, kind: plan.kind,
-                                      schedule: plan.schedule, timezone: plan.timezone,
+                                      schedule: PanelDisplayText.display(plan.schedule),
+                                      timezone: PanelDisplayText.display(plan.timezone),
                                       baseRevision: plan.revision)
         planMessage = "服务暂未提供计划修改接口；可取消后新建计划"
         planConflict = false
