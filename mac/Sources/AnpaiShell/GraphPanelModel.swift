@@ -78,17 +78,20 @@ enum GraphPanelError: String, Equatable {
     case unavailable
 
     var message: String {
+        // Mapped copy is still shown to the operator: same clean-then-truncate exit.
+        let text: String
         switch self {
-        case .evidenceNotFound: "证据不存在"
-        case .evidenceChanged: "证据已变化，核验失败"
-        case .evidenceOutsideProject: "证据引用超出项目范围"
-        case .bindingMismatch: "证据与项目、节点或尝试不匹配"
-        case .snapshotChanged: "Graph 数据已变化，请刷新"
-        case .sourceUnavailable: "Graph 数据源不可用"
-        case .cursorExpired: "目录已变化，请刷新"
-        case .forbidden: "Graph 面板未获授权"
-        case .unavailable: "Graph 读取失败"
+        case .evidenceNotFound: text = "证据不存在"
+        case .evidenceChanged: text = "证据已变化，核验失败"
+        case .evidenceOutsideProject: text = "证据引用超出项目范围"
+        case .bindingMismatch: text = "证据与项目、节点或尝试不匹配"
+        case .snapshotChanged: text = "Graph 数据已变化，请刷新"
+        case .sourceUnavailable: text = "Graph 数据源不可用"
+        case .cursorExpired: text = "目录已变化，请刷新"
+        case .forbidden: text = "Graph 面板未获授权"
+        case .unavailable: text = "Graph 读取失败"
         }
+        return PanelDisplayText.display(text)
     }
 
     init(_ error: any Error) {
