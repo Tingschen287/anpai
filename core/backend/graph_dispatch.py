@@ -89,7 +89,9 @@ def _controller(root, *args, timeout=CONTROLLER_CALL_TIMEOUT_SECONDS):
     if process.returncode:
         raise ValueError('Graph controller refused request')
     result = json.loads(process.stdout)
-    if not isinstance(result, dict) or result.get('ok') is not True or not isinstance(result.get('result'), dict):
+    expected_type = list if args and args[0] == 'next' else dict
+    if (not isinstance(result, dict) or result.get('ok') is not True
+            or not isinstance(result.get('result'), expected_type)):
         raise ValueError('invalid Graph controller response')
     return result['result']
 
