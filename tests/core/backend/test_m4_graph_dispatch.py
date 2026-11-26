@@ -68,6 +68,35 @@ class GraphDispatchTests(unittest.TestCase):
         self.assertEqual(self.dispatch('legal', 'legal')[0], 201)
         self.assertEqual(len(self.observation('legal')['launches']), 1)
 
+    def test_supervisor_handoff_launch_is_not_a_dispatch_effect(self):
+        # Production starts the inbox drain at boot. Letting it run here launches the receiving
+        # supervisor's own CLI after the handoff, the extra process the old fixture miscounted.
+        self.backend.inbox.start()
+        self.assertEqual(self.dispatch('legal', 'supervisor-handoff')[0], 201)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_receipts'):
+            time.sleep(.02)
+        self.assertTrue(rows(self.store, 'SELECT id FROM inbox_receipts'), 'handoff was not delivered')
+        inbox_natives = self.fixture._inbox_natives()
+        self.assertTrue(inbox_natives, 'delivered handoff has no inbox launch record')
+        launches = self.fixture._launches()
+        self.assertGreaterEqual(len(launches), 2, 'supervisor CLI was not launched')
+        self.assertTrue(any(row['native_id'] in inbox_natives for row in launches))
+        time.sleep(1)  # the reviewer's delayed observation must still see one dispatch launch
+        observed = self.observation('legal')
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+
+    def test_unexplained_cli_launch_is_still_counted(self):
+        self.assertEqual(self.dispatch('legal', 'unexplained-launch')[0], 201)
+        self.observation('legal')
+        audit = self.fixture.data / 'run/test/audit.jsonl'
+        with audit.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'event': 'start', 'native_id': 'synthetic-unexplained',
+                                     'pid': 0, 'time': time.time()}) + '\n')
+        observed = self.observation('legal')
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 2))
+        self.assertIsNone(observed['launches'][-1]['run_id'])
+
     def test_concurrent_replay_binds_actual_controller_start_and_fake_process(self):
         barrier = threading.Barrier(2)
 

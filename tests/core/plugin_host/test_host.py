@@ -4,8 +4,11 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -271,6 +274,52 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.host.connections['good'].manifest['actions'][0]['effect'] = 'external'
         with self.assertRaisesRegex(PluginError, 'gate denied'):
             await self.invoke('good')
+
+    async def test_reap_tolerates_zombie_only_group(self):
+        # A start_new_session child that exited but was not yet waited leaves a zombie-only
+        # group. Darwin answers killpg there with EPERM and kill(pid, 0) with success; _reap
+        # must treat that like ESRCH and still collect the child.
+        child = subprocess.Popen([sys.executable, '-c', 'pass'], start_new_session=True,
+                                 stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+        self.addCleanup(child.wait)
+        deadline = time.monotonic() + 5
+        state = ''
+        while time.monotonic() < deadline:
+            state = subprocess.run(['ps', '-o', 'stat=', '-p', str(child.pid)], capture_output=True,
+                                   text=True, check=False).stdout.strip()
+            if state.startswith('Z'):
+                break
+            time.sleep(.01)
+        self.assertTrue(state.startswith('Z'), 'child is not an unreaped zombie')
+        os.kill(child.pid, 0)  # the zombie still answers a liveness probe
+        if sys.platform == 'darwin':
+            with self.assertRaises(PermissionError):
+                os.killpg(child.pid, 0)  # the exact errno the reaper used to raise
+
+        async def wait():
+            return child.wait()
+
+        conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[], process=SimpleNamespace(
+            pid=child.pid, stdin=child.stdin, wait=wait))
+        await self.host._reap(conn)
+        self.assertTrue(conn.reaped)
+        self.assertEqual(child.returncode, 0)
+
+    async def test_reap_does_not_swallow_other_kill_errors(self):
+        class Process:
+            pid = 1
+
+            @staticmethod
+            async def wait():  # pragma: no cover - must not run after an unexpected error
+                raise AssertionError('wait ran after an unexpected kill error')
+
+        conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[],
+                               process=SimpleNamespace(pid=1, stdin=None, wait=Process.wait))
+        with patch('core.plugin_host.host.os.killpg', side_effect=OSError('synthetic kill failure')):
+            with self.assertRaises(OSError):
+                await self.host._reap(conn)
+        self.assertFalse(conn.reaped)
 
     async def test_process_group_cleanup(self):
         await self.start('grandchild')

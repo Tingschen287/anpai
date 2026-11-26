@@ -89,6 +89,18 @@ class GraphDispatch:
         return [row for line in audit.read_text(encoding='utf-8').splitlines()
                 if (row := json.loads(line)).get('event') == 'start']
 
+    def _inbox_natives(self):
+        """Native ids of sessions an inbox launch owns: the supervisor's own CLI.
+
+        A delivered handoff starts the receiving supervisor in its existing session, so that
+        process appears in the audit without a Run. Its inbox launch record, written before the
+        process starts, tells it apart from a dispatch launch and from an unexplained one.
+        """
+        found = rows(self.backend.store,
+                     "SELECT DISTINCT s.cli_session_id FROM sessions s JOIN inbox_starts a "
+                     "ON a.target_session_id=s.id WHERE a.state IN ('reserved','unconfirmed','started')")
+        return {row['cli_session_id'] for row in found if row['cli_session_id'] is not None}
+
     def settle(self, request):
         if request != {'op': 'm4', 'cmd': 'settle'} or not self.cases:
             raise ValueError('unsupported Graph dispatch settle')
@@ -115,12 +127,16 @@ class GraphDispatch:
         run_rows = [{'id': row['id'], **{key: (row['graph'] or {}).get(key)
                                         for key in ('project', 'node', 'attempt')}} for row in selected]
         by_native = {row['cli_session_id']: row for row in all_runs}
+        inbox_natives = self._inbox_natives()
         launches = []
         for launch in self._launches():
             run = by_native.get(launch['native_id'])
-            if run is None or run['task_id'] == case['task']:
-                link = (run or {}).get('graph') or {}
-                launches.append({'run_id': (run or {}).get('id'),
-                                 **{key: link.get(key) for key in ('project', 'node', 'attempt')},
-                                 'order': int(launch['time'] * 1_000_000_000)})
+            if run is None and launch['native_id'] in inbox_natives:
+                continue  # the supervisor's own inbox turn, not this dispatch
+            if run is not None and run['task_id'] != case['task']:
+                continue
+            link = (run or {}).get('graph') or {}
+            launches.append({'run_id': (run or {}).get('id'),
+                             **{key: link.get(key) for key in ('project', 'node', 'attempt')},
+                             'order': int(launch['time'] * 1_000_000_000)})
         return {'observation': {'starts': starts, 'runs': run_rows, 'launches': launches}}

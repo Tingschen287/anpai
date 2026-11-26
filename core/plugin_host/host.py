@@ -296,10 +296,12 @@ class PluginHost:
     async def _reap(self, c):
         if c.reaped:
             return
-        # Kill the entire group even if the leader has already exited.
+        # Kill the entire group even if the leader has already exited. Darwin reports EPERM,
+        # not ESRCH, for a group whose only member is an unreaped zombie; both mean nothing
+        # is left to signal here. Any other error still surfaces.
         try:
             os.killpg(c.process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
             pass
         for task in c.tasks:
             task.cancel()
