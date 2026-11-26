@@ -13,7 +13,7 @@ _LOCK = threading.RLock()
 _GATES = weakref.WeakKeyDictionary()
 
 # The M1 signed-decision fixture already exposes this one core shadow action.
-# It has no executor. All other actions require an explicit trusted registration.
+# It has no executor. The default catalog also registers Graph's local rerun.
 _NOTIFY = {('core', None, 'notify'): {'effect': 'external', 'outcome': 'allow',
     'parameters': {'type': 'object', 'properties': {'text': {'type': 'string'}},
                    'required': ['text'], 'additionalProperties': False}}}
@@ -41,8 +41,9 @@ class ActionGate:
     def __init__(self, catalog=None, *, secrets=(), issued_secrets=tuple, probe=None):
         self._lock = threading.RLock()
         self.catalog = copy.deepcopy(_NOTIFY if catalog is None else catalog)
-        self.catalog.setdefault(GRAPH_RERUN, {'effect': 'local', 'outcome': 'allow',
-                                              'parameters': copy.deepcopy(GRAPH_RERUN_PARAMETERS)})
+        if catalog is None:
+            self.catalog[GRAPH_RERUN] = {'effect': 'local', 'outcome': 'allow',
+                                         'parameters': copy.deepcopy(GRAPH_RERUN_PARAMETERS)}
         self._local_permits = {}
         self.local_action_lock = threading.RLock()
         self.secrets = tuple(s for s in secrets if isinstance(s, str) and s)

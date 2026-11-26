@@ -2,14 +2,16 @@
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
-from core.backend import Backend, _m3_runtime, graph_dispatch, graph_handoff, ledger
+from core.backend import Backend, _m3_runtime, dispatching, graph_dispatch, graph_handoff, ledger
 from core.store import Store, StoreError
 from core.testing import TestMode, load
 from core.testing.m4_graph_dispatch import GraphDispatch
@@ -152,6 +154,112 @@ class GraphRerunActionTests(unittest.TestCase):
         self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (1, 1, 1))
         action = self.store.get_action_invocation(responses[0][1]['id'])
         self.assertEqual(action['principal'], 'local')
+
+    def test_slow_controller_self_checks_preserve_lease_until_cli_handoff(self):
+        real_controller = graph_dispatch._controller
+        delayed = []
+
+        def slow_controller(root, *args, **kwargs):
+            if args[0] in ('next', 'read-events'):
+                delayed.append(args[0])
+                time.sleep(15.6)
+            return real_controller(root, *args, **kwargs)
+
+        with patch.object(graph_dispatch, '_controller', side_effect=slow_controller):
+            status, action = self.action('legal', 'slow-self-check')
+        self.assertEqual(delayed, ['next', 'read-events'])
+        run = self.fixture._runs()[0]
+        self.fixture.wait(lambda: self.fixture._launches()
+                          or self.store.get_run(run['id'])['status'] == 'failed')
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        counts = tuple(len(observed[key]) for key in ('starts', 'runs', 'launches'))
+        actual_run = self.store.get_run(run['id'])
+        self.assertEqual((status, action['status'], counts, actual_run['status']),
+                         (201, 'succeeded', (1, 1, 1), 'running'))
+        turn = self.backend._turns[run['id']]
+        lease = self.store.lease_status(actual_run['session_id'], lease_id=turn.handle[0],
+                                        generation=turn.handle[1], principal='local')
+        remaining = (datetime.fromisoformat(lease['expires_at'].replace('Z', '+00:00'))
+                     - datetime.now(timezone.utc)).total_seconds()
+        self.assertTrue(lease['can_write'])
+        self.assertGreater(remaining, 20)
+        self.assertLessEqual(remaining, 30)
+        self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'handoff'})
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'handoff'})['observation']
+        self.assertEqual((self.store.get_run(run['id'])['status'], observed['state'], len(observed['submits'])),
+                         ('done', 'submitted', 1))
+
+    def test_expired_during_self_checks_never_reports_success(self):
+        from core.backend.sessions import now
+
+        real_controller = graph_dispatch._controller
+        real_renew = self.store.renew_lease
+        renewals = []
+
+        def capture_renew(resource, lease_id, generation, expires_at, **kwargs):
+            renewals.append((resource, lease_id, generation))
+            return real_renew(resource, lease_id, generation, expires_at, **kwargs)
+
+        def expire_before_return(root, *args, **kwargs):
+            result = real_controller(root, *args, **kwargs)
+            if args[0] == 'read-events':
+                real_renew(*renewals[-1], now(-1))
+            return result
+
+        with patch.object(self.store, 'renew_lease', side_effect=capture_renew), \
+                patch.object(graph_dispatch, '_controller', side_effect=expire_before_return):
+            with self.assertRaises(graph_dispatch.APIError) as error:
+                self.action('legal', 'expired-self-check')
+        self.assertEqual(error.exception.status, 409)
+        actions = self.store.list_action_invocations()['items']
+        self.assertEqual((len(actions), actions[0]['status']), (1, 'failed'))
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 0, 0))
+
+    def test_expired_at_cli_handoff_never_reports_success(self):
+        from core.backend.sessions import now
+
+        activate = dispatching._activate
+
+        def expire_then_activate(backend, pending):
+            resource = self.store.lease_status(pending['run']['session_id'])['resource_id']
+            self.store.renew_lease(resource, *pending['lease'], now(-1))
+            activate(backend, pending)
+
+        with patch.object(dispatching, '_activate', side_effect=expire_then_activate):
+            with self.assertRaises(graph_dispatch.APIError) as error:
+                self.action('legal', 'expired-handoff')
+        self.assertEqual(error.exception.status, 409)
+        actions = self.store.list_action_invocations()['items']
+        self.assertEqual((len(actions), actions[0]['status']), (1, 'failed'))
+        run = self.fixture._runs()[0]
+        self.fixture.wait(lambda: self.store.get_run(run['id'])['status'] == 'failed')
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 0))
+
+    def test_later_cli_failure_is_reported_by_the_run(self):
+        status, action = self.action('legal', 'later-cli-failure')
+        self.assertEqual((status, action['status']), (201, 'succeeded'))
+        run = self.fixture._runs()[0]
+        self.fixture.wait(lambda: self.fixture._launches())
+        session = self.store.get_run(run['id'])['session_id']
+        self.fixture.testmode.inject(session, {'steps': [{'result': 'error'}, {'exit': 1}]})
+        self.fixture.wait(lambda: self.store.get_run(run['id'])['status'] == 'failed')
+        self.assertEqual(self.store.get_action_invocation(action['id'])['status'], 'succeeded')
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+
+    def test_uncertain_handoff_does_not_report_success(self):
+        with patch.object(self.backend.connectors['fake'], 'send', side_effect=RuntimeError('synthetic')):
+            with self.assertRaises(graph_dispatch.APIError) as error:
+                self.action('legal', 'uncertain-handoff')
+        self.assertEqual(error.exception.status, 409)
+        actions = self.store.list_action_invocations()['items']
+        self.assertEqual((len(actions), actions[0]['status']), (1, 'unknown'))
+        run = self.fixture._runs()[0]
+        self.fixture.wait(lambda: self.store.get_run(run['id'])['status'] == 'unknown')
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 0))
 
     def test_disabled_and_revoked_refuse_before_dispatch(self):
         for enabled, grants in ((False, ['events.emit', 'actions.invoke']), (True, ['events.emit'])):

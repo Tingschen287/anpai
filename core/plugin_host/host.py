@@ -12,6 +12,7 @@ import time
 from .schema import RPC, loads, valid, validate_manifest
 
 MAX_LINE = 1024 * 1024
+MAX_REQUESTS = 4096
 DEFAULT_PERMISSIONS = {'event.emit': 'events.emit', 'panel.update': 'panels.update',
                        'task.project': 'tasks.project', 'lifecycle.deliver': 'lifecycle.read',
                        'action.invoke': 'actions.invoke'}
@@ -39,6 +40,7 @@ class Connection:
     attempts: int = 0  # Failures since the last graceful stop.
     retry_at: float = 0
     used: set = field(default_factory=set)
+    graph_request_id: int = MAX_REQUESTS
     pending: dict = field(default_factory=dict)
     tasks: list = field(default_factory=list)
     cleanup: object = None
@@ -119,6 +121,7 @@ class PluginHost:
             raise PluginError('restart limited')
         c.state, c.reason = 'initializing', None
         c.used, c.pending, c.queue = set(), {}, asyncio.Queue(maxsize=16)
+        c.graph_request_id = MAX_REQUESTS
         # Allowlist rather than credential-name heuristics. No HOME or service tokens.
         env = {'PATH': os.defpath, 'LANG': 'C.UTF-8', 'PYTHONUNBUFFERED': '1'}
         try:
@@ -160,10 +163,23 @@ class PluginHost:
             await c.process.stdin.drain()
 
     async def _request(self, c, method, params):
-        if len(c.pending) >= 16 or len(c.used) >= 4096:
+        if len(c.pending) >= 16 or len(c.used) >= MAX_REQUESTS:
             self._fail(c, 'quarantined', 'request budget exceeded')
             raise PluginError(c.reason)
-        rid = max(c.used, default=0) + 1
+        if c.manifest['id'] == 'graph':
+            # Graph (including the previous release) starts its counter at the
+            # initialize ID and increases it. Reserve IDs 1..4096 for host
+            # requests and initialize with 4096, so Graph emits above that
+            # range. The unchanged v1 wire format still accepts older peers.
+            rid = c.graph_request_id
+            while rid > 0 and rid in c.used:
+                rid -= 1
+            if rid == 0:
+                self._fail(c, 'quarantined', 'request budget exceeded')
+                raise PluginError(c.reason)
+            c.graph_request_id = rid - 1
+        else:
+            rid = max(c.used, default=0) + 1
         packet = dict(jsonrpc='2.0', id=rid, method=method, params=params)
         if not valid(RPC, packet):
             raise PluginError('invalid request')

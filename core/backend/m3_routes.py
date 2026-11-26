@@ -15,7 +15,7 @@ from .decisions import create_decision
 from .events import atomic, rows
 from .redact import action_history as safe_action_history
 from .registry import API, caller, if_match, page_args, validate
-from .sessions import content_ref
+from .sessions import LEASE_SECONDS, content_ref, now
 from .tasks import header, identity
 
 
@@ -403,6 +403,10 @@ def graph_rerun(backend, body, headers, gate):
                     role_context=('code', revision), expected_graph={
                         'expected_status': args['expected_status'], 'expected_attempt': args['expected_attempt']})
                 run = pending['run']
+                # Keep the original input fence alive for all three controller reads.
+                resource = store.lease_status(run['session_id'])['resource_id']
+                store.renew_lease(resource, *pending['lease'],
+                                  now(LEASE_SECONDS + graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS))
                 receipt = backend.dispatch_ledger.graph_run(run['id'])
                 node = graph_dispatch._controller(root, 'read-node', ref['node'])['node']
                 next_nodes = graph_dispatch._controller(root, 'next')
@@ -416,16 +420,27 @@ def graph_rerun(backend, body, headers, gate):
                         or starts[0]['event_id'] != receipt['event_id']
                         or starts[0]['actor']['id'] != run['executor']):
                     raise APIError(409, 'CONFLICT')
-                saved = store.record_gate_check(action_id, 'allow', shadow=False, status='succeeded')
+                # Refuse an expired fence and give the CLI its ordinary lease at handoff.
+                store.renew_lease(resource, *pending['lease'], now(LEASE_SECONDS))
             committed = True
             dispatching._activate(backend, pending)
+            # A synchronous handoff refusal (including an expired lease) is not success.
+            # Once the handoff is accepted, later execution is reported by the Run.
+            with atomic(store):
+                turn_state = store.get_turn(run['id'])['state']
+                action_state = ('unknown' if turn_state == 'unknown' else
+                                'failed' if turn_state in ('failed', 'interrupted') else 'succeeded')
+                saved = store.record_gate_check(action_id, 'allow', shadow=False, status=action_state)
+            if action_state != 'succeeded':
+                raise APIError(409, 'CONFLICT', 'Graph 重跑未获确认。')
             return status, safe_action_history(_action_view(backend, saved), backend.redaction_values())
         except Exception as exc:
             if not committed and pending:
                 dispatching.live(backend).pop(pending['turn'].id, None)
                 dispatching._discard_prepared(backend, pending['run']['session_id'])
-            if claimed and not committed:
-                store.record_gate_check(action_id, 'allow', shadow=False, status='failed')
+            if claimed and store.get_action_invocation(action_id)['status'] == 'running':
+                store.record_gate_check(action_id, 'allow', shadow=False,
+                                        status='unknown' if committed else 'failed')
             if isinstance(exc, APIError):
                 raise
             raise APIError(409, 'CONFLICT', 'Graph 重跑未获确认。') from None
