@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import copy
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import threading
@@ -533,6 +534,10 @@ class RecoveryFixtureTests(unittest.TestCase):
         self.assertTrue(new_view['can_write'])
         old_resource = store.lease_status(old_sid)['resource_id']
         self.assertNotEqual(old_resource, store.lease_status(new_sid)['resource_id'])
+        recorded, = rows(store, "SELECT response FROM idempotency WHERE principal='@anpai-graph-dispatch' "
+                         "AND method='INTERNAL' AND path='/graph/dispatch/superseded' AND key=?", old_sid)
+        self.assertEqual(json.loads(recorded['response']),
+                         {'session_id': old_sid, 'replacement_session_id': new_sid, 'resource_id': old_resource})
         self.assertEqual(store.get_session(old_sid)['id'], old_sid)
         self.assertEqual(backend.handle('get_session_lease', {'id': old_sid}, {}, None, {})[0], 200)
         # A fresh Store connection, without a DispatchLedger instance, must
