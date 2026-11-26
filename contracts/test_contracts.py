@@ -184,6 +184,23 @@ class SchemaTests(unittest.TestCase):
         for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
             self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)
 
+    def test_graph_read_shapes_and_error_codes(self):
+        route = '/v1/plugins/graph/projects/{project}/nodes/{node}/attempts/{attempt}/evidence/{evidence}'
+        op = API['paths'][route]['get']
+        self.assertEqual([p['name'] for p in op['parameters'] if p.get('required')],
+                         ['project', 'node', 'attempt', 'evidence', 'version'])
+        value = next(f['response'] for f in FIXTURES if f['path'] == route)
+        schema = {'$ref': '#/components/schemas/GraphEvidenceDetail'}
+        validate(schema, value)
+        for invalid in ({'verified': False}, {'submitted_sha256': 'bad'}, {'attempt': 0},
+                        {'current_sha256': None}, {'project': '../outside'}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValidationError):
+                validate(schema, value | invalid)
+        for code in ('EVIDENCE_NOT_FOUND', 'EVIDENCE_CHANGED', 'EVIDENCE_OUTSIDE_PROJECT',
+                     'GRAPH_BINDING_MISMATCH', 'GRAPH_SNAPSHOT_CHANGED', 'GRAPH_SOURCE_UNAVAILABLE'):
+            validate({'$ref': '#/components/schemas/Error'},
+                     {'error': {'code': code, 'message': code, 'request_id': 'fixture'}})
+
     def test_schedule_plan_http_shapes(self):
         route = '/v1/plugins/schedule/plans'
         post = API['paths'][route]['post']

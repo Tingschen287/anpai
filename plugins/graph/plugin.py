@@ -28,6 +28,7 @@ POLL_SECONDS = 5
 READ_TIMEOUT = 10
 ACK_TIMEOUT = 30
 RETRY_SECONDS = 60
+PANEL_LIMIT = 50
 
 
 def configured_projects(workspace):
@@ -194,6 +195,7 @@ class Graph:
         self.retry_after = 0
         self.sequence = 0
         self.pending = None
+        self.published_panel = None
 
     def send(self, request_id, **fields):
         self.writer.write(json.dumps({"jsonrpc": "2.0", "id": request_id, **fields}).encode() + b"\n")
@@ -216,6 +218,31 @@ class Graph:
             return True
         self.retry_after = time.monotonic() + RETRY_SECONDS
         return False
+
+    async def publish_panel(self, projects):
+        # The host rechecks authorization at commit; this handoff only avoids
+        # sending callbacks when no panel grant is active.
+        try:
+            granted = task_file("panel-access.json").get("enabled") is True
+        except READ_ERRORS:
+            granted = False
+        if not granted:
+            self.published_panel = None
+            return
+        items = []
+        for project, root in sorted(projects.items())[:PANEL_LIMIT]:
+            try:
+                summary = await project_summary(self.controller, project, root)
+                name = summary["project"]["short_name"] or project
+                if not isinstance(name, str) or not name:
+                    raise ValueError("invalid Graph project label")
+                items.append({"id": project, "label": name})
+            except PROJECTION_READ_ERRORS:
+                continue
+        panel = {"id": "directory", "title": "Graph", "slot": "right", "kind": "list",
+                 "data": {"items": items}}
+        if panel != self.published_panel and await self.request("panel.update", panel) == {"accepted": True}:
+            self.published_panel = panel
 
     async def scan_projections(self, projects):
         statuses = {}
@@ -292,6 +319,7 @@ class Graph:
                     break
                 self.acked.add(key)
         projections = await self.scan_projections(projects)
+        await self.publish_panel(projects)
         # Keep the host ledger as the only persistent dedupe authority.
         # The scan status is a local diagnostic and never drives the scanner.
         try:

@@ -5,9 +5,9 @@
   "run": ["python3", "-B", "plugin.py"],
   "activation": ["startup"],
   "events": ["graph"],
-  "panels": [],
+  "panels": [{"id": "directory", "title": "Graph", "slot": "right", "kind": "list"}],
   "actions": [],
-  "permissions": ["events.emit", "tasks.project"],
+  "permissions": ["events.emit", "tasks.project", "panels.update"],
   "subscriptions": [],
   "capabilities_v1": {
     "activation": [{"when": "startup"}],

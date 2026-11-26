@@ -414,7 +414,8 @@ class FixtureRoutes(unittest.TestCase):
             indexes = [1] if path.endswith('/events') else range(10)
             for i in indexes:
                 event(self.service, i)
-        status, body, _ = request(self.service, f['method'].upper(), path, f.get('request'), headers)
+        request_path = path + ('?' + urlencode(f['query']) if f.get('query') else '')
+        status, body, _ = request(self.service, f['method'].upper(), request_path, f.get('request'), headers)
         op = API['paths'][f['path']][f['method']]
         self.assertEqual(status, int(next(iter(op['responses']))), f['path'])
         self.assertEqual(body, f['response'])
@@ -424,7 +425,7 @@ class FixtureRoutes(unittest.TestCase):
         if path not in {'/v1/snapshot', '/v1/stream/events', '/v1/auth/browser'}:
             self.assertEqual(self.backend.calls[-1][0], op['operationId'])
         if f.get('negative_request') is not None:
-            status, _, _ = request(self.service, f['method'].upper(), path, f['negative_request'], headers)
+            status, _, _ = request(self.service, f['method'].upper(), request_path, f['negative_request'], headers)
             self.assertEqual(status, 400, f['path'])
 
 
