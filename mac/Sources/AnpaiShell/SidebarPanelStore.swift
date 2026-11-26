@@ -27,9 +27,11 @@ struct PanelFailure: Equatable, Sendable {
     init(key: PanelKey, title: String, error: PluginPanel.ParseError) {
         self.key = key
         // An error card gets no privilege over a normal title: apply the same
-        // byte budget and closed-sequence rule before the display cleaner, and
+        // byte budget and closed-sequence rule, after the bytes the plugin and
+        // panel identifiers already spent, before the display cleaner, and
         // fall back to a fixed label when the raw title is inadmissible.
-        self.title = PanelDisplayText.acceptsTitle(title) ? PanelDisplayText.display(title) : Self.fixedTitle
+        self.title = PanelDisplayText.acceptsTitle(title, pluginID: key.pluginID, panelID: key.panelID)
+            ? PanelDisplayText.display(title) : Self.fixedTitle
         switch error {
         case .invalidData:
             message = "面板内容无效或超出本机上限（每面板最多 \(PluginPanel.maxInputValues) 个数据值、\(PluginPanel.maxInputBytes) 字节）"
@@ -58,6 +60,7 @@ enum SidebarPanelEntry: Identifiable, Equatable {
 final class SidebarPanelStore {
     private let client: APIClient
     let graph: GraphPanelStore
+    let actions: PanelActionStore
     private var byKey: [PanelKey: PluginPanel] = [:]
     private var failures: [PanelKey: PanelFailure] = [:]
     private var declared: Set<PanelKey> = []
@@ -88,7 +91,11 @@ final class SidebarPanelStore {
         }
     }
 
-    init(client: APIClient) { self.client = client; graph = GraphPanelStore(client: client) }
+    init(client: APIClient) {
+        self.client = client
+        graph = GraphPanelStore(client: client)
+        actions = PanelActionStore(client: client)
+    }
 
     static func local() -> SidebarPanelStore {
         let configuration = LocalServiceConfiguration(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL)

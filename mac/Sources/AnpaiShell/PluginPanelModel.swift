@@ -60,9 +60,13 @@ enum PanelDisplayText {
 
     /// Admission rules shared with a normal panel title: the per-field byte
     /// budget first, then the closed-sequence check that keeps an unterminated
-    /// OSC out of the shared cleaner.
-    static func acceptsTitle(_ input: String) -> Bool {
-        guard input.utf8.count <= PluginPanel.maxInputBytes else { return false }
+    /// OSC out of the shared cleaner. A title travels after the plugin and panel
+    /// identifiers in the same per-panel input budget, so those bytes are
+    /// already spent when the title is read; an empty title is never valid.
+    static func acceptsTitle(_ input: String, pluginID: String, panelID: String) -> Bool {
+        let spent = pluginID.utf8.count + panelID.utf8.count
+        guard spent <= PluginPanel.maxInputBytes, !input.isEmpty,
+              input.utf8.count <= PluginPanel.maxInputBytes - spent else { return false }
         return (try? PanelDisplayBudget.requireClosedOSC(input)) != nil
     }
 }

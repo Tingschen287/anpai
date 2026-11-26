@@ -3,6 +3,7 @@ import SwiftUI
 struct GraphPanelView: View {
     let panel: PluginPanel
     let graph: GraphPanelStore
+    let actions: PanelActionStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
@@ -28,20 +29,32 @@ struct GraphPanelView: View {
                         }.buttonStyle(.plain)
                     }
                 }
-                if graph.projectID != nil {
+                if let projectID = graph.projectID {
                     LazyVStack(alignment: .leading, spacing: Space.xxs) {
                         ForEach(graph.nodes) { node in
-                            Button { graph.selectNode(node.id) } label: {
-                                HStack {
-                                    Text(verbatim: node.displayName)
-                                    if node.short_name?.isEmpty == false {
-                                        Text(verbatim: node.displayID).foregroundStyle(.secondary)
+                            VStack(alignment: .leading, spacing: Space.xxs) {
+                                HStack(spacing: Space.xs) {
+                                    Button { graph.selectNode(node.id) } label: {
+                                        HStack {
+                                            Text(verbatim: node.displayName)
+                                            if node.short_name?.isEmpty == false {
+                                                Text(verbatim: node.displayID).foregroundStyle(.secondary)
+                                            }
+                                            Text(verbatim: node.displayStatus).foregroundStyle(.secondary)
+                                            if let latest = node.latest_attempt { Text("尝试 \(latest)").foregroundStyle(.secondary) }
+                                            if graph.nodeID == node.id { Image(systemName: "checkmark") }
+                                        }
+                                    }.buttonStyle(.plain)
+                                    if let latest = node.latest_attempt, node.status == "rework" {
+                                        let request = PanelActionRequest.rerun(projectID: projectID, nodeID: node.id,
+                                                                               expectedAttempt: latest)
+                                        Button("重新运行") { actions.press(request) }
+                                            .buttonStyle(.plain)
+                                            .disabled(actions.isRunning(request.key))
+                                        actionStatus(actions.phase(request.key)) { actions.retry(request) }
                                     }
-                                    Text(verbatim: node.displayStatus).foregroundStyle(.secondary)
-                                    if let latest = node.latest_attempt { Text("尝试 \(latest)").foregroundStyle(.secondary) }
-                                    if graph.nodeID == node.id { Image(systemName: "checkmark") }
                                 }
-                            }.buttonStyle(.plain)
+                            }
                         }
                     }.padding(.leading, Space.s)
                 }
@@ -73,5 +86,22 @@ struct GraphPanelView: View {
         .font(.system(size: 12))
         .frame(maxWidth: .infinity, alignment: .leading)
         .task { await graph.run() }
+    }
+
+    @ViewBuilder private func actionStatus(_ phase: PanelActionPhase,
+                                           retry: @escaping () -> Void) -> some View {
+        switch phase {
+        case .idle:
+            EmptyView()
+        case .running:
+            Text("提交中…").font(.system(size: 11)).foregroundStyle(.secondary)
+        case .succeeded(let result):
+            Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(.secondary)
+        case .failed(let failure):
+            HStack(spacing: Space.xxs) {
+                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(.secondary)
+                Button("重试", action: retry).buttonStyle(.plain).font(.system(size: 11))
+            }
+        }
     }
 }

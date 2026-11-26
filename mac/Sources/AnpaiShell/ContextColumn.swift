@@ -46,9 +46,9 @@ public struct ContextColumn: View {
                             switch entry {
                             case .panel(let panel):
                                 if panel.id == GraphPanelStore.panelKey {
-                                    GraphPanelView(panel: panel, graph: panels.graph)
+                                    GraphPanelView(panel: panel, graph: panels.graph, actions: panels.actions)
                                 } else {
-                                    PluginPanelView(panel: panel)
+                                    PluginPanelView(panel: panel, actions: panels.actions)
                                 }
                             case .failure(let failure):
                                 VStack(alignment: .leading, spacing: Space.xxs) {
