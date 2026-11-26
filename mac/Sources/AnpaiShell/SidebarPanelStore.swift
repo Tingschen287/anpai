@@ -17,13 +17,19 @@ private final class PanelMailbox: @unchecked Sendable {
 /// A single panel that could not be decoded. Limits apply per `(plugin_id,
 /// panel_id)`, so the failure stays local to that block.
 struct PanelFailure: Equatable, Sendable {
+    /// Shown when the supplied title is itself inadmissible.
+    static let fixedTitle = "面板"
+
     let key: PanelKey
     let title: String
     let message: String
 
     init(key: PanelKey, title: String, error: PluginPanel.ParseError) {
         self.key = key
-        self.title = PanelDisplayText.display(title)
+        // An error card gets no privilege over a normal title: apply the same
+        // byte budget and closed-sequence rule before the display cleaner, and
+        // fall back to a fixed label when the raw title is inadmissible.
+        self.title = PanelDisplayText.acceptsTitle(title) ? PanelDisplayText.display(title) : Self.fixedTitle
         switch error {
         case .invalidData:
             message = "面板内容无效或超出本机上限（每面板最多 \(PluginPanel.maxInputValues) 个数据值、\(PluginPanel.maxInputBytes) 字节）"
@@ -156,9 +162,15 @@ final class SidebarPanelStore {
                         panel = try await client.get(["v1", "plugins", plugin.id, "panels", descriptor.id], as: AnpaiAPI.Panel.self)
                     } catch APIClientError.remote(status: 404, code: _) {
                         continue
+                    } catch is DecodingError {
+                        // One block's body failing to decode is that block's
+                        // error; the rest of this round keeps reading.
+                        failed[key] = PanelFailure(key: key, title: descriptor.title, error: .invalidData)
+                        continue
                     }
                     guard panel.id == descriptor.id, panel.kind == descriptor.kind, panel.slot == descriptor.slot else {
-                        throw APIClientError.invalidResponse
+                        failed[key] = PanelFailure(key: key, title: descriptor.title, error: .invalidData)
+                        continue
                     }
                     do {
                         let item = try PluginPanel(update: .init(plugin_id: plugin.id, panel: panel))

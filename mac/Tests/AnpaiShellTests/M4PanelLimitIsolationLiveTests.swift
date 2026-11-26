@@ -57,7 +57,7 @@ finally:
 """#
 
 private enum IsolationFixtureError: Error {
-    case invalidReply, helperFailed, timedOut
+    case invalidReply, helperFailed, timedOut, unexpectedEntry
 }
 
 private final class IsolationFixture {
@@ -194,7 +194,7 @@ struct M4PanelLimitIsolationLiveTests {
             #expect(store.panels.map(\.id) == [PanelKey(pluginID: "panel_b", panelID: "shared")])
             let cold = store.entries.first(where: { $0.id == PanelKey(pluginID: "panel_a", panelID: "bulk") })
             guard case .failure(let coldFailure) = cold else {
-                Issue.record("expected the oversized panel to fail alone"); return
+                throw IsolationFixtureError.unexpectedEntry
             }
             #expect(coldFailure.key == PanelKey(pluginID: "panel_a", panelID: "bulk"))
             #expect(coldFailure.title == "Bulk fixture")
@@ -213,7 +213,7 @@ struct M4PanelLimitIsolationLiveTests {
             guard case .failure(let runtimeFailure) = store.entries.first(where: {
                 $0.id == PanelKey(pluginID: "panel_b", panelID: "bulk")
             }) else {
-                Issue.record("expected only the newly oversized panel to fail"); return
+                throw IsolationFixtureError.unexpectedEntry
             }
             #expect(runtimeFailure.title == "Bulk fixture")
             #expect(store.entries.count == 4)

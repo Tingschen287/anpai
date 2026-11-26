@@ -71,6 +71,13 @@ private func oversizedItems() -> [[String: Any]] {
 }
 
 @MainActor
+private func markdown(_ store: SidebarPanelStore, _ plugin: String, _ panel: String) -> String? {
+    guard let item = store.panels.first(where: { $0.id == PanelKey(pluginID: plugin, panelID: panel) }),
+          case .markdown(let value) = item.content else { return nil }
+    return value
+}
+
+@MainActor
 private func isolatedStore(_ catalog: PanelCatalog) throws -> (SidebarPanelStore, URL) {
     let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
         .appendingPathComponent("p-limit-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))",
@@ -168,5 +175,106 @@ struct M4PanelLimitIsolationTests {
             Issue.record("expected the bulk panel to fail alone"); return
         }
         #expect(failure.key == PanelKey(pluginID: "panel_a", panelID: "bulk"))
+    }
+
+    @MainActor @Test func decodeFailureStaysInItsOwnBlockOnColdStart() async throws {
+        // The first block answers with a body that cannot decode: `data` must be
+        // an object, not an array. The healthy block behind it still arrives.
+        let malformed = Data(#"{"id":"bulk","title":"Bulk","slot":"right","kind":"list","data":[]}"#.utf8)
+        let healthy = try panelJSON("shared", "Shared", "markdown", ["text": "healthy after the bad block"])
+        let catalog = PanelCatalog([
+            "/v1/plugins": try directoryJSON([("panel_a", [("bulk", "Bulk", "list")]),
+                                              ("panel_b", [("shared", "Shared", "markdown")])]),
+            "/v1/plugins/panel_a/panels/bulk": malformed,
+            "/v1/plugins/panel_b/panels/shared": healthy,
+        ])
+        let (store, directory) = try isolatedStore(catalog)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await store.refresh()
+        #expect(!store.hasError)
+        #expect(store.entries.map(\.id) == [PanelKey(pluginID: "panel_a", panelID: "bulk"),
+                                            PanelKey(pluginID: "panel_b", panelID: "shared")])
+        #expect(markdown(store, "panel_b", "shared") == "healthy after the bad block")
+        guard case .failure(let failure) = store.entries.first else {
+            Issue.record("expected only the undecodable block to fail"); return
+        }
+        #expect(failure.key == PanelKey(pluginID: "panel_a", panelID: "bulk"))
+        #expect(failure.title == "Bulk")
+    }
+
+    @MainActor @Test func declarationMismatchStaysInItsOwnBlockOnRefresh() async throws {
+        let catalog = PanelCatalog([
+            "/v1/plugins": try directoryJSON([("panel_a", [("shared", "Shared", "markdown")]),
+                                              ("panel_b", [("shared", "Shared", "markdown")])]),
+            "/v1/plugins/panel_a/panels/shared": try panelJSON("shared", "Shared", "markdown", ["text": "first a"]),
+            "/v1/plugins/panel_b/panels/shared": try panelJSON("shared", "Shared", "markdown", ["text": "first b"]),
+        ])
+        let (store, directory) = try isolatedStore(catalog)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await store.refresh()
+        #expect(markdown(store, "panel_b", "shared") == "first b")
+
+        // panel_a now answers with a kind its directory entry never declared;
+        // panel_b publishes a new value in the same round and must still update.
+        catalog.replace([
+            "/v1/plugins": try directoryJSON([("panel_a", [("shared", "Shared", "markdown")]),
+                                              ("panel_b", [("shared", "Shared", "markdown")])]),
+            "/v1/plugins/panel_a/panels/shared": try panelJSON("shared", "Shared", "table",
+                                                               ["columns": ["A"], "rows": [["x"]]]),
+            "/v1/plugins/panel_b/panels/shared": try panelJSON("shared", "Shared", "markdown", ["text": "second b"]),
+        ])
+        await store.refresh()
+        #expect(!store.hasError)
+        #expect(markdown(store, "panel_b", "shared") == "second b")
+        guard case .failure(let failure) = store.entries.first(where: {
+            $0.id == PanelKey(pluginID: "panel_a", panelID: "shared")
+        }) else {
+            Issue.record("expected only the mismatched block to fail"); return
+        }
+        #expect(failure.title == "Shared")
+    }
+
+    @MainActor @Test func rejectedOversizedTitleUsesFixedLabel() async throws {
+        // One byte above the per-field budget. The block fails, but the card must
+        // not re-display the rejected title's first 4,096 characters.
+        let title = String(repeating: "a", count: PluginPanel.maxInputBytes + 1)
+        let catalog = PanelCatalog([
+            "/v1/plugins": try directoryJSON([("panel_a", [("bulk", "Bulk", "list")])]),
+            "/v1/plugins/panel_a/panels/bulk": try panelJSON("bulk", title, "list",
+                                                             ["items": [["id": "i", "label": "ok"]]]),
+        ])
+        let (store, directory) = try isolatedStore(catalog)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await store.refresh()
+        #expect(!store.hasError)
+        guard case .failure(let failure) = store.entries.first else {
+            Issue.record("expected the oversized title to fail its block"); return
+        }
+        #expect(failure.title == PanelFailure.fixedTitle)
+        #expect(failure.title.unicodeScalars.count < PluginPanel.maxFieldScalars)
+    }
+
+    @MainActor @Test func rejectedOpenControlTitleUsesFixedLabel() async throws {
+        // The same unterminated OSC sequence that a normal title rejects must not
+        // reach the display cleaner through the error card.
+        let title = "before\u{1b}]0;" + String(repeating: "x", count: 5_000)
+        let catalog = PanelCatalog([
+            "/v1/plugins": try directoryJSON([("panel_a", [("bulk", "Bulk", "list")])]),
+            "/v1/plugins/panel_a/panels/bulk": try panelJSON("bulk", title, "list",
+                                                             ["items": [["id": "i", "label": "ok"]]]),
+        ])
+        let (store, directory) = try isolatedStore(catalog)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        await store.refresh()
+        #expect(!store.hasError)
+        guard case .failure(let failure) = store.entries.first else {
+            Issue.record("expected the open control title to fail its block"); return
+        }
+        #expect(failure.title == PanelFailure.fixedTitle)
+        #expect(!failure.title.contains("before"))
     }
 }
