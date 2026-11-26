@@ -32,6 +32,7 @@ struct PanelTreeRow: Equatable {
 
 struct PluginPanelView: View {
     let panel: PluginPanel
+    let actions: PanelActionStore
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
@@ -91,9 +92,35 @@ struct PluginPanelView: View {
         case .buttons(let buttons):
             VStack(alignment: .leading, spacing: Space.xxs) {
                 ForEach(Array(buttons.enumerated()), id: \.offset) { _, button in
-                    // Action-gate binding is provided by the subsequent M4 action task.
-                    Button(action: {}) { Text(verbatim: button.title) }.disabled(true)
+                    // Every button submits through the service action gate. The
+                    // title was already cleaned during panel decoding.
+                    let request = PanelActionRequest.button(pluginID: panel.id.pluginID,
+                                                            panelID: panel.id.panelID, button: button)
+                    VStack(alignment: .leading, spacing: Space.xxs) {
+                        Button { actions.press(request) } label: { Text(verbatim: button.title) }
+                            .disabled(actions.isRunning(request.key))
+                        actionStatus(actions.phase(for: request)) { actions.retry(request) }
+                    }
                 }
+            }
+        }
+    }
+
+    /// Result and refusal text is mapped display text, never a service-chosen
+    /// control sequence or credential shape.
+    @ViewBuilder private func actionStatus(_ phase: PanelActionPhase,
+                                           retry: @escaping () -> Void) -> some View {
+        switch phase {
+        case .idle:
+            EmptyView()
+        case .running:
+            Text("提交中…").font(.system(size: 11)).foregroundStyle(.secondary)
+        case .succeeded(let result):
+            Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(.secondary)
+        case .failed(let failure):
+            HStack(spacing: Space.xxs) {
+                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(.secondary)
+                Button("重试", action: retry).buttonStyle(.plain).font(.system(size: 11))
             }
         }
     }

@@ -23,6 +23,7 @@ public struct ShellView: View {
     /// The open card's height, measured once it is laid out, so it can be centered on its ring.
     @State private var cardHeight: CGFloat = 0
     @State private var conversation = ConversationModel.local()
+    @State private var panelActions = PanelActionStore.local()
     @State private var decisionsShown = false
     @State private var eventsShown = false
 
@@ -72,7 +73,7 @@ public struct ShellView: View {
                         .frame(width: layout.main)
                         }
                         if showsContext {
-                            ContextColumn(store: store, state: state) {
+                            ContextColumn(store: store, state: state, actions: panelActions) {
                                 preferences.contextVisible = false
                             }
                             .frame(width: layout.context)
