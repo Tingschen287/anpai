@@ -297,18 +297,25 @@ class PluginHost:
     async def _reap(self, c):
         if c.reaped:
             return
-        # Kill the entire group even if the leader has already exited. Darwin reports EPERM,
-        # not ESRCH, for a group whose only member is an unreaped zombie; both mean nothing
-        # is left to signal here. Any other error still surfaces.
+        # Kill the group even if the leader has exited. Darwin can report EPERM
+        # for a zombie-only group, but it can also mean a live group denied the signal.
+        waited = False
         try:
             os.killpg(c.process.pid, signal.SIGKILL)
         except OSError as exc:
-            if exc.errno not in (errno.EPERM, errno.ESRCH):
+            if exc.errno == errno.EPERM:
+                try:
+                    await asyncio.wait_for(c.process.wait(), timeout=self.stop_timeout)
+                    waited = True
+                except TimeoutError:
+                    raise exc from None
+            elif exc.errno != errno.ESRCH:
                 raise
         for task in c.tasks:
             task.cancel()
         await asyncio.gather(*c.tasks, return_exceptions=True)
-        await c.process.wait()
+        if not waited:
+            await c.process.wait()
         c.process.stdin.close()
         c.reaped = True
         c.cleanup = None

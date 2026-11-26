@@ -1,5 +1,6 @@
 """Point 03: drive real dispatch and observe the controller and fake process."""
 import json
+from collections import Counter
 from pathlib import Path
 import time
 
@@ -90,17 +91,16 @@ class GraphDispatch:
                 if (row := json.loads(line)).get('event') == 'start']
 
     def _inbox_launch_counts(self):
-        """Count inbox launches in each supervisor's native session.
+        """Count armed inbox turns by native session and turn ID.
 
-        A delivered handoff starts the receiving supervisor in its existing session, so that
-        process appears in the audit without a Run. An armed inbox record accounts for at most
-        one launch; another launch in the same session still needs its own explanation.
+        Each armed record can explain at most one matching launch. Earlier, later, or
+        duplicate launches in the same native session still need their own explanation.
         """
         found = rows(self.backend.store,
-                     "SELECT s.cli_session_id,COUNT(*) AS count FROM sessions s JOIN inbox_starts a "
+                     "SELECT s.cli_session_id,a.turn_id FROM sessions s JOIN inbox_starts a "
                      "ON a.target_session_id=s.id WHERE a.state IN ('unconfirmed','started') "
-                     "AND s.cli_session_id IS NOT NULL GROUP BY s.cli_session_id")
-        return {row['cli_session_id']: row['count'] for row in found}
+                     "AND s.cli_session_id IS NOT NULL")
+        return Counter((row['cli_session_id'], row['turn_id']) for row in found)
 
     def settle(self, request):
         if request != {'op': 'm4', 'cmd': 'settle'} or not self.cases:
@@ -135,8 +135,9 @@ class GraphDispatch:
         launches = []
         for launch in audit_launches:
             run = by_native.get(launch['native_id'])
-            if run is None and inbox_launches.get(launch['native_id'], 0):
-                inbox_launches[launch['native_id']] -= 1
+            inbox_key = (launch['native_id'], launch.get('turn_id'))
+            if run is None and inbox_launches[inbox_key]:
+                inbox_launches[inbox_key] -= 1
                 continue  # the supervisor's own inbox turn, not this dispatch
             if run is not None and run['task_id'] != case['task']:
                 continue

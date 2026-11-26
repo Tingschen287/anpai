@@ -32,7 +32,15 @@ class FakeCode(ClaudeCode):
 
     def send(self, turn, text):
         if turn.session.get('origin') != 'event':
-            return super().send(turn, text)
+            # Carry the actual turn on the fake process command, not in a session-wide
+            # file that another turn could overwrite before the child reads it.
+            with self.claude.gate.lock:
+                command = self.claude.command
+                self.claude.command = (*command, '--anpai-test-turn-id', turn.id)
+                try:
+                    return super().send(turn, text)
+                finally:
+                    self.claude.command = command
         self.external_inputs.append(json.loads(text))
         turn.confirm_input()
         self.external_environments.append(turn.environment())

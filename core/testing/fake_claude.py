@@ -29,7 +29,7 @@ def write_private(path, text):
 
 
 class Fake:
-    def __init__(self, state, native):
+    def __init__(self, state, native, turn_id=None):
         self.state, self.native, self.inbox = state, native, state / f'inject-{native}.json'
         self.on_interrupt, self.interrupted, self.stopping = [{'result': 'error'}], False, False
         self.parent, self.taken, self.waited = os.getppid(), 0, 0
@@ -40,8 +40,8 @@ class Fake:
             context = {}
         if not isinstance(context, dict):
             context = {}
-        self.turn_id = context.get('turn_id')
-        self.observation_id = context.get('observation_id')
+        self.turn_id = turn_id if turn_id is not None else context.get('turn_id')
+        self.observation_id = context.get('observation_id') if context.get('turn_id') == self.turn_id else None
 
     def audit(self, event, **fields):
         record = {'event': event, 'native_id': self.native, 'pid': os.getpid(), 'time': time.time(), **fields}
@@ -166,7 +166,8 @@ class Fake:
 def main(argv):
     state = Path(argv[argv.index('--state') + 1])
     flag = next((f for f in ('--session-id', '--resume') if f in argv), None)
-    fake = Fake(state, argv[argv.index(flag) + 1] if flag else 'fake-native')
+    turn_id = argv[argv.index('--anpai-test-turn-id') + 1] if '--anpai-test-turn-id' in argv else None
+    fake = Fake(state, argv[argv.index(flag) + 1] if flag else 'fake-native', turn_id)
     def observe_child(event, _args):
         if event in ('subprocess.Popen', 'os.system', 'os.fork', 'os.forkpty', 'os.posix_spawn', 'os.spawn', 'os.exec'):
             fake.ms_child_attempted = True

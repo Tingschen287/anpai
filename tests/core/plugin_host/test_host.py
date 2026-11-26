@@ -325,6 +325,31 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(raised.exception.errno, code)
                 self.assertFalse(conn.reaped)
 
+    async def test_reap_propagates_eperm_for_a_live_child_without_hanging(self):
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, '-c', 'import time; time.sleep(30)', stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+        conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[], process=child)
+        start = time.monotonic()
+        try:
+            with patch('core.plugin_host.host.os.killpg', side_effect=PermissionError(errno.EPERM, 'synthetic')):
+                try:
+                    await asyncio.wait_for(self.host._reap(conn), timeout=.5)
+                except PermissionError as exc:
+                    self.assertEqual(exc.errno, errno.EPERM)
+                except TimeoutError:
+                    self.fail('EPERM was swallowed and the live child was still being waited on after 0.5 seconds')
+                else:
+                    self.fail('EPERM was swallowed for a live child')
+            self.assertLess(time.monotonic() - start, .5)
+            self.assertIsNone(child.returncode)
+            self.assertFalse(conn.reaped)
+        finally:
+            if child.returncode is None:
+                child.kill()
+            await asyncio.wait_for(child.wait(), 2)
+            child.stdin.close()
+
     async def test_reap_collects_child_after_eperm_or_esrch(self):
         for code in (errno.EPERM, errno.ESRCH):
             with self.subTest(errno=code):
