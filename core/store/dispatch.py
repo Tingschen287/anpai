@@ -6,6 +6,11 @@ from pathlib import Path
 from .sqlite import StoreError
 
 
+# SQLite INTEGER's greatest value. Reserving it makes the existing
+# lease_generation trigger reject every future generation for a retired resource.
+_RETIRED_GENERATION = (1 << 63) - 1
+
+
 class DispatchLedger:
     def __init__(self, store):
         self.store = store
@@ -109,6 +114,74 @@ class DispatchLedger:
                 "AND json_extract(i.response,'$.node')=? ORDER BY r.rowid",
                 (ref['project'], ref['node'])).fetchall()
             return [json.loads(row[0]) for row in found]
+
+    def has_unlinked_graph_runs(self, ref):
+        """A Run without its Graph receipt may represent an unconfirmed execution."""
+        with self.store._lock:
+            return bool(self.db.execute(
+                "SELECT EXISTS(SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task_id "
+                "WHERE json_extract(t.graph_ref,'$.project')=? AND json_extract(t.graph_ref,'$.node')=? "
+                "AND NOT EXISTS(SELECT 1 FROM idempotency i WHERE i.principal='@anpai-graph-dispatch' "
+                "AND i.method='INTERNAL' AND i.path='/graph/dispatch/run' AND i.key=r.id "
+                "AND json_extract(i.response,'$.run_id')=r.id AND json_extract(i.response,'$.project')=? "
+                "AND json_extract(i.response,'$.node')=?))",
+                (ref['project'], ref['node'], ref['project'], ref['node'])).fetchone()[0])
+
+    def graph_handoff_claimed(self, run_id, mid):
+        with self.store._lock:
+            row = self.db.execute(
+                "SELECT response FROM idempotency WHERE principal='@anpai-graph-handoff' "
+                "AND method='INTERNAL' AND path='/graph/handoff/run' AND key=?", (run_id,)).fetchone()
+            return bool(row and json.loads(row[0]) == {'run_id': run_id, 'handoff_id': mid})
+
+    def graph_submission(self, run_id):
+        with self.store._lock:
+            row = self.db.execute(
+                "SELECT response FROM idempotency WHERE principal='@anpai-graph-handoff' "
+                "AND method='INTERNAL' AND path='/graph/handoff/confirmed' AND key=?", (run_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def confirm_graph_submission(self, run_id, mid, event_id):
+        record = {'run_id': run_id, 'handoff_id': mid, 'event_id': event_id}
+        self.store.execute_idempotent('@anpai-graph-handoff', 'INTERNAL', '/graph/handoff/confirmed',
+                                      run_id, record, lambda: (201, record),
+                                      expires_at='9999-12-31T23:59:59Z')
+
+    def unused_input_resource(self, session_id):
+        """A fresh replacement is safe only if the entire native resource was unused."""
+        with self.store._write():
+            row = self.db.execute(
+                "SELECT r.generation=0 "
+                "AND NOT EXISTS(SELECT 1 FROM input_leases l WHERE l.resource_id=s.resource_id) "
+                "AND NOT EXISTS(SELECT 1 FROM input_lease_history h WHERE h.resource_id=s.resource_id) "
+                "AND NOT EXISTS(SELECT 1 FROM session_input_resources x "
+                "JOIN session_turns t ON t.session_id=x.session_id WHERE x.resource_id=s.resource_id) "
+                "AND NOT EXISTS(SELECT 1 FROM session_input_resources x "
+                "JOIN runs r ON r.session_id=x.session_id WHERE x.resource_id=s.resource_id) "
+                "FROM session_input_resources s JOIN input_resources r ON r.id=s.resource_id "
+                "WHERE s.session_id=?", (session_id,)).fetchone()
+            return bool(row and row[0])
+
+    def fence_unused_input_resource(self, old_session, new_session):
+        """Permanently retire the old resource when its replacement is created."""
+        with self.store._write():
+            if not (self.unused_input_resource(old_session) and self.unused_input_resource(new_session)):
+                raise StoreError('CONFLICT', 'original input resource is not unused')
+            old = self.db.execute('SELECT resource_id FROM session_input_resources WHERE session_id=?',
+                                  (old_session,)).fetchone()[0]
+            new = self.db.execute('SELECT resource_id FROM session_input_resources WHERE session_id=?',
+                                  (new_session,)).fetchone()[0]
+            if old == new:
+                raise StoreError('CONFLICT', 'replacement resource is not new')
+            # Keep the old session readable on its original resource. Reserve
+            # the highest generation so the existing lease trigger fences all
+            # sessions linked to this resource, including across restarts.
+            self.db.execute('INSERT INTO input_lease_history(resource_id,generation) VALUES(?,?)',
+                            (old, _RETIRED_GENERATION))
+            record = {'session_id': old_session, 'replacement_session_id': new_session, 'resource_id': old}
+            self.store.execute_idempotent('@anpai-graph-dispatch', 'INTERNAL', '/graph/dispatch/superseded',
+                                          old_session, record, lambda: (201, record),
+                                          expires_at='9999-12-31T23:59:59Z')
 
     def check_turn_available(self, session_id, turn_id):
         """Check the turn resource and inbox guards before taking a lease.

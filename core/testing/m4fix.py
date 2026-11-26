@@ -3,6 +3,7 @@
 from .m4_graph_projection import GraphProjection
 from .m4_graph_ready import GraphReady
 from .m4_graph_dispatch import GraphDispatch
+from .m4_graph_recovery import GraphRecovery
 from .m4_graph_rerun import GraphRerun
 from .m4_schedule_due import ScheduleDue, PersistentScheduleClock
 from .m4_schedule_recovery import ScheduleRecovery
@@ -26,6 +27,7 @@ POINTS = {
     '03': (GraphDispatch, ('settle', 'observe')),
     '04': (__import__('core.testing.m4_graph_handoff', fromlist=['GraphHandoff']).GraphHandoff, GRAPH_COMMANDS),
     '05': (GraphRerun, GRAPH_COMMANDS),
+    '06': (GraphRecovery, ('step', 'settle', 'observe', 'fault')),
     '07': (GraphProjection, GRAPH_COMMANDS),
     '12': (ScheduleDue, CLOCK_COMMANDS),
     '13': (ScheduleRecovery, CLOCK_COMMANDS),
@@ -44,7 +46,7 @@ class M4:
         self.handlers = {name: getattr(fixture, name) for name in commands}
 
     def restore(self):
-        for point in ('02', '13', '14', '19'):
+        for point in ('06', '02', '13', '14', '19'):
             factory, commands = POINTS[point]
             fixture = factory(self.testmode)
             if fixture.restore():
