@@ -91,15 +91,16 @@ final class SidebarPanelStore {
         }
     }
 
-    init(client: APIClient) {
+    init(client: APIClient, actions: PanelActionStore? = nil) {
         self.client = client
         graph = GraphPanelStore(client: client)
-        actions = PanelActionStore(client: client)
+        self.actions = actions ?? PanelActionStore(client: client)
     }
 
-    static func local() -> SidebarPanelStore {
+    static func local(actions: PanelActionStore? = nil) -> SidebarPanelStore {
         let configuration = LocalServiceConfiguration(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL)
-        return SidebarPanelStore(client: try! APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile))
+        let client = try! APIClient(baseURL: configuration.endpoint, tokenFile: configuration.tokenFile)
+        return SidebarPanelStore(client: client, actions: actions)
     }
 
     /// Snapshot does not contain panels. Read the directory and every declared

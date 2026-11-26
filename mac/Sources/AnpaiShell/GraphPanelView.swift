@@ -51,7 +51,7 @@ struct GraphPanelView: View {
                                         Button("重新运行") { actions.press(request) }
                                             .buttonStyle(.plain)
                                             .disabled(actions.isRunning(request.key))
-                                        actionStatus(actions.phase(request.key)) { actions.retry(request) }
+                                        actionStatus(actions.phase(for: request)) { actions.retry(request) }
                                     }
                                 }
                             }

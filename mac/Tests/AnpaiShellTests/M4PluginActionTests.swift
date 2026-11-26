@@ -342,6 +342,124 @@ struct M4PluginActionTests {
         #expect(snapshot.accepted == 3)
     }
 
+    @MainActor @Test func staleRetryAfterActionChange() async throws {
+        // A panel update can change the action behind the same button ID. The
+        // old failure then belongs to the old request: it must not leave a
+        // "重试" that submits the new action without a user click.
+        let first = PanelActionRequest.button(pluginID: "panel_a", panelID: "p",
+                                              button: .init(id: "same", title: "Button", action: "first"))
+        let second = PanelActionRequest.button(pluginID: "panel_a", panelID: "p",
+                                               button: .init(id: "same", title: "Button", action: "second"))
+        #expect(first.key == second.key)
+        let transport = ActionTransport()
+        await transport.queue(first.route, [.init(status: 409, body: try errorBody("CONFLICT"))])
+        await transport.queue(second.route, [.init(status: 201, body: try actionBody(id: "second-once"))])
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PanelActionStore(client: client)
+
+        store.press(first)
+        await idle(store)
+        guard case .failed = store.phase(for: first) else {
+            Issue.record("the first action must fail"); return
+        }
+        // The panel now shows the new action; its button has no result yet.
+        #expect(store.phase(for: second) == .idle)
+        store.retry(second)
+        await idle(store)
+        var snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 1)
+        #expect(snapshot.records.allSatisfy { $0.path == first.route })
+
+        // Only a fresh click submits the new action, under its own key.
+        store.press(second)
+        await idle(store)
+        snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 2)
+        #expect(snapshot.records[1].path == second.route)
+        #expect(snapshot.records[1].key != snapshot.records[0].key)
+        guard case .succeeded = store.phase(for: second) else {
+            Issue.record("a fresh click did not submit the new action"); return
+        }
+    }
+
+    @MainActor @Test func staleRetryAfterAttemptChange() async throws {
+        // The rerun button keeps its ID across attempts. A failure on attempt 1
+        // must not be retried as attempt 2 after the node moves on.
+        let first = PanelActionRequest.rerun(projectID: "project-a", nodeID: "build", expectedAttempt: 1)
+        let second = PanelActionRequest.rerun(projectID: "project-a", nodeID: "build", expectedAttempt: 2)
+        #expect(first.key == second.key)
+        let transport = ActionTransport()
+        await transport.queue(first.route, [.init(status: 409, body: try errorBody("CONFLICT")),
+                                            .init(status: 201, body: try actionBody(id: "rerun-attempt-2"))])
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PanelActionStore(client: client)
+
+        store.press(first)
+        await idle(store)
+        guard case .failed = store.phase(for: first) else {
+            Issue.record("attempt 1 must fail"); return
+        }
+        #expect(store.phase(for: second) == .idle)
+        store.retry(second)
+        await idle(store)
+        var snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 1)
+
+        store.press(second)
+        await idle(store)
+        snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 2)
+        let body = try jsonObject(snapshot.records[1].body)
+        let arguments = try #require(body["arguments"] as? [String: Any])
+        #expect(arguments["expected_attempt"] as? Int == 2)
+        #expect(snapshot.records[1].key != snapshot.records[0].key)
+    }
+
+    @MainActor @Test func reopeningRightColumnKeepsSubmitsInFlight() async throws {
+        // Collapsing the right column destroys its panel store. Rebuilding it
+        // must reuse the shell's action store, so the still-running submit is
+        // seen and the same button cannot send a second POST.
+        let request = PanelActionRequest.rerun(projectID: "project-a", nodeID: "build", expectedAttempt: 1)
+        let transport = ActionTransport()
+        await transport.queue(request.route, [.init(status: 201, body: try actionBody(id: "opened")),
+                                             .init(status: 201, body: try actionBody(id: "reopened"))])
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let shellActions = PanelActionStore(client: client)
+        let opened = SidebarPanelStore(client: client, actions: shellActions)
+        #expect(opened.actions === shellActions)
+        opened.actions.press(request)
+        #expect(shellActions.isRunning(request.key))
+
+        // The second store stands for the right column rebuilt after a collapse.
+        let reopened = SidebarPanelStore(client: client, actions: shellActions)
+        #expect(reopened.actions === opened.actions)
+        reopened.actions.press(request)
+        await shellActions.waitForIdle()
+
+        let snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 1)
+        #expect(snapshot.accepted == 1)
+    }
+
+    @MainActor @Test func contextColumnUsesTheShellActionStore() throws {
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ShellPreferences(defaults: defaults)
+        let state = ShellState(preferences: preferences)
+        let transport = ActionTransport()
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let actions = PanelActionStore(client: client)
+        let column = ContextColumn(store: ProjectStore(snapshot: .fixture), state: state,
+                                   actions: actions) {}
+        #expect(column.panels.actions === actions)
+    }
+
     @MainActor @Test func emptyTitleUsesFixedLabel() throws {
         #expect(!PanelDisplayText.acceptsTitle("", pluginID: "panel_a", panelID: "bulk"))
         let key = PanelKey(pluginID: "panel_a", panelID: "bulk")

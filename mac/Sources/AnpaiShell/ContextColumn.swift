@@ -3,14 +3,20 @@ import SwiftUI
 public struct ContextColumn: View {
     let store: ProjectStore
     let state: ShellState
+    /// Owned by the shell so an in-flight submit keeps its key while the right
+    /// column is collapsed and rebuilt.
+    let actions: PanelActionStore
     let close: () -> Void
-    @State private var panels = SidebarPanelStore.local()
+    @State var panels: SidebarPanelStore
     @Environment(\.colorScheme) private var scheme
 
-    public init(store: ProjectStore, state: ShellState, close: @escaping () -> Void) {
+    init(store: ProjectStore, state: ShellState, actions: PanelActionStore,
+         close: @escaping () -> Void) {
         self.store = store
         self.state = state
+        self.actions = actions
         self.close = close
+        _panels = State(initialValue: SidebarPanelStore.local(actions: actions))
     }
 
     public var body: some View {
@@ -46,9 +52,9 @@ public struct ContextColumn: View {
                             switch entry {
                             case .panel(let panel):
                                 if panel.id == GraphPanelStore.panelKey {
-                                    GraphPanelView(panel: panel, graph: panels.graph, actions: panels.actions)
+                                    GraphPanelView(panel: panel, graph: panels.graph, actions: actions)
                                 } else {
-                                    PluginPanelView(panel: panel, actions: panels.actions)
+                                    PluginPanelView(panel: panel, actions: actions)
                                 }
                             case .failure(let failure):
                                 VStack(alignment: .leading, spacing: Space.xxs) {

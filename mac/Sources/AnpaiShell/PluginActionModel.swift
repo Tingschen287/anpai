@@ -143,7 +143,24 @@ final class PanelActionStore {
 
     init(client: APIClient) { self.client = client }
 
+    static func local() -> PanelActionStore {
+        let configuration = LocalServiceConfiguration(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL)
+        return PanelActionStore(client: try! APIClient(baseURL: configuration.endpoint,
+                                                       tokenFile: configuration.tokenFile))
+    }
+
     func phase(_ key: PanelActionKey) -> PanelActionPhase { phases[key] ?? .idle }
+
+    /// A result belongs to the exact click that produced it. When a panel
+    /// update changes the action, its arguments or the Graph attempt, the old
+    /// outcome is no longer shown: the user has not clicked the new action yet.
+    func phase(for request: PanelActionRequest) -> PanelActionPhase {
+        // Read the observable phase first: a view that only shows the idle
+        // state must still redraw when a click starts or settles.
+        let phase = phases[request.key] ?? .idle
+        guard clickKeys[request.key]?.request == request else { return .idle }
+        return phase
+    }
 
     func isRunning(_ key: PanelActionKey) -> Bool { inFlight.contains(key) }
 
@@ -158,16 +175,12 @@ final class PanelActionStore {
 
     /// Re-send exactly the same click after a failed or unknown outcome. The
     /// original key is kept so the service can reuse an already-recorded call.
+    /// A different request under the same button is not a retry: it needs a
+    /// fresh user click and a fresh key.
     func retry(_ request: PanelActionRequest) {
-        guard !inFlight.contains(request.key) else { return }
-        let key: String
-        if let previous = clickKeys[request.key], previous.request == request {
-            key = previous.key
-        } else {
-            key = UUID().uuidString
-        }
-        clickKeys[request.key] = (request, key)
-        start(request, key: key)
+        guard !inFlight.contains(request.key),
+              let previous = clickKeys[request.key], previous.request == request else { return }
+        start(request, key: previous.key)
     }
 
     /// Tests and panel teardown use this instead of sleeping on the network.

@@ -99,7 +99,7 @@ struct PluginPanelView: View {
                     VStack(alignment: .leading, spacing: Space.xxs) {
                         Button { actions.press(request) } label: { Text(verbatim: button.title) }
                             .disabled(actions.isRunning(request.key))
-                        actionStatus(actions.phase(request.key)) { actions.retry(request) }
+                        actionStatus(actions.phase(for: request)) { actions.retry(request) }
                     }
                 }
             }
