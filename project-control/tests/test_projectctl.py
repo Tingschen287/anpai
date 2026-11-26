@@ -565,6 +565,37 @@ last_error: ""
         )
         self.assertIn("event ledger is not initialized", json.loads(result.stdout)["error"])
 
+    def test_start_expectations_reject_without_writes_and_keep_legacy_options(self) -> None:
+        self._init()
+        ledger = self.root / "4.eval/control/events.jsonl"
+        status = self.root / "PROJECT-STATUS.md"
+        before = (ledger.read_bytes(), status.read_bytes())
+        base = ("start", "build", "--actor", "worker-a", "--model", "glm")
+        for option, value in (("--expected-status", "rework"), ("--expected-attempt", "1")):
+            with self.subTest(option=option):
+                self.run_cli(*base, option, value, expected=1)
+                self.assertEqual((ledger.read_bytes(), status.read_bytes()), before)
+        started = self.result_json("start", "build", "--act", "worker-a", "--mod", "glm",
+                                   "--expected-status", "ready", "--expected-attempt", "0")
+        self.assertEqual(started["attempt"], 1)
+
+    def test_start_expected_attempt_concurrent_requests_only_start_once(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        self._init()
+        command = [sys.executable, str(PROJECTCTL), "--project", str(self.root), "--format", "json",
+                   "start", "build", "--actor", "worker-a", "--model", "glm",
+                   "--expected-status", "ready", "--expected-attempt", "0"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: subprocess.run(command, capture_output=True, text=True), range(2)))
+        self.assertCountEqual([result.returncode for result in results], [0, 1])
+        self.assertEqual(sum(e["event_type"] == "node_started" for e in self._events()), 1)
+
+    def test_start_expected_options_are_not_abbreviated(self) -> None:
+        self._init()
+        base = ("start", "build", "--actor", "worker-a", "--model", "glm")
+        self.run_cli(*base, "--expected-s", "ready", expected=2)
+        self.assertFalse(any(e["event_type"] == "node_started" for e in self._events()))
+
     def test_event_hash_chain_tampering_is_rejected(self) -> None:
         self._init()
         event_path = self.root / "4.eval/control/events.jsonl"

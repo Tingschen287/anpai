@@ -6,8 +6,13 @@
   "activation": ["startup"],
   "events": ["graph"],
   "panels": [{"id": "directory", "title": "Graph", "slot": "right", "kind": "list"}],
-  "actions": [],
-  "permissions": ["events.emit", "tasks.project", "panels.update"],
+  "actions": [{"id": "rerun_node", "title": "重新运行", "effect": "local",
+    "parameters": {"type": "object", "properties": {
+      "project": {"type": "string"}, "node": {"type": "string"},
+      "expected_status": {"type": "string", "enum": ["rework"]},
+      "expected_attempt": {"type": "integer"}},
+      "required": ["project", "node", "expected_status", "expected_attempt"], "additionalProperties": false}}],
+  "permissions": ["events.emit", "tasks.project", "panels.update", "actions.invoke"],
   "subscriptions": [],
   "capabilities_v1": {
     "activation": [{"when": "startup"}],

@@ -9,10 +9,52 @@ import threading
 import unittest
 from unittest.mock import patch
 
-from core.backend import Backend, _m3_runtime, graph_dispatch, ledger
+from core.backend import Backend, _m3_runtime, graph_dispatch, graph_handoff, ledger
 from core.store import Store, StoreError
 from core.testing import TestMode, load
 from core.testing.m4_graph_dispatch import GraphDispatch
+from core.testing.m4_graph_ready import control, write, write_project
+from core.testing.m4_graph_rerun import GraphRerun
+
+
+class ExpectedAttemptRaceTests(unittest.TestCase):
+    def test_stale_rework_snapshot_cannot_start_a_later_attempt(self):
+        with tempfile.TemporaryDirectory(prefix='m4-cas-race-', dir='/private/tmp') as temporary:
+            root = Path(temporary) / 'cas-fixture'
+            write_project(root, 'cas-fixture')
+            graph = json.loads((root / 'work-graph.yaml').read_text())
+            graph['nodes'][0]['budget']['max_worker_rounds'] = 4
+            write(root, 'work-graph.yaml', json.dumps(graph))
+            control(root, 'init', '--actor', 'fixture-planner')
+
+            def rework(number):
+                started = control(root, 'start', 'build', '--actor', 'fixture-executor', '--model', 'fixture-model')
+                write(root, '2.code/build.txt', f'Synthetic artifact {number}\n')
+                write(root, '4.eval/loops/build.md', f'Synthetic evidence {number}\n')
+                control(root, 'submit', 'build', '--actor', 'fixture-executor', '--summary', 'Synthetic submission')
+                write(root, '4.eval/reports/review.md', f'Synthetic review {number}\n')
+                control(root, 'review', 'build', '--decision', 'rework', '--reviewer', 'fixture-reviewer',
+                        '--route-class', 'balanced', '--model', 'fixture-model',
+                        '--report', '4.eval/reports/review.md', '--reason', 'Synthetic rework', '--blocker', 'revise')
+                return started
+
+            first, real, snapshot = rework(1), graph_dispatch._controller, []
+            def interleaved(project, *args, **kwargs):
+                result = real(project, *args, **kwargs)
+                if args[:2] == ('read-node', 'build') and not snapshot:
+                    rework(2)
+                    snapshot.append((root / '4.eval/control/events.jsonl').read_bytes())
+                return result
+            with patch.object(graph_dispatch, '_project_root', return_value=root), \
+                    patch.object(graph_dispatch, '_controller', side_effect=interleaved):
+                with self.assertRaises(graph_dispatch.APIError):
+                    graph_dispatch.start(None, {'project': 'cas-fixture', 'node': 'build'},
+                                         'fixture-executor', 'fixture-model',
+                                         [{'event_id': first['event_id'], 'attempt': 1}],
+                                         expected_status='rework', expected_attempt=1)
+            self.assertEqual((root / '4.eval/control/events.jsonl').read_bytes(), snapshot[0])
+            chain = control(root, 'verify-chain')
+            self.assertTrue(chain['chain_ok'] and chain['spec_ok'])
 
 
 class GraphRerunReadTests(unittest.TestCase):
@@ -64,6 +106,136 @@ class GraphRerunReadTests(unittest.TestCase):
         with patch.object(graph_dispatch.subprocess, 'run', return_value=response):
             with self.assertRaises(ValueError):
                 graph_dispatch._controller(Path('/private/tmp'), 'read-node', 'build')
+
+
+class GraphRerunActionTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='m4-rerun-action-', dir='/private/tmp')
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        workspace = root / 'workspace'
+        workspace.mkdir()
+        config = root / 'test.json'
+        config.write_text('{}', encoding='utf-8')
+        mode = TestMode(load(config))
+        self.store = ledger(root / 'data')
+        self.addCleanup(self.store.close)
+        self.backend = Backend(self.store, root / 'data', mode.connectors(self.store, workspace, root / 'data'))
+        self.addCleanup(self.backend.close)
+        mode.attach(self.backend)
+        self.backend.m3.start()
+        mode.prepare()
+        self.fixture = GraphRerun(mode)
+        self.cases = self.fixture.setup({'op': 'm4', 'cmd': 'setup', 'point': '05'})
+        self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'rework'})
+
+    def action(self, name, key):
+        case = self.cases[name]
+        return self.backend.handle('post_plugins_id_actions_action',
+            {'id': case['body']['target']['plugin_id'], 'action': case['body']['action']}, {},
+            case['body'], {'Idempotency-Key': key})
+
+    def test_action_replays_and_distinct_keys_start_once(self):
+        barrier = threading.Barrier(2)
+        def invoke(_):
+            barrier.wait(timeout=5)
+            return self.action('legal', 'same-request')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(invoke, range(2)))
+        self.assertEqual(responses[0], responses[1])
+        self.assertEqual((responses[0][0], responses[0][1]['status'], responses[0][1]['executed']),
+                         (201, 'succeeded', True))
+        with self.assertRaises(graph_dispatch.APIError):
+            self.action('legal', 'different-request')
+        self.assertTrue(self.fixture.settle({'op': 'm4', 'cmd': 'settle'})['idle'])
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (1, 1, 1))
+        action = self.store.get_action_invocation(responses[0][1]['id'])
+        self.assertEqual(action['principal'], 'local')
+
+    def test_disabled_and_revoked_refuse_before_dispatch(self):
+        for enabled, grants in ((False, ['events.emit', 'actions.invoke']), (True, ['events.emit'])):
+            self.fixture.settles += 1
+            self.fixture.settings(enabled, grants)
+            with self.assertRaises(graph_dispatch.APIError):
+                self.action('legal', 'disabled-' + str(enabled))
+            observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+            self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (0, 0, 0))
+
+    def test_distinct_keys_concurrently_create_only_one_run(self):
+        barrier = threading.Barrier(2)
+        def invoke(key):
+            barrier.wait(timeout=5)
+            try:
+                return self.action('legal', key)[0]
+            except graph_dispatch.APIError as exc:
+                return exc.status
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(invoke, ('distinct-a', 'distinct-b')))
+        self.assertCountEqual(results, [201, 409])
+        self.assertTrue(self.fixture.settle({'op': 'm4', 'cmd': 'settle'})['idle'])
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (1, 1, 1))
+
+    def test_revocation_during_stdio_is_rechecked_before_start(self):
+        import asyncio
+        original = self.backend.m3.host.request
+        async def revoke_after_call(*args):
+            result = await original(*args)
+            self.fixture.settles += 1
+            await asyncio.to_thread(self.fixture.settings, True, ['events.emit'])
+            return result
+        with patch.object(self.backend.m3.host, 'request', side_effect=revoke_after_call):
+            with self.assertRaises(graph_dispatch.APIError):
+                self.action('legal', 'revoke-during-invocation')
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (0, 0, 0))
+
+    def test_invalid_state_arguments_and_duplicate_binding_refuse(self):
+        for name in ('submitted', 'accepted', 'stale-attempt', 'hard-denied', 'extra-param', 'cross-project'):
+            with self.subTest(name=name), self.assertRaises(graph_dispatch.APIError):
+                self.action(name, 'negative-' + name)
+            observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': name})['observation']
+            self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (0, 0, 0))
+        legal = self.cases['legal']
+        task = self.store.get_task(legal['task'])
+        self.fixture.call('post_tasks', {'title': 'Synthetic duplicate', 'owner_bot': task['owner_bot'],
+            'change': True, 'graph_ref': {'project': legal['project'], 'node': legal['node']}}, 'duplicate-task')
+        with self.assertRaises(graph_dispatch.APIError):
+            self.action('legal', 'duplicate-binding')
+
+    def test_session_identity_and_direct_stdio_cannot_impersonate_window_action(self):
+        import asyncio
+        from core.plugin_host import PluginError
+        case = self.cases['legal']
+        with self.assertRaises(graph_dispatch.APIError):
+            self.backend.handle('post_plugins_id_actions_action', {'id': 'graph', 'action': 'rerun_node'}, {},
+                                case['body'], {'Idempotency-Key': 'untrusted', 'X-Anpai-Session': 'invalid'})
+        packet = {'invocation_id': 'f' * 32, 'action': 'rerun_node', 'arguments': case['body']['arguments']}
+        future = asyncio.run_coroutine_threadsafe(
+            self.backend.m3.host.request('graph', 'action.invoke', packet), self.backend.m3.loop)
+        with self.assertRaises(PluginError):
+            future.result(timeout=10)
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (0, 0, 0))
+
+    def test_real_handoff_and_independent_review_after_rerun(self):
+        status, action = self.action('legal', 'handoff-rerun')
+        self.assertEqual((status, action['status']), (201, 'succeeded'))
+        self.assertTrue(self.fixture.settle({'op': 'm4', 'cmd': 'settle'})['idle'])
+        self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'handoff'})
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'handoff'})['observation']
+        self.assertEqual((observed['state'], len(observed['checks']), len(observed['submits'])),
+                         ('submitted', 1, 1))
+        run = observed['runs'][0]
+        self.assertEqual(observed['submits'][0]['actor'], self.store.get_run(run['id'])['executor'])
+        handoff = graph_handoff.handoff_id(self.backend, run['id'])
+        self.assertEqual(observed['submits'][0]['handoff_id'], handoff)
+        self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'independent-review'})
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'independent-review'})['observation']
+        self.assertEqual((observed['state'], len(observed['accepts'])), ('accepted', 1))
+        self.assertNotEqual(observed['accepts'][0]['actor'], self.store.get_run(run['id'])['executor'])
+        control(self.fixture.project(self.cases['legal']), 'validate')
 
 
 class LocalActionStoreTests(unittest.TestCase):

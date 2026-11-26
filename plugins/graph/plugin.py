@@ -1,6 +1,7 @@
 """Read configured projects through projectctl and emit durable readiness events."""
 
 import asyncio
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -361,11 +362,33 @@ class Graph:
                     if packet["params"] != {"protocol_version": 1, "plugin_id": SOURCE}:
                         raise ValueError("invalid Graph initialization")
                     self.sequence = request_id
-                    self.send(request_id, result={"protocol_version": 1, "capabilities": ["events", "projections"]})
+                    self.send(request_id, result={"protocol_version": 1, "capabilities": ["events", "projections", "actions"]})
                     poll = asyncio.create_task(self.poll())
                 elif method == "shutdown" and poll is not None:
                     self.send(request_id, result={"accepted": True})
                     return
+                elif method == "action.invoke" and poll is not None:
+                    self.sequence = max(self.sequence, request_id)
+                    invocation = packet["params"]
+                    args = invocation.get("arguments", {})
+                    ident = invocation.get("invocation_id", "")
+                    if (invocation.get("action") != "rerun_node" or not re.fullmatch(r"[a-f0-9]{32}", ident)
+                            or set(args) != {"project", "node", "expected_status", "expected_attempt"}
+                            or not isinstance(args["project"], str) or not PROJECT_ID.fullmatch(args["project"])
+                            or not isinstance(args["node"], str) or not NODE_ID.fullmatch(args["node"])
+                            or args["expected_status"] != "rework" or type(args["expected_attempt"]) is not int
+                            or args["expected_attempt"] < 1):
+                        raise ValueError("invalid Graph rerun invocation")
+                    data = json.dumps(invocation, sort_keys=True, separators=(",", ":")).encode()
+                    directory = Path("action-receipts")
+                    directory.mkdir(mode=0o700, exist_ok=True)
+                    if directory.is_symlink():
+                        raise ValueError("invalid receipt directory")
+                    path = directory / (ident + ".json")
+                    with path.open("xb") as output:
+                        output.write(data)
+                    self.send(request_id, result={"output_ref": {"path": str(path),
+                                                                  "sha256": hashlib.sha256(data).hexdigest()}})
                 elif method is None and self.pending and request_id == self.pending[0]:
                     self.pending[1].set_result(packet.get("result"))
                 else:
