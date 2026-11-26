@@ -24,6 +24,7 @@ public struct ShellView: View {
     @State private var cardHeight: CGFloat = 0
     @State private var conversation = ConversationModel.local()
     @State private var panelActions = PanelActionStore.local()
+    @State private var pluginSettings = PluginSettingsModel.local()
     @State private var decisionsShown = false
     @State private var eventsShown = false
 
@@ -120,7 +121,7 @@ public struct ShellView: View {
                 }
             }
             .sheet(isPresented: Binding(get: { state.showsSettings }, set: { state.showsSettings = $0 })) {
-                SettingsView(preferences: preferences)
+                SettingsView(preferences: preferences, pluginSettings: pluginSettings)
             }
         }
         .environment(\.colorScheme, preferences.appearance.colorScheme)

@@ -1,0 +1,559 @@
+import Foundation
+import Testing
+@testable import AnpaiShell
+
+// No App window: unit cases use a synthetic transport that records every
+// request. The schedule case also runs the shipped service, Graph and schedule
+// plugins, driven by the private M4 clock socket.
+
+private actor SettingsTransport: APITransport {
+    struct Reply: Sendable { let status: Int; let body: Data }
+    struct Recorded: Sendable {
+        let method: String
+        let path: String
+        let key: String?
+        let ifMatch: String?
+        let body: Data
+    }
+
+    private var replies: [String: [Reply]]
+    private var records: [Recorded] = []
+
+    init(_ replies: [String: [Reply]] = [:]) { self.replies = replies }
+
+    func queue(_ method: String, _ path: String, _ values: [Reply]) {
+        replies[method + " " + path] = values
+    }
+
+    func snapshot() -> [Recorded] { records }
+    func writes() -> [Recorded] { records.filter { $0.method != "GET" } }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let url = request.url else { throw APIClientError.invalidResponse }
+        let method = request.httpMethod ?? "GET"
+        records.append(Recorded(method: method, path: url.path,
+                                key: request.value(forHTTPHeaderField: "Idempotency-Key"),
+                                ifMatch: request.value(forHTTPHeaderField: "If-Match"),
+                                body: request.httpBody ?? Data()))
+        let key = method + " " + url.path
+        guard var pending = replies[key], !pending.isEmpty else {
+            return try Self.response(status: 404, body: errorData("NOT_FOUND"), url: url)
+        }
+        let reply = pending.removeFirst()
+        replies[key] = pending
+        return try Self.response(status: reply.status, body: reply.body, url: url)
+    }
+
+    func socket(for request: URLRequest) async throws -> any APIEventSocket {
+        throw APIClientError.invalidRequest
+    }
+
+    private static func response(status: Int, body: Data,
+                                 url: URL) throws -> (Data, HTTPURLResponse) {
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                             headerFields: ["Content-Type": "application/json"]) else {
+            throw APIClientError.invalidResponse
+        }
+        return (body, response)
+    }
+}
+
+/// Delegates to the real loopback transport and counts non-GET requests. The
+/// live cancellation check needs the shipped service behind it.
+private actor WriteCountingTransport: APITransport {
+    private let local = APILocalTransport()
+    private var value = 0
+    func count() -> Int { value }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        if (request.httpMethod ?? "GET") != "GET" { value += 1 }
+        return try await local.data(for: request)
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket {
+        try await local.socket(for: request)
+    }
+}
+
+private enum SettingsLiveError: Error { case invalid, helper, timedOut }
+
+private let settingsDriver = #"""
+import json, sys, time
+from pathlib import Path
+repo, root = map(Path, sys.argv[1:])
+sys.path[:0] = [str(repo / 'tests/acceptance/m3'), str(repo)]
+import support
+from core.testing.control import call
+
+case = None
+def hook(cmd, **values):
+    result = call(root / 'data/run/test/control.sock', {'op': 'm4', 'cmd': cmd, **values}, timeout=90)
+    if not result.get('ok'):
+        raise RuntimeError('m4 control failed')
+    return result
+def wait_hook(cmd, **values):
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        try:
+            return hook(cmd, **values)
+        except Exception:
+            time.sleep(.1)
+    raise RuntimeError('m4 control did not come back')
+def scheduled():
+    rows = []
+    for event in case.events():
+        if event['source'] != 'schedule':
+            continue
+        body = case.http('GET', '/v1/content/' + event['raw_ref']['sha256'])
+        fields = json.loads(body['text'])
+        rows.append({'plan_id': fields['plan_id'], 'kind': fields['kind'],
+                     'nominal_utc': fields['nominal_utc'], 'event_id': event['id']})
+    return rows
+
+try:
+    cfg = support.driver.configure(root, 'm4')
+    case = support.Case()
+    case.root, case.timeout, case.cfg, case.base = root, 90, cfg, cfg['base_url']
+    case.control('launch_service')
+    hook('setup', point='19', process_timezone='UTC')
+    hook('clock', utc='2026-11-22T15:00:00Z', wake=False)
+    hook('settle')
+    print(json.dumps({'base': cfg['base_url'], 'token_file': cfg['token_file']}), flush=True)
+    for line in sys.stdin:
+        try:
+            message = json.loads(line)
+            command = message['command']
+            if command == 'restart':
+                case.control('restart_service')
+                wait_hook('settle')
+                print(json.dumps({'ok': True}), flush=True)
+            elif command == 'tick':
+                clock = hook('clock', utc=message['utc'], wake=False)
+                idle = hook('settle')['idle']
+                print(json.dumps({'process_timezone': clock['process_timezone'], 'idle': idle}), flush=True)
+            elif command == 'scheduled':
+                print(json.dumps({'items': scheduled()}), flush=True)
+            else:
+                raise ValueError('unsupported command')
+        except Exception as error:
+            print(json.dumps({'error': type(error).__name__}), flush=True)
+except Exception as error:
+    print(json.dumps({'error': type(error).__name__}), flush=True)
+    raise
+finally:
+    if case is not None:
+        case.control('cleanup')
+"""#
+
+private final class SettingsLiveFixture {
+    let root: URL
+    let base: URL
+    let token: URL
+    private let process = Process()
+    private let input: FileHandle
+    private let output: FileHandle
+
+    init() throws {
+        let env = ProcessInfo.processInfo.environment
+        let repo = env["ANPAI_M4_PRODUCT_ROOT"].map { URL(fileURLWithPath: $0) }
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+                .deletingLastPathComponent().deletingLastPathComponent()
+        root = URL(fileURLWithPath: "/private/tmp")
+            .appendingPathComponent("ps-" + UUID().uuidString.prefix(8))
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let guards = root.appendingPathComponent("guard")
+        try FileManager.default.createDirectory(at: guards, withIntermediateDirectories: false)
+        for name in ["claude", "codex", "grok", "kimi", "gemini", "opencode", "acp", "qwen", "agy"] {
+            let file = guards.appendingPathComponent(name)
+            try Data("#!/bin/sh\nexit 99\n".utf8).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        }
+        let localPython = repo.appendingPathComponent(".venv-dev/bin/python").path
+        let python = env["ANPAI_M4_PYTHON"] ?? env["ANPAI_CONTRACT_PYTHON"] ?? localPython
+        let stdin = Pipe(), stdout = Pipe()
+        input = stdin.fileHandleForWriting
+        output = stdout.fileHandleForReading
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-B", "-c", settingsDriver, repo.path, root.path]
+        process.currentDirectoryURL = repo
+        process.environment = ["HOME": root.path, "TMPDIR": root.path, "LC_ALL": "C",
+                               "PATH": guards.path + ":/usr/bin:/bin:/usr/sbin:/sbin",
+                               "PYTHONDONTWRITEBYTECODE": "1"]
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        do {
+            let result = try Self.read(output)
+            guard let address = result["base"] as? String, let url = URL(string: address),
+                  let tokenPath = result["token_file"] as? String else {
+                throw SettingsLiveError.invalid
+            }
+            base = url
+            token = URL(fileURLWithPath: tokenPath)
+        } catch {
+            try? input.close()
+            process.waitUntilExit()
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    @discardableResult
+    func command(_ name: String, _ values: [String: Any] = [:]) throws -> [String: Any] {
+        var payload = values
+        payload["command"] = name
+        var data = try JSONSerialization.data(withJSONObject: payload)
+        data.append(10)
+        try input.write(contentsOf: data)
+        let result = try Self.read(output)
+        guard result["error"] == nil else { throw SettingsLiveError.helper }
+        return result
+    }
+
+    func stop() throws {
+        try input.close()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw SettingsLiveError.helper }
+        try FileManager.default.removeItem(at: root)
+    }
+
+    private static func read(_ input: FileHandle) throws -> [String: Any] {
+        var data = Data()
+        while let byte = try input.read(upToCount: 1), !byte.isEmpty {
+            if byte[0] == 10 { break }
+            data.append(byte)
+            if data.count > 200_000 { throw SettingsLiveError.invalid }
+        }
+        guard let result = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw SettingsLiveError.invalid
+        }
+        return result
+    }
+}
+
+private func errorData(_ code: String) -> Data {
+    (try? JSONSerialization.data(withJSONObject: ["error": ["code": code, "message": "fixture"]])) ?? Data()
+}
+
+private func reply(_ value: Any, status: Int = 200) throws -> SettingsTransport.Reply {
+    SettingsTransport.Reply(status: status, body: try JSONSerialization.data(withJSONObject: value))
+}
+
+private func pluginJSON(_ id: String, name: String? = nil, enabled: Bool = true,
+                        grants: [String] = [], permissions: [String] = [],
+                        revision: Int = 1, runtime: String? = "running",
+                        reason: String? = nil) throws -> [String: Any] {
+    var value: [String: Any] = [
+        "id": id, "name": name ?? id, "version": "0.1.0",
+        "manifest_hash": String(repeating: "a", count: 64),
+        "enabled": enabled, "revision": revision, "activation": ["startup"], "events": [id],
+        "panels": [], "actions": [], "permissions": permissions, "grants": grants,
+        "subscriptions": [],
+    ]
+    if let runtime {
+        var detail: [String: Any] = ["state": runtime]
+        if let reason { detail["reason"] = reason }
+        value["runtime"] = detail
+    }
+    return value
+}
+
+private func page(_ items: [[String: Any]], next: Int? = nil) -> [String: Any] {
+    ["items": items, "next_after": next ?? NSNull()]
+}
+
+private func planJSON(id: String = "daily", kind: String = "daily", schedule: String = "5 0 * * *",
+                      timezone: String = "Asia/Taipei", revision: Int = 1) -> [String: Any] {
+    ["id": id, "kind": kind, "schedule": schedule, "timezone": timezone,
+     "revision": revision, "last_confirmed_nominal_utc": NSNull()]
+}
+
+@MainActor
+private func makeSettingsClient(_ transport: SettingsTransport) throws -> (APIClient, URL) {
+    let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        .appendingPathComponent("ps-settings-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))",
+                                isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    let token = directory.appendingPathComponent("token")
+    try Data("synthetic-settings-token\n".utf8).write(to: token)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+    let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18762")!, tokenFile: token,
+                               transport: transport)
+    return (client, directory)
+}
+
+private func bodyObject(_ data: Data) throws -> [String: Any] {
+    try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+}
+
+@Suite(.serialized)
+struct M4PluginSettingsTests {
+    @MainActor @Test func saveCancelAndConflicts() async throws {
+        let transport = SettingsTransport()
+        let graph = try pluginJSON("graph", name: "Graph", enabled: true, grants: ["panels.update"],
+                                   permissions: ["events.emit", "panels.update"], revision: 2)
+        let schedule = try pluginJSON("schedule", name: "Schedule", enabled: true, grants: ["events.emit"],
+                                      permissions: ["events.emit"], revision: 3)
+        await transport.queue("GET", "/v1/plugins", [try reply(page([graph, schedule]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([planJSON()]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+
+        await model.reload()
+        #expect(model.loadFailure == nil)
+        #expect(model.plugins.map(\.id) == ["graph", "schedule"])
+        #expect(model.plans.map(\.id) == ["daily"])
+        var writes = await transport.writes()
+        #expect(writes.isEmpty)
+
+        // Cancel drops the whole draft and sends nothing.
+        model.toggleGrant("graph", "events.emit")
+        model.setEnabled("graph", false)
+        #expect(model.isDirty("graph"))
+        model.discard("graph")
+        #expect(!model.isDirty("graph"))
+        writes = await transport.writes()
+        #expect(writes.isEmpty)
+
+        // Save is exactly one PATCH with the draft revision and a fresh key.
+        model.toggleGrant("graph", "events.emit")
+        let updated = try pluginJSON("graph", name: "Graph", enabled: true, grants: ["panels.update", "events.emit"],
+                                     permissions: ["events.emit", "panels.update"], revision: 3)
+        await transport.queue("PATCH", "/v1/plugins/graph", [try reply(updated)])
+        await model.save("graph")
+        writes = await transport.writes()
+        #expect(writes.count == 1)
+        let patch = try #require(writes.first)
+        #expect(patch.method == "PATCH")
+        #expect(patch.path == "/v1/plugins/graph")
+        #expect(patch.ifMatch == "\"2\"")
+        #expect((patch.key ?? "").isEmpty == false)
+        let sent = try bodyObject(patch.body)
+        #expect(sent["enabled"] as? Bool == true)
+        #expect(sent["grants"] as? [String] == ["events.emit", "panels.update"])
+        #expect(model.entry("graph")?.revision == 3)
+        #expect(!model.isDirty("graph"))
+
+        // A stale revision is reported and the unsaved input is kept.
+        model.setEnabled("graph", false)
+        await transport.queue("PATCH", "/v1/plugins/graph",
+                              [SettingsTransport.Reply(status: 409, body: errorData("CONFLICT"))])
+        await model.save("graph")
+        writes = await transport.writes()
+        #expect(writes.count == 2)
+        #expect(writes[1].ifMatch == "\"3\"")
+        #expect(model.draft(for: "graph")?.enabled == false)
+        #expect(model.entry("graph")?.enabled == true)
+        #expect((model.conflict("graph") ?? "").contains("409"))
+
+        // An undeclared grant never reaches the body.
+        model.toggleGrant("graph", "not.declared")
+        #expect(model.draft(for: "graph")?.grants.contains("not.declared") != true)
+        #expect(model.draft(for: "schedule") == nil)
+        model.toggleGrant("schedule", "not.declared")
+        #expect(model.draft(for: "schedule") == nil)
+
+        // A rejected write keeps both the draft and the service value.
+        await transport.queue("PATCH", "/v1/plugins/graph",
+                              [SettingsTransport.Reply(status: 422, body: errorData("INVALID_REQUEST"))])
+        await model.save("graph")
+        #expect(model.draft(for: "graph")?.enabled == false)
+        #expect(model.entry("graph")?.revision == 3)
+        #expect((model.conflict("graph") ?? "").contains("422"))
+
+        // Reconnect reads the service again; the window keeps no local value.
+        let reopened = SettingsTransport()
+        let served = try pluginJSON("graph", name: "Graph", enabled: true, grants: ["events.emit"],
+                                    permissions: ["events.emit", "panels.update"], revision: 9)
+        await reopened.queue("GET", "/v1/plugins", [try reply(page([served, schedule]))])
+        await reopened.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([planJSON()]))])
+        let (reopenedClient, reopenedDirectory) = try makeSettingsClient(reopened)
+        defer { try? FileManager.default.removeItem(at: reopenedDirectory) }
+        let second = PluginSettingsModel(client: reopenedClient)
+        await second.reload()
+        #expect(second.entry("graph")?.revision == 9)
+        #expect(second.entry("graph")?.grants == ["events.emit"])
+        #expect(second.draft(for: "graph") == nil)
+        let reopenedWrites = await reopened.writes()
+        #expect(reopenedWrites.isEmpty)
+    }
+
+    @MainActor @Test func scheduleAfterRestart() async throws {
+        // Unit: the form is a draft. Cancelling sends nothing; saving sends one
+        // POST with the edited values and a stable idempotency key.
+        let transport = SettingsTransport()
+        let schedule = try pluginJSON("schedule", name: "Schedule", enabled: true, grants: ["events.emit"],
+                                      permissions: ["events.emit"], revision: 3)
+        await transport.queue("GET", "/v1/plugins", [try reply(page([schedule]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+
+        model.startNewPlan()
+        model.updatePlanDraft(id: "daily-probe", kind: "daily",
+                              schedule: "5 0 * * *", timezone: "Asia/Taipei")
+        model.updatePlanDraft(schedule: "20 0 * * *")
+        #expect(model.planDraft?.schedule == "20 0 * * *")
+        model.cancelPlanDraft()
+        #expect(model.planDraft == nil)
+        var writes = await transport.writes()
+        #expect(writes.isEmpty)
+
+        model.startNewPlan()
+        model.updatePlanDraft(id: "daily-probe", kind: "daily",
+                              schedule: "20 0 * * *", timezone: "Asia/Taipei")
+        await transport.queue("POST", "/v1/plugins/schedule/plans",
+                              [try reply(planJSON(id: "daily-probe", schedule: "20 0 * * *"), status: 201)])
+        await model.savePlan()
+        writes = await transport.writes()
+        #expect(writes.count == 1)
+        #expect(writes[0].method == "POST")
+        #expect((writes[0].key ?? "").isEmpty == false)
+        let planBody = try bodyObject(writes[0].body)
+        #expect(planBody["schedule"] as? String == "20 0 * * *")
+        #expect(model.plans.map(\.id) == ["daily-probe"])
+        #expect(model.planDraft == nil)
+
+        // A conflicting create keeps the form.
+        model.startNewPlan()
+        model.updatePlanDraft(id: "daily-probe", kind: "daily",
+                              schedule: "30 0 * * *", timezone: "Asia/Taipei")
+        await transport.queue("POST", "/v1/plugins/schedule/plans",
+                              [SettingsTransport.Reply(status: 409, body: errorData("CONFLICT"))])
+        await model.savePlan()
+        #expect(model.planConflict)
+        #expect(model.planDraft?.schedule == "30 0 * * *")
+        #expect((model.planMessage ?? "").contains("409"))
+
+        // An invalid form never leaves the window.
+        model.updatePlanDraft(id: "bad id")
+        await model.savePlan()
+        writes = await transport.writes()
+        #expect(writes.count == 2)
+        #expect(model.planMessage == "计划 ID 只能包含字母、数字、点、下划线和连字符")
+
+        try await assertRealScheduleHost()
+    }
+
+    @MainActor @Test func bundledPlugins() async throws {
+        let transport = SettingsTransport()
+        let graph = try pluginJSON("graph", name: "Graph", enabled: false, grants: [],
+                                   permissions: ["events.emit", "panels.update"], revision: 4,
+                                   runtime: "quarantined", reason: "Bearer sk-abcdefghijklmnopqrstuvwx")
+        let schedule = try pluginJSON("schedule", name: "Schedule\u{1b}[31m", enabled: true,
+                                      grants: ["events.emit"], permissions: ["events.emit"], revision: 2)
+        let other = try pluginJSON("notes", name: "Notes", enabled: true, grants: [],
+                                   permissions: [], revision: 1, runtime: nil)
+        await transport.queue("GET", "/v1/plugins", [try reply(page([schedule, graph, other]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+
+        for id in ["graph", "schedule"] {
+            let entry = try #require(model.entry(id))
+            #expect(entry.bundled)
+            #expect(!entry.canUninstall)
+        }
+        let third = try #require(model.entry("notes"))
+        #expect(!third.bundled)
+        #expect(third.canUninstall)
+
+        // Plugin text goes through the one display exit.
+        let graphEntry = try #require(model.entry("graph"))
+        #expect(!graphEntry.displayRuntime.contains("sk-abcdefghijklmnopqrstuvwx"))
+        #expect(graphEntry.displayRuntime.contains("[REDACTED]"))
+        #expect(!graphEntry.displayRuntime.unicodeScalars.contains { $0.value < 32 })
+        let scheduleEntry = try #require(model.entry("schedule"))
+        #expect(!scheduleEntry.displayName.unicodeScalars.contains { $0.value == 27 })
+
+        // Modules that are not ready refuse before building a request.
+        #expect(model.run(.distribution) == false)
+        #expect(model.run(.healthRepair) == false)
+        var writes = await transport.writes()
+        #expect(writes.isEmpty)
+
+        // Revoking the last grant is one write; the builtins stay listed and
+        // there is no uninstall route in the model at all.
+        model.toggleGrant("schedule", "events.emit")
+        await transport.queue("PATCH", "/v1/plugins/schedule",
+                              [try reply(try pluginJSON("schedule", name: "Schedule", enabled: true,
+                                                        grants: [], permissions: ["events.emit"], revision: 3))])
+        await model.save("schedule")
+        writes = await transport.writes()
+        #expect(writes.map(\.method) == ["PATCH"])
+        #expect(writes.allSatisfy { $0.method != "DELETE" })
+        #expect(model.entry("schedule")?.grants.isEmpty == true)
+        #expect(model.entry("schedule")?.bundled == true)
+
+        // Reload still returns both bundled plugins from the service.
+        await transport.queue("GET", "/v1/plugins", [try reply(page([schedule, graph, other]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
+        await model.reload()
+        #expect(model.plugins.contains { $0.id == "graph" && $0.bundled })
+        #expect(model.plugins.contains { $0.id == "schedule" && $0.bundled })
+        writes = await transport.writes()
+        #expect(writes.count == 1)
+    }
+}
+
+/// Real service, real Graph and schedule plugins, real settings API. The
+/// private M4 clock keeps the two nominal slots deterministic.
+@MainActor
+private func assertRealScheduleHost() async throws {
+    let fixture = try SettingsLiveFixture()
+    do {
+        let transport = WriteCountingTransport()
+        let client = try APIClient(baseURL: fixture.base, tokenFile: fixture.token, transport: transport)
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+        #expect(model.loadFailure == nil)
+        #expect(model.entry("graph")?.bundled == true)
+        #expect(model.entry("schedule")?.bundled == true)
+
+        // Edit then cancel: no write reaches the service.
+        model.startNewPlan()
+        model.updatePlanDraft(id: "settings-probe", kind: "daily",
+                              schedule: "5 0 * * *", timezone: "Asia/Taipei")
+        model.cancelPlanDraft()
+        let cancelled = await transport.count()
+        #expect(cancelled == 0)
+
+        // Edit the form to the new slot and save once.
+        model.startNewPlan()
+        model.updatePlanDraft(id: "settings-probe", kind: "daily",
+                              schedule: "20 0 * * *", timezone: "Asia/Taipei")
+        await model.savePlan()
+        #expect(model.planMessage == nil)
+        let saved = await transport.count()
+        #expect(saved == 1)
+        #expect(model.plans.contains { $0.id == "settings-probe" && $0.schedule == "20 0 * * *" })
+
+        // Restart the service, then read the same plan back from it.
+        try fixture.command("restart")
+        await model.reload()
+        #expect(model.plans.contains { $0.id == "settings-probe" && $0.schedule == "20 0 * * *" })
+
+        // Cross the old slot first, then the new one.
+        let early = try fixture.command("tick", ["utc": "2026-11-22T16:05:00Z"])
+        #expect(early["idle"] as? Bool == true)
+        let before = try #require(try fixture.command("scheduled")["items"] as? [[String: Any]])
+        #expect(before.isEmpty)
+
+        let due = try fixture.command("tick", ["utc": "2026-11-22T16:20:00Z"])
+        #expect(due["idle"] as? Bool == true)
+        let after = try #require(try fixture.command("scheduled")["items"] as? [[String: Any]])
+        #expect(after.count == 1)
+        #expect(after.first?["plan_id"] as? String == "settings-probe")
+        #expect(after.first?["nominal_utc"] as? String == "2026-11-22T16:20:00Z")
+        try fixture.stop()
+    } catch {
+        try? fixture.stop()
+        throw error
+    }
+}
