@@ -68,6 +68,40 @@ class GraphDispatchTests(unittest.TestCase):
         self.assertEqual(self.dispatch('legal', 'legal')[0], 201)
         self.assertEqual(len(self.observation('legal')['launches']), 1)
 
+    def test_handoff_start_between_audit_and_inbox_reads(self):
+        allowed = threading.Event()
+        reserve = self.backend.inbox._reserve
+
+        def gated_reserve(item):
+            return reserve(item) if allowed.is_set() else None
+
+        with patch.object(self.backend.inbox, '_reserve', side_effect=gated_reserve):
+            self.backend.inbox.start()
+            self.assertEqual(self.dispatch('legal', 'snapshot-race')[0], 201)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_items'):
+                time.sleep(.02)
+            self.assertTrue(rows(self.store, 'SELECT id FROM inbox_items'), 'handoff was not queued')
+            self.assertEqual(self.fixture.settle({'op': 'm4', 'cmd': 'settle'}), {'idle': True})
+            count_inbox = self.fixture._inbox_launch_counts
+
+            def start_after_inbox_snapshot():
+                snapshot = count_inbox()
+                allowed.set()
+                self.backend.inbox.ready.set()
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_receipts'):
+                    time.sleep(.02)
+                self.assertTrue(rows(self.store, 'SELECT id FROM inbox_receipts'), 'handoff was not delivered')
+                self.assertGreaterEqual(len(self.fixture._launches()), 2)
+                return snapshot
+
+            with patch.object(self.fixture, '_inbox_launch_counts', side_effect=start_after_inbox_snapshot):
+                observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+            self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+            observed = self.observation('legal')
+            self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+
     def test_supervisor_handoff_launch_is_not_a_dispatch_effect(self):
         # Production starts the inbox drain at boot. Letting it run here launches the receiving
         # supervisor's own CLI after the handoff, the extra process the old fixture miscounted.

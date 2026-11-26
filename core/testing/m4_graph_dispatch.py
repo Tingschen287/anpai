@@ -117,6 +117,9 @@ class GraphDispatch:
         if request.keys() != {'op', 'cmd', 'name'} or request['name'] not in self.cases:
             raise ValueError('unsupported Graph dispatch observation')
         case = self.cases[request['name']]
+        # An inbox start is armed before its process writes the audit. Snapshot the audit first,
+        # so any supervisor launch included here also has an inbox record when queried below.
+        audit_launches = self._launches()
         ledger = self.projects[case['project']] / '4.eval/control/events.jsonl'
         events = [json.loads(line) for line in ledger.read_text(encoding='utf-8').splitlines()]
         starts = [{'project': row['project_id'], 'node': row['node_id'], 'attempt': row['attempt'],
@@ -130,7 +133,7 @@ class GraphDispatch:
         by_native = {row['cli_session_id']: row for row in all_runs}
         inbox_launches = self._inbox_launch_counts()
         launches = []
-        for launch in self._launches():
+        for launch in audit_launches:
             run = by_native.get(launch['native_id'])
             if run is None and inbox_launches.get(launch['native_id'], 0):
                 inbox_launches[launch['native_id']] -= 1
