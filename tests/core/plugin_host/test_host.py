@@ -1,6 +1,7 @@
 import ast
 import asyncio
 import copy
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from core.plugin_host import Authorization, PluginError, PluginHost, validate_manifest
 from core.plugin_host.schema import MANIFEST, RPC, loads, valid
@@ -314,12 +315,27 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
             async def wait():  # pragma: no cover - must not run after an unexpected error
                 raise AssertionError('wait ran after an unexpected kill error')
 
-        conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[],
-                               process=SimpleNamespace(pid=1, stdin=None, wait=Process.wait))
-        with patch('core.plugin_host.host.os.killpg', side_effect=OSError('synthetic kill failure')):
-            with self.assertRaises(OSError):
-                await self.host._reap(conn)
-        self.assertFalse(conn.reaped)
+        for code in (errno.EACCES, errno.EIO):
+            with self.subTest(errno=code):
+                conn = SimpleNamespace(reaped=False, cleanup=None, tasks=[],
+                                       process=SimpleNamespace(pid=1, stdin=None, wait=Process.wait))
+                with patch('core.plugin_host.host.os.killpg', side_effect=OSError(code, 'synthetic kill failure')):
+                    with self.assertRaises(OSError) as raised:
+                        await self.host._reap(conn)
+                self.assertEqual(raised.exception.errno, code)
+                self.assertFalse(conn.reaped)
+
+    async def test_reap_collects_child_after_eperm_or_esrch(self):
+        for code in (errno.EPERM, errno.ESRCH):
+            with self.subTest(errno=code):
+                process = SimpleNamespace(pid=1, stdin=Mock(), wait=AsyncMock())
+                conn = SimpleNamespace(reaped=False, cleanup=object(), tasks=[], process=process)
+                with patch('core.plugin_host.host.os.killpg', side_effect=OSError(code, 'synthetic failure')):
+                    await self.host._reap(conn)
+                process.wait.assert_awaited_once()
+                process.stdin.close.assert_called_once()
+                self.assertTrue(conn.reaped)
+                self.assertIsNone(conn.cleanup)
 
     async def test_process_group_cleanup(self):
         await self.start('grandchild')

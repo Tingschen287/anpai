@@ -2,6 +2,7 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
+import errno
 import json
 import os
 from pathlib import Path
@@ -301,8 +302,9 @@ class PluginHost:
         # is left to signal here. Any other error still surfaces.
         try:
             os.killpg(c.process.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        except OSError as exc:
+            if exc.errno not in (errno.EPERM, errno.ESRCH):
+                raise
         for task in c.tasks:
             task.cancel()
         await asyncio.gather(*c.tasks, return_exceptions=True)

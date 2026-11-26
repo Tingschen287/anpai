@@ -77,7 +77,9 @@ class GraphDispatchTests(unittest.TestCase):
         while time.monotonic() < deadline and not rows(self.store, 'SELECT id FROM inbox_receipts'):
             time.sleep(.02)
         self.assertTrue(rows(self.store, 'SELECT id FROM inbox_receipts'), 'handoff was not delivered')
-        inbox_natives = self.fixture._inbox_natives()
+        inbox_natives = {row['cli_session_id'] for row in rows(
+            self.store, 'SELECT s.cli_session_id FROM inbox_receipts r '
+            'JOIN sessions s ON s.id=r.target_session_id')}
         self.assertTrue(inbox_natives, 'delivered handoff has no inbox launch record')
         launches = self.fixture._launches()
         self.assertGreaterEqual(len(launches), 2, 'supervisor CLI was not launched')
@@ -85,6 +87,15 @@ class GraphDispatchTests(unittest.TestCase):
         time.sleep(1)  # the reviewer's delayed observation must still see one dispatch launch
         observed = self.observation('legal')
         self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 1))
+
+        # A receipt explains one start, not every later start of the same native session.
+        audit = self.fixture.data / 'run/test/audit.jsonl'
+        with audit.open('a', encoding='utf-8') as stream:
+            stream.write(json.dumps({'event': 'start', 'native_id': next(iter(inbox_natives)),
+                                     'pid': 0, 'time': time.time()}) + '\n')
+        observed = self.observation('legal')
+        self.assertEqual(tuple(len(observed[key]) for key in ('starts', 'runs', 'launches')), (1, 1, 2))
+        self.assertIsNone(observed['launches'][-1]['run_id'])
 
     def test_unexplained_cli_launch_is_still_counted(self):
         self.assertEqual(self.dispatch('legal', 'unexplained-launch')[0], 201)

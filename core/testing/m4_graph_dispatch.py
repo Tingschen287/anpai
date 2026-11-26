@@ -89,17 +89,18 @@ class GraphDispatch:
         return [row for line in audit.read_text(encoding='utf-8').splitlines()
                 if (row := json.loads(line)).get('event') == 'start']
 
-    def _inbox_natives(self):
-        """Native ids of sessions an inbox launch owns: the supervisor's own CLI.
+    def _inbox_launch_counts(self):
+        """Count inbox launches in each supervisor's native session.
 
         A delivered handoff starts the receiving supervisor in its existing session, so that
-        process appears in the audit without a Run. Its inbox launch record, written before the
-        process starts, tells it apart from a dispatch launch and from an unexplained one.
+        process appears in the audit without a Run. An armed inbox record accounts for at most
+        one launch; another launch in the same session still needs its own explanation.
         """
         found = rows(self.backend.store,
-                     "SELECT DISTINCT s.cli_session_id FROM sessions s JOIN inbox_starts a "
-                     "ON a.target_session_id=s.id WHERE a.state IN ('reserved','unconfirmed','started')")
-        return {row['cli_session_id'] for row in found if row['cli_session_id'] is not None}
+                     "SELECT s.cli_session_id,COUNT(*) AS count FROM sessions s JOIN inbox_starts a "
+                     "ON a.target_session_id=s.id WHERE a.state IN ('unconfirmed','started') "
+                     "AND s.cli_session_id IS NOT NULL GROUP BY s.cli_session_id")
+        return {row['cli_session_id']: row['count'] for row in found}
 
     def settle(self, request):
         if request != {'op': 'm4', 'cmd': 'settle'} or not self.cases:
@@ -127,11 +128,12 @@ class GraphDispatch:
         run_rows = [{'id': row['id'], **{key: (row['graph'] or {}).get(key)
                                         for key in ('project', 'node', 'attempt')}} for row in selected]
         by_native = {row['cli_session_id']: row for row in all_runs}
-        inbox_natives = self._inbox_natives()
+        inbox_launches = self._inbox_launch_counts()
         launches = []
         for launch in self._launches():
             run = by_native.get(launch['native_id'])
-            if run is None and launch['native_id'] in inbox_natives:
+            if run is None and inbox_launches.get(launch['native_id'], 0):
+                inbox_launches[launch['native_id']] -= 1
                 continue  # the supervisor's own inbox turn, not this dispatch
             if run is not None and run['task_id'] != case['task']:
                 continue
