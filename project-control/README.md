@@ -37,7 +37,13 @@ block -> resume -> start
 running/submitted -> fail
 ```
 
-所有实际参数以 `python3 .../projectctl.py <command> --help` 为准。
+一般参数见 `python3 .../projectctl.py <command> --help`；兼容用的隐藏参数见下文。
+
+`submit` 可带 `--expected-attempt` 和 `--expected-start-event-id`，在项目锁内核对
+当前节点、执行者、attempt 和 start 事件；不匹配时不运行检查、不写事件。验证结束后
+仍会再次核对 start。安排服务交回时必须同时传入 Run 持久化的两个值，不能从交回正文
+取值。不带这两个参数的旧调用保持原有行为；为保持旧版 `submit --help` 和 usage
+不变，这两个集成参数只在本处列出。
 
 ## 核心门禁
 

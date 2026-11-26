@@ -15,7 +15,7 @@ from core.dispatch.engine import CandidateQuotaError, validate_executor
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
-from . import briefs, dispatch_rules, graph_dispatch
+from . import briefs, dispatch_rules, graph_dispatch, graph_handoff
 from .events import atomic, rows
 from .registry import validate
 from .redact import redact
@@ -516,6 +516,8 @@ def _watch(backend, run_id, handle, acquired):
         if backend.probe is not None:
             backend.probe.reached('run_finished')
         run = backend.store.get_run(run_id)
+        if run['status'] == 'done' and turn['state'] == 'succeeded':
+            graph_handoff.submit_finished(backend, run_id)
         if run['status'] == 'failed' and turn['state'] == 'failed':
             reason = _quota_failure(backend.store, run_id)
             if reason:

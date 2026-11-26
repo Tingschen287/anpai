@@ -3024,7 +3024,6 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         if args.node_id not in node_map:
             raise ProjectCtlError(f"unknown node: {args.node_id}")
         node = node_map[args.node_id]
-        captured_node_hash = node_spec_sha256(node)
         event_path, _ = control_paths(root, graph)
         events = read_events(event_path)
         states, transition_errors = replay_states(graph, events)
@@ -3035,13 +3034,25 @@ def command_submit(args: argparse.Namespace, root: Path) -> dict[str, Any]:
         start_event = latest_start(events, node["id"])
         if start_event is None:
             raise ProjectCtlError("running node has no start event")
+        if start_event.get("node_id") != args.node_id:
+            raise ProjectCtlError("start event node does not match submission")
+        expected_attempt = getattr(args, "expected_attempt", None)
+        expected_start = getattr(args, "expected_start_event_id", None)
+        if (expected_attempt is not None
+                and start_event.get("attempt") != expected_attempt):
+            raise ProjectCtlError("expected attempt does not match current start")
+        if expected_start is not None and start_event.get("event_id") != expected_start:
+            raise ProjectCtlError("expected start event does not match current start")
+        executor = start_event["actor"]
+        if (expected_attempt is not None or expected_start is not None) and executor.get("id") != args.actor:
+            raise ProjectCtlError("only the current executor may submit this attempt")
+        captured_node_hash = node_spec_sha256(node)
         # The attempt is bound to its start contract, or to the latest
         # owner-approved in-place amendment when the project allows those.
         if effective_node_spec_sha256(events, start_event) != captured_node_hash:
             raise ProjectCtlError(
                 "node contract changed after start; block/resume and start a new attempt"
             )
-        executor = start_event["actor"]
         if executor.get("id") != args.actor:
             raise ProjectCtlError("only the current executor may submit this attempt")
         attempt = start_event["attempt"]
@@ -5015,6 +5026,10 @@ def build_parser(argv: list[str] | None = None, *, service_read: bool = False) -
     submit_parser.add_argument("node_id")
     submit_parser.add_argument("--actor", required=True)
     submit_parser.add_argument("--summary", required=True)
+    # Keep legacy submit --help/usage byte-identical; these integration options
+    # are documented in the controller README.
+    submit_parser.add_argument("--expected-attempt", type=nonnegative_int, help=argparse.SUPPRESS)
+    submit_parser.add_argument("--expected-start-event-id", help=argparse.SUPPRESS)
     submit_parser.add_argument("--input-tokens", type=nonnegative_int, default=0)
     submit_parser.add_argument("--output-tokens", type=nonnegative_int, default=0)
     submit_parser.add_argument(

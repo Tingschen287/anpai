@@ -14,6 +14,7 @@ GRAPH_COMMANDS = ('step', 'settle', 'observe')
 POINTS = {
     '02': (GraphReady, GRAPH_COMMANDS),
     '03': (GraphDispatch, ('settle', 'observe')),
+    '04': (__import__('core.testing.m4_graph_handoff', fromlist=['GraphHandoff']).GraphHandoff, GRAPH_COMMANDS),
     '07': (GraphProjection, GRAPH_COMMANDS),
     '12': (ScheduleDue, CLOCK_COMMANDS),
     '13': (ScheduleRecovery, CLOCK_COMMANDS),
