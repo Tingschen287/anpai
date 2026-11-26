@@ -15,7 +15,7 @@ from core.dispatch.engine import CandidateQuotaError, validate_executor
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
-from . import briefs, dispatch_rules
+from . import briefs, dispatch_rules, graph_dispatch
 from .events import atomic, rows
 from .registry import validate
 from .redact import redact
@@ -239,11 +239,11 @@ def _new_session(backend, bot, executor=None, *, sid=None):
     return set_state(backend.store, sid, 'idle')
 
 
-def _lease(backend, session, principal):
+def _lease(backend, session, principal, extra_seconds=0):
     store, sid = backend.store, session['id']
     resource = store.lease_status(sid)['resource_id']
     from .sessions import LEASE_SECONDS, now
-    return store.acquire_lease(resource, principal, 'terminal', now(LEASE_SECONDS))
+    return store.acquire_lease(resource, principal, 'terminal', now(LEASE_SECONDS + extra_seconds))
 
 
 def _old_spec(store, bot, session):
@@ -268,6 +268,19 @@ def _old_spec(store, bot, session):
 
 def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None, *,
             choice=None, launch_brief='', prepared_sid=None, role_context=None):
+    prepared = []
+    try:
+        return _commit_impl(backend, who, body, selected, fresh_session, previous_run,
+                            choice=choice, launch_brief=launch_brief, prepared_sid=prepared_sid,
+                            role_context=role_context, prepared=prepared)
+    except Exception:
+        if prepared:
+            _discard_prepared(backend, prepared[0])
+        raise
+
+
+def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
+                 choice, launch_brief, prepared_sid, role_context, prepared):
     _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
@@ -284,6 +297,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         if not choice.candidates:
             raise APIError(409, 'CONFLICT')
         selected = choice.candidates[0]
+    prepare_session = False
     if not fresh_session and selected == body['executor']:
         session = store.get_session(body['session_id'])
         current = store.get_bot(selected)
@@ -310,14 +324,19 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                 and spec['effort'] != specs[0]['effort']):
             resource = store.lease_status(session['id'])['resource_id']
             store.check_lease_available(resource, 'terminal')
-            session = _new_session(backend, bot, spec)
+            prepare_session = True
     else:
         bot = store.get_bot(selected)
         spec = dict(bot['definition']['executors'][0])
         if choice and choice.effort:
             spec['effort'] = next(k for k, v in EFFORTS.items() if v == choice.effort['effort'])
+        require_executor(backend, spec)
+        prepare_session = True
+    if prepare_session:
+        sid = prepared_sid or uuid.uuid4().hex
+        prepared.append(sid)
         try:
-            session = _new_session(backend, bot, spec, sid=prepared_sid)
+            session = _new_session(backend, bot, spec, sid=sid)
         except APIError:
             if prepared_sid is None:
                 raise
@@ -343,6 +362,25 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                 if getattr(native, 'workdir', None):
                     workdirs[sid] = native.workdir
     try:
+        graph_receipt, lease = None, None
+        if task.get('graph_ref') is not None:
+            if held:  # A test-held Run cannot satisfy Graph's start-before-Run rule.
+                raise APIError(409, 'CONFLICT')
+            # One writer transaction: local guards, lease, turn, Graph start.
+            # create_run and create_turn repeat their authoritative guards.
+            store.require_dispatch_executor(selected, session)
+            backend.dispatch_ledger.check_workdir(task, session, _workspace(backend), workdirs, tracked_clis)
+            backend.dispatch_ledger.check_turn_available(session['id'], run_id)
+            deadline = time.monotonic() + graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS
+            lease = _lease(backend, session, who['principal'], graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS)
+            store.create_turn(run_id, session['id'])
+            attempts = backend.dispatch_ledger.graph_attempts(task['graph_ref'])
+            graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts,
+                                                 deadline=deadline)
+            # Restore the normal handoff lease without replacing its id or fence.
+            from .sessions import LEASE_SECONDS
+            lease.update(store.renew_lease(lease['resource_id'], lease['lease_id'], lease['generation'],
+                                           now(LEASE_SECONDS)))
         run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
                                principal=who['principal'], workspace=_workspace(backend),
                                workdirs=workdirs, tracked_clis=tracked_clis)
@@ -350,6 +388,8 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         if str(exc).startswith(('TASK_RUN_ACTIVE：', 'WORKDIR_BUSY：', 'WORKDIR_UNCONFIRMED：')):
             raise APIError(409, exc.code, str(exc)) from None
         raise
+    if graph_receipt is not None:
+        backend.dispatch_ledger.link_graph_run(run_id, graph_receipt)
     if role_context is not None:
         role, revision = role_context
         backend.dispatch_ledger.link_role(run_id, role, revision, choice.owner_rules)
@@ -363,7 +403,8 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
         inbox.outcome(run)
     if held:  # stuck on purpose: no turn, no connector, no successor
         return {'run': run, 'held': True}
-    lease = _lease(backend, session, who['principal'])
+    if lease is None:
+        lease = _lease(backend, session, who['principal'])
     handle = (lease['lease_id'], lease['generation'])
     text = (f"Task: {task['title']}\nTask-ID: {task['id']}\nRun-ID: {run_id}\n"
             f"Task-Revision: {task['revision']}\n请完成这件活并交回。\n")
@@ -372,7 +413,8 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
                'kind': 'dispatch', 'body_ref': ref}
     actor = (Actor.from_bot(store, who['bot_id'], who['session_id']) if who['bot_id']
              else Actor(who['principal'], 'owner'))
-    store.create_turn(run_id, session['id'])
+    if graph_receipt is None:
+        store.create_turn(run_id, session['id'])
     backend.run_stops.record_input(run_id, run_id, lease)
     receipt = Channel(store).deliver(message, actor=actor, session_id=session['id'], turn_id=run_id)
     snapshot = _artifact_snapshot(backend, session)
@@ -495,6 +537,9 @@ def _fallback(backend, old):
         if original.get('reasoning'):
             return
         task = backend.store.get_task(old['task_id'])
+        if task.get('graph_ref') is not None:
+            # A new executor needs an explicit Graph attempt; never start it implicitly.
+            return
         attempted = [row['executor'] for row in rows(backend.store, 'SELECT executor FROM runs WHERE task_id=?', task['id'])]
         context = old.get('dispatch_context')
         if not context:
@@ -651,6 +696,9 @@ def _record_block(backend, task, request, exc):
     request_id = uuid.uuid4().hex
     if isinstance(exc, DispatchBlocked):
         stage, reason, summary, next_action = exc.stage, exc.reason, exc.message, exc.next_action
+    elif isinstance(exc, graph_dispatch.ControllerTimeout):
+        reason, summary = exc.code, exc.message
+        next_action = '请先检查 Graph 节点是否已开工，再决定如何处理。'
     else:
         # Only known server-owned reason codes enter the report. Connector and
         # database error strings may contain runtime paths or credentials.

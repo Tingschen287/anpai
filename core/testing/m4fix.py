@@ -2,6 +2,7 @@
 
 from .m4_graph_projection import GraphProjection
 from .m4_graph_ready import GraphReady
+from .m4_graph_dispatch import GraphDispatch
 from .m4_schedule_due import ScheduleDue
 from .m4_schedule_recovery import ScheduleRecovery
 from .m4_schedule_retry import ScheduleRetry
@@ -12,6 +13,7 @@ CLOCK_COMMANDS = ('clock', 'settle', 'observe')
 GRAPH_COMMANDS = ('step', 'settle', 'observe')
 POINTS = {
     '02': (GraphReady, GRAPH_COMMANDS),
+    '03': (GraphDispatch, ('settle', 'observe')),
     '07': (GraphProjection, GRAPH_COMMANDS),
     '12': (ScheduleDue, CLOCK_COMMANDS),
     '13': (ScheduleRecovery, CLOCK_COMMANDS),

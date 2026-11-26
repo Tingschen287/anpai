@@ -1,6 +1,7 @@
 """Persistent role policy, brief digests and admission reports."""
 import json
 from contextlib import contextmanager
+from pathlib import Path
 
 from .sqlite import StoreError
 
@@ -81,3 +82,97 @@ class DispatchLedger:
         with self.store._lock:
             row = self.db.execute('SELECT role FROM dispatch_roles WHERE run_id=?', (run_id,)).fetchone()
             return row[0] if row else None
+
+    def link_graph_run(self, run_id, receipt):
+        # Internal receipts use the existing durable idempotency ledger, as do
+        # clock references. Keep the Graph association for the life of the Run.
+        record = {'run_id': run_id, **receipt}
+        self.store.get_run(run_id)
+        self.store.execute_idempotent('@anpai-graph-dispatch', 'INTERNAL', '/graph/dispatch/run',
+                                      run_id, record, lambda: (201, record),
+                                      expires_at='9999-12-31T23:59:59Z')
+
+    def graph_run(self, run_id):
+        with self.store._lock:
+            row = self.db.execute("SELECT response FROM idempotency WHERE principal='@anpai-graph-dispatch' "
+                                  "AND method='INTERNAL' AND path='/graph/dispatch/run' AND key=?",
+                                  (run_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def graph_attempts(self, ref):
+        """Find durable receipts for this node, including Runs of other Tasks."""
+        with self.store._lock:
+            found = self.db.execute(
+                "SELECT i.response FROM idempotency i JOIN runs r ON r.id=i.key "
+                "WHERE i.principal='@anpai-graph-dispatch' AND i.method='INTERNAL' "
+                "AND i.path='/graph/dispatch/run' AND json_extract(i.response,'$.project')=? "
+                "AND json_extract(i.response,'$.node')=? ORDER BY r.rowid",
+                (ref['project'], ref['node'])).fetchall()
+            return [json.loads(row[0]) for row in found]
+
+    def check_turn_available(self, session_id, turn_id):
+        """Check the turn resource and inbox guards before taking a lease.
+
+        create_turn remains authoritative and repeats both guards. The dispatch
+        transaction holds the writer lock from this check through that insert.
+        """
+        with self.store._write():
+            blocked = self.db.execute(
+                "SELECT NOT EXISTS(SELECT 1 FROM session_input_resources WHERE session_id=?) "
+                "OR EXISTS(SELECT 1 FROM session_turns WHERE session_id=? AND state='unknown') "
+                "OR EXISTS(SELECT 1 FROM session_input_resources n "
+                "JOIN session_input_resources o ON o.resource_id=n.resource_id "
+                "JOIN session_turns t ON t.session_id=o.session_id WHERE n.session_id=? AND "
+                "(t.state IN ('running','cancel_pending') OR (t.state='unknown' AND NOT EXISTS("
+                "SELECT 1 FROM turn_unknown_resolutions r JOIN turn_stop_evidence e ON e.turn_id=r.turn_id "
+                "WHERE r.turn_id=t.id)))) "
+                "OR EXISTS(SELECT 1 FROM inbox_items i JOIN inbox_starts a ON a.item_id=i.id "
+                "JOIN sessions s ON s.id=? AND s.bot_id=i.recipient_bot_id "
+                "LEFT JOIN session_turns t ON t.id=a.turn_id WHERE a.turn_id!=? AND "
+                "((a.state='reserved' AND i.state='starting') OR t.state IN ('running','cancel_pending') "
+                "OR (t.state='unknown' AND NOT EXISTS(SELECT 1 FROM turn_unknown_resolutions r "
+                "JOIN turn_stop_evidence e ON e.turn_id=r.turn_id WHERE r.turn_id=t.id))))",
+                (session_id, session_id, session_id, session_id, turn_id)).fetchone()[0]
+            if blocked:
+                raise StoreError('TURN_STOP_UNCONFIRMED')
+
+    def check_workdir(self, task, session, workspace, workdirs, tracked_clis):
+        """Apply create_run's directory guard before a Graph controller write.
+
+        The surrounding dispatch transaction holds the store writer lock until
+        create_run repeats its authoritative check and persists the Run.
+        """
+        if not task['change']:
+            return
+        with self.store._lock:
+            occupied = self.db.execute(
+                "SELECT s.id,s.cli,s.workdir FROM runs r JOIN tasks t ON t.id=r.task_id "
+                "JOIN sessions s ON s.id=r.session_id WHERE r.task_id!=? AND t.change=1 "
+                "AND r.status NOT IN ('done','failed')", (task['id'],)).fetchall()
+
+            def actual_dir(item):
+                if item['id'] in workdirs:
+                    path = Path(workdirs[item['id']])
+                    resolved = path.resolve(strict=True)
+                    if not path.is_absolute() or path != resolved or not resolved.is_dir():
+                        raise ValueError('session workdir changed')
+                    return resolved
+                if item['cli'] in tracked_clis:
+                    raise ValueError('session workdir unavailable')
+                path = (Path(workspace).resolve() / item['workdir']).resolve(strict=True)
+                if not path.is_dir():
+                    raise ValueError('session workdir unavailable')
+                return path
+
+            def identities(path):
+                info = (part.stat() for part in (path, *path.parents))
+                return [(item.st_dev, item.st_ino) for item in info]
+
+            try:
+                current = identities(actual_dir(session))
+                for other in occupied:
+                    previous = identities(actual_dir(other))
+                    if current[0] in previous or previous[0] in current:
+                        raise StoreError('CONFLICT', 'WORKDIR_BUSY：工作目录与另一件未停稳的改动任务重叠，请先停止或处理。')
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                raise StoreError('CONFLICT', 'WORKDIR_UNCONFIRMED：无法确认工作目录，请先检查路径。') from exc
