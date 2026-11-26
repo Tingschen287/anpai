@@ -65,13 +65,27 @@ event.emit 的 source 必须匹配插件授予的来源，trust 由认证来源�
 |---|---|
 |400|INVALID_REQUEST、UNSUPPORTED_VERSION|
 |401|UNAUTHENTICATED|
-|403|FORBIDDEN、HUMAN_PROOF_REQUIRED|
-|404|NOT_FOUND|
-|409|CONFLICT、IDEMPOTENCY_CONFLICT、GRAPH_OWNED、TURN_STOP_UNCONFIRMED|
+|403|FORBIDDEN、HUMAN_PROOF_REQUIRED、EVIDENCE_OUTSIDE_PROJECT|
+|404|NOT_FOUND、EVIDENCE_NOT_FOUND|
+|409|CONFLICT、IDEMPOTENCY_CONFLICT、GRAPH_OWNED、TURN_STOP_UNCONFIRMED、EVIDENCE_CHANGED、GRAPH_BINDING_MISMATCH、GRAPH_SNAPSHOT_CHANGED|
 |410|CURSOR_EXPIRED|
 |422|REVIEW_REQUIRED|
 |429|RATE_LIMITED|
 |501|NOT_IMPLEMENTED|
+|503|GRAPH_SOURCE_UNAVAILABLE|
+
+### Graph 只读目录和证据
+
+`graph/directory` 是稳定的右栏 list 面板。每行 ID 是服务端绑定的项目 ID；选择该行后用以下接口取得完整数据。面板最多显示前 50 个项目，全集必须翻页读取。接口只允许本机窗口调用，要求内置 Graph 已启用且持有 `panels.update`；禁用、撤权或内置身份不符时，插件目录不列出该面板，并拒绝直接读取已缓存面板及下列接口。项目路径由服务配置提供，请求不能传根目录。
+
+* `GET /v1/plugins/graph/projects`：绑定项目 ID 和控制器项目简称。
+* `GET /v1/plugins/graph/projects/{project}/nodes`：节点 ID、简称、状态、最新 attempt；从未开工时 attempt 为 `null`。
+* `GET /v1/plugins/graph/projects/{project}/nodes/{node}/attempts/{attempt}/evidence`：该 attempt 全部提交 manifest 中的产物和证据；ID 绑定项目、节点、attempt 及提交事件。文件与目录均保留 `type`，`submitted_sha256` 来自已校验 manifest。
+* `GET /v1/plugins/graph/projects/{project}/nodes/{node}/attempts/{attempt}/evidence/{evidence}?version=...`：用列表版本选择证据，安全读取当前文件或目录并与提交哈希比较；仅匹配时返回 `current_sha256` 和 `verified=true`。目录哈希为控制器按文件相对路径排序的 entries 摘要。接口不返回正文。
+
+列表按项目 ID、节点 ID 或证据 ID 的字典序排列。`limit` 默认 50，上限 50；`next_cursor=null` 是末页，否则原样传 `cursor`。游标绑定资源、选择与版本，不得跨项目或 attempt 使用；版本变化返回 `410 CURSOR_EXPIRED`，从第一页重读。项目配置最多 256 项，过限明确报错，不截断。每次响应带 `version`；证据响应还带 project、node 和 attempt。客户端在改变项目、节点、attempt 或证据时先清空旧内容，发新请求并保留本地选择代号；只有代号、响应选择和当前版本均匹配才能显示。收到更新或版本冲突时清空并重读，迟到响应不得覆盖当前选择。
+
+`EVIDENCE_NOT_FOUND` 表示 attempt 或提交证据缺失；`EVIDENCE_CHANGED` 表示内容或 manifest 哈希不符；`EVIDENCE_OUTSIDE_PROJECT` 表示路径越界或含符号链接；`GRAPH_BINDING_MISMATCH` 表示 manifest、项目、节点、attempt 或证据 ID 不匹配；`GRAPH_SNAPSHOT_CHANGED` 表示本次读取期间数据改变或选用旧版本；`GRAPH_SOURCE_UNAVAILABLE` 表示配置或控制器不可用。错误不返回文件正文或绝对路径。
 
 所有写操作必须有 Idempotency-Key。作用域 principal + method + canonical path + key。
 服务事务内记录 canonical JSON 请求 hash 和完整状态码/响应；同键同内容返回原响应，同键异内容409。

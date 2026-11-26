@@ -33,6 +33,10 @@ _LEGACY_GRAPH = {
     'manifest.json': '2f208f666d2e03535818f6d3a78cce375b07b6208c898b0a899379500fbe6f20',
     'plugin.py': 'a9d9f898042ef18f65678ec1a45a83c14125a4c7290a7c38e95f2b7be81484f6',
 }
+_PREVIOUS_GRAPH = {
+    'manifest.json': '1ad4426a7e7315efa8e88036127e7b9f152869003fe143d7bd2bfc5a9a1f0449',
+    'plugin.py': 'daf565ad8994c8768ca7fa6f9c862d279fca1d010fd76234a654249aa65eff20',
+}
 _LEGACY_SCHEDULE = '9d05f8cd5ac21f1016fac673811bae688b7c3d454ace1022ba93d7e650e49f31'
 _LOG = logging.getLogger(__name__)
 
@@ -100,7 +104,7 @@ def _stage_graph(source, destination):
             return False
         old, new = installed.read_bytes(), (source / name).read_bytes()
         if old != new:
-            if hashlib.sha256(old).hexdigest() != previous:
+            if hashlib.sha256(old).hexdigest() not in (previous, _PREVIOUS_GRAPH[name]):
                 return False
             staged[installed] = new
     # Write the manifest last so an interrupted upgrade can finish on restart.
@@ -200,9 +204,9 @@ class M3Runtime:
             try:
                 access = self.backend.store.get_plugin_access(plugin_id)
                 enabled = access['enabled']
-                previous = _LEGACY_GRAPH['manifest.json']
+                previous = access['manifest_hash']
                 if (plugin_id == 'graph' and connection.cwd == graph_root
-                        and access['manifest_hash'] == previous):
+                        and previous in (_LEGACY_GRAPH['manifest.json'], _PREVIOUS_GRAPH['manifest.json'])):
                     self.backend.store.upgrade_bundled_plugin(
                         plugin_id, previous, digest, connection.manifest['permissions'])
             except StoreError as error:
@@ -476,6 +480,8 @@ class M3Runtime:
             connection = self.graph_builtin
             enabled = (connection is not None and connection is self.host.connections.get('graph')
                        and not connection.load_error and access.enabled and 'tasks.project' in access.grants)
+            panel_enabled = (connection is not None and connection is self.host.connections.get('graph')
+                             and not connection.load_error and access.enabled and 'panels.update' in access.grants)
             bindings = store.graph_projection.bindings('graph') if enabled else {}
             confirmed = store.graph_projection.confirmed('graph', bindings) if enabled else {}
             for task_id, (params, applied) in confirmed.items():
@@ -487,7 +493,8 @@ class M3Runtime:
         for event_id in rerouted:
             self.schedule(event_id)
         # These files are a retryable handoff, not part of the ledger commit.
-        for name, contents in (('task-bindings.json', bindings), ('task-receipts.json', receipts)):
+        for name, contents in (('task-bindings.json', bindings), ('task-receipts.json', receipts),
+                               ('panel-access.json', {'enabled': panel_enabled})):
             path = connection.cwd / name
             data = json.dumps(contents, sort_keys=True).encode()
             if path.is_symlink() or not path.is_file() or path.read_bytes() != data:

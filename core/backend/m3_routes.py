@@ -95,6 +95,13 @@ def _connections(backend):
     return m3.host.connections if m3 is not None else {}
 
 
+def _graph_panel_access(backend, plugin):
+    connection = _connections(backend).get('graph')
+    return (connection is not None and connection is getattr(backend.m3, 'graph_builtin', None)
+            and not getattr(connection, 'load_error', False) and plugin['enabled']
+            and 'panels.update' in plugin['permissions'] and 'panels.update' in plugin['grants'])
+
+
 def _plugin(backend, plugin_id, *, runtime=True):
     connections = _connections(backend)
     if plugin_id not in connections:
@@ -105,6 +112,10 @@ def _plugin(backend, plugin_id, *, runtime=True):
               'permissions', 'subscriptions', 'capabilities_v1')
     result = {key: copy.deepcopy(manifest[key]) for key in fields if key in manifest}
     result.update({key: access[key] for key in ('manifest_hash', 'enabled', 'grants', 'revision')})
+    # The sidebar reads each listed descriptor as one batch. An inaccessible
+    # Graph panel must not make an unrelated plugin's panels fail to refresh.
+    if plugin_id == 'graph' and not _graph_panel_access(backend, result):
+        result['panels'] = []
     if runtime:
         status = backend.m3.host.status(plugin_id)
         state = status['state']
@@ -132,6 +143,9 @@ def plugin(backend, params, query, body, headers):
 def panel(backend, params, query, body, headers):
     caller(headers)
     plugin = _plugin(backend, params['id'])
+    if params['id'] == 'graph':
+        if header(headers, 'X-Anpai-Session') is not None or not _graph_panel_access(backend, plugin):
+            raise APIError(403, 'FORBIDDEN')
     if not any(item['id'] == params['panel'] for item in plugin['panels']):
         raise APIError(404, 'NOT_FOUND')
     value = backend.store.stream_panel(params['id'], params['panel'])
