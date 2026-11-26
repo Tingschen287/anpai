@@ -22,11 +22,13 @@ private actor ActionTransport: APITransport {
     private var replies: [String: [Reply]]
     private var records: [Recorded] = []
     private var dedupe: [String: Data] = [:]
+    private var loseNextSuccess = false
     private(set) var accepted = 0
 
     init(_ replies: [String: [Reply]] = [:]) { self.replies = replies }
 
     func queue(_ path: String, _ values: [Reply]) { replies[path] = values }
+    func loseSuccessResponse() { loseNextSuccess = true }
 
     func snapshot() -> (records: [Recorded], accepted: Int) { (records, accepted) }
 
@@ -54,6 +56,10 @@ private actor ActionTransport: APITransport {
         if (200..<300).contains(reply.status) {
             accepted += 1
             if let key { dedupe[path + "\u{0}" + key] = reply.body }
+            if loseNextSuccess {
+                loseNextSuccess = false
+                throw URLError(.networkConnectionLost)
+            }
         }
         guard let response = HTTPURLResponse(url: url, statusCode: reply.status, httpVersion: "HTTP/1.1",
                                              headerFields: ["Content-Type": "application/json"]) else {
@@ -259,6 +265,9 @@ struct M4PluginActionTests {
         #expect(arguments["node"] as? String == "build")
         #expect(arguments["expected_status"] as? String == "rework")
         #expect(arguments["expected_attempt"] as? Int == 2)
+
+        // Exercise the same store against the real isolated Graph host too.
+        try await assertRealPluginActionHost()
     }
 
     @MainActor @Test func denyAndShadow() async throws {
@@ -338,6 +347,82 @@ struct M4PluginActionTests {
         let key = PanelKey(pluginID: "panel_a", panelID: "bulk")
         let failure = PanelFailure(key: key, title: "", error: .invalidPanel)
         #expect(failure.title == PanelFailure.fixedTitle)
+    }
+
+    @MainActor @Test func graphButtonsAreScopedToProject() async throws {
+        let first = PanelActionRequest.rerun(projectID: "project-a", nodeID: "build", expectedAttempt: 1)
+        let second = PanelActionRequest.rerun(projectID: "project-b", nodeID: "build", expectedAttempt: 1)
+        #expect(first.key != second.key)
+        let transport = ActionTransport()
+        await transport.queue(first.route, [.init(status: 201, body: try actionBody(id: "first")),
+                                            .init(status: 201, body: try actionBody(id: "second"))])
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PanelActionStore(client: client)
+        store.press(first)
+        #expect(!store.isRunning(second.key))
+        store.press(second)
+        await idle(store)
+        #expect((await transport.snapshot()).records.count == 2)
+        guard case .succeeded(let left) = store.phase(first.key),
+              case .succeeded(let right) = store.phase(second.key) else {
+            Issue.record("both independent projects must keep their own results"); return
+        }
+        #expect(left.actionID != right.actionID)
+    }
+
+    @MainActor @Test func lostResponseReplaysTheSameCommittedAction() async throws {
+        let request = PanelActionRequest.rerun(projectID: "project-a", nodeID: "build", expectedAttempt: 1)
+        let transport = ActionTransport()
+        await transport.queue(request.route, [.init(status: 201, body: try actionBody(id: "once"))])
+        await transport.loseSuccessResponse()
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PanelActionStore(client: client)
+        store.press(request)
+        await idle(store)
+        guard case .failed = store.phase(request.key) else {
+            Issue.record("lost response must leave the result uncertain"); return
+        }
+        store.retry(request)
+        await idle(store)
+        let snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 2)
+        #expect(snapshot.records[0].key == snapshot.records[1].key)
+        #expect(snapshot.accepted == 1)
+        guard case .succeeded(let result) = store.phase(request.key) else {
+            Issue.record("replay did not return the original action"); return
+        }
+        #expect(result.actionID == "once")
+    }
+
+    @Test func shadowResultsMustDescribeTheServiceOutcome() throws {
+        func result(effect: String = "external", outcome: String, status: String,
+                    shadow: Bool = true, executed: Bool = false) throws -> PanelActionResult {
+            let bytes = try actionBody(id: "result", effect: effect, outcome: outcome,
+                                       status: status, shadow: shadow, executed: executed)
+            return PanelActionResult(try JSONDecoder().decode(AnpaiAPI.Action.self, from: bytes))
+        }
+        let forged = try result(outcome: "allow", status: "succeeded", shadow: false, executed: true)
+        #expect(!forged.isCoherent)
+        let denied = try result(outcome: "deny", status: "denied")
+        #expect(denied.message.contains("拒绝"))
+        #expect(!denied.message.contains("草稿"))
+        let pending = try result(outcome: "decision", status: "awaiting_decision")
+        #expect(pending.message.contains("等待"))
+        #expect(!pending.message.contains("草稿"))
+        let unknown = try result(outcome: "allow", status: "unknown")
+        #expect(unknown.message.contains("未知"))
+        #expect(!unknown.message.contains("草稿"))
+    }
+
+    @Test func unsafeErrorCodesKeepTheHTTPStatus() {
+        for code in ["FORBIDDEN\u{1b}]0;unclosed", String(repeating: "x", count: 262_145)] {
+            let failure = PanelActionFailure(APIClientError.remote(status: 403, code: code))
+            #expect(failure.message.contains("HTTP 403"))
+            #expect(!hasControls(failure.message))
+            #expect(failure.message.contains("内容无效或超出本机上限"))
+        }
     }
 
     @MainActor @Test func titleOverRemainingBudgetUsesFixedLabel() throws {

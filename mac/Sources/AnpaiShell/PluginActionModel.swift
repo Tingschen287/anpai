@@ -6,6 +6,14 @@ struct PanelActionKey: Hashable, Sendable {
     let pluginID: String
     let panelID: String
     let buttonID: String
+    let contextID: String?
+
+    init(pluginID: String, panelID: String, buttonID: String, contextID: String? = nil) {
+        self.pluginID = pluginID
+        self.panelID = panelID
+        self.buttonID = buttonID
+        self.contextID = contextID
+    }
 }
 
 /// One submit to the service action endpoint. Arguments are routing values
@@ -27,7 +35,8 @@ struct PanelActionRequest: Equatable, Sendable {
     /// selection it shows.
     static func rerun(projectID: String, nodeID: String, expectedAttempt: Int) -> PanelActionRequest {
         PanelActionRequest(
-            key: PanelActionKey(pluginID: "graph", panelID: "directory", buttonID: "rerun:" + nodeID),
+            key: PanelActionKey(pluginID: "graph", panelID: "directory", buttonID: "rerun:" + nodeID,
+                                contextID: projectID),
             pluginID: "graph", action: "rerun_node",
             arguments: ["project": .string(projectID), "node": .string(nodeID),
                         "expected_status": .string("rework"),
@@ -52,7 +61,10 @@ struct PanelActionResult: Equatable, Sendable {
 
     /// The service must never report an external action as executed. A response
     /// that does is not a success, whatever its status says.
-    var isCoherent: Bool { !shadow || !executed }
+    var isCoherent: Bool {
+        ["local", "external"].contains(effect) && (!shadow || !executed)
+            && (effect != "external" || shadow)
+    }
 
     init(_ action: AnpaiAPI.Action) {
         actionID = action.id
@@ -68,9 +80,19 @@ struct PanelActionResult: Equatable, Sendable {
         let text: String
         if !isCoherent {
             text = "服务返回不一致：影子动作报告已执行"
-        } else if executed && !shadow {
+        } else if status == "denied" || outcome == "deny" {
+            text = "服务拒绝 · \(status)"
+        } else if status == "awaiting_decision" || outcome == "decision" {
+            text = "等待决定 · \(status)"
+        } else if status == "unknown" {
+            text = "结果未知 · \(status)"
+        } else if status == "failed" {
+            text = "执行失败 · \(status)"
+        } else if status == "running" {
+            text = "执行中 · \(status)"
+        } else if status == "succeeded" && executed {
             text = "已执行 · \(status)"
-        } else if shadow {
+        } else if status == "shadowed" && shadow {
             text = "草稿（未外发） · \(status)"
         } else {
             text = "未执行 · \(status)"
@@ -88,7 +110,7 @@ struct PanelActionFailure: Equatable, Sendable {
         let text: String
         switch error {
         case APIClientError.remote(let status, let code):
-            text = "服务拒绝 · HTTP \(status) · \(code)"
+            text = "服务拒绝 · HTTP \(status) · \(PanelDisplayText.display(code))"
         case APIClientError.invalidResponse:
             text = "动作响应无效"
         case APIClientError.invalidRequest:

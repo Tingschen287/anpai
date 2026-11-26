@@ -19,6 +19,13 @@ private struct PanelInputBudget {
         remainingBytes -= count
     }
 
+    /// Use the same admission rule for normal titles and error-card titles.
+    mutating func checkTitle(_ text: String) throws {
+        try check(text)
+        guard !text.isEmpty else { throw PluginPanel.ParseError.invalidPanel }
+        try PanelDisplayBudget.requireClosedOSC(text)
+    }
+
     mutating func check(_ data: [String: AnpaiAPI.JSONValue]) throws {
         var pending: [AnpaiAPI.JSONValue] = [.object(data)]
         while let value = pending.popLast() {
@@ -49,6 +56,14 @@ private struct PanelInputBudget {
 enum PanelDisplayText {
     /// Clean first, then cut to at most `limit` scalars.
     static func take(_ input: String, limit: Int) -> (text: String, truncated: Bool) {
+        // Action results and service errors do not pass through panel parsing.
+        // Reject them before the regex-based cleaner when their input is too
+        // large or contains an incomplete OSC sequence. Cutting untrusted input
+        // first could expose a partial credential that no longer matches.
+        guard input.utf8.prefix(PanelInputBudget.byteLimit + 1).count <= PanelInputBudget.byteLimit,
+              (try? PanelDisplayBudget.requireClosedOSC(input)) != nil else {
+            return (String("内容无效或超出本机上限".prefix(max(0, limit))), true)
+        }
         let safe = EventText.clean(input)
         let scalars = safe.unicodeScalars.prefix(limit + 1)
         return (String(String.UnicodeScalarView(scalars.prefix(limit))), scalars.count > limit)
@@ -64,10 +79,15 @@ enum PanelDisplayText {
     /// identifiers in the same per-panel input budget, so those bytes are
     /// already spent when the title is read; an empty title is never valid.
     static func acceptsTitle(_ input: String, pluginID: String, panelID: String) -> Bool {
-        let spent = pluginID.utf8.count + panelID.utf8.count
-        guard spent <= PluginPanel.maxInputBytes, !input.isEmpty,
-              input.utf8.count <= PluginPanel.maxInputBytes - spent else { return false }
-        return (try? PanelDisplayBudget.requireClosedOSC(input)) != nil
+        var budget = PanelInputBudget()
+        do {
+            try budget.check(pluginID)
+            try budget.check(panelID)
+            try budget.checkTitle(input)
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
@@ -182,7 +202,11 @@ struct PluginPanel: Identifiable, Equatable, Sendable {
     init(update: AnpaiAPI.PanelUpdate) throws {
         let panel = update.panel
         var inputBudget = PanelInputBudget()
-        for field in [update.plugin_id, panel.id, panel.title, panel.slot, panel.kind] {
+        for field in [update.plugin_id, panel.id] {
+            try inputBudget.check(field)
+        }
+        try inputBudget.checkTitle(panel.title)
+        for field in [panel.slot, panel.kind] {
             try inputBudget.check(field)
         }
         try inputBudget.check(panel.data)
@@ -190,7 +214,7 @@ struct PluginPanel: Identifiable, Equatable, Sendable {
               match.lowerBound == update.plugin_id.startIndex, match.upperBound == update.plugin_id.endIndex else {
             throw ParseError.invalidPluginID
         }
-        guard !panel.id.isEmpty, !panel.title.isEmpty, panel.slot == "right" else {
+        guard !panel.id.isEmpty, panel.slot == "right" else {
             throw ParseError.invalidPanel
         }
         try Self.validate(panel)
