@@ -57,6 +57,14 @@ enum PanelDisplayText {
     static func display(_ input: String) -> String {
         take(input, limit: PluginPanel.maxFieldScalars).text
     }
+
+    /// Admission rules shared with a normal panel title: the per-field byte
+    /// budget first, then the closed-sequence check that keeps an unterminated
+    /// OSC out of the shared cleaner.
+    static func acceptsTitle(_ input: String) -> Bool {
+        guard input.utf8.count <= PluginPanel.maxInputBytes else { return false }
+        return (try? PanelDisplayBudget.requireClosedOSC(input)) != nil
+    }
 }
 
 /// Bound the final layout after complete, size-limited validation and cleaning.
@@ -91,7 +99,8 @@ private struct PanelDisplayBudget {
         return visible
     }
 
-    private static func requireClosedOSC(_ text: String) throws {
+    // File-scoped via the private type: `PanelDisplayText` shares this rule.
+    static func requireClosedOSC(_ text: String) throws {
         // The shared OSC-cleaning regex can take quadratic time on an
         // unterminated sequence. Reject it before text reaches the cleaner.
         var inOSC = false
