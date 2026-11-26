@@ -4176,9 +4176,17 @@ def open_root_directory(root: Path) -> int:
 
 
 @contextlib.contextmanager
-def read_root_session(root: Path) -> Iterator[int]:
+def read_root_session(root: Path, inherited_fd: int | None = None) -> Iterator[int]:
     """一次读取命令只安全打开一次项目根，期间所有数据源都从这个描述符打开。"""
-    descriptor = open_root_directory(root)
+    if inherited_fd is None:
+        descriptor = open_root_directory(root)
+    else:
+        try:
+            if inherited_fd < 3 or not stat.S_ISDIR(os.fstat(inherited_fd).st_mode):
+                raise ReadError("project_root_unsafe")
+            descriptor = os.dup(inherited_fd)
+        except OSError as exc:
+            raise ReadError("project_root_unsafe") from exc
     token = _READ_ROOT.set((os.fspath(root), descriptor))
     try:
         yield descriptor
@@ -4865,7 +4873,7 @@ READ_HANDLERS = frozenset(
 )
 
 
-GLOBAL_VALUE_OPTIONS = ("--project", "--format")
+GLOBAL_VALUE_OPTIONS = ("--project", "--format", "--bound-root-fd")
 
 
 def invoked_command(argv: list[str]) -> str | None:
@@ -4898,6 +4906,7 @@ def build_parser(argv: list[str] | None = None) -> argparse.ArgumentParser:
         "--project",
         help="Project root or a path inside it; defaults to current directory",
     )
+    parser.add_argument("--bound-root-fd", type=int, help=argparse.SUPPRESS)
     parser.add_argument("--format", choices=("text", "json"), default="text")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -5133,9 +5142,17 @@ def main() -> int:
     read_command = getattr(args, "handler", None) in READ_HANDLERS
     try:
         try:
-            root = resolve_project_root(args.project)
+            if args.bound_root_fd is not None:
+                if not read_command or not args.project:
+                    raise ReadError("argument_invalid")
+                # The caller opened the bound root. The path labels the response only.
+                root = Path(args.project)
+                if not root.is_absolute() or ".." in root.parts or "\x00" in args.project:
+                    raise ReadError("project_root_unsafe")
+            else:
+                root = resolve_project_root(args.project)
             if read_command:
-                with read_root_session(root):
+                with read_root_session(root, args.bound_root_fd):
                     result = args.handler(args, root)
             else:
                 result = args.handler(args, root)

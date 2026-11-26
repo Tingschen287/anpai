@@ -181,17 +181,8 @@ class SchemaTests(unittest.TestCase):
                     validate({'$ref': '#/components/schemas/' + schema}, base | patch)
 
     def test_embedded_components_match_openapi(self):
-        # Graph read responses and their errors are HTTP-only; retain exact
-        # equality for every previously shared component and error code.
-        schemas = copy.deepcopy(API['components']['schemas'])
-        for key in ('GraphProjectPage', 'GraphNodePage', 'GraphEvidencePage', 'GraphEvidenceDetail'):
-            del schemas[key]
-        codes = schemas['Error']['properties']['error']['properties']['code']['enum']
-        for code in ('EVIDENCE_NOT_FOUND', 'EVIDENCE_CHANGED', 'EVIDENCE_OUTSIDE_PROJECT',
-                     'GRAPH_BINDING_MISMATCH', 'GRAPH_SNAPSHOT_CHANGED', 'GRAPH_SOURCE_UNAVAILABLE'):
-            codes.remove(code)
         for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
-            self.assertEqual(read(name)['components'], {'schemas': schemas}, name)
+            self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)
 
     def test_graph_read_shapes_and_error_codes(self):
         route = '/v1/plugins/graph/projects/{project}/nodes/{node}/attempts/{attempt}/evidence/{evidence}'

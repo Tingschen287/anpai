@@ -2899,6 +2899,31 @@ last_error: ""
             self.assertEqual(raised.exception.code, "project_root_unsafe")
         self.assertNotIn(marker, (anchor / "project.real" / "probe.txt").read_text(encoding="utf-8"))
 
+    def test_read_bound_root_fd_disables_parent_search_and_rejects_invalid_descriptor(self) -> None:
+        self._init()
+        root = self.root.resolve()
+        nested = root / "empty-bound-root"
+        nested.mkdir()
+        module = self._module("projectctl_exact_project_root")
+        code, output = self._run_main_at(module, nested, "read-project")
+        self.assertEqual(code, 0, output)
+        self.assertEqual(json.loads(output)["result"]["project_root"], str(root))
+        descriptor = module.open_root_directory(nested)
+        try:
+            result = subprocess.run(
+                [sys.executable, str(PROJECTCTL), "--project", str(nested),
+                 "--bound-root-fd", str(descriptor), "--format", "json", "read-project"],
+                pass_fds=(descriptor,), capture_output=True, text=True, check=False,
+            )
+        finally:
+            os.close(descriptor)
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertTrue(json.loads(result.stdout)["error"].startswith("graph_unreadable:"), result.stdout)
+        with (root / "README.md").open("rb") as file:
+            code, output = self._run_main_at(module, root, "--bound-root-fd", str(file.fileno()), "read-project")
+        self.assertEqual(code, 1, output)
+        self.assertTrue(json.loads(output)["error"].startswith("project_root_unsafe:"), output)
+
     def test_read_session_reuses_one_root_descriptor_for_the_whole_read(self) -> None:
         """R17：一次读取全程复用同一个根描述符。会话打开后再替换祖先，读到的仍是原项目；
         根目录只从 / 逐级打开一次。"""

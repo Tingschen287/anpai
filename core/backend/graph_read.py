@@ -10,7 +10,9 @@ import subprocess
 import sys
 
 from core.api import APIError
-from core.store.graph_read import GraphReadError, load_manifest, verify_directory, verify_file, verify_head
+from core.store.graph_read import (
+    GraphReadError, load_manifest, open_project_root, verify_directory, verify_file, verify_head,
+)
 from .registry import caller
 from .tasks import header
 
@@ -162,16 +164,29 @@ class Reader:
             python += ['-S', '-c', 'import runpy,sys; sys.path.insert(0,sys.argv.pop(1)); '
                        "runpy.run_path(sys.argv.pop(1),run_name='__main__')", str(vendor)]
         try:
-            run = subprocess.run([*python, self.controller, '--project', str(root), '--format', 'json',
-                                  command, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, timeout=10, check=False)
-            if run.returncode or len(run.stdout) > 32 * 1024 * 1024:
+            descriptor = open_project_root(root)
+            try:
+                run = subprocess.run([*python, self.controller, '--project', str(root),
+                                      '--bound-root-fd', str(descriptor), '--format', 'json', command, *args],
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, pass_fds=(descriptor,), timeout=10, check=False)
+            finally:
+                os.close(descriptor)
+            if len(run.stdout) > 32 * 1024 * 1024:
                 raise ValueError()
             result = json.loads(run.stdout)
+            if not isinstance(result, dict):
+                raise ValueError()
+            if (run.returncode and result.get('ok') is False
+                    and isinstance(result.get('error'), str)
+                    and result['error'].partition(':')[0] == 'graph_changed_retry'):
+                raise APIError(409, 'GRAPH_SNAPSHOT_CHANGED')
+            if run.returncode:
+                raise ValueError()
             if result.get('ok') is not True or result['result']['project_root'] != str(root):
                 raise ValueError()
             return result['result']
-        except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
+        except (GraphReadError, OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
             denied('GRAPH_SOURCE_UNAVAILABLE')
 
     def consistent(self, name, root, expected, other=None):
@@ -300,14 +315,11 @@ def evidence_rows(reader, project, node, attempt):
                 denied('GRAPH_BINDING_MISMATCH')
             manifest = load_manifest(root, submission['manifest_path'], submission['manifest_sha256'],
                                      project, node, attempt)
-            executor = record['executor']
-            expected_executor = {'actor': executor.get('id'), 'role': executor.get('role'),
-                                 'route_class': executor.get('route_class'), 'model': executor.get('model')}
+            # The event binds the manifest hash. The executor projection may omit display values.
             if (manifest.get('schema_version') != event['schema_version']
                     or manifest.get('graph_revision') != event['graph_revision']
                     or manifest.get('graph_sha256') != event['graph_sha256']
                     or manifest.get('node_spec_sha256') != metadata['node_spec_sha256']
-                    or manifest.get('executor') != expected_executor
                     or not isinstance(manifest.get('checks'), list)
                     or not all(isinstance(check, dict) and check.get('passed') is True
                                for check in manifest['checks'])):

@@ -4,6 +4,8 @@ import http.client
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -24,7 +26,7 @@ class GraphReadServiceTests(unittest.TestCase):
         cls.workspace = cls.root / 'workspace'
         cls.workspace.mkdir()
         cls.roots = {}
-        for name in ('demo-project', 'other-project', 'cursor-project', 'dir-project'):
+        for name in ('demo-project', 'other-project', 'cursor-project', 'dir-project', 'model-project'):
             root = cls.workspace / name
             write_project(root, name)
             if name == 'dir-project':
@@ -37,7 +39,8 @@ class GraphReadServiceTests(unittest.TestCase):
                 graph_path.write_text(json.dumps(graph))
             control(root, 'init', '--actor', 'fixture-planner')
             if name != 'cursor-project':
-                control(root, 'start', 'build', '--actor', 'fixture-worker', '--model', 'fixture-model')
+                model = 'Fixture Model' if name == 'model-project' else 'fixture-model'
+                control(root, 'start', 'build', '--actor', 'fixture-worker', '--model', model)
                 write(root, '2.code/folder/out.txt' if name == 'dir-project' else '2.code/build.txt',
                       'Synthetic artifact\n')
                 write(root, '4.eval/loops/build.md', 'Synthetic work completed\n')
@@ -144,6 +147,118 @@ class GraphReadServiceTests(unittest.TestCase):
                          'GRAPH_SNAPSHOT_CHANGED')
         self.assertEqual(self.get(self.evidence('demo-project', attempt=2))[1]['error']['code'],
                          'EVIDENCE_NOT_FOUND')
+
+    def test_legitimate_model_name_with_spaces_is_not_binding_identity(self):
+        root = self.roots['model-project']
+        record = control(root, 'read-node', 'build')['node']['attempts'][0]
+        self.assertIsNone(record['executor']['model'])
+        manifest = json.loads((root / record['submissions'][0]['manifest_path']).read_text())
+        self.assertEqual(manifest['executor']['model'], 'Fixture Model')
+        route, page, item = self.selected('model-project')
+        status, result = self.get(route + '/' + item['id'], {'version': page['version']})
+        self.assertEqual((status, result.get('verified')), (200, True), result)
+
+    def test_controller_snapshot_change_is_a_conflict_not_source_failure(self):
+        reader = graph_read.Reader(self.backend, {})
+        cases = (
+            (b'{"ok":false,"error":"graph_changed_retry: work-graph.yaml changed during read; retry"}',
+             409, 'GRAPH_SNAPSHOT_CHANGED'),
+            (b'{"ok":false,"error":"graph_unreadable: work-graph.yaml cannot be read"}',
+             503, 'GRAPH_SOURCE_UNAVAILABLE'),
+        )
+        for output, status, code in cases:
+            with self.subTest(code=code), patch.object(graph_read.subprocess, 'run',
+                    return_value=SimpleNamespace(returncode=1, stdout=output)):
+                with self.assertRaises(graph_read.APIError) as raised:
+                    reader.read(self.roots['demo-project'], 'read-project')
+                self.assertEqual((raised.exception.status, raised.exception.code), (status, code))
+
+    def test_controller_never_opens_outside_bound_root(self):
+        """Count actual successful opens of outside files in the controller subprocess."""
+        reader = graph_read.Reader(self.backend, {})
+        run = subprocess.run
+        opened = []
+        swap = None
+        outside_ids = set()
+        tracer = '''
+import os, runpy, sys
+ids = set(map(tuple, %r))
+real_open = os.open
+def counted(*args, **kwargs):
+    fd = real_open(*args, **kwargs)
+    info = os.fstat(fd)
+    if (info.st_dev, info.st_ino) in ids:
+        os.write(2, b"outside-open\\n")
+    return fd
+os.open = counted
+%s
+sys.argv = sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
+        def tracked(command, **kwargs):
+            nonlocal swap
+            if swap:
+                swap()
+                swap = None
+            controller_index = command.index(str(reader.controller))
+            vendor = Path(reader.controller).parent / 'vendor'
+            setup = 'sys.path.insert(0, %r)' % str(vendor) if vendor.is_dir() else ''
+            prefix = [sys.executable, '-I', '-B'] + (['-S'] if vendor.is_dir() else [])
+            kwargs['stderr'] = subprocess.PIPE
+            result = run([*prefix, '-c', tracer % (sorted(outside_ids), setup),
+                          *command[controller_index:]], **kwargs)
+            opened.extend(result.stderr.splitlines())
+            return result
+
+        def identities(root):
+            return {(p.stat().st_dev, p.stat().st_ino) for p in root.rglob('*') if p.is_file()}
+
+        # Missing Graph under a bound root must not make the child search its parent.
+        parent = self.roots['demo-project']
+        bound = parent / 'empty-bound-root'
+        bound.mkdir()
+        outside_ids = identities(parent)
+        try:
+            with patch.object(graph_read.subprocess, 'run', side_effect=tracked):
+                reader.read(parent, 'read-project')
+                self.assertGreater(opened.count(b'outside-open'), 0, 'tracer must see a known open')
+                opened.clear()
+                with self.assertRaises(graph_read.APIError) as rejected:
+                    reader.read(bound, 'read-project')
+            self.assertEqual(rejected.exception.code, 'GRAPH_SOURCE_UNAVAILABLE')
+            missing_graph_opens = opened.count(b'outside-open')
+        finally:
+            bound.rmdir()
+
+        # Swap the path after the parent has opened it, but before the child starts.
+        outside = self.roots['other-project']
+        outside_ids = identities(outside)
+        held = parent.with_name(parent.name + '-held')
+        def replace_root():
+            parent.rename(held)
+            parent.symlink_to(outside, target_is_directory=True)
+        swap = replace_root
+        opened.clear()
+        try:
+            with patch.object(graph_read.subprocess, 'run', side_effect=tracked):
+                try:
+                    summary = reader.read(parent, 'read-project')
+                except graph_read.APIError:
+                    summary = {}
+                after_open_swapped = opened.count(b'outside-open')
+                opened.clear()
+                # The next read begins with the link already in place and must reject it.
+                with self.assertRaises(graph_read.APIError) as rejected:
+                    reader.read(parent, 'read-project')
+                self.assertEqual(rejected.exception.code, 'GRAPH_SOURCE_UNAVAILABLE')
+                before_open_swapped = opened.count(b'outside-open')
+        finally:
+            if parent.is_symlink():
+                parent.unlink()
+                held.rename(parent)
+        self.assertEqual((missing_graph_opens, after_open_swapped, before_open_swapped), (0, 0, 0),
+                         'outside opens: missing Graph, swapped after open, swapped before open')
+        self.assertEqual(summary.get('project', {}).get('id'), 'demo-project')
 
     def test_evidence_pages_cover_every_submitted_reference(self):
         route = self.evidence()

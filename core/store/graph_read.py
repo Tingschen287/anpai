@@ -17,6 +17,9 @@ DIRECTORY_MAX_FILES = 10_000
 DIRECTORY_MAX_ENTRIES = 20_000
 DIRECTORY_MAX_DEPTH = 128
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
+_DIRECTORY_FLAGS = (
+    getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
+) | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
 class GraphReadError(Exception):
@@ -49,9 +52,8 @@ def _translate_open_error(exc):
     return GraphReadError("EVIDENCE_CHANGED")
 
 
-def _open_target(root, relative, *, directory=False):
-    """Open each component from / with openat; no component may be a symlink."""
-    parts = _parts(relative)
+def open_project_root(root):
+    """Open the bound directory component by component without following links."""
     try:
         root = os.fspath(root)
     except TypeError as exc:
@@ -59,17 +61,29 @@ def _open_target(root, relative, *, directory=False):
     if (not isinstance(root, str) or not root.startswith("/") or "\x00" in root
             or any(part in (".", "..") for part in root.split("/"))):
         raise GraphReadError("EVIDENCE_OUTSIDE_PROJECT")
-    root_parts = [part for part in root.split("/") if part]
-    walk = (getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY)
-    directory_flags = walk | os.O_DIRECTORY | os.O_NOFOLLOW
-    descriptor = None
+    descriptor = os.open("/", _DIRECTORY_FLAGS)
     try:
-        descriptor = os.open("/", directory_flags)
-        for part in [*root_parts, *parts[:-1]]:
-            next_descriptor = os.open(part, directory_flags, dir_fd=descriptor)
+        for part in filter(None, root.split("/")):
+            next_descriptor = os.open(part, _DIRECTORY_FLAGS, dir_fd=descriptor)
             os.close(descriptor)
             descriptor = next_descriptor
-        flags = (directory_flags if directory else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def _open_target(root, relative, *, directory=False):
+    """Open each component from / with openat; no component may be a symlink."""
+    parts = _parts(relative)
+    descriptor = None
+    try:
+        descriptor = open_project_root(root)
+        for part in parts[:-1]:
+            next_descriptor = os.open(part, _DIRECTORY_FLAGS, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = next_descriptor
+        flags = (_DIRECTORY_FLAGS if directory else os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         target = os.open(parts[-1], flags, dir_fd=descriptor)
     except OSError as exc:
         raise _translate_open_error(exc) from exc
