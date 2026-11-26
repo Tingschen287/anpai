@@ -1,4 +1,5 @@
 """Submit only the persisted successful Run's own Graph handoff."""
+import hashlib
 import json
 import logging
 import subprocess
@@ -25,12 +26,27 @@ def handoff_id(backend, run_id):
     return found[0]['mid'] if len(found) == 1 else None
 
 
-def submit(backend, run_id, mid):
-    """Claim once, then invoke the real controller outside the database lock.
+def _recover_submission(backend, root, run, receipt, mid):
+    if backend.dispatch_ledger.graph_submission(run['id']) is not None:
+        return False
+    node = graph_dispatch._controller(root, 'read-node', receipt['node'])['node']
+    history = node['status_history']
+    starts = [event for event in history if event['event_type'] == 'node_started'
+              and event['event_id'] == receipt['event_id'] and event['attempt'] == receipt['attempt']
+              and (event.get('actor') or {}).get('id') == run['executor']]
+    digest = hashlib.sha256(mid.encode('utf-8', 'surrogatepass')).hexdigest()
+    found = [event for event in history if event['event_type'] == 'node_submitted'
+             and event['attempt'] == receipt['attempt'] and (event.get('actor') or {}).get('id') == run['executor']
+             and (event.get('reason_digest') or {}).get('length') == len(mid)
+             and (event.get('reason_digest') or {}).get('sha256') == digest]
+    if node['id'] != receipt['node'] or len(starts) != 1 or len(found) != 1:
+        return False
+    backend.dispatch_ledger.confirm_graph_submission(run['id'], mid, found[0]['event_id'])
+    return True
 
-    A claim deliberately survives a lost controller reply; recovery of an
-    uncertain submission is a separate operation, not an automatic retry.
-    """
+
+def submit(backend, run_id, mid):
+    """Claim once; recover a lost reply by reading, never repeating the checks."""
     store = backend.store
     try:
         run = store.get_run(run_id)
@@ -70,13 +86,17 @@ def submit(backend, run_id, mid):
         store.execute_idempotent(*_CLAIM, run_id, {'run_id': run_id, 'handoff_id': mid}, claim,
                                  expires_at='9999-12-31T23:59:59Z')
         if not claimed:
-            return False
+            return _recover_submission(backend, root, run, receipt, mid)
         result = graph_dispatch._controller(
             root, 'submit', receipt['node'], '--actor', run['executor'], '--summary', mid,
             '--expected-attempt', str(receipt['attempt']),
             '--expected-start-event-id', receipt['event_id'], timeout=None)
-        return (result.get('created') is True and result.get('state') == 'submitted'
-                and result.get('node_id') == receipt['node'] and result.get('attempt') == receipt['attempt'])
+        if (result.get('created') is True and result.get('state') == 'submitted'
+                and result.get('node_id') == receipt['node'] and result.get('attempt') == receipt['attempt']
+                and isinstance(result.get('event_id'), str) and result['event_id']):
+            backend.dispatch_ledger.confirm_graph_submission(run_id, mid, result['event_id'])
+            return True
+        return False
     except (APIError, StoreError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         # Controller diagnostics and handoff content may contain private data.
         _LOG.warning('Graph handoff was not submitted')

@@ -110,6 +110,49 @@ class DispatchLedger:
                 (ref['project'], ref['node'])).fetchall()
             return [json.loads(row[0]) for row in found]
 
+    def has_unlinked_graph_runs(self, ref):
+        """A Run without its Graph receipt may represent an unconfirmed execution."""
+        with self.store._lock:
+            return bool(self.db.execute(
+                "SELECT EXISTS(SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task_id "
+                "WHERE json_extract(t.graph_ref,'$.project')=? AND json_extract(t.graph_ref,'$.node')=? "
+                "AND NOT EXISTS(SELECT 1 FROM idempotency i WHERE i.principal='@anpai-graph-dispatch' "
+                "AND i.method='INTERNAL' AND i.path='/graph/dispatch/run' AND i.key=r.id "
+                "AND json_extract(i.response,'$.run_id')=r.id AND json_extract(i.response,'$.project')=? "
+                "AND json_extract(i.response,'$.node')=?))",
+                (ref['project'], ref['node'], ref['project'], ref['node'])).fetchone()[0])
+
+    def graph_handoff_claimed(self, run_id, mid):
+        with self.store._lock:
+            row = self.db.execute(
+                "SELECT response FROM idempotency WHERE principal='@anpai-graph-handoff' "
+                "AND method='INTERNAL' AND path='/graph/handoff/run' AND key=?", (run_id,)).fetchone()
+            return bool(row and json.loads(row[0]) == {'run_id': run_id, 'handoff_id': mid})
+
+    def graph_submission(self, run_id):
+        with self.store._lock:
+            row = self.db.execute(
+                "SELECT response FROM idempotency WHERE principal='@anpai-graph-handoff' "
+                "AND method='INTERNAL' AND path='/graph/handoff/confirmed' AND key=?", (run_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def confirm_graph_submission(self, run_id, mid, event_id):
+        record = {'run_id': run_id, 'handoff_id': mid, 'event_id': event_id}
+        self.store.execute_idempotent('@anpai-graph-handoff', 'INTERNAL', '/graph/handoff/confirmed',
+                                      run_id, record, lambda: (201, record),
+                                      expires_at='9999-12-31T23:59:59Z')
+
+    def unused_input_resource(self, session_id):
+        """A fresh replacement is safe only if the entire native resource was unused."""
+        with self.store._lock:
+            row = self.db.execute(
+                "SELECT NOT EXISTS(SELECT 1 FROM session_input_resources x "
+                "JOIN session_turns t ON t.session_id=x.session_id WHERE x.resource_id=s.resource_id) "
+                "AND NOT EXISTS(SELECT 1 FROM session_input_resources x "
+                "JOIN runs r ON r.session_id=x.session_id WHERE x.resource_id=s.resource_id) "
+                "FROM session_input_resources s WHERE s.session_id=?", (session_id,)).fetchone()
+            return bool(row and row[0])
+
     def check_turn_available(self, session_id, turn_id):
         """Check the turn resource and inbox guards before taking a lease.
 

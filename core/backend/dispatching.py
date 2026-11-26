@@ -1,4 +1,5 @@
 """Durable task dispatch: select, start one turn, deliver, and account for its result."""
+import hashlib
 import json
 import logging
 import os
@@ -266,13 +267,80 @@ def _old_spec(store, bot, session):
     return {'cli': session['cli'], **prior[0]}
 
 
+def _start_reason(who, path, headers, body):
+    key = header(headers, 'Idempotency-Key')
+    if not isinstance(key, str) or not key:
+        raise APIError(400, 'INVALID_REQUEST')
+    value = json.dumps([who['principal'], path, key, body], sort_keys=True,
+                       ensure_ascii=False, separators=(',', ':')).encode('utf-8', 'surrogatepass')
+    return 'anpai-dispatch:' + hashlib.sha256(value).hexdigest()
+
+
+def _digest_matches(digest, value):
+    return (isinstance(digest, dict) and digest.get('length') == len(value)
+            and digest.get('sha256') == hashlib.sha256(value.encode('utf-8', 'surrogatepass')).hexdigest())
+
+
+def _tagged_start(backend, task, reason):
+    """Detect a persisted start after the local admission savepoint rolled back."""
+    if not reason or not task.get('graph_ref'):
+        return False
+    try:
+        root = graph_dispatch._project_root(backend, task['graph_ref'])
+        node = graph_dispatch._controller(root, 'read-node', task['graph_ref']['node'])['node']
+        return (node['status'] == 'running' and bool(node['status_history'])
+                and node['status_history'][-1]['event_type'] == 'node_started'
+                and _digest_matches(node['status_history'][-1].get('reason_digest'), reason))
+    except (APIError, StoreError, OSError, ValueError, TypeError, KeyError):
+        return False
+
+
+def _reconcile_graph(backend, task, executor, model, reason, node, receipts):
+    """Reuse a provably linked start or a failed formal handoff under the writer lock."""
+    history = node['status_history']
+    starts = [event for event in history if event['event_type'] == 'node_started']
+    if starts and not backend.dispatch_ledger.has_unlinked_graph_runs(task['graph_ref']):
+        start, latest = starts[-1], history[-1]
+        actor = start.get('actor') or {}
+        attempt = start.get('attempt')
+        if (type(attempt) is int and attempt > 0 and actor.get('id') == executor
+                and actor.get('model') == model and isinstance(start.get('event_id'), str)):
+            receipt = {**task['graph_ref'], 'attempt': attempt, 'event_id': start['event_id']}
+            linked = [item for item in receipts if item.get('event_id') == start['event_id']]
+            if (latest['event_id'] == start['event_id'] and not linked
+                    and reason and _digest_matches(start.get('reason_digest'), reason)):
+                return receipt
+            if (latest['event_type'] == 'verification_failed' and latest.get('attempt') == attempt
+                    and (latest.get('actor') or {}).get('id') == executor and linked
+                    and receipts[-1] == linked[-1]
+                    and not any(item.get('failure_event_id') == latest['event_id'] for item in receipts)):
+                previous = backend.store.get_run(linked[-1]['run_id'])
+                mid = graph_handoff.handoff_id(backend, previous['id'])
+                turn = backend.store.get_turn(previous['id'])
+                if (previous['task_id'] == task['id'] and previous['executor'] == executor
+                        and previous['status'] == 'done' and turn['state'] == 'succeeded' and mid
+                        and backend.dispatch_ledger.graph_handoff_claimed(previous['id'], mid)
+                        and _digest_matches(latest.get('reason_digest'), mid)):
+                    return {**receipt, 'failure_event_id': latest['event_id']}
+    raise DispatchBlocked('admission', 'GRAPH_START_UNCONFIRMED',
+                          'Graph 已开工，但无法确认与本次派工的关联。',
+                          '请核对控制器事件和原派工记录，确认旧执行已停稳后处理。')
+
+
+class _StartedUnconfirmed(Exception):
+    def __init__(self, timed_out=False):
+        self.timed_out = timed_out
+
+
 def _commit(backend, who, body, selected=None, fresh_session=False, previous_run=None, *,
-            choice=None, launch_brief='', prepared_sid=None, role_context=None, expected_graph=None):
+            choice=None, launch_brief='', prepared_sid=None, role_context=None, expected_graph=None,
+            start_reason=None):
     prepared = []
     try:
         return _commit_impl(backend, who, body, selected, fresh_session, previous_run,
                             choice=choice, launch_brief=launch_brief, prepared_sid=prepared_sid,
-                            role_context=role_context, prepared=prepared, expected_graph=expected_graph)
+                            role_context=role_context, prepared=prepared, expected_graph=expected_graph,
+                            start_reason=start_reason)
     except Exception:
         if prepared:
             _discard_prepared(backend, prepared[0])
@@ -280,7 +348,7 @@ def _commit(backend, who, body, selected=None, fresh_session=False, previous_run
 
 
 def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
-                 choice, launch_brief, prepared_sid, role_context, prepared, expected_graph):
+                 choice, launch_brief, prepared_sid, role_context, prepared, expected_graph, start_reason):
     _authorize_reasons(backend, who, body)
     active(backend, who)
     store = backend.store
@@ -319,7 +387,19 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
                 raise APIError(409, 'CONFLICT')
         require_executor(backend, spec)
         if session['state'] in ('ended', 'unknown'):
-            raise APIError(409, 'CONFLICT')
+            # A restart marks even an unused prepared session unknown. A local
+            # owner may replay the exact request only when the controller start
+            # is linked to it and this session has never held a turn or Run.
+            # Create a different session; never resume the unknown one.
+            reusable_request = (session['state'] == 'unknown' and who['principal'] == backend.local_principal
+                and who['session_id'] is None and body['bot_version'] == current['version']
+                and task.get('graph_ref') is not None and start_reason
+                and not backend.dispatch_ledger.graph_attempts(task['graph_ref'])
+                and backend.dispatch_ledger.unused_input_resource(session['id'])
+                and _tagged_start(backend, task, start_reason))
+            if not reusable_request:
+                raise APIError(409, 'CONFLICT')
+            prepare_session = True
         if (body['bot_version'] == current['version'] and choice and choice.effort
                 and spec['effort'] != specs[0]['effort']):
             resource = store.lease_status(session['id'])['resource_id']
@@ -377,7 +457,10 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
             attempts = backend.dispatch_ledger.graph_attempts(task['graph_ref'])
             guards = expected_graph or {}
             graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts,
-                                                 deadline=deadline, **guards)
+                deadline=deadline, start_reason=start_reason,
+                reconcile=(lambda node, receipts: _reconcile_graph(
+                    backend, task, selected, spec['model'], start_reason, node, receipts))
+                    if start_reason else None, **guards)
             # Restore the normal handoff lease without replacing its id or fence.
             from .sessions import LEASE_SECONDS
             lease.update(store.renew_lease(lease['resource_id'], lease['lease_id'], lease['generation'],
@@ -594,8 +677,9 @@ def create(backend, params, query, body, headers):
         who = identity(backend, headers, write=True)
         with atomic(backend.store):
             _authorize_reasons(backend, who, body)
+        reason = _start_reason(who, '/v1/runs', headers, body)
         def commit():
-            value = _commit(backend, who, body)
+            value = _commit(backend, who, body, start_reason=reason)
             pending.append(value)
             return 201, value['run']
         request = {**body, **{key: redact(body[key], secrets=backend.intake.files.secrets)
@@ -739,12 +823,14 @@ def create_for_role(backend, params, query, body, headers):
     if who['session_id'] is None:
         raise APIError(403, 'FORBIDDEN')
     store, task_id = backend.store, params['id']
-    pending = []
+    pending, admitted = [], []
+    reason = _start_reason(who, '/v1/tasks/' + task_id + '/dispatch', headers, body)
 
     def commit():
         task = store.get_task(task_id)
         store.require_task_supervisor(task, who['principal'])
         _authorize_reasons(backend, who, body)
+        admitted.append(True)
         sid = uuid.uuid4().hex
         try:
             with backend.dispatch_ledger.admission():
@@ -755,26 +841,44 @@ def create_for_role(backend, params, query, body, headers):
                 selected, choice, revision, brief = _choose_role(backend, task, who, body)
                 value = _commit(backend, who, {'task_id': task_id, **body},
                                 selected=selected, fresh_session=True, choice=choice,
-                                launch_brief=brief, prepared_sid=sid, role_context=(body['role'], revision))
+                                launch_brief=brief, prepared_sid=sid, role_context=(body['role'], revision),
+                                start_reason=reason)
         except (APIError, StoreError, ChannelError) as exc:
             _discard_prepared(backend, sid)
             if exc.code == 'FORBIDDEN':
                 raise
+            if isinstance(exc, graph_dispatch.ControllerTimeout) or _tagged_start(backend, task, reason):
+                raise _StartedUnconfirmed(isinstance(exc, graph_dispatch.ControllerTimeout)) from None
             return _record_block(backend, task, body, exc)
         pending.append(value)
         return 201, {'run': value['run']}
 
     try:
         result = once(backend, who, 'POST', '/v1/tasks/' + task_id + '/dispatch', headers, body, commit)
-    except Exception:
+    except Exception as exc:
         if pending:
             turn = pending[0]['turn'] if not pending[0].get('held') else None
             if turn:
                 live(backend).pop(turn.id, None)
             _discard_prepared(backend, pending[0]['run']['session_id'])
+        task = store.get_task(task_id)
+        if isinstance(exc, _StartedUnconfirmed) or (admitted and _tagged_start(backend, task, reason)):
+            summary = ('Graph 控制器调用超时，开工结果未确认。'
+                       if isinstance(exc, _StartedUnconfirmed) and exc.timed_out
+                       else 'Graph 开工结果未确认，本地派工尚未完成。')
+            blocked = DispatchBlocked('admission', 'GRAPH_START_UNCONFIRMED',
+                                      summary,
+                                      '请用原请求重试；若仍受阻，请核对控制器事件。')
+            report = _record_block(backend, task, body, blocked)
+            if isinstance(exc, _StartedUnconfirmed):
+                return report
         raise
     if pending:
         _activate(backend, pending[0])
+    elif result[0] == 201:
+        run = store.get_run(result[1]['run']['id'])
+        if run['status'] == 'done':
+            graph_handoff.submit_finished(backend, run['id'])
     return result
 
 

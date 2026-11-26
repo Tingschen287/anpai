@@ -97,7 +97,7 @@ def _controller(root, *args, timeout=CONTROLLER_CALL_TIMEOUT_SECONDS):
 
 
 def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None,
-          expected_status=None, expected_attempt=None):
+          expected_status=None, expected_attempt=None, start_reason=None, reconcile=None):
     """Return the real start receipt, or fail closed without creating a Run."""
     try:
         if deadline is None:
@@ -116,7 +116,7 @@ def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None,
         project = call('read-project')
         if project['project_root'] != str(root) or project['project']['id'] != ref['project']:
             raise ValueError('Graph project identity mismatch')
-        if prior_attempts:
+        if prior_attempts or reconcile is not None:
             node = call('read-node', ref['node'])['node']
             history = node['status_history']
             for receipt in prior_attempts:
@@ -124,14 +124,28 @@ def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None,
                            and event['event_id'] == receipt['event_id']
                            and event['attempt'] == receipt['attempt'] for event in history):
                     raise ValueError('Graph attempt receipt mismatch')
-            if node['id'] != ref['node'] or node['status'] != 'rework':
+            if node['id'] != ref['node']:
+                raise ValueError('Graph node mismatch')
+            if node['status'] == 'running' and reconcile is not None:
+                return reconcile(node, prior_attempts)
+            if prior_attempts and node['status'] != 'rework':
                 raise ValueError('Graph attempt already dispatched')
         guards = ()
         if expected_status is not None or expected_attempt is not None:
             if expected_status != 'rework' or type(expected_attempt) is not int or expected_attempt < 1:
                 raise ValueError('invalid expected Graph state')
             guards = ('--expected-status', expected_status, '--expected-attempt', str(expected_attempt))
-        result = call('start', ref['node'], '--actor', actor, '--model', model, *guards)
+        elif reconcile is not None:
+            # The read and write belong to separate controller calls. Pin both
+            # state and attempt so an intervening external start/rework cannot
+            # turn an unknown start into a new attempt.
+            attempts = node['attempts']
+            previous = attempts[-1]['attempt'] if attempts else 0
+            if type(previous) is not int or previous < 0:
+                raise ValueError('invalid Graph attempt')
+            guards = ('--expected-status', node['status'], '--expected-attempt', str(previous))
+        reason = ('--reason', start_reason) if start_reason else ()
+        result = call('start', ref['node'], '--actor', actor, '--model', model, *reason, *guards)
         if (result.get('node_id') != ref['node'] or result.get('state') != 'running'
                 or type(result.get('attempt')) is not int or result['attempt'] < 1
                 or not isinstance(result.get('event_id'), str) or not result['event_id']
