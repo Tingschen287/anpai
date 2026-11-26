@@ -17,6 +17,7 @@ private final class PanelMailbox: @unchecked Sendable {
 @MainActor @Observable
 final class SidebarPanelStore {
     private let client: APIClient
+    let graph: GraphPanelStore
     private var byKey: [PanelKey: PluginPanel] = [:]
     private var declared: Set<PanelKey> = []
     private var changedAt: [PanelKey: Int] = [:]
@@ -37,7 +38,7 @@ final class SidebarPanelStore {
         }
     }
 
-    init(client: APIClient) { self.client = client }
+    init(client: APIClient) { self.client = client; graph = GraphPanelStore(client: client) }
 
     static func local() -> SidebarPanelStore {
         let configuration = LocalServiceConfiguration(resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL)
@@ -66,6 +67,7 @@ final class SidebarPanelStore {
                     changedAt.removeValue(forKey: key)
                 }
                 for (key, panel) in fetched where (changedAt[key] ?? 0) <= startedAt { byKey[key] = panel }
+                if !declaredKeys.contains(GraphPanelStore.panelKey) { graph.clearAccess() }
                 loading = false
                 hasError = false
             } catch is CancellationError {
@@ -122,6 +124,7 @@ final class SidebarPanelStore {
             requestRefresh()
         case .update(.snapshot(let snapshot)):
             if epoch != snapshot.epoch {
+                graph.clearAccess()
                 epoch = snapshot.epoch
                 revision += 1
                 byKey.removeAll(); changedAt.removeAll(); declared.removeAll()
@@ -138,6 +141,7 @@ final class SidebarPanelStore {
             revision += 1
             changedAt[panel.id] = revision
             byKey[panel.id] = panel
+            if panel.id == GraphPanelStore.panelKey { graph.panelUpdated() }
         }
     }
 

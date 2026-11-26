@@ -43,6 +43,22 @@ private struct PanelInputBudget {
     }
 }
 
+/// The single display path for external text: drop control and format
+/// characters, escape forged redaction markers, redact credential shapes,
+/// then truncate. Routing identifiers never pass through this.
+enum PanelDisplayText {
+    /// Clean first, then cut to at most `limit` scalars.
+    static func take(_ input: String, limit: Int) -> (text: String, truncated: Bool) {
+        let safe = EventText.clean(input)
+        let scalars = safe.unicodeScalars.prefix(limit + 1)
+        return (String(String.UnicodeScalarView(scalars.prefix(limit))), scalars.count > limit)
+    }
+
+    static func display(_ input: String) -> String {
+        take(input, limit: PluginPanel.maxFieldScalars).text
+    }
+}
+
 /// Bound the final layout after complete, size-limited validation and cleaning.
 private struct PanelDisplayBudget {
     static let textLimit = 16_384
@@ -69,10 +85,8 @@ private struct PanelDisplayBudget {
         let limit = min(Self.fieldLimit, remainingText)
         guard limit > 0 else { truncated = true; return "" }
         try Self.requireClosedOSC(input)
-        let safe = EventText.clean(input)
-        let scalars = safe.unicodeScalars.prefix(limit + 1)
-        if scalars.count > limit { truncated = true }
-        let visible = String(String.UnicodeScalarView(scalars.prefix(limit)))
+        let (visible, wasTruncated) = PanelDisplayText.take(input, limit: limit)
+        if wasTruncated { truncated = true }
         remainingText -= visible.unicodeScalars.count
         return visible
     }
