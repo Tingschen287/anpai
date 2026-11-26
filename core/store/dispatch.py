@@ -110,6 +110,32 @@ class DispatchLedger:
                 (ref['project'], ref['node'])).fetchall()
             return [json.loads(row[0]) for row in found]
 
+    def check_turn_available(self, session_id, turn_id):
+        """Check the turn resource and inbox guards before taking a lease.
+
+        create_turn remains authoritative and repeats both guards. The dispatch
+        transaction holds the writer lock from this check through that insert.
+        """
+        with self.store._write():
+            blocked = self.db.execute(
+                "SELECT NOT EXISTS(SELECT 1 FROM session_input_resources WHERE session_id=?) "
+                "OR EXISTS(SELECT 1 FROM session_turns WHERE session_id=? AND state='unknown') "
+                "OR EXISTS(SELECT 1 FROM session_input_resources n "
+                "JOIN session_input_resources o ON o.resource_id=n.resource_id "
+                "JOIN session_turns t ON t.session_id=o.session_id WHERE n.session_id=? AND "
+                "(t.state IN ('running','cancel_pending') OR (t.state='unknown' AND NOT EXISTS("
+                "SELECT 1 FROM turn_unknown_resolutions r JOIN turn_stop_evidence e ON e.turn_id=r.turn_id "
+                "WHERE r.turn_id=t.id)))) "
+                "OR EXISTS(SELECT 1 FROM inbox_items i JOIN inbox_starts a ON a.item_id=i.id "
+                "JOIN sessions s ON s.id=? AND s.bot_id=i.recipient_bot_id "
+                "LEFT JOIN session_turns t ON t.id=a.turn_id WHERE a.turn_id!=? AND "
+                "((a.state='reserved' AND i.state='starting') OR t.state IN ('running','cancel_pending') "
+                "OR (t.state='unknown' AND NOT EXISTS(SELECT 1 FROM turn_unknown_resolutions r "
+                "JOIN turn_stop_evidence e ON e.turn_id=r.turn_id WHERE r.turn_id=t.id))))",
+                (session_id, session_id, session_id, session_id, turn_id)).fetchone()[0]
+            if blocked:
+                raise StoreError('TURN_STOP_UNCONFIRMED')
+
     def check_workdir(self, task, session, workspace, workdirs, tracked_clis):
         """Apply create_run's directory guard before a Graph controller write.
 

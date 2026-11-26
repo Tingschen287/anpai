@@ -362,19 +362,17 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
                 if getattr(native, 'workdir', None):
                     workdirs[sid] = native.workdir
     try:
-        graph_receipt = None
+        graph_receipt, lease = None, None
         if task.get('graph_ref') is not None:
-            # Check all locally knowable admission guards before writing the
-            # independent Graph ledger. create_run rechecks under the same lock.
+            if held:  # A test-held Run cannot satisfy Graph's start-before-Run rule.
+                raise APIError(409, 'CONFLICT')
+            # One writer transaction: local guards, lease, turn, Graph start.
+            # create_run and create_turn repeat their authoritative guards.
             store.require_dispatch_executor(selected, session)
             backend.dispatch_ledger.check_workdir(task, session, _workspace(backend), workdirs, tracked_clis)
-            if not held:
-                resource = store.lease_status(session['id'])['resource_id']
-                store.check_lease_available(resource, 'terminal')
-                # The existing turn triggers cover both input-resource and inbox
-                # admission. Insert under the same transaction before the
-                # independent Graph write; a rejected start rolls it back.
-                store.create_turn(run_id, session['id'])
+            backend.dispatch_ledger.check_turn_available(session['id'], run_id)
+            lease = _lease(backend, session, who['principal'])
+            store.create_turn(run_id, session['id'])
             attempts = backend.dispatch_ledger.graph_attempts(task['graph_ref'])
             graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts)
         run = store.create_run(run_id, data, status='queued' if held == 'queued' else 'running',
@@ -399,7 +397,8 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
         inbox.outcome(run)
     if held:  # stuck on purpose: no turn, no connector, no successor
         return {'run': run, 'held': True}
-    lease = _lease(backend, session, who['principal'])
+    if lease is None:
+        lease = _lease(backend, session, who['principal'])
     handle = (lease['lease_id'], lease['generation'])
     text = (f"Task: {task['title']}\nTask-ID: {task['id']}\nRun-ID: {run_id}\n"
             f"Task-Revision: {task['revision']}\n请完成这件活并交回。\n")
