@@ -13,6 +13,13 @@ import time
 
 
 SOURCE = "graph"
+STATES = {
+    "planned": "new", "ready": "new", "running": "running",
+    "submitted": "waiting", "rework": "waiting", "blocked": "waiting", "failed": "waiting",
+    "accepted": "done", "superseded": "dropped",
+}
+READ_ERRORS = (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError)
+PROJECTION_READ_ERRORS = (CalledProcessError, *READ_ERRORS)
 PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
 NODE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}")
 MAX_LINE = 1024 * 1024
@@ -54,7 +61,7 @@ def configured_projects(workspace):
     return roots
 
 
-async def read_projectctl(controller, root, command):
+async def read_projectctl(controller, root, command, *args):
     python = [sys.executable, "-I", "-B"]
     vendor = Path(controller).parent / "vendor"
     if vendor.is_dir():
@@ -65,7 +72,7 @@ async def read_projectctl(controller, root, command):
                        "runpy.run_path(sys.argv.pop(1), run_name='__main__')",
                        str(vendor)))
     process = await asyncio.create_subprocess_exec(
-        *python, controller, "--project", str(root), "--format", "json", command,
+        *python, controller, "--project", str(root), "--format", "json", command, *args,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
     try:
@@ -91,27 +98,70 @@ async def read_projectctl(controller, root, command):
     return result
 
 
-async def ready_nodes(controller, project, root):
-    # projectctl can resolve a missing project to an ancestor. Require the
-    # configured root to have its own graph before calling the controller.
+async def project_summary(controller, project, root):
+    # projectctl can resolve a missing project to an ancestor.
     graph = root / "work-graph.yaml"
     if graph.is_symlink() or not graph.is_file():
         raise ValueError("Graph project root has no regular work-graph.yaml")
+    summary = await read_projectctl(controller, root, "read-project")
+    if summary["project"]["id"] != project:
+        raise ValueError("Graph project ID does not match configuration")
+    return summary
+
+
+def check_snapshot(summary, other):
+    if any(other[field] != summary[field] for field in ("graph", "event_cursor")):
+        raise ValueError("Graph changed during scan")
+
+
+async def ready_nodes(controller, project, root):
+    summary = await project_summary(controller, project, root)
     # next opens the controller's lock for writing. Refuse redirected or special files.
     lock = root / "4.eval/control/.projectctl.lock"
     if lock.resolve() != lock or (lock.exists() and not lock.is_file()):
         raise ValueError("invalid Graph project lock path")
-    summary = await read_projectctl(controller, root, "read-project")
-    if summary["project"]["id"] != project:
-        raise ValueError("Graph project ID does not match configuration")
     nodes = await read_projectctl(controller, root, "next")
-    current = await read_projectctl(controller, root, "read-project")
-    if any(current[field] != summary[field] for field in ("graph", "event_cursor")):
-        raise ValueError("Graph changed during scan")
+    check_snapshot(summary, await read_projectctl(controller, root, "read-project"))
     ready = [node["id"] for node in nodes]
     if not all(isinstance(node, str) and NODE_ID.fullmatch(node) for node in ready):
         raise ValueError("Graph controller returned an invalid node ID")
     return ready
+
+
+def task_file(name):
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, "rb") as handle:
+        if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            raise ValueError("invalid Graph Task bindings")
+        return json.load(handle)
+
+
+async def node_projections(controller, project, root, node_ids):
+    summary = await project_summary(controller, project, root)
+    directory = await read_projectctl(controller, root, "read-node-directory")
+    check_snapshot(summary, directory)
+    nodes = {node["id"]: node for node in directory["nodes"]}
+    targets = {nodes[name]["last_event"]["event_id"]: name for name in node_ids
+               if name in nodes and nodes[name]["last_event"]}
+    results = {name: None for name in node_ids if name in nodes}
+    before = []
+    while targets:
+        page = await read_projectctl(controller, root, "read-events", "--limit", "500", *before)
+        check_snapshot(summary, page)
+        for event in page["events"]:
+            name = targets.pop(event["event_id"], None)
+            if name is not None:
+                revision, status = event["seq"], nodes[name]["status"]
+                if event["node_id"] != name or type(revision) is not int or revision < 1:
+                    raise ValueError("invalid Graph source revision")
+                results[name] = (revision, status, STATES[status])
+        if targets and not page["page"]["has_more"]:
+            raise ValueError("missing Graph node event")
+        before = ["--before", page["page"]["before_cursor"]]
+    return results
 
 
 def ready_event(project, node):
@@ -126,9 +176,10 @@ def ready_event(project, node):
     }
 
 
-def publish_scan_status(started, projects, controller_errors):
+def publish_scan_status(started, projects, controller_errors, projections):
     with NamedTemporaryFile(mode="w", dir=".", encoding="utf-8", delete_on_close=False) as staged:
-        json.dump({"started_ns": started, "projects": projects, "controller_errors": controller_errors}, staged)
+        json.dump({"pid": os.getpid(), "started_ns": started, "projects": projects,
+                   "controller_errors": controller_errors, "projections": projections}, staged)
         staged.close()
         Path(staged.name).replace("scan-status.json")
 
@@ -139,6 +190,7 @@ class Graph:
         self.workspace = workspace
         self.writer = writer
         self.acked = set()
+        self.projected = {}
         self.retry_after = 0
         self.sequence = 0
         self.pending = None
@@ -147,20 +199,67 @@ class Graph:
         self.writer.write(json.dumps({"jsonrpc": "2.0", "id": request_id, **fields}).encode() + b"\n")
         self.writer.flush()
 
-    async def emit(self, event):
-        if time.monotonic() < self.retry_after:
-            return False
+    async def request(self, method, params):
         self.sequence += 1
         receipt = asyncio.get_running_loop().create_future()
         self.pending = (self.sequence, receipt)
         try:
-            self.send(self.sequence, method="event.emit", params=event)
-            if await asyncio.wait_for(receipt, ACK_TIMEOUT):
-                return True
+            self.send(self.sequence, method=method, params=params)
+            return await asyncio.wait_for(receipt, ACK_TIMEOUT)
         finally:
             self.pending = None
+
+    async def emit(self, event):
+        if time.monotonic() < self.retry_after:
+            return False
+        if await self.request("event.emit", event) == {"accepted": True}:
+            return True
         self.retry_after = time.monotonic() + RETRY_SECONDS
         return False
+
+    async def scan_projections(self, projects):
+        statuses = {}
+        grouped = {}
+        try:
+            bindings = task_file("task-bindings.json")
+            receipts = task_file("task-receipts.json")
+            for task_id, ref in bindings.items():
+                grouped.setdefault(ref["project"], {})[task_id] = ref
+        except READ_ERRORS:
+            return {"@bindings": "unavailable"}
+        self.projected = {task_id: row for task_id, row in self.projected.items() if task_id in bindings}
+        for project, tasks in grouped.items():
+            try:
+                observed = await node_projections(
+                    self.controller, project, projects[project], {ref["node"] for ref in tasks.values()})
+            except PROJECTION_READ_ERRORS:
+                statuses.update(dict.fromkeys(tasks, "unavailable"))
+                for task_id in tasks:
+                    self.projected.pop(task_id, None)
+                continue
+            for task_id, ref in tasks.items():
+                if ref["node"] not in observed:
+                    statuses[task_id] = "unavailable"
+                    self.projected.pop(task_id, None)
+                    continue
+                observation = observed[ref["node"]]
+                statuses[task_id] = "settled"
+                # Nodes without a node-specific event have no positive revision.
+                if observation is None:
+                    continue
+                rev, source_state, state = observation
+                params = {"task_id": task_id, "source_ref": ref, "source_revision": rev,
+                          "source_state": source_state, "state": state}
+                # The host persists these observations and retries pending gates;
+                # the exact match prevents stale receipts hiding newer states.
+                if receipts.get(task_id) == params or self.projected.get(task_id) == params:
+                    continue
+                response = await self.request("task.project", params)
+                if response == {"projection": "applied", "reason": None}:
+                    self.projected[task_id] = params
+                elif response != {"projection": "pending", "reason": "REVIEW_REQUIRED"}:
+                    statuses[task_id] = "unavailable"
+        return statuses
 
     async def scan(self):
         started = time.monotonic_ns()
@@ -178,7 +277,7 @@ class Graph:
             except CalledProcessError as exc:
                 controller_errors[project] = {"command": exc.cmd, "exit_code": exc.returncode}
                 statuses[project] = "unavailable"
-            except (OSError, TimeoutError, ValueError, TypeError, KeyError, AttributeError, RuntimeError):
+            except READ_ERRORS:
                 statuses[project] = "unavailable"
         next_failed = any(error["command"] == "next" for error in controller_errors.values())
         for project, ready in candidates.items():
@@ -192,10 +291,11 @@ class Graph:
                     statuses[project] = "unconfirmed"
                     break
                 self.acked.add(key)
+        projections = await self.scan_projections(projects)
         # Keep the host ledger as the only persistent dedupe authority.
         # The scan status is a local diagnostic and never drives the scanner.
         try:
-            publish_scan_status(started, statuses, controller_errors)
+            publish_scan_status(started, statuses, controller_errors, projections)
         except OSError:
             pass
 
@@ -206,7 +306,7 @@ class Graph:
 
     async def serve(self, reader):
         # A production peer sends initialize and shutdown. All other messages
-        # are durable receipts for a previously issued event.emit.
+        # are receipts for previously issued requests.
         poll = None
         try:
             while True:
@@ -233,13 +333,13 @@ class Graph:
                     if packet["params"] != {"protocol_version": 1, "plugin_id": SOURCE}:
                         raise ValueError("invalid Graph initialization")
                     self.sequence = request_id
-                    self.send(request_id, result={"protocol_version": 1, "capabilities": ["events"]})
+                    self.send(request_id, result={"protocol_version": 1, "capabilities": ["events", "projections"]})
                     poll = asyncio.create_task(self.poll())
                 elif method == "shutdown" and poll is not None:
                     self.send(request_id, result={"accepted": True})
                     return
                 elif method is None and self.pending and request_id == self.pending[0]:
-                    self.pending[1].set_result(packet.get("result") == {"accepted": True})
+                    self.pending[1].set_result(packet.get("result"))
                 else:
                     raise ValueError("unexpected Graph RPC message")
         finally:
