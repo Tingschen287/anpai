@@ -281,7 +281,7 @@ class TaskTests(TaskFixture):
                 self.assertEqual((denied.exception.status, denied.exception.code), (403, 'FORBIDDEN'))
         self.assertEqual(read('get_tasks_id', id=owned['id']), owned)
 
-    def test_projection_reports_only_real_review_blocks(self):
+    def test_projection_keeps_terminal_observation_readable_until_retry(self):
         owner, reviewer = self.bot('owner'), self.bot('reviewer')
         _, headers = self.session(reviewer)
         ref = {'project': 'p', 'node': 'n'}
@@ -303,7 +303,9 @@ class TaskTests(TaskFixture):
         pending = self.call('get_task_projection', id=task['id'])[1]
         self.assertEqual((pending['applied'], pending['blocked_reason']), (False, 'REVIEW_REQUIRED'))
         self.review(task, headers)
-        self.error('CONFLICT', 'get_task_projection', id=task['id'])
+        awaiting_retry = self.call('get_task_projection', id=task['id'])[1]
+        self.assertEqual((awaiting_retry['applied'], awaiting_retry['blocked_reason']),
+                         (False, 'REVIEW_REQUIRED'))
         with self.store._write():
             db.execute('INSERT INTO task_projection_applications VALUES(?,?)', (task['id'], 2))
         applied = self.call('get_task_projection', id=task['id'])[1]

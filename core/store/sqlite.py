@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .backup import daily as copy_ledger
+from .graph_projection import GraphProjection
 
 
 _LEASE_EXPIRY = ("@anpai-leases", "INTERNAL", "/leases/expired")
@@ -135,6 +136,7 @@ class Store:
             raise
         self._backup_on_start()
         self.prune_stream_events()
+        self.graph_projection = GraphProjection(self)
 
     def daily_backup(self, directory=None, *, keep=None, now=None):
         """One ledger copy per day in directory (default <ledger dir>/backups);
@@ -1198,6 +1200,19 @@ class Store:
                                        (_json(declared), 0 if inserted else 1, plugin_id))
             return self.get_plugin_access(plugin_id)
 
+    def upgrade_bundled_plugin(self, plugin_id, previous, current, permissions):
+        """Update a verified built-in release without changing enablement or grants."""
+        declared = self._plugin_permissions(permissions)
+        with self._write():
+            previous_access = self.get_plugin_access(plugin_id)
+            if (previous_access["manifest_hash"] != previous
+                    or not set(previous_access["grants"]).issubset(declared)):
+                raise StoreError("CONFLICT", "plugin upgrade differs")
+            self._conn.execute("UPDATE plugins SET manifest_hash=? WHERE id=?", (current, plugin_id))
+            self._conn.execute(
+                "UPDATE plugin_access SET declared_permissions=?,revision=revision+1 WHERE plugin_id=?",
+                (_json(declared), plugin_id))
+
     def get_plugin_access(self, plugin_id):
         """Read manifest binding, enablement and grants from one SQLite snapshot."""
         with self._lock:
@@ -1339,6 +1354,8 @@ class Store:
             self.require_task_supervisor(old, principal)
             if old["revision"] != expected_revision:
                 raise StoreError("CONFLICT")
+            if old["graph_ref"] is not None and "state" in patch:
+                raise StoreError("GRAPH_OWNED")
             evidence = patch.get("evidence", old["evidence"])
             state = patch.get("state", old["state"])
             if state == "dropped" and self._conn.execute(
@@ -1562,38 +1579,7 @@ class Store:
             return review
 
     def get_task_projection(self, task_id):
-        with self._lock:
-            task = self.get_task(task_id)
-            row = self._conn.execute(
-                "SELECT o.*,EXISTS(SELECT 1 FROM task_projection_applications a "
-                "WHERE a.task_id=o.task_id AND a.source_revision=o.source_revision) AS applied "
-                "FROM task_projection_observations o WHERE o.task_id=? ORDER BY o.source_revision DESC LIMIT 1",
-                (task_id,)).fetchone()
-            if not row:
-                raise StoreError("NOT_FOUND")
-            result = dict(row)
-            if not result["applied"]:
-                # The contract has no generic pending reason. Only report REVIEW_REQUIRED
-                # when the current completion gate actually fails; otherwise fail closed.
-                if result["state"] != "done" or task["state"] == "done":
-                    raise StoreError("CONFLICT")
-                target_revision = task["revision"] + int(task["state"] == "dropped")
-                watermark, unsettled = self._conn.execute(
-                    "SELECT COALESCE(max(rowid),0),COALESCE(max(status IN ('queued','running','unknown')),0) "
-                    "FROM runs WHERE task_id=?", (task_id,)).fetchone()
-                review = self._conn.execute(
-                    "SELECT * FROM reviews WHERE task_id=? AND revision=? ORDER BY rowid DESC LIMIT 1",
-                    (task_id, target_revision)).fetchone()
-                independent = review and review["reviewer_bot"] != task["owner_bot"] and not self._conn.execute(
-                    "SELECT 1 FROM runs WHERE task_id=? AND executor=? LIMIT 1",
-                    (task_id, review["reviewer_bot"])).fetchone()
-                valid = independent and review["verdict"] == "pass" and review["run_watermark"] == watermark
-                if not unsettled and (not task["change"] or valid):
-                    raise StoreError("CONFLICT")
-        result["source_ref"] = json.loads(result["source_ref"])
-        result["applied"] = bool(result["applied"])
-        result["blocked_reason"] = None if result["applied"] else "REVIEW_REQUIRED"
-        return result
+        return self.graph_projection.read(task_id)
 
     def append_stream_event(self, event_type, data):
         with self._write():
