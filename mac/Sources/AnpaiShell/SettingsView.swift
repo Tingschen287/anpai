@@ -4,6 +4,7 @@ import SwiftUI
 public struct SettingsView: View {
     let preferences: ShellPreferences
     var chooseFile: () -> URL?
+    var pluginSettings: PluginSettingsModel?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var imageFailed = false
@@ -11,6 +12,14 @@ public struct SettingsView: View {
     public init(preferences: ShellPreferences, chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
         self.chooseFile = chooseFile
+        self.pluginSettings = nil
+    }
+
+    init(preferences: ShellPreferences, pluginSettings: PluginSettingsModel,
+         chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
+        self.preferences = preferences
+        self.chooseFile = chooseFile
+        self.pluginSettings = pluginSettings
     }
 
     public var body: some View {
@@ -92,6 +101,12 @@ public struct SettingsView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .frame(width: 240)
+            }
+
+            if let pluginSettings {
+                Divider()
+                PluginSettingsView(model: pluginSettings)
+                    .task { await pluginSettings.observeWhileOpen() }
             }
         }
         .padding(Space.l)
