@@ -106,7 +106,7 @@ public struct SettingsView: View {
             if let pluginSettings {
                 Divider()
                 PluginSettingsView(model: pluginSettings)
-                    .task { await pluginSettings.reload() }
+                    .task { await pluginSettings.observeWhileOpen() }
             }
         }
         .padding(Space.l)

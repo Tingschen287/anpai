@@ -68,6 +68,7 @@ struct PluginSettingsView: View {
                                             set: { model.setEnabled(entry.id, $0) }))
                     .labelsHidden()
                     .controlSize(.small)
+                    .disabled(model.busy.contains(entry.id))
                     .accessibilityIdentifier("plugin-enabled-\(entry.id)")
             }
             Text("v" + entry.displayVersion).font(.system(size: 11))
@@ -76,11 +77,12 @@ struct PluginSettingsView: View {
                 HStack(spacing: Space.xxs) {
                     ForEach(entry.permissions, id: \.self) { permission in
                         grantChip(PanelDisplayText.display(permission),
-                                  granted: entry.grants.contains(permission), dark: dark) {
+                                  granted: model.grantIsEnabled(entry.id, permission), dark: dark) {
                             model.toggleGrant(entry.id, permission)
                         }
                     }
                 }
+                .disabled(model.busy.contains(entry.id))
             }
             if model.isDirty(entry.id) {
                 HStack(spacing: Space.s) {
@@ -92,6 +94,7 @@ struct PluginSettingsView: View {
                     Button("取消") { model.discard(entry.id) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .disabled(model.busy.contains(entry.id))
                         .accessibilityIdentifier("plugin-cancel-\(entry.id)")
                     if let conflict = model.conflict(entry.id) {
                         Text(conflict).font(.system(size: 11))
@@ -134,6 +137,7 @@ struct PluginSettingsView: View {
                     .buttonStyle(.plain)
                     .font(.system(size: 12))
                     .foregroundStyle(ShellPalette.muted(dark))
+                    .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                     .accessibilityIdentifier("schedule-new")
             }
             ForEach(model.plans) { plan in
@@ -149,6 +153,7 @@ struct PluginSettingsView: View {
                         .buttonStyle(.plain)
                         .font(.system(size: 11))
                         .foregroundStyle(ShellPalette.muted(dark))
+                        .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                 }
             }
             if model.plans.isEmpty {
@@ -170,7 +175,7 @@ struct PluginSettingsView: View {
     private func planForm(_ draft: SchedulePlanDraft, dark: Bool) -> some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             HStack(spacing: Space.xs) {
-                TextField("ID", text: Binding(get: { model.planDraft?.id ?? draft.id },
+                TextField("ID", text: Binding(get: { model.planDraft?.displayID ?? draft.displayID },
                                               set: { model.updatePlanDraft(id: $0) }))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 140)
@@ -205,6 +210,7 @@ struct PluginSettingsView: View {
                     .accessibilityIdentifier("schedule-cancel")
             }
         }
+        .disabled(model.scheduleSaving)
         .padding(.top, Space.xxs)
     }
 }
