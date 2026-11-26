@@ -35,6 +35,28 @@ struct GraphEvidenceDetail: Decodable, Equatable, Sendable {
     let verified: Bool
 }
 
+/// Display text reuses the generic plugin panel path: clean, redact, truncate.
+/// IDs stay raw so selection and requests keep the service identifiers.
+private func graphDisplayLabel(_ short: String?, _ id: String) -> String {
+    PanelDisplayText.display(short.flatMap { $0.isEmpty ? nil : $0 } ?? id)
+}
+
+extension GraphProject {
+    var displayName: String { graphDisplayLabel(short_name, id) }
+    var displayID: String { PanelDisplayText.display(id) }
+}
+
+extension GraphNode {
+    var displayName: String { graphDisplayLabel(short_name, id) }
+    var displayID: String { PanelDisplayText.display(id) }
+    var displayStatus: String { PanelDisplayText.display(status) }
+}
+
+extension GraphEvidence {
+    var displayPath: String { PanelDisplayText.display(path) }
+    var displayHash: String { PanelDisplayText.display(submitted_sha256) }
+}
+
 private struct GraphPage<Item: Decodable & Sendable>: Decodable, Sendable {
     let project: String?
     let node: String?

@@ -4,12 +4,6 @@ struct GraphPanelView: View {
     let panel: PluginPanel
     let graph: GraphPanelStore
 
-    private func display(_ value: String) -> String {
-        String(String.UnicodeScalarView(value.unicodeScalars.filter {
-            !CharacterSet.controlCharacters.contains($0)
-        }.prefix(4096)))
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Text(verbatim: panel.title).font(.system(size: 13, weight: .semibold))
@@ -25,9 +19,9 @@ struct GraphPanelView: View {
                     ForEach(graph.projects) { project in
                         Button { graph.selectProject(project.id) } label: {
                             HStack {
-                                Text(verbatim: display(project.short_name?.isEmpty == false ? project.short_name! : project.id))
+                                Text(verbatim: project.displayName)
                                 if project.short_name?.isEmpty == false {
-                                    Text(verbatim: display(project.id)).foregroundStyle(.secondary)
+                                    Text(verbatim: project.displayID).foregroundStyle(.secondary)
                                 }
                                 if graph.projectID == project.id { Image(systemName: "checkmark") }
                             }
@@ -39,11 +33,11 @@ struct GraphPanelView: View {
                         ForEach(graph.nodes) { node in
                             Button { graph.selectNode(node.id) } label: {
                                 HStack {
-                                    Text(verbatim: display(node.short_name?.isEmpty == false ? node.short_name! : node.id))
+                                    Text(verbatim: node.displayName)
                                     if node.short_name?.isEmpty == false {
-                                        Text(verbatim: display(node.id)).foregroundStyle(.secondary)
+                                        Text(verbatim: node.displayID).foregroundStyle(.secondary)
                                     }
-                                    Text(verbatim: display(node.status)).foregroundStyle(.secondary)
+                                    Text(verbatim: node.displayStatus).foregroundStyle(.secondary)
                                     if let latest = node.latest_attempt { Text("尝试 \(latest)").foregroundStyle(.secondary) }
                                     if graph.nodeID == node.id { Image(systemName: "checkmark") }
                                 }
@@ -62,11 +56,11 @@ struct GraphPanelView: View {
                             VStack(alignment: .leading, spacing: Space.xxs) {
                                 Button { graph.selectEvidence(item.id) } label: {
                                     HStack {
-                                        Text(verbatim: display(item.path))
+                                        Text(verbatim: item.displayPath)
                                         if graph.evidenceID == item.id { Image(systemName: "checkmark") }
                                     }
                                 }.buttonStyle(.plain)
-                                Text(verbatim: "SHA-256: \(item.submitted_sha256)")
+                                Text(verbatim: "SHA-256: \(item.displayHash)")
                                     .textSelection(.enabled)
                                 Text(graph.detail?.id == item.id ? "已核验" : "未核验")
                                     .foregroundStyle(.secondary)

@@ -24,8 +24,9 @@ for project in ('alpha-project', 'beta-project'):
     path = workspace / project
     write_project(path, project)
     graph = json.loads((path / 'work-graph.yaml').read_text())
-    graph['nodes'][0]['name'] = 'Build fixture'
+    graph['nodes'][0]['name'] = 'bearer synthetic' if project == 'alpha-project' else 'Build fixture'
     if project == 'alpha-project':
+        graph['nodes'][0]['deliverables'].append('2.code/token=synthetic-only.txt')
         for i in range(55):
             name = 'extra_%03d' % i
             previous = 'followup' if i == 0 else 'extra_%03d' % (i - 1)
@@ -36,6 +37,8 @@ for project in ('alpha-project', 'beta-project'):
     control(path, 'init', '--actor', 'fixture-planner')
     control(path, 'start', 'build', '--actor', 'fixture-worker', '--model', 'fixture-model')
     write(path, '2.code/build.txt', 'Synthetic artifact\n')
+    if project == 'alpha-project':
+        write(path, '2.code/token=synthetic-only.txt', 'Synthetic credential-shaped artifact\n')
     write(path, '4.eval/loops/build.md', 'Synthetic completed\n')
     control(path, 'submit', 'build', '--actor', 'fixture-worker', '--summary', 'Fixture complete')
     projects[project] = path
@@ -324,6 +327,26 @@ struct M4GraphEvidenceTests {
             try fixture.command("restore")
             graph.selectEvidence(item.id); await graph.waitForLoad()
             #expect(graph.detail?.verified == true)
+        }
+    }
+
+    @Test @MainActor func displayTextRedactsCredentialShapes() async throws {
+        try await withGraph { _, sidebar, transport in
+            let graph = sidebar.graph
+            graph.selectProject("alpha-project"); await graph.waitForLoad()
+            let node = try #require(graph.nodes.first { $0.id == "build" })
+            #expect(node.short_name == "bearer synthetic")
+            #expect(node.displayName == "[REDACTED]")
+            #expect(node.displayID == "build")
+            graph.selectNode("build"); await graph.waitForLoad()
+            #expect(graph.nodeID == "build")
+            let item = try #require(graph.evidence.first { $0.path == "2.code/token=synthetic-only.txt" })
+            #expect(item.displayPath == "2.code/[REDACTED]")
+            graph.selectEvidence(item.id); await graph.waitForLoad()
+            #expect(graph.evidenceID == item.id && graph.detail?.verified == true)
+            let list = "/v1/plugins/graph/projects/alpha-project/nodes/build/attempts/1/evidence"
+            #expect(await transport.reads[list, default: 0] >= 1)
+            #expect(await transport.reads[list + "/" + item.id, default: 0] == 1)
         }
     }
 
