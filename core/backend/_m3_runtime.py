@@ -484,13 +484,14 @@ class M3Runtime:
                     if updated and updated['state'] in ('done', 'dropped'):
                         rerouted.extend(self.bindings.reconcile(task_id=task_id))
             receipts = {task_id: params for task_id, (params, _) in confirmed.items()}
-            for name, contents in (('task-bindings.json', bindings), ('task-receipts.json', receipts)):
-                path = connection.cwd / name
-                data = json.dumps(contents, sort_keys=True).encode()
-                if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
-                    _atomic_file(path, data)
         for event_id in rerouted:
             self.schedule(event_id)
+        # These files are a retryable handoff, not part of the ledger commit.
+        for name, contents in (('task-bindings.json', bindings), ('task-receipts.json', receipts)):
+            path = connection.cwd / name
+            data = json.dumps(contents, sort_keys=True).encode()
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                _atomic_file(path, data)
 
     @staticmethod
     def _graph_health(connection):

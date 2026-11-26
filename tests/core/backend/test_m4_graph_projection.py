@@ -169,6 +169,65 @@ class GraphProjectionTests(unittest.TestCase):
                        AND json_extract(data,'$.id')=? AND json_extract(data,'$.state')='done'""", self.fixture.task)
         self.assertEqual((len(applications), len(notices)), (1, 1))
 
+    def test_offline_review_applies_without_plugin_directory_and_repairs_files(self):
+        self.fixture.setup(COMMANDS)
+        self.phase('advance')
+        pending, _, _ = self.phase('accepted-open-run')
+        self.phase('accepted-no-review')
+        self.assertFalse(pending['applied'])
+
+        runtime = self.fixture.runtime
+        refresh = runtime._refresh_graph_bindings
+        plugin = self.fixture.plugin
+        parked = plugin.with_name('graph-unavailable')
+
+        def assert_closed_once():
+            projection = self.fixture.current()
+            task = self.store.get_task(self.fixture.task)
+            self.assertEqual((projection['applied'], projection['blocked_reason'], task['state']),
+                             (True, None, 'done'))
+            applications = rows(self.store, 'SELECT * FROM task_projection_applications WHERE task_id=? AND source_revision=?',
+                                self.fixture.task, pending['source_revision'])
+            notices = rows(self.store, """SELECT type FROM stream_events WHERE type='task.updated'
+                           AND json_extract(data,'$.id')=? AND json_extract(data,'$.state')='done'""", self.fixture.task)
+            lifecycle = rows(self.store, """SELECT kind FROM lifecycle_events WHERE kind='task.updated'
+                             AND json_extract(data,'$.id')=? AND json_extract(data,'$.state')='done'""", self.fixture.task)
+            self.assertEqual((len(applications), len(notices), len(lifecycle)), (1, 1, 1))
+            return projection
+
+        with patch.object(runtime.host, 'start', side_effect=PluginError('offline')):
+            # Keep the background poll from racing the two explicit refreshes.
+            with patch.object(runtime, '_refresh_graph_bindings'):
+                self.fixture.call_host('stop', 'graph')
+                plugin.rename(parked)
+                try:
+                    for name in ('task-bindings.json', 'task-receipts.json'):
+                        (parked / name).unlink(missing_ok=True)
+                    self.fixture.record_review()
+                    for _ in range(2):
+                        try:
+                            refresh()
+                        except OSError:
+                            pass  # The next host poll can retry the unavailable files.
+                        projection = assert_closed_once()
+                    self.assertNotEqual(self.fixture.connection.state, 'running')
+                finally:
+                    parked.rename(plugin)
+                self.assertFalse((plugin / 'task-bindings.json').exists())
+                self.assertFalse((plugin / 'task-receipts.json').exists())
+
+            # Once the directory returns, the real host poll repairs both files.
+            self.fixture.wait(lambda: (plugin / 'task-bindings.json').is_file()
+                              and (plugin / 'task-receipts.json').is_file())
+            self.assertEqual(assert_closed_once(), projection)
+            refresh()
+            self.assertEqual(assert_closed_once(), projection)
+            bindings = json.loads((plugin / 'task-bindings.json').read_text())
+            receipts = json.loads((plugin / 'task-receipts.json').read_text())
+            self.assertEqual(bindings[self.fixture.task], self.fixture.ref)
+            self.assertEqual(receipts[self.fixture.task], {key: projection[key] for key in
+                             ('task_id', 'source_ref', 'source_revision', 'source_state', 'state')})
+
     def test_offline_retry_rechecks_current_grant(self):
         self.fixture.setup(COMMANDS)
         self.phase('advance')
