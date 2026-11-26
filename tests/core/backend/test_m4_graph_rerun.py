@@ -1,12 +1,16 @@
 """Controller reads needed to check a Graph dispatch against its real Run."""
+import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
-from core.backend import Backend, graph_dispatch, ledger
+from core.backend import Backend, _m3_runtime, graph_dispatch, ledger
+from core.store import Store, StoreError
 from core.testing import TestMode, load
 from core.testing.m4_graph_dispatch import GraphDispatch
 
@@ -60,6 +64,93 @@ class GraphRerunReadTests(unittest.TestCase):
         with patch.object(graph_dispatch.subprocess, 'run', return_value=response):
             with self.assertRaises(ValueError):
                 graph_dispatch._controller(Path('/private/tmp'), 'read-node', 'build')
+
+
+class LocalActionStoreTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix='m4-local-action-', dir='/private/tmp')
+        self.addCleanup(temporary.cleanup)
+        self.store = Store(Path(temporary.name) / 'ledger.db')
+        self.addCleanup(self.store.close)
+        self.store.register_principal('owner', 'human', 'mac_signed')
+        self.store.register_plugin('graph', 'a' * 64)
+
+    def action(self, name, *, effect='local', status='queued', shadow=False):
+        return self.store.create_action_invocation(
+            name, 'owner', {'kind': 'plugin', 'plugin_id': 'graph'}, 'rerun_node', {},
+            effect=effect, outcome='allow', status=status, shadow=shadow)
+
+    def test_start_records_a_second_gate_check_and_executed_atomically(self):
+        self.action('one')
+        running = self.store.start_local_action('one')
+        self.assertEqual((running['status'], running['executed'], running['shadow']), ('running', 1, 0))
+        self.assertEqual([(check['outcome'], check['shadow']) for check in running['checks']],
+                         [('allow', 0), ('allow', 0)])
+        with self.assertRaises(StoreError):
+            self.store.start_local_action('one')
+        self.assertEqual(self.store.get_action_invocation('one'), running)
+        finished = self.store.record_gate_check('one', 'allow', shadow=False, status='succeeded')
+        self.assertEqual((finished['status'], finished['executed']), ('succeeded', 1))
+
+    def test_start_refuses_shadow_and_missing_invocations_without_writes(self):
+        shadow = self.action('shadow', effect='external', status='shadowed', shadow=True)
+        for action_id in ('shadow', 'missing'):
+            with self.subTest(action_id=action_id), self.assertRaises(StoreError):
+                self.store.start_local_action(action_id)
+        self.assertEqual(self.store.get_action_invocation('shadow'), shadow)
+
+    def test_only_one_concurrent_start_claim_succeeds(self):
+        self.action('race')
+        barrier = threading.Barrier(2)
+
+        def claim():
+            barrier.wait(timeout=5)
+            try:
+                return self.store.start_local_action('race')['status']
+            except StoreError:
+                return 'rejected'
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: claim(), range(2)))
+        self.assertCountEqual(results, ['running', 'rejected'])
+        self.assertEqual(len(self.store.get_action_invocation('race')['checks']), 2)
+
+
+class GraphUpgradeTests(unittest.TestCase):
+    def test_same_release_does_not_change_access_revision_on_restart(self):
+        with tempfile.TemporaryDirectory(prefix='m4-graph-restart-', dir='/private/tmp') as temporary:
+            data = Path(temporary) / 'data'
+            store = ledger(data)
+            self.addCleanup(store.close)
+            first = Backend(store, data)
+            first.m3.start()
+            before = store.get_plugin_access('graph')
+            first.close()
+            second = Backend(store, data)
+            self.addCleanup(second.close)
+            second.m3.start()
+            self.assertEqual(store.get_plugin_access('graph'), before)
+
+    def test_known_release_upgrades_and_unknown_entry_is_untouched(self):
+        with tempfile.TemporaryDirectory(prefix='m4-graph-upgrade-', dir='/private/tmp') as temporary:
+            root = Path(temporary)
+            source, installed = root / 'source', root / 'installed'
+            source.mkdir()
+            installed.mkdir()
+            old = {'manifest.json': b'known old manifest', 'plugin.py': b'known old entry'}
+            new = {'manifest.json': b'new manifest', 'plugin.py': b'new entry'}
+            hashes = {name: hashlib.sha256(content).hexdigest() for name, content in old.items()}
+            for name in old:
+                (source / name).write_bytes(new[name])
+                (installed / name).write_bytes(old[name])
+            with patch.dict(_m3_runtime._CURRENT_GRAPH, hashes):
+                (installed / 'plugin.py').write_bytes(b'unknown entry')
+                self.assertFalse(_m3_runtime._stage_graph(source, installed))
+                self.assertEqual((installed / 'manifest.json').read_bytes(), old['manifest.json'])
+                self.assertEqual((installed / 'plugin.py').read_bytes(), b'unknown entry')
+                (installed / 'plugin.py').write_bytes(old['plugin.py'])
+                self.assertTrue(_m3_runtime._stage_graph(source, installed))
+                self.assertEqual({name: (installed / name).read_bytes() for name in new}, new)
 
 
 if __name__ == '__main__':

@@ -584,6 +584,24 @@ class Store:
                 )
         return self.get_action_invocation(invocation_id)
 
+    def start_local_action(self, invocation_id):
+        """After the gate rechecks allow, atomically record it and start a local action."""
+        with self._write():
+            row = self._conn.execute(
+                "SELECT effect,status,outcome,shadow,executed,decision_id FROM action_invocations WHERE id=?",
+                (invocation_id,),
+            ).fetchone()
+            if row is None or tuple(row) != ('local', 'queued', 'allow', 0, 0, None):
+                raise StoreError('CONFLICT')
+            seq = self._conn.execute(
+                "SELECT COALESCE(max(seq),0)+1 FROM action_gate_checks WHERE invocation_id=?", (invocation_id,)
+            ).fetchone()[0]
+            self._conn.execute("INSERT INTO action_gate_checks VALUES(?,?,NULL,'allow',0,NULL)",
+                               (invocation_id, seq))
+            self._conn.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id=?",
+                               (invocation_id,))
+        return self.get_action_invocation(invocation_id)
+
     def get_action_invocation(self, invocation_id=None, *, decision_id=None):
         with self._lock:
             row = self._conn.execute(
