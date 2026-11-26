@@ -106,3 +106,11 @@ def submit(backend, run_id, mid):
 def submit_finished(backend, run_id):
     mid = handoff_id(backend, run_id)
     return submit(backend, run_id, mid) if mid else False
+
+
+def recover_finished(backend, run_id):
+    """Replay only an existing claim; never initiate checks on an explicit Run replay."""
+    mid = handoff_id(backend, run_id)
+    if not mid or not backend.dispatch_ledger.graph_handoff_claimed(run_id, mid):
+        return False
+    return submit(backend, run_id, mid)

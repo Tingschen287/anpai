@@ -144,14 +144,31 @@ class DispatchLedger:
 
     def unused_input_resource(self, session_id):
         """A fresh replacement is safe only if the entire native resource was unused."""
-        with self.store._lock:
+        with self.store._write():
             row = self.db.execute(
-                "SELECT NOT EXISTS(SELECT 1 FROM session_input_resources x "
+                "SELECT r.generation=0 "
+                "AND NOT EXISTS(SELECT 1 FROM input_leases l WHERE l.resource_id=s.resource_id) "
+                "AND NOT EXISTS(SELECT 1 FROM input_lease_history h WHERE h.resource_id=s.resource_id) "
+                "AND NOT EXISTS(SELECT 1 FROM session_input_resources x "
                 "JOIN session_turns t ON t.session_id=x.session_id WHERE x.resource_id=s.resource_id) "
                 "AND NOT EXISTS(SELECT 1 FROM session_input_resources x "
                 "JOIN runs r ON r.session_id=x.session_id WHERE x.resource_id=s.resource_id) "
-                "FROM session_input_resources s WHERE s.session_id=?", (session_id,)).fetchone()
+                "FROM session_input_resources s JOIN input_resources r ON r.id=s.resource_id "
+                "WHERE s.session_id=?", (session_id,)).fetchone()
             return bool(row and row[0])
+
+    def fence_unused_input_resource(self, old_session, new_session):
+        """Keep unused old sessions and their replacement behind the same lease."""
+        with self.store._write():
+            if not (self.unused_input_resource(old_session) and self.unused_input_resource(new_session)):
+                raise StoreError('CONFLICT', 'original input resource is not unused')
+            old = self.db.execute('SELECT resource_id FROM session_input_resources WHERE session_id=?',
+                                  (old_session,)).fetchone()[0]
+            new = self.db.execute('SELECT resource_id FROM session_input_resources WHERE session_id=?',
+                                  (new_session,)).fetchone()[0]
+            if old == new:
+                raise StoreError('CONFLICT', 'replacement resource is not new')
+            self.db.execute('UPDATE session_input_resources SET resource_id=? WHERE resource_id=?', (new, old))
 
     def check_turn_available(self, session_id, turn_id):
         """Check the turn resource and inbox guards before taking a lease.

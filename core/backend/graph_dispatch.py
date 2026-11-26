@@ -1,4 +1,5 @@
 """Start a configured Graph node through the repository's controller."""
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -126,6 +127,16 @@ def start(backend, ref, actor, model, prior_attempts=(), *, deadline=None,
                     raise ValueError('Graph attempt receipt mismatch')
             if node['id'] != ref['node']:
                 raise ValueError('Graph node mismatch')
+            if start_reason:
+                digest = hashlib.sha256(start_reason.encode('utf-8', 'surrogatepass')).hexdigest()
+                matches = [event for event in history if event['event_type'] == 'node_started'
+                           and (event.get('reason_digest') or {}).get('length') == len(start_reason)
+                           and (event.get('reason_digest') or {}).get('sha256') == digest]
+                # A request can only recover its own still-unconsumed start.
+                # In particular, rework needs a new request and a new key.
+                if matches and (len(matches) != 1 or node['status'] != 'running'
+                                or history[-1]['event_id'] != matches[0]['event_id']):
+                    raise ValueError('Graph request already started an attempt')
             if node['status'] == 'running' and reconcile is not None:
                 return reconcile(node, prior_attempts)
             if prior_attempts and node['status'] != 'rework':

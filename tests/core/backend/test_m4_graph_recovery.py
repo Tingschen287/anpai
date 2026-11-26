@@ -1,5 +1,6 @@
 """Recovery tests against real controllers and isolated synthetic projects."""
 from concurrent.futures import ThreadPoolExecutor
+import copy
 import hashlib
 from pathlib import Path
 import tempfile
@@ -44,6 +45,67 @@ class StartRecoveryTests(unittest.TestCase):
     setUp = dispatch_tests.GraphDispatchTests.setUp
     dispatch = dispatch_tests.GraphDispatchTests.dispatch
     observation = dispatch_tests.GraphDispatchTests.observation
+
+    def test_replay_after_completed_attempt_never_starts_another_attempt(self):
+        case = self.cases['legal']
+        root = self.fixture.projects[case['project']]
+        original = graph_dispatch._controller
+
+        def lose_reply(root, *args, **kwargs):
+            result = original(root, *args, **kwargs)
+            if args[0] == 'start':
+                raise TimeoutError('synthetic lost reply')
+            return result
+
+        with patch.object(graph_dispatch, '_controller', side_effect=lose_reply):
+            self.assertEqual(self.dispatch('legal', 'old-request')[0], 409)
+        node = control(root, 'read-node', 'build')['node']
+        actor = next(e['actor']['id'] for e in node['status_history'] if e['event_type'] == 'node_started')
+        write(root, '2.code/build.txt', 'Synthetic output\n')
+        write(root, '4.eval/loops/build.md', 'Synthetic work performed\n')
+        control(root, 'submit', 'build', '--actor', actor, '--summary', 'Synthetic manual handoff')
+        write(root, '4.eval/reports/build-review.md', 'Synthetic review\n')
+        control(root, 'review', 'build', '--decision', 'rework', '--reviewer', 'fixture-reviewer',
+                '--route-class', 'balanced', '--model', 'fixture-model',
+                '--report', '4.eval/reports/build-review.md', '--reason', 'Synthetic rework',
+                '--blocker', 'Synthetic revision')
+        status, response = self.dispatch('legal', 'old-request')
+        node = control(root, 'read-node', 'build')['node']
+        attempts = [e['attempt'] for e in node['status_history'] if e['event_type'] == 'node_started']
+        print('old request after rework:', status, 'start attempts:', attempts, flush=True)
+        self.assertEqual(attempts, [1])
+        self.assertEqual(status, 409)
+        report = self.backend.dispatch_ledger.blocks(case['task'], response['error']['request_id'], 0, 10)
+        self.assertTrue(report['items'][0]['summary'])
+        self.assertEqual(self.dispatch('legal', 'new-rework-request')[0], 201)
+        node = control(root, 'read-node', 'build')['node']
+        self.assertEqual([a['attempt'] for a in node['attempts']], [1, 2])
+
+    def test_original_request_recovers_after_controller_outage(self):
+        original = graph_dispatch._controller
+
+        def lose_reply(root, *args, **kwargs):
+            result = original(root, *args, **kwargs)
+            if args[0] == 'start':
+                raise TimeoutError('synthetic lost reply')
+            return result
+
+        with patch.object(graph_dispatch, '_controller', side_effect=lose_reply):
+            first, _ = self.dispatch('legal', 'outage-request')
+        with patch.object(graph_dispatch, '_controller', side_effect=OSError('synthetic offline')):
+            offline, blocked = self.dispatch('legal', 'outage-request')
+        report = self.backend.dispatch_ledger.blocks(
+            self.cases['legal']['task'], blocked['error']['request_id'], 0, 10)
+        self.assertTrue(report['items'][0]['summary'])
+        with patch.object(graph_dispatch, '_controller', wraps=original) as controller:
+            recovered, _ = self.dispatch('legal', 'outage-request')
+        observed = self.observation('legal')
+        counts = tuple(len(observed[k]) for k in ('starts', 'runs', 'launches'))
+        print('lost / offline / restored:', first, offline, recovered,
+              'controller calls:', controller.call_count, 'starts/runs/launches:', counts, flush=True)
+        self.assertEqual((first, offline, recovered), (409, 409, 201))
+        self.assertGreater(controller.call_count, 0)
+        self.assertEqual(counts, (1, 1, 1))
 
     def test_lost_start_reply_recovers_only_the_original_request(self):
         original = graph_dispatch._controller
@@ -318,6 +380,205 @@ class RecoveryFixtureTests(unittest.TestCase):
                                              'boundary': boundary}), {'armed': boundary})
         self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'initial'})
         return self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'initial'})['observation']
+
+    def test_restart_recovery_blocks_a_live_original_terminal_lease(self):
+        self.scenario('start', 'after_start_commit')
+        state = self.fixture.read()
+        body = state['run_request']
+        sid = body['session_id']
+        backend, store = restart(self)
+        _, lease = backend.handle('post_session_lease_acquire', {'id': sid}, {}, {'holder': 'terminal'},
+                                  {'Idempotency-Key': 'original-terminal'})
+        self.assertTrue(lease['can_write'])
+        try:
+            status, run = backend.handle('post_runs', {}, {}, body, {'Idempotency-Key': state['request_id']})
+        except APIError as exc:
+            status, run = exc.status, None
+        _, current = backend.handle('get_session_lease', {'id': sid}, {}, None,
+                                    {'X-Anpai-Lease': lease['lease_id'],
+                                     'X-Anpai-Fence': str(lease['generation'])})
+        print('original terminal can write:', current['can_write'], 'replay:', status,
+              'new session:', bool(run and run['session_id'] != sid), flush=True)
+        if run:
+            self.testmode.inject(run['session_id'], {'steps': []})
+            self.fixture.wait(lambda: store.get_run(run['id'])['status'] == 'done')
+        self.assertEqual(status, 409)
+        self.assertTrue(current['can_write'])
+        self.assertEqual(rows(store, 'SELECT id FROM runs'), [])
+
+    def test_restart_recovery_blocks_a_released_original_lease(self):
+        self.scenario('start', 'after_start_commit')
+        state = self.fixture.read()
+        sid = state['run_request']['session_id']
+        backend, store = restart(self)
+        _, lease = backend.handle('post_session_lease_acquire', {'id': sid}, {}, {'holder': 'terminal'},
+                                  {'Idempotency-Key': 'previous-terminal'})
+        backend.handle('post_session_lease_release', {'id': sid}, {},
+                       {'lease_id': lease['lease_id'], 'generation': lease['generation']},
+                       {'Idempotency-Key': 'release-previous-terminal'})
+        with self.assertRaises(APIError) as blocked:
+            backend.handle('post_runs', {}, {}, state['run_request'], {'Idempotency-Key': state['request_id']})
+        self.assertEqual(blocked.exception.status, 409)
+        self.assertEqual(rows(store, 'SELECT id FROM runs'), [])
+
+    def test_restart_does_not_erase_evidence_of_an_original_lease(self):
+        self.scenario('start', 'after_start_commit')
+        state = self.fixture.read()
+        sid = state['run_request']['session_id']
+        _, lease = self.backend.handle('post_session_lease_acquire', {'id': sid}, {}, {'holder': 'terminal'},
+                                       {'Idempotency-Key': 'before-restart-terminal'})
+        self.assertTrue(lease['can_write'])
+        backend, store = restart(self)
+        self.assertFalse(backend.handle('get_session_lease', {'id': sid}, {}, None, {})[1]['held'])
+        with self.assertRaises(APIError) as blocked:
+            backend.handle('post_runs', {}, {}, state['run_request'], {'Idempotency-Key': state['request_id']})
+        self.assertEqual(blocked.exception.status, 409)
+        self.assertEqual(rows(store, 'SELECT id FROM runs'), [])
+
+    def test_replacement_and_competing_lease_share_the_writer_lock(self):
+        self.scenario('start', 'after_start_commit')
+        state = self.fixture.read()
+        sid = state['run_request']['session_id']
+        backend, store = restart(self)
+        entered, proceed = threading.Event(), threading.Event()
+        fence = backend.dispatch_ledger.fence_unused_input_resource
+
+        def delayed_fence(old, new):
+            entered.set()
+            if not proceed.wait(timeout=10):
+                raise RuntimeError('synthetic lock test timed out')
+            return fence(old, new)
+
+        def replay():
+            return backend.handle('post_runs', {}, {}, state['run_request'],
+                                  {'Idempotency-Key': state['request_id']})
+
+        def acquire():
+            return backend.handle('post_session_lease_acquire', {'id': sid}, {}, {'holder': 'terminal'},
+                                  {'Idempotency-Key': 'concurrent-terminal'})
+
+        with patch.object(backend.dispatch_ledger, 'fence_unused_input_resource', side_effect=delayed_fence):
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                recovery = pool.submit(replay)
+                self.assertTrue(entered.wait(timeout=10))
+                competing = pool.submit(acquire)
+                try:
+                    time.sleep(.1)
+                    self.assertFalse(competing.done())
+                finally:
+                    proceed.set()
+                status, run = recovery.result(timeout=20)
+                with self.assertRaises(APIError) as blocked:
+                    competing.result(timeout=20)
+        self.assertEqual((status, blocked.exception.status), (201, 409))
+        self.assertEqual(store.lease_status(sid)['resource_id'], store.lease_status(run['session_id'])['resource_id'])
+        self.fixture.wait(lambda: any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+        self.testmode.inject(run['session_id'], {'steps': []})
+        self.fixture.wait(lambda: store.get_run(run['id'])['status'] == 'done'
+                          and not any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+
+    def test_recovered_sessions_share_the_lease_fence_after_restart(self):
+        self.scenario('start', 'after_start_commit')
+        state = self.fixture.read()
+        old_sid = state['run_request']['session_id']
+        backend, store = restart(self)
+        status, run = backend.handle('post_runs', {}, {}, state['run_request'],
+                                     {'Idempotency-Key': state['request_id']})
+        self.assertEqual(status, 201)
+        new_sid = run['session_id']
+        self.assertNotEqual(old_sid, new_sid)
+        self.assertEqual(store.lease_status(old_sid)['resource_id'], store.lease_status(new_sid)['resource_id'])
+        with self.assertRaises(APIError) as blocked:
+            backend.handle('post_session_lease_acquire', {'id': old_sid}, {}, {'holder': 'terminal'},
+                           {'Idempotency-Key': 'old-while-new-runs'})
+        self.assertEqual(blocked.exception.status, 409)
+        self.fixture.wait(lambda: any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+        self.testmode.inject(new_sid, {'steps': []})
+        self.fixture.wait(lambda: store.get_run(run['id'])['status'] == 'done'
+                          and not any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+        backend, store = restart(self)
+        self.assertEqual(store.lease_status(old_sid)['resource_id'], store.lease_status(new_sid)['resource_id'])
+        _, lease = backend.handle('post_session_lease_acquire', {'id': old_sid}, {}, {'holder': 'terminal'},
+                                  {'Idempotency-Key': 'old-after-restart'})
+        self.assertTrue(lease['can_write'])
+        with self.assertRaises(APIError) as blocked:
+            backend.handle('post_session_lease_acquire', {'id': new_sid}, {}, {'holder': 'terminal'},
+                           {'Idempotency-Key': 'new-after-restart'})
+        self.assertEqual(blocked.exception.status, 409)
+
+    def test_explicit_run_replay_recovers_submit_receipt_without_checks(self):
+        self.fixture.setup({'op': 'm4', 'cmd': 'setup', 'point': '06', 'scenario': 'start'})
+        state = self.fixture.read()
+        body, headers = state['run_request'], {'Idempotency-Key': state['request_id']}
+        status, run = self.backend.handle('post_runs', {}, {}, body, headers)
+        self.assertEqual(status, 201)
+        run_id = run['id']
+        root = self.fixture.projects[state['case']['project']]
+        write(root, '2.code/build.txt', 'Synthetic artifact\n')
+        write(root, '4.eval/loops/build.md', 'Synthetic work performed\n')
+        self.fixture.wait(lambda: any(t.name == 'anpai-run-' + run_id[:8] for t in threading.enumerate()))
+        original = graph_dispatch._controller
+
+        def lose_reply(root, *args, **kwargs):
+            result = original(root, *args, **kwargs)
+            if args[0] == 'submit':
+                raise TimeoutError('synthetic lost submit reply')
+            return result
+
+        with patch.object(graph_dispatch, '_controller', side_effect=lose_reply):
+            self.testmode.inject(run['session_id'], {'steps': []})
+            self.fixture.wait(lambda: self.store.get_run(run_id)['status'] == 'done'
+                              and not any(t.name == 'anpai-run-' + run_id[:8] for t in threading.enumerate()))
+        before = control(root, 'read-node', 'build')['node']['status_history']
+        submits = [e for e in before if e['event_type'] == 'node_submitted']
+        self.assertEqual(len(submits), 1)
+        backend, _ = restart(self)
+
+        def mismatched_attempt(root, *args, **kwargs):
+            result = original(root, *args, **kwargs)
+            if args[0] == 'read-node':
+                result = copy.deepcopy(result)
+                for event in result['node']['status_history']:
+                    if event['event_type'] == 'node_submitted':
+                        event['attempt'] += 1
+            return result
+
+        with patch.object(graph_dispatch, '_controller', side_effect=mismatched_attempt):
+            self.assertEqual(backend.handle('post_runs', {}, {}, body, headers)[0], 201)
+        self.assertIsNone(backend.dispatch_ledger.graph_submission(run_id))
+        with patch.object(graph_dispatch, '_controller', wraps=original) as controller:
+            status, replayed = backend.handle('post_runs', {}, {}, body, headers)
+        receipt = backend.dispatch_ledger.graph_submission(run_id)
+        print('explicit run replay:', status, 'submits:', len(submits),
+              'local confirmations:', int(bool(receipt)), flush=True)
+        self.assertEqual((status, replayed['id']), (201, run_id))
+        self.assertIsNotNone(receipt)
+        self.assertEqual(receipt['event_id'], submits[0]['event_id'])
+        self.assertEqual(receipt['handoff_id'], graph_handoff.handoff_id(backend, run_id))
+        self.assertTrue(controller.call_args_list)
+        self.assertTrue(all(c.args[1] in ('read-project', 'read-node') for c in controller.call_args_list))
+        self.assertEqual(control(root, 'read-node', 'build')['node']['status_history'], before)
+
+    def test_explicit_replay_without_handoff_claim_never_starts_submit(self):
+        self.fixture.setup({'op': 'm4', 'cmd': 'setup', 'point': '06', 'scenario': 'start'})
+        state = self.fixture.read()
+        body, headers = state['run_request'], {'Idempotency-Key': state['request_id']}
+        _, run = self.backend.handle('post_runs', {}, {}, body, headers)
+        root = self.fixture.projects[state['case']['project']]
+        write(root, '2.code/build.txt', 'Synthetic artifact\n')
+        write(root, '4.eval/loops/build.md', 'Synthetic work performed\n')
+        self.fixture.wait(lambda: any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+        with patch.object(graph_handoff, 'submit_finished', return_value=False):
+            self.testmode.inject(run['session_id'], {'steps': []})
+            self.fixture.wait(lambda: self.store.get_run(run['id'])['status'] == 'done'
+                              and not any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+        before = control(root, 'read-node', 'build')['node']['status_history']
+        self.assertFalse(any(e['event_type'] == 'node_submitted' for e in before))
+        with patch.object(graph_dispatch, '_controller', wraps=graph_dispatch._controller) as controller:
+            self.assertEqual(self.backend.handle('post_runs', {}, {}, body, headers)[0], 201)
+        controller.assert_not_called()
+        self.assertIsNone(self.backend.dispatch_ledger.graph_submission(run['id']))
+        self.assertEqual(control(root, 'read-node', 'build')['node']['status_history'], before)
 
     def test_start_hook_and_restored_fixture_use_the_same_request(self):
         before = self.scenario('start', 'after_start_commit')

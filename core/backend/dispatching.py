@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import threading
 import time
 import uuid
@@ -282,7 +283,7 @@ def _digest_matches(digest, value):
 
 
 def _tagged_start(backend, task, reason):
-    """Detect a persisted start after the local admission savepoint rolled back."""
+    """Return None when the controller cannot prove whether a start exists."""
     if not reason or not task.get('graph_ref'):
         return False
     try:
@@ -291,8 +292,8 @@ def _tagged_start(backend, task, reason):
         return (node['status'] == 'running' and bool(node['status_history'])
                 and node['status_history'][-1]['event_type'] == 'node_started'
                 and _digest_matches(node['status_history'][-1].get('reason_digest'), reason))
-    except (APIError, StoreError, OSError, ValueError, TypeError, KeyError):
-        return False
+    except (APIError, StoreError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+        return None
 
 
 def _reconcile_graph(backend, task, executor, model, reason, node, receipts):
@@ -366,6 +367,7 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
             raise APIError(409, 'CONFLICT')
         selected = choice.candidates[0]
     prepare_session = False
+    replacement_of = None
     if not fresh_session and selected == body['executor']:
         session = store.get_session(body['session_id'])
         current = store.get_bot(selected)
@@ -400,6 +402,7 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
             if not reusable_request:
                 raise APIError(409, 'CONFLICT')
             prepare_session = True
+            replacement_of = session['id']
         if (body['bot_version'] == current['version'] and choice and choice.effort
                 and spec['effort'] != specs[0]['effort']):
             resource = store.lease_status(session['id'])['resource_id']
@@ -417,6 +420,8 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
         prepared.append(sid)
         try:
             session = _new_session(backend, bot, spec, sid=sid)
+            if replacement_of is not None:
+                backend.dispatch_ledger.fence_unused_input_resource(replacement_of, session['id'])
         except APIError:
             if prepared_sid is None:
                 raise
@@ -693,6 +698,10 @@ def create(backend, params, query, body, headers):
         raise
     if pending:
         _activate(backend, pending[0])
+    elif result[0] == 201:
+        run = backend.store.get_run(result[1]['id'])
+        if run['status'] == 'done':
+            graph_handoff.recover_finished(backend, run['id'])
     return result
 
 
@@ -847,7 +856,8 @@ def create_for_role(backend, params, query, body, headers):
             _discard_prepared(backend, sid)
             if exc.code == 'FORBIDDEN':
                 raise
-            if isinstance(exc, graph_dispatch.ControllerTimeout) or _tagged_start(backend, task, reason):
+            tagged = _tagged_start(backend, task, reason)
+            if isinstance(exc, graph_dispatch.ControllerTimeout) or tagged is not False:
                 raise _StartedUnconfirmed(isinstance(exc, graph_dispatch.ControllerTimeout)) from None
             return _record_block(backend, task, body, exc)
         pending.append(value)
