@@ -22,8 +22,10 @@ class Peer:
     def __init__(self, home):
         if os.environ.get('LC_ALL') != 'C':
             raise RuntimeError('fixture requires LC_ALL=C')
-        self.home, self.seq, self.buf = home, 0, b''
+        self.home, self.buf = home, b''
         self.cfg = json.loads((home / 'cmd.json').read_text())
+        # The file survives a service restart. Only kicks for this peer may emit.
+        self.seq = self.cfg.get('emit_seq', 0)
         self.reading, self.flood = True, None
         (home / 'pid').write_text(str(os.getpid()))
         # argv are synthetic literals. Never evaluate shell metacharacters.

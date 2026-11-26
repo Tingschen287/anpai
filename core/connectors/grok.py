@@ -399,7 +399,7 @@ class GrokConnector(ProcessLifecycle):
         proc, pending = turn.process, bytearray()
         started = time.monotonic()
         failure = None
-        cleaned, cleanup_time = False, 0.0
+        drain_deadline = None
         next_sample, detached = started + 1.0, set()
         delivery_cancelled = False
 
@@ -415,13 +415,13 @@ class GrokConnector(ProcessLifecycle):
                     os.set_blocking(stream.fileno(), False)
                     selector.register(stream, selectors.EVENT_READ)
                 while selector.get_map() or self._poll(turn) is None:
-                    finished, cleaned, cleanup_time, next_sample = self._advance_lifecycle(
-                        turn, selector, cleaned, cleanup_time, next_sample, detached)
+                    finished, drain_deadline, next_sample = self._advance_lifecycle(
+                        turn, selector, drain_deadline, next_sample, detached)
                     if finished:
                         break
                     now = time.monotonic()
-                    if turn.cancel_at is not None and now - turn.cancel_at - cleanup_time > self.cancel_timeout:
-                        failure = "interrupt_timeout"
+                    failure = self._cancel_failure(turn, now, drain_deadline)
+                    if failure:
                         break
                     if now - started > self.turn_timeout:
                         failure = "receipt_timeout" if not turn.result_seen else "drain_timeout"
@@ -455,6 +455,6 @@ class GrokConnector(ProcessLifecycle):
         except Exception:
             failure = "invalid_stream"
         finally:
-            self._finish_lifecycle(turn, (proc.stdout, proc.stderr), failure, cleaned, detached,
-                                   pending, map_record,
+            self._finish_lifecycle(turn, (proc.stdout, proc.stderr), failure,
+                                   drain_deadline is not None, detached, pending, map_record,
                                    after_exit=lambda: self._discard_after_exit(turn, prompt))
