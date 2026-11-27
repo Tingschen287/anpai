@@ -355,7 +355,7 @@ class ExternalWork:
 
     def completed(self, event_id, bot_id, turn_id):
         if self.runtime.loop and not self.backend.closing.is_set():
-            asyncio.run_coroutine_threadsafe(self.finish(event_id, bot_id, turn_id), self.runtime.loop)
+            self.runtime._spawn(self.finish(event_id, bot_id, turn_id))
 
     async def finish(self, event_id, bot_id, turn_id, *, drain=True):
         store = self.backend.store

@@ -1,4 +1,6 @@
 """Exercise the real offline plugin through the service-owned host and ledger."""
+import asyncio
+import concurrent.futures
 import json
 import os
 import shutil
@@ -11,6 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from core.backend import Backend, ledger, seed
+from core.backend._m3_runtime import CLOSE_TIMEOUT
 from core.backend.registry import validate
 from core.backend.sessions import content_ref, load_text
 
@@ -200,6 +203,213 @@ class RuntimeTests(unittest.TestCase):
         self.backend.close()
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
+
+
+class CloseTests(unittest.TestCase):
+    """close() is bounded and never leaves a plugin process or raises at its caller."""
+    FIXTURE = Path(__file__).resolve().parents[1] / 'plugin_host' / 'fixtures' / 'fake_plugin.py'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.store = ledger(self.root)
+        self.addCleanup(self.store.close)
+        self.store.register_principal('local', 'human', 'mac_signed')
+        self.store.register_owner('local')
+        self.backend = Backend(self.store, self.root, m3_config={
+            'plugin_sources': {}, 'triage': None})
+        self.addCleanup(self.backend.close)
+
+    def tearDown(self):
+        self.backend.close()
+        self.assertEqual(self.live_fixture_pids(), [])
+
+    def install(self, mode, *, enabled=True):
+        plugins = self.root / 'plugins'
+        directory = plugins / 'fixture'
+        directory.mkdir(parents=True, exist_ok=True)
+        script = directory / 'fake_plugin.py'
+        script.write_bytes(self.FIXTURE.read_bytes())
+        (directory / 'manifest.json').write_text(json.dumps({
+            'id': 'fixture', 'name': 'Synthetic', 'version': '1',
+            'run': [sys.executable, str(script), mode], 'activation': ['startup'],
+            'events': [], 'panels': [], 'subscriptions': [], 'permissions': [], 'actions': [],
+        }))
+        self.backend.m3.config['plugin_dir'] = plugins
+        self.backend.start()
+        if enabled:
+            self.enable()
+        return self.backend.m3.host.connections['fixture']
+
+    def enable(self):
+        """Turn the fixture on through the API, as an owner would."""
+        revision = self.store.get_plugin_access('fixture')['revision']
+        status, result = self.backend.handle('patch_v1_plugins_id', {'id': 'fixture'}, {},
+            {'enabled': True, 'grants': []},
+            {'If-Match': f'"{revision}"', 'Idempotency-Key': f'fixture-on-{revision}'})
+        self.assertEqual(status, 200)
+        validate('Plugin', result)
+
+    def dead(self, pid):
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_close_stops_a_running_plugin_gracefully(self):
+        """The plugin's own I/O tasks live until the host has stopped it, so the
+        shutdown reply is read. The old close() cancelled them first, which turned
+        every shutdown into a 1s deadline miss followed by a kill."""
+        connection = self.install('normal')
+        self.wait_running(connection)
+        pid = connection.process.pid
+        began = time.monotonic()
+        self.backend.close()
+        self.assertLess(time.monotonic() - began, self.backend.m3.host.stop_timeout)
+        # 'stopped' with no reason means the shutdown reply was read; 'timed_out'
+        # is what the old close() produced on every call.
+        self.assertEqual((connection.state, connection.reason), ('stopped', None))
+        self.assertIsNotNone(connection.process.returncode)
+        self.dead(pid)
+
+    def test_close_leaves_plugin_io_tasks_alive_until_host_stops(self):
+        """The old close() cancelled the pipes before asking the plugin to shut down."""
+        connection = self.install('normal')
+        self.wait_running(connection)
+        runtime = self.backend.m3
+        pid = connection.process.pid
+        original = runtime.host.close
+        alive = {}
+
+        async def observing():
+            alive['pipes'] = all(not task.done() for task in connection.tasks)
+            await original()
+        runtime.host.close = observing
+        self.backend.close()
+        runtime.host.close = original
+        self.assertEqual(alive, {'pipes': True})
+        self.dead(pid)
+
+    def wait_running(self, connection):
+        deadline = time.monotonic() + 10
+        while connection.state != 'running' and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertEqual(connection.state, 'running')
+
+    def test_close_kills_slow_plugin_and_reaps_process(self):
+        """A plugin that outlives the shutdown deadline is killed and collected."""
+        connection = self.install('shutdown_slow')
+        self.wait_running(connection)
+        self.backend.m3.host.stop_timeout = .05
+        pid = connection.process.pid
+        began = time.monotonic()
+        self.backend.close()
+        self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
+        self.dead(pid)
+        self.assertEqual(connection.process.returncode, -9)
+        self.assertEqual(connection.state, 'timed_out')
+        self.assertTrue(connection.reaped)
+
+    def test_close_kills_when_graceful_shutdown_exceeds_its_bound(self):
+        """host.close() itself hanging is cut off at the budget, the process is killed
+        and collected, and close() still returns inside CLOSE_TIMEOUT."""
+        connection = self.install('normal')
+        self.wait_running(connection)
+        pid = connection.process.pid
+        runtime = self.backend.m3
+
+        async def stuck():
+            await asyncio.sleep(60)
+
+        with mock.patch.object(runtime.host, 'close', stuck):
+            began = time.monotonic()
+            with self.assertLogs('core.backend._m3_runtime', 'WARNING') as logs:
+                self.backend.close()
+        self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
+        self.assertTrue(any("killing: ['fixture']" in line for line in logs.output), logs.output)
+        self.dead(pid)
+
+    def test_close_kills_synchronously_when_the_loop_is_stuck(self):
+        """If the loop never runs stop(), close() still kills from the caller's thread
+        and returns instead of raising TimeoutError into its caller."""
+        connection = self.install('normal')
+        self.wait_running(connection)
+        pid = connection.process.pid
+        runtime = self.backend.m3
+        never = concurrent.futures.Future()
+
+        with mock.patch.object(runtime, '_spawn'), \
+                mock.patch.object(asyncio, 'run_coroutine_threadsafe',
+                                  lambda coro, loop: (coro.close(), never)[1]):
+            began = time.monotonic()
+            with self.assertLogs('core.backend._m3_runtime', 'WARNING') as logs:
+                self.backend.close()
+        self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT * 2)
+        self.assertTrue(any('did not finish (TimeoutError)' in line for line in logs.output), logs.output)
+        self.assertTrue(any('fixture' in line for line in logs.output), logs.output)
+        self.dead(pid)
+        self.assertIsNone(runtime.loop)
+
+    def test_close_is_idempotent(self):
+        self.backend.close()
+        self.backend.close()
+
+    def test_close_signals_poll_loop_instead_of_cancelling(self):
+        """A poll leaves at its safe point; cancelling it could interrupt a fork."""
+        self.install('normal', enabled=False)
+        runtime = self.backend.m3
+        runtime._ensure_loop()
+        seen = {}
+
+        async def round_in_progress():
+            seen['task'] = asyncio.current_task()
+            await runtime._idle(60)
+
+        def start_round():
+            runtime._graph_task = asyncio.ensure_future(round_in_progress())
+
+        runtime.loop.call_soon_threadsafe(start_round)
+        deadline = time.monotonic() + 5
+        while 'task' not in seen and time.monotonic() < deadline:
+            time.sleep(.01)
+        self.assertIn('task', seen)
+        poll = seen['task']
+        began = time.monotonic()
+        self.backend.close()
+        self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
+        self.assertTrue(poll.done())
+        self.assertFalse(poll.cancelled())
+        self.assertIsNone(runtime.loop)
+
+    def test_restart_then_close_inside_the_launch_window_leaves_nothing_behind(self):
+        """The exact shape of the field failures: a backend is restarted with a plugin
+        enabled and closed while the plugin is still 'initializing'."""
+        self.install('normal')
+        self.restart()
+        connection = self.backend.m3.host.connections['fixture']
+        deadline = time.monotonic() + 10
+        while connection.state != 'initializing' and time.monotonic() < deadline:
+            time.sleep(.0005)
+        began = time.monotonic()
+        self.backend.close()                         # Inside the launch window.
+        self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
+        self.assertIsNone(self.backend.m3.loop)
+        self.assertEqual(self.live_fixture_pids(), [])
+
+    def restart(self):
+        """Close and reopen the backend on the same ledger, as a service restart would."""
+        self.backend.close()
+        self.store.close()
+        self.store = ledger(self.root)
+        self.addCleanup(self.store.close)
+        self.backend = Backend(self.store, self.root, m3_config={'plugin_sources': {}, 'triage': None})
+        self.backend.m3.config['plugin_dir'] = self.root / 'plugins'
+        self.addCleanup(self.backend.close)
+        self.backend.start()
+
+    def live_fixture_pids(self):
+        out = subprocess.run(['ps', '-axo', 'pid,command'], capture_output=True, text=True).stdout
+        return [line.split()[0] for line in out.splitlines()
+                if 'fake_plugin.py' in line and str(self.root) in line]
 
 
 if __name__ == '__main__':
