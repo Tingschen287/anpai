@@ -22,6 +22,13 @@ def set_graph(grants):
     info = case.http('GET', '/v1/plugins/graph')
     case.http('PATCH', '/v1/plugins/graph', {'enabled': True, 'grants': grants}, 200,
               {'If-Match': '"%d"' % info['revision']})
+def host_query(call):
+    # The host reads the process table with `ps` (`ps -p <pid> -o pgid=
+    # -o lstart= -o stat=` for identity, `ps -axo pid=,ppid=,pgid=,uid=,stat=`
+    # for stop evidence). Those background queries are not process launches by
+    # a plugin action, so they must not be counted when duplicates are ruled out.
+    argv = [str(item) for item in call.get('argv') or []]
+    return bool(argv) and Path(argv[0]).name == 'ps'
 try:
     cfg = support.driver.configure(root, 'm4')
     case = support.Case()
@@ -89,8 +96,11 @@ try:
                 calls = wake('observe')['calls']
                 kinds = ('plugin.request', 'socket.connect', 'socket.sendto', 'socket.sendmsg',
                          'socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyaddr',
-                         'socket.getnameinfo', 'subprocess.Popen', 'os.system', 'os.posix_spawn')
-                print(json.dumps({k: sum(x['kind'] == k for x in calls) for k in kinds}), flush=True)
+                         'socket.getnameinfo', 'os.system', 'os.posix_spawn')
+                counts = {k: sum(x['kind'] == k for x in calls) for k in kinds}
+                counts['subprocess.Popen'] = sum(x['kind'] == 'subprocess.Popen'
+                                                 and not host_query(x) for x in calls)
+                print(json.dumps(counts), flush=True)
             elif command == 'revoke':
                 set_graph(['events.emit'])
                 print(json.dumps({'ok': True}), flush=True)
