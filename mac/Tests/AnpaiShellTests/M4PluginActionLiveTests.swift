@@ -22,7 +22,51 @@ def set_graph(grants):
     info = case.http('GET', '/v1/plugins/graph')
     case.http('PATCH', '/v1/plugins/graph', {'enabled': True, 'grants': grants}, 200,
               {'If-Match': '"%d"' % info['revision']})
+def host_query(call):
+    argv = [str(item) for item in call.get('argv') or []]
+    return bool(argv) and Path(argv[0]).name == 'ps' and (
+        (argv[1:2] == ['-p'] and
+         argv[3:] == ['-o', 'pgid=', '-o', 'lstart=', '-o', 'stat=']) or
+        argv[1:] == ['-axo', 'pid=,ppid=,pgid=,uid=,stat='])
+def action_process(call):
+    if call.get('kind') != 'subprocess.Popen': return None
+    argv = call.get('argv') or []
+    if argv[:3] != [sys.executable, '-I', '-B']: return None
+    controller = str(repo / 'project-control/projectctl.py')
+    if controller in argv:
+        index = argv.index(controller)
+        if argv[index + 1:index + 2] == ['--project'] and \
+                argv[index + 3:index + 6] == ['--format', 'json', 'start']:
+            return 'graph.start'
+    if argv[3:5] == [str(repo / 'core/testing/fake_claude.py'), '--state']:
+        return 'connector.launch'
+    return None
+def action_process_counts(calls):
+    processes = [call for call in calls
+                 if call.get('kind') == 'subprocess.Popen' and not host_query(call)]
+    kinds = [action_process(call) for call in processes]
+    counts = {name: kinds.count(name) for name in ('graph.start', 'connector.launch')}
+    counts['subprocess.Popen'] = len(processes)
+    return counts
+def check_action_process_counts():
+    controller = str(repo / 'project-control/projectctl.py')
+    fake = str(repo / 'core/testing/fake_claude.py')
+    python = [sys.executable, '-I', '-B']
+    popen = lambda argv: {'kind': 'subprocess.Popen', 'argv': argv}
+    calls = [popen(['ps', '-p', '123', '-o', 'pgid=', '-o', 'lstart=', '-o', 'stat=']),
+             popen(['ps', '-axo', 'pid=,ppid=,pgid=,uid=,stat=']),
+             popen(['ps', '-p', '123', '-o', 'stat=']),
+             popen(['/bin/echo', 'background']),
+             popen(python + [controller, '--project', 'fixture', '--format', 'json', 'read-node']),
+             popen(python + [controller, '--project', 'fixture', '--format', 'json', 'start', 'build']),
+             popen(python + [fake, '--state', 'fixture'])]
+    expected = {'graph.start': 1, 'connector.launch': 1, 'subprocess.Popen': 5}
+    repeated = {'graph.start': 2, 'connector.launch': 2, 'subprocess.Popen': 7}
+    if [host_query(call) for call in calls] != [True, True, False, False, False, False, False] or \
+            action_process_counts(calls) != expected or action_process_counts(calls + calls[-2:]) != repeated:
+        raise RuntimeError('action process counter did not self-test')
 try:
+    check_action_process_counts()
     cfg = support.driver.configure(root, 'm4')
     case = support.Case()
     case.root, case.timeout, case.cfg, case.base = root, 60, cfg, cfg['base_url']
@@ -89,8 +133,10 @@ try:
                 calls = wake('observe')['calls']
                 kinds = ('plugin.request', 'socket.connect', 'socket.sendto', 'socket.sendmsg',
                          'socket.getaddrinfo', 'socket.gethostbyname', 'socket.gethostbyaddr',
-                         'socket.getnameinfo', 'subprocess.Popen', 'os.system', 'os.posix_spawn')
-                print(json.dumps({k: sum(x['kind'] == k for x in calls) for k in kinds}), flush=True)
+                         'socket.getnameinfo', 'os.system', 'os.posix_spawn')
+                counts = {k: sum(x['kind'] == k for x in calls) for k in kinds}
+                counts.update(action_process_counts(calls))
+                print(json.dumps(counts), flush=True)
             elif command == 'revoke':
                 set_graph(['events.emit'])
                 print(json.dumps({'ok': True}), flush=True)
@@ -294,7 +340,9 @@ func assertRealPluginActionHost() async throws {
             #expect(repeated["starts"] as? Int == 1 && repeated["runs"] as? Int == 1
                     && repeated["launches"] as? Int == 1)
             let afterRerun = try fixture.command("effects")
-            #expect((afterRerun["plugin.request"] as? Int ?? -1) - (effectsBefore["plugin.request"] as? Int ?? -1) == 1)
+            for kind in ["plugin.request", "graph.start", "connector.launch"] {
+                #expect((afterRerun[kind] as? Int ?? -1) - (effectsBefore[kind] as? Int ?? -1) == 1)
+            }
 
             // The old button must reflect current authorization and stale Graph state.
             try fixture.command("revoke")
