@@ -1,9 +1,12 @@
 """Service-owned event loop and conservative M3 component wiring."""
 import asyncio
+import concurrent.futures
 import hashlib
 import json
 import logging
+import os
 import shutil
+import signal
 import sys
 import threading
 import time
@@ -26,9 +29,22 @@ from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
 
+# close() bounds. LAUNCH_GRACE is how long a plugin that is mid-fork gets to land
+# so its connection owns the process; KILL_GRACE is how long a killed process gets
+# to be collected. Everything stop() does shares CLOSE_TIMEOUT - KILL_GRACE, so the
+# fallback kill still fits before close() returns: close() is bounded at CLOSE_TIMEOUT.
+LAUNCH_GRACE = 2.0
+KILL_GRACE = 1.0
+CLOSE_TIMEOUT = 5.0
+
 _PLUGIN_RELEASE_FILES = frozenset({
     'manifest.json', 'mapping.py', 'plugin.py', 'upstream.py', 'synthetic.ndjson',
 })
+
+
+class CloseIncomplete(Exception):
+    """Internal: stop() ran out of budget after killing; the caller collects."""
+
 _LEGACY_GRAPH = {
     'manifest.json': '2f208f666d2e03535818f6d3a78cce375b07b6208c898b0a899379500fbe6f20',
     'plugin.py': 'a9d9f898042ef18f65678ec1a45a83c14125a4c7290a7c38e95f2b7be81484f6',
@@ -148,6 +164,7 @@ class M3Runtime:
         self.plans = ScheduleLedger(backend.store)
         self.graph_builtin = None
         self._graph_task = None
+        self._halt = asyncio.Event()   # Asks the poll loops to leave between rounds.
         self._graph_lock = asyncio.Lock()
         self.schedule_builtin = None
         self.schedule_override = None
@@ -158,6 +175,11 @@ class M3Runtime:
         self._schedule_receipts = []
         self.loop = self.thread = None
         self._loop_lock = threading.Lock()
+        # Background coroutines this runtime submitted to its loop. close() cancels
+        # only these. It never cancels asyncio.all_tasks(): that would also hit
+        # asyncio's own subprocess pipe tasks, whose teardown cannot be interrupted.
+        self._work = set()
+        self._launching = set()
         self.started = False
 
     def audit_limit_denial(self, who=None):
@@ -254,7 +276,7 @@ class M3Runtime:
         if any('startup' in c.manifest['activation'] and self.authorize(pid).enabled
                for pid, c in self.host.connections.items()):
             self._ensure_loop()
-            asyncio.run_coroutine_threadsafe(self.host.activate('startup'), self.loop)
+            self._spawn(self.host.activate('startup'), launch=True)
         if self.graph_builtin is not None and self.authorize('graph').enabled:
             self.loop.call_soon_threadsafe(self._start_graph_poll)
         if self.is_schedule_builtin() and self.authorize('schedule').enabled:
@@ -270,10 +292,31 @@ class M3Runtime:
 
     def _ensure_loop(self):
         with self._loop_lock:
-            if self.loop is None:
+            if self.loop is None and not self.backend.closing.is_set():
                 self.loop = asyncio.new_event_loop()
                 self.thread = threading.Thread(target=self.loop.run_forever, name='anpai-m3', daemon=True)
                 self.thread.start()
+
+    def _spawn(self, coro, *, launch=False):
+        """Submit a background coroutine. `launch` marks one that may be forking a
+        plugin: close() waits for it instead of cancelling it."""
+        bucket = self._launching if launch else self._work
+        loop = self.loop
+        if loop is None:  # Closing, or never started: nothing may be submitted.
+            coro.close()
+            return concurrent.futures.Future()
+
+        async def run():
+            task = asyncio.ensure_future(coro)
+            bucket.add(task)
+            try:
+                await task
+            finally:
+                bucket.discard(task)
+
+        future = asyncio.run_coroutine_threadsafe(run(), loop)
+        future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        return future
 
     async def emit(self, plugin_id, params, authorization):
         if (not authorization.enabled or params.get('source') not in authorization.sources
@@ -300,6 +343,22 @@ class M3Runtime:
         if self._schedule_task is None:
             self._schedule_task = asyncio.create_task(self._schedule_poll())
 
+    async def _idle(self, seconds):
+        """Sleep one poll interval. Returns True when close() asked the loop to stop.
+
+        The poll loops launch plugins, and a task cancelled while it is forking one
+        deadlocks asyncio's own subprocess teardown (see close()). So they are never
+        cancelled: they finish the round they are in and leave at this safe point."""
+        sleep = asyncio.ensure_future(asyncio.sleep(seconds))
+        halt = asyncio.ensure_future(self._halt.wait())
+        try:
+            await asyncio.wait((sleep, halt), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for pending in (sleep, halt):
+                pending.cancel()
+            await asyncio.gather(sleep, halt, return_exceptions=True)
+        return self._halt.is_set()
+
     async def _schedule_poll(self):
         while True:
             through = datetime.now(UTC)
@@ -314,7 +373,8 @@ class M3Runtime:
             retry = self.plans.next_retry(basis)
             if retry is not None:
                 wake = min(wake, retry)
-            await asyncio.sleep(max(0, (wake - datetime.now(UTC)).total_seconds()))
+            if await self._idle(max(0, (wake - datetime.now(UTC)).total_seconds())):
+                return
 
     async def scan_schedules(self, through, *, manual=False):
         async with self._schedule_lock:
@@ -473,7 +533,8 @@ class M3Runtime:
             except (OSError, PluginError, StoreError):
                 if connection.state == 'running':
                     connection.reason = 'Graph 投影来源不可用'
-            await asyncio.sleep(1)
+            if await self._idle(1):
+                return
 
     def _refresh_graph_bindings(self):
         # This private handoff exposes only the references owned by the built-in
@@ -557,8 +618,7 @@ class M3Runtime:
     def schedule(self, event_id):
         if self.started and not self.backend.closing.is_set():
             self._ensure_loop()
-            future = asyncio.run_coroutine_threadsafe(self.process(event_id), self.loop)
-            future.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
+            self._spawn(self.process(event_id))
 
     async def process(self, event_id):
         store = self.backend.store
@@ -606,7 +666,7 @@ class M3Runtime:
     def turn_finished(self, bot_id):
         if self.started and not self.backend.closing.is_set():
             self._ensure_loop()
-            asyncio.run_coroutine_threadsafe(self.intake.turn_finished(bot_id), self.loop)
+            self._spawn(self.intake.turn_finished(bot_id))
 
     def set_probe(self, probe):
         self.intake.probe = probe
@@ -644,23 +704,117 @@ class M3Runtime:
             operation = sync_graph
         else:
             operation = sync_schedule if plugin_id == 'schedule' else sync
-        asyncio.run_coroutine_threadsafe(operation(), self.loop).result(timeout=35)
+        self._spawn(operation(), launch=True).result(timeout=35)
 
     def close(self):
+        """Stop the runtime within CLOSE_TIMEOUT and never leave a plugin process behind.
+
+        Cancellation is a request, not a guarantee. A task that is forking a plugin
+        cannot be interrupted: asyncio's subprocess teardown waits on pipe tasks that
+        only finish if they are allowed to run, so cancelling it deadlocks. Anything
+        that may be forking is therefore never cancelled: the poll loops leave at a
+        safe point between rounds (see _idle), and a launch already under way is
+        given LAUNCH_GRACE to land. close() then stops every plugin through the host
+        (which kills and reaps what does not answer). If even that does not finish,
+        the remaining process groups are killed synchronously and reported, and
+        close() returns instead of raising, so the caller is never left with an
+        unknown process state.
+        """
         if self.loop is None:
             return
+        loop, thread = self.loop, self.thread
+        self.loop = None  # No new work may be submitted from here on.
+
+        def live():
+            return [c for c in self.host.connections.values()
+                    if c.process is not None and c.process.returncode is None]
+
+        def reap(c):
+            """Collect a killed process. Only for the caller's thread: the loop's child
+            watcher fills returncode, so waiting inside the loop would wait on itself.
+            We waitpid only if the watcher has not, so we never race it for the status."""
+            deadline = time.monotonic() + KILL_GRACE
+            while time.monotonic() < deadline and c.process.returncode is None:
+                time.sleep(.01)
+            if c.process.returncode is None:
+                try:
+                    os.waitpid(c.process.pid, os.WNOHANG)
+                except ChildProcessError:
+                    pass  # The watcher got there first.
+
+        def kill_all(*, collect=False):
+            """SIGKILL what is left, and collect it too when asked. Synchronous syscalls
+            only, so it works even when the loop is stuck. Never raises: it is the last
+            line of defence. Collecting waits for the loop's child watcher, so only the
+            caller's thread may do it; on the loop that would wait on itself."""
+            left = [c for c in live()]
+            for c in left:
+                try:
+                    os.killpg(c.process.pid, signal.SIGKILL)
+                except OSError:
+                    pass  # Already gone, or not ours to signal; reported either way.
+            for c in left:
+                if collect:
+                    try:
+                        reap(c)
+                    except OSError:
+                        pass
+            return [c.manifest['id'] for c in left]
+
         async def stop():
-            current = asyncio.current_task()
-            pending = [task for task in asyncio.all_tasks() if task is not current]
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            await self.host.close()
+            began = time.monotonic()
+
+            def left():
+                return max(0.0, CLOSE_TIMEOUT - KILL_GRACE - (time.monotonic() - began))
+
+            # The poll loops are asked to leave, never cancelled: one may be forking.
+            self._halt.set()
+            for task in self._work:
+                task.cancel()   # Plain work: nothing here forks, so a cancel is safe.
+            # Waits that may be given up: a poll loop finishing its round, or a launch
+            # landing so its connection owns the process. Neither can leave a process
+            # behind on its own, so running out of time here only costs the warning.
+            polls = [t for t in (self._graph_task, self._schedule_task) if t is not None]
+            try:
+                if polls or self._work:
+                    async with asyncio.timeout(LAUNCH_GRACE):
+                        await asyncio.wait([*polls, *self._work])
+                if self._launching:   # No new one can arrive: the loop is already closed to work.
+                    async with asyncio.timeout(LAUNCH_GRACE):
+                        await asyncio.wait(list(self._launching))
+            except TimeoutError:
+                pass
+            unsettled = sorted(c.manifest['id'] for c in self.host.connections.values()
+                               if c.state in ('initializing', 'running'))
+            if self._launching or any(not t.done() for t in polls):
+                _LOG.warning('Plugin launch did not settle before close: %s', unsettled)
+            # Stopping the plugins is the one step that must happen, so it gets the rest
+            # of the budget rather than being skipped when the waits above ran out.
+            try:
+                async with asyncio.timeout(left()):
+                    await self.host.close()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                # Out of budget, or a plugin's teardown failed. Say why here, with the
+                # traceback, then kill; the caller's thread collects what is left, since
+                # only it can wait on the loop.
+                _LOG.warning('Plugin shutdown did not finish (%s); killing: %s',
+                             type(error).__name__, kill_all(), exc_info=not isinstance(error, TimeoutError))
+                raise CloseIncomplete from error
         try:
-            asyncio.run_coroutine_threadsafe(stop(), self.loop).result(timeout=5)
+            asyncio.run_coroutine_threadsafe(stop(), loop).result(timeout=CLOSE_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            # Last resort: the loop did not finish stop(). Kill and collect from here,
+            # and record what was left, rather than raise and leave the caller an
+            # unknown process state.
+            _LOG.warning('Plugin runtime close did not finish (%s); killed: %s',
+                         type(error).__name__, kill_all(collect=True))
         finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
-            self.thread.join(timeout=5)
-            if not self.thread.is_alive():
-                self.loop.close()
-            self.loop = None
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=CLOSE_TIMEOUT)
+            if not thread.is_alive():
+                loop.close()
+            self.thread = None
