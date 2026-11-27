@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 mode = sys.argv[1]
 waiting_action = None
@@ -75,6 +76,8 @@ for line in sys.stdin:
         if mode in bad:
             os.write(1, bad[mode])
     elif method == 'shutdown':
+        if mode == 'shutdown_slow':
+            time.sleep(.2)
         if mode == 'postshutdown':
             send(event())
             signal.pause()

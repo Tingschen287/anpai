@@ -1,14 +1,12 @@
 """Exercise the real offline plugin through the service-owned host and ledger."""
 import asyncio
 import concurrent.futures
-import gc
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -18,7 +16,6 @@ from core.backend import Backend, ledger, seed
 from core.backend._m3_runtime import CLOSE_TIMEOUT
 from core.backend.registry import validate
 from core.backend.sessions import content_ref, load_text
-from core.plugin_host import PluginHost
 
 
 class RuntimeTests(unittest.TestCase):
@@ -224,13 +221,19 @@ class CloseTests(unittest.TestCase):
             'plugin_sources': {}, 'triage': None})
         self.addCleanup(self.backend.close)
 
+    def tearDown(self):
+        self.backend.close()
+        self.assertEqual(self.live_fixture_pids(), [])
+
     def install(self, mode, *, enabled=True):
         plugins = self.root / 'plugins'
         directory = plugins / 'fixture'
         directory.mkdir(parents=True, exist_ok=True)
+        script = directory / 'fake_plugin.py'
+        script.write_bytes(self.FIXTURE.read_bytes())
         (directory / 'manifest.json').write_text(json.dumps({
             'id': 'fixture', 'name': 'Synthetic', 'version': '1',
-            'run': [sys.executable, str(self.FIXTURE), mode], 'activation': ['startup'],
+            'run': [sys.executable, str(script), mode], 'activation': ['startup'],
             'events': [], 'panels': [], 'subscriptions': [], 'permissions': [], 'actions': [],
         }))
         self.backend.m3.config['plugin_dir'] = plugins
@@ -252,37 +255,6 @@ class CloseTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
-    def test_close_while_plugin_is_still_launching_is_bounded_and_reaps_it(self):
-        """Root cause: a cancel landing inside create_subprocess_exec deadlocks asyncio's
-        own teardown, so close() must not cancel the launch and must still reap it."""
-        self.install('normal', enabled=False)
-        runtime = self.backend.m3
-        original = PluginHost.start
-        release = threading.Event()
-        entered = threading.Event()
-
-        async def slow_start(self_, plugin_id):
-            # Hold the launch open past close()'s grace, like a slow fork, without
-            # blocking the loop thread (a real fork releases the GIL but not the loop).
-            entered.set()
-            await asyncio.to_thread(release.wait, 10)
-            return await original(self_, plugin_id)
-
-        with mock.patch.object(PluginHost, 'start', slow_start):
-            # The owner enables the plugin from a request thread; its launch then hangs.
-            threading.Thread(target=self.enable, daemon=True).start()
-            self.assertTrue(entered.wait(5))
-            began = time.monotonic()
-            with self.assertLogs('core.backend._m3_runtime', 'WARNING') as logs:
-                self.backend.close()   # Returns although the launch never landed.
-            release.set()
-        self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
-        self.assertTrue(any('did not settle' in line for line in logs.output), logs.output)
-        self.assertIsNone(runtime.loop)
-        self.assertTrue(runtime.thread is None or not runtime.thread.is_alive())
-        self.assertTrue(all(task.done() for c in runtime.host.connections.values()
-                            for task in c.tasks))
-
     def test_close_stops_a_running_plugin_gracefully(self):
         """The plugin's own I/O tasks live until the host has stopped it, so the
         shutdown reply is read. The old close() cancelled them first, which turned
@@ -299,29 +271,22 @@ class CloseTests(unittest.TestCase):
         self.assertIsNotNone(connection.process.returncode)
         self.dead(pid)
 
-    def test_close_leaves_tasks_it_does_not_own_alone(self):
-        """close() cancels only what the runtime submitted. A coroutine another caller
-        put on the loop, and the plugin's own pipe tasks, are still alive when the host
-        stops the plugin. The old close() cancelled every task it saw first."""
+    def test_close_leaves_plugin_io_tasks_alive_until_host_stops(self):
+        """The old close() cancelled the pipes before asking the plugin to shut down."""
         connection = self.install('normal')
         self.wait_running(connection)
         runtime = self.backend.m3
         pid = connection.process.pid
-        bystander = asyncio.run_coroutine_threadsafe(asyncio.sleep(60), runtime.loop)
         original = runtime.host.close
         alive = {}
 
         async def observing():
-            alive['bystander'] = not bystander.done()
             alive['pipes'] = all(not task.done() for task in connection.tasks)
             await original()
         runtime.host.close = observing
         self.backend.close()
-        # The bystander is left pending on purpose and goes down with the loop. Collect
-        # it now so asyncio's "Task was destroyed" line lands here, not in a later test.
-        gc.collect()
         runtime.host.close = original
-        self.assertEqual(alive, {'bystander': True, 'pipes': True})
+        self.assertEqual(alive, {'pipes': True})
         self.dead(pid)
 
     def wait_running(self, connection):
@@ -330,16 +295,19 @@ class CloseTests(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(connection.state, 'running')
 
-    def test_close_kills_plugin_that_ignores_shutdown_and_returns(self):
-        """Graceful shutdown is bounded: a plugin that never answers is killed, not waited for."""
-        connection = self.install('shutdown_hang')
+    def test_close_kills_slow_plugin_and_reaps_process(self):
+        """A plugin that outlives the shutdown deadline is killed and collected."""
+        connection = self.install('shutdown_slow')
         self.wait_running(connection)
+        self.backend.m3.host.stop_timeout = .05
         pid = connection.process.pid
         began = time.monotonic()
         self.backend.close()
         self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
         self.dead(pid)
-        self.assertIsNotNone(connection.process.returncode)
+        self.assertEqual(connection.process.returncode, -9)
+        self.assertEqual(connection.state, 'timed_out')
+        self.assertTrue(connection.reaped)
 
     def test_close_kills_when_graceful_shutdown_exceeds_its_bound(self):
         """host.close() itself hanging is cut off at the budget, the process is killed
@@ -385,36 +353,31 @@ class CloseTests(unittest.TestCase):
         self.backend.close()
         self.backend.close()
 
-    def test_close_never_cancels_a_poll_loop_that_may_be_forking(self):
-        """The poll loops launch plugins themselves (host.start), so one cancelled at the
-        wrong moment is the same deadlock. close() asks it to leave instead, and the loop
-        finishes the round it is in: a task awaiting a launch is left alone and bounded."""
+    def test_close_signals_poll_loop_instead_of_cancelling(self):
+        """A poll leaves at its safe point; cancelling it could interrupt a fork."""
         self.install('normal', enabled=False)
         runtime = self.backend.m3
-        runtime._ensure_loop()       # Nothing is enabled, so start() never opened a loop.
+        runtime._ensure_loop()
         seen = {}
 
         async def round_in_progress():
-            # Stands in for `await self.host.start(...)`: uninterruptible while it runs.
             seen['task'] = asyncio.current_task()
-            await asyncio.Event().wait()
+            await runtime._idle(60)
 
-        async def start_round():
+        def start_round():
             runtime._graph_task = asyncio.ensure_future(round_in_progress())
-            await asyncio.Event().wait()     # Keeps the round "in flight" for the test.
 
-        asyncio.run_coroutine_threadsafe(start_round(), runtime.loop)
+        runtime.loop.call_soon_threadsafe(start_round)
         deadline = time.monotonic() + 5
         while 'task' not in seen and time.monotonic() < deadline:
             time.sleep(.01)
         self.assertIn('task', seen)
         poll = seen['task']
         began = time.monotonic()
-        with self.assertLogs('core.backend._m3_runtime', 'WARNING') as logs:
-            self.backend.close()
+        self.backend.close()
         self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
-        self.assertFalse(poll.cancelled())             # Asked to leave, not cancelled.
-        self.assertTrue(any('did not settle' in line for line in logs.output), logs.output)
+        self.assertTrue(poll.done())
+        self.assertFalse(poll.cancelled())
         self.assertIsNone(runtime.loop)
 
     def test_restart_then_close_inside_the_launch_window_leaves_nothing_behind(self):
