@@ -104,6 +104,7 @@ def verifier():
     return lambda connection: None
 
 
+signal.signal(signal.SIGINT, signal.default_int_handler)
 signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 # The data-directory lock is taken first, so a second instance never touches the ledger.
 service = LocalService(args.data_dir or Path.home() / '.anpai', port=args.port).start()

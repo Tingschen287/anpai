@@ -7,8 +7,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +18,7 @@ from core.backend import Backend, ledger, seed
 from core.backend._m3_runtime import CLOSE_TIMEOUT
 from core.backend.registry import validate
 from core.backend.sessions import content_ref, load_text
+from core.store import schedule_rules
 
 
 class RuntimeTests(unittest.TestCase):
@@ -255,6 +258,35 @@ class CloseTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
 
+    def test_spawn_without_a_loop_returns_a_cancelled_future(self):
+        future = self.backend.m3._spawn(asyncio.sleep(0))
+        self.assertTrue(future.cancelled())
+
+    def test_close_releases_sync_thread_waiting_for_initialize(self):
+        connection = self.install('init_hang', enabled=False)
+        finished = threading.Event()
+        errors = []
+
+        def enable():
+            try:
+                self.enable()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=enable, name='test-plugin-enable', daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while not connection.pending and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertTrue(connection.pending)
+        pid = connection.process.pid
+        self.backend.close()
+        self.assertTrue(finished.wait(CLOSE_TIMEOUT), 'sync_plugin remained blocked after close')
+        self.assertEqual(errors, [])
+        self.dead(pid)
+
     def test_close_stops_a_running_plugin_gracefully(self):
         """The plugin's own I/O tasks live until the host has stopped it, so the
         shutdown reply is read. The old close() cancelled them first, which turned
@@ -394,6 +426,52 @@ class CloseTests(unittest.TestCase):
         self.assertLess(time.monotonic() - began, CLOSE_TIMEOUT)
         self.assertIsNone(self.backend.m3.loop)
         self.assertEqual(self.live_fixture_pids(), [])
+
+    def test_close_does_not_spend_other_due_slots(self):
+        """A scan stuck in initialize must not claim the round's other due slots once halt is set."""
+        self.backend.start()
+        runtime = self.backend.m3
+        fake = Path(__file__).resolve().parents[1] / 'plugin_host' / 'fixtures' / 'fake_plugin.py'
+        runtime.schedule_builtin.manifest['run'] = [sys.executable, str(fake), 'init_hang']
+        past = schedule_rules.utc_stamp(datetime.now(UTC) - timedelta(minutes=10))
+        body = {'kind': 'daily', 'schedule': '* * * * *', 'timezone': 'UTC'}
+        for name in ('a', 'b', 'c'):
+            runtime.plans.create(body | {'id': name}, past)
+        access = self.store.get_plugin_access('schedule')
+        self.store.update_plugin_access('schedule', expected_revision=access['revision'], enabled=True,
+                                        grants=list(access['declared_permissions']))
+        runtime._ensure_loop()
+        runtime.loop.call_soon_threadsafe(runtime._start_schedule_poll)
+        connection = runtime.schedule_builtin
+        deadline = time.monotonic() + 5
+        while not connection.pending and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertEqual(connection.state, 'initializing')
+
+        def slot_rows():
+            return [tuple(row) for row in self.store._conn.execute(
+                'SELECT plan_id,number,result FROM schedule_attempts ORDER BY seq')]
+
+        def plan_rows():
+            return [tuple(row) for row in self.store._conn.execute(
+                'SELECT id,revision,last_confirmed_nominal_utc FROM schedule_plans ORDER BY id')]
+
+        before = slot_rows()
+        held = {row[0] for row in before}
+        others = [name for name in ('a', 'b', 'c') if name not in held]
+        self.assertEqual(len(held), 1)
+        self.assertEqual(len(others), 2)
+        plans = plan_rows()
+        failures = {name: sum(row[2] in ('failed', 'ack_lost', 'exhausted') for row in before if row[0] == name)
+                    for name in others}
+        pid = connection.process.pid
+        self.backend.close()
+        after = slot_rows()
+        self.assertEqual([row for row in after if row[0] in others], [])
+        self.assertEqual({name: sum(row[2] in ('failed', 'ack_lost', 'exhausted') for row in after if row[0] == name)
+                          for name in others}, failures)
+        self.assertEqual(plan_rows(), plans)
+        self.dead(pid)
 
     def restart(self):
         """Close and reopen the backend on the same ledger, as a service restart would."""

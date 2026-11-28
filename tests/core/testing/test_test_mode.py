@@ -4,6 +4,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -697,6 +698,20 @@ class ExitAtBoundaryTests(Base):
         items = self.req('GET', f'/v1/tasks/{task["id"]}/reviews')['items']
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]['verdict'], 'pass')
+
+
+class SignalTests(unittest.TestCase):
+    def test_sigint_is_not_inherited_as_ignored(self):
+        tmp = scratch()
+        self.addCleanup(tmp.cleanup)
+        previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
+        try:
+            service = Service(tmp.name, {})
+        finally:
+            signal.signal(signal.SIGINT, previous)
+        self.addCleanup(service.stop)
+        service.proc.send_signal(signal.SIGINT)
+        self.assertEqual(service.proc.wait(timeout=15), 0)
 
 
 if __name__ == '__main__':

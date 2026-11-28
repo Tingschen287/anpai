@@ -304,7 +304,9 @@ class M3Runtime:
         loop = self.loop
         if loop is None:  # Closing, or never started: nothing may be submitted.
             coro.close()
-            return concurrent.futures.Future()
+            future = concurrent.futures.Future()
+            future.cancel()
+            return future
 
         async def run():
             task = asyncio.ensure_future(coro)
@@ -408,6 +410,10 @@ class M3Runtime:
             return complete
 
     async def _attempt_schedule(self, item, nominal, clock, *, retry):
+        # Close already asked this round to stop. Claiming now would spend a delivery
+        # chance on a slot that was never sent.
+        if self._halt.is_set():
+            return False
         slot = schedule_rules.utc_stamp(nominal)
         seq = self.plans.claim_attempt(item['id'], slot, clock(), retry=retry)
         if seq is None:
@@ -772,8 +778,8 @@ class M3Runtime:
             for task in self._work:
                 task.cancel()   # Plain work: nothing here forks, so a cancel is safe.
             # Waits that may be given up: a poll loop finishing its round, or a launch
-            # landing so its connection owns the process. Neither can leave a process
-            # behind on its own, so running out of time here only costs the warning.
+            # landing so its connection owns the process. host.close() below rejects new
+            # starts, fails initializing RPCs, and reaps every registered connection.
             polls = [t for t in (self._graph_task, self._schedule_task) if t is not None]
             try:
                 if polls or self._work:

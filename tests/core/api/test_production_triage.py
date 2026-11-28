@@ -96,7 +96,9 @@ class ProductionTriageTests(unittest.TestCase):
                     '--workspace', str(directory)]
             if explicit:
                 argv += ['--claude-command', str(executable)]
+            previous_sigint = signal.getsignal(signal.SIGINT)
             previous_sigterm = signal.getsignal(signal.SIGTERM)
+            self.addCleanup(signal.signal, signal.SIGINT, previous_sigint)
             self.addCleanup(signal.signal, signal.SIGTERM, previous_sigterm)
             child_environment = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'LC_ALL')
                                  if key in os.environ}
