@@ -177,6 +177,28 @@ class HostTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.received.empty())
         self.assertEqual(self.host.status('postshutdown')['state'], 'quarantined')
 
+    async def test_close_during_initialize_releases_start(self):
+        self.install('init_hang')
+        self.assertFalse(self.host.discover(self.tmp.name))
+        c = self.host.connections['test']
+        starting = asyncio.create_task(self.host.start('test'))
+        async with asyncio.timeout(2):
+            while not c.pending:
+                await asyncio.sleep(0)
+        await asyncio.wait_for(self.host.close(), 2)
+        with self.assertRaisesRegex(PluginError, 'host closed'):
+            await starting
+        self.assertIsNotNone(c.process.returncode)
+        self.assertTrue(c.reaped)
+
+    async def test_start_after_close_is_rejected(self):
+        self.install()
+        self.assertFalse(self.host.discover(self.tmp.name))
+        await self.host.close()
+        with self.assertRaisesRegex(PluginError, 'host closed'):
+            await self.host.start('test')
+        self.assertIsNone(self.host.connections['test'].process)
+
     async def test_hangs_crash_and_stderr_are_isolated(self):
         for mode in ('normal', 'init_hang', 'request_hang', 'noread', 'stderr', 'crash', 'shutdown_hang'):
             self.install(mode, mode)

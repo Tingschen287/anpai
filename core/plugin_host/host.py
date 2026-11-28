@@ -44,6 +44,7 @@ class Connection:
     pending: dict = field(default_factory=dict)
     tasks: list = field(default_factory=list)
     cleanup: object = None
+    launch: object = None
     reaped: bool = True
     load_error: bool = False
     logs: deque = field(default_factory=lambda: deque(maxlen=64))
@@ -61,6 +62,7 @@ class PluginHost:
         self.max_starts, self.backoff, self.clock = max_starts, backoff, clock
         self.permissions = dict(DEFAULT_PERMISSIONS if permissions is None else permissions)
         self.connections = {}
+        self._closed = False
 
     def discover(self, directory):
         """Read */manifest.json; reject every member of a duplicate-id group."""
@@ -112,6 +114,8 @@ class PluginHost:
 
     async def start(self, plugin_id):
         c = self.connections[plugin_id]
+        if self._closed:
+            raise PluginError('host closed')
         self._auth(c)
         if c.cleanup:
             await c.cleanup
@@ -120,6 +124,7 @@ class PluginHost:
         if c.attempts >= self.max_starts or self.clock() < c.retry_at:
             raise PluginError('restart limited')
         c.state, c.reason = 'initializing', None
+        c.launch = asyncio.current_task()
         c.used, c.pending, c.queue = set(), {}, asyncio.Queue(maxsize=16)
         c.graph_request_id = MAX_REQUESTS
         # Allowlist rather than credential-name heuristics. No HOME or service tokens.
@@ -131,12 +136,17 @@ class PluginHost:
             c.reaped = False
             c.tasks = [asyncio.create_task(f(c)) for f in
                        (self._stdout, self._stderr, self._worker, self._watch)]
+            if self._closed:
+                self._fail(c, 'lost', 'host closed')
+                raise PluginError(c.reason)
             await self._request(c, 'initialize', {'protocol_version': 1, 'plugin_id': plugin_id})
         except (OSError, PluginError):
             self._fail(c, 'crashed', 'launch or initialization failed')
             if c.cleanup:
                 await c.cleanup
+            c.launch = None
             raise PluginError(c.reason) from None
+        c.launch = None
 
     async def request(self, plugin_id, method, params):
         c = self.connections[plugin_id]
@@ -336,29 +346,36 @@ class PluginHost:
         c.reaped = True
         c.cleanup = None
 
+    async def _wait_launch(self, c):
+        if c.launch is not None and c.launch is not asyncio.current_task():
+            await asyncio.gather(c.launch, return_exceptions=True)
+
     async def stop(self, plugin_id):
         c = self.connections[plugin_id]
         if c.cleanup:
             await c.cleanup
-            return
-        if not c.process or c.reaped:
-            return
-        if c.state == 'running':
-            c.state = 'stopping'
-            try:
-                result = await self._request(c, 'shutdown', {})
-                if not result['accepted']:
-                    self._fail(c, 'crashed', 'shutdown rejected')
-            except PluginError:
-                self._fail(c, 'crashed', 'shutdown failed')
-        if c.cleanup:
-            await c.cleanup
-        else:
-            c.cleanup = asyncio.create_task(self._reap(c))
-            await c.cleanup
+        if c.process and not c.reaped:
+            if c.state == 'initializing':
+                reason = 'host closed' if self._closed else 'stopped while initializing'
+                self._fail(c, 'lost', reason)
+            if c.state == 'running':
+                c.state = 'stopping'
+                try:
+                    result = await self._request(c, 'shutdown', {})
+                    if not result['accepted']:
+                        self._fail(c, 'crashed', 'shutdown rejected')
+                except PluginError:
+                    self._fail(c, 'crashed', 'shutdown failed')
+            if c.cleanup:
+                await c.cleanup
+            else:
+                c.cleanup = asyncio.create_task(self._reap(c))
+                await c.cleanup
         if c.state == 'stopping':
             c.state = 'stopped'
             c.attempts, c.retry_at = 0, 0
+        await self._wait_launch(c)
 
     async def close(self):
+        self._closed = True
         await asyncio.gather(*(self.stop(pid) for pid in self.connections))

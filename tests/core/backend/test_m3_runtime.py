@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -254,6 +255,35 @@ class CloseTests(unittest.TestCase):
     def dead(self, pid):
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
+
+    def test_spawn_without_a_loop_returns_a_cancelled_future(self):
+        future = self.backend.m3._spawn(asyncio.sleep(0))
+        self.assertTrue(future.cancelled())
+
+    def test_close_releases_sync_thread_waiting_for_initialize(self):
+        connection = self.install('init_hang', enabled=False)
+        finished = threading.Event()
+        errors = []
+
+        def enable():
+            try:
+                self.enable()
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                finished.set()
+
+        thread = threading.Thread(target=enable, name='test-plugin-enable', daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 5
+        while not connection.pending and time.monotonic() < deadline:
+            time.sleep(.005)
+        self.assertTrue(connection.pending)
+        pid = connection.process.pid
+        self.backend.close()
+        self.assertTrue(finished.wait(CLOSE_TIMEOUT), 'sync_plugin remained blocked after close')
+        self.assertEqual(errors, [])
+        self.dead(pid)
 
     def test_close_stops_a_running_plugin_gracefully(self):
         """The plugin's own I/O tasks live until the host has stopped it, so the
