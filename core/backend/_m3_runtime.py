@@ -410,6 +410,10 @@ class M3Runtime:
             return complete
 
     async def _attempt_schedule(self, item, nominal, clock, *, retry):
+        # Close already asked this round to stop. Claiming now would spend a delivery
+        # chance on a slot that was never sent.
+        if self._halt.is_set():
+            return False
         slot = schedule_rules.utc_stamp(nominal)
         seq = self.plans.claim_attempt(item['id'], slot, clock(), retry=retry)
         if seq is None:
