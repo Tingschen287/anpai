@@ -177,6 +177,32 @@ struct ConversationView: View {
                 HStack { Text(status); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
                     .font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
             }
+            if model.canResumeInbox || model.inboxFeedback != nil || model.inboxChecking {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    if model.canResumeInbox {
+                        HStack {
+                            Text("恢复此主管所有对话中待确认的待送项")
+                            Spacer()
+                            Button(model.retryInboxResumeAvailable ? "重试恢复" : "确认恢复") {
+                                Task { await model.resumeInbox() }
+                            }.disabled(model.busy || model.inboxChecking)
+                                .accessibilityIdentifier("conversation-resume-inbox")
+                        }
+                    }
+                    if let feedback = model.inboxFeedback {
+                        HStack {
+                            Text(feedback)
+                            Spacer()
+                            if model.canRefreshInboxRecovery {
+                                Button("重新读取") { Task { await model.refreshInboxRecovery() } }
+                                    .disabled(model.busy || model.inboxChecking)
+                                    .accessibilityIdentifier("conversation-retry-inbox-status")
+                            }
+                        }
+                    } else if model.inboxChecking { Text("正在检查待送状态…") }
+                }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
+                    .accessibilityIdentifier("conversation-inbox-recovery")
+            }
             GeometryReader { geometry in
               ScrollViewReader { proxy in
                ScrollView {

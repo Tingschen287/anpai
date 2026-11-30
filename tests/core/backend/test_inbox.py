@@ -313,9 +313,15 @@ class InboxTests(unittest.TestCase):
         self.http('POST', path, body | {'proof': '0' * 64}, 403)
         proof = self.proof('issue_inbox_resume', bot_id=bot['id'], recovery_id=record['id'],
                            service_generation=record['service_generation'])
-        return self.http('POST', path, body | {'proof': proof})
+        payload, idem = body | {'proof': proof}, key()
+        confirmed = self.http('POST', path, payload, idem=idem)
+        # A lost response or repeated click must replay the original confirmation.
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            replays = list(pool.map(lambda _: self.http('POST', path, payload, idem=idem), range(3)))
+        self.assertTrue(all(replay == confirmed for replay in replays))
+        return confirmed
 
-    def restart_case(self, started):
+    def restart_case(self, started, confirm_first=False):
         bot = self.bot()
         session = self.session(bot)
         lease = self.lease(session)
@@ -349,6 +355,10 @@ class InboxTests(unittest.TestCase):
             self.assertEqual(saved['display_status'], '待核查')
             self.assertEqual(len(self.audit(native, event='start')), count)
         else:
+            if confirm_first:
+                self.recovery(bot, record)
+                time.sleep(.18)
+                self.assertEqual(len(self.audit(native, event='start')), count)
             handle = {k: v for k, v in self.lease(session).items() if k in ('lease_id', 'generation')}
             route = f'/v1/sessions/{session["id"]}/resume'
             self.http('POST', route, handle | {'confirm': True, 'proof': '0' * 64}, 403)
@@ -356,9 +366,10 @@ class InboxTests(unittest.TestCase):
             target = self.http('POST', route, handle | {'confirm': True, 'proof': proof}, 201)
             self.assertNotEqual(target['id'], session['id'])
             self.assertEqual(target['cli_session_id'], native)
-            time.sleep(.18)
-            self.assertEqual(len(self.audit(native, event='start')), count)
-            self.recovery(bot, record)
+            if not confirm_first:
+                time.sleep(.18)
+                self.assertEqual(len(self.audit(native, event='start')), count)
+                self.recovery(bot, record)
             item, _, _ = self.delivered(bot, question['id'], target, '选择乙')
             self.stop()
             self.start()
@@ -368,6 +379,9 @@ class InboxTests(unittest.TestCase):
 
     def test_03_restart_before_start_needs_both_proofs(self):
         self.restart_case(started=False)
+
+    def test_03_confirmation_before_session_resume_delivers_once(self):
+        self.restart_case(started=False, confirm_first=True)
 
     def test_03_restart_after_input_does_not_replay(self):
         self.restart_case(started=True)

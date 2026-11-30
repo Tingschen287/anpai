@@ -48,6 +48,23 @@ final class ConversationModel {
     private struct PendingResume {
         let sessionID: String, body: AnpaiAPI.ResumeInput, key: String
     }
+    private struct InboxRecovery: Decodable, Sendable {
+        let id: String, recipient_bot_id: String, service_generation: String, state: String
+    }
+    private struct InboxPage: Decodable, Sendable {
+        let recovery: InboxRecovery?
+        private enum CodingKeys: String, CodingKey { case recovery }
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: CodingKeys.self)
+            recovery = try values.decode(InboxRecovery?.self, forKey: .recovery)
+        }
+    }
+    private struct InboxResumeInput: Encodable, Sendable {
+        let recovery_id: String, confirm: Bool, proof: String
+    }
+    private struct PendingInboxResume {
+        let recoveryID: String, body: InboxResumeInput, key: String
+    }
     private struct PendingStart {
         let body: AnpaiAPI.SessionInput, key: String
     }
@@ -104,6 +121,10 @@ final class ConversationModel {
     private var pendingSend: PendingSend?
     private var pendingAnswer: PendingAnswer?
     private var pendingResume: PendingResume?
+    private var inboxRecovery: InboxRecovery?
+    private var pendingInboxResumes: [String: PendingInboxResume] = [:]
+    private var inboxInFlight: Set<String> = []
+    private var inboxGeneration = 0
     private var pendingStart: PendingStart?
     private var pendingInterrupts: [TurnKey: PendingInterrupt] = [:]
     private var acceptedInterrupts: [TurnKey: PendingInterrupt] = [:]
@@ -140,12 +161,26 @@ final class ConversationModel {
     var draft = ""
     var connection = "连接中"
     var message: String?
+    var inboxFeedback: String?
+    var inboxReadFailed = false
+    var inboxChecking = false
     var busy = false
     var leaseHolder: String?
     var isReadOnly = false
     var retrySendAvailable: Bool { pendingSend != nil }
     var retryAnswerAvailable: Bool { pendingAnswer != nil }
     var retryResumeAvailable: Bool { pendingResume != nil }
+    var retryInboxResumeAvailable: Bool {
+        selectedBotID.map { pendingInboxResumes[$0] != nil } ?? false
+    }
+    var canRefreshInboxRecovery: Bool {
+        inboxReadFailed || (inboxFeedback?.hasPrefix("恢复待送失败") ?? false)
+    }
+    var canResumeInbox: Bool {
+        guard let bot = selectedBotID, selectedSession?.bot_id == bot else { return false }
+        return pendingInboxResumes[bot] != nil ||
+            (inboxRecovery?.recipient_bot_id == bot && inboxRecovery?.state == "pending")
+    }
     var retryStartAvailable: Bool { pendingStart != nil }
     var retryInterruptAvailable: Bool {
         guard let turn = activeTurn else { return false }
@@ -279,10 +314,13 @@ final class ConversationModel {
             mergeConversationSnapshot(snapshot, cursor: cursor)
             events.replace(snapshot.objects.events ?? [])
             if message == "实时连接失败" { message = nil }
-            if !bots.contains(where: { $0.id == selectedBotID }) { selectedBotID = bots.first?.id }
-            if !sessions.contains(where: { $0.id == selectedSessionID && $0.bot_id == selectedBotID }) {
+            if !bots.contains(where: { $0.id == selectedBotID }) {
+                selectBot(bots.first?.id)
+            } else if !sessions.contains(where: { $0.id == selectedSessionID && $0.bot_id == selectedBotID }) {
                 selectBot(selectedBotID)
-            } else if let id = selectedSessionID { Task { await loadHistory(id) } }
+            } else if let id = selectedSessionID {
+                Task { await loadHistory(id); await refreshInboxRecovery() }
+            }
             scheduleCalibration()
         case .skipped(let cursor, let sessionID, let turnID):
             let gapID = cursor.epoch + ":" + String(cursor.seq)
@@ -503,6 +541,10 @@ final class ConversationModel {
         if let i = decisions.firstIndex(where: { $0.id == decision.id }) { decisions[i] = decision } else { decisions.append(decision) }
     }
     func selectBot(_ id: String?) {
+        if selectedBotID != id {
+            inboxGeneration += 1; inboxRecovery = nil; inboxFeedback = nil
+            inboxReadFailed = false; inboxChecking = false
+        }
         selectedBotID = id
         let latest = sessions.filter { $0.bot_id == id }.sorted { $0.started_at > $1.started_at }.first
         selectSession(latest?.id)
@@ -514,7 +556,7 @@ final class ConversationModel {
         if let turn = activeTurn, let saved = interruptMessages[.init(sessionID: turn.sessionID, turnID: turn.id)] {
             message = saved; displayedInterruptMessage = .init(sessionID: turn.sessionID, turnID: turn.id)
         } else if displayedInterruptMessage != nil { message = nil; displayedInterruptMessage = nil }
-        if let id, load { Task { await loadHistory(id); await checkLease(id) } }
+        if let id, load { Task { await loadHistory(id); await checkLease(id); await refreshInboxRecovery() } }
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
         if history.contains(where: { !$0.outgoing && $0.turnID == turn.id }) { return true }
@@ -1068,10 +1110,77 @@ final class ConversationModel {
                 await loadHistory(resumed.id); await checkLease(resumed.id)
             }
             message = nil
+            if selectedSessionID == resumed.id { await refreshInboxRecovery() }
         } catch let error as APIClientError {
             if rejected(error) { pendingResume = nil; message = "续接失败 · 服务拒绝请求" }
             else { message = "续接结果未知 · 可重试原请求" }
         } catch { message = "续接结果未知 · 可重试原请求" }
+    }
+    func refreshInboxRecovery() async {
+        guard let bot = selectedBotID, selectedSession?.bot_id == bot, !inboxInFlight.contains(bot) else { return }
+        inboxGeneration += 1
+        let generation = inboxGeneration
+        inboxChecking = true
+        defer { if generation == inboxGeneration { inboxChecking = false } }
+        do {
+            let page = try await client.get(["v1", "inbox", bot, "items"], query: ["limit": "1"], as: InboxPage.self)
+            guard generation == inboxGeneration, selectedBotID == bot else { return }
+            if let record = page.recovery {
+                guard record.recipient_bot_id == bot, !record.id.isEmpty, !record.service_generation.isEmpty,
+                      ["pending", "confirmed"].contains(record.state) else { throw APIClientError.invalidResponse }
+            }
+            if inboxReadFailed { inboxFeedback = nil }
+            inboxReadFailed = false
+            if let pending = pendingInboxResumes[bot], let record = page.recovery {
+                if record.id == pending.recoveryID && record.state == "confirmed" {
+                    pendingInboxResumes.removeValue(forKey: bot)
+                    inboxFeedback = "已恢复，符合条件的待送项将按顺序处理"
+                } else if record.id != pending.recoveryID {
+                    pendingInboxResumes.removeValue(forKey: bot)
+                }
+            }
+            inboxRecovery = page.recovery?.state == "pending" ? page.recovery : nil
+        } catch {
+            guard generation == inboxGeneration, selectedBotID == bot else { return }
+            inboxRecovery = nil; inboxReadFailed = true; inboxFeedback = "待送状态读取失败"
+        }
+    }
+    func resumeInbox() async {
+        guard !busy, canResumeInbox, let bot = selectedBotID else { return }
+        busy = true; inboxInFlight.insert(bot); inboxGeneration += 1; inboxChecking = false
+        inboxReadFailed = false; inboxFeedback = "正在恢复待送项…"
+        defer { busy = false; inboxInFlight.remove(bot) }
+        if pendingInboxResumes[bot] == nil {
+            guard let record = inboxRecovery, record.recipient_bot_id == bot, record.state == "pending" else { return }
+            do {
+                let token = try await proof.resumeInbox(botID: bot, recoveryID: record.id,
+                                                        serviceGeneration: record.service_generation)
+                let body = InboxResumeInput(recovery_id: record.id, confirm: true, proof: token)
+                pendingInboxResumes[bot] = PendingInboxResume(recoveryID: record.id, body: body, key: UUID().uuidString)
+            } catch {
+                if selectedBotID == bot { inboxFeedback = proofFailure(error, action: "恢复待送") }
+                return
+            }
+        }
+        guard let pending = pendingInboxResumes[bot] else { return }
+        do {
+            let result = try await client.write(["v1", "inbox", bot, "resume"], body: pending.body,
+                                                key: pending.key, as: InboxRecovery.self)
+            guard result.id == pending.recoveryID, result.recipient_bot_id == bot, result.state == "confirmed" else {
+                throw APIClientError.invalidResponse
+            }
+            pendingInboxResumes.removeValue(forKey: bot)
+            if selectedBotID == bot {
+                inboxRecovery = nil; inboxFeedback = "已恢复，符合条件的待送项将按顺序处理"
+            }
+        } catch let error as APIClientError where rejected(error) {
+            pendingInboxResumes.removeValue(forKey: bot)
+            if selectedBotID == bot {
+                inboxRecovery = nil; inboxReadFailed = true; inboxFeedback = "恢复待送失败 · 服务拒绝请求"
+            }
+        } catch {
+            if selectedBotID == bot { inboxFeedback = "恢复结果未知 · 可重试原请求" }
+        }
     }
     func answer(_ decision: AnpaiAPI.Decision, option: String) async {
         guard decision.state == "open", decision.options.contains(option), !busy, pendingAnswer == nil else { return }

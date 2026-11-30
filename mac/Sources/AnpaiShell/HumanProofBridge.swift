@@ -5,10 +5,14 @@ import Foundation
 protocol HumanProofProviding: Sendable {
     func answer(decisionID: String, answer: String) async throws -> String
     func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String
+    func resumeInbox(botID: String, recoveryID: String, serviceGeneration: String) async throws -> String
     func interrupt(runID: String, turnID: String) async throws -> String
 }
 
 extension HumanProofProviding {
+    func resumeInbox(botID: String, recoveryID: String, serviceGeneration: String) async throws -> String {
+        throw HumanProofError.unavailable
+    }
     func interrupt(runID: String, turnID: String) async throws -> String {
         throw HumanProofError.unavailable
     }
@@ -26,6 +30,9 @@ struct HumanProofBridge: HumanProofProviding {
         var session_id: String? = nil
         var lease_id: String? = nil
         var generation: Int? = nil
+        var bot_id: String? = nil
+        var recovery_id: String? = nil
+        var service_generation: String? = nil
         var run_id: String? = nil
         var turn_id: String? = nil
     }
@@ -42,6 +49,10 @@ struct HumanProofBridge: HumanProofProviding {
     func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String {
         try await issue(Request(type: "issue_resume", request_id: Self.requestID(), session_id: sessionID,
                                 lease_id: lease.lease_id, generation: lease.generation))
+    }
+    func resumeInbox(botID: String, recoveryID: String, serviceGeneration: String) async throws -> String {
+        try await issue(Request(type: "issue_inbox_resume", request_id: Self.requestID(), bot_id: botID,
+                                recovery_id: recoveryID, service_generation: serviceGeneration))
     }
     func interrupt(runID: String, turnID: String) async throws -> String {
         try await issue(Request(type: "issue_run_interrupt", request_id: Self.requestID(),
