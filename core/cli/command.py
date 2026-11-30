@@ -332,6 +332,9 @@ def build_parser():
     wait.add_argument('--timeout', default=None, type=float, help='等待秒数，默认 300。超时退出码非 0，不输出决定 id')
     commands.add_parser('status', parents=[common_parser()], help='本机服务状态', description=STATUS_HELP,
                         epilog=ENV_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    memory = commands.add_parser('memory', parents=[common_parser()], help='读取可访问的共享记忆',
+                                 epilog=ENV_HELP, formatter_class=argparse.RawDescriptionHelpFormatter)
+    memory.add_argument('--json', action='store_true', help='输出 JSON（默认格式）')
     for name, help_text in (('task', '从标准输入建 Task'), ('run', '从标准输入派 Run'),
                             ('dispatch', '从标准输入派工，提交 role 时由服务选人'), ('review', '从标准输入提交 Review')):
         command = commands.add_parser(name, parents=[common_parser()], help=help_text,
@@ -355,6 +358,30 @@ def cmd_status(args):
     host, port, token, timeout = endpoint(args)
     status, payload = exchange(host, port, 'GET', '/v1/status', token, session_value(False), timeout)
     return finish(status, payload, False)
+
+
+def cmd_memory(args):
+    host, port, token, timeout = endpoint(args)
+    session = session_value(False)
+    after = None
+    items = []
+    while True:
+        path = '/v1/memory?limit=100' if after is None else f'/v1/memory?limit=100&after={after}'
+        status, payload = exchange(host, port, 'GET', path, token, session, timeout)
+        err, page = outcome(status, payload, False)
+        if err:
+            emit(err)
+            return 1
+        if not isinstance(page.get('items'), list) or 'next_after' not in page:
+            raise CliError('INVALID_REQUEST', '服务返回的记忆列表格式不对')
+        items.extend(page['items'])
+        cursor = page['next_after']
+        if cursor is None:
+            emit({'items': items, 'next_after': None})
+            return 0
+        if type(cursor) is not int or cursor <= (-1 if after is None else after):
+            raise CliError('INVALID_REQUEST', '服务返回的记忆列表游标无效')
+        after = cursor
 
 
 def cmd_ask(args):
@@ -444,6 +471,8 @@ def run(argv=None):
     args = build_parser().parse_args(argv)
     if args.command == 'status':
         return cmd_status(args)
+    if args.command == 'memory':
+        return cmd_memory(args)
     if args.command == 'ask':
         return cmd_ask(args)
     if args.command == 'wait':
