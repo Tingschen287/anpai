@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import Testing
 @testable import AnpaiShell
 
@@ -39,6 +40,7 @@ private func interruptRejectedEvent(_ seq: Int, session: String = "s1") throws -
 private actor ProofStub: HumanProofProviding {
     var calls: [String] = []
     var allowed: Bool
+    var inboxAllowed = true
     init(_ allowed: Bool = true) { self.allowed = allowed }
     func answer(decisionID: String, answer: String) async throws -> String {
         calls.append("answer:\(decisionID):\(answer)")
@@ -50,11 +52,65 @@ private actor ProofStub: HumanProofProviding {
         guard allowed else { throw HumanProofError.rejected }
         return String(repeating: "r", count: 32)
     }
+    func denyInbox() { inboxAllowed = false }
+    func resumeInbox(botID: String, recoveryID: String, serviceGeneration: String) async throws -> String {
+        calls.append("inbox:\(botID):\(recoveryID):\(serviceGeneration)")
+        guard inboxAllowed else { throw HumanProofError.rejected }
+        return String(repeating: "i", count: 64)
+    }
     func interrupt(runID: String, turnID: String) async throws -> String {
         calls.append("interrupt:\(runID):\(turnID)")
         guard allowed else { throw HumanProofError.rejected }
         return String(repeating: "f", count: 64)
     }
+}
+private final class InboxProofSocket: @unchecked Sendable {
+    let path: String
+    private let directory: URL
+    private let descriptor: Int32
+    private let lock = NSLock()
+    private var received: [String: String] = [:]
+
+    init() throws {
+        directory = URL(fileURLWithPath: "/private/tmp/apb-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        path = directory.appendingPathComponent("proof.sock").path
+        descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw HumanProofError.unavailable }
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        let bytes = Array(path.utf8)
+        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: bytes) }
+        let length = socklen_t(MemoryLayout<sockaddr_un>.offset(of: \.sun_path)! + bytes.count + 1)
+        let fd = descriptor
+        let bound = withUnsafePointer(to: &address) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, length) } }
+        guard bound == 0, chmod(path, 0o600) == 0, listen(descriptor, 1) == 0 else { throw HumanProofError.unavailable }
+    }
+    func start() {
+        DispatchQueue.global().async { [self] in
+            let client = accept(descriptor, nil, nil)
+            guard client >= 0 else { return }
+            defer { Darwin.close(client) }
+            var data = Data(), buffer = [UInt8](repeating: 0, count: 1024)
+            while !data.contains(10) {
+                let count = Darwin.read(client, &buffer, buffer.count)
+                guard count > 0 else { return }
+                data.append(contentsOf: buffer.prefix(count))
+            }
+            guard let request = (try? JSONSerialization.jsonObject(with: data)) as? [String: String],
+                  let id = request["request_id"] else { return }
+            lock.lock(); received = request; lock.unlock()
+            let response = ["type": "issued", "request_id": id, "proof": String(repeating: "f", count: 64),
+                            "expires_at": "2099-01-01T00:00:00Z"]
+            guard var payload = try? JSONSerialization.data(withJSONObject: response) else { return }
+            payload.append(10)
+            _ = payload.withUnsafeBytes { Darwin.send(client, $0.baseAddress, $0.count, 0) }
+        }
+    }
+    func request() -> [String: String] { lock.lock(); defer { lock.unlock() }; return received }
+    func close() { Darwin.close(descriptor); try? FileManager.default.removeItem(at: directory) }
 }
 @MainActor private final class LeaseClock {
     var date = Date(timeIntervalSince1970: 1_800_000_000)
@@ -64,6 +120,17 @@ private actor ConversationTransport: APITransport {
     var requests: [URLRequest] = []
     var dropAnswer = false
     var dropResume = false
+    var hasInboxRecovery = false
+    var pendingInboxRecovery = false
+    var inboxDeliveries = 0
+    var inboxKeys: Set<String> = []
+    var dropInboxResponse = false
+    var rejectInboxResume = false
+    var failInboxRead = false
+    var omitInboxRecovery = false
+    var inboxStateOverride: String?
+    var holdInboxResponse = false
+    var inboxResponse: CheckedContinuation<Void, Never>?
     var rejectResume = false
     var dropStart = false
     var dropInterrupt = false
@@ -152,6 +219,14 @@ private actor ConversationTransport: APITransport {
     }
     func loseAnswer() { dropAnswer = true }
     func loseResume() { dropResume = true }
+    func prepareInboxRecovery() { hasInboxRecovery = true; pendingInboxRecovery = true }
+    func loseInboxResponse() { dropInboxResponse = true }
+    func denyInboxResume() { rejectInboxResume = true }
+    func failInboxStatus(_ fail: Bool) { failInboxRead = fail }
+    func omitInboxStatus(_ omit: Bool) { omitInboxRecovery = omit }
+    func overrideInboxState(_ state: String?) { inboxStateOverride = state }
+    func pauseInboxResponse() { holdInboxResponse = true }
+    func finishInboxResponse() { inboxResponse?.resume(); inboxResponse = nil }
     func denyResume() { rejectResume = true }
     func loseStart() { dropStart = true }
     func loseInterrupt() { dropInterrupt = true; turnState = "running" }
@@ -204,6 +279,30 @@ private actor ConversationTransport: APITransport {
         let lease: [String: Any] = ["session_id": "s1", "held": true, "holder": "window", "lease_id": "lease-1",
                                     "generation": 1, "expires_at": "2099-01-01T00:00:00Z", "can_write": true]
         switch (path, post) {
+        case ("/v1/inbox/bot/items", false):
+            if failInboxRead { throw URLError(.notConnectedToInternet) }
+            if omitInboxRecovery { object = ["items": [], "next_after": NSNull()]; break }
+            let recovery: Any = hasInboxRecovery
+                ? ["id": "recovery-1", "recipient_bot_id": "bot", "service_generation": "generation-1",
+                   "state": inboxStateOverride ?? (pendingInboxRecovery ? "pending" : "confirmed")]
+                : NSNull()
+            object = ["items": [], "next_after": NSNull(), "recovery": recovery]
+        case ("/v1/inbox/bot/resume", true):
+            if rejectInboxResume { throw APIClientError.remote(status: 403, code: "HUMAN_PROOF_REQUIRED") }
+            let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            guard body["recovery_id"] as? String == "recovery-1", body["confirm"] as? Bool == true,
+                  body["proof"] as? String == String(repeating: "i", count: 64),
+                  let key = request.value(forHTTPHeaderField: "Idempotency-Key") else { throw APIClientError.invalidRequest }
+            if !inboxKeys.contains(key) {
+                guard pendingInboxRecovery else { throw APIClientError.remote(status: 409, code: "CONFLICT") }
+                inboxKeys.insert(key); pendingInboxRecovery = false; inboxDeliveries += 1
+            }
+            if dropInboxResponse { dropInboxResponse = false; throw URLError(.networkConnectionLost) }
+            if holdInboxResponse {
+                holdInboxResponse = false
+                await withCheckedContinuation { inboxResponse = $0 }
+            }
+            object = ["id": "recovery-1", "recipient_bot_id": "bot", "service_generation": "generation-1", "state": "confirmed"]
         case ("/v1/status", false):
             object = ["service": "anpai", "contract_version": "1", "connectors": [], "plugins": [], "tripped": false]
         case ("/v1/snapshot", false):
@@ -311,6 +410,127 @@ private actor ConversationTransport: APITransport {
 }
 
 @MainActor struct ConversationTests {
+    @Test func inboxProofBridgeBindsTheBotRecoveryAndGeneration() async throws {
+        let socket = try InboxProofSocket()
+        defer { socket.close() }
+        socket.start()
+        let proof = try await HumanProofBridge(socketPath: socket.path).resumeInbox(
+            botID: "bot", recoveryID: "recovery-1", serviceGeneration: "generation-1")
+        #expect(proof == String(repeating: "f", count: 64))
+        let request = socket.request()
+        #expect(Set(request.keys) == ["type", "request_id", "bot_id", "recovery_id", "service_generation"])
+        #expect(request["type"] == "issue_inbox_resume" && request["bot_id"] == "bot")
+        #expect(request["recovery_id"] == "recovery-1" && request["service_generation"] == "generation-1")
+        #expect(request["request_id"]?.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil)
+    }
+    @Test func resumedSessionDiscoversPendingInboxRecovery() async throws {
+        let (model, transport, proof, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await model.resume()
+        #expect(model.selectedSessionID == "s2")
+        let requests = await transport.requests
+        #expect(requests.contains { $0.url?.path == "/v1/inbox/bot/items" && $0.httpMethod == "GET" })
+        #expect(!requests.contains { $0.url?.path == "/v1/inbox/bot/resume" })
+        #expect(model.canResumeInbox)
+        #expect(await proof.calls == ["resume:s1:lease-1:1"])
+    }
+    @Test func confirmingInboxRecoveryRespondsAndIgnoresRepeatedClicks() async throws {
+        let (model, transport, proof, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await model.resume()
+        await transport.pauseInboxResponse()
+        let first = Task { await model.resumeInbox() }
+        for _ in 0..<100 {
+            if await transport.requests.contains(where: { $0.url?.path == "/v1/inbox/bot/resume" }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(model.inboxFeedback == "正在恢复待送项…" && model.busy)
+        await model.resumeInbox()
+        await transport.finishInboxResponse()
+        await first.value
+        await model.resumeInbox()
+        #expect(await transport.inboxDeliveries == 1)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/inbox/bot/resume" }.count == 1)
+        #expect(await proof.calls == ["resume:s1:lease-1:1", "inbox:bot:recovery-1:generation-1"])
+        #expect(!model.canResumeInbox && model.inboxFeedback == "已恢复，符合条件的待送项将按顺序处理")
+    }
+    @Test func inboxRecoveryRetriesAnUnknownResultWithTheOriginalRequest() async throws {
+        let (model, transport, proof, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await model.resume()
+        await transport.loseInboxResponse()
+        await model.resumeInbox()
+        #expect(model.retryInboxResumeAvailable && model.inboxFeedback?.contains("未知") == true)
+        await model.resumeInbox()
+        let writes = await transport.requests.filter { $0.url?.path == "/v1/inbox/bot/resume" }
+        try #require(writes.count == 2)
+        #expect(writes[0].httpBody == writes[1].httpBody)
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(await transport.inboxDeliveries == 1)
+        #expect(await proof.calls.filter { $0.hasPrefix("inbox:") }.count == 1)
+        #expect(!model.retryInboxResumeAvailable && !model.canResumeInbox)
+    }
+    @Test func inboxRecoveryFailuresStayVisibleAndCanBeRetried() async throws {
+        let (model, transport, proof, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await transport.failInboxStatus(true)
+        await model.resume()
+        #expect(model.inboxReadFailed && model.inboxFeedback == "待送状态读取失败")
+        await transport.failInboxStatus(false)
+        await model.refreshInboxRecovery()
+        #expect(model.canResumeInbox && !model.inboxReadFailed)
+        await proof.denyInbox()
+        await model.resumeInbox()
+        #expect(model.canResumeInbox && model.inboxFeedback?.contains("失败") == true)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/inbox/bot/resume" }.isEmpty)
+
+        let (denied, service, _, deniedToken) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: deniedToken) }
+        await service.prepareInboxRecovery(); await denied.resume()
+        await service.denyInboxResume(); await denied.resumeInbox()
+        #expect(denied.inboxReadFailed && denied.inboxFeedback?.contains("失败") == true)
+        #expect(await service.inboxDeliveries == 0)
+    }
+    @Test func recoveredReadReportsAConfirmationAfterALostResponse() async throws {
+        let (model, transport, _, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery(); await model.resume()
+        await transport.loseInboxResponse(); await model.resumeInbox()
+        await transport.failInboxStatus(true); await model.refreshInboxRecovery()
+        #expect(model.inboxReadFailed && model.retryInboxResumeAvailable)
+        await transport.failInboxStatus(false); await model.refreshInboxRecovery()
+        #expect(!model.inboxReadFailed && !model.retryInboxResumeAvailable)
+        #expect(model.inboxFeedback == "已恢复，符合条件的待送项将按顺序处理")
+        #expect(await transport.inboxDeliveries == 1)
+    }
+    @Test func malformedInboxStatusShowsAnErrorInsteadOfHidingRecovery() async throws {
+        let (model, transport, _, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery(); await transport.omitInboxStatus(true)
+        await model.resume()
+        #expect(model.inboxReadFailed && model.inboxFeedback == "待送状态读取失败")
+        await transport.omitInboxStatus(false); await transport.overrideInboxState("invalid")
+        await model.refreshInboxRecovery()
+        #expect(model.inboxReadFailed && !model.canResumeInbox)
+        await transport.overrideInboxState(nil); await model.refreshInboxRecovery()
+        #expect(!model.inboxReadFailed && model.canResumeInbox)
+    }
+    @Test func switchingBotsDoesNotShowThePreviousBotsRecovery() async throws {
+        let (model, transport, proof, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await model.refreshInboxRecovery()
+        await proof.denyInbox(); await model.resumeInbox()
+        #expect(model.canResumeInbox && model.inboxFeedback != nil)
+        var other = bot(); other["id"] = "other"
+        model.bots.append(try decoded(AnpaiAPI.Bot.self, other))
+        model.selectBot("other")
+        #expect(!model.canResumeInbox && model.inboxFeedback == nil && !model.inboxReadFailed)
+    }
     @Test func ordinaryFailedTurnKeepsServiceReason() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         await transport.failTurn()
