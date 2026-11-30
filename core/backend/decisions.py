@@ -13,6 +13,7 @@ from core.identity import ProofError
 from core.store import StoreError
 
 from .events import atomic, rows
+from .m5_routes import answer_handler
 from .redact import decision_history, redact
 from .registry import STATUS
 from .tasks import active, require_owner_trust
@@ -240,13 +241,19 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
             raise _error('INVALID_REQUEST')
 
         def apply():
+            action = decision['action']
+            domain = answer_handler(action) if action is not None else None
             updated = ctx.store.answer_decision(decision_id, body['answer'], authority.principal, 'mac_signed')
-            if decision['action'] is not None:
+            if action is not None:
                 hook = getattr(ctx, 'record_decision_gate', None)
                 if not hook:
                     raise _error('NOT_IMPLEMENTED')
                 kind = 'approval' if body['answer'] == decision['action_approve_option'] else 'denial'
-                hook(ctx.store, updated, kind)
+                checked = hook(ctx.store, updated, kind)
+                if domain is not None:
+                    if kind == 'approval' and (checked is None or checked['outcome'] != 'allow'):
+                        raise _error('FORBIDDEN')
+                    domain(ctx, updated, kind, checked)
             origin = _read_internal(ctx, 'origin', decision_id)
             if origin and origin['session_id']:
                 delivery = {'decision_id': decision_id, 'session_id': origin['session_id'], 'answer': body['answer']}
