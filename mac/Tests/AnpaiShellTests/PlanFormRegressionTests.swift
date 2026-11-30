@@ -25,7 +25,7 @@ private actor PlanFormTransport: APITransport {
 }
 
 @MainActor private func planFixture() throws -> (PluginSettingsModel, PlanFormTransport, URL) {
-    let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+    let directory = try TestScratch.directory(fallback: URL(fileURLWithPath: "/private/tmp", isDirectory: true))
         .appendingPathComponent("anpai-plan-test-\(UUID().uuidString)")
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                             attributes: [.posixPermissions: 0o700])
