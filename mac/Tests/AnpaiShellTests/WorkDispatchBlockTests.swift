@@ -1,0 +1,151 @@
+import Foundation
+import Testing
+@testable import AnpaiShell
+
+private actor BlockTransport: APITransport {
+    struct Options: Sendable {
+        var paged = false
+        var badTask = false
+        var delayFirst = false
+        var failRuns = false
+        var empty = false
+    }
+    let options: Options
+    var requests: [URL] = []
+    var blocksUnavailable: Bool
+
+    init(options: Options = .init(), unavailable: Bool = false) {
+        self.options = options
+        self.blocksUnavailable = unavailable
+    }
+
+    func setBlocksUnavailable(_ value: Bool) { blocksUnavailable = value }
+
+    func socket(for request: URLRequest) async throws -> any APIEventSocket {
+        throw URLError(.notConnectedToInternet)
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let path = request.url!.path
+        requests.append(request.url!)
+        let value: [String: Any]
+        switch path {
+        case "/v1/tasks":
+            let task: [String: Any] = ["id": "task-1", "title": "合成活", "owner_bot": "bot-1", "change": false,
+                "line_id": NSNull(), "graph_ref": NSNull(), "state": "new", "evidence": [],
+                "external_ref": NSNull(), "created_by": "owner", "revision": 1]
+            value = ["items": [task, task.merging(["id": "task-2"]) { _, new in new }], "next_after": NSNull()]
+        case "/v1/tasks/task-1/runs", "/v1/tasks/task-2/runs":
+            if options.failRuns { throw URLError(.notConnectedToInternet) }
+            value = ["items": [], "next_after": NSNull()]
+        case "/v1/tasks/task-1/reviews", "/v1/tasks/task-2/reviews":
+            value = ["items": [], "next_after": NSNull()]
+        case "/v1/tasks/task-1/dispatch-blocks", "/v1/tasks/task-2/dispatch-blocks":
+            if options.delayFirst && path.contains("task-1") { try await Task.sleep(for: .milliseconds(150)) }
+            if blocksUnavailable { throw URLError(.notConnectedToInternet) }
+            let taskID = path.contains("task-1") ? "task-1" : "task-2"
+            let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?
+                .first(where: { $0.name == "after" })?.value
+            let firstPage = options.paged && after == "0"
+            let block: [String: Any] = ["id": firstPage ? "block-old" : "block-\(taskID)",
+                "task_id": options.badTask ? "wrong-task" : taskID, "task_revision": 1, "role": "code",
+                "stage": "selection", "reason_code": "NO_ELIGIBLE_EXECUTOR", "summary": "没有可派出的合格执行者。",
+                "next_action": "请登记该岗位的执行者。", "evidence_refs": [], "created_at": "2026-11-30T10:00:00Z",
+                "request_id": "request-1"]
+            value = ["items": options.empty ? [] : [block], "next_after": firstPage ? 1 : NSNull()]
+        default: throw URLError(.badServerResponse)
+        }
+        return (try JSONSerialization.data(withJSONObject: value),
+            HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+@MainActor struct WorkDispatchBlockTests {
+    private func client(_ transport: BlockTransport) throws -> (APIClient, URL) {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data(UUID().uuidString.utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        return (try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport), token)
+    }
+
+    @Test func selectingTaskRequestsItsDispatchBlocks() async throws {
+        let transport = BlockTransport()
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh()
+        await model.select("task-1")
+        #expect(model.selected?.id == "task-1")
+        #expect(await transport.requests.contains { $0.path == "/v1/tasks/task-1/dispatch-blocks" })
+        #expect(model.dispatchBlocks.first?.summary == "没有可派出的合格执行者。")
+        #expect(model.dispatchBlocks.first?.next_action == "请登记该岗位的执行者。")
+        #expect(!model.dispatchBlocksUnavailable)
+    }
+
+    @Test func allPagesAndLatestReasonAreAvailable() async throws {
+        let transport = BlockTransport(options: .init(paged: true))
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh(); await model.select("task-1")
+        #expect(model.dispatchBlocks.map(\.id) == ["block-old", "block-task-1"])
+        let paths = await transport.requests.filter { $0.path.hasSuffix("/dispatch-blocks") }
+        #expect(paths.count == 2)
+        #expect(paths.last?.query?.contains("after=1") == true)
+    }
+
+    @Test func unavailableReportCanRecoverWithoutHidingRuns() async throws {
+        let transport = BlockTransport(unavailable: true)
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh(); await model.select("task-1")
+        #expect(model.dispatchBlocks.isEmpty && model.dispatchBlocksUnavailable)
+        #expect(model.error == nil)
+        await transport.setBlocksUnavailable(false)
+        await model.refreshDetail()
+        #expect(!model.dispatchBlocksUnavailable && model.dispatchBlocks.count == 1)
+    }
+
+    @Test func failureOfRunsDoesNotHideDispatchReason() async throws {
+        let transport = BlockTransport(options: .init(failRuns: true))
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh(); await model.select("task-1")
+        #expect(model.error == "执行或验收读取失败")
+        #expect(model.dispatchBlocks.first?.summary == "没有可派出的合格执行者。")
+    }
+
+    @Test func unrelatedTaskRecordIsNeverShown() async throws {
+        let transport = BlockTransport(options: .init(badTask: true))
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh(); await model.select("task-1")
+        #expect(model.dispatchBlocks.isEmpty && model.dispatchBlocksUnavailable)
+    }
+
+    @Test func switchingTaskDoesNotShowStaleReports() async throws {
+        let transport = BlockTransport(options: .init(delayFirst: true))
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh()
+        let first = Task { await model.select("task-1") }
+        try await Task.sleep(for: .milliseconds(30))
+        await model.select("task-2")
+        await first.value
+        #expect(model.selectedID == "task-2")
+        #expect(model.dispatchBlocks.map(\.task_id) == ["task-2"])
+    }
+
+    @Test func emptyHistoryDoesNotInventABlock() async throws {
+        let transport = BlockTransport(options: .init(empty: true))
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh(); await model.select("task-1")
+        #expect(model.dispatchBlocks.isEmpty && !model.dispatchBlocksUnavailable)
+    }
+}
