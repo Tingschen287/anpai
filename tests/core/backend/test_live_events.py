@@ -6,13 +6,15 @@ contract. Idempotent replays, stale If-Match, failed writes and repeated expiry 
 answer that arrives after expiry is refused with 409 CONFLICT and the message 决定已过期.
 """
 import json
+import socket
+import struct
 import tempfile
 import unittest
 import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from core.api import APIError
+from core.api import APIError, LocalService
 from core.backend import Backend, Connector, ledger
 from core.backend.decisions import expire_decision, expire_due
 from core.backend.redact import decision_history
@@ -93,6 +95,57 @@ class LiveEventTests(unittest.TestCase):
         self.assertEqual([{'version': 1, **row} for row in self.store.stream_events()['items']], pushed)
         self.assertEqual([e['seq'] for e in replayed], list(range(1, len(pushed) + 1)))
 
+    def test_same_websocket_receives_all_three_new_events_and_replays(self):
+        service = LocalService(self.dir.parent / 'api', backend=self.backend,
+                               events=self.backend.events).start()
+        self.addCleanup(service.close)
+        snapshot = self.backend.events.snapshot()
+        client = socket.create_connection(service.address, timeout=5)
+        self.addCleanup(client.close)
+        client.sendall((f'GET /v1/stream?epoch={snapshot["epoch"]}&after={snapshot["high_watermark"]} HTTP/1.1\r\n'
+                        f'Host: {service.authority}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                        'Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n'
+                        f'Authorization: Bearer {service.token}\r\n\r\n').encode())
+        handshake = b''
+        while not handshake.endswith(b'\r\n\r\n'):
+            part = client.recv(1)
+            if not part:
+                raise EOFError('websocket handshake closed')
+            handshake += part
+        self.assertIn(b' 101 ', handshake)
+
+        def exact(size):
+            result = b''
+            while len(result) < size:
+                part = client.recv(size - len(result))
+                if not part:
+                    raise EOFError('websocket closed')
+                result += part
+            return result
+
+        def read_event():
+            header = exact(2)
+            size = header[1] & 127
+            if size == 126:
+                size = struct.unpack('!H', exact(2))[0]
+            elif size == 127:
+                size = struct.unpack('!Q', exact(8))[0]
+            return json.loads(exact(size))
+
+        _, created = self.call('post_bots', BOT)
+        _, updated = self.call('put_bots_id', {**BOT, 'name': 'lead-2'},
+                               {'If-Match': '"1"'}, id=created['id'])
+        decision = self.question()
+        expired = expire_decision(self.backend, decision['id'])
+        received = [read_event() for _ in range(4)]
+        replay = self.backend.events.page(snapshot['high_watermark'], 100, snapshot['epoch'])['items']
+        self.assertEqual(received, replay)
+        self.assertEqual([event['type'] for event in received],
+                         ['bot.created', 'bot.updated', 'decision.created', 'decision.expired'])
+        self.assertEqual([received[i]['data'] for i in (0, 1, 3)], [created, updated, expired])
+        for event in received:
+            validate({'$ref': '#/components/schemas/StreamEvent'}, event)
+
     def test_one_subscription_receives_bot_create_and_update(self):
         status, bot = self.call('post_bots', BOT, key='create')
         self.assertEqual((status, bot['version']), (201, 1))
@@ -166,6 +219,24 @@ class LiveEventTests(unittest.TestCase):
         self.assertEqual(pushed[0]['data'], self.store.get_decision(swept['id']))
         self.assertEqual(expire_due(self.backend, 0), [])
         self.assertEqual(self.receive(), [])
+
+    def test_late_signed_action_has_no_gate_or_delivery_effect(self):
+        body = {**QUESTION, 'action': {'target': {'kind': 'core'}, 'action': 'notify',
+                                       'arguments': {'text': 'synthetic action'}},
+                'action_approve_option': '继续'}
+        decision = self.call('post_decisions', body)[1]
+        pending = self.signed(decision)
+        expire_decision(self.backend, decision['id'])
+        with (patch.object(self.backend, 'record_decision_gate') as gate,
+              patch.object(self.backend.inbox.ledger, 'enqueue') as enqueue,
+              patch.object(self.proofs, 'consume', wraps=self.proofs.consume) as consume):
+            error = self.fails(409, 'CONFLICT', 'post_decisions_id_answer', pending,
+                               id=decision['id'])
+        self.assertEqual(error.message, '决定已过期')
+        gate.assert_not_called()
+        enqueue.assert_not_called()
+        consume.assert_not_called()
+        self.assertEqual(self.store.get_decision(decision['id'])['state'], 'expired')
 
     def test_late_answer_on_an_answered_decision_keeps_the_plain_conflict(self):
         decision = self.question()

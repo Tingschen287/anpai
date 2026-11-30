@@ -931,6 +931,21 @@ private actor ConversationTransport: APITransport {
         model.apply(try streamEvent(7, "bot.updated", fourth))
         #expect(model.selectedBotID == "bot-2" && model.selectedBot?.name == "第四次")
     }
+    @Test func lateSaveReceiptDoesNotReplaceNewerStreamBot() throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        var newest = bot(); newest["id"] = "bot-2"; newest["name"] = "流更新"; newest["version"] = 3
+        model.apply(try streamEvent(1, "bot.updated", newest))
+        var stale = newest; stale["name"] = "旧回执"; stale["version"] = 2
+        model.savedBot(try decoded(AnpaiAPI.Bot.self, stale))
+        #expect(model.selectedBotID == "bot-2")
+        #expect(model.bots.first { $0.id == "bot-2" }?.version == 3)
+        #expect(model.bots.first { $0.id == "bot-2" }?.name == "流更新")
+        #expect(model.work.bots.first { $0.id == "bot-2" }?.version == 3)
+        var fresh = newest; fresh["name"] = "新回执"; fresh["version"] = 4
+        model.savedBot(try decoded(AnpaiAPI.Bot.self, fresh))
+        #expect(model.bots.first { $0.id == "bot-2" }?.version == 4)
+        #expect(model.work.bots.first { $0.id == "bot-2" }?.name == "新回执")
+    }
     @Test func anExpiredDecisionCollapsesKeepsItsAnswerAndClosesTheConfirmation() async throws {
         let (model, transport, proof, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         let open = try decoded(AnpaiAPI.Decision.self, decision())

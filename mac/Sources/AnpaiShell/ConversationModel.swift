@@ -695,9 +695,7 @@ final class ConversationModel {
         history[index].failedBody = nil
     }
     func savedBot(_ bot: AnpaiAPI.Bot) {
-        if let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index] = bot }
-        else { bots.append(bot) }
-        work.bots = bots
+        botChanged(bot)
         selectBot(bot.id)
     }
     private func expiry(_ view: AnpaiAPI.LeaseView) -> Date {
