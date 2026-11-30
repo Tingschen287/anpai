@@ -77,10 +77,12 @@ private final class PanelFixture {
         let repo = env["ANPAI_M4_PRODUCT_ROOT"].map { URL(fileURLWithPath: $0) }
             ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        let parent = env["ANPAI_M4_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0) }
-            ?? URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        let parent = try TestScratch.directory(
+            fallback: URL(fileURLWithPath: "/private/tmp", isDirectory: true),
+            preferred: env["ANPAI_M4_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0) })
         // Leave enough room for the nested AF_UNIX plugin sockets on macOS.
-        let identifier = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16)
+        let count = env["ANPAI_TEST_TMP_ROOT"] == nil ? 16 : 12
+        let identifier = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(count)
         let root = parent.appendingPathComponent("p-\(identifier)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -105,6 +107,7 @@ private final class PanelFixture {
         process.currentDirectoryURL = repo
         process.environment = ["PATH": guards.path + ":/usr/bin:/bin:/usr/sbin:/sbin", "HOME": root.path,
                                "TMPDIR": root.path, "LC_ALL": "C", "PYTHONDONTWRITEBYTECODE": "1"]
+        if let selected = env["ANPAI_TEST_TMP_ROOT"] { process.environment?["ANPAI_TEST_TMP_ROOT"] = selected }
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
         try process.run()
         do {

@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+from runpy import run_path
 import shlex
 import shutil
 import signal
@@ -30,6 +31,7 @@ import test_projectctl as fixture_module
 
 CONTROLLER = Path(__file__).resolve().parents[1]
 REPO = CONTROLLER.parent
+test_directory = run_path(str(REPO / "core/testing/safe_temp.py"))["test_directory"]
 SPLIT = "f2203aec68819648e84b9ea0cc933fa76f6d728b"
 N080_IMPLEMENTATION = "e773f6175e618914890dae4601628931648f97e4"
 LEDGER = Path("4.eval/control/events.jsonl")
@@ -155,7 +157,7 @@ class CutoverFixture:
 
     def git_apply(self, name, base, *flags, expected=0):
         self.case.assertTrue(base.resolve().is_relative_to(self.case.root))
-        self.case.assertTrue(base.resolve().is_relative_to(Path("/private/tmp").resolve()))
+        self.case.assertTrue(base.resolve().is_relative_to(Path(test_directory("/private/tmp")).resolve()))
         result = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "apply",
                                  "--no-index", *flags, str(self.patches[name])],
                                 cwd=base, env=self.case.env, capture_output=True, text=True,
@@ -239,7 +241,7 @@ class CutoverFixture:
 
 class M4MigrationTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(prefix="m4-legacy-", dir="/private/tmp")
+        self.tmp = tempfile.TemporaryDirectory(prefix="m4-legacy-", dir=test_directory("/private/tmp"))
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
         self.home = self.root / "home"
@@ -312,7 +314,7 @@ class M4MigrationTests(unittest.TestCase):
 
     def assert_safe_stage(self, stage):
         data = self.stages[stage]
-        temporary_root = Path("/private/tmp").resolve()
+        temporary_root = Path(test_directory("/private/tmp")).resolve()
         self.assertTrue(self.root.is_relative_to(temporary_root))
         for key in ("workspace", "project", "entry", "checkout"):
             self.assertTrue(data[key].resolve().is_relative_to(self.root), (stage, key))
@@ -345,7 +347,7 @@ class M4MigrationTests(unittest.TestCase):
         project = data["project"].resolve()
         self.assertTrue((project / "work-graph.yaml").is_file())
         self.assertTrue(final_path.is_relative_to(project), final_path)
-        self.assertTrue(final_path.is_relative_to(Path("/private/tmp").resolve()), final_path)
+        self.assertTrue(final_path.is_relative_to(Path(test_directory("/private/tmp")).resolve()), final_path)
         if background:
             process = subprocess.Popen(command, cwd=working_dir,
                                        env=self.env if env is None else env,

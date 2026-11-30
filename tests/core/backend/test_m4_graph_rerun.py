@@ -18,10 +18,12 @@ from core.testing.m4_graph_dispatch import GraphDispatch
 from core.testing.m4_graph_ready import control, write, write_project
 from core.testing.m4_graph_rerun import GraphRerun
 
+from core.testing.safe_temp import test_directory
+
 
 class ExpectedAttemptRaceTests(unittest.TestCase):
     def test_stale_rework_snapshot_cannot_start_a_later_attempt(self):
-        with tempfile.TemporaryDirectory(prefix='m4-cas-race-', dir='/private/tmp') as temporary:
+        with tempfile.TemporaryDirectory(prefix='m4-cas-race-', dir=test_directory('/private/tmp')) as temporary:
             root = Path(temporary) / 'cas-fixture'
             write_project(root, 'cas-fixture')
             graph = json.loads((root / 'work-graph.yaml').read_text())
@@ -61,7 +63,7 @@ class ExpectedAttemptRaceTests(unittest.TestCase):
 
 class GraphRerunReadTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix='m4-rerun-read-', dir='/private/tmp')
+        temporary = tempfile.TemporaryDirectory(prefix='m4-rerun-read-', dir=test_directory('/private/tmp'))
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         workspace = root / 'workspace'
@@ -112,7 +114,7 @@ class GraphRerunReadTests(unittest.TestCase):
 
 class GraphRerunActionTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix='m4-rerun-action-', dir='/private/tmp')
+        temporary = tempfile.TemporaryDirectory(prefix='m4-rerun-action-', dir=test_directory('/private/tmp'))
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         workspace = root / 'workspace'
@@ -348,7 +350,7 @@ class GraphRerunActionTests(unittest.TestCase):
 
 class LocalActionStoreTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix='m4-local-action-', dir='/private/tmp')
+        temporary = tempfile.TemporaryDirectory(prefix='m4-local-action-', dir=test_directory('/private/tmp'))
         self.addCleanup(temporary.cleanup)
         self.store = Store(Path(temporary.name) / 'ledger.db')
         self.addCleanup(self.store.close)
@@ -398,7 +400,7 @@ class LocalActionStoreTests(unittest.TestCase):
 
 class GraphUpgradeTests(unittest.TestCase):
     def test_same_release_does_not_change_access_revision_on_restart(self):
-        with tempfile.TemporaryDirectory(prefix='m4-graph-restart-', dir='/private/tmp') as temporary:
+        with tempfile.TemporaryDirectory(prefix='m4-graph-restart-', dir=test_directory('/private/tmp')) as temporary:
             data = Path(temporary) / 'data'
             store = ledger(data)
             self.addCleanup(store.close)
@@ -412,7 +414,7 @@ class GraphUpgradeTests(unittest.TestCase):
             self.assertEqual(store.get_plugin_access('graph'), before)
 
     def test_known_release_upgrades_and_unknown_entry_is_untouched(self):
-        with tempfile.TemporaryDirectory(prefix='m4-graph-upgrade-', dir='/private/tmp') as temporary:
+        with tempfile.TemporaryDirectory(prefix='m4-graph-upgrade-', dir=test_directory('/private/tmp')) as temporary:
             root = Path(temporary)
             source, installed = root / 'source', root / 'installed'
             source.mkdir()

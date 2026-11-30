@@ -2,6 +2,8 @@
 
 import json
 from pathlib import Path
+
+from .safe_temp import fixture_data, isolated_fixture
 import shutil
 import subprocess
 import sys
@@ -94,7 +96,7 @@ def write_project(root, project):
 class GraphReady:
     def __init__(self, testmode):
         self.backend = testmode.backend
-        self.data = self.backend.data_dir.resolve()
+        self.data = fixture_data(self.backend.data_dir)
         self.root = self.data.parent
         self.workspace = self.root / 'workspace'
         self.projects = {name: self.workspace / path for name, path in PROJECTS.items()}
@@ -108,7 +110,7 @@ class GraphReady:
     def isolated(self):
         connector = self.backend.connectors.get('claude-code')
         return (getattr(connector, 'workspace', None) == self.workspace
-                and self.root.is_relative_to(Path('/tmp').resolve())
+                and isolated_fixture(self.root, Path('/tmp').resolve())
                 and self.data.name == 'data')
 
     def setup(self, request):

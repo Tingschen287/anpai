@@ -21,6 +21,8 @@ from core.connectors.wiring import production_connectors
 
 from test_service import request
 
+from core.testing.safe_temp import test_directory
+
 
 FAKE = """
 import json
@@ -65,7 +67,7 @@ class ProductionTriageTests(unittest.TestCase):
         self.check_entry(explicit=False)
 
     def check_entry(self, *, explicit):
-        tmp_root = '/private/tmp' if sys.platform == 'darwin' else None
+        tmp_root = test_directory('/private/tmp' if sys.platform == 'darwin' else None)
         with tempfile.TemporaryDirectory(prefix='anpai-triage-entry-', dir=tmp_root) as tmp:
             directory = Path(tmp).resolve()
             executable = directory / 'fake-claude'
@@ -111,7 +113,7 @@ class ProductionTriageTests(unittest.TestCase):
                 runpy.run_module('core.api', run_name='__main__')
 
     def test_override_launches_the_validated_path_when_candidate_changes(self):
-        tmp_root = '/private/tmp' if sys.platform == 'darwin' else None
+        tmp_root = test_directory('/private/tmp' if sys.platform == 'darwin' else None)
         with tempfile.TemporaryDirectory(prefix='anpai-triage-entry-', dir=tmp_root) as tmp:
             directory = Path(tmp).resolve()
             first, second = (directory / candidate / 'claude' for candidate in ('first', 'second'))

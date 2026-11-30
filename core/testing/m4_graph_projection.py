@@ -3,6 +3,8 @@ import asyncio
 from hashlib import sha256
 import json
 from pathlib import Path
+
+from .safe_temp import fixture_data, isolated_fixture
 import sys
 from tempfile import NamedTemporaryFile
 import time
@@ -31,7 +33,7 @@ class GraphProjection:
         self.backend = testmode.backend
         self.runtime = self.backend.m3
         self.store = self.backend.store
-        self.data = self.backend.data_dir.resolve()
+        self.data = fixture_data(self.backend.data_dir)
         self.root = self.data.parent
         self.workspace = self.root / 'workspace'
         self.audit = self.root / 'graph-projection-probe'
@@ -62,7 +64,7 @@ class GraphProjection:
         connector = self.backend.connectors.get('claude-code')
         check(request == COMMANDS and not self.started and self.runtime.graph_builtin is not None,
               'point 07 needs a fresh built-in Graph')
-        check(self.root.is_relative_to(Path('/private/tmp')) and self.data.name == 'data'
+        check(isolated_fixture(self.root, Path('/private/tmp')) and self.data.name == 'data'
               and getattr(connector, 'workspace', None) == self.workspace, 'point 07 isolation mismatch')
         for directory in (self.left, self.right):
             check(directory.resolve() == directory, 'point 07 project must be link-free')

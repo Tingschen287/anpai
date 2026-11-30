@@ -216,7 +216,7 @@ private final class SettingsLiveFixture {
         let repo = env["ANPAI_M4_PRODUCT_ROOT"].map { URL(fileURLWithPath: $0) }
             ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent()
-        root = URL(fileURLWithPath: "/private/tmp")
+        root = try TestScratch.directory(fallback: URL(fileURLWithPath: "/private/tmp"))
             .appendingPathComponent("ps-" + UUID().uuidString.prefix(8))
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -238,6 +238,7 @@ private final class SettingsLiveFixture {
         process.environment = ["HOME": root.path, "TMPDIR": root.path, "LC_ALL": "C",
                                "PATH": guards.path + ":/usr/bin:/bin:/usr/sbin:/sbin",
                                "PYTHONDONTWRITEBYTECODE": "1"]
+        if let selected = env["ANPAI_TEST_TMP_ROOT"] { process.environment?["ANPAI_TEST_TMP_ROOT"] = selected }
         process.standardInput = stdin
         process.standardOutput = stdout
         process.standardError = FileHandle.nullDevice
@@ -330,7 +331,7 @@ private func planJSON(id: String = "daily", kind: String = "daily", schedule: St
 
 @MainActor
 private func makeSettingsClient(_ transport: SettingsTransport) throws -> (APIClient, URL) {
-    let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+    let directory = try TestScratch.directory(fallback: URL(fileURLWithPath: "/private/tmp", isDirectory: true))
         .appendingPathComponent("ps-settings-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))",
                                 isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,

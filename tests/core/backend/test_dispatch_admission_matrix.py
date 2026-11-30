@@ -15,6 +15,8 @@ from core.store import StoreError
 from core.testing import TestMode, load
 from test_tasks import FakeConnector, TaskFixture, close_dispatch_fixture
 
+from core.testing.safe_temp import test_directory
+
 
 LEASES = ('none', 'same_principal', 'other_principal', 'expired_window')
 TURNS = ('idle', 'running', 'inbox_reserved')
@@ -129,7 +131,7 @@ class GraphAdmissionMatrix(MatrixCases, unittest.TestCase):
 
     def setUp(self):
         from core.testing.m4_graph_dispatch import GraphDispatch
-        temp = tempfile.TemporaryDirectory(prefix='m4-matrix-', dir='/private/tmp')
+        temp = tempfile.TemporaryDirectory(prefix='m4-matrix-', dir=test_directory('/private/tmp'))
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
         workspace = root / 'workspace'

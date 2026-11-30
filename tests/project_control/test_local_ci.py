@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+
+from core.testing.safe_temp import test_directory
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,7 +19,7 @@ SHA = "a" * 40
 
 class LocalCIFixtureTests(unittest.TestCase):
     def setUp(self):
-        temp_root = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+        temp_root = test_directory("/private/tmp" if Path("/private/tmp").is_dir() else "/tmp")
         self.temporary = tempfile.TemporaryDirectory(prefix="anpai-local-ci-test-", dir=temp_root)
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
@@ -24,6 +27,9 @@ class LocalCIFixtureTests(unittest.TestCase):
         checks.mkdir(parents=True)
         for name in ("local-ci.sh", "controller_tests.py"):
             shutil.copy2(ROOT / "scripts/checks" / name, checks / name)
+        helper = self.root / "repo/core/testing/safe_temp.py"
+        helper.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / "core/testing/safe_temp.py", helper)
         self.entry = checks / "local-ci.sh"
         self.home = self.root / "home"
         self.bin = self.root / "bin"
@@ -67,11 +73,16 @@ case "$1:$2" in
         mkdir -p "$4/scripts/checks"
         cp "$FAKE_SMOKE" "$4/scripts/checks/smoke.sh"
         touch "$4/.git"
+        if [ -n "${FAKE_LOG_LINK:-}" ]; then
+            for d in "$ANPAI_TEST_TMP_ROOT"/anpai-local-ci-log.*; do
+                /bin/ln -s "$FAKE_LOG_LINK" "$d/$FAKE_SHA.log"
+            done
+        fi
         ;;
     worktree:remove)
         if [ "${FAKE_REMOVE_FAIL:-0}" = 1 ]; then exit 1; fi
         case "$4" in
-            /private/tmp/anpai-local-ci.*/tree|/tmp/anpai-local-ci.*/tree) rm -rf -- "$4" ;;
+            /private/tmp/anpai-local-ci.*/tree|/tmp/anpai-local-ci.*/tree|"${ANPAI_TEST_TMP_ROOT:-__unset__}"/anpai-local-ci.*/tree) rm -rf -- "$4" ;;
             *) exit 97 ;;
         esac
         ;;
@@ -99,6 +110,8 @@ printf '%s\\n' '{"context":"local/smoke","state":"success"}'
             "FAKE_SMOKE_CAPTURE": str(self.capture),
             "FAKE_VENV_PYTHON": str(venv_python),
         }
+        if "ANPAI_TEST_TMP_ROOT" in os.environ:
+            self.env["ANPAI_TEST_TMP_ROOT"] = str(self.root)
 
     def project(self, name):
         path = self.root / name
@@ -168,6 +181,38 @@ printf '%s\\n' '{"context":"local/smoke","state":"success"}'
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.capture.read_text(encoding="utf-8"), str(self.fixture))
 
+    @staticmethod
+    def log_path(result):
+        line = next(row for row in result.stdout.splitlines() if row.startswith("local-ci: log "))
+        return Path(line.removeprefix("local-ci: log "))
+
+    def test_isolated_runs_keep_separate_logs(self):
+        first = self.run_entry(SHA, str(self.fixture))
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        first_log = self.log_path(first)
+        before = first_log.read_bytes()
+        second = self.run_entry(SHA, str(self.fixture))
+        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+        second_log = self.log_path(second)
+        if "ANPAI_TEST_TMP_ROOT" in self.env:
+            self.assertNotEqual(first_log, second_log)
+        self.assertEqual(first_log.read_bytes(), before)
+        self.assertIn(b"smoke: ok", second_log.read_bytes())
+
+    def test_isolated_log_symlink_is_not_followed(self):
+        if "ANPAI_TEST_TMP_ROOT" not in self.env:
+            result = self.run_entry(SHA, str(self.fixture))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return
+        target = self.root / "protected-log"
+        target.write_text("keep", encoding="utf-8")
+        self.env["FAKE_LOG_LINK"] = str(target)
+        result = self.run_entry(SHA, str(self.fixture))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("could not save log", result.stderr)
+        self.assertEqual(target.read_text(encoding="utf-8"), "keep")
+        self.assertTrue(self.log_path(result).is_symlink())
+
     def test_worktree_removal_failure_fails_the_run_and_keeps_the_log(self):
         self.env["FAKE_REMOVE_FAIL"] = "1"
         result = self.run_entry(SHA, str(self.fixture))
@@ -175,13 +220,16 @@ printf '%s\\n' '{"context":"local/smoke","state":"success"}'
         remove = next(line for line in calls.splitlines() if "worktree remove --force " in line)
         tree = Path(remove.rsplit(" ", 1)[1])
         self.assertRegex(tree.parent.name, r"^anpai-local-ci\.[A-Za-z0-9]+$")
-        self.assertIn(tree.parent.parent, (Path("/private/tmp"), Path("/tmp")))
+        expected = self.env.get("ANPAI_TEST_TMP_ROOT", "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp")
+        self.assertEqual(tree.parent.parent.resolve(), Path(expected).resolve())
         self.addCleanup(shutil.rmtree, tree.parent)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(f"worktree cleanup failed: {tree}", result.stderr)
         self.assertTrue((tree / ".git").exists())
         self.assertIn("state=failure", calls)
-        log = self.home / "ai/tmp/local-ci" / f"{SHA}.log"
+        log = self.log_path(result)
+        expected_parent = self.root if "ANPAI_TEST_TMP_ROOT" in self.env else self.home / "ai/tmp/local-ci"
+        self.assertEqual(log.parent.parent if "ANPAI_TEST_TMP_ROOT" in self.env else log.parent, expected_parent)
         self.assertIn("smoke: ok", log.read_text(encoding="utf-8"))
 
 

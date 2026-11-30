@@ -18,10 +18,12 @@ from core.testing.m4_graph_dispatch import GraphDispatch
 from core.testing.m4_graph_ready import control, write
 from test_tasks import close_dispatch_fixture
 
+from core.testing.safe_temp import test_directory
+
 
 class GraphDispatchTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='m4-dispatch-', dir='/private/tmp')
+        temp = tempfile.TemporaryDirectory(prefix='m4-dispatch-', dir=test_directory('/private/tmp'))
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.workspace = self.root / 'workspace'

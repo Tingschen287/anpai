@@ -10,6 +10,8 @@ from unittest.mock import patch
 
 from core.store import graph_read
 
+from core.testing.safe_temp import test_directory
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -22,7 +24,7 @@ def canonical(value):
 
 class GraphReadTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix="graph-read-", dir="/private/tmp")
+        self.temp = tempfile.TemporaryDirectory(prefix="graph-read-", dir=test_directory('/private/tmp'))
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name) / "project"
         self.root.mkdir()

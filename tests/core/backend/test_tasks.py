@@ -15,6 +15,8 @@ from core.backend.registry import validate
 from core.store import StoreError
 from core.testing.m4_graph_ready import control, write, write_project
 
+from core.testing.safe_temp import test_directory
+
 
 def close_dispatch_fixture(case, backend):
     """Stop test work before the fixture closes its ledger."""
@@ -212,7 +214,7 @@ class TaskTests(TaskFixture):
         self.assertEqual(self.call('get_tasks_id', id=task['id'])[1], task)
 
     def test_graph_owned_task_first_dispatch_preserves_graph_state(self):
-        project_temp = tempfile.TemporaryDirectory(prefix='m4-task-graph-', dir='/private/tmp')
+        project_temp = tempfile.TemporaryDirectory(prefix='m4-task-graph-', dir=test_directory('/private/tmp'))
         self.addCleanup(project_temp.cleanup)
         workspace = Path(project_temp.name) / 'workspace'
         (workspace / 'test').mkdir(parents=True)

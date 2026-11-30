@@ -17,6 +17,8 @@ import unittest
 from unittest.mock import patch
 import uuid
 
+from core.testing.safe_temp import test_directory
+
 
 ROOT = Path(__file__).resolve().parents[3]
 BOT = {'name': 'synthetic', 'avatar': 'S', 'type': 'lead', 'mode': 'resident',
@@ -61,8 +63,7 @@ class InboxTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ))
         os.environ.pop('CI', None)
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='msi-', dir='/private/tmp'
-                                                                         if sys.platform == 'darwin' else None)))
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='msi-', dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))))
         (self.root / 'ws' / 'studio').mkdir(parents=True)
         (self.root / 'ws' / 'worker').mkdir()
         (self.root / 'ws' / BOT['brief']).write_text('Synthetic job brief', encoding='utf-8')

@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from core.testing.safe_temp import test_directory
+
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/checks/controller_tests.py"
 spec = importlib.util.spec_from_file_location("controller_tests", SCRIPT)
@@ -48,7 +50,7 @@ class ControllerSuiteGateTests(unittest.TestCase):
         self.assertIsNotNone(controller_tests.fixture_error("relative"))
 
     def test_fixture_requires_graph_and_no_symlinks(self):
-        temporary_root = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+        temporary_root = test_directory("/private/tmp" if Path("/private/tmp").is_dir() else "/tmp")
         with tempfile.TemporaryDirectory(dir=temporary_root) as directory:
             project = Path(directory) / "project"
             project.mkdir()
@@ -67,7 +69,7 @@ class ControllerSuiteGateTests(unittest.TestCase):
             self.assertIn("must be inside /tmp", controller_tests.fixture_error(str(root)))
 
     def test_symlink_to_outside_temporary_roots_is_refused(self):
-        temporary_root = "/private/tmp" if Path("/private/tmp").is_dir() else "/tmp"
+        temporary_root = test_directory("/private/tmp" if Path("/private/tmp").is_dir() else "/tmp")
         with tempfile.TemporaryDirectory(dir=temporary_root) as directory:
             link = Path(directory) / "outside"
             link.symlink_to("/", target_is_directory=True)

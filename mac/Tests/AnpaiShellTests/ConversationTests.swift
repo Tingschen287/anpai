@@ -72,7 +72,8 @@ private final class InboxProofSocket: @unchecked Sendable {
     private var received: [String: String] = [:]
 
     init() throws {
-        directory = URL(fileURLWithPath: "/private/tmp/apb-\(UUID().uuidString.prefix(8))")
+        directory = try TestScratch.directory(fallback: URL(fileURLWithPath: "/private/tmp"))
+            .appendingPathComponent("apb-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         path = directory.appendingPathComponent("proof.sock").path

@@ -18,6 +18,8 @@ from core.backend import Backend, ledger
 from core.testing.m4_graph_ready import control, write, write_project
 from plugins.graph import plugin
 
+from core.testing.safe_temp import test_directory
+
 
 OTHER_PANEL = {'id': 'status', 'title': 'Other', 'slot': 'right', 'kind': 'list',
                'data': {'items': [{'id': 'ready', 'label': 'Ready'}]}}
@@ -93,7 +95,7 @@ class PanelBoundTests(unittest.IsolatedAsyncioTestCase):
 
 class GraphPanelHostTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(dir='/private/tmp')
+        temporary = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp'))
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.workspace = self.root / 'workspace'

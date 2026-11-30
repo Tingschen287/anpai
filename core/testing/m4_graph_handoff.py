@@ -1,6 +1,8 @@
 """Point 04: real Runs, fake CLI, and synthetic controller projects."""
 import json
 from pathlib import Path
+
+from .safe_temp import fixture_data, isolated_fixture
 import threading
 import time
 
@@ -14,7 +16,7 @@ class GraphHandoff:
     def __init__(self, testmode):
         self.testmode, self.backend = testmode, testmode.backend
         self.store = self.backend.store
-        self.data = self.backend.data_dir.resolve()
+        self.data = fixture_data(self.backend.data_dir)
         self.root = self.data.parent
         self.workspace = self.root / 'workspace'
         self.cases, self.active = {}, None
@@ -33,7 +35,7 @@ class GraphHandoff:
 
     def setup(self, request):
         if (request != {'op': 'm4', 'cmd': 'setup', 'point': '04'} or self.cases
-                or not self.root.is_relative_to(Path('/private/tmp')) or self.data.name != 'data'
+                or not isolated_fixture(self.root, Path('/private/tmp')) or self.data.name != 'data'
                 or self.backend.m3.graph_builtin is None
                 or getattr(self.backend.connectors.get('fake'), 'workspace', None) != self.workspace):
             raise ValueError('point 04 requires an isolated Graph fixture service')

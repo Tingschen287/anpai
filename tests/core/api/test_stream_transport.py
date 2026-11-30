@@ -19,6 +19,8 @@ from core.backend.events import StoreEvents, ledger
 from core.store import Store
 from test_service import read_exact, request, upgrade
 
+from core.testing.safe_temp import test_directory
+
 
 def raw_frame(sock):
     first, size = read_exact(sock, 2)
@@ -48,7 +50,7 @@ class StreamTransportTests(unittest.TestCase):
     def test_startup_retention_configuration(self):
         root = Path(__file__).resolve().parents[3]
         for args, env_limit, count in (([], '2', 2), (['--stream-max-events', '1'], '5', 1)):
-            with self.subTest(args=args), tempfile.TemporaryDirectory(prefix='p17-', dir='/tmp') as directory:
+            with self.subTest(args=args), tempfile.TemporaryDirectory(prefix='p17-', dir=test_directory('/tmp')) as directory:
                 with ledger(directory) as store:
                     epoch = store.epoch
                     for number in range(4):

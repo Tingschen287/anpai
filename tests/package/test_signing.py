@@ -17,6 +17,8 @@ from unittest import mock
 from core.identity.bridge import HumanProofBridge
 from core.identity.mac_peer import MacSignedPeer
 
+from core.testing.safe_temp import test_directory
+
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location('service_launch', ROOT / 'mac/Resources/service-launch.py')
 launcher = importlib.util.module_from_spec(spec)
@@ -141,7 +143,7 @@ class SigningConfigurationTests(unittest.TestCase):
 class RealSignedPeerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.tmp = tempfile.TemporaryDirectory(prefix='anpai-peer-', dir='/private/tmp')
+        cls.tmp = tempfile.TemporaryDirectory(prefix='anpai-peer-', dir=test_directory('/private/tmp'))
         cls.root = Path(cls.tmp.name)
         source = cls.root / 'peer.c'
         source.write_text(r'''

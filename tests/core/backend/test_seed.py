@@ -12,6 +12,8 @@ from pathlib import Path
 
 from core.backend import Backend, Connector, ledger, seed
 
+from core.testing.safe_temp import test_directory
+
 ROOT = Path(__file__).resolve().parents[3]
 BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident', 'studio': 'm1',
        'brief': 'm1/brief.md', 'executors': [{'cli': 'claude-code', 'model': 'sonnet', 'effort': 'low'}],
@@ -61,7 +63,7 @@ class ServiceSeedTests(unittest.TestCase):
     """The real entry point: seeding is wired in core/api/__main__.py, not in backend.start()."""
 
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
+        tmp = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / 'ws').mkdir()
