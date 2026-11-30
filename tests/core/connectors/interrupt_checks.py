@@ -210,8 +210,11 @@ class InterruptChecks:
         turn = self.send(mode='real_command', tag='read-before')
         self.ready(turn)
         self.child_identity('read-before')
-        with patch.object(self.cli, '_process_info', side_effect=OSError(errno.EIO, 'synthetic')), \
-             patch('os.killpg') as killpg:
+        # Keep the injected read error out of the background sampler, which
+        # must still be able to verify the child on the next interrupt.
+        with (self.gate.lock,
+              patch.object(self.cli, '_process_info', side_effect=OSError(errno.EIO, 'synthetic')),
+              patch('os.killpg') as killpg):
             with self.assertRaises(ConnectorError):
                 self.cli.interrupt(self.session, **self.lease())
             killpg.assert_not_called()
@@ -343,8 +346,32 @@ class InterruptChecks:
                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
         self.addCleanup(lambda: (outside.terminate(), outside.wait(timeout=3)) if outside.poll() is None else None)
-        for tag in ('target', 'other-turn', 'other-bot'):
-            kwargs = dict(command=self.cli.command, model=self.cli.model, turn_timeout=8, cancel_timeout=1)
+
+        process_table = self.cli._process_table
+
+        def fixture_process_table():
+            table = process_table()
+            if table is not None:
+                # Use kernel observations for the entire synthetic inventory.
+                # Host processes that come and go do not belong to this case.
+                fixture_pids = {outside.pid, *(turn.process.pid for turn in turns),
+                                *(child[0] for child in children)}
+                for pid in table.keys() - fixture_pids:
+                    del table[pid]
+            return table
+
+        self.enterContext(patch.object(type(self.cli), '_process_table',
+                                       staticmethod(fixture_process_table)))
+        def stop(cli, turn):
+            if not turn.drained.is_set():
+                cli._kill(turn)
+                turn.wait(8)
+
+        tags = ('target', 'other-turn', 'other-bot')
+        for tag in tags:
+            # The earlier turns must stay live while the other fake CLIs start.
+            # Use the normal connector lifetime and bound each test wait below.
+            kwargs = dict(command=self.cli.command, model=self.cli.model, cancel_timeout=1)
             if isinstance(self.cli, CodexConnector):
                 kwargs['effort'] = 'low'
             cli = type(self.cli)(gate, **kwargs)
@@ -354,11 +381,19 @@ class InterruptChecks:
             turn = cli.send(session, tag, json.dumps(dict(mode='real_command', tag=tag, native=tag)), **self.lease())
             clients.append((cli, session))
             turns.append(turn)
+            self.addCleanup(stop, cli, turn)
+        for tag, turn in zip(tags, turns):
+            self.ready(turn)
             children.append(self.child_identity(tag))
-            self.addCleanup(lambda cli=cli, turn=turn: cli._kill(turn) if not turn.drained.is_set() else None)
-        clients[0][0].interrupt(clients[0][1], **self.lease())
-        turns[0].wait(8)
-        self.assertEqual(turns[0].state, 'interrupted')
+
+        with (patch('os.kill', wraps=os.kill) as kill,
+              patch('os.killpg', wraps=os.killpg) as killpg):
+            clients[0][0].interrupt(clients[0][1], **self.lease())
+            turns[0].wait(8)
+        self.assertLessEqual({call.args[0] for call in kill.call_args_list if call.args[1]}, {children[0][0]})
+        self.assertLessEqual({call.args[0] for call in killpg.call_args_list if call.args[1]}, {turns[0].process.pid})
+        self.assertEqual(turns[0].state, 'interrupted',
+                         self.stop_diagnostics(turns[0], turns[0].read(timeout=1)))
         self.assert_stopped(children[0])
         self.assertIsNone(outside.poll())
         for turn, child in zip(turns[1:], children[1:]):
@@ -367,5 +402,5 @@ class InterruptChecks:
         for (cli, session), turn, child in zip(clients[1:], turns[1:], children[1:]):
             cli.interrupt(session, **self.lease())
             turn.wait(8)
-            self.assertEqual(turn.state, 'interrupted')
+            self.assertEqual(turn.state, 'interrupted', self.stop_diagnostics(turn, turn.read(timeout=1)))
             self.assert_stopped(child)

@@ -4,7 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,7 +13,7 @@ from core.backend import Backend, ledger
 from core.backend.events import rows
 from core.store import StoreError
 from core.testing import TestMode, load
-from test_tasks import FakeConnector, TaskFixture
+from test_tasks import FakeConnector, TaskFixture, close_dispatch_fixture
 
 
 LEASES = ('none', 'same_principal', 'other_principal', 'expired_window')
@@ -103,7 +103,7 @@ class NonGraphAdmissionMatrix(MatrixCases, TaskFixture):
         self.addCleanup(self.store.close)
         self.driver = CountingConnector(self.directory.parent / 'workspace')
         self.backend = Backend(self.store, self.directory, {'fake': self.driver})
-        self.addCleanup(self.backend.close)
+        close_dispatch_fixture(self, self.backend)
 
     def setUp(self):
         super().setUp()
@@ -140,7 +140,7 @@ class GraphAdmissionMatrix(MatrixCases, unittest.TestCase):
         self.store = ledger(root / 'data')
         self.addCleanup(self.store.close)
         self.backend = Backend(self.store, root / 'data', testmode.connectors(self.store, workspace, root / 'data'))
-        self.addCleanup(self.backend.close)
+        close_dispatch_fixture(self, self.backend)
         testmode.attach(self.backend)
         self.backend.m3.start()
         testmode.prepare()
@@ -156,7 +156,7 @@ class GraphAdmissionMatrix(MatrixCases, unittest.TestCase):
                      'model': 'fixture-model', 'effort': 'low'}
         self.driver = self.backend.connectors['fake']
 
-    def delayed_controller(self, read_delay, start_delay=0, after_start_delay=0):
+    def delayed_controller(self, read_delay, start_delay=0):
         """Delay real controller subprocesses against the isolated synthetic project."""
         from core.backend import graph_dispatch
         original = graph_dispatch.CONTROLLER
@@ -168,12 +168,27 @@ class GraphAdmissionMatrix(MatrixCases, unittest.TestCase):
             "command = sys.argv[sys.argv.index('--format') + 2]\n"
             f"time.sleep({read_delay!r} if command == 'read-project' else "
             f"{start_delay!r} if command == 'start' else 0)\n"
-            'try:\n'
-            "    runpy.run_path(target, run_name='__main__')\n"
-            'except SystemExit as exc:\n'
-            f"    if command == 'start' and exc.code in (0, None): time.sleep({after_start_delay!r})\n"
-            '    raise\n', encoding='utf-8')
+            "runpy.run_path(target, run_name='__main__')\n", encoding='utf-8')
         return patch.object(graph_dispatch, 'CONTROLLER', shim)
+
+    @contextmanager
+    def expire_budget_after_start(self):
+        from core.backend import dispatching, graph_dispatch
+        now = time.monotonic()
+        clock = SimpleNamespace(monotonic=lambda: now, time_ns=time.time_ns)
+        controller = graph_dispatch._controller
+
+        def advance_after_start(root, command, *args, **kwargs):
+            nonlocal now
+            result = controller(root, command, *args, **kwargs)
+            if command == 'start':
+                now += graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS
+            return result
+
+        with (patch.object(dispatching, 'time', clock),
+              patch.object(graph_dispatch, 'time', clock),
+              patch.object(graph_dispatch, '_controller', advance_after_start)):
+            yield
 
     def test_slow_controller_keeps_same_lease_until_cli_handoff(self):
         self.initial_sessions = set(self.driver.sessions)
@@ -214,14 +229,12 @@ class GraphAdmissionMatrix(MatrixCases, unittest.TestCase):
                          tuple(renewed[0][key] for key in ('resource_id', 'lease_id', 'generation')))
 
     def test_controller_total_budget_expires_after_start_without_local_residue(self):
-        from core.backend import graph_dispatch
         self.initial_sessions = set(self.driver.sessions)
         tables = ('sessions', 'input_resources', 'session_input_resources', 'input_leases',
                   'input_lease_history', 'session_turns', 'runs', 'run_input_leases',
                   'messages', 'session_messages')
         before = {table: rows(self.store, f'SELECT * FROM {table}') for table in tables}
-        with self.delayed_controller(.8, after_start_delay=1.5), \
-                patch.object(graph_dispatch, 'CONTROLLER_TOTAL_BUDGET_SECONDS', 1.5, create=True):
+        with self.expire_budget_after_start():
             with self.assertRaises(APIError) as failure:
                 self.backend.handle('post_runs', {}, {}, self.body, {'Idempotency-Key': 'controller-budget'})
             status = failure.exception.status
@@ -238,14 +251,12 @@ class GraphAdmissionMatrix(MatrixCases, unittest.TestCase):
         self.assertEqual(set(self.driver.sessions), self.initial_sessions)
 
     def test_role_controller_budget_discards_prepared_session(self):
-        from core.backend import graph_dispatch
         self.initial_sessions = set(self.driver.sessions)
         tables = ('sessions', 'input_resources', 'session_input_resources', 'input_leases',
                   'input_lease_history', 'session_turns', 'runs', 'run_input_leases',
                   'messages', 'session_messages')
         before = {table: rows(self.store, f'SELECT * FROM {table}') for table in tables}
-        with self.delayed_controller(.8, after_start_delay=1.5), \
-                patch.object(graph_dispatch, 'CONTROLLER_TOTAL_BUDGET_SECONDS', 1.5):
+        with self.expire_budget_after_start():
             status, result = self.backend.handle(
                 'post_task_dispatch', {'id': self.case['task']}, {}, self.case['body'],
                 {'Idempotency-Key': 'role-controller-budget', **self.case['headers']})

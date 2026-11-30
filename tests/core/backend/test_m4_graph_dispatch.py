@@ -16,6 +16,7 @@ from core.store.dispatch import DispatchLedger
 from core.testing import TestMode, load
 from core.testing.m4_graph_dispatch import GraphDispatch
 from core.testing.m4_graph_ready import control, write
+from test_tasks import close_dispatch_fixture
 
 
 class GraphDispatchTests(unittest.TestCase):
@@ -32,7 +33,7 @@ class GraphDispatchTests(unittest.TestCase):
         self.addCleanup(self.store.close)
         connectors = self.testmode.connectors(self.store, self.workspace, self.root / 'data')
         self.backend = Backend(self.store, self.root / 'data', connectors)
-        self.addCleanup(self.backend.close)
+        close_dispatch_fixture(self, self.backend)
         self.testmode.attach(self.backend)
         self.backend.m3.start()
         self.testmode.prepare()
