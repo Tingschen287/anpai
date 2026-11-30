@@ -295,8 +295,10 @@ def evidence_rows(reader, project, node, attempt):
     if record is None or not record['submissions']:
         denied('EVIDENCE_NOT_FOUND')
     events = submission_events(reader, root, summary, project, record['submissions'])
+    latest_attempt = max(item['attempt'] for item in result['node']['attempts'])
     scope = digest([project, node, attempt])[:20]
     items = []
+    read_paths = {}
     for submission in record['submissions']:
         try:
             event = events[submission['event_id']]
@@ -337,6 +339,13 @@ def evidence_rows(reader, project, node, attempt):
                     item_id = scope + '-' + digest([submission['event_id'], kind, index, path, sha, typ])
                     items.append({'id': item_id, 'path': path, 'kind': kind,
                                   'type': typ, 'submitted_sha256': sha})
+                    read_paths[item_id] = path
+                    if attempt != latest_attempt:
+                        snapshot_path = reference_path(descriptor['snapshot_path'])
+                        snapshot_prefix = f'{PurePosixPath(submission["manifest_path"]).parent}/snapshots/'
+                        if not snapshot_path.startswith(snapshot_prefix):
+                            denied('GRAPH_BINDING_MISMATCH')
+                        read_paths[item_id] = snapshot_path
         except GraphReadError as exc:
             denied(exc.code)
         except (KeyError, TypeError, ValueError):
@@ -344,13 +353,13 @@ def evidence_rows(reader, project, node, attempt):
     items.sort(key=lambda item: item['id'])
     reader.consistent(project, root, summary)
     version = digest(['evidence', project, node, attempt, snapshot(summary), items])
-    return root, summary, items, version
+    return root, summary, items, version, read_paths
 
 
 def evidence_list(backend, params, query, body, headers):
     reader = Reader(backend, headers)
     project, node, attempt = selection(params)
-    _, _, items, version = evidence_rows(reader, project, node, attempt)
+    _, _, items, version, _ = evidence_rows(reader, project, node, attempt)
     return 200, {'project': project, 'node': node, 'attempt': attempt, 'version': version,
                  **page(items, query, ['evidence', project, node, attempt], version)}
 
@@ -363,7 +372,7 @@ def evidence_detail(backend, params, query, body, headers):
         raise APIError(400, 'INVALID_REQUEST')
     if not evidence.startswith(digest([project, node, attempt])[:20] + '-'):
         denied('GRAPH_BINDING_MISMATCH')
-    root, summary, items, version = evidence_rows(reader, project, node, attempt)
+    root, summary, items, version, read_paths = evidence_rows(reader, project, node, attempt)
     if query['version'] != version:
         raise APIError(409, 'GRAPH_SNAPSHOT_CHANGED')
     item = next((item for item in items if item['id'] == evidence), None)
@@ -371,7 +380,7 @@ def evidence_detail(backend, params, query, body, headers):
         denied('EVIDENCE_NOT_FOUND')
     try:
         verify = verify_file if item['type'] == 'file' else verify_directory
-        current = verify(root, item['path'], item['submitted_sha256'])
+        current = verify(root, read_paths[evidence], item['submitted_sha256'])
     except GraphReadError as exc:
         denied(exc.code)
     reader.consistent(project, root, summary)
