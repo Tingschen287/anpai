@@ -75,5 +75,37 @@ def fixture_data(path):
     return Path(path).resolve()
 
 
+def synthetic_account_home(data):
+    """Return a virtual account only for an explicitly validated synthetic data root."""
+    if alternate_root() is None:
+        return None
+    data = Path(data)
+    if not contains_fixture(data) or not data.is_dir():
+        raise ValueError('synthetic account needs an isolated data directory')
+    home = data / '.synthetic-account-home'
+    if home.exists() or home.is_symlink():
+        raise ValueError('synthetic account placeholder already exists')
+    return home
+
+
+def synthetic_account(data, *, triage=False):
+    """Scope account-path substitution to test code; never change the policy functions."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+
+    stack = ExitStack()
+    home = synthetic_account_home(data)
+    try:
+        if home is not None:
+            stack.enter_context(patch('core.backend._external.account_home', return_value=home))
+            stack.enter_context(patch('core.connectors.service.account_home', return_value=home))
+            if triage:
+                stack.enter_context(patch('core.connectors.triage.account_home', return_value=home))
+    except BaseException:
+        stack.close()
+        raise
+    return stack
+
+
 if __name__ == '__main__':
     print(temporary_root())

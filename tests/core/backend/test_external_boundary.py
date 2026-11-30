@@ -4,11 +4,12 @@ import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from core.backend import ConnectorError
 from core.connectors.service import ClaudeCode
 from core.connectors.policy import external_directory_identity
+from core.testing.safe_temp import synthetic_account
 
 
 class ExternalBoundaryTests(unittest.TestCase):
@@ -16,6 +17,7 @@ class ExternalBoundaryTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
+        self.enterContext(synthetic_account(self.root))
         store = SimpleNamespace(path=self.root / 'ledger.sqlite3', lease_status=Mock(), _lock=threading.RLock())
         self.connector = ClaudeCode(store, self.root / 'workspace', command=('claude', '--dangerously-skip-permissions'),
                                     allowed_tools=('Bash(anpai:*)',))
@@ -35,6 +37,18 @@ class ExternalBoundaryTests(unittest.TestCase):
             self.connector.start(self.spec, {})
         with self.assertRaises(ConnectorError):
             self.connector.start({**self.spec, 'workdir': '../workspace'}, {})
+
+    def test_real_account_ai_directory_is_still_refused(self):
+        from core.connectors import policy, service
+        self.connector.data_dir = policy.account_home() / 'ai' / 'synthetic-not-created'
+        with (patch.object(service, 'account_home', side_effect=policy.account_home),
+              patch.object(Path, 'is_dir', return_value=True) as exists,
+              patch.object(Path, 'iterdir', return_value=iter(())),
+              patch.object(service, 'verified_external_directory') as verify):
+            with self.assertRaises(ConnectorError):
+                self.connector.start(self.spec, {})
+            exists.assert_not_called()
+            verify.assert_not_called()
 
     def test_event_send_cannot_reuse_human_session(self):
         self.connector.start({'id': self.sid, 'workdir': '.'}, {})

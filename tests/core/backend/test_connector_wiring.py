@@ -20,6 +20,7 @@ from core.backend.events import rows
 from core.connectors._environment import child_environment
 from core.connectors.claude import ConnectorError
 from core.connectors.wiring import production_connectors
+from core.testing.safe_temp import synthetic_account
 
 
 class ConnectorWiringTests(unittest.TestCase):
@@ -180,7 +181,8 @@ class ConnectorWiringTests(unittest.TestCase):
                 bot = {'definition': {'executors': [{'cli': cli}]}}
                 self.assertEqual(work.isolation(bot), 'none')
                 self.assertEqual(work.restriction(bot), '外部会话隔离未就绪，已放入列表')
-        self.assertEqual(work.isolation({'definition': seed.DEFAULT}), 'tool_policy')
+        with synthetic_account(self.backend.data_dir):
+            self.assertEqual(work.isolation({'definition': seed.DEFAULT}), 'tool_policy')
         self.assertTrue(items['grok']['capabilities']['stream_json'])
         self.assertNotIn('unavailable_reason', items['grok'])
 

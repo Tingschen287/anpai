@@ -24,6 +24,7 @@ from core.connectors.service import ClaudeCode
 from core.limits import Quota
 from core.store import Store, StoreError
 from core.testing import activate
+from core.testing.safe_temp import synthetic_account
 
 LIMITS = {'bot': {'tokens': 100, 'runs': 20}, 'source': {'wakeups': 20},
           'thread': {'turns': 20, 'hops': 8}, 'global': {'tokens': 100, 'runs': 20, 'wakeups': 20}}
@@ -34,6 +35,15 @@ class ExternalWakeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
+        synthetic_claude_cases = {
+            'test_managed_hooks_are_visible_in_list_without_start',
+            'test_queued_event_rechecks_managed_policy_before_connector_start',
+            'test_managed_policy_change_at_spawn_is_reported_on_event',
+            'test_replaced_directory_after_service_check_is_refused_at_spawn',
+            'test_delayed_spawn_refusal_updates_already_delivered_event',
+        }
+        if self._testMethodName in synthetic_claude_cases:
+            self.enterContext(synthetic_account(self.root))
         config = self.root / 'test.json'
         config.write_text('{}')
         self.test = activate(config, {'ANPAI_TEST_MODE': '1'}, self.root)
@@ -757,6 +767,7 @@ class ProductionManagedPolicyWakeTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).resolve()
+        self.enterContext(synthetic_account(self.root))
         self.policy_root = self.root / 'managed-system'
         self.preferences_root = self.root / 'managed-preferences'
         self.policy_home = self.root / 'managed-home'

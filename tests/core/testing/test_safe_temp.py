@@ -91,6 +91,40 @@ class SafeTempRootTests(unittest.TestCase):
                 with self.subTest(fixture=fixture.__name__), self.assertRaises(ValueError):
                     fixture(SimpleNamespace(backend=backend))
 
+    def test_synthetic_account_is_scoped_validated_and_restored(self):
+        from core.backend import _external
+        from core.connectors import service, triage
+        originals = (_external.account_home, service.account_home, triage.account_home)
+        data = self.root / 'data'
+        data.mkdir()
+        with patch.dict(os.environ, self.env):
+            with safe_temp.synthetic_account(data, triage=True):
+                expected = data / '.synthetic-account-home'
+                self.assertEqual((_external.account_home(), service.account_home(), triage.account_home()),
+                                 (expected, expected, expected))
+            self.assertEqual((_external.account_home, service.account_home, triage.account_home), originals)
+            with self.assertRaises(ValueError):
+                safe_temp.synthetic_account(self.home, triage=True)
+            self.assertEqual((_external.account_home, service.account_home, triage.account_home), originals)
+
+    def test_synthetic_account_rolls_back_when_patch_installation_fails(self):
+        from unittest import mock
+        from core.backend import _external
+        data = self.root / 'data'
+        data.mkdir()
+        original_account = _external.account_home
+        real_patch = mock.patch
+
+        def fail_second(target, **kwargs):
+            if target == 'core.connectors.service.account_home':
+                raise RuntimeError('synthetic patch failure')
+            return real_patch(target, **kwargs)
+
+        with patch.dict(os.environ, self.env), real_patch.object(mock, 'patch', side_effect=fail_second):
+            with self.assertRaisesRegex(RuntimeError, 'synthetic patch failure'):
+                safe_temp.synthetic_account(data)
+        self.assertIs(_external.account_home, original_account)
+
     def test_group_or_world_writable_root_is_rejected(self):
         self.root.chmod(0o777)
         try:

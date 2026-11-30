@@ -32,6 +32,8 @@ class ScheduleRouteTests(unittest.TestCase):
         config.write_text('{}', encoding='utf-8')
         env = {'HOME': str(home), 'PATH': os.environ.get('PATH', os.defpath),
                'ANPAI_TEST_MODE': '1', 'TZ': 'UTC'}
+        if 'ANPAI_TEST_TMP_ROOT' in os.environ:
+            env['ANPAI_TEST_TMP_ROOT'] = test_directory(None)
         process = subprocess.Popen([sys.executable, '-B', '-m', 'core.api',
                                     '--data-dir', str(self.data), '--workspace', str(workspace),
                                     '--test-config', str(config), '--port', '0'],
