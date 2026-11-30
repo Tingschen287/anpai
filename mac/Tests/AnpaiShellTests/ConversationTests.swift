@@ -37,6 +37,9 @@ private func interruptRejectedEvent(_ seq: Int, session: String = "s1") throws -
     return .event(try decoded(AnpaiAPI.StreamEvent.self,
                               ["version": 1, "epoch": "e", "seq": seq, "type": "session.turn_event", "data": data]))
 }
+private func streamEvent(_ seq: Int, _ type: String, _ data: [String: Any]) throws -> APIStream.Update {
+    .event(try decoded(AnpaiAPI.StreamEvent.self, ["version": 1, "epoch": "e", "seq": seq, "type": type, "data": data]))
+}
 private actor ProofStub: HumanProofProviding {
     var calls: [String] = []
     var allowed: Bool
@@ -120,6 +123,9 @@ private final class InboxProofSocket: @unchecked Sendable {
 private actor ConversationTransport: APITransport {
     var requests: [URLRequest] = []
     var dropAnswer = false
+    var answerRefusal: (status: Int, code: String, message: String?)?
+    var holdAnswerResponse = false
+    var answerResponse: CheckedContinuation<Void, Never>?
     var dropResume = false
     var hasInboxRecovery = false
     var pendingInboxRecovery = false
@@ -219,6 +225,9 @@ private actor ConversationTransport: APITransport {
         return (try JSONSerialization.data(withJSONObject: object), HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
     }
     func loseAnswer() { dropAnswer = true }
+    func refuseAnswer(status: Int, code: String, message: String? = nil) { answerRefusal = (status, code, message) }
+    func pauseAnswerResponse() { holdAnswerResponse = true }
+    func finishAnswerResponse() { answerResponse?.resume(); answerResponse = nil }
     func loseResume() { dropResume = true }
     func prepareInboxRecovery() { hasInboxRecovery = true; pendingInboxRecovery = true }
     func loseInboxResponse() { dropInboxResponse = true }
@@ -275,6 +284,13 @@ private actor ConversationTransport: APITransport {
                   request.value(forHTTPHeaderField: "X-Anpai-Fence") == String(generation) else {
                 throw APIClientError.remote(status: 409, code: "CONFLICT")
             }
+        }
+        // The service answers a signed decision with its own error body: code, message, request_id.
+        if post, path.hasPrefix("/v1/decisions/"), path.hasSuffix("/answer"), let refusal = answerRefusal {
+            var error: [String: Any] = ["code": refusal.code]
+            if let message = refusal.message { error["message"] = message }
+            let body = try JSONSerialization.data(withJSONObject: ["error": error, "request_id": "fixture"])
+            return (body, HTTPURLResponse(url: request.url!, statusCode: refusal.status, httpVersion: nil, headerFields: nil)!)
         }
         var object: Any
         let lease: [String: Any] = ["session_id": "s1", "held": true, "holder": "window", "lease_id": "lease-1",
@@ -386,6 +402,10 @@ private actor ConversationTransport: APITransport {
             object = session(path.contains("/s2/") ? "s2" : "s1", state: "busy")
         case ("/v1/decisions/d1/answer", true):
             if dropAnswer { dropAnswer = false; throw URLError(.networkConnectionLost) }
+            if holdAnswerResponse {
+                holdAnswerResponse = false
+                await withCheckedContinuation { answerResponse = $0 }
+            }
             object = decision(state: "answered")
         case ("/v1/sessions/s1/resume", true):
             if rejectResume { throw APIClientError.remote(status: 409, code: "CONFLICT") }
@@ -886,6 +906,91 @@ private actor ConversationTransport: APITransport {
         await denied.answer(denied.decisions[0], option: "是")
         #expect(await deniedTransport.requests.isEmpty)
         #expect(denied.decisions[0].state == "open")
+    }
+    @Test func botEventsJoinTheRailAndAnOlderVersionNeverReplacesANewerOne() throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        func rail(_ id: String) -> AnpaiAPI.Bot? { model.bots.first { $0.id == id } }
+        func work(_ id: String) -> AnpaiAPI.Bot? { model.work.bots.first { $0.id == id } }
+        var created = bot(); created["id"] = "bot-2"; created["name"] = "新同事"
+        model.apply(try streamEvent(1, "bot.created", created))
+        #expect(model.bots.map(\.id) == ["bot", "bot-2"] && model.selectedBotID == "bot")
+        #expect(model.work.bots.map(\.id) == ["bot", "bot-2"])
+        var renamed = created; renamed["name"] = "改名后"; renamed["version"] = 2
+        model.apply(try streamEvent(2, "bot.updated", renamed))
+        #expect(rail("bot-2") == (try decoded(AnpaiAPI.Bot.self, renamed)) && work("bot-2")?.name == "改名后")
+        model.apply(try streamEvent(3, "bot.updated", renamed))  // delivered twice: nothing new
+        #expect(rail("bot-2") == (try decoded(AnpaiAPI.Bot.self, renamed)))
+        var again = renamed; again["name"] = "再改名"; again["version"] = 3
+        model.apply(try streamEvent(4, "bot.updated", again))
+        #expect(rail("bot-2") == (try decoded(AnpaiAPI.Bot.self, again)) && work("bot-2")?.name == "再改名")
+        model.apply(try streamEvent(5, "bot.updated", renamed))  // an older definition delivered later
+        model.apply(try streamEvent(6, "bot.created", created))
+        #expect(rail("bot-2") == (try decoded(AnpaiAPI.Bot.self, again)) && model.bots.count == 2)
+        model.selectBot("bot-2")
+        var fourth = again; fourth["name"] = "第四次"; fourth["version"] = 4
+        model.apply(try streamEvent(7, "bot.updated", fourth))
+        #expect(model.selectedBotID == "bot-2" && model.selectedBot?.name == "第四次")
+    }
+    @Test func anExpiredDecisionCollapsesKeepsItsAnswerAndClosesTheConfirmation() async throws {
+        let (model, transport, proof, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        let open = try decoded(AnpaiAPI.Decision.self, decision())
+        #expect(DecisionRow.showsOptions(open) && DecisionRow.isConfirming(open, in: model.decisions))
+        var expired = decision(); expired["state"] = "expired"
+        model.apply(try streamEvent(1, "decision.expired", expired))
+        #expect(model.decisions[0] == (try decoded(AnpaiAPI.Decision.self, expired)))
+        #expect(!DecisionRow.showsOptions(model.decisions[0]) && DecisionRow.status(model.decisions[0]) == "已过期")
+        #expect(!DecisionRow.isConfirming(open, in: model.decisions))  // its open sheet closes
+        #expect(DecisionRow.isConfirming(model.decisions[1], in: model.decisions))  // the other one stays
+        // A stale open copy can no longer start an answer.
+        await model.answer(open, option: "是")
+        let calls = await proof.calls, requests = await transport.requests
+        #expect(calls.isEmpty && requests.isEmpty)
+
+        let answered = try decoded(AnpaiAPI.Decision.self, decision("d2", state: "answered"))
+        #expect(DecisionRow.status(answered) == nil)  // its verified answer record needs no extra line
+        model.apply(try streamEvent(2, "decision.answered", decision("d2", state: "answered")))
+        var kept = decision("d2", state: "answered"); kept["state"] = "expired"
+        model.apply(try streamEvent(3, "decision.expired", kept))
+        #expect(model.decisions[1] == (try decoded(AnpaiAPI.Decision.self, kept)))
+        #expect(model.decisions[1].answer == "是" && model.decisions[1].answered_by == "owner" && model.decisions[1].answered_via == "signed_app")
+        #expect(DecisionRow.status(model.decisions[1]) == "已过期")
+    }
+    @Test func aRefusedAnswerShowsTheServicesReasonAndTheEventStillLands() async throws {
+        let (model, transport, proof, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.refuseAnswer(status: 409, code: "CONFLICT", message: "\u{1B}[31m决定已过期")
+        await model.answer(model.decisions[0], option: "是")
+        #expect(model.message == "答复失败 · 决定已过期")
+        #expect(model.decisions[0].state == "open" && !model.retryAnswerAvailable)  // the event has not arrived yet
+        #expect(await proof.calls == ["answer:d1:是"])
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1/answer" }.count == 1)
+        var expired = decision(); expired["state"] = "expired"
+        model.apply(try streamEvent(1, "decision.expired", expired))
+        #expect(model.decisions[0].state == "expired" && model.message == "答复失败 · 决定已过期")
+        // The service's words are the reason; its other refusals keep their fixed text.
+        await transport.refuseAnswer(status: 403, code: "HUMAN_PROOF_REQUIRED", message: "HUMAN_PROOF_REQUIRED")
+        await model.answer(model.decisions[1], option: "是")
+        #expect(model.message == "答复失败 · 证明过期或无效" && model.decisions[1].state == "open")
+        await transport.refuseAnswer(status: 503, code: "UNAVAILABLE", message: "UNAVAILABLE")
+        await model.answer(model.decisions[1], option: "是")
+        #expect(model.message == "答复结果未知 · 可重试原请求" && model.retryAnswerAvailable)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d2/answer" }.count == 2)
+    }
+    @Test func anAnswerReceiptThatLandsAfterTheExpiryEventKeepsTheRecordExpired() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.pauseAnswerResponse()
+        let answering = Task { await model.answer(model.decisions[0], option: "是") }
+        for _ in 0..<100 {
+            if await transport.requests.contains(where: { $0.url?.path == "/v1/decisions/d1/answer" }) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        model.apply(try streamEvent(1, "decision.answered", decision(state: "answered")))
+        var kept = decision(state: "answered"); kept["state"] = "expired"
+        model.apply(try streamEvent(2, "decision.expired", kept))
+        #expect(model.decisions[0].state == "expired")
+        await transport.finishAnswerResponse()
+        await answering.value
+        #expect(model.decisions[0] == (try decoded(AnpaiAPI.Decision.self, kept)))
+        #expect(model.message == nil && !model.retryAnswerAvailable)
     }
     @Test func unknownNeverResumesUntilExplicitCallAndRetainsOldRecord() async throws {
         let (model, transport, proof, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }

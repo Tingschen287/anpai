@@ -50,6 +50,26 @@ enum DisplayText {
     }
 }
 
+/// What a decision row shows besides its context: options only while it is open, then the
+/// answer record it keeps, and a state line for a decision that no longer takes an answer.
+enum DecisionRow {
+    static func showsOptions(_ decision: AnpaiAPI.Decision) -> Bool { decision.state == "open" }
+
+    /// The secondary state line; nil once the verified answer record says it all.
+    /// An expired decision reads 已过期, also under an answer it keeps.
+    static func status(_ decision: AnpaiAPI.Decision) -> String? {
+        guard decision.state == "expired" || decision.answered_by == nil || decision.answered_via == nil else { return nil }
+        return decision.state == "expired" ? "已过期" : decision.state
+    }
+
+    /// The confirmation sheet belongs to a decision that is still open in the model:
+    /// an expiry delivered while the sheet is up closes it.
+    static func isConfirming(_ confirmation: AnpaiAPI.Decision?, in decisions: [AnpaiAPI.Decision]) -> Bool {
+        guard let confirmation else { return false }
+        return decisions.contains { $0.id == confirmation.id && showsOptions($0) }
+    }
+}
+
 struct PlainExternalText: View {
     let value: String
     var body: some View {
@@ -321,7 +341,7 @@ struct DecisionsView: View {
                 ForEach(model.decisions, id: \.id) { decision in
                     VStack(alignment: .leading, spacing: Space.s) {
                         PlainExternalText(value: decision.context).font(.system(size: 15, weight: .medium))
-                        if decision.state == "open" {
+                        if DecisionRow.showsOptions(decision) {
                             ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
                                 Button { chosen[decision.id] = option } label: {
                                     HStack {
@@ -340,7 +360,10 @@ struct DecisionsView: View {
                             if let owner = decision.answered_by, let via = decision.answered_via {
                                 HStack { Image(systemName: "checkmark.seal"); Text("已验证"); PlainExternalText(value: owner); PlainExternalText(value: via) }
                                     .font(.system(size: 12)).foregroundStyle(.secondary)
-                            } else { PlainExternalText(value: decision.state).font(.system(size: 12)).foregroundStyle(.secondary) }
+                            }
+                            if let status = DecisionRow.status(decision) {
+                                PlainExternalText(value: status).font(.system(size: 12)).foregroundStyle(.secondary)
+                            }
                         }
                     }.padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
@@ -350,9 +373,12 @@ struct DecisionsView: View {
         }
         .onAppear { if let id = model.focusedDecisionID { proxy.scrollTo(id, anchor: .top) } }
         .onChange(of: model.decisions) { _, _ in
+            if !DecisionRow.isConfirming(confirmation, in: model.decisions) { confirmation = nil }
             if let id = model.focusedDecisionID { proxy.scrollTo(id, anchor: .top) }
         }
-        .confirmationDialog("确认提交所选答复？", isPresented: Binding(get: { confirmation != nil }, set: { if !$0 { confirmation = nil } })) {
+        .confirmationDialog("确认提交所选答复？", isPresented: Binding(
+            get: { DecisionRow.isConfirming(confirmation, in: model.decisions) },
+            set: { if !$0 { confirmation = nil } })) {
             if let decision = confirmation, let option = chosen[decision.id] {
                 Button("确认答复") { Task { await model.answer(decision, option: option) }; confirmation = nil }
                     .accessibilityIdentifier("decision-confirm")

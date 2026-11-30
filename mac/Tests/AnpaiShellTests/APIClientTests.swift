@@ -46,6 +46,15 @@ private func malformed(_ event: AnpaiAPI.StreamEvent) -> [String: Any] {
      "data": ["session_id": "fixture", "turn_id": "turn", "offset": "invalid"]]
 }
 private enum MalformedSource: CaseIterable { case http, httpWithoutCheckpoint, socket, invalidSocketFrame }
+/// One fixed reply for every request: the service's own error body or a stored receipt.
+private actor FixedTransport: APITransport {
+    let status: Int, body: String
+    init(_ status: Int, _ body: String) { self.status = status; self.body = body }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        (Data(body.utf8), HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+    }
+}
 private actor ReplayTransport: APITransport {
     let events: [AnpaiAPI.StreamEvent]
     var requests: [URLRequest] = []
@@ -185,7 +194,7 @@ struct APIClientTests {
     }
     @Test func allStreamTypesRoundTripAndRejectInvalidEnvelope() throws {
         let events = try eventFixtures()
-        #expect(events.count == 12)
+        #expect(events.count == 16)
         for event in events {
             #expect(try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONEncoder().encode(event)) == event)
         }
@@ -197,6 +206,33 @@ struct APIClientTests {
             let usage = try JSONDecoder().decode(AnpaiAPI.Usage.self, from: JSONEncoder().encode(turn.payload))
             #expect(usage.input_tokens == nil && usage.context_used == 161)
         } else { Issue.record("missing turn identity") }
+    }
+    @Test func onlyTheAnswerWriteReportsTheServicesReason() async throws {
+        let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
+        func client(_ status: Int, _ body: String) throws -> APIClient {
+            try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: FixedTransport(status, body))
+        }
+        func refusal(_ status: Int, _ body: String) async throws -> APIRefusal {
+            do {
+                _ = try await client(status, body).answer(decisionID: "d1", body: .init(answer: "是", proof: "p"), key: "d1")
+            } catch let refusal as APIRefusal { return refusal }
+            throw APIClientError.invalidResponse
+        }
+        let expired = #"{"error":{"code":"CONFLICT","message":"决定已过期","request_id":"fixture"}}"#
+        let late = try await refusal(409, expired)
+        #expect(late == APIRefusal(status: 409, code: "CONFLICT", message: "决定已过期"))
+        let unproven = try await refusal(403, #"{"error":{"code":"HUMAN_PROOF_REQUIRED","request_id":"fixture"}}"#)
+        #expect(unproven == APIRefusal(status: 403, code: "HUMAN_PROOF_REQUIRED", message: nil))
+        let broken = try await refusal(502, "not a service body")
+        #expect(broken == APIRefusal(status: 502, code: "INVALID_RESPONSE", message: nil))
+        let receipt = #"{"id":"d1","context":"合成问题","options":["是","否"],"recommend":"是","action":null,"action_approve_option":null,"state":"answered","answer":"是","answered_by":"owner","answered_via":"mac_signed"}"#
+        let answered = try await client(201, receipt).answer(decisionID: "d1", body: .init(answer: "是", proof: "p"), key: "d1")
+        #expect(answered.state == "answered")
+        // Every other write keeps the code only: a message never leaves APIClient.write.
+        await #expect(throws: APIClientError.remote(status: 409, code: "CONFLICT")) {
+            _ = try await client(409, expired).write(["v1", "decisions", "d1", "answer"],
+                                                      body: AnpaiAPI.AnswerInput(answer: "是", proof: "p"), key: "d1", as: AnpaiAPI.Decision.self)
+        }
     }
     @Test func requiredNullsAndPlainTextSurviveCodable() throws {
         let objects = try JSONSerialization.jsonObject(with: fixture("http.fixtures")) as! [[String: Any]]

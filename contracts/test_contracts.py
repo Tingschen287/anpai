@@ -324,6 +324,30 @@ class SchemaTests(unittest.TestCase):
         validate({'$ref':'#/components/schemas/Decision'}, empty)
         with self.assertRaises(ValidationError): validate({'$ref':'#/components/schemas/Decision'}, dict(base, answered_by=None))
 
+    def test_live_events_carry_the_whole_object_at_its_transition(self):
+        events = read('ws.fixtures.json')['positive']
+        created = next(e for e in events if e['type'] == 'bot.created')
+        updated = next(e for e in events if e['type'] == 'bot.updated')
+        self.assertLess(created['seq'], updated['seq'])
+        self.assertEqual(updated['data'], {**created['data'], 'name': updated['data']['name'], 'version': 2})
+        expired = [e['data'] for e in events if e['type'] == 'decision.expired']
+        audit = ('answer', 'answered_by', 'answered_via')
+        self.assertEqual([{k: d[k] for k in audit} for d in expired],
+                         [{k: None for k in audit}, dict(zip(audit, ('同意', 'owner', 'mac_signed')))])
+        answered = next(e['data'] for e in events if e['type'] == 'decision.answered')
+        ws = Draft202012Validator(read('ws.schema.json'))
+        envelope = lambda kind, data: {'version': 1, 'epoch': 'fixture', 'seq': 1, 'type': kind, 'data': data}
+        # The event data is the whole object: an answered decision that expires keeps its audit fields,
+        # and a created bot is the same object POST /v1/bots returns.
+        ws.validate(envelope('decision.expired', {**answered, 'state': 'expired'}))
+        ws.validate(envelope('bot.created', next(f['response'] for f in FIXTURES if f['path'] == '/v1/bots' and f['method'] == 'post')))
+        for kind, data in (('bot.created', updated['data']), ('bot.updated', {'id': 'bot-test'}),
+                           ('decision.expired', {**expired[0], 'state': 'open'}),
+                           ('decision.expired', {**expired[1], 'state': 'answered'}),
+                           ('decision.answered', expired[1])):
+            with self.subTest(kind=kind), self.assertRaises(ValidationError):
+                ws.validate(envelope(kind, data))
+
     def test_lifecycle_rpc_and_projection_authentication_shape(self):
         rpc = Draft202012Validator(read('plugin-rpc.schema.json'))
         events = read('ws.fixtures.json')['positive']

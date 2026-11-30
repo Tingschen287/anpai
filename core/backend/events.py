@@ -72,7 +72,7 @@ class StoreEvents:
         secrets = self.redaction_values()
         items = [{'version': 1, **item} for item in result['items']]
         for item in items:
-            if item['type'] in ('decision.created', 'decision.answered'):
+            if item['type'] in ('decision.created', 'decision.answered', 'decision.expired'):
                 item['data'] = decision_history(item['data'], secrets)
         return {'items': items,
                 'next_after': result['next_after']}

@@ -6,6 +6,12 @@ public enum APIClientError: Error, Equatable {
     case remote(status: Int, code: String), streamAlreadyRunning, unverifiedStreamStart
 }
 
+/// The service refused a signed answer and said why. Only APIClient.answer carries the message:
+/// the window signs in time, and the answer can still reach the service after the decision expired.
+public struct APIRefusal: Error, Equatable, Sendable {
+    public let status: Int, code: String, message: String?
+}
+
 public protocol APIEventSocket: Sendable {
     func receive() async throws -> Data
     func close()
@@ -97,7 +103,10 @@ public struct APIClient: Sendable {
         request.setValue("Bearer \(try Self.readToken(tokenFile))", forHTTPHeaderField: "Authorization")
         return request
     }
-    private struct Failure: Decodable { struct Detail: Decodable { let code: String }; let error: Detail }
+    private struct Failure: Decodable {
+        struct Detail: Decodable { let code: String; let message: String? }
+        let error: Detail
+    }
     private func send<T: Decodable>(_ request: URLRequest, as: T.Type) async throws -> (T, HTTPURLResponse) {
         let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
@@ -120,6 +129,21 @@ public struct APIClient: Sendable {
         _ path: [String], method: Method = .post, body: B, key: String,
         version: Int? = nil, lease: AnpaiAPI.LeaseHandle? = nil, as: T.Type
     ) async throws -> T {
+        try await send(try writeRequest(path, method: method, body: body, key: key, version: version, lease: lease), as: T.self).0
+    }
+    /// POST /v1/decisions/{id}/answer. The one write that reports the service's reason: the
+    /// refusal is the service's own text, and a late answer is told so instead of a bare code.
+    public func answer(decisionID: String, body: AnpaiAPI.AnswerInput, key: String) async throws -> AnpaiAPI.Decision {
+        let r = try writeRequest(["v1", "decisions", decisionID, "answer"], method: .post, body: body, key: key)
+        let (data, response) = try await transport.data(for: r)
+        guard (200..<300).contains(response.statusCode) else {
+            let detail = try? JSONDecoder().decode(Failure.self, from: data).error
+            throw APIRefusal(status: response.statusCode, code: detail?.code ?? "INVALID_RESPONSE", message: detail?.message)
+        }
+        return try JSONDecoder().decode(AnpaiAPI.Decision.self, from: data)
+    }
+    private func writeRequest<B: Encodable>(_ path: [String], method: Method, body: B, key: String,
+                                            version: Int? = nil, lease: AnpaiAPI.LeaseHandle? = nil) throws -> URLRequest {
         guard !key.isEmpty, !key.contains("\r"), !key.contains("\n"),
               method == .post || (version ?? 0) > 0 else { throw APIClientError.invalidRequest }
         var r = try request(path); r.httpMethod = method.rawValue
@@ -133,7 +157,7 @@ public struct APIClient: Sendable {
             r.setValue(lease.lease_id, forHTTPHeaderField: "X-Anpai-Lease")
             r.setValue(String(lease.generation), forHTTPHeaderField: "X-Anpai-Fence")
         }
-        return try await send(r, as: T.self).0
+        return r
     }
     public func status() async throws -> AnpaiAPI.Status { try await get(["v1", "status"], as: AnpaiAPI.Status.self) }
     public func snapshot() async throws -> AnpaiAPI.Snapshot { try await get(["v1", "snapshot"], as: AnpaiAPI.Snapshot.self) }

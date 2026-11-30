@@ -1,4 +1,5 @@
-"""Bots: POST creates version 1; PUT with If-Match adds a version, history is never rewritten."""
+"""Bots: POST creates version 1; PUT with If-Match adds a version, history is never rewritten.
+A successful write publishes the whole Bot as bot.created / bot.updated in the same transaction."""
 import uuid
 
 from core.api import APIError
@@ -29,7 +30,9 @@ def create(backend, params, query, body, headers):
             require_executor(backend, executor)
         bot = backend.store.create_bot(uuid.uuid4().hex, body['name'], body)
         pin_if_readable(backend, bot)
-        return 201, view(bot)
+        bot = view(bot)
+        backend.store.append_stream_event('bot.created', bot)
+        return 201, bot
 
     return backend.once('post_bots', params, headers, body, run)[:2]
 
@@ -46,7 +49,9 @@ def replace(backend, params, query, body, headers):
             require_executor(backend, executor)
         bot = backend.store.update_bot(params['id'], body, version, name=body['name'])
         pin_if_readable(backend, bot)
-        return 200, view(bot)
+        bot = view(bot)
+        backend.store.append_stream_event('bot.updated', bot)
+        return 200, bot
 
     return backend.once('put_bots_id', params, headers, {'body': body, 'if_match': version}, run)[:2]
 
