@@ -131,6 +131,8 @@ class Store:
         schema = Path(schema_path) if schema_path else Path(__file__).parents[2] / "contracts" / "store.sql"
         try:
             self._migrate(schema)
+            from .m5 import M5Ledger
+            self.m5 = M5Ledger(self)
         except Exception:
             self._conn.close()
             raise
@@ -450,6 +452,7 @@ class Store:
             for lease in leases:
                 self._conn.execute("UPDATE input_resources SET generation=generation+1 WHERE id=?", (lease["resource_id"],))
             self._conn.execute("DELETE FROM input_leases")
+            self.m5.recover()
         return {"sessions": sessions, "turns": turns, "runs": runs, "actions": actions, "leases": len(leases)}
 
     def create_turn(self, turn_id, session_id, *, started_at=None):
