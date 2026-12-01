@@ -7,7 +7,9 @@ Options:
       Comma or space-separated list of tool names to allow (e.g. "Bash(git *)
       Edit")
   --disable-slash-commands              Disable all skills and commands
+  --mcp-config <configs...>             Load MCP servers from JSON files or strings
   --no-chrome                           Turn off Claude in Chrome
+  --permission-mode <mode>              Permission mode (choices: "manual", "dontAsk")
   --permission-prompts <target>         Who answers permission prompts with
                                         --print: "host" (the SDK host or
                                         --permission-prompt-tool) or "none"
@@ -33,6 +35,7 @@ Options:
                                         hooks, MCP servers, custom commands and
                                         agents, output styles, workflows, custom
                                         themes, keybindings, and more) disabled
+  --settings <file-or-json>             Settings file or JSON string to load
   --strict-mcp-config                   Only use MCP servers from --mcp-config,
                                         ignoring all other MCP configurations
   --tools <tools...>                    Built-in tools to make available: "" for

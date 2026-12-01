@@ -235,7 +235,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(calls[0]['args'][-2:], ['--session-id', s['cli_session_id']])
         self.assertEqual(calls[1]['args'][-2:], ['--resume', s['cli_session_id']])
         args = calls[0]['args']
-        self.assertIn('Bash(anpai ask:*)', args[args.index('--allowedTools') + 1].split(','))
+        self.assertIn('mcp__anpai__ask', args[args.index('--allowedTools') + 1].split(','))
         self.assertEqual(args[args.index('--permission-prompts') + 1], 'none')
         history = self.http('GET', f'/v1/sessions/{s["id"]}/messages')['items']
         self.assertEqual([h.get('turn_id') for h in history], [first['turn']['id']] * 2 + [second['turn']['id']] * 2)

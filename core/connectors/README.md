@@ -79,23 +79,19 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 
 ## 主管档
 
-`ClaudeCode` 对主管 Bot（`type` 为 `supervisor` 或 `lead`，按会话锁定的 Bot 版本判定；owner 不明按主管处理）的
-人工会话使用受限启动：
-`--tools Bash,Read,Glob,Grep --allowedTools "Bash(anpai status:*),Bash(anpai ask:*),Bash(anpai task:*),Bash(anpai dispatch:*),Bash(anpai run:*)" --permission-prompts none --strict-mcp-config --disable-slash-commands --restricted --safe-mode --no-chrome`。
-Bash 只放行 `anpai status/ask/task/dispatch/run`，其中 `run` 是旧派工入口。Read、Glob、Grep 为只读工具。会询问权限的调用一律拒绝，不询问。`--restricted` 忽略用户、项目和本地设置并把
-文件工具限制在工作目录，`--safe-mode` 关闭钩子、插件、CLAUDE.md、自定义命令和代理，`--strict-mcp-config` 不加载任何
-MCP 服务（本档不传 MCP）。普通执行者会话仍只传 `--allowedTools "Bash(anpai:*)"`。
+主管人工会话只启用 `Read`、`Glob`、`Grep`。Claude Code 的 Bash 会自动批准部分只读命令，所以主管不启用 Bash。
+本地 stdio MCP 仅提供 `anpai status/ask/task/dispatch/run`，其中 `run` 保留旧派工入口。MCP 适配器把固定操作送到
+`/v1/supervisor/tools` 或旧派工路由，服务继续逐项验证身份、参数和操作权限。会话凭据走子进程环境。
 
-能力不写死。`_supervisor_launch.SwitchProbe` 在建会话、每条主管请求和实际启动前读取本机 `claude --help`
-（不调用模型、不改配置）。只有 Options 区逐行列出全部八个开关、且 `--permission-prompts` 的说明含 `none` 时，
-`ClaudeCode.supervisor_capabilities` 才返回五项能力；任一缺失、CLI 不可用、`--help` 非零退出、超时或没有输出都返回 `None`，
-`GET /v1/connectors/claude-code/supervisor-capability` 给出 `effective=false` 和指出缺失开关的 `reason`，主管会话 `403 FORBIDDEN`。
-开关核验结果按可执行文件身份（路径、inode、大小、mtime、ctime）和启动环境缓存。CLI 升级后重新核验，失败 60 秒后重试。
-每轮使用通过核验的绝对路径。带额外参数的命令覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
-选项行只认两格缩进的首个 flag，描述文字里提到的开关不算；缩进格式变了就按未证明处理。
-受限启动由 Claude Code 执行。托管策略检查覆盖启动前可读的本机设置与远端缓存，CLI 启动后下发的新策略超出检查范围。
-服务端 `SupervisorGate.authorize_request` 仍逐条检查会话操作。
-Kimi ACP、Codex 和 Grok 没有对应的已验证实现，仍按 `supervisor.json` 的原因拒绝主管会话。
+启动参数为 `--tools Read,Glob,Grep`、`--allowedTools`（五个 `mcp__anpai__*` 工具逐项列出）、
+`--permission-mode manual`、`--permission-prompts none`、`--strict-mcp-config`、`--mcp-config`（只加载本地 anpai）、
+`--settings`（关闭 hook、Claude.ai 连接器和自动记忆）、`--disable-slash-commands`、`--restricted`、`--no-chrome`。
+`--restricted` 忽略用户、项目和本地设置。普通执行者仍传 `--allowedTools "Bash(anpai:*)"`。
+
+`SwitchProbe` 读取本机 `claude --help`，只认独立选项行，并核对 `manual` 和 `none`。
+开关核验结果按可执行文件身份和环境缓存。每轮启动前重新核对，使用通过核验的绝对路径。
+缺少开关、CLI 不可用、带额外参数的启动覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
+托管策略检查覆盖启动前可读的本机设置与远端缓存。Kimi ACP、Codex 和 Grok 仍拒绝主管会话。
 
 ## 标准事件与取消
 

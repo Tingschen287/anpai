@@ -127,9 +127,9 @@ class SwitchProbeTests(unittest.TestCase):
         command = fake_cli(path)
         probe = SwitchProbe()
         self.assertEqual(probe.check((command,)), (str(Path(command).resolve()), None))
-        command = fake_cli(path, without(HELP, '--safe-mode'))
+        command = fake_cli(path, without(HELP, '--mcp-config'))
         proven, reason = probe.check((command,))
-        self.assertEqual((proven, '--safe-mode' in reason), (None, True))
+        self.assertEqual((proven, '--mcp-config' in reason), (None, True))
         probe.cached = (probe.cached[0], time.monotonic() - 1, probe.cached[2])  # the retry window passed
         command = fake_cli(path)
         self.assertEqual(probe.check((command,)), (str(Path(command).resolve()), None))
@@ -232,12 +232,16 @@ class SupervisorLaunchTests(unittest.TestCase):
         first_args, second_args = [call['args'] for call in self.calls()]
         for args in (first_args, second_args):
             self.assertTrue(carries(args, supervisor_arguments()), args)
-            self.assertEqual(args[args.index('--tools') + 1], 'Bash,Read,Glob,Grep')
+            self.assertEqual(args[args.index('--tools') + 1], 'Read,Glob,Grep')
             self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
-                'Bash(anpai status:*)', 'Bash(anpai ask:*)', 'Bash(anpai task:*)',
-                'Bash(anpai dispatch:*)', 'Bash(anpai run:*)',
+                'mcp__anpai__status', 'mcp__anpai__ask', 'mcp__anpai__task',
+                'mcp__anpai__dispatch', 'mcp__anpai__run',
             ])
             self.assertEqual(args[args.index('--permission-prompts') + 1], 'none')
+            self.assertEqual(args[args.index('--permission-mode') + 1], 'manual')
+            servers = json.loads(args[args.index('--mcp-config') + 1])['mcpServers']
+            self.assertEqual(list(servers), ['anpai'])
+            self.assertEqual(servers['anpai']['env']['ANPAI_SESSION'], '${ANPAI_SESSION}')
         self.assertEqual((first_args[-2:], second_args[-2:]),
                          (['--session-id', session['cli_session_id']], ['--resume', session['cli_session_id']]))
 
@@ -282,7 +286,7 @@ class SupervisorLaunchTests(unittest.TestCase):
         session, fence = self.session()
         connector = self.backend.connectors['claude-code']
         self.assertTrue(connector.sessions[session['id']].restricted)
-        self.downgrade('--safe-mode')
+        self.downgrade('--mcp-config')
         # The service refuses the turn before the connector is asked to spawn.
         receipt = self.send(session, fence)
         self.assertEqual(self.settle(session, receipt), 'failed')
@@ -292,7 +296,7 @@ class SupervisorLaunchTests(unittest.TestCase):
         payload = next(e['data']['payload'] for e in stream['items']
                        if e['type'] == 'session.turn_event' and e['data']['kind'] == 'error')
         self.assertEqual(payload['code'], 'FORBIDDEN')
-        self.assertIn('--safe-mode', payload['reason'])
+        self.assertIn('--mcp-config', payload['reason'])
         # The spawn boundary refuses by itself as well, naming the failed check.
         finished = []
         turn = SimpleNamespace(session={'id': session['id'], 'origin': 'human'},
@@ -300,21 +304,23 @@ class SupervisorLaunchTests(unittest.TestCase):
         self.assertIsNone(connector.send(turn, 'must not reach the CLI'))
         self.assertEqual(finished, [('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': 'claude-code',
                                                 'reason': connector.supervisor_capability_reason})])
-        self.assertIn('--safe-mode', finished[0][1]['reason'])
+        self.assertIn('--mcp-config', finished[0][1]['reason'])
         self.assertEqual(self.calls(), [])
 
     def test_fake_cli_refuses_an_unlisted_tool_and_shell_command(self):
         session, fence = self.session()
-        cases = [('Bash', 'anpai status', False), ('Bash', 'anpai wait example', True), ('Write', '', True)]
-        for tool, command, _ in cases:
-            with self.subTest(tool=tool, command=command):
-                receipt = self.send(session, fence, {'mode': 'try_supervisor_tool', 'tool': tool, 'command': command})
+        # Successful status crosses the actual bridge and HTTP gate. The script issues it twice.
+        cases = [('mcp__anpai__status', [False, True]), ('mcp__anpai__wait', [True]),
+                 ('Bash', [True]), ('Write', [True])]
+        for tool, _ in cases:
+            with self.subTest(tool=tool):
+                receipt = self.send(session, fence, {'mode': 'try_supervisor_tool', 'tool': tool})
                 self.assertEqual(self.settle(session, receipt), 'succeeded')
         snapshot = self.http('GET', '/v1/snapshot')
         stream = self.http('GET', '/v1/stream/events?after=0&limit=100&epoch=' + str(snapshot['epoch']))
         results = [event['data']['payload']['is_error'] for event in stream['items']
                    if event['type'] == 'session.turn_event' and event['data']['kind'] == 'tool_result']
-        self.assertEqual(results, [denied for _, _, denied in cases])
+        self.assertEqual(results, [denied for _, outcomes in cases for denied in outcomes])
 
     def test_tool_calls_outside_the_allowlist_are_refused(self):
         session, fence = self.session()

@@ -1,34 +1,43 @@
 """The restricted Claude Code launch for supervisor sessions, proven against the CLI's own --help.
 
-A supervisor session may only run `anpai` through Bash and read files. That holds only while the
+A supervisor session uses read-only built-ins and a local MCP adapter for `anpai`. This holds while the
 installed CLI accepts every switch below, so the service asks `claude --help` (no model call, no
 configuration change) and refuses the supervisor whenever a switch is missing or the answer is
 unreadable. The capability is never assumed; it is the result of that check.
 """
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 
 from ._environment import child_environment
+from ._supervisor_tools import COMMANDS
 from .policy import check_managed_settings, managed_settings_locations, read_managed_files
 
-SUPERVISOR_TOOLS = ('Bash', 'Read', 'Glob', 'Grep')
-# `run` implements the existing legacy dispatch route. `wait` remains prohibited.
-SUPERVISOR_ALLOWED = tuple(f'Bash(anpai {name}:*)' for name in ('status', 'ask', 'task', 'dispatch', 'run'))
-# (switch, value or None, evidence or None). Each switch must head an option of the CLI's --help
-# before any supervisor starts; `evidence` must additionally match that option's description.
+SUPERVISOR_TOOLS = ('Read', 'Glob', 'Grep')
+SUPERVISOR_ALLOWED = tuple(f'mcp__anpai__{name}' for name in COMMANDS)
+TOOL_SERVER = Path(__file__).with_name('_supervisor_tools.py').resolve()
+MCP_CONFIG = json.dumps({'mcpServers': {'anpai': {
+    'type': 'stdio', 'command': sys.executable, 'args': ['-I', '-B', str(TOOL_SERVER)], 'alwaysLoad': True,
+    'env': {'ANPAI_BASE_URL': '${ANPAI_BASE_URL}', 'ANPAI_SESSION': '${ANPAI_SESSION}'},
+}}}, separators=(',', ':'))
+SETTINGS = '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"autoMemoryEnabled":false}'
+# Each switch must head an option in the CLI's --help. Validate named choices there too.
 SUPERVISOR_SWITCHES = (
     ('--tools', ','.join(SUPERVISOR_TOOLS), None),
     ('--allowedTools', ','.join(SUPERVISOR_ALLOWED), None),
-    ('--permission-prompts', 'none', r'\bnone\b'),  # anything that would prompt is denied, never asked
-    ('--strict-mcp-config', None, None),  # no MCP server: none is passed
-    ('--disable-slash-commands', None, None),  # no skills or custom commands
-    ('--restricted', None, None),  # ignores user/project/local settings; code tools only as --tools names
-    ('--safe-mode', None, None),  # no hooks, plugins, CLAUDE.md, agents or output styles
+    ('--permission-mode', 'manual', r'\bmanual\b'),
+    ('--permission-prompts', 'none', r'\bnone\b'),
+    ('--strict-mcp-config', None, None),
+    ('--mcp-config', MCP_CONFIG, None),
+    ('--settings', SETTINGS, None),
+    ('--disable-slash-commands', None, None),
+    ('--restricted', None, None),
     ('--no-chrome', None, None),
 )
 REQUIRED_SWITCHES = frozenset(switch for switch, _, _ in SUPERVISOR_SWITCHES)
@@ -148,10 +157,18 @@ class SwitchProbe:
 
 def supervisor_managed_policy_reason():
     """Reject local or cached managed policy that can override the supervisor launch."""
+    if not TOOL_SERVER.is_file():
+        return 'Claude Code 主管工具适配器不可用。'
     try:
         locations = managed_settings_locations()
         if locations is not None:
             base, _, plists = locations
+            try:
+                (base / 'managed-mcp.json').lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                return 'Claude Code 托管 MCP 覆盖了主管工具白名单。'
             settings = read_managed_files(base, Path.home() / '.claude/remote-settings.json', plists)
             allowed, _ = check_managed_settings(settings, None)  # no additional directories
             if allowed and not any(doc.get('allowManagedPermissionRulesOnly') for doc in settings.documents):

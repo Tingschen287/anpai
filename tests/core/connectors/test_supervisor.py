@@ -28,8 +28,8 @@ class ConnectorSupervisorTests(unittest.TestCase):
                          REQUIRED_SWITCHES)
         for switch in sorted(REQUIRED_SWITCHES):
             self.assertIn(switch, arguments)
-        self.assertIn('Bash(anpai status:*)', arguments[arguments.index('--allowedTools') + 1].split(','))
-        self.assertEqual(arguments[arguments.index('--tools') + 1], 'Bash,Read,Glob,Grep')
+        self.assertIn('mcp__anpai__status', arguments[arguments.index('--allowedTools') + 1].split(','))
+        self.assertEqual(arguments[arguments.index('--tools') + 1], 'Read,Glob,Grep')
 
 
 if __name__ == '__main__':
