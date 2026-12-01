@@ -58,7 +58,8 @@ class IntegrationTests(unittest.TestCase):
         authority = ProofAuthority(self.store, LOCAL, load_key(run))
         claude = ClaudeCode(self.store, self.root / 'ws', allowed_tools=('Bash(anpai:*)',), turn_timeout=10,
                             cancel_timeout=2, command=(sys.executable, str(ROOT / 'tests/core/connectors/fake_cli.py')))
-        claude.supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
+        # No pinned capability: the lead sessions below are admitted because the fake CLI's
+        # own --help lists every switch of the restricted launch (see test_supervisor_launch).
         self.backend = Backend(self.store, self.service.data_dir, {'claude-code': claude}, authority)
         self.addCleanup(self.backend.close)
         self.backend.callback = {'ANPAI_BASE_URL': 'http://%s:%d' % self.service.address,

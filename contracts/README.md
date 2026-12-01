@@ -349,7 +349,7 @@ Plugin 可选 `runtime` 为 `{state,reason?}`，状态为 running、disconnected
 
 ### 主管能力、派工与分工表（#106、#112、#119，验收 06–10、16–17）
 
-主管能力上限为 `conversation`、`decision`、`task`、`dispatch`、`ledger_read_once`。服务核对当前角色及该会话锁定的 Bot 版本，角色变化需要新建会话。有效能力仅可收窄上限。配置失效或连接器无法证明限权时拒绝启动。窗口可用 `GET /v1/connectors/{id}/supervisor-capability` 读取 `{effective,capabilities,reason?}`。当前主线的四家原生连接器均无已验证的主管限权声明，本次无窗口验收使用声明能力的假连接器。
+主管能力上限为 `conversation`、`decision`、`task`、`dispatch`、`ledger_read_once`。服务核对当前角色及该会话锁定的 Bot 版本，角色变化需要新建会话。有效能力仅可收窄上限。配置失效或连接器无法证明限权时拒绝启动。窗口可用 `GET /v1/connectors/{id}/supervisor-capability` 读取 `{effective,capabilities,reason?}`。Claude Code 连接器在启动前读取本机 `claude --help`（不调用模型、不改配置），仅当 `--tools`、`--allowedTools`、`--permission-prompts`、`--strict-mcp-config`、`--disable-slash-commands`、`--restricted`、`--safe-mode`、`--no-chrome` 全部列出时才声明全部五项能力，并把它们带进每次主管启动参数：`--tools Bash,Read,Glob,Grep --allowedTools Bash(anpai:*) --permission-prompts none`，Bash 只放行 `anpai`，其余会询问权限的调用一律拒绝；按可执行文件身份缓存，CLI 升级后重新核验。缺少任一开关、CLI 不可用或 `--help` 不可读时 `effective=false`，`reason` 指出缺少的开关，主管会话返回 `403 FORBIDDEN`。这是 CLI 自身的权限策略，不是操作系统沙箱，服务端的会话能力白名单仍是每条操作的把关。Kimi ACP、Codex 和 Grok 仍无已验证的主管限权声明，无窗口验收使用声明能力的假连接器。
 
 `POST /v1/supervisor/tools` 接受已授权主管的结构化 `status`、`ask`、`task`、`dispatch`，并交给既有处理器验证身份、所需幂等键和操作权限。主管仍可按权限请求旧式派工 `POST /v1/runs`。按角色派工使用 `POST /v1/tasks/{id}/dispatch`，传 `task_revision`、`role` 和可选的 `override_reason`、`effort_reason`，受理返回 `201 {run}`。CLI 的 `anpai dispatch <任务 ID>` 含 `role` 时用新路径，成功向 stdout 输出内层 Run。服务选候选、验证额度、修订、目录、Brief 和租约，备新 Session 后提交 Run。主管首次输入和执行派工都使用实际 Bot 版本已登记的岗位说明和摘要，读取失败或摘要漂移会拒绝该启动或候选。单个候选配置坏了可以继续选其他合格候选；独立验收门禁照常生效。
 

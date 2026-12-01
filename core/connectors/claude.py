@@ -18,6 +18,7 @@ import time
 from typing import Protocol
 
 from ._environment import child_environment
+from ._supervisor_launch import supervisor_arguments
 from .policy import account_home, claude_executable
 from . import policy as external_policy
 
@@ -106,6 +107,7 @@ class Session:
     env: dict = field(default_factory=dict)  # service-issued variables for the CLI child
     external: bool = False
     external_dir_identity: tuple[int, int] | None = None
+    restricted: bool = False  # a supervisor session: launched under the verified tool policy
 
 
 @dataclass(frozen=True)
@@ -327,6 +329,10 @@ class ClaudeConnector:
                          "--disable-slash-commands", "--no-session-persistence", "--system-prompt",
                          self.external_system_prompt]
                 argv[0] = self._external_executable()
+            elif session.restricted:
+                # The service proved these switches against this CLI's --help and keeps the
+                # per-request allowlist; this is a CLI policy, not an operating-system sandbox.
+                argv += supervisor_arguments()
             elif self.allowed_tools:
                 argv += ["--allowedTools", ",".join(self.allowed_tools)]
             if session.native_id:

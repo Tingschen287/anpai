@@ -17,6 +17,10 @@ def emit(value, split=False):
 
 
 args = sys.argv[1:]
+if args == ["--help"]:
+    # The service proves the supervisor launch against this listing, as it does with a real CLI.
+    sys.stdout.write(Path(__file__).with_name("fake_help.txt").read_text(encoding="utf-8"))
+    sys.exit(0)
 message = json.loads(sys.stdin.readline())  # --input-format stream-json: one user message
 assert "--input-format" in args and message["type"] == "user" and message["message"]["role"] == "user"
 content = message["message"]["content"]

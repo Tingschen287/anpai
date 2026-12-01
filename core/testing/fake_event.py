@@ -11,6 +11,7 @@ class FakeCode(ClaudeCode):
     # This class is imported only after all three test-mode switches are checked.
     external_isolation = 'verified'
     supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
+    supervisor_capability_reason = None  # declared above, nothing is probed
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

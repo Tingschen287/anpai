@@ -53,6 +53,7 @@ new = connector.resume(session, new_session_id, lease_id=lease_id,
 第二轮起加 `--resume <native id>`。
 人工会话只继承上述白名单，并注入 `Session.env` 里服务签发的本轮变量，不整体继承服务环境；CLI 使用 `HOME` 下现有登录，不读、复制认证或改写 CLI 配置。
 人工会话不传 sandbox/MCP 参数；权限只按 `allowed_tools` 放开（服务只放 `anpai`）。sandbox 能力声明 unknown。
+主管 Bot 的人工会话另走下文「主管档」的受限启动。
 
 ## 外部事件档
 
@@ -75,6 +76,25 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 `Turn` 提供 id/state/process/stopped/drained、单消费者 `read(timeout)` 和 `wait(timeout)`。
 `process.pid` 及 returncode 可供服务保存停稳证据。`read` 在进程排空后结束。
 不记录 stderr；持续排空以防死锁。单个 NDJSON 记录上限 1 MiB。
+
+## 主管档
+
+`ClaudeCode` 对主管 Bot（`type` 为 `supervisor` 或 `lead`，按会话锁定的 Bot 版本判定；owner 不明按主管处理）的
+人工会话使用受限启动：
+`--tools Bash,Read,Glob,Grep --allowedTools Bash(anpai:*) --permission-prompts none --strict-mcp-config --disable-slash-commands --restricted --safe-mode --no-chrome`。
+Bash 只为跑 `anpai`，其余三个是只读工具；会询问权限的调用一律拒绝，不询问。`--restricted` 忽略用户、项目和本地设置并把
+文件工具限制在工作目录，`--safe-mode` 关闭钩子、插件、CLAUDE.md、自定义命令和代理，`--strict-mcp-config` 不加载任何
+MCP 服务（本档不传 MCP）。普通执行者会话仍只传 `--allowedTools "Bash(anpai:*)"`。
+
+能力不写死。`_supervisor_launch.SwitchProbe` 在建会话、每条主管请求和实际启动前读取本机 `claude --help`
+（不调用模型、不改配置）。只有 Options 区逐行列出全部八个开关、且 `--permission-prompts` 的说明含 `none` 时，
+`ClaudeCode.supervisor_capabilities` 才返回五项能力；任一缺失、CLI 不可用、`--help` 非零退出、超时或没有输出都返回 `None`，
+`GET /v1/connectors/claude-code/supervisor-capability` 给出 `effective=false` 和指出缺失开关的 `reason`，主管会话 `403 FORBIDDEN`。
+结果按可执行文件身份（路径、inode、大小、mtime、ctime）和启动环境缓存，CLI 升级后重新核验，失败 60 秒后重试。
+选项行只认两格缩进的首个 flag，描述文字里提到的开关不算；缩进格式变了就按未证明处理。
+这是 CLI 自身的权限策略，不是操作系统沙箱：托管（managed）设置仍然生效，管理员在托管设置里放宽的规则这里不会收窄；
+服务端 `SupervisorGate.authorize_request` 对每条会话操作的把关才是真正的执行边界。
+Kimi ACP、Codex 和 Grok 没有对应的已验证实现，仍按 `supervisor.json` 的原因拒绝主管会话。
 
 ## 标准事件与取消
 

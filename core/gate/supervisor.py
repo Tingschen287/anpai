@@ -39,8 +39,12 @@ class SupervisorGate:
         if isinstance(proven, frozenset) and proven and proven <= allowed.keys():
             return {'effective': True, 'capabilities': sorted(proven)}
         native = config['connectors'].get(cli, {})
-        return {'effective': False, 'capabilities': [],
-                'reason': native.get('reason', '连接器没有已验证的主管限权实现。')}
+        # A connector that verifies its own restriction explains the failed check; the
+        # configured reason remains for connectors without such a check.
+        detail = getattr(driver, 'supervisor_capability_reason', None)
+        reason = detail if isinstance(detail, str) and detail else native.get(
+            'reason', '连接器没有已验证的主管限权实现。')
+        return {'effective': False, 'capabilities': [], 'reason': reason}
 
     def require_session(self, bot, executor, *, locked_definition=None):
         current = bot['definition'].get('type') in SUPERVISOR_TYPES

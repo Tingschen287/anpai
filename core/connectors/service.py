@@ -16,8 +16,11 @@ from pathlib import Path
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
 from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, session_view
+from core.store import StoreError
+from core.store.sqlite import SUPERVISOR_TYPES
 
 from ._environment import child_environment
+from ._supervisor_launch import SUPERVISOR_CAPABILITIES, SwitchProbe
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 from .policy import account_home, verified_external_directory
 
@@ -137,11 +140,22 @@ class ClaudeCode(Connector):
         self.data_dir = Path(store.path).parent.resolve()
         self.check_executable = check_executable
         self.default_triage = default_triage
+        self.store = store
         self.sessions = {}  # backend session id -> ClaudeConnector Session
+        self.switch_probe = SwitchProbe()
 
     def unavailable_reason(self):
         if self.check_executable:
             return missing_executable(self.claude.command, 'claude')
+
+    @property
+    def supervisor_capabilities(self):
+        """Proven only while this CLI's own --help lists every switch of the restricted launch."""
+        return SUPERVISOR_CAPABILITIES if self.switch_probe.check(self.claude.command)[0] else None
+
+    @property
+    def supervisor_capability_reason(self):
+        return self.switch_probe.check(self.claude.command)[1]
 
     async def triage(self, data):
         from .claude import claude_executable
@@ -173,8 +187,23 @@ class ClaudeCode(Connector):
         self.sessions[spec['id']] = Session(spec['id'], str(path), resource, native, fresh=fresh,
                                             model=executor.get('model'),
                                             effort=effort if effort in EFFORTS else None, external=external,
-                                            external_dir_identity=spec.get('_external_dir_identity') if external else None)
+                                            external_dir_identity=spec.get('_external_dir_identity') if external else None,
+                                            restricted=self._restricted(spec, external))
         return native
+
+    def _restricted(self, spec, external):
+        """A human session of a supervisor Bot launches under the verified tool policy, decided by
+        the Bot version the session locks. An unknown owner gets the stricter launch. External
+        sessions have their own stricter policy."""
+        if external:
+            return False
+        if not spec.get('bot_id'):
+            return True
+        try:
+            bot = self.store.get_bot(spec['bot_id'], spec.get('bot_version'))
+        except (StoreError, KeyError, TypeError):  # an unknown owner is never launched unrestricted
+            return True
+        return bot['definition'].get('type') in SUPERVISOR_TYPES
 
     def start(self, session, executor):
         # Known before the first turn: Claude creates the native session under it (--session-id).
@@ -200,6 +229,10 @@ class ClaudeCode(Connector):
             return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
         if session.external != (turn.session.get('origin') == 'event'):
             return turn.finish('failed', {'code': 'EXTERNAL_ORIGIN_MISMATCH'})
+        if session.restricted and not self.supervisor_capabilities:
+            # Rechecked at the spawn boundary: an unproven CLI never launches a supervisor.
+            return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': 'claude-code',
+                                          'reason': self.supervisor_capability_reason})
         session.env = turn.environment()
         gate = self.claude.gate
         with gate.lock:
