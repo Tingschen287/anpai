@@ -26,6 +26,7 @@ from .control import ControlServer
 from .fake_claude import write_private
 from .m3fix import M3, M3_BOUNDARIES, TEXT, missing, parse_config, product_scan
 from .m4fix import M4
+from .m5_control import M5Control, private_root
 from .msfix import MS
 
 ENV = 'ANPAI_TEST_MODE'
@@ -70,7 +71,10 @@ def activate(path, environ, data_dir):
         raise ValueError(f'--test-config needs {ENV}=1: refusing to start')
     if data_dir is None:
         raise ValueError('test mode needs an explicit --data-dir: refusing to start')
-    return TestMode(load(path))
+    config = load(path)
+    if config['m5_fixture_root'] is not None:
+        private_root(config['m5_fixture_root'], data_dir)
+    return TestMode(config)
 
 
 def steps(value):
@@ -131,7 +135,7 @@ def load(path):
     """The whole file is checked up front: a typo refuses to start instead of testing less."""
     config = json.loads(Path(path).read_text(encoding='utf-8'))
     fake = config.get('fake', {}) if isinstance(config, dict) else None
-    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3', 'm3_triage', 'ms'}
+    fields = {'fake', 'recovery_interval', 'faults', 'quota_exhausted', 'hold_run', 'usage_sample', 'm3', 'm3_triage', 'ms', 'm5'}
     if (not isinstance(fake, dict) or set(config) - fields
             or set(fake) - {'scripts', 'default', 'turn_timeout', 'cancel_timeout', 'supervisor_capabilities'}):
         raise ValueError('test config: unknown field')
@@ -160,6 +164,10 @@ def load(path):
         raise ValueError('invalid hold_run')
     usage = config.get('usage_sample', None)
     m3 = config.get('m3', None)
+    m5 = config.get('m5')
+    if 'm5' in config and (not isinstance(m5, dict) or set(m5) != {'fixture_root'}
+                           or not isinstance(m5['fixture_root'], str)):
+        raise ValueError('invalid m5 fixture_root config')
     ms = config.get('ms')
     if ms is not None and (not isinstance(ms, dict) or set(ms) != {'fake_external_only'}
                            or ms['fake_external_only'] is not True):
@@ -175,7 +183,8 @@ def load(path):
             'quota_exhausted': quota, 'hold_run': hold,
             'usage_sample': None if usage is None else usage_spec(usage),
             'm3': None if m3 is None else parse_config(m3), 'm3_triage': triage,
-            'ms_fake_external_only': ms is not None, 'fake_supervisor_capabilities': profile}
+            'ms_fake_external_only': ms is not None, 'fake_supervisor_capabilities': profile,
+            'm5_fixture_root': m5['fixture_root'] if m5 else None}
 
 
 class Probe:
@@ -262,6 +271,7 @@ class TestMode:
         self.m3 = M3(self)
         self.m4 = M4(self)
         self.ms = MS(self)
+        self.m5 = None
 
     def connectors(self, store, workspace, data_dir):
         """`fake`: the product's Claude adapter driving fake_claude.py instead of a model."""
@@ -287,6 +297,7 @@ class TestMode:
         test mode is the control socket, not a field on GET /v1/status."""
         self.backend, backend.probe = backend, self.probe
         backend.m3.set_probe(self.probe)
+        self.m5 = M5Control(backend, self.config.get('m5_fixture_root'))
         if self.config['m3_triage'] is not None:
             async def triage(_data):
                 return dict(self.config['m3_triage'])
@@ -347,6 +358,8 @@ class TestMode:
             return self.m3.handle(request)
         if op == 'm4':
             return self.m4.handle(request)
+        if op == 'm5':
+            return self.m5.handle(request)
         if op == 'ms':
             if not self.config['ms_fake_external_only']:
                 raise ValueError('MS fixture requires explicit ms.fake_external_only=true')
