@@ -12,7 +12,7 @@ from core.backend.registry import validate
 from core.backend.sessions import issue_identity, live, set_state
 from core.store.view_events import ViewEvents
 
-from . import m5_view_indexes, m5_views
+from . import m5_distribution, m5_view_indexes, m5_views
 from .m5_fs import FileOperations
 
 
@@ -38,21 +38,21 @@ def private_root(value, data_dir):
     return root
 
 
-def _destination(root, data_dir, value):
+def _destination(root, data_dir, value, name='exports'):
     if not isinstance(value, str) or not Path(value).is_absolute():
-        raise ValueError('exports must be an absolute path within fixture_root')
+        raise ValueError(f'{name} must be an absolute path within fixture_root')
     candidate = Path(value)
     # macOS exposes /tmp as an alias of /private/tmp.
     if candidate.is_relative_to('/tmp'):
         candidate = Path('/tmp').resolve() / candidate.relative_to('/tmp')
     if (candidate == root or not candidate.is_relative_to(root) or '..' in candidate.parts
             or candidate.is_relative_to(data_dir) or data_dir.is_relative_to(candidate)):
-        raise ValueError('exports must be inside fixture_root and separate from data_dir')
+        raise ValueError(f'{name} must be inside fixture_root and separate from data_dir')
     for part in (candidate, *candidate.parents):
         if part == root:
             break
         if part.is_symlink() or part.exists() and not part.is_dir():
-            raise ValueError('exports must traverse only directories without symlinks')
+            raise ValueError(f'{name} must traverse only directories without symlinks')
     return candidate
 
 
@@ -80,6 +80,7 @@ class M5Control:
         }
 
         m5_view_indexes.install(self)
+        m5_distribution.install(self, _destination)
         self.fs = None
         self.journal = state / 'm5-files.jsonl'
         if fixture_root is not None:
