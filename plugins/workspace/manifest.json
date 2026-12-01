@@ -1,0 +1,51 @@
+{
+  "id": "workspace",
+  "name": "工作空间规约",
+  "version": "0.1.0",
+  "run": ["python3", "-B", "plugin.py"],
+  "activation": ["action"],
+  "events": [],
+  "panels": [],
+  "actions": [
+    {
+      "id": "initialize",
+      "title": "初始化工作空间",
+      "effect": "local",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": {"type": "string"},
+          "studio": {"type": "string"},
+          "brief": {"type": "string"},
+          "enabled": {"type": "boolean"}
+        },
+        "required": ["path", "studio", "brief", "enabled"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "mount",
+      "title": "挂载工作空间",
+      "effect": "local",
+      "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "id": "check",
+      "title": "检查工作空间",
+      "effect": "local",
+      "parameters": {
+        "type": "object",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    }
+  ],
+  "permissions": ["actions.invoke"],
+  "subscriptions": []
+}

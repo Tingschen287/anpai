@@ -5,8 +5,10 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import signal
+import stat
 import sys
 import threading
 import time
@@ -63,6 +65,9 @@ _GRAPH_BEFORE_PANEL_REFRESH = {
 }
 _LEGACY_SCHEDULE = '9d05f8cd5ac21f1016fac673811bae688b7c3d454ace1022ba93d7e650e49f31'
 _LOG = logging.getLogger(__name__)
+_WORKSPACE = 'workspace'
+_WORKSPACE_PERMISSION = 'actions.invoke'
+_MAX_WORKSPACE_RECEIPT = 1024 * 1024
 
 
 def _copy_plugin_release(source, destination):
@@ -173,6 +178,8 @@ class M3Runtime:
         self._graph_lock = asyncio.Lock()
         self.schedule_builtin = None
         self.schedule_override = None
+        self.workspace_builtin = None
+        self._workspace_lock = asyncio.Lock()
         self._schedule_lock = asyncio.Lock()
         self._schedule_task = None
         self._schedule_through = {}
@@ -216,7 +223,7 @@ class M3Runtime:
             raise ValueError('插件根目录必须是非链接目录')
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         bundled = Path(__file__).resolve().parents[2] / 'plugins'
-        graph_root = schedule_root = None
+        graph_root = schedule_root = workspace_root = None
         if 'plugin_dir' not in self.config and bundled.is_dir():
             for source in bundled.iterdir():
                 if source.is_symlink():
@@ -228,10 +235,17 @@ class M3Runtime:
                         schedule_root = destination.resolve()
                     if source.name == 'graph' and _stage_graph(source, destination):
                         graph_root = destination.resolve()
+                    if source.name == _WORKSPACE:
+                        installed = destination / 'manifest.json'
+                        if not installed.is_symlink() and installed.is_file() and installed.read_bytes() == (
+                                source / 'manifest.json').read_bytes():
+                            workspace_root = destination.resolve()
         self.host.discover(directory)
         for plugin_id, connection in self.host.connections.items():
             manifest = connection.cwd / 'manifest.json'
             digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            workspace_builtin = plugin_id == _WORKSPACE and connection.cwd == workspace_root
+            first_install = False
             try:
                 access = self.backend.store.get_plugin_access(plugin_id)
                 enabled = access['enabled']
@@ -244,11 +258,15 @@ class M3Runtime:
             except StoreError as error:
                 if error.code != 'NOT_FOUND':
                     raise
-                enabled = False
+                first_install = True
+                enabled = workspace_builtin
             try:
-                self.backend.store.register_plugin(plugin_id, digest, enabled=enabled,
-                    declared_permissions=connection.manifest['permissions'])
-                with self.backend.store._lock:
+                with atomic(self.backend.store):
+                    access = self.backend.store.register_plugin(plugin_id, digest, enabled=enabled,
+                        declared_permissions=connection.manifest['permissions'])
+                    if first_install and workspace_builtin and access['revision'] == 1:
+                        self.backend.store.update_plugin_access(plugin_id, expected_revision=1,
+                                                                grants=[_WORKSPACE_PERMISSION])
                     principal = 'plugin:' + plugin_id
                     existing = rows(self.backend.store, 'SELECT kind,via FROM principals WHERE id=?', principal)
                     if existing and existing[0] != {'kind': 'plugin', 'via': 'stdio'}:
@@ -268,6 +286,19 @@ class M3Runtime:
                         sys.executable, '-I', '-B', 'plugin.py', str(controller),
                         str(workspace or self.backend.data_dir.resolve()),
                     ]
+            if plugin_id == _WORKSPACE:
+                if not workspace_builtin:
+                    connection.load_error = True
+                elif not connection.load_error:
+                    self.workspace_builtin = connection
+                    entry = bundled / _WORKSPACE / 'plugin.py'
+                    connection.manifest['run'] = [sys.executable, '-I', '-B', str(entry)]
+                    if self.config.get('catalog') is None:
+                        for descriptor in connection.manifest['actions']:
+                            key = ('plugin', _WORKSPACE, descriptor['id'])
+                            self.action_gate.catalog[key] = {
+                                'effect': descriptor['effect'], 'outcome': 'allow', 'parameters': descriptor['parameters'],
+                            }
             if plugin_id == 'schedule' and connection.cwd == schedule_root and not connection.load_error:
                 self.schedule_builtin = connection
                 connection.manifest['run'][:1] = ['/usr/bin/env', 'TZ=UTC', sys.executable]
@@ -317,13 +348,90 @@ class M3Runtime:
             task = asyncio.ensure_future(coro)
             bucket.add(task)
             try:
-                await task
+                return await task
             finally:
                 bucket.discard(task)
 
         future = asyncio.run_coroutine_threadsafe(run(), loop)
         future.add_done_callback(lambda done: None if done.cancelled() else done.exception())
         return future
+
+    def deliver_workspace_action(self, invocation_id):
+        """Claim a queued action and return the verified stdio receipt to its caller.
+
+        The caller owns HTTP idempotency and finalizes the action after saving its
+        content Ref. A delivery with uncertain effects cannot be started again.
+        """
+        if not isinstance(invocation_id, str) or not re.fullmatch('[a-f0-9]{32}', invocation_id):
+            raise PluginError('invalid workspace invocation')
+        if not self.started or self.backend.closing.is_set():
+            raise PluginError('workspace runtime unavailable')
+        if self.workspace_builtin is None or self.host.connections.get(_WORKSPACE) is not self.workspace_builtin:
+            raise PluginError('workspace builtin unavailable')
+        self.host._auth(self.workspace_builtin, 'action.invoke')
+        self.sync_plugin(_WORKSPACE)
+        future = self._spawn(self._deliver_workspace_action(invocation_id))
+        try:
+            return future.result(timeout=35)
+        except concurrent.futures.TimeoutError:
+            future.cancel()
+            raise PluginError('workspace delivery timed out') from None
+
+    async def _deliver_workspace_action(self, invocation_id):
+        async with self._workspace_lock:
+            connection = self.workspace_builtin
+            if connection is None or self.host.connections.get(_WORKSPACE) is not connection:
+                raise PluginError('workspace builtin unavailable')
+            self.host._auth(connection, 'action.invoke')
+            if connection.state != 'running':
+                raise PluginError('workspace runtime unavailable')
+
+            gate, store = self.action_gate, self.backend.store
+            directory = connection.cwd / 'action-receipts'
+            directory.mkdir(mode=0o700, exist_ok=True)
+            dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            name = invocation_id + '.json'
+            try:
+                with atomic(store):
+                    saved = store.get_action_invocation(invocation_id)
+                    if (saved['target_kind'], saved['plugin_id'], saved['principal']) != ('plugin', _WORKSPACE, 'local'):
+                        raise PluginError('invalid workspace action binding')
+                    action = saved['action']
+                    request = {'target': {'kind': 'plugin', 'plugin_id': _WORKSPACE},
+                               'action': action, 'arguments': saved['arguments']}
+                    verdict = gate.evaluate(request, path=(_WORKSPACE, action), declared_effect='local')
+                    if (verdict['outcome'] != 'allow' or gate.filter_request(request) != request
+                            or any(not value or '\x00' in value for value in request['arguments'].values()
+                                   if isinstance(value, str))):
+                        raise PluginError('workspace action denied')
+                    self.host._auth(connection, 'action.invoke')
+                    store.start_local_action(invocation_id)
+                packet = {'invocation_id': invocation_id, 'action': action, 'arguments': request['arguments']}
+                gate.arm_local(packet)
+                try:
+                    response = await self.host.request(_WORKSPACE, 'action.invoke', packet)
+                    ref = response['output_ref']
+                    if ref['path'] != 'action-receipts/' + name:
+                        raise PluginError('invalid workspace receipt path')
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                    with os.fdopen(fd, 'rb') as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            raise PluginError('invalid workspace receipt')
+                        data = stream.read(_MAX_WORKSPACE_RECEIPT + 1)
+                    if len(data) > _MAX_WORKSPACE_RECEIPT or hashlib.sha256(data).hexdigest() != ref['sha256']:
+                        raise PluginError('invalid workspace receipt digest')
+                    result = loads(data)
+                    if not isinstance(result, dict):
+                        raise PluginError('invalid workspace receipt body')
+                    os.unlink(name, dir_fd=dir_fd)
+                    return result
+                except (Exception, asyncio.CancelledError):
+                    store.record_gate_check(invocation_id, 'allow', shadow=False, status='unknown')
+                    raise
+                finally:
+                    gate.disarm_local(packet)
+            finally:
+                os.close(dir_fd)
 
     async def emit(self, plugin_id, params, authorization):
         if (not authorization.enabled or params.get('source') not in authorization.sources
@@ -711,8 +819,14 @@ class M3Runtime:
                 if self.authorize('graph').enabled:
                     self._start_graph_poll()
 
+        async def sync_workspace():
+            async with self._workspace_lock:
+                await sync()
+
         if plugin_id == 'graph' and self.graph_builtin is not None:
             operation = sync_graph
+        elif plugin_id == _WORKSPACE:
+            operation = sync_workspace
         else:
             operation = sync_schedule if plugin_id == 'schedule' else sync
         self._spawn(operation(), launch=True).result(timeout=35)
