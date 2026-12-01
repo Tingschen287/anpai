@@ -93,6 +93,8 @@ class Backend:
         self.decision_ttl, self.callback, self.closing = decision_ttl, {}, threading.Event()
         self._identity_reaper = None
         self._window_redaction_value = None
+        self._ledger_threads, self._ledger_threads_lock = [], threading.Lock()
+        self._close_lock = threading.Lock()
         from ._m3_runtime import M3Runtime
         from .inbox import Inbox
         self.inbox = Inbox(self)
@@ -167,13 +169,43 @@ class Backend:
         self.m3.start()
         return self
 
+    def spawn(self, target, args=(), *, name, wake=None):
+        """Start a daemon thread that reports through this backend's ledger.
+
+        Returns None once close() began: close() waits for the threads registered before
+        it, and no other thread may start a report nobody would wait for.
+        """
+        thread = threading.Thread(target=target, args=args, name=name, daemon=True)
+        with self._ledger_threads_lock:
+            if self.closing.is_set():
+                return None
+            self._ledger_threads = [entry for entry in self._ledger_threads if entry[0].is_alive()]
+            thread.start()
+            self._ledger_threads.append((thread, wake))
+        return thread
+
     def close(self):
-        """Stops background work started by startup hooks."""
-        self.closing.set()
-        self.inbox.close()
-        if self._identity_reaper is not None:
-            self._identity_reaper.join(timeout=5)
-        self.m3.close()
+        """Stop background work started by startup hooks.
+
+        Threads reporting through the ledger are woken and waited for first: the caller
+        closes the ledger only after this returns, so no report lands on a closed
+        database. wake ends a wait on a CLI that may never finish; a thread that is
+        already writing its last report is given the time to finish it.
+        """
+        with self._close_lock:
+            with self._ledger_threads_lock:
+                self.closing.set()
+                threads = self._ledger_threads
+            for thread, wake in threads:
+                if wake is not None and thread.is_alive():
+                    wake()
+            self.inbox.close()
+            for thread, _ in threads:
+                thread.join()
+            self._ledger_threads = []
+            if self._identity_reaper is not None:
+                self._identity_reaper.join()
+            self.m3.close()
 
     # Context used by decisions.py: who the bearer is, how answers are proven and gated.
     @property

@@ -5,7 +5,6 @@ import logging
 import os
 import stat
 import subprocess
-import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -534,7 +533,7 @@ def _activate(backend, pending):
             except Exception:
                 _LOG.error('Run %s could not be marked unknown', run_id)
 
-    threading.Thread(target=watch, name='anpai-run-' + run_id[:8], daemon=True).start()
+    backend.spawn(watch, name='anpai-run-' + run_id[:8])
     dispatch(backend, pending['turn'], 'send', pending['text'])
 
 

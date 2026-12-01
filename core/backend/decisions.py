@@ -4,7 +4,6 @@ ctx is the registry.Backend: store, local_principal, authenticate_session(token)
 proof_authority and record_decision_gate(store, decision, kind); decision_ttl and closing
 drive expiry."""
 import secrets
-import threading
 from datetime import datetime, timedelta, timezone
 from functools import wraps
 
@@ -330,7 +329,7 @@ def startup(backend):
                 expire_due(backend, ttl)
             except Exception:  # noqa: BLE001 - a failed sweep is retried next cycle
                 pass
-    threading.Thread(target=sweep, name='decision-expiry', daemon=True).start()
+    backend.spawn(sweep, name='decision-expiry')
 
 
 def delivery_for_session(ctx, decision_id, session_id):

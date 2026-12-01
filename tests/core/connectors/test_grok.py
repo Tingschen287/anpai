@@ -74,9 +74,7 @@ def end(stop="end_turn", sid=native, usage=DEFAULT_USAGE):
 def cancel(signum, frame):
     if mode == "no_receipt":
         return  # Exercise escalation when the CLI ignores SIGINT.
-    if mode in ("real_command", "real_delayed"):
-        if mode == "real_delayed":
-            time.sleep(.6)
+    if mode == "real_command":
         text("late")
         sys.exit(130)  # Observed Grok: no end.cancelled.
     text("回执前🙂")
@@ -144,7 +142,7 @@ if mode in ("crash_child", "crash_detached_group", "clean_terminal_with_child", 
             os.write(1, b"{broken}\n")
         sys.exit(0)
     sys.exit(42)
-if mode in ("real_command", "real_delayed", "natural_child"):
+if mode in ("real_command", "natural_child"):
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL, start_new_session=True)

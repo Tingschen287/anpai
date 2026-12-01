@@ -42,9 +42,7 @@ def fake_main():
     def cancel(signum, frame):
         if mode == "no_receipt":
             return  # Exercise escalation when the CLI ignores SIGINT.
-        if mode in ("real_command", "real_delayed"):
-            if mode == "real_delayed":
-                time.sleep(.6)
+        if mode == "real_command":
             emit(dict(type="item.started", item=dict(id="cmd", type="command_execution",
                                                      command="sleep", status="in_progress")))
             sys.exit(1)  # Observed Codex: no turn.failed or turn.completed.
@@ -104,7 +102,7 @@ def fake_main():
                 os.write(1, b"{broken}\n")
             sys.exit(0)
         sys.exit(42)
-    if mode in ("real_command", "real_delayed", "natural_child"):
+    if mode in ("real_command", "natural_child"):
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                  stderr=subprocess.DEVNULL, start_new_session=True)

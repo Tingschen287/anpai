@@ -46,12 +46,15 @@ class LeaseGate:
         self.status = status
         # A bound Store.lease_status shares the exact lock used by lease mutation.
         self.lock = getattr(getattr(status, '__self__', None), '_lock', None) or threading.RLock()
+        self.closing = None
         self.turns = {}
         self.native_resources = {}
 
     @contextmanager
     def hold(self, session_id, lease_id, generation, principal, resource_id=None):
         with self.lock:
+            if self.closing is not None and self.closing.is_set():
+                raise ConnectorError("LEASE_CHECK_FAILED")
             if not principal or not lease_id or type(generation) is not int or generation < 1:
                 raise ConnectorError("CONFLICT")
             try:
@@ -117,6 +120,86 @@ class _Process:
 
 def _process_key(info):
     return info.pid, info.started, info.uid
+
+
+class _ProcessTable(dict):
+    """pid -> (ppid, pgid, uid, stat). sessions maps pid -> session id where it is known."""
+    sessions = None
+
+
+_PROC_ALL_PIDS, _PROC_PIDTBSDINFO = 1, 3
+_PS_STATE = {1: 'I', 2: 'R', 3: 'S', 4: 'T', 5: 'Z'}  # SIDL, SRUN, SSLEEP, SSTOP, SZOMB
+
+
+class _BSDInfo(ctypes.Structure):
+    _fields_ = [*((name, ctypes.c_uint32) for name in
+                  ('flags', 'status', 'xstatus', 'pid', 'ppid', 'uid', 'gid',
+                   'ruid', 'rgid', 'svuid', 'svgid', 'reserved')),
+                ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32),
+                *((name, ctypes.c_uint32) for name in
+                  ('nfiles', 'pgid', 'pjobc', 'tdev', 'tpgid')),
+                ('nice', ctypes.c_int32), ('sec', ctypes.c_uint64),
+                ('usec', ctypes.c_uint64)]
+
+
+def _libproc():
+    """Bind the macOS kernel process queries."""
+    lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+    lib.proc_listpids.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int]
+    lib.proc_listpids.restype = ctypes.c_int
+    lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
+                                 ctypes.c_void_p, ctypes.c_int]
+    lib.proc_pidinfo.restype = ctypes.c_int
+    return lib
+
+
+def _darwin_table():
+    """Process snapshot read in-process on macOS, without a wall-clock budget.
+
+    ps is a child process: under load it can exceed any timeout, and one missed
+    snapshot failed the stop verification of an otherwise clean turn. The kernel
+    libproc calls schedule nothing and never wait. Another user's process cannot
+    be inspected (EPERM) but its session is readable, so it stays in the table
+    with an unknown state and a member of a private session still fails closed.
+    A PID with no readable session because it exited is recorded as a zombie.
+    An identity lookup that fails while the session still exists stays unknown.
+    """
+    lib = _libproc()
+    size = lib.proc_listpids(_PROC_ALL_PIDS, 0, None, 0)
+    if size <= 0:
+        return None
+    for _ in range(4):  # processes forked between the size query and the read
+        pids = (ctypes.c_uint32 * ((size + 256) // 4))()
+        filled = lib.proc_listpids(_PROC_ALL_PIDS, 0, pids, ctypes.sizeof(pids))
+        if filled <= 0:
+            return None
+        if filled < ctypes.sizeof(pids):
+            break
+        size = ctypes.sizeof(pids) * 2
+    else:
+        return None
+    table, info, width = _ProcessTable(), _BSDInfo(), ctypes.sizeof(_BSDInfo)
+    table.sessions = {}
+    for index in range(filled // 4):
+        pid = pids[index]
+        if pid == 0:
+            continue
+        inspected = (lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), width) == width
+                     and info.pid == pid)
+        try:
+            session = os.getsid(pid)
+        except ProcessLookupError:
+            session = None
+        except OSError:
+            return None  # a session that cannot be read makes the snapshot unavailable
+        if session is None:
+            table[pid] = (-1, -1, -1, 'Z')  # exited between the listing and now
+        elif inspected:
+            table[pid] = (info.ppid, info.pgid, info.uid, _PS_STATE.get(info.status, '?'))
+        else:
+            table[pid] = (-1, -1, -1, '?')  # not ours to inspect; its session still counts
+        table.sessions[pid] = -1 if session is None else session
+    return table
 
 
 @dataclass
@@ -465,13 +548,17 @@ class ClaudeConnector:
         # A Linux zombie can keep a process group allocated after all of its
         # members have stopped executing, until its parent reaps it.
         table = ClaudeConnector._process_table()
-        return table is not None and not any(
-            group == turn.process.pid and not state.startswith('Z')
-            for _, group, _, state in table.values())
+        if table is None or (getattr(table, 'sessions', None) is not None
+                             and ClaudeConnector._session_processes({turn.process.pid}, table)):
+            return False
+        return not any(group == turn.process.pid and not state.startswith('Z')
+                       for _, group, _, state in table.values())
 
     @staticmethod
     def _process_table():
         """Read ancestry and groups without using executable names as identity."""
+        if sys.platform == 'darwin':
+            return _darwin_table()
         try:
             proc = run_process(['ps', '-axo', 'pid=,ppid=,pgid=,uid=,stat='],
                                   capture_output=True, text=True, check=True, timeout=2,
@@ -496,22 +583,10 @@ class ClaudeConnector:
             except FileNotFoundError:
                 raise ProcessLookupError(errno.ESRCH, 'process exited') from None
         if sys.platform == 'darwin':
-            class BSDInfo(ctypes.Structure):
-                _fields_ = [*((name, ctypes.c_uint32) for name in
-                              ('flags', 'status', 'xstatus', 'pid', 'ppid', 'uid', 'gid',
-                               'ruid', 'rgid', 'svuid', 'svgid', 'reserved')),
-                            ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32),
-                            *((name, ctypes.c_uint32) for name in
-                              ('nfiles', 'pgid', 'pjobc', 'tdev', 'tpgid')),
-                            ('nice', ctypes.c_int32), ('sec', ctypes.c_uint64),
-                            ('usec', ctypes.c_uint64)]
-            lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
-            lib.proc_pidinfo.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_uint64,
-                                         ctypes.c_void_p, ctypes.c_int]
-            lib.proc_pidinfo.restype = ctypes.c_int
-            info = BSDInfo()
+            lib = _libproc()
+            info = _BSDInfo()
             ctypes.set_errno(0)
-            if lib.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
+            if lib.proc_pidinfo(pid, _PROC_PIDTBSDINFO, 0, ctypes.byref(info), ctypes.sizeof(info)) != ctypes.sizeof(info):
                 raise OSError(ctypes.get_errno() or errno.EIO, 'cannot inspect process')
             if info.pid != pid:
                 raise OSError(errno.ESRCH, 'process identity changed')
@@ -522,6 +597,10 @@ class ClaudeConnector:
     @classmethod
     def _session_processes(cls, sessions, table):
         """Find live members of the private sessions, including reparented children."""
+        sessions_by_pid = getattr(table, 'sessions', None)
+        if sessions_by_pid is not None:
+            return {pid for pid, sid in sessions_by_pid.items()
+                    if sid in sessions and not table[pid][3].startswith('Z')}
         members = set()
         try:
             for pid, (_, _, uid, state) in table.items():
@@ -642,6 +721,13 @@ class ClaudeConnector:
         except (OSError, ValueError, IndexError):
             return None
 
+    def _zombie_after_snapshot(self, pid):
+        # A child can exit between the table read and its identity read.
+        # Confirm the new state before treating an ESRCH as proof of exit.
+        table = self._process_table()
+        entry = table.get(pid) if table is not None else None
+        return entry is not None and entry[3].startswith('Z')
+
     def _inspect_cancelled(self, turn):
         """Return still-live owned PIDs and any reason stop cannot be verified."""
         snapshot = turn.cancel_snapshot
@@ -667,6 +753,8 @@ class ClaudeConnector:
                     if pid == turn.process.pid:
                         if turn.process.returncode is None:
                             issue = issue or 'process_exit_unconfirmed'
+                        continue
+                    if entry is not None and self._zombie_after_snapshot(pid):
                         continue
                     try:
                         os.kill(pid, 0)
