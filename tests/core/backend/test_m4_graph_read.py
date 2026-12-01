@@ -102,8 +102,8 @@ class GraphReadServiceTests(unittest.TestCase):
     def evidence(self, project='demo-project', node='build', attempt=1):
         return f'{self.nodes(project)}/{node}/attempts/{attempt}/evidence'
 
-    def selected(self, project='demo-project', kind='artifacts'):
-        route = self.evidence(project)
+    def selected(self, project='demo-project', kind='artifacts', attempt=1):
+        route = self.evidence(project, attempt=attempt)
         status, page = self.get(route)
         self.assertEqual(status, 200, page)
         item = next(x for x in page['items'] if x['kind'] == kind)
@@ -149,6 +149,49 @@ class GraphReadServiceTests(unittest.TestCase):
                          'GRAPH_SNAPSHOT_CHANGED')
         self.assertEqual(self.get(self.evidence('demo-project', attempt=2))[1]['error']['code'],
                          'EVIDENCE_NOT_FOUND')
+
+    def test_rework_reads_previous_attempt_from_submission_snapshot(self):
+        old_route = self.evidence('other-project')
+        status, old_page = self.get(old_route)
+        self.assertEqual(status, 200, old_page)
+        old_item = next(item for item in old_page['items']
+                        if item['path'] == '4.eval/loops/build.md')
+        source = self.roots['other-project'] / old_item['path']
+        self.assertNotEqual(hashlib.sha256(source.read_bytes()).hexdigest(),
+                            old_item['submitted_sha256'])
+        for route, page in ((old_route, old_page),
+                            (self.evidence('other-project', attempt=2), None)):
+            if page is None:
+                status, page = self.get(route)
+                self.assertEqual(status, 200, page)
+            for item in page['items']:
+                with self.subTest(attempt=page['attempt'], kind=item['kind']):
+                    status, result = self.get(route + '/' + item['id'], {'version': page['version']})
+                    self.assertEqual((status, result.get('verified')), (200, True), result)
+                    self.assertEqual(result['current_sha256'], item['submitted_sha256'])
+
+    def test_tampered_historical_snapshot_is_evidence_changed(self):
+        route = self.evidence('other-project')
+        root = self.roots['other-project']
+        record = control(root, 'read-node', 'build')['node']['attempts'][0]
+        manifest_path = record['submissions'][0]['manifest_path']
+        manifest = json.loads((root / manifest_path).read_text())
+        descriptor = manifest['evidence'][0]
+        status, page = self.get(route)
+        self.assertEqual(status, 200, page)
+        item = next(item for item in page['items']
+                    if item['path'] == descriptor['source_path'] and item['kind'] == 'evidence')
+        target = root / descriptor['snapshot_path']
+        original = target.read_bytes()
+        try:
+            target.write_bytes(b'Synthetic snapshot tampering\n')
+            self.assertNotEqual(hashlib.sha256(target.read_bytes()).hexdigest(),
+                                item['submitted_sha256'])
+            status, result = self.get(route + '/' + item['id'], {'version': page['version']})
+            self.assertEqual((status, result.get('error', {}).get('code')), (409, 'EVIDENCE_CHANGED'),
+                             (item, descriptor, result))
+        finally:
+            target.write_bytes(original)
 
     def test_legitimate_model_name_with_spaces_is_not_binding_identity(self):
         root = self.roots['model-project']
