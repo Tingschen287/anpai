@@ -12,7 +12,7 @@ from core.backend.registry import validate
 from core.backend.sessions import issue_identity, live, set_state
 from core.store.view_events import ViewEvents
 
-from . import m5_candidates, m5_connector, m5_distribution, m5_view_indexes, m5_views
+from . import m5_candidates, m5_connector, m5_distribution, m5_memory, m5_view_indexes, m5_views
 from .m5_fs import FileOperations
 
 
@@ -83,6 +83,7 @@ class M5Control:
         m5_connector.install(self)
         m5_distribution.install(self, _destination)
         m5_candidates.install(self)
+        m5_memory.install(self)
         self.fs = None
         self.journal = state / 'm5-files.jsonl'
         if fixture_root is not None:
