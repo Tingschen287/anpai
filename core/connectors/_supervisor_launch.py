@@ -6,6 +6,7 @@ configuration change) and refuses the supervisor whenever a switch is missing or
 unreadable. The capability is never assumed; it is the result of that check.
 """
 import os
+from pathlib import Path
 import re
 import shutil
 import subprocess
@@ -13,10 +14,11 @@ import threading
 import time
 
 from ._environment import child_environment
+from .policy import check_managed_settings, managed_settings_locations, read_managed_files
 
-# Bash exists only for `anpai`; the other three read files. Every other built-in tool is absent.
 SUPERVISOR_TOOLS = ('Bash', 'Read', 'Glob', 'Grep')
-SUPERVISOR_ALLOWED = ('Bash(anpai:*)',)
+# `run` implements the existing legacy dispatch route. `wait` remains prohibited.
+SUPERVISOR_ALLOWED = tuple(f'Bash(anpai {name}:*)' for name in ('status', 'ask', 'task', 'dispatch', 'run'))
 # (switch, value or None, evidence or None). Each switch must head an option of the CLI's --help
 # before any supervisor starts; `evidence` must additionally match that option's description.
 SUPERVISOR_SWITCHES = (
@@ -94,31 +96,34 @@ class SwitchProbe:
     def __init__(self, *, executable='claude', timeout=5, retry=60):
         self.executable, self.timeout, self.retry = executable, timeout, retry
         self.lock = threading.Lock()
-        self.cached = None  # (key, expires or None, (proven, reason))
+        self.cached = None  # (key, expires or None, (executable, reason))
 
     def check(self, command):
-        """Return (proven, reason). Nothing but a readable --help listing every switch proves."""
-        command = tuple(command)
+        """Return the verified absolute executable and a refusal reason on failure."""
+        if len(command) > 1:
+            return None, 'Claude Code 主管不能使用带额外参数的启动命令。'
         try:
             env = child_environment('claude')
         except ValueError as exc:
-            return False, getattr(exc, 'reason', None) or str(exc)
-        found = shutil.which(command[0]) if command and command[0] else None
+            return None, getattr(exc, 'reason', None) or str(exc)
+        found = shutil.which(command[0], path=env.get('PATH', os.defpath)) if command and command[0] else None
+        if not found:
+            return None, f'{self.executable} CLI executable not found or not executable'
         try:
-            info = os.stat(found) if found else None
-        except OSError:
-            info = None
-        if info is None:
-            return False, f'{self.executable} CLI executable not found or not executable'
+            found = str(Path(found).resolve(strict=True))
+            info = os.stat(found)
+        except (OSError, RuntimeError):
+            return None, f'{self.executable} CLI executable not found or not executable'
         key = (command, found, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
                tuple(sorted(env.items())))
         with self.lock:
             if self.cached is not None and self.cached[0] == key and (
                     self.cached[1] is None or time.monotonic() < self.cached[1]):
                 return self.cached[2]
-            proven, reason = self._prove([found, *command[1:], '--help'], env)
-            self.cached = (key, None if proven else time.monotonic() + self.retry, (proven, reason))
-            return proven, reason
+            supported, reason = self._prove([found, '--help'], env)
+            result = (found if supported else None, reason)
+            self.cached = (key, None if supported else time.monotonic() + self.retry, result)
+            return result
 
     def _prove(self, argv, env):
         prefix = f'{self.executable} CLI --help'
@@ -139,3 +144,18 @@ class SwitchProbe:
             return False, ('Claude Code 当前版本的 --help 缺少主管限权所需开关：' + '、'.join(missing)
                            + '。不能证明工具白名单，拒绝启动主管；请升级 Claude Code 后重试。')
         return True, None
+
+
+def supervisor_managed_policy_reason():
+    """Reject local or cached managed policy that can override the supervisor launch."""
+    try:
+        locations = managed_settings_locations()
+        if locations is not None:
+            base, _, plists = locations
+            settings = read_managed_files(base, Path.home() / '.claude/remote-settings.json', plists)
+            allowed, _ = check_managed_settings(settings, None)  # no additional directories
+            if allowed and not any(doc.get('allowManagedPermissionRulesOnly') for doc in settings.documents):
+                return None
+    except (OSError, RuntimeError, KeyError, ValueError):
+        pass
+    return '无法证明 Claude Code 托管策略与主管白名单兼容。'

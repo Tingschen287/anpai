@@ -92,6 +92,20 @@ def cancel(signum, frame):
 
 signal.signal(signal.SIGINT, cancel)
 emit(dict(type="system", subtype="init", session_id=native))
+if mode == "try_supervisor_tool":
+    # Stand in for CLI permissions. Never execute the test tool or shell command.
+    tool, command = request["tool"], request.get("command", "")
+    tools = args[args.index("--tools") + 1].split(",")
+    rules = args[args.index("--allowedTools") + 1].split(",")
+    allowed = tool in tools
+    if tool == "Bash" and args[args.index("--permission-prompts") + 1] == "none":
+        prefixes = [rule[len("Bash("):-len(":*)")] for rule in rules
+                    if rule.startswith("Bash(") and rule.endswith(":*)")]
+        allowed = allowed and any(command == prefix or command.startswith(prefix + " ") for prefix in prefixes)
+    emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id="probe",
+        content="synthetic tool permission", is_error=not allowed)])))
+    result()
+    sys.exit(0)
 if mode == "die":
     os.kill(os.getpid(), signal.SIGKILL)
 if mode == "invalid":

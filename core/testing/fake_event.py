@@ -13,6 +13,9 @@ class FakeCode(ClaudeCode):
     supervisor_capabilities = frozenset({'conversation', 'decision', 'task', 'dispatch', 'ledger_read_once'})
     supervisor_capability_reason = None  # declared above, nothing is probed
 
+    def _supervisor_launch(self):
+        return self.claude.command, None  # the service already approved this test-only connector
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.external_starts, self.external_inputs, self.external_environments = [], [], []

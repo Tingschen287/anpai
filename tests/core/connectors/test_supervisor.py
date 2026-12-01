@@ -28,7 +28,7 @@ class ConnectorSupervisorTests(unittest.TestCase):
                          REQUIRED_SWITCHES)
         for switch in sorted(REQUIRED_SWITCHES):
             self.assertIn(switch, arguments)
-        self.assertEqual(arguments[arguments.index('--allowedTools') + 1], 'Bash(anpai:*)')
+        self.assertIn('Bash(anpai status:*)', arguments[arguments.index('--allowedTools') + 1].split(','))
         self.assertEqual(arguments[arguments.index('--tools') + 1], 'Bash,Read,Glob,Grep')
 
 

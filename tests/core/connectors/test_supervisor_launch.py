@@ -93,8 +93,13 @@ class SwitchProbeTests(unittest.TestCase):
     def test_readable_listing_of_every_switch_proves_the_capability(self):
         command = fake_cli(self.dir / 'claude')
         probe = SwitchProbe()
-        self.assertEqual(probe.check((command,)), (True, None))
-        self.assertEqual(probe.check((command, '--dangerously-skip-permissions')), (True, None))
+        self.assertEqual(probe.check((command,)), (str(Path(command).resolve()), None))
+
+    def test_extra_arguments_cannot_override_the_restricted_launch(self):
+        command = fake_cli(self.dir / 'claude')
+        executable, reason = SwitchProbe().check((command, '--dangerously-skip-permissions'))
+        self.assertIsNone(executable)
+        self.assertIn('额外参数', reason)
 
     def test_version_lacking_a_switch_is_refused_by_name(self):
         command = fake_cli(self.dir / 'claude', without(HELP, '--restricted'))
@@ -115,25 +120,25 @@ class SwitchProbeTests(unittest.TestCase):
                 self.assertFalse(proven)
                 self.assertIn(expected[name], reason)
         proven, reason = SwitchProbe().check((str(self.dir / 'missing'),))
-        self.assertEqual((proven, reason), (False, 'claude CLI executable not found or not executable'))
+        self.assertEqual((proven, reason), (None, 'claude CLI executable not found or not executable'))
 
     def test_cli_change_is_asked_again_and_a_failure_is_retried(self):
         path = self.dir / 'claude'
         command = fake_cli(path)
         probe = SwitchProbe()
-        self.assertEqual(probe.check((command,)), (True, None))
+        self.assertEqual(probe.check((command,)), (str(Path(command).resolve()), None))
         command = fake_cli(path, without(HELP, '--safe-mode'))
         proven, reason = probe.check((command,))
-        self.assertEqual((proven, '--safe-mode' in reason), (False, True))
+        self.assertEqual((proven, '--safe-mode' in reason), (None, True))
         probe.cached = (probe.cached[0], time.monotonic() - 1, probe.cached[2])  # the retry window passed
         command = fake_cli(path)
-        self.assertEqual(probe.check((command,)), (True, None))
+        self.assertEqual(probe.check((command,)), (str(Path(command).resolve()), None))
 
     def test_a_non_default_login_refuses_before_any_launch(self):
         command = fake_cli(self.dir / 'claude')
         os.environ['ANTHROPIC_API_KEY'] = 'synthetic'
         proven, reason = SwitchProbe().check((command,))
-        self.assertEqual((proven, 'ANTHROPIC_API_KEY' in reason), (False, True))
+        self.assertEqual((proven, 'ANTHROPIC_API_KEY' in reason), (None, True))
 
 
 class SupervisorLaunchTests(unittest.TestCase):
@@ -143,6 +148,8 @@ class SupervisorLaunchTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        (self.root / 'home').mkdir()
+        os.environ['HOME'] = str(self.root / 'home')
         (self.root / 'ws/studio').mkdir(parents=True)
         (self.root / 'ws' / SUPERVISOR['brief']).write_text('Synthetic job brief', encoding='utf-8')
         self.fake = fake_cli(self.root / 'claude')
@@ -226,7 +233,10 @@ class SupervisorLaunchTests(unittest.TestCase):
         for args in (first_args, second_args):
             self.assertTrue(carries(args, supervisor_arguments()), args)
             self.assertEqual(args[args.index('--tools') + 1], 'Bash,Read,Glob,Grep')
-            self.assertEqual(args[args.index('--allowedTools') + 1], 'Bash(anpai:*)')
+            self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
+                'Bash(anpai status:*)', 'Bash(anpai ask:*)', 'Bash(anpai task:*)',
+                'Bash(anpai dispatch:*)', 'Bash(anpai run:*)',
+            ])
             self.assertEqual(args[args.index('--permission-prompts') + 1], 'none')
         self.assertEqual((first_args[-2:], second_args[-2:]),
                          (['--session-id', session['cli_session_id']], ['--resume', session['cli_session_id']]))
@@ -256,6 +266,18 @@ class SupervisorLaunchTests(unittest.TestCase):
         session, fence = self.session(WORKER)
         self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
 
+    def test_managed_policy_that_can_override_the_allowlist_refuses_supervisor(self):
+        policy = self.root / 'home/.claude/remote-settings.json'
+        policy.parent.mkdir()
+        for settings in ({'permissions': {'allow': ['Bash']}}, {'allowManagedPermissionRulesOnly': True}):
+            with self.subTest(settings=settings):
+                policy.write_text(json.dumps(settings))
+                capability = self.http('GET', '/v1/connectors/claude-code/supervisor-capability')
+                self.assertFalse(capability['effective'])
+                self.assertIn('托管策略', capability['reason'])
+        policy.write_text('{}')
+        self.assertTrue(self.http('GET', '/v1/connectors/claude-code/supervisor-capability')['effective'])
+
     def test_switch_lost_between_session_and_launch_never_spawns_the_supervisor(self):
         session, fence = self.session()
         connector = self.backend.connectors['claude-code']
@@ -280,6 +302,19 @@ class SupervisorLaunchTests(unittest.TestCase):
                                                 'reason': connector.supervisor_capability_reason})])
         self.assertIn('--safe-mode', finished[0][1]['reason'])
         self.assertEqual(self.calls(), [])
+
+    def test_fake_cli_refuses_an_unlisted_tool_and_shell_command(self):
+        session, fence = self.session()
+        cases = [('Bash', 'anpai status', False), ('Bash', 'anpai wait example', True), ('Write', '', True)]
+        for tool, command, _ in cases:
+            with self.subTest(tool=tool, command=command):
+                receipt = self.send(session, fence, {'mode': 'try_supervisor_tool', 'tool': tool, 'command': command})
+                self.assertEqual(self.settle(session, receipt), 'succeeded')
+        snapshot = self.http('GET', '/v1/snapshot')
+        stream = self.http('GET', '/v1/stream/events?after=0&limit=100&epoch=' + str(snapshot['epoch']))
+        results = [event['data']['payload']['is_error'] for event in stream['items']
+                   if event['type'] == 'session.turn_event' and event['data']['kind'] == 'tool_result']
+        self.assertEqual(results, [denied for _, _, denied in cases])
 
     def test_tool_calls_outside_the_allowlist_are_refused(self):
         session, fence = self.session()

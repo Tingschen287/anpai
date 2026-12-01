@@ -81,8 +81,8 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 
 `ClaudeCode` 对主管 Bot（`type` 为 `supervisor` 或 `lead`，按会话锁定的 Bot 版本判定；owner 不明按主管处理）的
 人工会话使用受限启动：
-`--tools Bash,Read,Glob,Grep --allowedTools Bash(anpai:*) --permission-prompts none --strict-mcp-config --disable-slash-commands --restricted --safe-mode --no-chrome`。
-Bash 只为跑 `anpai`，其余三个是只读工具；会询问权限的调用一律拒绝，不询问。`--restricted` 忽略用户、项目和本地设置并把
+`--tools Bash,Read,Glob,Grep --allowedTools "Bash(anpai status:*),Bash(anpai ask:*),Bash(anpai task:*),Bash(anpai dispatch:*),Bash(anpai run:*)" --permission-prompts none --strict-mcp-config --disable-slash-commands --restricted --safe-mode --no-chrome`。
+Bash 只放行 `anpai status/ask/task/dispatch/run`，其中 `run` 是旧派工入口。Read、Glob、Grep 为只读工具。会询问权限的调用一律拒绝，不询问。`--restricted` 忽略用户、项目和本地设置并把
 文件工具限制在工作目录，`--safe-mode` 关闭钩子、插件、CLAUDE.md、自定义命令和代理，`--strict-mcp-config` 不加载任何
 MCP 服务（本档不传 MCP）。普通执行者会话仍只传 `--allowedTools "Bash(anpai:*)"`。
 
@@ -90,10 +90,11 @@ MCP 服务（本档不传 MCP）。普通执行者会话仍只传 `--allowedTool
 （不调用模型、不改配置）。只有 Options 区逐行列出全部八个开关、且 `--permission-prompts` 的说明含 `none` 时，
 `ClaudeCode.supervisor_capabilities` 才返回五项能力；任一缺失、CLI 不可用、`--help` 非零退出、超时或没有输出都返回 `None`，
 `GET /v1/connectors/claude-code/supervisor-capability` 给出 `effective=false` 和指出缺失开关的 `reason`，主管会话 `403 FORBIDDEN`。
-结果按可执行文件身份（路径、inode、大小、mtime、ctime）和启动环境缓存，CLI 升级后重新核验，失败 60 秒后重试。
+开关核验结果按可执行文件身份（路径、inode、大小、mtime、ctime）和启动环境缓存。CLI 升级后重新核验，失败 60 秒后重试。
+每轮使用通过核验的绝对路径。带额外参数的命令覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
 选项行只认两格缩进的首个 flag，描述文字里提到的开关不算；缩进格式变了就按未证明处理。
-这是 CLI 自身的权限策略，不是操作系统沙箱：托管（managed）设置仍然生效，管理员在托管设置里放宽的规则这里不会收窄；
-服务端 `SupervisorGate.authorize_request` 对每条会话操作的把关才是真正的执行边界。
+受限启动由 Claude Code 执行。托管策略检查覆盖启动前可读的本机设置与远端缓存，CLI 启动后下发的新策略超出检查范围。
+服务端 `SupervisorGate.authorize_request` 仍逐条检查会话操作。
 Kimi ACP、Codex 和 Grok 没有对应的已验证实现，仍按 `supervisor.json` 的原因拒绝主管会话。
 
 ## 标准事件与取消

@@ -56,8 +56,14 @@ class IntegrationTests(unittest.TestCase):
         self.store.register_owner(LOCAL)
         run = self.service.data_dir / 'run'
         authority = ProofAuthority(self.store, LOCAL, load_key(run))
+        cli = self.root / 'claude'
+        fixture = ROOT / 'tests/core/connectors/fake_cli.py'
+        cli.write_text(f'#!{sys.executable} -B\nimport runpy\nrunpy.run_path({str(fixture)!r}, run_name="__main__")\n')
+        cli.chmod(0o700)
+        (self.root / 'home').mkdir()
+        os.environ['HOME'] = str(self.root / 'home')
         claude = ClaudeCode(self.store, self.root / 'ws', allowed_tools=('Bash(anpai:*)',), turn_timeout=10,
-                            cancel_timeout=2, command=(sys.executable, str(ROOT / 'tests/core/connectors/fake_cli.py')))
+                            cancel_timeout=2, command=(str(cli),))
         # No pinned capability: the lead sessions below are admitted because the fake CLI's
         # own --help lists every switch of the restricted launch (see test_supervisor_launch).
         self.backend = Backend(self.store, self.service.data_dir, {'claude-code': claude}, authority)
@@ -228,7 +234,9 @@ class IntegrationTests(unittest.TestCase):
         calls = self.calls()
         self.assertEqual(calls[0]['args'][-2:], ['--session-id', s['cli_session_id']])
         self.assertEqual(calls[1]['args'][-2:], ['--resume', s['cli_session_id']])
-        self.assertEqual(calls[0]['args'][calls[0]['args'].index('--allowedTools') + 1], 'Bash(anpai:*)')
+        args = calls[0]['args']
+        self.assertIn('Bash(anpai ask:*)', args[args.index('--allowedTools') + 1].split(','))
+        self.assertEqual(args[args.index('--permission-prompts') + 1], 'none')
         history = self.http('GET', f'/v1/sessions/{s["id"]}/messages')['items']
         self.assertEqual([h.get('turn_id') for h in history], [first['turn']['id']] * 2 + [second['turn']['id']] * 2)
         env, token = calls[0]['env'], calls[0]['session']

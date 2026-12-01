@@ -20,7 +20,7 @@ from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
 from ._environment import child_environment
-from ._supervisor_launch import SUPERVISOR_CAPABILITIES, SwitchProbe
+from ._supervisor_launch import SUPERVISOR_CAPABILITIES, SwitchProbe, supervisor_managed_policy_reason
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 from .policy import account_home, verified_external_directory
 
@@ -148,14 +148,20 @@ class ClaudeCode(Connector):
         if self.check_executable:
             return missing_executable(self.claude.command, 'claude')
 
+    def _supervisor_launch(self):
+        executable, reason = self.switch_probe.check(self.claude.command)
+        if reason is None:
+            reason = supervisor_managed_policy_reason()
+        return (executable,) if reason is None else None, reason
+
     @property
     def supervisor_capabilities(self):
-        """Proven only while this CLI's own --help lists every switch of the restricted launch."""
-        return SUPERVISOR_CAPABILITIES if self.switch_probe.check(self.claude.command)[0] else None
+        """Proven only while the installed CLI and its managed policy support the restriction."""
+        return SUPERVISOR_CAPABILITIES if self._supervisor_launch()[0] else None
 
     @property
     def supervisor_capability_reason(self):
-        return self.switch_probe.check(self.claude.command)[1]
+        return self._supervisor_launch()[1]
 
     async def triage(self, data):
         from .claude import claude_executable
@@ -229,10 +235,13 @@ class ClaudeCode(Connector):
             return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
         if session.external != (turn.session.get('origin') == 'event'):
             return turn.finish('failed', {'code': 'EXTERNAL_ORIGIN_MISMATCH'})
-        if session.restricted and not self.supervisor_capabilities:
-            # Rechecked at the spawn boundary: an unproven CLI never launches a supervisor.
-            return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': 'claude-code',
-                                          'reason': self.supervisor_capability_reason})
+        options = {}
+        if session.restricted:
+            command, reason = self._supervisor_launch()
+            if reason:
+                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': 'claude-code',
+                                              'reason': reason})
+            options['restricted_command'] = command
         session.env = turn.environment()
         gate = self.claude.gate
         with gate.lock:
@@ -246,7 +255,6 @@ class ClaudeCode(Connector):
             gate.closing = turn.backend.closing
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
-            options = {}
             if getattr(turn, 'inbox_item_id', None):
                 def refresh_input_lease():
                     with gate.lock:
@@ -258,7 +266,7 @@ class ClaudeCode(Connector):
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal, **options)
             except (ConnectorError, ValueError) as exc:
-                if options and not turn.input_confirmed:
+                if 'refresh_input_lease' in options and not turn.input_confirmed:
                     turn.backend.inbox.log_launch_error('connector_send', type(exc))
                 payload = {'code': getattr(exc, 'code', 'INVALID_REQUEST')}
                 reason = getattr(exc, 'reason', None)

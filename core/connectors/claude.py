@@ -288,7 +288,8 @@ class ClaudeConnector:
     def _external_executable(self):
         return claude_executable()
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal, refresh_input_lease=None):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, refresh_input_lease=None,
+             restricted_command=None):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         # One stream-json user message: as plain stdin, Claude Code 2.1.322 frames the text as
@@ -311,7 +312,14 @@ class ClaudeConnector:
                 raise ConnectorError("CONFLICT")
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             # Event launches never inherit a configurable wrapper or extra arguments.
-            argv = [*(('claude',) if session.external else self.command),
+            command = self.command
+            if session.external:
+                command = ('claude',)
+            elif session.restricted:
+                if not restricted_command:
+                    raise ConnectorError('CONNECTOR_NOT_CONFIGURED', '主管启动命令未经核验。')
+                command = restricted_command
+            argv = [*command,
                     "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                     "--verbose", "--include-partial-messages"]
             if model:
