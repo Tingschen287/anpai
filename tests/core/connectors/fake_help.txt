@@ -1,0 +1,48 @@
+Usage: claude [options] [command] [prompt]
+
+Options:
+  -p, --print                           Print response and exit (useful for
+                                        pipes)
+  --allowedTools, --allowed-tools <tools...>
+      Comma or space-separated list of tool names to allow (e.g. "Bash(git *)
+      Edit")
+  --disable-slash-commands              Disable all skills and commands
+  --mcp-config <configs...>             Load MCP servers from JSON files or strings
+  --no-chrome                           Turn off Claude in Chrome
+  --permission-mode <mode>              Permission mode (choices: "manual", "dontAsk")
+  --permission-prompts <target>         Who answers permission prompts with
+                                        --print: "host" (the SDK host or
+                                        --permission-prompt-tool) or "none"
+                                        (nobody: anything that would prompt is
+                                        denied automatically; the permission
+                                        mode still decides everything else)
+                                        (choices: "host", "none", default:
+                                        "host")
+  --restricted                          Restricted mode: removes the built-in
+                                        tools that run commands or code (Bash,
+                                        PowerShell and the other code-running
+                                        tools) and WebFetch unless --tools names
+                                        them, and ignores user, project and
+                                        local settings files (managed settings
+                                        and --settings still apply; add
+                                        --strict-mcp-config to skip MCP servers
+                                        too). Also starts no plugin language
+                                        servers, confines the file tools to the
+                                        working directories (--add-dir
+                                        included), refuses bypassPermissions
+  --safe-mode                           Start with all customizations
+                                        (CLAUDE.md, skills, installed plugins,
+                                        hooks, MCP servers, custom commands and
+                                        agents, output styles, workflows, custom
+                                        themes, keybindings, and more) disabled
+  --settings <file-or-json>             Settings file or JSON string to load
+  --strict-mcp-config                   Only use MCP servers from --mcp-config,
+                                        ignoring all other MCP configurations
+  --tools <tools...>                    Built-in tools to make available: "" for
+                                        none, "default" for the default set, or
+                                        tool names (e.g. "Bash,Edit,Read")
+
+Commands:
+  claude                               Start an interactive session
+  claude "query"                       Start an interactive session with an
+                                       initial prompt

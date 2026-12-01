@@ -74,7 +74,7 @@ class PumpCloseTests(QuietTestCase):
         self.addCleanup(self.backend.close)
         self.cli_session = self.driver.sessions[session['id']] = SimpleNamespace(
             id=session['id'], external=False, env={}, workdir=str(root / 'workspace' / 'fixture'),
-            resource_id='fixture-resource')
+            resource_id='fixture-resource', restricted=False)
         self.turn = Turn(self.backend, session, 'fixture-turn', ('fixture-lease', 1), principal='fixture')
 
     def handle(self):

@@ -53,6 +53,7 @@ new = connector.resume(session, new_session_id, lease_id=lease_id,
 第二轮起加 `--resume <native id>`。
 人工会话只继承上述白名单，并注入 `Session.env` 里服务签发的本轮变量，不整体继承服务环境；CLI 使用 `HOME` 下现有登录，不读、复制认证或改写 CLI 配置。
 人工会话不传 sandbox/MCP 参数；权限只按 `allowed_tools` 放开（服务只放 `anpai`）。sandbox 能力声明 unknown。
+主管 Bot 的人工会话另走下文「主管档」的受限启动。
 
 ## 外部事件档
 
@@ -75,6 +76,22 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 `Turn` 提供 id/state/process/stopped/drained、单消费者 `read(timeout)` 和 `wait(timeout)`。
 `process.pid` 及 returncode 可供服务保存停稳证据。`read` 在进程排空后结束。
 不记录 stderr；持续排空以防死锁。单个 NDJSON 记录上限 1 MiB。
+
+## 主管档
+
+主管人工会话只启用 `Read`、`Glob`、`Grep`。Claude Code 的 Bash 会自动批准部分只读命令，所以主管不启用 Bash。
+本地 stdio MCP 仅提供 `anpai status/ask/task/dispatch/run`，其中 `run` 保留旧派工入口。MCP 适配器把固定操作送到
+`/v1/supervisor/tools` 或旧派工路由，服务继续逐项验证身份、参数和操作权限。会话凭据走子进程环境。
+
+启动参数为 `--tools Read,Glob,Grep`、`--allowedTools`（五个 `mcp__anpai__*` 工具逐项列出）、
+`--permission-mode manual`、`--permission-prompts none`、`--strict-mcp-config`、`--mcp-config`（只加载本地 anpai）、
+`--settings`（关闭 hook、Claude.ai 连接器和自动记忆）、`--disable-slash-commands`、`--restricted`、`--no-chrome`。
+`--restricted` 忽略用户、项目和本地设置。普通执行者仍传 `--allowedTools "Bash(anpai:*)"`。
+
+`SwitchProbe` 读取本机 `claude --help`，只认独立选项行，并核对 `manual` 和 `none`。
+开关核验结果按可执行文件身份和环境缓存。每轮启动前重新核对，使用通过核验的绝对路径。
+缺少开关、CLI 不可用、带额外参数的启动覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
+托管策略检查覆盖启动前可读的本机设置与远端缓存。Kimi ACP、Codex 和 Grok 仍拒绝主管会话。
 
 ## 标准事件与取消
 

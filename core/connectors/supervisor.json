@@ -18,8 +18,8 @@
   },
   "connectors": {
     "claude-code": {
-      "reason": "Claude Code 尚未证明可以对主管会话强制执行工具白名单。",
-      "mapping": {"current": "allowedTools", "required": ["--tools", "--strict-mcp-config", "--disable-slash-commands"], "session_adapter": "claude.py"}
+      "reason": "Claude Code 主管限权开关未经核验：CLI 不可用，或其 --help 没有列出受限启动所需的全部开关。",
+      "mapping": {"current": "built-in read-only tools and one anpai MCP server", "required": ["--tools", "--allowedTools", "--permission-mode", "--permission-prompts", "--strict-mcp-config", "--mcp-config", "--settings", "--disable-slash-commands", "--restricted", "--no-chrome"], "proof": "claude --help 列出全部开关才声明能力；每次受限启动都带这些开关", "session_adapter": "claude.py"}
     },
     "acp": {
       "reason": "Kimi ACP 尚未证明可以对主管会话关闭执行工具并只启用指定能力。",

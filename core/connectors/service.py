@@ -16,8 +16,11 @@ from pathlib import Path
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
 from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, session_view
+from core.store import StoreError
+from core.store.sqlite import SUPERVISOR_TYPES
 
 from ._environment import child_environment
+from ._supervisor_launch import SUPERVISOR_CAPABILITIES, SwitchProbe, supervisor_managed_policy_reason
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 from .policy import account_home, verified_external_directory
 
@@ -137,11 +140,28 @@ class ClaudeCode(Connector):
         self.data_dir = Path(store.path).parent.resolve()
         self.check_executable = check_executable
         self.default_triage = default_triage
+        self.store = store
         self.sessions = {}  # backend session id -> ClaudeConnector Session
+        self.switch_probe = SwitchProbe()
 
     def unavailable_reason(self):
         if self.check_executable:
             return missing_executable(self.claude.command, 'claude')
+
+    def _supervisor_launch(self):
+        executable, reason = self.switch_probe.check(self.claude.command)
+        if reason is None:
+            reason = supervisor_managed_policy_reason()
+        return (executable,) if reason is None else None, reason
+
+    @property
+    def supervisor_capabilities(self):
+        """Proven only while the installed CLI and its managed policy support the restriction."""
+        return SUPERVISOR_CAPABILITIES if self._supervisor_launch()[0] else None
+
+    @property
+    def supervisor_capability_reason(self):
+        return self._supervisor_launch()[1]
 
     async def triage(self, data):
         from .claude import claude_executable
@@ -173,8 +193,23 @@ class ClaudeCode(Connector):
         self.sessions[spec['id']] = Session(spec['id'], str(path), resource, native, fresh=fresh,
                                             model=executor.get('model'),
                                             effort=effort if effort in EFFORTS else None, external=external,
-                                            external_dir_identity=spec.get('_external_dir_identity') if external else None)
+                                            external_dir_identity=spec.get('_external_dir_identity') if external else None,
+                                            restricted=self._restricted(spec, external))
         return native
+
+    def _restricted(self, spec, external):
+        """A human session of a supervisor Bot launches under the verified tool policy, decided by
+        the Bot version the session locks. An unknown owner gets the stricter launch. External
+        sessions have their own stricter policy."""
+        if external:
+            return False
+        if not spec.get('bot_id'):
+            return True
+        try:
+            bot = self.store.get_bot(spec['bot_id'], spec.get('bot_version'))
+        except (StoreError, KeyError, TypeError):  # an unknown owner is never launched unrestricted
+            return True
+        return bot['definition'].get('type') in SUPERVISOR_TYPES
 
     def start(self, session, executor):
         # Known before the first turn: Claude creates the native session under it (--session-id).
@@ -200,6 +235,13 @@ class ClaudeCode(Connector):
             return turn.finish('failed', {'code': 'SESSION_NOT_STARTED'})
         if session.external != (turn.session.get('origin') == 'event'):
             return turn.finish('failed', {'code': 'EXTERNAL_ORIGIN_MISMATCH'})
+        options = {}
+        if session.restricted:
+            command, reason = self._supervisor_launch()
+            if reason:
+                return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': 'claude-code',
+                                              'reason': reason})
+            options['restricted_command'] = command
         session.env = turn.environment()
         gate = self.claude.gate
         with gate.lock:
@@ -213,7 +255,6 @@ class ClaudeCode(Connector):
             gate.closing = turn.backend.closing
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
-            options = {}
             if getattr(turn, 'inbox_item_id', None):
                 def refresh_input_lease():
                     with gate.lock:
@@ -225,7 +266,7 @@ class ClaudeCode(Connector):
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal, **options)
             except (ConnectorError, ValueError) as exc:
-                if options and not turn.input_confirmed:
+                if 'refresh_input_lease' in options and not turn.input_confirmed:
                     turn.backend.inbox.log_launch_error('connector_send', type(exc))
                 payload = {'code': getattr(exc, 'code', 'INVALID_REQUEST')}
                 reason = getattr(exc, 'reason', None)

@@ -17,6 +17,10 @@ def emit(value, split=False):
 
 
 args = sys.argv[1:]
+if args == ["--help"]:
+    # The service proves the supervisor launch against this listing, as it does with a real CLI.
+    sys.stdout.write(Path(__file__).with_name("fake_help.txt").read_text(encoding="utf-8"))
+    sys.exit(0)
 message = json.loads(sys.stdin.readline())  # --input-format stream-json: one user message
 assert "--input-format" in args and message["type"] == "user" and message["message"]["role"] == "user"
 content = message["message"]["content"]
@@ -88,6 +92,39 @@ def cancel(signum, frame):
 
 signal.signal(signal.SIGINT, cancel)
 emit(dict(type="system", subtype="init", session_id=native))
+if mode == "try_supervisor_tool":
+    # Apply the built-in allowlist, then run the actual MCP adapter for an allowed anpai tool.
+    from string import Template
+    import subprocess
+
+    tool = request["tool"]
+    builtins = args[args.index("--tools") + 1].split(",")
+    allowed = args[args.index("--allowedTools") + 1].split(",")
+    errors = [tool not in builtins and tool not in allowed]
+    if tool in allowed:
+        server = json.loads(args[args.index("--mcp-config") + 1])["mcpServers"]["anpai"]
+        env = {key: Template(value).substitute(os.environ) for key, value in server["env"].items()}
+        rpc = [
+            {"method": "initialize", "id": 0},
+            {"method": "tools/list", "id": 1},
+            {"method": "tools/call", "id": 2, "params": {"name": tool.removeprefix("mcp__anpai__")}},
+            {"method": "tools/call", "id": 3, "params": {"name": tool.removeprefix("mcp__anpai__")}},
+            {"method": "tools/call", "id": 4, "params": {"name": "wait"}},
+        ]
+        reply = subprocess.run([server["command"], *server["args"]],
+                               input="".join(json.dumps({"jsonrpc": "2.0", **call}) + "\n" for call in rpc),
+                               text=True, capture_output=True, env=env, timeout=5, check=True)
+        init, listed, first, second, refusal = map(json.loads, reply.stdout.splitlines())
+        assert init["result"]["capabilities"] == {"tools": {}}
+        assert {"mcp__anpai__" + tool["name"] for tool in listed["result"]["tools"]} == set(allowed)
+        assert refusal["result"]["isError"]
+        assert json.loads(refusal["result"]["content"][0]["text"])["error"]["code"] == "FORBIDDEN"
+        errors = [first["result"]["isError"], second["result"]["isError"]]
+    for index, error in enumerate(errors):
+        emit(dict(type="user", message=dict(content=[dict(type="tool_result", tool_use_id=f"probe-{index}",
+            content="synthetic tool permission", is_error=error)])))
+    result()
+    sys.exit(0)
 if mode == "die":
     os.kill(os.getpid(), signal.SIGKILL)
 if mode == "invalid":

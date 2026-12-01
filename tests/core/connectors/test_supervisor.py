@@ -21,6 +21,16 @@ class ConnectorSupervisorTests(unittest.TestCase):
         with patch.object(Path, 'read_text', return_value=config):
             self.assertIsNone(configuration.__wrapped__())
 
+    def test_claude_code_launch_carries_exactly_the_configured_required_switches(self):
+        from core.connectors._supervisor_launch import REQUIRED_SWITCHES, supervisor_arguments
+        arguments = supervisor_arguments()
+        self.assertEqual(set(configuration()['connectors']['claude-code']['mapping']['required']),
+                         REQUIRED_SWITCHES)
+        for switch in sorted(REQUIRED_SWITCHES):
+            self.assertIn(switch, arguments)
+        self.assertIn('mcp__anpai__status', arguments[arguments.index('--allowedTools') + 1].split(','))
+        self.assertEqual(arguments[arguments.index('--tools') + 1], 'Read,Glob,Grep')
+
 
 if __name__ == '__main__':
     unittest.main()

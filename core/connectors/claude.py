@@ -18,6 +18,7 @@ import time
 from typing import Protocol
 
 from ._environment import child_environment
+from ._supervisor_launch import supervisor_arguments
 from .policy import account_home, claude_executable
 from . import policy as external_policy
 
@@ -106,6 +107,7 @@ class Session:
     env: dict = field(default_factory=dict)  # service-issued variables for the CLI child
     external: bool = False
     external_dir_identity: tuple[int, int] | None = None
+    restricted: bool = False  # a supervisor session: launched under the verified tool policy
 
 
 @dataclass(frozen=True)
@@ -286,7 +288,8 @@ class ClaudeConnector:
     def _external_executable(self):
         return claude_executable()
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal, refresh_input_lease=None):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, refresh_input_lease=None,
+             restricted_command=None):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         # One stream-json user message: as plain stdin, Claude Code 2.1.322 frames the text as
@@ -309,7 +312,14 @@ class ClaudeConnector:
                 raise ConnectorError("CONFLICT")
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
             # Event launches never inherit a configurable wrapper or extra arguments.
-            argv = [*(('claude',) if session.external else self.command),
+            command = self.command
+            if session.external:
+                command = ('claude',)
+            elif session.restricted:
+                if not restricted_command:
+                    raise ConnectorError('CONNECTOR_NOT_CONFIGURED', '主管启动命令未经核验。')
+                command = restricted_command
+            argv = [*command,
                     "-p", "--input-format", "stream-json", "--output-format", "stream-json",
                     "--verbose", "--include-partial-messages"]
             if model:
@@ -327,6 +337,10 @@ class ClaudeConnector:
                          "--disable-slash-commands", "--no-session-persistence", "--system-prompt",
                          self.external_system_prompt]
                 argv[0] = self._external_executable()
+            elif session.restricted:
+                # The service proved these switches against this CLI's --help and keeps the
+                # per-request allowlist; this is a CLI policy, not an operating-system sandbox.
+                argv += supervisor_arguments()
             elif self.allowed_tools:
                 argv += ["--allowedTools", ",".join(self.allowed_tools)]
             if session.native_id:
