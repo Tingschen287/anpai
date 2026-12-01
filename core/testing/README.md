@@ -110,3 +110,25 @@ bot 执行器写 `{"cli": "fake", ...}`。`fake` 是产品自己的 Claude 适�
 F1 走 backend.m3.host 的真实发现、独立进程及 stdio；默认不授权，用公开的既有插件设置操作授权。F2 消费 Intake 的分诊注入，支持固定/非法/超时与暂停；另支持排队投递暂停、受控重试、drain 和真实启动计数。F3 使用 B 的八个 intake_* 和 E 的三个提交钩子，存在才允许武装，必须观察真实命中。最近命中写入 run/test/m3/boundary.json，不记正文。F4 注入现有 Quota 配置、受控时钟、合成动作注册与规则切换。F5 按插件 ID 操作真实离线上游文件及游标，可在真实持久化后断开插件，制造确认丢失。F6 读取真实外部轮次输入、启动环境和宿主动作请求计数；缺工具/写入/记忆执行后端时如实报告产品入口缺失。F7 仅给 owner 的窗口步骤。
 
 可选测试配置 m3 含 timezone/limits/triage/rules。失败不自动重试。fault clear 放开分诊暂停，恢复原分诊、额度配置、时钟和规则，不更改已入账的额度或解除熔断。正式启动不导入本包，公开 API 不增加测试能力。owner 2026-11-11 已定：生产额度用数据目录 limits.json，熔断需 owner 手动解除；来源插件给可选 group_id/thread_id，监听不扩展，一个默认分诊且失败停下等人。测试 m3.limits/timezone 在服务装配前注入，恢复同一配置不会重置用量。
+
+## M5 夹具
+
+M5 命令使用同一 0600 Unix socket，格式为 `{"op":"m5","cmd":...}`。配置可传
+`"m5":{"fixture_root":"<私有临时目录>"}`，省略时使用 data_dir 的上一级。目录须由当前用户拥有、
+权限为 0700，且在系统临时目录内并包含 data_dir。测试服务在启动控制口时启用默认文件
+观察器，关闭时释放。显式设置夹具根或沿用上一轮游标时，从后端启动前开始观察。
+
+| 命令 | 参数和返回 |
+|---|---|
+| `configure` | 可选 `exports`，须在夹具根内，与 data_dir 分离。返回 `enabled` |
+| `seed` | `project,facts`，从正式内容 Ref 写入可回读的 Task、停点、交接、Decision |
+| `observe` | `channel:"facts",project`，返回 `records.items` 和项目账本快照的 `records.version` |
+| `observe` | `channel:"index_refs",event_id`，从账本回读索引事件的记录和相对引用 |
+| `observe` | `channel:"fs",root`，回读测试服务进程在指定夹具子目录内的文件操作，路径相对该目录。重启后仍可沿用已读记录数 |
+| `probe` | `root`，在指定夹具子目录内实际创建、替换、移动、读取并清理文件。观察到这些操作后返回 `hit: true` |
+| `barrier` | 检查已投递的服务任务、投递队列、活动轮次、本地动作和待落盘索引，返回 `idle` |
+| `session` | `cli,trust`，返回可用作 X-Anpai-Session 的合成凭据 `id` |
+| `proof` | `decision_id,answer`，由正式 ProofAuthority 签发测试证明 |
+
+后续领域在 `M5Control` 注册配置、观察、定时和空闲检查。未接入的领域返回
+`domain not implemented`。

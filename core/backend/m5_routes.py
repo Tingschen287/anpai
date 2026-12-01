@@ -23,7 +23,8 @@ from .registry import API, ROUTES, caller
 
 
 _HTTP = {
-    'views_routes': ('get_views_board', 'get_views_stop', 'get_views_handoff'),
+    'views_routes': ('get_views_board', 'get_views_stop', 'get_views_handoff',
+                     'get_views_inbox', 'get_views_handoff_export'),
     'distribution_routes': ('get_distribution', 'post_distribution',
                             'post_distribution_sync', 'get_distribution_check'),
     'lines_routes': ('get_lines', 'post_lines'),
@@ -242,6 +243,13 @@ def record_event(backend, event, inserted):
         handler = _entry(module, 'record_event', required=False)
         if handler is not None:
             handler(backend, event)
+
+
+def flush_event(backend):
+    """Finish domain effects only after intake has released its transaction."""
+    handler = _entry('views_events', 'after_commit', required=False)
+    if handler is not None:
+        handler(backend)
 
 
 def answer_handler(action):

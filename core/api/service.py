@@ -76,6 +76,12 @@ DISPATCH_PATHS = {
 }
 
 
+def operation_paths(api):
+    """The service and backend share contract paths and local extensions."""
+    return {**api['paths'], **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS,
+            **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS, **BINDING_PATHS}
+
+
 def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
 
@@ -117,10 +123,7 @@ class LocalService:
         self.cookie_ttl = cookie_ttl
         self.api = json.loads(Path(spec_path).read_text(encoding='utf-8'))
         self._routes = []
-        paths = self.api['paths']
-        if Path(spec_path) == SPEC:
-            paths = {**paths, **INBOX_PATHS, **DISPATCH_PATHS, **SUPERVISOR_PATHS,
-                     **SCORECARD_PATHS, **RUN_RESOLUTION_PATHS, **BINDING_PATHS}
+        paths = operation_paths(self.api) if Path(spec_path) == SPEC else self.api['paths']
         for path, methods in paths.items():
             fields = re.findall(r'\{([^{}]+)\}', path)
             pattern = re.escape(path)
@@ -327,7 +330,11 @@ class Handler(BaseHTTPRequestHandler):
             raise APIError(400, 'INVALID_REQUEST') from None
 
     def parameters(self, operation, query):
-        for param in operation.get('parameters', []):
+        parameters = operation.get('parameters', [])
+        if operation.get('x-anpai-strict-query') and query.keys() - {
+                param['name'] for param in parameters if param['in'] == 'query'}:
+            raise APIError(400, 'INVALID_REQUEST')
+        for param in parameters:
             name, where = param['name'], param['in']
             if where == 'path':
                 continue

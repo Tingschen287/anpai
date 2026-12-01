@@ -14,7 +14,7 @@ from core.store import schedule_rules
 
 from .decisions import create_decision
 from .events import atomic, rows
-from .m5_routes import action_handler, record_event
+from .m5_routes import action_handler, flush_event, record_event
 from .redact import action_history as safe_action_history
 from .registry import API, caller, if_match, page_args, validate
 from .sessions import LEASE_SECONDS, content_ref, now
@@ -29,6 +29,29 @@ def _m3(backend):
     if m3 is None:
         raise APIError(501, 'NOT_IMPLEMENTED')
     return m3
+
+
+def startup(backend):
+    # The runtime's plugin callbacks already pass their authenticated receipt
+    # to this intake instance. Compose M5 work at that transaction boundary.
+    intake = backend.intake
+    receive = intake.receive
+    if not isinstance(receive, partial) or receive.func is not _receive_plugin_event:
+        intake.receive = partial(_receive_plugin_event, backend, receive)
+
+
+def _receive_plugin_event(backend, receive, *, principal, source_receipt=None, **params):
+    plugin = isinstance(principal, str) and principal.startswith('plugin:')
+    if source_receipt is None or not plugin:
+        return receive(principal=principal, source_receipt=source_receipt, **params)
+
+    def receipt(event, inserted):
+        source_receipt(event, inserted)
+        record_event(backend, event, inserted)
+
+    event = receive(principal=principal, source_receipt=receipt, **params)
+    flush_event(backend)
+    return event
 
 
 def events(backend, params, query, body, headers):
@@ -63,6 +86,7 @@ def receive(backend, params, query, body, headers):
         trust='external', transaction=transaction, source_receipt=partial(record_event, backend))
     if fresh:
         m3.schedule(event['id'])
+    flush_event(backend)
     return 201, event
 
 

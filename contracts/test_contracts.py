@@ -1007,6 +1007,15 @@ def http_fixture(f):
             schema=op['requestBody']['content']['application/json']['schema']
             validate(schema,f['request'])
             with self.assertRaises(ValidationError):validate(schema,f['negative_request'])
+        if 'query' in f:
+            params = [p for p in op['parameters'] if p['in'] == 'query']
+            query_schema = {'type': 'object', 'properties': {p['name']: p['schema'] for p in params},
+                            'required': [p['name'] for p in params if p.get('required')],
+                            'additionalProperties': not op.get('x-anpai-strict-query', False)}
+            validate(query_schema, f['query'])
+            for invalid in f.get('invalid_queries', []):
+                with self.assertRaises(ValidationError):
+                    validate(query_schema, invalid)
         schema=next(iter(op['responses'].values()))['content']['application/json']['schema']
         validate(schema,f['response'])
         with self.assertRaises(ValidationError):validate(schema,f['negative_response'])

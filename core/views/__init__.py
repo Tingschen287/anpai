@@ -1,0 +1,86 @@
+"""Deterministic Markdown projections of the ledger; exported files are never inputs."""
+import json
+import os
+from pathlib import Path
+import tempfile
+
+from core.backend.events import rows
+
+HEADER = '<!-- 由安排生成，勿手改 -->\n'
+VIEWS = {'board': 'task', 'stop': 'stop', 'handoff': 'handoff', 'inbox': 'decision'}
+_FACTS = """
+SELECT kind,id,state,ref,project FROM (
+  SELECT 'task' AS kind,t.id AS id,t.state AS state,
+         COALESCE(json_extract(t.evidence,'$[0].path'),'/v1/tasks/'||t.id) AS ref,
+         json_extract(t.graph_ref,'$.project') AS project,t.owner_bot AS bot,t.rowid AS seq FROM tasks t
+  UNION ALL
+  SELECT 'stop',s.id,CASE s.state WHEN 'interrupted' THEN 'paused' ELSE s.state END,
+         COALESCE(json_extract(e.evidence_ref,'$.path'),json_extract(t.evidence,'$[0].path'),'/v1/tasks/'||t.id),
+         json_extract(t.graph_ref,'$.project'),t.owner_bot,s.rowid
+    FROM session_turns s JOIN runs r ON r.id=s.id JOIN tasks t ON t.id=r.task_id
+    LEFT JOIN turn_stop_evidence e ON e.turn_id=s.id
+   WHERE s.state IN ('cancel_pending','interrupted','unknown')
+  UNION ALL
+  SELECT 'handoff',m.mid,COALESCE(r.status,'done'),json_extract(m.body_ref,'$.path'),
+         json_extract(t.graph_ref,'$.project'),t.owner_bot,m.rowid
+    FROM messages m JOIN tasks t ON t.id=m.thread
+    LEFT JOIN idempotency i ON i.principal='@anpai-turns' AND i.method='INTERNAL'
+         AND i.path='/messages/turn' AND i.key=m.mid
+    LEFT JOIN runs r ON r.id=json_extract(i.response,'$.turn_id')
+   WHERE m.kind='handoff'
+  UNION ALL
+  SELECT 'decision',d.id,d.state,
+         COALESCE(json_extract(d.action,'$.arguments.ref.path'),json_extract(d.action,'$.arguments.ref'),
+                  '/v1/decisions#'||d.id),
+         json_extract(d.action,'$.arguments.project'),json_extract(d.action,'$.arguments.bot'),d.rowid
+    FROM decisions d WHERE d.state='open'
+) AS facts
+ WHERE kind=? AND (? IS NULL OR project=?) AND (? IS NULL OR bot=?) ORDER BY seq
+"""
+
+
+def read_view(store, view, *, project=None, bot=None):
+    if view not in VIEWS:
+        raise ValueError('unknown ledger view')
+    return rows(store, _FACTS, VIEWS[view], project, project, bot, bot)
+
+
+def _cell(value):
+    return str(value).replace('\\', '\\\\').replace('|', '\\|').replace('\r', ' ').replace('\n', ' ')
+
+
+def _table(records):
+    lines = ['| ID | state | 引用 |', '|---|---|---|']
+    lines += [f"| {_cell(row['id'])} | {_cell(row['state'])} | "
+              f"[{_cell(row['id'])}]({_cell(row['ref'])}) |" for row in records]
+    return '\n'.join(lines) + '\n'
+
+
+def render_view(view, records):
+    if view not in VIEWS:
+        raise ValueError('unknown ledger view')
+    return HEADER + _table(records)
+
+
+def render_legacy(store, *, project=None, bot=None):
+    sections = (('停点', 'stop'), ('下一步', 'inbox'), ('证据', 'handoff'), ('交接', 'handoff'))
+    return HEADER + '\n'.join('## ' + label + '\n\n' +
+        _table(read_view(store, view, project=project, bot=bot)) for label, view in sections)
+
+
+def rebuild(store, destination, *, project=None, bot=None):
+    root = Path(destination)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    rendered = {view: render_view(view, read_view(store, view, project=project, bot=bot)).encode()
+                for view in VIEWS}
+    for view, content in rendered.items():
+        fd, temporary = tempfile.mkstemp(dir=root)
+        try:
+            with os.fdopen(fd, 'wb') as output:
+                output.write(content)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, root / (view + '.md'))
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    return {view: root / (view + '.md') for view in VIEWS}
