@@ -111,6 +111,14 @@ class GraphRerunReadTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 graph_dispatch._controller(Path('/private/tmp'), 'read-node', 'build')
 
+    def test_unrecognized_controller_error_retains_only_a_safe_code(self):
+        raw = {'ok': False, 'error': 'Synthetic private detail /fixture/private.txt'}
+        response = SimpleNamespace(returncode=1, stdout=json.dumps(raw).encode())
+        with patch.object(graph_dispatch.subprocess, 'run', return_value=response):
+            with self.assertRaisesRegex(graph_dispatch.ControllerError, '^CONTROLLER_REFUSED$') as error:
+                graph_dispatch._controller(Path('/private/tmp'), 'submit', 'build')
+        self.assertIsNone(error.exception.__cause__)
+
 
 class GraphRerunActionTests(unittest.TestCase):
     def setUp(self):
@@ -138,6 +146,44 @@ class GraphRerunActionTests(unittest.TestCase):
         return self.backend.handle('post_plugins_id_actions_action',
             {'id': case['body']['target']['plugin_id'], 'action': case['body']['action']}, {},
             case['body'], {'Idempotency-Key': key})
+
+    def test_third_attempt_with_unchanged_loop_reports_the_controller_rejection(self):
+        case = self.cases['legal']
+        root = self.fixture.project(case)
+        self.assertEqual(self.action('legal', 'fixed-loop-second')[0], 201)
+        self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'handoff'})
+        self.assertEqual(control(root, 'read-node', 'build')['node']['status'], 'submitted')
+        self.fixture.review(case)
+        case['body']['arguments']['expected_attempt'] = 2
+
+        with self.assertLogs(graph_handoff.__name__, level='WARNING') as logs:
+            self.assertEqual(self.action('legal', 'fixed-loop-third')[0], 201)
+            run = self.fixture.wait(lambda: next((r for r in self.fixture._runs()
+                                                  if (r['graph'] or {}).get('attempt') == 3), None))
+            self.fixture.wait(lambda: any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+            write(root, '4.eval/loops/build.md', 'Synthetic revised evidence\n')
+            run = self.store.get_run(run['id'])
+            self.fixture.testmode.inject(run['session_id'], {'steps': []})
+            self.fixture.wait(lambda: self.store.get_run(run['id'])['status'] == 'done'
+                              and not any(t.name == 'anpai-run-' + run['id'][:8] for t in threading.enumerate()))
+
+        node = control(root, 'read-node', 'build')['node']
+        self.assertEqual((len(node['attempts']), node['status']), (3, 'running'))
+        self.assertEqual([e['attempt'] for e in node['status_history'] if e['event_type'] == 'node_submitted'], [1, 2])
+        self.assertIn('stage=submit reason=LOOP_LOG_NOT_UPDATED', logs.output[0])
+        self.assertIn(run['id'], logs.output[0])
+        self.assertIn(case['task'], logs.output[0])
+        self.assertNotIn('4.eval/loops/', logs.output[0])
+        self.assertFalse(graph_handoff.recover_finished(self.backend, run['id']))
+        _, page = self.backend.handle('get_v1_sessions_id_messages', {'id': run['session_id']}, {}, None, {})
+        notices = [row for row in page['items'] if row['message']['kind'] == 'notice']
+        self.assertEqual([(row['turn_id'], row['message']['thread']) for row in notices], [(run['id'], case['task'])])
+        _, content = self.backend.handle('get_v1_content_sha256', {'sha256': notices[0]['message']['body_ref']['sha256']},
+                                         {}, None, {})
+        self.assertIn('第 3 次尝试', content['text'])
+        self.assertIn('Loop 日志缺失、为空或内容未变化', content['text'])
+        self.assertNotIn('4.eval/loops/', content['text'])
+        self.assertTrue(control(root, 'verify-chain')['chain_ok'])
 
     def test_action_replays_and_distinct_keys_start_once(self):
         barrier = threading.Barrier(2)

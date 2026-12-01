@@ -28,6 +28,47 @@ class ControllerTimeout(APIError):
         super().__init__(409, 'CONFLICT', 'Graph 控制器调用超时，未创建 Run。')
 
 
+class ControllerError(ValueError):
+    """An allowlisted diagnosis with no controller-provided text."""
+
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+def _controller_error(command, result):
+    error = result.get('error') if isinstance(result, dict) and result.get('ok') is False else None
+    if not isinstance(error, str):
+        return 'CONTROLLER_RESPONSE_INVALID'
+    if command == 'submit':
+        if error.startswith('durable Loop log must be non-empty and updated after start: '):
+            return 'LOOP_LOG_NOT_UPDATED'
+        if error.startswith('verification failed; node remains running; inspect '):
+            return 'VERIFICATION_FAILED'
+        if error in ('expected attempt does not match current start',
+                     'expected start event does not match current start',
+                     'node attempt changed during verification'):
+            return 'ATTEMPT_CHANGED'
+        if error in ('work-graph.yaml changed during verification; evidence was not submitted',
+                     'work-graph.yaml changed before submission event; evidence was not submitted',
+                     'node contract changed during verification; evidence was not submitted',
+                     'node contract changed after start; block/resume and start a new attempt'):
+            return 'GRAPH_CHANGED'
+        if error == 'no elapsed-time budget remains for verification':
+            return 'VERIFICATION_BUDGET_EXHAUSTED'
+    if command.startswith('read-'):
+        code = error.partition(': ')[0]
+        return {
+            'graph_changed_retry': 'GRAPH_READ_CHANGED',
+            'graph_invalid': 'GRAPH_INVALID',
+            'history_invalid': 'GRAPH_HISTORY_INVALID',
+            'ledger_chain_invalid': 'GRAPH_HISTORY_INVALID',
+            'project_unresolved': 'PROJECT_UNAVAILABLE',
+            'node_not_found': 'NODE_NOT_FOUND',
+        }.get(code, 'CONTROLLER_READ_FAILED')
+    return 'CONTROLLER_REFUSED'
+
+
 def _project_root(backend, ref):
     if (not isinstance(ref, dict) or set(ref) != {'project', 'node'}
             or not isinstance(ref['project'], str) or not PROJECT.fullmatch(ref['project'])
@@ -87,13 +128,16 @@ def _controller(root, *args, timeout=CONTROLLER_CALL_TIMEOUT_SECONDS):
         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=timeout, check=False,
     )
+    try:
+        result = json.loads(process.stdout)
+    except (ValueError, UnicodeError):
+        raise ControllerError('CONTROLLER_RESPONSE_INVALID') from None
     if process.returncode:
-        raise ValueError('Graph controller refused request')
-    result = json.loads(process.stdout)
+        raise ControllerError(_controller_error(args[0], result))
     expected_type = list if args and args[0] == 'next' else dict
     if (not isinstance(result, dict) or result.get('ok') is not True
             or not isinstance(result.get('result'), expected_type)):
-        raise ValueError('invalid Graph controller response')
+        raise ControllerError('CONTROLLER_RESPONSE_INVALID')
     return result['result']
 
 

@@ -137,6 +137,10 @@ struct WorkView: View {
                                         HStack { Text("上次执行错误"); Text(DisplayText.clean(model.reason(previous.id))) }.foregroundStyle(.secondary)
                                     }
                                 }
+                                if let submission = model.graphSubmissions[run.id] {
+                                    Text(DisplayText.clean(submission))
+                                        .accessibilityIdentifier("graph-submission-status-\(run.id)")
+                                }
                                 if model.handoffFailures.contains(run.id) { Text("交回读取失败").foregroundStyle(.red) }
                                 ForEach(model.handoffs[run.id] ?? [], id: \.sha256) { ref in
                                     reference("交回", ref)

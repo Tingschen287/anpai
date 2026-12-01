@@ -370,7 +370,11 @@ final class ConversationModel {
                     }
                 }
                 poll(event.session_id, event.turn_id)
-            case .task(let task): work.update(task)
+            case .task(let task):
+                work.update(task)
+                if task.graph_ref != nil && task.id == work.selectedID {
+                    Task { await work.refreshDetail() }
+                }
             case .run(let run): work.update(run)
             case .event(let event): events.update(event)
             case .decisionCreated(let decision), .decisionAnswered(let decision), .decisionExpired(let decision):

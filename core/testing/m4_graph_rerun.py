@@ -44,9 +44,9 @@ class GraphRerun(GraphHandoff, GraphDispatch):
             project = 'rerun-' + name
             root = self.workspace / 'm4-rerun' / project
             write_project(root, project)
-            if name == 'hard-denied':
+            if name in ('legal', 'hard-denied'):
                 graph = json.loads((root / 'work-graph.yaml').read_text())
-                graph['nodes'][0]['budget']['max_worker_rounds'] = 1
+                graph['nodes'][0]['budget']['max_worker_rounds'] = 1 if name == 'hard-denied' else 3
                 write(root, 'work-graph.yaml', json.dumps(graph))
             control(root, 'init', '--actor', 'fixture-planner')
             control(root, 'start', 'build', '--actor', 'fixture-previous', '--model', 'fixture-model')
