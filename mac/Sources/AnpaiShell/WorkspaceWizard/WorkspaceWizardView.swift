@@ -1,0 +1,92 @@
+import AppKit
+import SwiftUI
+
+struct WorkspaceWizardView: View {
+    let model: WorkspaceWizardModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.l) {
+            Text("选择工作空间").font(.system(size: 20, weight: .semibold))
+            Picker("工作空间", selection: binding(\.mode)) {
+                Text("按规约新建").tag(WorkspaceWizardModel.Mode.create)
+                Text("挂已有目录").tag(WorkspaceWizardModel.Mode.mount)
+                Text("不启用规约").tag(WorkspaceWizardModel.Mode.disabled)
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            Text(explanation).foregroundStyle(.secondary)
+            HStack {
+                TextField("工作空间目录", text: binding(\.path))
+                    .accessibilityIdentifier("workspace-path")
+                Button("选择…") { chooseDirectory() }
+            }
+            if model.mode != .mount {
+                TextField("工作室目录名", text: binding(\.studio))
+                    .accessibilityIdentifier("workspace-studio")
+                TextField("Brief 路径，例如 studio/brief.md", text: binding(\.brief))
+                    .accessibilityIdentifier("workspace-brief")
+            }
+            if let failure = model.failure {
+                Text(message(for: failure.code)).foregroundStyle(ShellPalette.blocked)
+                    .accessibilityIdentifier("workspace-failure")
+            }
+            HStack {
+                Button("暂不设置") { model.cancel() }
+                Spacer()
+                if model.confirming { ProgressView().controlSize(.small) }
+                Button(model.mode == .mount ? "挂载并体检" : "创建工作空间") {
+                    Task { await model.confirm() }
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(model.confirming || model.path.isEmpty
+                          || (model.mode != .mount && (model.studio.isEmpty || model.brief.isEmpty)))
+                .accessibilityIdentifier("workspace-confirm")
+            }
+        }
+        .padding(Space.l)
+        .frame(width: 520)
+        .disabled(model.confirming)
+    }
+
+    private var explanation: String {
+        switch model.mode {
+        case .create: "生成 00–08 目录、规约文件、工作室和 brief。"
+        case .mount: "只报告已有目录的问题，不修改其中内容。"
+        case .disabled: "只建立工作室和 brief，不生成规约目录。"
+        }
+    }
+
+    private func binding(_ keyPath: KeyPath<WorkspaceWizardModel, String>) -> Binding<String> {
+        Binding(get: { model[keyPath: keyPath] }, set: { value in
+            var values = [model.path, model.studio, model.brief]
+            if keyPath == \WorkspaceWizardModel.path { values[0] = value }
+            if keyPath == \WorkspaceWizardModel.studio { values[1] = value }
+            if keyPath == \WorkspaceWizardModel.brief { values[2] = value }
+            model.select(model.mode, path: values[0], studio: values[1], brief: values[2])
+        })
+    }
+
+    private func binding(_ keyPath: KeyPath<WorkspaceWizardModel, WorkspaceWizardModel.Mode>) -> Binding<WorkspaceWizardModel.Mode> {
+        Binding(get: { model[keyPath: keyPath] }, set: {
+            model.select($0, path: model.path, studio: model.studio, brief: model.brief)
+        })
+    }
+
+    private func chooseDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        model.select(model.mode, path: url.path, studio: model.studio, brief: model.brief)
+    }
+
+    private func message(for code: String) -> String {
+        switch code {
+        case "permission_denied": "目录权限不足，请另选目录。"
+        case "path_conflict": "目录已有其他内容，请改挂已有目录或另选位置。"
+        case "path_not_found": "目录不存在，请重新选择。"
+        default: "未能完成，请检查本机服务后重试。"
+        }
+    }
+}

@@ -25,6 +25,7 @@ public struct ShellView: View {
     @State private var conversation = ConversationModel.local()
     @State private var panelActions = PanelActionStore.local()
     @State private var pluginSettings = PluginSettingsModel.local()
+    @State private var workspaceWizard = WorkspaceWizardModel.local()
     @State private var decisionsShown = false
     @State private var eventsShown = false
 
@@ -124,6 +125,9 @@ public struct ShellView: View {
             .sheet(isPresented: Binding(get: { state.showsSettings }, set: { state.showsSettings = $0 })) {
                 SettingsView(preferences: preferences, pluginSettings: pluginSettings)
             }
+            .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {
+                WorkspaceWizardView(model: workspaceWizard)
+            }
         }
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
@@ -132,6 +136,7 @@ public struct ShellView: View {
         .task {
             let env = ProcessInfo.processInfo.environment
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
+                _ = await workspaceWizard.presentIfNeeded()
                 await conversation.run()
             }
         }
