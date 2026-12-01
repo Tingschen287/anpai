@@ -335,16 +335,20 @@ class TestMode:
 
     def start(self):
         self.prepare()
+        # Only the test service owns the default observer's full lifecycle.
+        self.m5.start_observing()
         self.recovery = Recovery(self.backend, self.config['recovery_interval'])
         self.server = ControlServer(self.state / 'control.sock', self.handle).start()
         return self
 
     def close(self):
         self.ms.release.set()
-        if self.server is not None:
-            self.server.close()
-        if (m5 := getattr(self, 'm5', None)) is not None:
-            m5.close()
+        try:
+            if self.server is not None:
+                self.server.close()
+        finally:
+            if (m5 := getattr(self, 'm5', None)) is not None:
+                m5.close()
 
     def handle(self, request):
         op = request.get('op')

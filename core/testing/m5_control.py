@@ -81,14 +81,25 @@ class M5Control:
 
         m5_view_indexes.install(self)
         self.fs = None
+        self.journal = state / 'm5-files.jsonl'
+        if fixture_root is not None:
+            private_root(fixture_root, backend.data_dir)
+        # Resume an established cursor before backend startup can replay writes.
+        if fixture_root is not None or self.journal.is_file():
+            self.start_observing()
+
+    def start_observing(self):
+        if self.fs is not None:
+            return
         try:
-            root = private_root(self.fixture_root, backend.data_dir)
+            root = private_root(self.fixture_root, self.backend.data_dir)
         except ValueError:
-            if fixture_root is not None:
-                raise
-        else:
-            self.fs = FileOperations(root, backend.data_dir, state / 'm5-files.jsonl')
-            self.fs.start()
+            return  # Existing test services can run outside M5's fixture boundary.
+        # Preserve the cursor on restart, including a previously empty journal.
+        with self.journal.open('ab'):
+            pass
+        self.fs = FileOperations(root, self.backend.data_dir, self.journal)
+        self.fs.start()
 
     def close(self):
         if self.fs is not None:
@@ -136,11 +147,13 @@ class M5Control:
         return {'records': handler(fixture_root, **filters)}
 
     def observe_fs(self, fixture_root, /, *, root=None):
-        if root is None:
+        if root is None or self.fs is None:
             raise DomainNotImplemented('fs')
         return self.fs.observe(_destination(fixture_root, self.backend.data_dir, root))
 
     def probe(self, fixture_root, /, *, root):
+        if self.fs is None:
+            raise DomainNotImplemented('fs')
         return self.fs.probe(_destination(fixture_root, self.backend.data_dir, root))
 
     def tick(self, root, *, kind, **event):
