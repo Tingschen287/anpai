@@ -209,6 +209,18 @@ class LiveEventTests(unittest.TestCase):
         self.assertEqual(self.receive(), [])
         self.assertReplayMatches(pushed)
 
+    def test_executed_decision_cannot_expire_or_publish_an_event(self):
+        decision = self.question()
+        self.receive()
+        self.call('post_decisions_id_answer', self.signed(decision), key='answer-executed', id=decision['id'])
+        self.receive()
+        self.store.mark_decision_executed(decision['id'])
+        with self.assertRaises(APIError) as caught:
+            expire_decision(self.backend, decision['id'])
+        self.assertEqual((caught.exception.status, caught.exception.code), (409, 'CONFLICT'))
+        self.assertEqual(self.store.get_decision(decision['id'])['state'], 'executed')
+        self.assertEqual(self.receive(), [])
+
     def test_sweep_publishes_the_same_expiry_event(self):
         """The service TTL thread and the trial clock both go through expire_due."""
         swept = self.question()

@@ -544,9 +544,9 @@ class Store:
         return self.get_decision(decision_id)
 
     def expire_decision(self, decision_id):
-        """Only an open or answered decision expires; the answer stays as audit."""
+        """Keep expiry idempotent while retaining the executed-state transition guard."""
         with self._write():
-            self._conn.execute("UPDATE decisions SET state='expired' WHERE id=? AND state IN ('open','answered')", (decision_id,))
+            self._conn.execute("UPDATE decisions SET state='expired' WHERE id=? AND state!='expired'", (decision_id,))
         return self.get_decision(decision_id)
 
     def mark_decision_executed(self, decision_id):
