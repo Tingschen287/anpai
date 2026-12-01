@@ -97,18 +97,9 @@ def _finish(backend, invocation_id, root, principal):
     except Exception:
         with atomic(store):
             if store.get_action_invocation(invocation_id)['status'] == 'running':
-                store.record_gate_check(invocation_id, 'allow', shadow=False, status='failed')
+                store.finish_local_action(invocation_id, 'failed')
         raise APIError(409, 'CONFLICT', '迁移预览未完成。') from None
-    with atomic(store):
-        if store.get_action_invocation(invocation_id)['status'] != 'running':
-            raise APIError(409, 'CONFLICT')
-        store._check_content_ref(ref)
-        changed = store._conn.execute(
-            "UPDATE action_invocations SET output_ref=? WHERE id=? AND status='running'",
-            (json.dumps(ref, separators=(',', ':')), invocation_id))
-        if changed.rowcount != 1:
-            raise APIError(409, 'CONFLICT')
-        store.record_gate_check(invocation_id, 'allow', shadow=False, status='succeeded')
+    store.finish_local_action(invocation_id, 'succeeded', output_ref=ref)
 
 
 def _flagged(backend, text):
