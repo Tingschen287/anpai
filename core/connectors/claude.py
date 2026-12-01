@@ -141,6 +141,7 @@ class Turn:
     snapshot_error: str | None = None
     cleanup_error: str | None = None
     unknown_reported: bool = False
+    launch_error: tuple[str, type[Exception]] | None = None
     offset: int = 0
     cancel_at: float | None = None
     result_seen: bool = False
@@ -202,7 +203,7 @@ class ClaudeConnector:
     def _external_executable(self):
         return claude_executable()
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal):
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, refresh_input_lease=None):
         if not turn_id or not isinstance(text, str) or not text:
             raise ValueError("turn id and nonempty text required")
         # One stream-json user message: as plain stdin, Claude Code 2.1.322 frames the text as
@@ -273,13 +274,14 @@ class ClaudeConnector:
                     turn.root_identity = self._process_info(turn.process.pid)
                 except Exception:
                     turn.root_identity = None
-            except OSError:
+            except OSError as exc:
+                turn.launch_error = ("connector_spawn", type(exc))
                 self._unknown(turn, "spawn_failed")
                 turn.stopped = True
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
-            threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
+            threading.Thread(target=self._run, args=(turn, prompt, refresh_input_lease), daemon=True).start()
             return turn
 
     def interrupt(self, session, *, lease_id, generation, principal):
@@ -772,8 +774,9 @@ class ClaudeConnector:
                         selector.unregister(key.fileobj)
                         key.fileobj.close()
 
-    def _run(self, turn, prompt):
+    def _run(self, turn, prompt, refresh_input_lease=None):
         proc, pending, streamed = turn.process, bytearray(), set()
+        sent = 0
         started = time.monotonic()
         failure = None
         cleaned = False
@@ -785,7 +788,6 @@ class ClaudeConnector:
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     os.set_blocking(stream.fileno(), False)
                     selector.register(stream, selectors.EVENT_WRITE if stream is proc.stdin else selectors.EVENT_READ)
-                sent = 0
                 while selector.get_map() or self._poll(turn) is None:
                     # Background tools may inherit a pipe. Once the CLI has
                     # exited, clean the captured descendants before waiting
@@ -826,8 +828,20 @@ class ClaudeConnector:
                         stream = key.fileobj
                         if stream is proc.stdin:
                             try:
-                                sent += self.gate.write(turn, stream.fileno(), prompt[sent:sent + 65536],
-                                                        check_running=True)
+                                chunk = prompt[sent:sent + 65536]
+                                try:
+                                    sent += self.gate.write(turn, stream.fileno(), chunk, check_running=True)
+                                except ConnectorError as exc:
+                                    if exc.code != "LEASE_REVOKED" or refresh_input_lease is None:
+                                        raise
+                                    renew, refresh_input_lease = refresh_input_lease, None
+                                    handle = renew()
+                                    if handle is None:
+                                        raise
+                                    # The rejected write accepted zero bytes. Continue on the
+                                    # same pipe at the same offset, without spawning again.
+                                    turn.lease_id, turn.generation = handle
+                                    sent += self.gate.write(turn, stream.fileno(), chunk, check_running=True)
                             except BrokenPipeError:
                                 sent = len(prompt)
                             if sent == len(prompt):
@@ -855,8 +869,12 @@ class ClaudeConnector:
                     with self.gate.lock:
                         self._map(turn, json.loads(pending), streamed)
         except ConnectorError as error:
+            phase = "connector_input" if sent < len(prompt) else "connector_output"
+            turn.launch_error = (phase, type(error))
             failure = error.code
-        except Exception:
+        except Exception as error:
+            phase = "connector_input" if sent < len(prompt) else "connector_output"
+            turn.launch_error = (phase, type(error))
             failure = "invalid_stream"
         finally:
             try:

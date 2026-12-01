@@ -166,21 +166,21 @@ final class PanelActionStore {
 
     /// A fresh click. Ignored while the same button already has a submit in
     /// flight, so a double press produces exactly one request.
-    func press(_ request: PanelActionRequest) {
+    func press(_ request: PanelActionRequest, onSuccess: (() -> Void)? = nil) {
         guard !inFlight.contains(request.key) else { return }
         let key = UUID().uuidString
         clickKeys[request.key] = (request, key)
-        start(request, key: key)
+        start(request, key: key, onSuccess: onSuccess)
     }
 
     /// Re-send exactly the same click after a failed or unknown outcome. The
     /// original key is kept so the service can reuse an already-recorded call.
     /// A different request under the same button is not a retry: it needs a
     /// fresh user click and a fresh key.
-    func retry(_ request: PanelActionRequest) {
+    func retry(_ request: PanelActionRequest, onSuccess: (() -> Void)? = nil) {
         guard !inFlight.contains(request.key),
               let previous = clickKeys[request.key], previous.request == request else { return }
-        start(request, key: previous.key)
+        start(request, key: previous.key, onSuccess: onSuccess)
     }
 
     /// Tests and panel teardown use this instead of sleeping on the network.
@@ -191,7 +191,7 @@ final class PanelActionStore {
         }
     }
 
-    private func start(_ request: PanelActionRequest, key: String) {
+    private func start(_ request: PanelActionRequest, key: String, onSuccess: (() -> Void)?) {
         inFlight.insert(request.key)
         phases[request.key] = .running
         let body = AnpaiAPI.ActionInput(
@@ -211,6 +211,9 @@ final class PanelActionStore {
             // Only the owner of this click may publish its outcome.
             if self.clickKeys[request.key]?.key == key {
                 self.phases[request.key] = phase
+                if case .succeeded(let result) = phase, result.status == "succeeded", result.executed {
+                    onSuccess?()
+                }
             }
             self.inFlight.remove(request.key)
         }

@@ -391,6 +391,21 @@ struct M4GraphEvidenceTests {
         }
     }
 
+    @Test @MainActor func panelUpdateRefreshesNodesWithoutResettingSelection() async throws {
+        try await withGraph { fixture, sidebar, _ in
+            let graph = sidebar.graph
+            let item = try await selectArtifact(graph)
+            graph.selectEvidence(item.id); await graph.waitForLoad()
+            let detail = try #require(graph.detail)
+            try fixture.command("second")
+            graph.panelUpdated(); await graph.waitForLoad()
+
+            #expect(graph.nodes.first { $0.id == "build" }?.latest_attempt == 2)
+            #expect(graph.projectID == "alpha-project" && graph.nodeID == "build")
+            #expect(graph.attempt == 1 && graph.evidenceID == item.id && graph.detail == detail)
+        }
+    }
+
     @Test @MainActor func attemptChangeDiscardsLateEvidence() async throws {
         try await withGraph { fixture, sidebar, transport in
             let graph = sidebar.graph

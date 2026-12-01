@@ -135,23 +135,57 @@ class Inbox:
             sessions.live(backend)[turn_id] = turn
             return turn, text
 
+    def renew_released_window_lease(self, turn):
+        # Only a voluntary release leaves the borrowed window generation intact
+        # with no holder. An expired lease, takeover or closed turn stays fenced.
+        with self.store._lock:
+            with atomic(self.store):
+                if (turn.inbox_lease_resource is not None or self.backend.closing.is_set()
+                        or self.store.get_turn(turn.id)['state'] != 'running'):
+                    return None
+                intent = self.ledger.start_intent(turn.inbox_item_id)
+                if intent is None or intent['turn_id'] != turn.id or intent['state'] != 'unconfirmed':
+                    return None
+                status = self.store.lease_status(turn.session['id'])
+                resource = status['resource_id']
+                if (status['generation'] != turn.handle[1] or not self._authorized(turn.session)
+                        or rows(self.store, 'SELECT 1 FROM input_leases WHERE resource_id=?', resource)):
+                    return None
+                lease = self.store.acquire_lease(resource, turn.principal, 'terminal',
+                                                 sessions.now(sessions.LEASE_SECONDS))
+            turn.handle = (lease['lease_id'], lease['generation'])
+            turn.inbox_lease_resource = resource
+            return turn.handle
+
+    def log_launch_error(self, phase, exception_class):
+        # Exception messages and tracebacks can include prompts, paths, and credentials.
+        name = exception_class.__name__
+        error_type = (sessions.scrub(name, secrets=self.backend.intake.files.secrets, historical=True)
+                      if name.isidentifier() and len(name) <= 80 else '<unknown>')
+        _LOG.error('Inbox launch could not be confirmed: phase=%s exception_type=%s', phase, error_type)
+
     def _launch(self, item, intent):
+        phase = 'before_prepare'
         try:
             sessions.reached(self.backend, 'inbox_before_start')
             sessions.hold(self.backend)
             if self.backend.closing.is_set():
                 return
+            phase = 'prepare'
             prepared = self._prepare(item, intent)
             if prepared:
                 turn, prompt = prepared
+                phase = 'dispatch'
                 sessions.dispatch(self.backend, turn, 'send', prompt)
             else:
+                phase = 'notify_idle'
                 self.backend.m3.turn_finished(item['recipient_bot_id'])
         except (APIError, StoreError) as exc:
+            self.log_launch_error(phase, type(exc))
             self._launch_failed(item['id'], 'SOURCE_AUTHORIZATION_REQUIRED' if exc.code == 'FORBIDDEN'
                                 else 'SOURCE_UNAVAILABLE')
-        except Exception:
-            _LOG.error('Inbox launch could not be confirmed')
+        except Exception as exc:
+            self.log_launch_error(phase, type(exc))
             self._launch_failed(item['id'], 'SOURCE_UNAVAILABLE')
         finally:
             with self.lock:
