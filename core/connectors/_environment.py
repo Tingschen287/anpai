@@ -60,3 +60,34 @@ def child_environment(cli, callback=None):
     if callback is not None:
         env.update({name: callback[name] for name in _CALLBACK if name in callback})
     return env
+
+
+def read_keychain(reference):
+    """Read one macOS generic password, with diagnostics confined to the helper."""
+    import subprocess
+    from core.distribute.references import keychain_item
+
+    service, account = keychain_item(reference)
+    try:
+        value = subprocess.run(['/usr/bin/security', 'find-generic-password',
+                                '-s', service, '-a', account, '-w'],
+                               stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, check=True, timeout=5).stdout
+        return value.removesuffix(b'\n').decode('utf-8')
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise ValueError('MCP keychain item unavailable') from None
+
+
+def mcp_environment(refs, resolve):
+    env = {name: os.environ[name] for name in (_RUNTIME | _LOCALE) - refs.keys()
+           if name in os.environ}
+    for name, reference in refs.items():
+        try:
+            value = resolve(reference)
+            if not isinstance(value, str) or not value or '\0' in value:
+                raise ValueError()
+            value.encode()
+        except (OSError, ValueError):
+            raise ValueError('MCP keychain item unavailable') from None
+        env[name] = value
+    return env

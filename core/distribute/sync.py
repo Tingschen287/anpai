@@ -12,7 +12,7 @@ import json
 
 from core.intake.content import ContentFiles
 
-from . import Rejected
+from . import Rejected, references
 from .adapters import find
 from .paths import Target
 
@@ -47,6 +47,14 @@ def _cell(backend, adapter, cli, content, write):
         return 'corrupt', path, None
 
 
+def ready_mcp(backend, item, source):
+    """Require the registered server to still be present in its managed targets."""
+    content = references.native_source(source)
+    return bool(item['enabled'] and item['last_hash'] and item['targets']) and all(
+        (adapter := find(cli, 'mcp')) is not None and _cell(backend, adapter, cli, content, False)[0] is None
+        for cli in item['targets'])
+
+
 def run(backend, *, write):
     """Issues in row order after writing every due target (write=True) or only checking."""
     found = []
@@ -54,10 +62,17 @@ def run(backend, *, write):
         if not item['enabled']:
             continue
         content = ContentFiles(backend.data_dir).read(item['source']).encode('utf-8')
+        malformed = False
+        if item['kind'] == 'mcp':
+            try:
+                content = references.native_source(content)
+            except ValueError:
+                malformed = True
         cells = []
         for cli in item['targets']:
             adapter = find(cli, item['kind'])
             code, path, digest = (('unsupported', None, None) if adapter is None
+                                  else ('corrupt', None, None) if malformed
                                   else _cell(backend, adapter, cli, content, write))
             cells.append((cli, code, digest))
             if code is not None and (write or code not in SILENT):
