@@ -203,7 +203,9 @@ def startup(backend):
         return
 
     def handle(fixture, request):
-        if request.get('op') == 'm5':
+        # The M5 control framework owns every m5 command once it is attached to the
+        # test mode; this stopgap only answers configure before that lands.
+        if request.get('op') == 'm5' and getattr(fixture, 'm5', None) is None:
             return _test_control(fixture, request)
         return original(fixture, request)
 
