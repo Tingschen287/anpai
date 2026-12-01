@@ -128,7 +128,7 @@ class FileOperations:
                 row = {'op': entry['op'], 'path': path}
                 if len(within) == 2:
                     row['source'] = within['source']
-                if any(part.startswith(('.anpai-view-', '.anpai-probe-')) for part in Path(path).parts):
+                if any(part.startswith(('.anpai-view-', '.anpai-probe-', '.anpai-dist-')) for part in Path(path).parts):
                     row['temporary'] = True
                 records.append(row)
         return records
