@@ -212,7 +212,7 @@ class DistributionRouteTests(unittest.TestCase):
         self.assertEqual((status, page['next_after'], page['items'][0]['last_hash'], page['items'][0]['id']),
                          (200, None, digest(rule_block(RULE)), item['id']))
         action = {'target': {'kind': 'core'}, 'action': 'start_connector', 'arguments': {}}
-        self.assertEqual(call(self.service, 'POST', '/v1/actions', action)[0], 501)
+        self.assertEqual(call(self.service, 'POST', '/v1/actions', action)[0], 400)
 
 
 if __name__ == '__main__':
