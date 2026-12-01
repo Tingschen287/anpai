@@ -18,6 +18,7 @@ from core.api import APIError
 from core.api.service import Handler, LocalService
 from core.plugin_host.schema import valid
 
+from .events import atomic
 from .registry import API, ROUTES, caller
 
 
@@ -108,20 +109,8 @@ def _finish_workspace(backend, invocation_id, principal, result):
     from .sessions import save_text
     text = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
     ref = save_text(backend, text, principal)
-    store = backend.store
-    with store._write():
-        saved = store.get_action_invocation(invocation_id)
-        if saved['status'] != 'running':
-            raise APIError(409, 'CONFLICT')
-        store._check_content_ref(ref)
-        changed = store._conn.execute(
-            "UPDATE action_invocations SET output_ref=? WHERE id=? AND status='running'",
-            (json.dumps(ref, separators=(',', ':')), invocation_id))
-        if changed.rowcount != 1:
-            raise APIError(409, 'CONFLICT')
-        saved = store.record_gate_check(invocation_id, 'allow', shadow=False,
-                                        status='failed' if 'error' in result else 'succeeded')
-    return saved
+    return backend.store.finish_local_action(invocation_id,
+        'failed' if 'error' in result else 'succeeded', output_ref=ref)
 
 
 def _workspace_action(action, backend, params, query, body, headers):
@@ -136,10 +125,9 @@ def _workspace_action(action, backend, params, query, body, headers):
         except Exception:
             # Fence a delivery that failed before its claim as well as one that
             # failed while running. A timed-out worker must not claim it later.
-            with store._write():
-                saved = store.get_action_invocation(invocation_id)
-                if saved['status'] in ('queued', 'running'):
-                    store.record_gate_check(invocation_id, 'allow', shadow=False, status='unknown')
+            with atomic(store):
+                if store.get_action_invocation(invocation_id)['status'] in ('queued', 'running'):
+                    store.finish_local_action(invocation_id, 'unknown')
             raise APIError(409, 'CONFLICT', '工作空间动作未完成。') from None
     else:
         deadline = time.monotonic() + 35

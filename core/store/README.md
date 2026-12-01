@@ -108,6 +108,20 @@ order, including unknowns; their `limits` are snapshots at reporting time.
 Reports reuse M3's `event_operations` ledger, so existing M3 v2 databases need
 no schema change and M2 v1 databases use the existing in-place migration.
 
+## Local action receipts
+
+`start_local_action(invocation_id)` claims a queued, allowed local action: the
+recheck and the move to `running` commit together. `finish_local_action(
+invocation_id, status, *, output_ref=None)` records a local action's terminal
+state with its receipt, which backend modules use instead of writing the row.
+`succeeded` and `failed` require `running` and attach the registered content
+Ref of the receipt (or None); `unknown` fences an invocation still `queued` or
+`running` and carries no output. The final allow check, the output and the
+status commit together, so a refused reference leaves the invocation `running`.
+Repeating the same status with the same output returns the saved invocation
+without another check; another status or output conflicts. Callers save the
+receipt with the content layer first and fence a failed delivery with `unknown`.
+
 ## Plugin runtime
 
 `register_plugin(id, manifest_hash, enabled=True, declared_permissions=...)`
