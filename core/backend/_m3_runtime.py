@@ -30,6 +30,7 @@ from .events import atomic, rows
 from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
+from .workspace_health import consume_schedule
 
 # close() bounds. LAUNCH_GRACE is how long a plugin that is mid-fork gets to land
 # so its connection owns the process; KILL_GRACE is how long a killed process gets
@@ -591,9 +592,10 @@ class M3Runtime:
             event = self.plans.event_by_key(params['dedupe_key'])
             if event is not None:
                 receipt(event, False)
-                return event['id']
 
         if expected is None:
+            if event is not None:
+                return event['id']
             raise StoreError('FORBIDDEN')
         body = json.loads(expected['raw_text'])
         try:
@@ -601,10 +603,12 @@ class M3Runtime:
                 raise ValueError
         except (ValueError, RecursionError):
             raise StoreError('INVALID_REQUEST') from None
-        event = self.intake.receive(**params, principal='plugin:schedule',
-                                    trust='external', source_receipt=receipt)
+        if event is None:
+            event = self.intake.receive(**params, principal='plugin:schedule',
+                                        trust='external', source_receipt=receipt)
         if fresh:
             self.schedule(event['id'])
+        consume_schedule(self, event, body)
         return event['id']
 
     async def panel(self, plugin_id, params, authorization):
