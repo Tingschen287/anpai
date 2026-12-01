@@ -1,0 +1,131 @@
+"""Core memory actions. The preview reads a CLI cache and records per-item proposals; it never
+writes the shared area. Propose and rollback belong to the batch tickets and stay unimplemented."""
+import copy
+import hashlib
+import json
+import re
+import time
+import uuid
+from pathlib import Path
+
+from core.api import APIError
+from core.backend.events import atomic
+from core.backend.redact import action_history
+from core.backend.registry import caller
+from core.backend.sessions import content_ref, load_text, save_text
+from core.memory import check_root, preview
+from core.plugin_host.schema import valid
+
+MEMORY_PREVIEW = ('core', None, 'memory_preview')
+PARAMETERS = {'type': 'object', 'properties': {'path': {'type': 'string'}},
+              'required': ['path'], 'additionalProperties': False}
+REGISTRATION = {'effect': 'local', 'outcome': 'allow', 'parameters': copy.deepcopy(PARAMETERS)}
+
+
+def startup(backend):
+    """Advertise the preview in the trusted catalog from the first start; an operator rule stays."""
+    backend.action_gate.catalog.setdefault(MEMORY_PREVIEW, copy.deepcopy(REGISTRATION))
+
+
+def memory_preview(backend, params, query, body, headers):
+    """POST /v1/actions {target: core, action: memory_preview, arguments: {path}}.
+
+    The gate records the invocation inside the idempotent transaction; the scan runs after it,
+    outside the ledger, and its output is attached before the invocation succeeds.
+    """
+    principal = caller(headers)
+    gate, store = backend.action_gate, backend.store
+    startup(backend)
+    forbidden = [backend.data_dir]
+    try:
+        forbidden.append(Path.home())
+    except RuntimeError:
+        pass  # no home to protect
+    roots = []
+
+    def record():
+        try:
+            request = gate.filter_request(body)
+            item = gate.catalog.get(MEMORY_PREVIEW)
+            if item is None or item['effect'] != 'local' or not valid(PARAMETERS, request['arguments']):
+                raise ValueError('invalid preview request')
+            verdict = gate.evaluate(request)
+            roots.append(check_root(request['arguments']['path'], forbidden=forbidden))
+            decision_id = None
+            if verdict['outcome'] == 'decision':
+                from .decisions import create_decision
+                decision_id = create_decision(backend, '确认动作 memory_preview', ['批准', '拒绝'], '拒绝',
+                                              action=request, action_approve_option='批准',
+                                              caller={'principal': principal})['id']
+            if verdict['outcome'] == 'allow':
+                saved = store.create_action_invocation(uuid.uuid4().hex, principal, request['target'],
+                    request['action'], request['arguments'], effect='local', outcome='allow',
+                    status='queued', shadow=False)
+            else:
+                saved = gate.record_action(store, principal, request, decision_id=decision_id)
+        except ValueError:
+            raise APIError(400, 'INVALID_REQUEST') from None
+        return 201, _view(backend, saved)
+
+    status, recorded, fresh = backend.once('post_actions', params, headers, body, record)
+    if recorded['outcome'] == 'allow':
+        if fresh:
+            _finish(backend, recorded['id'], roots[0], principal)
+        else:
+            _await(store, recorded['id'])  # another process may still own the recorded invocation
+    return status, _view(backend, store.get_action_invocation(recorded['id']))
+
+
+def load_preview(backend, preview_id):
+    """The saved preview body; its content hash is the preview id a later proposal refers to."""
+    if not isinstance(preview_id, str) or not re.fullmatch('[0-9a-f]{64}', preview_id):
+        raise APIError(400, 'INVALID_REQUEST')
+    text = load_text(backend, content_ref(backend, preview_id, backend.local_principal))
+    if hashlib.sha256(text.encode('utf-8')).hexdigest() != preview_id:
+        raise APIError(409, 'CONFLICT')
+    return json.loads(text)
+
+
+def _finish(backend, invocation_id, root, principal):
+    """Claim the queued invocation, build the preview outside the ledger, then attach its output."""
+    store = backend.store
+    store.start_local_action(invocation_id)
+    try:
+        _, text = preview(root, lambda text: _flagged(backend, text),
+                          lambda text: save_text(backend, text, principal))
+        ref = save_text(backend, text, principal)
+    except Exception:
+        with atomic(store):
+            if store.get_action_invocation(invocation_id)['status'] == 'running':
+                store.record_gate_check(invocation_id, 'allow', shadow=False, status='failed')
+        raise APIError(409, 'CONFLICT', '迁移预览未完成。') from None
+    with atomic(store):
+        if store.get_action_invocation(invocation_id)['status'] != 'running':
+            raise APIError(409, 'CONFLICT')
+        store._check_content_ref(ref)
+        changed = store._conn.execute(
+            "UPDATE action_invocations SET output_ref=? WHERE id=? AND status='running'",
+            (json.dumps(ref, separators=(',', ':')), invocation_id))
+        if changed.rowcount != 1:
+            raise APIError(409, 'CONFLICT')
+        store.record_gate_check(invocation_id, 'allow', shadow=False, status='succeeded')
+
+
+def _flagged(backend, text):
+    """Content the content filter would alter, raw or once embedded in the preview JSON."""
+    filtered = backend.intake.files.filter
+    embedded = json.dumps(text, ensure_ascii=False)
+    return filtered(text) != text or filtered(embedded) != embedded
+
+
+def _await(store, invocation_id):
+    deadline = time.monotonic() + 35
+    while store.get_action_invocation(invocation_id)['status'] in ('queued', 'running'):
+        if time.monotonic() >= deadline:
+            raise APIError(409, 'CONFLICT')
+        time.sleep(.02)
+
+
+def _view(backend, saved):
+    from .m3_routes import _action_view
+    return action_history(_action_view(backend, saved), backend.redaction_values())
