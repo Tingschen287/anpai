@@ -606,6 +606,48 @@ class Store:
                                (invocation_id,))
         return self.get_action_invocation(invocation_id)
 
+    def finish_local_action(self, invocation_id, status, *, output_ref=None):
+        """Move a local action to a terminal state, attaching its output in the same transaction.
+
+        `succeeded` and `failed` require the invocation to be running and take the
+        registered content Ref of its receipt (`output_ref`, or None). `unknown`
+        fences an invocation that is still queued or running and carries no output.
+        The final allow check, the output and the status commit together, or not at
+        all. Repeating the same status with the same output returns the saved
+        invocation without another check; another status or output conflicts."""
+        if status not in ("succeeded", "failed", "unknown"):
+            raise StoreError("INVALID_REQUEST", "unknown terminal action status")
+        if status == "unknown" and output_ref is not None:
+            raise StoreError("INVALID_REQUEST", "an unknown action cannot have output")
+        with self._write():
+            row = self._conn.execute(
+                "SELECT effect,shadow,status,output_ref FROM action_invocations WHERE id=?",
+                (invocation_id,),
+            ).fetchone()
+            if row is None:
+                raise StoreError("NOT_FOUND")
+            if (row["effect"], row["shadow"]) != ("local", 0):
+                raise StoreError("CONFLICT", "only a local action finishes here")
+            saved_ref = json.loads(row["output_ref"]) if row["output_ref"] is not None else None
+            if row["status"] == status:
+                if saved_ref != output_ref:
+                    raise StoreError("CONFLICT", "action already finished with another output")
+                return self.get_action_invocation(invocation_id)
+            allowed = ("queued", "running") if status == "unknown" else ("running",)
+            if row["status"] not in allowed:
+                raise StoreError("CONFLICT", f"only a {' or '.join(allowed)} action can become {status}")
+            if output_ref is not None:
+                self._check_content_ref(output_ref)
+                self._conn.execute("UPDATE action_invocations SET output_ref=? WHERE id=?",
+                                   (_json(output_ref), invocation_id))
+            seq = self._conn.execute(
+                "SELECT COALESCE(max(seq),0)+1 FROM action_gate_checks WHERE invocation_id=?", (invocation_id,)
+            ).fetchone()[0]
+            self._conn.execute("INSERT INTO action_gate_checks VALUES(?,?,NULL,'allow',0,NULL)",
+                               (invocation_id, seq))
+            self._conn.execute("UPDATE action_invocations SET status=? WHERE id=?", (status, invocation_id))
+        return self.get_action_invocation(invocation_id)
+
     def get_action_invocation(self, invocation_id=None, *, decision_id=None):
         with self._lock:
             row = self._conn.execute(
