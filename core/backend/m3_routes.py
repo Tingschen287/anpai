@@ -5,6 +5,7 @@ import hashlib
 import json
 import time
 import uuid
+from functools import partial
 
 from core.api import APIError
 from core.gate import gate_for
@@ -13,6 +14,7 @@ from core.store import schedule_rules
 
 from .decisions import create_decision
 from .events import atomic, rows
+from .m5_routes import action_handler, record_event
 from .redact import action_history as safe_action_history
 from .registry import API, caller, if_match, page_args, validate
 from .sessions import LEASE_SECONDS, content_ref, now
@@ -58,7 +60,7 @@ def receive(backend, params, query, body, headers):
     m3 = _m3(backend)
     event = backend.intake.receive(source=body['source'], sender_id=body['sender_id'],
         dedupe_key=body['dedupe_key'], raw_text=text, principal=principal,
-        trust='external', transaction=transaction)
+        trust='external', transaction=transaction, source_receipt=partial(record_event, backend))
     if fresh:
         m3.schedule(event['id'])
     return 201, event
@@ -271,9 +273,20 @@ def _descriptor(backend, request, path):
 
 
 def action(backend, params, query, body, headers):
-    principal = caller(headers)
     validate('ActionInput', body)
     path = (params['id'], params['action']) if 'id' in params else None
+    if path is not None and (body['target'] != {'kind': 'plugin', 'plugin_id': path[0]}
+                             or body['action'] != path[1]):
+        raise APIError(400, 'INVALID_REQUEST')
+    if body['target'] == {'kind': 'core'} and body['action'] == 'guarded_tool':
+        # The policy handler needs the authenticated session to decide its scope.
+        # Backend.handle still applies the session capability allowlist.
+        identity(backend, headers)
+        return action_handler(body, path)(backend, params, query, body, headers)
+    principal = caller(headers)
+    handler = action_handler(body, path)
+    if handler is not None:
+        return handler(backend, params, query, body, headers)
     gate = getattr(backend, 'action_gate', None) or gate_for(backend.store)
 
     if body['target'] == {'kind': 'plugin', 'plugin_id': 'graph'} and body['action'] == 'rerun_node':
