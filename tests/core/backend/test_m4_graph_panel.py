@@ -76,21 +76,25 @@ class PanelBoundTests(unittest.IsolatedAsyncioTestCase):
         graph = plugin.Graph('controller', Path('/private/tmp'), io.BytesIO())
         graph.request = AsyncMock(return_value={'accepted': True})
         projects = {f'project-{i:03}': Path('/private/tmp') for i in reversed(range(60))}
-        async def summary(_controller, project, _root):
-            return {'project': {'short_name': project}}
-        with patch.object(plugin, 'task_file', return_value={'enabled': True}), \
-                patch.object(plugin, 'project_summary', side_effect=summary):
-            await graph.publish_panel(projects)
-            await graph.publish_panel(projects)
+        summaries = {project: {'project': {'short_name': project}, 'graph': {}, 'event_cursor': None}
+                     for project in projects}
+        with patch.object(plugin, 'task_file', return_value={'enabled': True}):
+            await graph.publish_panel(projects, summaries)
+            await graph.publish_panel(projects, summaries)
         graph.request.assert_awaited_once()
         panel = graph.request.await_args.args[1]
         self.assertEqual(panel['id'], 'directory')
         self.assertEqual(len(panel['data']['items']), 50)
         self.assertEqual([row['id'] for row in panel['data']['items']], sorted(projects)[:50])
+        with patch.object(plugin, 'task_file', return_value={'enabled': True}):
+            summaries['project-059']['event_cursor'] = 'synthetic-graph-change'
+            await graph.publish_panel(projects, summaries)
+        self.assertEqual(graph.request.await_count, 2)
+        self.assertEqual(graph.request.await_args.args, ('panel.update', panel))
         with patch.object(plugin, 'task_file', return_value={'enabled': False}):
-            await graph.publish_panel(projects)
+            await graph.publish_panel(projects, summaries)
         self.assertIsNone(graph.published_panel)
-        graph.request.assert_awaited_once()
+        self.assertEqual(graph.request.await_count, 2)
 
 
 class GraphPanelHostTests(unittest.TestCase):
@@ -223,6 +227,19 @@ class GraphPanelHostTests(unittest.TestCase):
         self.assertEqual((status, panel['data']['items']), (200, expected))
         self.assertEqual(self.http_panel(), (200, panel))
         self.assertEqual(self.read_sidebar(), {('graph', 'directory'): panel, ('other', 'status'): OTHER_PANEL})
+        watermark = self.store.stream_high_watermark()
+        control(self.workspace / 'graph-alpha', 'start', 'build', '--actor', 'fixture-worker',
+                '--model', 'fixture-model')
+        next_scan()
+        expected_update = {'plugin_id': 'graph', 'panel': panel}
+        updated = self.store.stream_events(after=watermark)['items']
+        self.assertEqual([item['data'] for item in updated if item['type'] == 'panel.updated'],
+                         [expected_update])
+        watermark = self.store.stream_high_watermark()
+        next_scan()
+        self.assertFalse(any(item['type'] == 'panel.updated'
+                             for item in self.store.stream_events(after=watermark)['items']))
+
         with patch.object(self.backend.m3, 'graph_builtin', None), self.assertRaises(APIError) as error:
             self.panel()
         self.assertEqual((error.exception.status, error.exception.code), (403, 'FORBIDDEN'))

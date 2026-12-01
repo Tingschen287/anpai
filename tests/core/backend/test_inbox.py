@@ -27,8 +27,27 @@ BOT = {'name': 'synthetic', 'avatar': 'S', 'type': 'lead', 'mode': 'resident',
 CHILD = """
 import runpy
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import sys
+import time
+from core.connectors.claude import LeaseGate
 from core.identity import bridge
 from core.store import Store
+
+# Put a real fake CLI on either side of a window lease release.
+root = Path(sys.argv[sys.argv.index('--data-dir') + 1]).parent
+write_input = LeaseGate.write
+def with_inbox_write_paused(self, turn, fd, data, **kwargs):
+    held = root / 'inbox-write-held'
+    if (root / 'pause-inbox-write').exists() and not held.exists() and '合成交回标记'.encode() in data:
+        held.touch()
+        deadline = time.monotonic() + 8
+        while not (root / 'resume-inbox-write').exists():
+            if time.monotonic() >= deadline:
+                raise TimeoutError('fixture never resumed the write')
+            time.sleep(.01)
+    return write_input(self, turn, fd, data, **kwargs)
+LeaseGate.write = with_inbox_write_paused
 
 # Age the real ask receipt before it is persisted. Other clocks and leases stay real.
 execute = Store.execute_idempotent
@@ -386,6 +405,44 @@ class InboxTests(unittest.TestCase):
 
     def test_03_restart_after_input_does_not_replay(self):
         self.restart_case(started=True)
+
+    def handoff_across_window_release(self, *, replace_lease):
+        bot = self.bot()
+        session = self.session(bot)
+        lease = self.lease(session)
+        run, worker, _, _ = self.dispatch(bot, session, lease, 'HOLD_RUN')
+        (self.root / 'pause-inbox-write').touch()
+        self.result(worker)
+        try:
+            self.wait((self.root / 'inbox-write-held').exists)
+            self.release(session, lease)
+            replacement = self.lease(session) if replace_lease else None
+        finally:
+            (self.root / 'resume-inbox-write').touch()
+
+        self.wait_run(run)
+        original, = self.original(run)
+        if replacement:
+            item = self.wait(lambda: (item if (item := self.item(bot, original['mid'])) and
+                                      item['state'] == 'blocked' else None))
+            self.assertEqual(item['blocked_reason'], 'START_UNCONFIRMED')
+            self.assertIsNone(item['receipt'])
+            self.assertEqual(len(self.audit(session['cli_session_id'], event='start')), 1)
+            self.release(session, replacement)
+        else:
+            item, _, _ = self.delivered(bot, original['mid'], session, '合成交回标记')
+            self.assertEqual(len(self.audit(session['cli_session_id'], event='start')), 2)
+            self.assertEqual(self.sql('SELECT state FROM sessions WHERE id=?', session['id']),
+                             [{'state': 'idle'}])
+            self.assertFalse(self.http('GET', f'/v1/sessions/{session["id"]}/lease')['held'])
+        self.assertEqual([row['id'] for row in self.inbox(bot)['items']], [item['id']])
+        self.assertEqual(len(self.sql('SELECT * FROM inbox_starts WHERE item_id=?', item['id'])), 1)
+
+    def test_08_handoff_survives_window_release_during_write(self):
+        self.handoff_across_window_release(replace_lease=False)
+
+    def test_08_handoff_never_takes_over_a_replacement_lease(self):
+        self.handoff_across_window_release(replace_lease=True)
 
     def test_08_original_handoff_and_inbox_commit_before_delivery(self):
         bot = self.bot()

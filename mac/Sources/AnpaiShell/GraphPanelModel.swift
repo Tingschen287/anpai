@@ -113,6 +113,8 @@ final class GraphPanelStore {
     private var accessGeneration = 0
     private var accessRevision: Int?
     private var operation: Task<Void, Never>?
+    private var directoryUpdate: Task<Void, Never>?
+    private var nodeReadRevision = 0
     private(set) var projects: [GraphProject] = []
     private(set) var nodes: [GraphNode] = []
     private(set) var evidence: [GraphEvidence] = []
@@ -128,7 +130,7 @@ final class GraphPanelStore {
 
     init(client: APIClient) { self.client = client }
 
-    private func invalidate() -> Int {
+    @discardableResult private func invalidate() -> Int {
         generation += 1
         operation?.cancel()
         operation = nil
@@ -141,11 +143,13 @@ final class GraphPanelStore {
     }
 
     private func clearSelection() {
+        nodeReadRevision += 1
         projectID = nil; nodeID = nil; attempt = nil; nodes = []
         clearEvidence()
     }
 
     func clearAccess() {
+        directoryUpdate?.cancel(); directoryUpdate = nil
         accessGeneration += 1
         invalidate()
         authorized = false; accessRevision = nil
@@ -183,10 +187,18 @@ final class GraphPanelStore {
     }
 
     func panelUpdated() {
-        if authorized { reload() }
+        guard authorized else { return }
+        directoryUpdate?.cancel()
+        directoryUpdate = Task { await self.loadDirectoryUpdate() }
+    }
+
+    func refreshNodes(for project: String) {
+        guard projectID == project else { return }
+        panelUpdated()
     }
 
     func reload() {
+        directoryUpdate?.cancel(); directoryUpdate = nil
         let token = invalidate()
         projects = []; clearSelection(); error = nil
         guard authorized else { return }
@@ -229,7 +241,10 @@ final class GraphPanelStore {
         operation = Task { await self.loadDetail(projectID, nodeID, attempt, version, item, token) }
     }
 
-    func waitForLoad() async { await operation?.value }
+    func waitForLoad() async {
+        await operation?.value
+        await directoryUpdate?.value
+    }
 
     private func path(_ project: String, _ node: String, _ attempt: Int) -> [String] {
         ["v1", "plugins", "graph", "projects", project, "nodes", node, "attempts", String(attempt), "evidence"]
@@ -285,14 +300,66 @@ final class GraphPanelStore {
         } catch { failed(error, token) }
     }
 
+    private func readNodes(_ project: String) async throws -> [GraphNode] {
+        let (_, values): (String, [GraphNode]) = try await retry {
+            try await pages(["v1", "plugins", "graph", "projects", project, "nodes"], project: project)
+        }
+        return values
+    }
+
     private func loadNodes(_ project: String, _ token: Int) async {
+        let revision = nodeReadRevision
         do {
-            let (_, values): (String, [GraphNode]) = try await retry {
-                try await pages(["v1", "plugins", "graph", "projects", project, "nodes"], project: project)
-            }
+            let values = try await readNodes(project)
             guard token == generation, authorized, projectID == project else { return }
-            nodes = values; loading = false
-        } catch { failed(error, token) }
+            if revision == nodeReadRevision { nodes = values }
+            loading = false
+        } catch {
+            guard revision == nodeReadRevision else {
+                if token == generation { loading = false }
+                return
+            }
+            failed(error, token)
+        }
+    }
+
+    private func loadDirectoryUpdate() async {
+        var selectedProject: String?
+        do {
+            let (_, values): (String, [GraphProject]) = try await retry {
+                try await pages(["v1", "plugins", "graph", "projects"])
+            }
+            try Task.checkCancellation()
+            guard authorized else { return }
+            projects = values
+            guard let projectID else { return }
+            guard values.contains(where: { $0.id == projectID }) else {
+                invalidate()
+                clearSelection()
+                return
+            }
+            selectedProject = projectID
+            let revision = nodeReadRevision
+            let refreshedNodes = try await readNodes(projectID)
+            try Task.checkCancellation()
+            guard authorized, self.projectID == projectID, revision == nodeReadRevision else { return }
+            nodeReadRevision += 1
+            nodes = refreshedNodes
+            if let nodeID {
+                let selected = nodes.first { $0.id == nodeID }
+                if selected == nil || (attempt ?? 0) > (selected?.latest_attempt ?? 0) {
+                    invalidate()
+                    if selected == nil { self.nodeID = nil }
+                    attempt = nil
+                    clearEvidence()
+                }
+            }
+        } catch {
+            guard !Task.isCancelled, authorized, selectedProject == nil || selectedProject == projectID else { return }
+            let problem = GraphPanelError(error)
+            if problem == .forbidden { clearAccess() }
+            self.error = problem
+        }
     }
 
     private func loadEvidence(_ project: String, _ node: String, _ attempt: Int, _ token: Int) async {

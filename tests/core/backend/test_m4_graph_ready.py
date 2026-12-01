@@ -26,7 +26,7 @@ class ControllerBoundaryTests(unittest.IsolatedAsyncioTestCase):
             child.mkdir()
             with patch.object(plugin, 'read_projectctl') as read:
                 with self.assertRaisesRegex(ValueError, 'has no regular work-graph.yaml'):
-                    await plugin.ready_nodes('controller', 'project', child)
+                    await plugin.project_summary('controller', 'project', child)
                 read.assert_not_awaited()
 
 

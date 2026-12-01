@@ -482,7 +482,8 @@ def dispatch(backend, turn, method, *args):
         if method == 'send':
             # Recheck after any delay, under the same lock as lease mutation and connector spawn.
             with turn.lock, backend.store._lock:
-                if turn.writable():
+                if turn.writable() or (getattr(turn, 'inbox_item_id', None)
+                                       and backend.inbox.renew_released_window_lease(turn)):
                     cli = turn.session['cli']
                     driver = connector(backend, cli)
                     if backend.supervisor_gate.applies(turn.session):
@@ -531,7 +532,9 @@ def dispatch(backend, turn, method, *args):
                         turn._event('error', {'code': 'INTERRUPT_NOT_DISPATCHED', 'reason': exc.reason})
             return
         getattr(connector(backend, turn.session['cli']), method)(turn, *args)
-    except Exception:  # noqa: BLE001 - the outcome is unknowable, so it is never success
+    except Exception as exc:  # noqa: BLE001 - the outcome is unknowable, so it is never success
+        if getattr(turn, 'inbox_item_id', None) and not turn.input_confirmed:
+            backend.inbox.log_launch_error('dispatch', type(exc))
         turn.finish('unknown', {'code': 'CONNECTOR_ERROR'})
 
 

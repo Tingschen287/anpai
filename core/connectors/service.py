@@ -199,10 +199,15 @@ class ClaudeCode(Connector):
                 return self._never_started(turn)
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
+            options = {}
+            if getattr(turn, 'inbox_item_id', None):
+                options['refresh_input_lease'] = lambda: turn.backend.inbox.renew_released_window_lease(turn)
             try:
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
-                                          generation=turn.handle[1], principal=turn.principal)
+                                          generation=turn.handle[1], principal=turn.principal, **options)
             except (ConnectorError, ValueError) as exc:
+                if options and not turn.input_confirmed:
+                    turn.backend.inbox.log_launch_error('connector_send', type(exc))
                 payload = {'code': getattr(exc, 'code', 'INVALID_REQUEST')}
                 reason = getattr(exc, 'reason', None)
                 if reason:
@@ -266,8 +271,13 @@ class ClaudeCode(Connector):
                 # The ACP writer refused the queued cancel. The ledger cannot
                 # return a cancel_pending turn to running or settle it naturally.
                 state, final = 'unknown', {'code': 'INTERRUPT_NOT_DISPATCHED', 'receipt_state': state}
-        except Exception:  # noqa: BLE001 - an unreadable outcome is never success
+        except Exception as exc:  # noqa: BLE001 - an unreadable outcome is never success
+            if getattr(turn, 'inbox_item_id', None) and not turn.input_confirmed:
+                turn.backend.inbox.log_launch_error('connector_read', type(exc))
             state, final = 'unknown', {'code': 'CONNECTOR_ERROR'}
+        if getattr(turn, 'inbox_item_id', None) and not turn.input_confirmed:
+            if diagnostic := getattr(handle, 'launch_error', None):
+                turn.backend.inbox.log_launch_error(*diagnostic)
         if state == 'unknown':
             from ._run_stop import record_unknown_stop
             record_unknown_stop(turn, handle)

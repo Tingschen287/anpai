@@ -116,8 +116,7 @@ def check_snapshot(summary, other):
         raise ValueError("Graph changed during scan")
 
 
-async def ready_nodes(controller, project, root):
-    summary = await project_summary(controller, project, root)
+async def ready_nodes(controller, project, root, summary):
     # next opens the controller's lock for writing. Refuse redirected or special files.
     lock = root / "4.eval/control/.projectctl.lock"
     if lock.resolve() != lock or (lock.exists() and not lock.is_file()):
@@ -220,7 +219,7 @@ class Graph:
         self.retry_after = time.monotonic() + RETRY_SECONDS
         return False
 
-    async def publish_panel(self, projects):
+    async def publish_panel(self, projects, summaries):
         # The host rechecks authorization at commit; this handoff only avoids
         # sending callbacks when no panel grant is active.
         try:
@@ -231,19 +230,19 @@ class Graph:
             self.published_panel = None
             return
         items = []
-        for project, root in sorted(projects.items())[:PANEL_LIMIT]:
-            try:
-                summary = await project_summary(self.controller, project, root)
-                name = summary["project"]["short_name"] or project
-                if not isinstance(name, str) or not name:
-                    raise ValueError("invalid Graph project label")
-                items.append({"id": project, "label": name})
-            except PROJECTION_READ_ERRORS:
-                continue
+        for project in sorted(projects)[:PANEL_LIMIT]:
+            if project in summaries:
+                name = summaries[project]["project"].get("short_name") or project
+                if isinstance(name, str):
+                    items.append({"id": project, "label": name})
         panel = {"id": "directory", "title": "Graph", "slot": "right", "kind": "list",
                  "data": {"items": items}}
-        if panel != self.published_panel and await self.request("panel.update", panel) == {"accepted": True}:
-            self.published_panel = panel
+        # The Mac can select projects beyond this panel's display limit.
+        revisions = {project: (summary.get("graph"), summary.get("event_cursor"))
+                     for project, summary in summaries.items()}
+        snapshot = (panel, revisions)
+        if snapshot != self.published_panel and await self.request("panel.update", panel) == {"accepted": True}:
+            self.published_panel = snapshot
 
     async def scan_projections(self, projects):
         statuses = {}
@@ -294,6 +293,7 @@ class Graph:
         statuses = {}
         controller_errors = {}
         candidates = {}
+        summaries = {}
         try:
             projects = configured_projects(self.workspace)
         except (OSError, RuntimeError, ValueError):
@@ -301,7 +301,8 @@ class Graph:
             statuses["@configuration"] = "unavailable"
         for project, root in projects.items():
             try:
-                candidates[project] = await ready_nodes(self.controller, project, root)
+                summaries[project] = await project_summary(self.controller, project, root)
+                candidates[project] = await ready_nodes(self.controller, project, root, summaries[project])
             except CalledProcessError as exc:
                 controller_errors[project] = {"command": exc.cmd, "exit_code": exc.returncode}
                 statuses[project] = "unavailable"
@@ -320,7 +321,7 @@ class Graph:
                     break
                 self.acked.add(key)
         projections = await self.scan_projections(projects)
-        await self.publish_panel(projects)
+        await self.publish_panel(projects, summaries)
         # Keep the host ledger as the only persistent dedupe authority.
         # The scan status is a local diagnostic and never drives the scanner.
         try:

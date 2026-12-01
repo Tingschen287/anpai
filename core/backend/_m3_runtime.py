@@ -57,6 +57,10 @@ _CURRENT_GRAPH = {
     'manifest.json': 'e69cb0102e5ec1e9ce62fa1673cdca477f9280ef0e19b55b988cd0f88e1746d7',
     'plugin.py': 'cfef898f310046a7f57187de2da3fcd4771c4b2de32bb03a327cbeaf64fe8ffe',
 }
+_GRAPH_BEFORE_PANEL_REFRESH = {
+    'manifest.json': '718e795356ac3876ae9c050a28b91bfcbccde19736c72ebc1770379fb1b9221f',
+    'plugin.py': 'e4451ea7d2f738c49addf63a97323a710293acd20adc1058eeb8dfa8f5131cd3',
+}
 _LEGACY_SCHEDULE = '9d05f8cd5ac21f1016fac673811bae688b7c3d454ace1022ba93d7e650e49f31'
 _LOG = logging.getLogger(__name__)
 
@@ -124,7 +128,8 @@ def _stage_graph(source, destination):
             return False
         old, new = installed.read_bytes(), (source / name).read_bytes()
         if old != new:
-            if hashlib.sha256(old).hexdigest() not in (previous, _PREVIOUS_GRAPH[name], _CURRENT_GRAPH[name]):
+            if hashlib.sha256(old).hexdigest() not in (
+                    previous, _PREVIOUS_GRAPH[name], _CURRENT_GRAPH[name], _GRAPH_BEFORE_PANEL_REFRESH[name]):
                 return False
             staged[installed] = new
     # Write the manifest last so an interrupted upgrade can finish on restart.

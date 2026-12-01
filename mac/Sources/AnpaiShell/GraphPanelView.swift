@@ -48,10 +48,14 @@ struct GraphPanelView: View {
                                     if let latest = node.latest_attempt, node.status == "rework" {
                                         let request = PanelActionRequest.rerun(projectID: projectID, nodeID: node.id,
                                                                                expectedAttempt: latest)
-                                        Button("重新运行") { actions.press(request) }
-                                            .buttonStyle(.plain)
-                                            .disabled(actions.isRunning(request.key))
-                                        actionStatus(actions.phase(for: request)) { actions.retry(request) }
+                                        Button("重新运行") {
+                                            actions.press(request) { graph.refreshNodes(for: projectID) }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(actions.isRunning(request.key))
+                                        actionStatus(actions.phase(for: request)) {
+                                            actions.retry(request) { graph.refreshNodes(for: projectID) }
+                                        }
                                     }
                                 }
                             }

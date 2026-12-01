@@ -497,13 +497,16 @@ struct M4PluginActionTests {
         let (client, directory) = try makeClient(transport)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = PanelActionStore(client: client)
-        store.press(request)
+        var callbacks = 0
+        store.press(request) { callbacks += 1 }
         await idle(store)
         guard case .failed = store.phase(request.key) else {
             Issue.record("lost response must leave the result uncertain"); return
         }
-        store.retry(request)
+        #expect(callbacks == 0)
+        store.retry(request) { callbacks += 1 }
         await idle(store)
+        #expect(callbacks == 1)
         let snapshot = await transport.snapshot()
         #expect(snapshot.records.count == 2)
         #expect(snapshot.records[0].key == snapshot.records[1].key)
