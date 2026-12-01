@@ -10,8 +10,10 @@ from core.backend import views_routes
 from core.backend.events import atomic, rows
 from core.backend.registry import validate
 from core.backend.sessions import issue_identity, live, set_state
+from core.store.view_events import ViewEvents
 
-from . import m5_views
+from . import m5_view_indexes, m5_views
+from .m5_fs import FileOperations
 
 
 _CLIS = ('claude', 'codex', 'grok', 'kimi', 'opencode', 'antigravity')
@@ -61,22 +63,36 @@ def _project(value):
 
 
 class M5Control:
-    def __init__(self, backend, fixture_root):
+    def __init__(self, backend, fixture_root, state):
         self.backend = backend
         self.fixture_root = fixture_root or str(backend.data_dir.parent)
         self.configurators = {'exports': self._configure_views}
-        self.observers = {'facts': self.facts}
+        self.observers = {'facts': self.facts, 'fs': self.observe_fs}
         self.ticks = {}
-        self.idle_checks = []
+        self.idle_checks = [lambda: ViewEvents(backend.store).pending() is None]
         self.commands = {
             'configure': self.configure, 'seed': self.seed, 'observe': self.observe,
-            'tick': self.tick, 'session': self.session, 'barrier': self.barrier, 'proof': self.proof,
+            'probe': self.probe, 'tick': self.tick, 'session': self.session, 'barrier': self.barrier, 'proof': self.proof,
         }
         self.pending_commands = {
-            'probe': 'filesystem observation',
             'task_source': 'knowledge candidates', 'replace_input': 'knowledge approvals',
             'index_existing': 'shared memory', 'fault': 'memory recovery',
         }
+
+        m5_view_indexes.install(self)
+        self.fs = None
+        try:
+            root = private_root(self.fixture_root, backend.data_dir)
+        except ValueError:
+            if fixture_root is not None:
+                raise
+        else:
+            self.fs = FileOperations(root, backend.data_dir, state / 'm5-files.jsonl')
+            self.fs.start()
+
+    def close(self):
+        if self.fs is not None:
+            self.fs.close()
 
     def handle(self, request):
         root = private_root(self.fixture_root, self.backend.data_dir)
@@ -111,13 +127,21 @@ class M5Control:
     def facts(self, _root, *, project):
         return m5_views.observe(self.backend, project=_project(project))
 
-    def observe(self, root, *, channel, **filters):
+    def observe(self, fixture_root, /, *, channel, **filters):
         if not isinstance(channel, str):
             raise ValueError('observation channel must be a string')
         handler = self.observers.get(channel)
         if handler is None:
             raise DomainNotImplemented(channel)
-        return {'records': handler(root, **filters)}
+        return {'records': handler(fixture_root, **filters)}
+
+    def observe_fs(self, fixture_root, /, *, root=None):
+        if root is None:
+            raise DomainNotImplemented('fs')
+        return self.fs.observe(_destination(fixture_root, self.backend.data_dir, root))
+
+    def probe(self, fixture_root, /, *, root):
+        return self.fs.probe(_destination(fixture_root, self.backend.data_dir, root))
 
     def tick(self, root, *, kind, **event):
         if not isinstance(kind, str):

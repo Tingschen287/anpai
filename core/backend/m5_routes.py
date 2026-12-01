@@ -245,6 +245,13 @@ def record_event(backend, event, inserted):
             handler(backend, event)
 
 
+def flush_event(backend):
+    """Finish domain effects only after intake has released its transaction."""
+    handler = _entry('views_events', 'after_commit', required=False)
+    if handler is not None:
+        handler(backend)
+
+
 def answer_handler(action):
     """Resolve a domain answer handler only for the exact stored core target.
 

@@ -14,7 +14,7 @@ from core.store import schedule_rules
 
 from .decisions import create_decision
 from .events import atomic, rows
-from .m5_routes import action_handler, record_event
+from .m5_routes import action_handler, flush_event, record_event
 from .redact import action_history as safe_action_history
 from .registry import API, caller, if_match, page_args, validate
 from .sessions import LEASE_SECONDS, content_ref, now
@@ -63,6 +63,7 @@ def receive(backend, params, query, body, headers):
         trust='external', transaction=transaction, source_receipt=partial(record_event, backend))
     if fresh:
         m3.schedule(event['id'])
+    flush_event(backend)
     return 201, event
 
 

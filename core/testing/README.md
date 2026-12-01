@@ -122,7 +122,10 @@ M5 命令使用同一 0600 Unix socket，格式为 `{"op":"m5","cmd":...}`。配
 | `configure` | 可选 `exports`，须在夹具根内，与 data_dir 分离。返回 `enabled` |
 | `seed` | `project,facts`，从正式内容 Ref 写入可回读的 Task、停点、交接、Decision |
 | `observe` | `channel:"facts",project`，返回 `records.items` 和项目账本快照的 `records.version` |
-| `barrier` | 检查已投递的服务任务、投递队列、活动轮次和本地动作，返回 `idle` |
+| `observe` | `channel:"index_refs",event_id`，从账本回读索引事件的记录和相对引用 |
+| `observe` | `channel:"fs",root`，回读测试服务进程在指定夹具子目录内的文件操作，路径相对该目录。重启后仍可沿用已读记录数 |
+| `probe` | `root`，在指定夹具子目录内实际创建、替换、移动、读取并清理文件。观察到这些操作后返回 `hit: true` |
+| `barrier` | 检查已投递的服务任务、投递队列、活动轮次、本地动作和待落盘索引，返回 `idle` |
 | `session` | `cli,trust`，返回可用作 X-Anpai-Session 的合成凭据 `id` |
 | `proof` | `decision_id,answer`，由正式 ProofAuthority 签发测试证明 |
 

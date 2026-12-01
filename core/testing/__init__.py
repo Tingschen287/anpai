@@ -297,7 +297,7 @@ class TestMode:
         test mode is the control socket, not a field on GET /v1/status."""
         self.backend, backend.probe = backend, self.probe
         backend.m3.set_probe(self.probe)
-        self.m5 = M5Control(backend, self.config.get('m5_fixture_root'))
+        self.m5 = M5Control(backend, self.config.get('m5_fixture_root'), self.state)
         if self.config['m3_triage'] is not None:
             async def triage(_data):
                 return dict(self.config['m3_triage'])
@@ -343,6 +343,8 @@ class TestMode:
         self.ms.release.set()
         if self.server is not None:
             self.server.close()
+        if (m5 := getattr(self, 'm5', None)) is not None:
+            m5.close()
 
     def handle(self, request):
         op = request.get('op')
