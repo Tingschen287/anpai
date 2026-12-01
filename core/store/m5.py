@@ -6,8 +6,9 @@ checks reuse their v1 tables. Request validation and the action gate stay with
 the callers; this module persists and enforces what SQLite can check.
 
 - `consume_event` commits its claim before any effect runs, so a replay never
-  repeats an effect. A claim left `processing` by a crash becomes `unknown` on
-  recovery and is refused until the caller passes `recover=True`.
+  repeats an effect; the effect runs without the store lock. A claim left
+  `processing` by a crash becomes `unknown` on recovery and is refused until
+  the caller passes `recover=True`.
 - `record_workspace_check` keeps one check per workspace and event key;
   `create_candidate` dedupes by business key.
 - A candidate is `accepted` only through a Decision a human answered with its
@@ -224,11 +225,12 @@ class M5Ledger:
     def consume_event(self, consumer, event_id, request, operation, *, recover=False):
         """Run `operation` at most once for this consumer, event and request.
 
-        The claim is committed before `operation`, which runs outside any
-        transaction. A replay returns the recorded response. If `operation`
-        raises, or a crash leaves the claim `processing`, the outcome is
-        `unknown` and refused until the caller has checked the effects and
-        passes `recover=True`."""
+        The claim is committed before `operation`. `operation` runs outside
+        any transaction and without the store lock, so other requests proceed
+        while it runs, and a replay never repeats an effect: a replay returns
+        the recorded response. If `operation` raises, or a crash leaves the
+        claim `processing`, the outcome is `unknown` and refused until the
+        caller has checked the effects and passes `recover=True`."""
         digest = hashlib.sha256(_json(request).encode()).hexdigest()
         key = (consumer, event_id)
         with self.store._lock:
@@ -248,30 +250,43 @@ class M5Ledger:
                     self.db.execute("UPDATE m5_event_consumptions SET state='processing' WHERE consumer=? AND event_id=?", key)
                 else:
                     self.db.execute("INSERT INTO m5_event_consumptions VALUES(?,?,?,'processing',NULL)", (*key, digest))
-            try:
-                encoded = _json(operation())
-            except BaseException:
-                with self.store._write():
-                    self.db.execute("UPDATE m5_event_consumptions SET state='unknown' "
-                                    "WHERE consumer=? AND event_id=? AND state='processing'", key)
-                raise
+        try:
+            encoded = _json(operation())
+        except BaseException:
             with self.store._write():
-                done = self.db.execute("UPDATE m5_event_consumptions SET state='done',response=? "
-                                       "WHERE consumer=? AND event_id=? AND state='processing'", (encoded, *key))
-                if done.rowcount != 1:
-                    raise StoreError("CONFLICT", "event consumption was interrupted during execution")
-            return json.loads(encoded)
+                self.db.execute("UPDATE m5_event_consumptions SET state='unknown' "
+                                "WHERE consumer=? AND event_id=? AND state='processing'", key)
+            raise
+        with self.store._write():
+            done = self.db.execute("UPDATE m5_event_consumptions SET state='done',response=? "
+                                   "WHERE consumer=? AND event_id=? AND state='processing'", (encoded, *key))
+            if done.rowcount != 1:
+                raise StoreError("CONFLICT", "event consumption was interrupted during execution")
+        return json.loads(encoded)
+
+    @staticmethod
+    def _consumption(row):
+        result = dict(row)
+        result["response"] = None if result["response"] is None else json.loads(result["response"])
+        return result
 
     def consumption(self, consumer, event_id):
         """The consumption record with its decoded response, or None."""
         with self.store._lock:
             row = self.db.execute("SELECT * FROM m5_event_consumptions WHERE consumer=? AND event_id=?",
                                   (consumer, event_id)).fetchone()
-        if row is None:
-            return None
-        result = dict(row)
-        result["response"] = None if result["response"] is None else json.loads(result["response"])
-        return result
+        return None if row is None else self._consumption(row)
+
+    def list_consumptions(self, *, consumer=None, state=None):
+        """Consumption records in claim order, optionally one consumer and one state.
+
+        Startup recovery leaves interrupted claims `unknown`; this is how an
+        operator finds them before deciding to pass `recover=True`."""
+        with self.store._lock:
+            rows = self.db.execute("SELECT * FROM m5_event_consumptions "
+                                   "WHERE (? IS NULL OR consumer=?) AND (? IS NULL OR state=?) ORDER BY rowid",
+                                   (consumer, consumer, state, state)).fetchall()
+        return [self._consumption(row) for row in rows]
 
     def recover(self):
         """Called by `Store.recover_interrupted`: a claim still processing has an unknown outcome."""

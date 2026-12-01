@@ -4,6 +4,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -59,8 +60,18 @@ class M5StoreTests(unittest.TestCase):
             DROP INDEX m5_tasks_line;
             PRAGMA foreign_keys=ON;
         """)
+        def objects(db):
+            return {row["name"]: row["sql"] for row in db.execute(
+                "SELECT name,sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'")}
+        before = objects(self.store._conn)
         self.reopen()
         db = self.store._conn
+        after = objects(db)
+        # Additive only: nothing outside m5_* is added or redefined.
+        self.assertEqual({name: sql for name, sql in after.items() if not name.startswith("m5_")}, before)
+        self.assertEqual(sorted(name for name in after if name.startswith("m5_")),
+                         ["m5_candidate_proposals", "m5_candidates_state", "m5_event_consumptions",
+                          "m5_tasks_line", "m5_workspace_check_details", "m5_workspace_check_event"])
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual([tuple(row) for row in db.execute("SELECT version,checksum FROM schema_migrations ORDER BY version")],
                          [(1, "draft-1"), (2, "m3-1"), (3, "stream-retention-1")])
@@ -200,10 +211,49 @@ store.m5.consume_event("index", "event", {"kind": "index"}, effect)
         self.store.recover_interrupted()
         consumption = self.store.m5.consumption("index", "event")
         self.assertEqual((consumption["state"], consumption["response"]), ("unknown", None))
+        self.assertEqual([(row["consumer"], row["event_id"], row["state"])
+                          for row in self.store.m5.list_consumptions(state="unknown")], [("index", "event", "unknown")])
+        self.assertEqual(self.store.m5.list_consumptions(consumer="index", state="done"), [])
         calls = []
         with self.assertRaises(StoreError):
             self.store.m5.consume_event("index", "event", {"kind": "index"}, lambda: calls.append(1))
         self.assertEqual(calls, [])
+
+    def test_other_requests_proceed_while_an_effect_runs(self):
+        self.event()
+        started, release = threading.Event(), threading.Event()
+        results = {}
+
+        def slow():
+            started.set()
+            release.wait(30)
+            return self.store.create_task("slow-task", self.task("slow"), "lead")
+
+        def run(name, consumer, operation):
+            try:
+                results[name] = self.store.m5.consume_event(consumer, "event", {}, operation)
+            except StoreError as error:
+                results[name] = error
+
+        worker = threading.Thread(target=run, args=("slow", "index", slow))
+        worker.start()
+        try:
+            self.assertTrue(started.wait(30))
+            other = threading.Thread(target=run, args=("other", "views", lambda: {"rebuilt": True}))
+            other.start()
+            other.join(30)
+            self.assertFalse(other.is_alive(), "store lock held while an event effect runs")
+            self.assertEqual((results["other"], results.get("slow")), ({"rebuilt": True}, None))
+            # The first claim is still processing, so the same key is refused, not replayed.
+            with self.assertRaises(StoreError) as caught:
+                self.store.m5.consume_event("index", "event", {}, lambda: self.fail("replayed"))
+            self.assertEqual((caught.exception.code, self.store.m5.consumption("index", "event")["state"]),
+                             ("CONFLICT", "processing"))
+        finally:
+            release.set()
+            worker.join(30)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual((results["slow"]["id"], self.store.m5.consumption("index", "event")["state"]), ("slow-task", "done"))
 
     def test_event_consumption_cannot_run_inside_an_outer_transaction(self):
         self.event()
