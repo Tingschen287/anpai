@@ -134,9 +134,12 @@ def _workspace_action(action, backend, params, query, body, headers):
             result = backend.m3.deliver_workspace_action(invocation_id)
             saved = _finish_workspace(backend, invocation_id, caller(headers), result)
         except Exception:
-            saved = store.get_action_invocation(invocation_id)
-            if saved['status'] == 'running':
-                store.record_gate_check(invocation_id, 'allow', shadow=False, status='unknown')
+            # Fence a delivery that failed before its claim as well as one that
+            # failed while running. A timed-out worker must not claim it later.
+            with store._write():
+                saved = store.get_action_invocation(invocation_id)
+                if saved['status'] in ('queued', 'running'):
+                    store.record_gate_check(invocation_id, 'allow', shadow=False, status='unknown')
             raise APIError(409, 'CONFLICT', '工作空间动作未完成。') from None
     else:
         deadline = time.monotonic() + 35
