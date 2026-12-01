@@ -17,6 +17,15 @@ private func taskStatus(_ value: String) -> String {
     }
 }
 
+private func dispatchRole(_ value: String) -> String {
+    switch value {
+    case "code": "开发"
+    case "lookup": "查询"
+    case "review": "审查"
+    default: DisplayText.clean(value)
+    }
+}
+
 struct WorkList: View {
     let model: WorkModel
     @Environment(\.colorScheme) private var scheme
@@ -94,6 +103,22 @@ struct WorkView: View {
                                 if !projection.applied { Text("未应用 · \(DisplayText.clean(projection.blocked_reason ?? ""))").foregroundStyle(.orange) }
                             }
                         } else if model.projectionUnavailable { Text("项目状态不可用").foregroundStyle(.orange) }
+                        if model.dispatchBlocksUnavailable {
+                            Text("派工记录读取失败").foregroundStyle(.red)
+                                .accessibilityIdentifier("work-dispatch-blocks-unavailable")
+                        }
+                        if !model.dispatchBlocks.isEmpty {
+                            Text("派工受阻记录").font(.headline)
+                            ForEach(model.dispatchBlocks.reversed()) { block in
+                                VStack(alignment: .leading, spacing: Space.xs) {
+                                    Text("\(dispatchRole(block.role)) · v\(block.task_revision) · \(SessionDate.label(block.created_at))")
+                                        .foregroundStyle(.secondary)
+                                    Text(DisplayText.clean(block.summary))
+                                    Text(DisplayText.clean(block.next_action))
+                                }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                                    .accessibilityIdentifier("work-dispatch-block-\(block.id)")
+                            }
+                        }
                         Text("执行").font(.headline)
                         if model.runs.isEmpty { Text("暂无执行").foregroundStyle(.secondary) }
                         ForEach(Array(model.runs.enumerated()), id: \.element.id) { index, run in

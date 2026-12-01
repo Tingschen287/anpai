@@ -6,15 +6,18 @@ public struct ContextColumn: View {
     /// Owned by the shell so an in-flight submit keeps its key while the right
     /// column is collapsed and rebuilt.
     let actions: PanelActionStore
+    let pluginSettings: PluginSettingsModel?
     let close: () -> Void
     @State var panels: SidebarPanelStore
     @Environment(\.colorScheme) private var scheme
 
     init(store: ProjectStore, state: ShellState, actions: PanelActionStore,
+         pluginSettings: PluginSettingsModel? = nil,
          close: @escaping () -> Void) {
         self.store = store
         self.state = state
         self.actions = actions
+        self.pluginSettings = pluginSettings
         self.close = close
         _panels = State(initialValue: SidebarPanelStore.local(actions: actions))
     }
@@ -79,6 +82,9 @@ public struct ContextColumn: View {
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
                 await panels.run()
             }
+        }
+        .task {
+            if let pluginSettings { await panels.observeSettings(pluginSettings) }
         }
     }
 }

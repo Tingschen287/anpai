@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// Plugin grants, runtime state and schedule plans, all read from and written
@@ -46,6 +47,7 @@ struct PluginSettingsView: View {
             Divider().overlay(ShellPalette.line(dark))
             planSection(dark: dark)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("plugin-settings")
     }
 
@@ -163,7 +165,7 @@ struct PluginSettingsView: View {
             if let draft = model.planDraft {
                 planForm(draft, dark: dark)
             }
-            if let message = model.planMessage {
+            if let message = model.planMessage, message != model.planDraft?.timezoneValidationMessage {
                 Text(message).font(.system(size: 11))
                     .foregroundStyle(model.planConflict ? ShellPalette.blocked : ShellPalette.muted(dark))
                     .accessibilityIdentifier("schedule-message")
@@ -175,9 +177,9 @@ struct PluginSettingsView: View {
     private func planForm(_ draft: SchedulePlanDraft, dark: Bool) -> some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             HStack(spacing: Space.xs) {
-                TextField("ID", text: Binding(get: { model.planDraft?.displayID ?? draft.displayID },
-                                              set: { model.updatePlanDraft(id: $0) }))
-                    .textFieldStyle(.roundedBorder)
+                ScheduleTextField("ID", identifier: "schedule-id",
+                                  text: Binding(get: { model.planDraft?.displayID ?? draft.displayID },
+                                                set: { model.updatePlanDraft(id: $0) }))
                     .frame(width: 140)
                     .disabled(draft.mode == .edit)
                 Picker("", selection: Binding(get: { model.planDraft?.kind ?? draft.kind },
@@ -188,16 +190,21 @@ struct PluginSettingsView: View {
                 .frame(width: 100)
                 .disabled(draft.mode == .edit)
             }
-            TextField("五段定时，例如 5 0 * * *",
-                      text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
-                                    set: { model.updatePlanDraft(schedule: $0) }))
-                .textFieldStyle(.roundedBorder)
+            ScheduleTextField("五段定时，例如 5 0 * * *", identifier: "schedule-expression",
+                              text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
+                                            set: { model.updatePlanDraft(schedule: $0) }))
+                .frame(maxWidth: .infinity)
                 .disabled(draft.mode == .edit)
-            TextField("时区，例如 Asia/Taipei",
-                      text: Binding(get: { model.planDraft?.timezone ?? draft.timezone },
-                                    set: { model.updatePlanDraft(timezone: $0) }))
-                .textFieldStyle(.roundedBorder)
+            ScheduleTextField("时区，例如 Asia/Taipei", identifier: "schedule-timezone",
+                              text: Binding(get: { model.planDraft?.timezone ?? draft.timezone },
+                                            set: { model.updatePlanDraft(timezone: $0) }))
+                .frame(maxWidth: .infinity)
                 .disabled(draft.mode == .edit)
+            if let message = model.planMessage, message == draft.timezoneValidationMessage {
+                Text(message).font(.system(size: 11))
+                    .foregroundStyle(ShellPalette.blocked)
+                    .accessibilityIdentifier("schedule-timezone-error")
+            }
             HStack(spacing: Space.s) {
                 Button("保存计划") { Task { await model.savePlan() } }
                     .buttonStyle(.borderedProminent)
@@ -212,5 +219,78 @@ struct PluginSettingsView: View {
         }
         .disabled(model.scheduleSaving)
         .padding(.top, Space.xxs)
+    }
+}
+
+/// AppKit text fields let keyboard and accessibility edits use the same
+/// model binding. SwiftUI's text field can otherwise expose an AX value that
+/// never reaches its Binding setter.
+private struct ScheduleTextField: NSViewRepresentable {
+    let placeholder: String
+    let identifier: String
+    @Binding var text: String
+    @Environment(\.isEnabled) private var isEnabled
+
+    init(_ placeholder: String, identifier: String, text: Binding<String>) {
+        self.placeholder = placeholder
+        self.identifier = identifier
+        self._text = text
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeNSView(context: Context) -> ScheduleAccessibleTextField {
+        let field = ScheduleAccessibleTextField()
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.font = .systemFont(ofSize: NSFont.systemFontSize)
+        field.placeholderString = placeholder
+        field.setAccessibilityIdentifier(identifier)
+        field.setAccessibilityLabel(placeholder)
+        field.delegate = context.coordinator
+        field.onAccessibilityEdit = { [weak coordinator = context.coordinator] value in
+            coordinator?.update(value)
+        }
+        return field
+    }
+
+    func updateNSView(_ field: ScheduleAccessibleTextField, context: Context) {
+        context.coordinator.text = $text
+        field.isEnabled = isEnabled
+        if field.stringValue != text { field.stringValue = text }
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var text: Binding<String>
+        init(text: Binding<String>) { self.text = text }
+        func update(_ value: String) { text.wrappedValue = value }
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            update(field.stringValue)
+        }
+    }
+}
+
+private final class ScheduleAccessibleTextField: NSTextField {
+    var onAccessibilityEdit: ((String) -> Void)?
+
+    override func setAccessibilityValue(_ value: Any?) {
+        guard isEnabled, isEditable, let value = value as? String else { return }
+        currentEditor()?.string = value
+        stringValue = value
+        onAccessibilityEdit?(value)
+        NSAccessibility.post(element: self, notification: .valueChanged)
+    }
+
+    override nonisolated func accessibilitySetValue(_ value: Any?, forAttribute attribute: NSAccessibility.Attribute) {
+        guard attribute == .value, let text = value as? String else {
+            super.accessibilitySetValue(value, forAttribute: attribute)
+            return
+        }
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { self.setAccessibilityValue(text) }
+        } else {
+            DispatchQueue.main.sync { self.setAccessibilityValue(text) }
+        }
     }
 }

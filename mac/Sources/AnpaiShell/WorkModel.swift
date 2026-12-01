@@ -19,6 +19,8 @@ final class WorkModel {
     var projection: Projection?
     var projectionUnavailable = false
     var projections: [String: Projection] = [:]
+    var dispatchBlocks: [DispatchBlock] = []
+    var dispatchBlocksUnavailable = false
     private var generation = 0
     private var loading = false
 
@@ -26,6 +28,16 @@ final class WorkModel {
         let source_state: String
         let applied: Bool
         let blocked_reason: String?
+    }
+
+    struct DispatchBlock: Codable, Sendable, Identifiable {
+        let id: String
+        let task_id: String
+        let task_revision: Int
+        let role: String
+        let summary: String
+        let next_action: String
+        let created_at: String
     }
 
     init(client: APIClient) { self.client = client }
@@ -67,6 +79,7 @@ final class WorkModel {
     }
     func select(_ id: String) async {
         selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; error = nil
+        dispatchBlocks = []; dispatchBlocksUnavailable = false
         await refreshDetail()
     }
     private func pages<T: Codable & Sendable>(_ path: [String], as: T.Type) async throws -> [T] {
@@ -101,6 +114,7 @@ final class WorkModel {
             projections = projected
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
+                dispatchBlocks = []; dispatchBlocksUnavailable = false
             }
             error = nil
             if selectedID != nil { await refreshDetail() }
@@ -109,9 +123,14 @@ final class WorkModel {
     func refreshDetail() async {
         guard let id = selectedID else { return }
         let current = generation
+        async let newRuns = pages(["v1", "tasks", id, "runs"], as: AnpaiAPI.Run.self)
+        async let newReviews = pages(["v1", "tasks", id, "reviews"], as: AnpaiAPI.Review.self)
+        async let newBlocks = readDispatchBlocks(taskID: id)
+        let loadedBlocks = await newBlocks
+        guard selectedID == id, generation == current else { return }
+        dispatchBlocks = loadedBlocks ?? []
+        dispatchBlocksUnavailable = loadedBlocks == nil
         do {
-            async let newRuns = pages(["v1", "tasks", id, "runs"], as: AnpaiAPI.Run.self)
-            async let newReviews = pages(["v1", "tasks", id, "reviews"], as: AnpaiAPI.Review.self)
             let (loadedRuns, loadedReviews) = try await (newRuns, newReviews)
             let hasGraph = selected?.graph_ref != nil
             let projected = hasGraph ? try? await client.get(["v1", "tasks", id, "projection"], as: Projection.self) : nil
@@ -131,6 +150,13 @@ final class WorkModel {
         } catch {
             if selectedID == id, generation == current { self.error = "执行或验收读取失败" }
         }
+    }
+    private func readDispatchBlocks(taskID: String) async -> [DispatchBlock]? {
+        do {
+            let items = try await pages(["v1", "tasks", taskID, "dispatch-blocks"], as: DispatchBlock.self)
+            guard items.allSatisfy({ $0.task_id == taskID }) else { return nil }
+            return items
+        } catch { return nil }
     }
     private func loadReasons(for runs: [AnpaiAPI.Run], generation: Int) async {
         guard runs.contains(where: { $0.status == "failed" && reasons[$0.id] == nil }) else { return }

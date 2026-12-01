@@ -109,9 +109,26 @@ struct SchedulePlanDraft: Equatable, Sendable {
         if fields.count != 5 || fields.contains(where: { $0.isEmpty }) {
             return "定时表达式需要五段"
         }
-        if timezone.isEmpty || timezone == "localtime" || timezone == "posixrules"
-            || timezone.hasPrefix("right/") || timezone.hasPrefix("posix/") {
-            return "需要显式 IANA 时区"
+        return timezoneValidationMessage
+    }
+
+    /// Match the service's explicit IANA names, including aliases. Foundation
+    /// also accepts invented GMT offsets, so check the installed zone files
+    /// with case-sensitive component names before allowing the write.
+    var timezoneValidationMessage: String? {
+        let error = "需要有效的 IANA 时区"
+        let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_+-")
+        let components = timezone.split(separator: "/", omittingEmptySubsequences: false)
+        guard !timezone.isEmpty, timezone.utf8.count <= 128,
+              timezone != "localtime", timezone != "posixrules",
+              !timezone.hasPrefix("right/"), !timezone.hasPrefix("posix/"),
+              components.allSatisfy({ !$0.isEmpty && $0.unicodeScalars.allSatisfy(allowed.contains) }),
+              TimeZone(identifier: timezone) != nil else { return error }
+        var path = "/usr/share/zoneinfo"
+        for component in components {
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: path),
+                  entries.contains(String(component)) else { return error }
+            path += "/" + component
         }
         return nil
     }
