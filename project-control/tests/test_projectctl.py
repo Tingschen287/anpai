@@ -1062,6 +1062,8 @@ last_error: ""
         self.assertIn("frontier calls budget exceeded", json.loads(frontier_result.stdout)["error"])
 
     def test_verification_commands_share_one_remaining_time_budget(self) -> None:
+        from unittest import mock
+
         graph = self._load_graph()
         graph["nodes"][0]["budget"]["max_elapsed_minutes"] = 0.005
         graph["nodes"][0]["verification"]["commands"] = [
@@ -1073,24 +1075,43 @@ last_error: ""
         self._start_build()
         self._write("2.code/out.txt", "ok")
         self._record_build_loop("time-boxed verification")
-        started = time.monotonic()
-        result = self.run_cli(
-            "submit",
-            "build",
-            "--actor",
-            "worker-a",
-            "--summary",
-            "shared deadline should stop later checks",
-            expected=1,
-        )
-        elapsed = time.monotonic() - started
-        self.assertLess(elapsed, 0.8)
-        self.assertIn("verification failed", json.loads(result.stdout)["error"])
+        module = self._module("projectctl_shared_verification_budget")
+        now = [100.0]
+        timeouts = []
+
+        def fake_run(command, *, timeout, **kwargs):
+            timeouts.append(timeout)
+            now[0] += min(0.2, timeout)
+            if timeout < 0.2:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+        with (
+            mock.patch.object(module.time, "monotonic", side_effect=lambda: now[0]),
+            mock.patch.object(module.subprocess, "run", side_effect=fake_run),
+        ):
+            code, output = self._run_main(
+                module,
+                "submit",
+                "build",
+                "--actor",
+                "worker-a",
+                "--summary",
+                "shared deadline should stop later checks",
+            )
+        self.assertEqual(code, 1, output)
+        self.assertIn("verification failed", json.loads(output)["error"])
         event = self._latest_event("verification_failed", "build")
         manifest = json.loads(
             (self.root / event["metadata"]["manifest_path"]).read_text(encoding="utf-8")
         )
-        self.assertTrue(any(check["timed_out"] for check in manifest["checks"]))
+        self.assertEqual(len(timeouts), 2)
+        self.assertAlmostEqual(timeouts[0], 0.3)
+        self.assertAlmostEqual(timeouts[1], 0.1)
+        self.assertEqual(
+            [check["timed_out"] for check in manifest["checks"]],
+            [False, True],
+        )
 
     def test_mutation_reloads_graph_after_waiting_for_project_lock(self) -> None:
         self._init()
