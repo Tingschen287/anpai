@@ -89,8 +89,8 @@ extension AnpaiAPI {
     public struct StreamEvent: Codable, Sendable, Equatable {
         public enum Payload: Sendable, Equatable {
             case task(Task), output(Output), session(Session), run(Run), event(Event)
-            case decisionCreated(Decision), decisionAnswered(Decision), limit(Limit)
-            case panel(PanelUpdate), check(Check), turn(TurnEvent)
+            case decisionCreated(Decision), decisionAnswered(Decision), decisionExpired(Decision), limit(Limit)
+            case panel(PanelUpdate), check(Check), turn(TurnEvent), botCreated(Bot), botUpdated(Bot)
         }
         public let version: Int
         public let epoch: String
@@ -103,6 +103,12 @@ extension AnpaiAPI {
             epoch = try c.decode(String.self, forKey: .epoch)
             seq = try c.decode(Int.self, forKey: .seq)
             guard version == 1, !epoch.isEmpty, seq > 0 else { throw APIClientError.invalidResponse }
+            // The event type fixes one field of its payload (ws.schema.json StreamEvent).
+            func whole<T: Decodable>(_ type: T.Type, _ holds: (T) -> Bool) throws -> T {
+                let value = try c.decode(type, forKey: .data)
+                guard holds(value) else { throw APIClientError.invalidResponse }
+                return value
+            }
             switch try c.decode(String.self, forKey: .type) {
             case "task.updated": payload = .task(try c.decode(Task.self, forKey: .data))
             case "session.output": payload = .output(try c.decode(Output.self, forKey: .data))
@@ -110,11 +116,14 @@ extension AnpaiAPI {
             case "run.finished": payload = .run(try c.decode(Run.self, forKey: .data))
             case "event.received": payload = .event(try c.decode(Event.self, forKey: .data))
             case "decision.created": payload = .decisionCreated(try c.decode(Decision.self, forKey: .data))
-            case "decision.answered": payload = .decisionAnswered(try c.decode(Decision.self, forKey: .data))
+            case "decision.answered": payload = .decisionAnswered(try whole(Decision.self) { $0.state == "answered" })
+            case "decision.expired": payload = .decisionExpired(try whole(Decision.self) { $0.state == "expired" })
             case "limit.tripped": payload = .limit(try c.decode(Limit.self, forKey: .data))
             case "panel.updated": payload = .panel(try c.decode(PanelUpdate.self, forKey: .data))
             case "check.failed": payload = .check(try c.decode(Check.self, forKey: .data))
             case "session.turn_event": payload = .turn(try c.decode(TurnEvent.self, forKey: .data))
+            case "bot.created": payload = .botCreated(try whole(Bot.self) { $0.version == 1 })
+            case "bot.updated": payload = .botUpdated(try whole(Bot.self) { $0.version >= 2 })
             default: throw APIClientError.invalidResponse
             }
         }
@@ -132,10 +141,13 @@ extension AnpaiAPI {
             case .event(let v): try put("event.received", v)
             case .decisionCreated(let v): try put("decision.created", v)
             case .decisionAnswered(let v): try put("decision.answered", v)
+            case .decisionExpired(let v): try put("decision.expired", v)
             case .limit(let v): try put("limit.tripped", v)
             case .panel(let v): try put("panel.updated", v)
             case .check(let v): try put("check.failed", v)
             case .turn(let v): try put("session.turn_event", v)
+            case .botCreated(let v): try put("bot.created", v)
+            case .botUpdated(let v): try put("bot.updated", v)
             }
         }
     }

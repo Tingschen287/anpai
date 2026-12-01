@@ -208,9 +208,16 @@ final class ConversationModel {
         self.client = client; self.proof = proof; self.now = now; self.work = WorkModel(client: client)
         self.events = EventModel(client: client)
     }
+    private func rejected(_ status: Int) -> Bool { (400..<500).contains(status) || status == 501 }
     private func rejected(_ error: APIClientError) -> Bool {
-        if case .remote(let status, _) = error { return (400..<500).contains(status) || status == 501 }
+        if case .remote(let status, _) = error { return rejected(status) }
         return false
+    }
+    /// Why the service refused an answer: its own words when it gives a reason beyond the code
+    /// (a late answer is told 决定已过期), the fixed texts otherwise.
+    static func refusalMessage(code: String, reason: String?) -> String {
+        if let reason, !reason.isEmpty, reason != code { return "答复失败 · " + String(DisplayText.clean(reason).prefix(160)) }
+        return code == "HUMAN_PROOF_REQUIRED" ? "答复失败 · 证明过期或无效" : "答复失败 · 服务拒绝请求"
     }
     private func proofFailure(_ error: Error, action: String) -> String {
         guard let error = error as? HumanProofError else { return action + "失败 · 输入权或服务不可用" }
@@ -366,12 +373,13 @@ final class ConversationModel {
             case .task(let task): work.update(task)
             case .run(let run): work.update(run)
             case .event(let event): events.update(event)
-            case .decisionCreated(let decision), .decisionAnswered(let decision):
+            case .decisionCreated(let decision), .decisionAnswered(let decision), .decisionExpired(let decision):
                 let cursor = AnpaiAPI.Cursor(epoch: stream.epoch, seq: stream.seq)
                 if !Self.covers(decisionSnapshotCursor, cursor), !Self.covers(streamDecisionCursors[decision.id], cursor) {
                     streamDecisionCursors[decision.id] = cursor
                     upsert(decision); events.decisionChanged(decision)
                 }
+            case .botCreated(let bot), .botUpdated(let bot): botChanged(bot)
             default: break
             }
         }
@@ -540,6 +548,24 @@ final class ConversationModel {
     private func upsert(_ decision: AnpaiAPI.Decision) {
         if let i = decisions.firstIndex(where: { $0.id == decision.id }) { decisions[i] = decision } else { decisions.append(decision) }
     }
+    /// The service's answer receipt. It can land after the stream already carried the expiry:
+    /// the record then keeps state expired and takes only what the receipt adds.
+    private func applyAnswerReceipt(_ receipt: AnpaiAPI.Decision) {
+        var merged = receipt
+        if let current = decisions.first(where: { $0.id == receipt.id }), current.state == "expired", receipt.state != "expired" {
+            merged.state = "expired"
+        }
+        upsert(merged)
+    }
+    /// A bot event carries the whole definition. A version the rail already has, or an older
+    /// one, changes nothing; a bot added elsewhere joins the rail without taking the selection.
+    func botChanged(_ bot: AnpaiAPI.Bot) {
+        if let index = bots.firstIndex(where: { $0.id == bot.id }) {
+            guard bot.version > bots[index].version else { return }
+            bots[index] = bot
+        } else { bots.append(bot) }
+        work.bots = bots
+    }
     func selectBot(_ id: String?) {
         if selectedBotID != id {
             inboxGeneration += 1; inboxRecovery = nil; inboxFeedback = nil
@@ -669,9 +695,7 @@ final class ConversationModel {
         history[index].failedBody = nil
     }
     func savedBot(_ bot: AnpaiAPI.Bot) {
-        if let index = bots.firstIndex(where: { $0.id == bot.id }) { bots[index] = bot }
-        else { bots.append(bot) }
-        work.bots = bots
+        botChanged(bot)
         selectBot(bot.id)
     }
     private func expiry(_ view: AnpaiAPI.LeaseView) -> Date {
@@ -1183,7 +1207,9 @@ final class ConversationModel {
         }
     }
     func answer(_ decision: AnpaiAPI.Decision, option: String) async {
-        guard decision.state == "open", decision.options.contains(option), !busy, pendingAnswer == nil else { return }
+        // The caller's copy may predate an expiry the stream already applied.
+        guard let live = decisions.first(where: { $0.id == decision.id }), live.state == "open",
+              live.options.contains(option), !busy, pendingAnswer == nil else { return }
         busy = true; defer { busy = false }
         do {
             let token = try await proof.answer(decisionID: decision.id, answer: option)
@@ -1199,8 +1225,12 @@ final class ConversationModel {
     private func performAnswer() async {
         guard let pending = pendingAnswer else { return }
         do {
-            let decision = try await client.write(["v1", "decisions", pending.decisionID, "answer"], body: pending.body, key: pending.decisionID, as: AnpaiAPI.Decision.self)
-            upsert(decision); pendingAnswer = nil; message = nil
+            applyAnswerReceipt(try await client.answer(decisionID: pending.decisionID, body: pending.body, key: pending.decisionID))
+            pendingAnswer = nil; message = nil
+        } catch let refusal as APIRefusal {
+            guard rejected(refusal.status) else { message = "答复结果未知 · 可重试原请求"; return }
+            pendingAnswer = nil
+            message = Self.refusalMessage(code: refusal.code, reason: refusal.message)
         } catch let error as APIClientError {
             if rejected(error) {
                 pendingAnswer = nil

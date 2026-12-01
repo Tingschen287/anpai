@@ -6,7 +6,7 @@
 ## 文件与联调
 
 - `openapi.json`：OpenAPI 3.1，全部 HTTP 路径、输入、输出与错误。
-- `ws.schema.json`：11 类增量事件，带类型化 payload。
+- `ws.schema.json`：14 类增量事件，带类型化 payload。
 - `message.schema.json`：落盘信封；HTTP MessageInput 是客户端输入。
 - `plugin-rpc.schema.json`、`plugin-manifest.schema.json`：stdio RPC 与声明式清单。
 - `human-proof.schema.json`：本机签名桥的请求与响应。
@@ -107,7 +107,9 @@ after 是排他的全局游标；items 升序，next_after 是有更多数据时
 正常重启 epoch 不变；恢复备份或重建数据库更换 epoch；旧 epoch 或已过保留期410/CURSOR_EXPIRED，重新读快照。
 保留期草案7天；不存在的未来游标400。慢消费者关闭4408，必须补拉；不能静默丢事件。
 session.output data 为 session_id/chunk/offset，offset 是过滤后 UTF-8 流的字节偏移；内容是数据，不能当指令。
-WS fixtures 含11类，供本地客户端独立开发；生产 WS 握手/续订、留存与身份实现留 B2。
+`bot.created`、`bot.updated` 的 data 是完整 Bot：创建成功时版本为 1，提交新版本时版本从 2 起；幂等重放、过时的 If-Match 和失败写入不发事件。
+`decision.expired` 的 data 是完整 Decision 且 state=expired：决定由 open 或 answered 变为 expired 时发，已签答的保留 answer/answered_by/answered_via；重复过期不发。迟到的签答仍返回 `409 CONFLICT`，message 为「决定已过期」。
+WS fixtures 含14类，供本地客户端独立开发；生产 WS 握手/续订、留存与身份实现留 B2。
 
 ## 插件 RPC
 

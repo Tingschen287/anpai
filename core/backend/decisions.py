@@ -23,11 +23,11 @@ _INTERNAL = '@anpai-decisions'
 _FOREVER = '9999-12-31T23:59:59Z'
 
 
-def _error(code):
+def _error(code, message=None):
     if code == 'NOT_IMPLEMENTED':
         return APIError(501, code)
     code = code if code in STATUS else 'CONFLICT'  # same fallback as Backend.handle
-    return APIError(STATUS[code], code)
+    return APIError(STATUS[code], code, message)
 
 
 def _handler(function):
@@ -235,6 +235,8 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
 
     def answer():
         decision = ctx.store.get_decision(decision_id)
+        if decision['state'] == 'expired':  # the window signed in time; the service moved on
+            raise _error('CONFLICT', '决定已过期')
         if decision['state'] != 'open':
             raise _error('CONFLICT')
         if body['answer'] not in decision['options']:
@@ -280,7 +282,10 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
 @_handler
 def expire_decision(ctx, decision_id):
     def expire():
+        before = ctx.store.get_decision(decision_id)['state']
         result = ctx.store.expire_decision(decision_id)
+        if before in ('open', 'answered'):  # the record keeps the answer as audit
+            ctx.store.append_stream_event('decision.expired', result)
         from .gate import notify_decision_events
         notify_decision_events(ctx.store, decision_id)
         return 200, result
