@@ -1,9 +1,7 @@
 """Register native stdio drivers behind the normal service's connector interface."""
-from functools import partial
 import os
 from pathlib import Path
 import shutil
-import threading
 import uuid
 
 from core.backend import Connector, ConnectorError as Refused
@@ -14,7 +12,7 @@ from .claude import ConnectorError, LeaseGate, Session
 from .codex import CodexConnector, EFFORTS as CODEX_EFFORTS
 from .grok import GrokConnector, GrokLeaseGate
 from .policy import account_home
-from .service import CLIProbe, ClaudeCode, workspace_directory
+from .service import CLIProbe, ClaudeCode, start_pump, workspace_directory
 
 
 def _search_directories(directory):
@@ -64,7 +62,6 @@ class NativeCLI(Connector):
             effort = None
         session = Session(spec['id'], str(path), resource, native, fresh=fresh,
                           model=executor['model'], effort=effort)
-        session._persist_native = self._persist_native
         return session
 
     def start(self, spec, executor):
@@ -95,6 +92,7 @@ class NativeCLI(Connector):
         session.env = turn.environment()
         gate = self.driver.gate
         with gate.lock:
+            gate.closing = turn.backend.closing
             if not turn.writable():
                 return ClaudeCode._never_started(turn)
             if session.resource_id is None:
@@ -103,6 +101,15 @@ class NativeCLI(Connector):
             if reason:
                 return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
                                               'cli': self.cli, 'reason': reason})
+            def persist_native(session_id, native_id):
+                # Readers can outlive their pumps. Check shutdown under the
+                # same lock that protects the ledger before reading or writing it.
+                with gate.lock:
+                    if gate.closing.is_set():
+                        raise ConnectorError('LEASE_CHECK_FAILED')
+                    self._persist_native(session_id, native_id)
+
+            session._persist_native = persist_native
             self.driver.command = command
             try:
                 handle = self.driver.send(session, turn.id, text, lease_id=turn.handle[0],
@@ -112,8 +119,7 @@ class NativeCLI(Connector):
             except ValueError:
                 return turn.finish('failed', {'code': 'INVALID_REQUEST'})
         record_process(turn.backend, turn.id, handle.process)
-        threading.Thread(target=partial(ClaudeCode._pump, bind_native=True),
-                         args=(turn, handle), daemon=True).start()
+        start_pump(turn, handle, ClaudeCode._pump, bind_native=True)
 
     def interrupt(self, turn):
         session = self.sessions.get(turn.session['id'])

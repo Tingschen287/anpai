@@ -9,11 +9,8 @@ import sys
 from threading import Thread
 import time
 
-from .claude import ClaudeConnector, ConnectorError, _Process, _process_key
-
-
-class _ProcessTable(dict):
-    sessions = None
+from .claude import (ClaudeConnector, ConnectorError, _Process, _ProcessTable, _darwin_table,
+                     _process_key)
 
 
 class ProcessLifecycle:
@@ -21,6 +18,7 @@ class ProcessLifecycle:
     _process_info = staticmethod(ClaudeConnector._process_info)
     _discard_inherited_pipes = staticmethod(ClaudeConnector._discard_inherited_pipes)
     _poll = ClaudeConnector._poll
+    _zombie_after_snapshot = ClaudeConnector._zombie_after_snapshot
 
     def _verify_root(self, turn):
         proc, anchor = turn.process, turn.root_identity
@@ -43,6 +41,8 @@ class ProcessLifecycle:
 
     @staticmethod
     def _process_table():
+        if sys.platform == 'darwin':
+            return _darwin_table()
         fields = 'pid=,ppid=,pgid=,uid=,stat='
         table = _ProcessTable()
         if sys.platform.startswith('linux'):
@@ -152,7 +152,8 @@ class ProcessLifecycle:
                 try:
                     info = self._process_info(pid)
                 except (OSError, ValueError, IndexError) as error:
-                    if isinstance(error, ProcessLookupError) and self._pid_absent(pid):
+                    if isinstance(error, ProcessLookupError) and (
+                            self._zombie_after_snapshot(pid) or self._pid_absent(pid)):
                         continue
                     turn.observation_error = self._identity_error(error)
                     continue
@@ -192,7 +193,7 @@ class ProcessLifecycle:
         if (table is None or root is None or snapshot is None or
                 (root.pid, root.group, root.session) != (turn.process.pid,) * 3):
             return set(), 'background_snapshot_unavailable'
-        alive, issue = set(), turn.observation_error
+        alive, exited, issue = set(), set(), turn.observation_error
         sessions = {root.session, *(info.session for info in snapshot.values())}
         table, members = self._session_snapshot(sessions, table, root)
         for identity, previous in snapshot.items():
@@ -203,7 +204,9 @@ class ProcessLifecycle:
             try:
                 current = self._process_info(pid)
             except (OSError, ValueError, IndexError) as error:
-                if isinstance(error, ProcessLookupError) and self._pid_absent(pid):
+                if isinstance(error, ProcessLookupError) and (
+                        (entry is not None and self._zombie_after_snapshot(pid)) or self._pid_absent(pid)):
+                    exited.add(pid)
                     continue
                 issue = issue or self._identity_error(error)
                 continue
@@ -216,7 +219,7 @@ class ProcessLifecycle:
         owned = {pid for pid, _, _ in alive}
         members |= {pid for pid, (parent, group, _, state) in table.items()
                     if (group == root.group or parent in owned) and not state.startswith('Z')}
-        if members - owned:
+        if members - owned - exited:
             issue = issue or 'background_live_process'
         return alive, issue
 

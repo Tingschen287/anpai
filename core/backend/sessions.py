@@ -482,8 +482,12 @@ def dispatch(backend, turn, method, *args):
         if method == 'send':
             # Recheck after any delay, under the same lock as lease mutation and connector spawn.
             with turn.lock, backend.store._lock:
-                if turn.writable() or (getattr(turn, 'inbox_item_id', None)
-                                       and backend.inbox.renew_released_window_lease(turn)):
+                # After close() began nothing would observe the CLI: the turn ends like one
+                # whose connector never started.
+                starting = not backend.closing.is_set() and (
+                    turn.writable() or (getattr(turn, 'inbox_item_id', None)
+                                        and backend.inbox.renew_released_window_lease(turn)))
+                if starting:
                     cli = turn.session['cli']
                     driver = connector(backend, cli)
                     if backend.supervisor_gate.applies(turn.session):

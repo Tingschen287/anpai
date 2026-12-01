@@ -238,11 +238,20 @@ class InterruptChecks:
         })
 
     def test_identity_read_error_after_signal_drains_unknown(self):
-        turn = self.send(mode='real_delayed', tag='read-after')
+        turn = self.send(mode='real_command', tag='read-after')
         self.ready(turn)
         child = self.child_identity('read-after')
-        self.cli.interrupt(self.session, **self.lease())
-        with patch.object(self.cli, '_process_info', side_effect=OSError(errno.EIO, 'synthetic')):
+        process_info = self.cli._process_info
+
+        def read(pid):
+            # The connector publishes cancel_at under the gate after sending
+            # SIGINT. Inject the failure only after that signal was delivered.
+            if turn.cancel_at is not None:
+                raise OSError(errno.EIO, 'synthetic')
+            return process_info(pid)
+
+        with patch.object(self.cli, '_process_info', side_effect=read):
+            self.cli.interrupt(self.session, **self.lease())
             self.output(turn)
         self.assertEqual((turn.state, self.session.state), ('unknown', 'unknown'))
         self.assertTrue(turn.drained.is_set())
@@ -312,7 +321,7 @@ class InterruptChecks:
         self.assertEqual(denied.exception.code, 'TURN_STOP_UNCONFIRMED')
 
     def test_cleanup_exception_drains_unknown_and_blocks_next_write(self):
-        turn = self.send(mode='real_delayed', tag='exception')
+        turn = self.send(mode='real_command', tag='exception')
         self.ready(turn)
         self.child_identity('exception')
         with patch.object(self.cli, '_cleanup_descendants', side_effect=RuntimeError('synthetic')):

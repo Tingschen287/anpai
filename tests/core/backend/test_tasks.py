@@ -6,7 +6,6 @@ import threading
 import unittest
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.api import APIError
@@ -19,33 +18,7 @@ from core.testing.safe_temp import test_directory
 
 
 def close_dispatch_fixture(case, backend):
-    """Stop test work before the fixture closes its ledger."""
-    from core.backend import dispatching
-    from core.connectors import service
-
-    def track(module):
-        workers = []
-
-        def create_worker(**kwargs):
-            worker = threading.Thread(**kwargs)
-            workers.append(worker)
-            return worker
-
-        case.enterContext(patch.object(module, 'threading',
-                                       SimpleNamespace(Thread=create_worker, Lock=threading.Lock)))
-        return workers
-
-    pumps = track(service)
-    watchers = track(dispatching)
-
-    def close():
-        backend.close()
-        # Shutdown stops producers. Pumps may still have a terminal write.
-        for worker in (*pumps, *watchers):
-            worker.join(timeout=15)
-            case.assertFalse(worker.is_alive(), f'{worker.name} still running at ledger teardown')
-
-    case.addCleanup(close)
+    case.addCleanup(backend.close)
 
 
 class FakeConnector(Connector):

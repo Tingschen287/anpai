@@ -328,7 +328,8 @@ class ConnectorWiringTests(unittest.TestCase):
             adapter = production_connectors(self.store, self.root, ['claude'])['acp']
         spec = {'id': 'fixture-session', 'origin': 'human', 'workdir': workdir.name}
         adapter.driver.gate.status = Mock(return_value={'resource_id': 'fixture-resource', 'can_write': True})
-        turn = Mock(id='fixture-turn', session=spec, handle=('fixture-lease', 1), principal='local')
+        turn = Mock(id='fixture-turn', session=spec, handle=('fixture-lease', 1), principal='local',
+                    backend=self.backend)
         turn.environment.return_value = {}
         finished = threading.Event()
         turn.finish.side_effect = lambda *_: finished.set()

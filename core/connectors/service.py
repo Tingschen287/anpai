@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 import uuid
+from functools import partial
 from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
@@ -21,6 +22,18 @@ from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
 from .policy import account_home, verified_external_directory
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+
+_CLOSING = object()  # queued by Backend.close() to wake a pump that waits on its CLI
+
+
+def start_pump(turn, handle, pump, *, bind_native=False):
+    """Read the CLI's events into the ledger from a thread of its own, until the turn drains.
+
+    Backend.close() queues _CLOSING and waits for the pump, so the ledger never closes
+    under a report. A pump close() refuses leaves its CLI to the next start's recovery.
+    """
+    turn.backend.spawn(partial(pump, bind_native=True) if bind_native else pump, (turn, handle),
+                       name='anpai-pump-' + turn.id[:8], wake=partial(handle.events.put, _CLOSING))
 
 
 def missing_executable(command, executable):
@@ -197,11 +210,17 @@ class ClaudeCode(Connector):
                                               'reason': '隔离目录已改变或不为空，外部会话不启动'})
             if not turn.writable():
                 return self._never_started(turn)
+            gate.closing = turn.backend.closing
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
             options = {}
             if getattr(turn, 'inbox_item_id', None):
-                options['refresh_input_lease'] = lambda: turn.backend.inbox.renew_released_window_lease(turn)
+                def refresh_input_lease():
+                    with gate.lock:
+                        if not gate.closing.is_set():
+                            return turn.backend.inbox.renew_released_window_lease(turn)
+
+                options['refresh_input_lease'] = refresh_input_lease
             try:
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal, **options)
@@ -214,7 +233,7 @@ class ClaudeCode(Connector):
                     payload['reason'] = reason
                 return turn.finish('failed', payload)
         record_process(turn.backend, turn.id, handle.process)
-        threading.Thread(target=self._pump, args=(turn, handle), daemon=True).start()
+        start_pump(turn, handle, self._pump)
 
     def interrupt(self, turn):
         session = self.sessions.get(turn.session['id'])
@@ -242,8 +261,20 @@ class ClaudeCode(Connector):
     @staticmethod
     def _pump(turn, handle, *, bind_native=False):
         final = {}
+
+        def abandoned():
+            """Backend.close() is waiting for this thread: a CLI that may still run is left
+            to the next start's recovery, which settles the turn from the ledger."""
+            return turn.backend.closing.is_set() and not handle.drained.is_set()
+
         try:
+            if abandoned():
+                return
             for event in handle.read():
+                if abandoned():
+                    return
+                if event is _CLOSING:
+                    continue  # the CLI drained after close() queued it: its outcome is still written
                 data = event['data']
                 if (getattr(turn, 'inbox_item_id', None) or getattr(turn, 'direct_delivery', False)) and (
                         event['type'] == 'session.output' or data.get('kind') in ('tool_call', 'tool_result', 'usage', 'done')):
@@ -255,6 +286,8 @@ class ClaudeCode(Connector):
                     final = data['payload']  # Turn.finish/stopped publish the outcome once
                 else:
                     turn.event(data['kind'], data['payload'])
+            if abandoned():
+                return
             state = handle.wait()
             if bind_native and handle.session.native_id and not handle.session.fresh:
                 store = turn.backend.store
