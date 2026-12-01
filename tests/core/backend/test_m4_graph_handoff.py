@@ -16,10 +16,12 @@ from core.testing import TestMode, load
 from core.testing.m4_graph_handoff import GraphHandoff
 from core.testing.m4_graph_ready import CONTROLLER, control, write, write_project
 
+from core.testing.safe_temp import test_directory
+
 
 class GraphHandoffTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='m4-handoff-', dir='/private/tmp')
+        temp = tempfile.TemporaryDirectory(prefix='m4-handoff-', dir=test_directory('/private/tmp'))
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         (self.root / 'workspace').mkdir()
@@ -136,7 +138,7 @@ class GraphHandoffTests(unittest.TestCase):
 
 class ControllerAttemptTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='m4-attempt-', dir='/private/tmp')
+        temp = tempfile.TemporaryDirectory(prefix='m4-attempt-', dir=test_directory('/private/tmp'))
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name) / 'synthetic-project'
         write_project(self.root, 'synthetic-project')

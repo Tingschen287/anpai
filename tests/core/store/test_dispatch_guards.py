@@ -8,10 +8,12 @@ from unittest.mock import patch
 
 from core.store import Store, StoreError
 
+from core.testing.safe_temp import test_directory
+
 
 class DispatchGuardStoreTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
+        tmp = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.workspace = root / 'workspace'

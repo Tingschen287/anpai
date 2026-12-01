@@ -17,10 +17,12 @@ from core.identity.bridge import HumanProofBridge, load_key, runtime_directory
 from core.identity.mac_peer import MacSignedPeer
 from core.store import Store
 
+from core.testing.safe_temp import test_directory
+
 
 class BridgeTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
+        self.tmp = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))
         self.run = Path(self.tmp.name) / 'run'
         self.store = Store(Path(self.tmp.name) / 'db')
         self.store.register_principal('owner', 'human', 'mac_signed')

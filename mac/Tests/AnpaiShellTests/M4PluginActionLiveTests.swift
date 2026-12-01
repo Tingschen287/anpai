@@ -171,7 +171,8 @@ private final class ActionLiveFixture {
             ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent()
         // A short root also keeps macOS Unix-domain socket paths under their limit.
-        root = URL(fileURLWithPath: "/private/tmp").appendingPathComponent("pa-" + UUID().uuidString.prefix(8))
+        root = try TestScratch.directory(fallback: URL(fileURLWithPath: "/private/tmp"))
+            .appendingPathComponent("pa-" + UUID().uuidString.prefix(8))
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
         let guards = root.appendingPathComponent("guard")
@@ -191,6 +192,7 @@ private final class ActionLiveFixture {
         process.environment = ["HOME": root.path, "TMPDIR": root.path, "LC_ALL": "C",
                                "PATH": guards.path + ":/usr/bin:/bin:/usr/sbin:/sbin",
                                "PYTHONDONTWRITEBYTECODE": "1"]
+        if let selected = env["ANPAI_TEST_TMP_ROOT"] { process.environment?["ANPAI_TEST_TMP_ROOT"] = selected }
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
         try process.run()
         do {

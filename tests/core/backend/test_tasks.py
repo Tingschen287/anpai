@@ -6,12 +6,46 @@ import threading
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from core.api import APIError
 from core.backend import Backend, Connector, ledger
 from core.backend.registry import validate
 from core.store import StoreError
 from core.testing.m4_graph_ready import control, write, write_project
+
+from core.testing.safe_temp import test_directory
+
+
+def close_dispatch_fixture(case, backend):
+    """Stop test work before the fixture closes its ledger."""
+    from core.backend import dispatching
+    from core.connectors import service
+
+    def track(module):
+        workers = []
+
+        def create_worker(**kwargs):
+            worker = threading.Thread(**kwargs)
+            workers.append(worker)
+            return worker
+
+        case.enterContext(patch.object(module, 'threading',
+                                       SimpleNamespace(Thread=create_worker, Lock=threading.Lock)))
+        return workers
+
+    pumps = track(service)
+    watchers = track(dispatching)
+
+    def close():
+        backend.close()
+        # Shutdown stops producers. Pumps may still have a terminal write.
+        for worker in (*pumps, *watchers):
+            worker.join(timeout=15)
+            case.assertFalse(worker.is_alive(), f'{worker.name} still running at ledger teardown')
+
+    case.addCleanup(close)
 
 
 class FakeConnector(Connector):
@@ -40,6 +74,7 @@ class TaskFixture(unittest.TestCase):
         self.store = ledger(self.directory)
         self.addCleanup(self.store.close)
         self.backend = Backend(self.store, self.directory, {'fake': FakeConnector()})
+        close_dispatch_fixture(self, self.backend)
 
     def call(self, operation, body=None, *, key=None, headers=None, query=None, **params):
         headers = {'Idempotency-Key': key or uuid.uuid4().hex, **(headers or {})}
@@ -179,7 +214,7 @@ class TaskTests(TaskFixture):
         self.assertEqual(self.call('get_tasks_id', id=task['id'])[1], task)
 
     def test_graph_owned_task_first_dispatch_preserves_graph_state(self):
-        project_temp = tempfile.TemporaryDirectory(prefix='m4-task-graph-', dir='/private/tmp')
+        project_temp = tempfile.TemporaryDirectory(prefix='m4-task-graph-', dir=test_directory('/private/tmp'))
         self.addCleanup(project_temp.cleanup)
         workspace = Path(project_temp.name) / 'workspace'
         (workspace / 'test').mkdir(parents=True)

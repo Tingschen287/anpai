@@ -163,8 +163,9 @@ private final class GraphFixture {
         let repo = env["ANPAI_M4_PRODUCT_ROOT"].map { URL(fileURLWithPath: $0) }
             ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent()
-        let parent = env["ANPAI_M4_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0) }
-            ?? URL(fileURLWithPath: "/private/tmp")
+        let parent = try TestScratch.directory(
+            fallback: URL(fileURLWithPath: "/private/tmp"),
+            preferred: env["ANPAI_M4_FIXTURE_ROOT"].map { URL(fileURLWithPath: $0) })
         root = parent.appendingPathComponent("g-" + UUID().uuidString.prefix(12))
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -186,6 +187,7 @@ private final class GraphFixture {
         process.currentDirectoryURL = repo
         process.environment = ["HOME": root.path, "TMPDIR": root.path, "LC_ALL": "C",
                                "PATH": guards.path + ":/usr/bin:/bin:/usr/sbin:/sbin", "PYTHONDONTWRITEBYTECODE": "1"]
+        if let selected = env["ANPAI_TEST_TMP_ROOT"] { process.environment?["ANPAI_TEST_TMP_ROOT"] = selected }
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
         try process.run()
         do {

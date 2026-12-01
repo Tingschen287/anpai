@@ -41,15 +41,6 @@ class RuntimeTests(unittest.TestCase):
         bot['listen'] = {'version': 1, 'rules': [{'match': {'source': 'dingtalk'}, 'route': 'list'}]}
         self.store.create_bot('bot1', 'Bot', bot)
 
-    def wait_for(self, check):
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            value = check()
-            if value:
-                return value
-            time.sleep(.02)
-        self.fail('timed out waiting for plugin event')
-
     def bundled_source(self):
         bundle = self.root / 'bundle'
         source = bundle / 'plugins' / 'dingtalk'
@@ -186,26 +177,70 @@ class RuntimeTests(unittest.TestCase):
         access = self.store.get_plugin_access('dingtalk')
         self.assertFalse(access['enabled'])
         self.assertEqual(self.backend.m3.host.status('dingtalk')['state'], 'stopped')
-        self.store.update_plugin_access('dingtalk', expected_revision=access['revision'],
-                                        enabled=True, grants=['events.emit'])
-        self.backend.m3.sync_plugin('dingtalk')
-        self.assertEqual(self.backend.m3.host.status('dingtalk')['state'], 'running')
-        pid = self.backend.m3.host.status('dingtalk')['pid']
-        directory = self.root / 'plugins' / 'dingtalk'
-        record = {'message_id': 'm1', 'sender_id': 'u1', 'text': 'password=synthetic'}
-        with (directory / 'synthetic.ndjson').open('a', encoding='utf-8') as stream:
-            stream.write(json.dumps(record) + '\n')
+        host = self.backend.m3.host
+        connection = host.connections['dingtalk']
+        # The macOS system python3 launcher uses Python.app, which the headless
+        # acceptance sandbox blocks. Keep the shipped script and arguments, but
+        # use the same Python 3.12 interpreter as the test process.
+        self.assertEqual(connection.manifest['run'][0], 'python3')
+        connection.manifest['run'][0] = sys.executable
+        sending_ack, allow_ack, ack_sent, routed = (threading.Event() for _ in range(4))
+        send = host._send
+        process = self.backend.m3.process
 
-        event = self.wait_for(lambda: next((item for item in self.store.list_events()['items']
-                                            if item['route'] == 'list'), None))
-        self.wait_for(lambda: (directory / 'data' / 'cursor.json').exists())
-        self.assertEqual((event['source'], event['trust'], event['triage']['summary']),
-                         ('dingtalk', 'external', 'safe summary'))
-        ref = content_ref(self.backend, event['raw_ref']['sha256'], 'local')
-        self.assertNotIn('synthetic', load_text(self.backend, ref))
-        self.backend.close()
-        with self.assertRaises(ProcessLookupError):
-            os.kill(pid, 0)
+        async def observe_send(connection, packet):
+            if connection.manifest['id'] == 'dingtalk' and packet.get('result') == {'accepted': True}:
+                # The host only acknowledges after intake.receive has committed.
+                sending_ack.set()
+                await asyncio.to_thread(allow_ack.wait)
+                await send(connection, packet)
+                ack_sent.set()
+            else:
+                await send(connection, packet)
+
+        async def observe_process(event_id):
+            try:
+                return await process(event_id)
+            finally:
+                routed.set()
+
+        with mock.patch.object(host, '_send', side_effect=observe_send), \
+                mock.patch.object(self.backend.m3, 'process', side_effect=observe_process):
+            try:
+                self.store.update_plugin_access('dingtalk', expected_revision=access['revision'],
+                                                enabled=True, grants=['events.emit'])
+                self.backend.m3.sync_plugin('dingtalk')
+                self.assertEqual(host.status('dingtalk')['state'], 'running')
+                pid = host.status('dingtalk')['pid']
+                directory = self.root / 'plugins' / 'dingtalk'
+                cursor = directory / 'data' / 'cursor.json'
+                record = {'message_id': 'm1', 'sender_id': 'u1', 'text': 'password=synthetic'}
+                line = json.dumps(record) + '\n'
+                with (directory / 'synthetic.ndjson').open('a', encoding='utf-8') as stream:
+                    stream.write(line)
+
+                self.assertTrue(sending_ack.wait(10) or sending_ack.is_set(), 'event was not committed')
+                events = self.store.list_events()['items']
+                self.assertEqual(len(events), 1)
+                self.assertEqual(events[0]['source'], 'dingtalk')
+                self.assertFalse(cursor.exists(), 'cursor advanced before the committed event was acknowledged')
+                allow_ack.set()
+                self.assertTrue(ack_sent.wait(10) or ack_sent.is_set(), 'event acknowledgement was not sent')
+                self.assertTrue(routed.wait(10) or routed.is_set(), 'event was not routed')
+                event = self.store.get_event(events[0]['id'])
+                self.assertEqual((event['route'], event['source'], event['trust'], event['triage']['summary']),
+                                 ('list', 'dingtalk', 'external', 'safe summary'))
+                ref = content_ref(self.backend, event['raw_ref']['sha256'], 'local')
+                self.assertNotIn('synthetic', load_text(self.backend, ref))
+
+                # Shutdown follows the acknowledgement in the same pipe. A clean
+                # reply therefore means the plugin has handled it and saved its cursor.
+                self.backend.close()
+                self.assertEqual(json.loads(cursor.read_text()), {'version': 1, 'offset': len(line.encode())})
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
+            finally:
+                allow_ack.set()
 
 
 class CloseTests(unittest.TestCase):

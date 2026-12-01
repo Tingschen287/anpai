@@ -14,6 +14,8 @@ import uuid
 
 from core.testing.control import call
 
+from core.testing.safe_temp import test_directory
+
 ROOT = Path(__file__).resolve().parents[3]
 API = json.loads((ROOT / 'contracts/openapi.json').read_text())
 EXTERNAL = json.loads((ROOT / 'contracts/security.fixtures.json').read_text())['external_text']
@@ -33,7 +35,7 @@ SETTLED = ('succeeded', 'failed', 'unknown', 'interrupted')
 
 
 def scratch():
-    return tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)  # short socket paths
+    return tempfile.TemporaryDirectory(dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))  # short socket paths
 
 
 def strict(value, schema):
@@ -55,6 +57,8 @@ class Service:
         (self.root / 'ws/m1').mkdir(parents=True, exist_ok=True)
         env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_') and k != 'CI'}
         env |= {'PYTHONDONTWRITEBYTECODE': '1', 'HOME': str(self.root)}
+        if 'ANPAI_TEST_TMP_ROOT' in os.environ:
+            env['ANPAI_TEST_TMP_ROOT'] = str(test_directory(None))
         if flag is not None:
             env['ANPAI_TEST_MODE'] = flag
         entry = ['-m', 'core.api']

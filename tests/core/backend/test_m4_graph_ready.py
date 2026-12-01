@@ -14,10 +14,12 @@ from core.backend import Backend, ledger
 from core.testing.m4_graph_ready import CONTROLLER, GraphReady, PARENT, TARGET, control, write, write_project
 from plugins.graph import plugin
 
+from core.testing.safe_temp import test_directory
+
 
 class ControllerBoundaryTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_configured_graph_does_not_read_ancestor(self):
-        with tempfile.TemporaryDirectory(dir='/tmp') as path:
+        with tempfile.TemporaryDirectory(dir=test_directory('/tmp')) as path:
             parent = Path(path)
             write(parent, 'work-graph.yaml', '{}')
             child = parent / 'nested'
@@ -30,7 +32,7 @@ class ControllerBoundaryTests(unittest.IsolatedAsyncioTestCase):
 
 class GraphReadyTests(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(dir='/tmp')
+        tmp = tempfile.TemporaryDirectory(dir=test_directory('/tmp'))
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
         self.workspace = self.root / 'workspace'

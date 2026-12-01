@@ -2,8 +2,11 @@
 import io
 import http.client
 import json
+import os
+import select
+import sys
 import tempfile
-import time
+import threading
 import unittest
 from hashlib import sha256
 from pathlib import Path
@@ -14,6 +17,8 @@ from core.api import APIError, LocalService
 from core.backend import Backend, ledger
 from core.testing.m4_graph_ready import control, write, write_project
 from plugins.graph import plugin
+
+from core.testing.safe_temp import test_directory
 
 
 OTHER_PANEL = {'id': 'status', 'title': 'Other', 'slot': 'right', 'kind': 'list',
@@ -31,6 +36,39 @@ for line in sys.stdin:
         send({'jsonrpc': '2.0', 'id': packet['id'], 'result': {'accepted': True}})
         break
 ''' % repr(OTHER_PANEL)
+
+# Run the shipped Graph module with a controlled poll clock. Each completed
+# scan signals the test; the next scan starts only after the test sends a tick.
+GRAPH_CLOCK = '''\
+import asyncio, os, runpy, sys
+ticks = os.open(sys.argv[1], os.O_RDONLY | os.O_NONBLOCK)
+completed = os.open(sys.argv[2], os.O_WRONLY | os.O_NONBLOCK)
+module = runpy.run_path('plugin.py', run_name='graph_test_clock')
+
+class Clock:
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    async def sleep(self, seconds):
+        os.write(completed, b'x')
+        loop = asyncio.get_running_loop()
+        ready = loop.create_future()
+        def receive():
+            try:
+                os.read(ticks, 1)
+            except BlockingIOError:
+                return
+            if not ready.done():
+                ready.set_result(None)
+        loop.add_reader(ticks, receive)
+        try:
+            await ready
+        finally:
+            loop.remove_reader(ticks)
+
+module['Graph'].poll.__globals__['asyncio'] = Clock()
+asyncio.run(module['main'](*sys.argv[3:]))
+'''
 
 
 class PanelBoundTests(unittest.IsolatedAsyncioTestCase):
@@ -57,14 +95,14 @@ class PanelBoundTests(unittest.IsolatedAsyncioTestCase):
 
 class GraphPanelHostTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(dir='/private/tmp')
+        temporary = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp'))
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name).resolve()
         self.workspace = self.root / 'workspace'
         self.workspace.mkdir()
         other = self.root / 'data/plugins/other'
         descriptor = {key: OTHER_PANEL[key] for key in ('id', 'title', 'slot', 'kind')}
-        manifest = {'id': 'other', 'name': 'Other', 'version': '1.0', 'run': ['python3', '-B', 'plugin.py'],
+        manifest = {'id': 'other', 'name': 'Other', 'version': '1.0', 'run': [sys.executable, '-B', 'plugin.py'],
                     'activation': ['startup'], 'events': [], 'panels': [descriptor], 'actions': [],
                     'permissions': ['panels.update'], 'subscriptions': []}
         write(other, 'manifest.json', json.dumps(manifest))
@@ -117,17 +155,57 @@ class GraphPanelHostTests(unittest.TestCase):
                         panels[(item['id'], descriptor['id'])] = panel
         return panels
 
-    def wait_for(self, predicate):
-        end = time.monotonic() + 30
-        while time.monotonic() < end:
-            if predicate():
-                return
-            time.sleep(.05)
-        self.fail('Graph panel did not update')
-
     def test_real_plugin_panel_and_grant_revocation(self):
+        other_ready = threading.Event()
+        host = self.backend.m3.host
+        panel_handler = host.handlers['panel.update']
+
+        async def observe_panel(plugin_id, params, authorization):
+            result = await panel_handler(plugin_id, params, authorization)
+            if plugin_id == 'other' and params == OTHER_PANEL:
+                other_ready.set()
+            return result
+
+        handler_patch = patch.dict(host.handlers, {'panel.update': observe_panel})
+        handler_patch.start()
+        self.addCleanup(handler_patch.stop)
+
+        ticks, completed = self.root / 'graph-ticks', self.root / 'graph-scans'
+        os.mkfifo(ticks)
+        os.mkfifo(completed)
+        tick_fd = os.open(ticks, os.O_RDWR | os.O_NONBLOCK)
+        completed_fd = os.open(completed, os.O_RDWR | os.O_NONBLOCK)
+
+        def close_clock():
+            try:
+                self.backend.close()
+            finally:
+                os.close(tick_fd)
+                os.close(completed_fd)
+        self.addCleanup(close_clock)
+
+        driver = self.root / 'graph-test-clock.py'
+        driver.write_text(GRAPH_CLOCK)
+        connection = host.connections['graph']
+        controller, workspace = connection.manifest['run'][-2:]
+        connection.manifest['run'] = [sys.executable, '-I', '-B', str(driver),
+                                      str(ticks), str(completed), controller, workspace]
+
+        def scan_complete():
+            ready, _, _ = select.select([completed_fd], [], [], 30)
+            if not ready:
+                # A descheduled test thread may resume after the scan completed.
+                ready, _, _ = select.select([completed_fd], [], [], 0)
+            self.assertTrue(ready, f"Graph scan did not finish: {host.status('graph')}")
+            self.assertEqual(os.read(completed_fd, 1), b'x')
+
+        def next_scan():
+            os.write(tick_fd, b'x')
+            scan_complete()
+
         self.settings(True, ['panels.update'], 'other-enable', plugin_id='other')
-        self.wait_for(lambda: self.store.stream_panel('other', 'status') == OTHER_PANEL)
+        self.assertTrue(other_ready.wait(30) or other_ready.is_set(), 'other panel did not update')
+        self.assertEqual(self.store.stream_panel('other', 'status'), OTHER_PANEL)
         for project in ('graph-alpha', 'graph-beta', 'graph-third'):
             path = self.workspace / project
             write_project(path, project)
@@ -140,7 +218,7 @@ class GraphPanelHostTests(unittest.TestCase):
                                                     'wrong-id': 'graph-third'}))
         self.settings(True, ['events.emit', 'panels.update'], 'panel-enable')
         expected = [{'id': 'graph-alpha', 'label': 'Alpha'}, {'id': 'graph-beta', 'label': 'graph-beta'}]
-        self.wait_for(lambda: (self.store.stream_panel('graph', 'directory') or {}).get('data', {}).get('items') == expected)
+        scan_complete()
         status, panel = self.panel()
         self.assertEqual((status, panel['data']['items']), (200, expected))
         self.assertEqual(self.http_panel(), (200, panel))
@@ -156,17 +234,12 @@ class GraphPanelHostTests(unittest.TestCase):
         self.assertEqual(self.http_panel()[0], 403)
         self.assertEqual(self.read_sidebar(), {('other', 'status'): OTHER_PANEL})
         write(config.parent, config.name, json.dumps({'graph-beta': 'graph-beta'}))
-        marker = time.monotonic_ns()
-        def scanned():
-            try:
-                return json.loads((self.panel_dir / 'scan-status.json').read_bytes())['started_ns'] >= marker
-            except FileNotFoundError:
-                return False
-        self.wait_for(scanned)
+        next_scan()
         self.assertEqual(self.store.stream_panel('graph', 'directory'), panel)
 
         self.settings(True, ['events.emit', 'panels.update'], 'panel-regrant')
-        self.wait_for(lambda: (self.store.stream_panel('graph', 'directory') or {}).get('data', {}).get('items') == expected[1:])
+        next_scan()
+        self.assertEqual(self.store.stream_panel('graph', 'directory')['data']['items'], expected[1:])
         self.settings(False, ['events.emit', 'panels.update'], 'panel-disable')
         with self.assertRaises(APIError) as error:
             self.panel()

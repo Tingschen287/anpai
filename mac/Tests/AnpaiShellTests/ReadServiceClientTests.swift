@@ -148,7 +148,8 @@ private final class ScriptedSocket: @unchecked Sendable {
     init(script: [(request: [String: Any], response: String)]) throws {
         // A short path: sockaddr_un.sun_path caps at 104 bytes and the suite
         // temp directory can sit close to that.
-        path = "/tmp/anpai-test-\(UUID().uuidString.prefix(8)).sock"
+        path = try TestScratch.directory(fallback: URL(fileURLWithPath: "/tmp"))
+            .appendingPathComponent("anpai-test-\(UUID().uuidString.prefix(8)).sock").path
         expected = script.map(\.request)
         responses = script.map(\.response)
         acceptfd = socket(AF_UNIX, SOCK_STREAM, 0)

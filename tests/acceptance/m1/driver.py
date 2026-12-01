@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+from runpy import run_path
 import shlex
 import shutil
 import signal
@@ -116,6 +117,9 @@ class Driver:
                 shlex.join([sys.executable, '-B', str(HERE / 'claude_guard.py'), str(self.root / 'config.json')])]
         # Ambient ANPAI_* signer/workspace/config values must not cross into this fixture.
         env = {k: v for k, v in os.environ.items() if not k.startswith('ANPAI_')}
+        if 'ANPAI_TEST_TMP_ROOT' in os.environ:
+            checked = run_path(str(ROOT / 'core/testing/safe_temp.py'))['alternate_root']()
+            env['ANPAI_TEST_TMP_ROOT'] = str(checked)
         env['PYTHONDONTWRITEBYTECODE'] = '1'
         env['ANPAI_TEST_MODE'] = '1'
         with (self.root / 'service.log').open('ab') as log:

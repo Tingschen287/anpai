@@ -30,6 +30,8 @@ from core.connectors.service import ClaudeCode
 from core.identity import ProofAuthority
 from core.identity.bridge import HumanProofBridge, load_key
 
+from core.testing.safe_temp import test_directory
+
 ROOT = Path(__file__).resolve().parents[3]
 BOT = {'name': 'lead', 'avatar': 'L', 'type': 'lead', 'mode': 'resident', 'studio': 'studio', 'brief': 'b.md',
        'executors': [{'cli': 'claude-code', 'model': 'claude-haiku-4-5', 'effort': 'low'}],
@@ -41,7 +43,7 @@ class IntegrationTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ))
         os.environ.pop('CI', None)
-        tmp = tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None)
+        tmp = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         (self.root / 'ws/studio').mkdir(parents=True)

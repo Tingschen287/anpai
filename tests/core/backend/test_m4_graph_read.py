@@ -17,11 +17,13 @@ from core.backend import Backend, ledger
 from core.backend import graph_read
 from core.testing.m4_graph_ready import control, write, write_project
 
+from core.testing.safe_temp import test_directory
+
 
 class GraphReadServiceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temp = tempfile.TemporaryDirectory(dir='/private/tmp')
+        cls.temp = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp'))
         cls.root = Path(cls.temp.name).resolve()
         cls.workspace = cls.root / 'workspace'
         cls.workspace.mkdir()

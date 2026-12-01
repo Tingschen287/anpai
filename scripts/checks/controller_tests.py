@@ -6,10 +6,12 @@ import os
 import sys
 import unittest
 from pathlib import Path
+from runpy import run_path
 from typing import TextIO
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "project-control" / "tests"
+alternate_root = run_path(str(ROOT / "core/testing/safe_temp.py"))["alternate_root"]
 
 
 def fixture_error(value: str | None) -> str | None:
@@ -18,14 +20,17 @@ def fixture_error(value: str | None) -> str | None:
         return "PROJECTCTL_REAL_PROJECT must name an absolute isolated project copy"
     try:
         project = Path(value).resolve(strict=True)
-        temporary_roots = (Path("/tmp").resolve(), Path("/private/tmp").resolve())
+        selected = alternate_root()
+        temporary_roots = (selected,) if selected is not None else (Path("/tmp").resolve(), Path("/private/tmp").resolve())
         if not project.is_dir() or not any(root in project.parents for root in temporary_roots):
             return "PROJECTCTL_REAL_PROJECT must be inside /tmp or /private/tmp"
+        if selected is not None and Path(value) != project:
+            return "isolated project copy path must not contain symlinks"
         if not (project / "work-graph.yaml").is_file():
             return "isolated project copy has no work-graph.yaml"
         if any(path.is_symlink() for path in project.rglob("*")):
             return "isolated project copy must not contain symlinks"
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
         return "cannot inspect the isolated project copy"
     return None
 

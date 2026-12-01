@@ -62,6 +62,11 @@ def handle(fixture, request):
         if hasattr(fixture, 'external_cli_calls'):
             raise ValueError('CLI fixture already installed')
         fixture.external_cli_calls = []
+        from .safe_temp import contains_fixture, synthetic_account_home, synthetic_account
+        home = synthetic_account_home(backend.data_dir)
+        if home is not None and (fixture.tm.state != backend.data_dir / 'run/test'
+                                 or not contains_fixture(fixture.tm.state)):
+            raise ValueError('CLI fixture requires isolated test state')
         # Redirect only the policy locations; use the production reader and
         # checker so file changes remain visible on each launch.
         from core.connectors import policy
@@ -92,6 +97,20 @@ def handle(fixture, request):
             native = argv[argv.index('--session-id') + 1]
             return original([sys.executable, '-I', '-B', str(program), native, str(capture)], *args, **kwargs)
         subprocess.Popen = popen
+        if home is not None:
+            # The strict fake Popen guard is installed before the test-only identity.
+            try:
+                account = synthetic_account(backend.data_dir)
+            except BaseException:
+                subprocess.Popen = original
+                raise
+            previous_close = fixture.tm.close
+            def close():
+                try:
+                    return previous_close()
+                finally:
+                    account.close()
+            fixture.tm.close = close
         return {'installed': True, 'managed_base': str(base), 'remote_cache': str(cache),
                 'managed_plists': [str(path) for path in plists]}
     if action == 'catalog':

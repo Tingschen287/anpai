@@ -19,6 +19,8 @@ from core.backend import Backend, ledger
 from core.backend import registry
 from core.identity import sessions as identity_store
 
+from core.testing.safe_temp import test_directory
+
 
 def legacy(path, records):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -175,7 +177,7 @@ with patch('core.connectors.wiring._search_directories', return_value=()):
     runpy.run_module('core.api', run_name='__main__')
 '''
         env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': str(self.root),
-               'TMPDIR': '/private/tmp', 'PYTHONDONTWRITEBYTECODE': '1'}
+               'TMPDIR': test_directory('/private/tmp'), 'PYTHONDONTWRITEBYTECODE': '1'}
         process = subprocess.Popen([sys.executable, '-c', code, str(probe), str(self.root / 'service')],
                                    env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         try:

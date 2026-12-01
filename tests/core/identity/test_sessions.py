@@ -14,6 +14,8 @@ from unittest.mock import patch
 from core.identity import SessionIdentities
 from core.identity import sessions as identity_store
 
+from core.testing.safe_temp import test_directory
+
 
 def record(sid, token, bot='bot'):
     return {'token': token, 'identity': {'principal': 'session:' + sid, 'role': 'owner',
@@ -551,7 +553,7 @@ assert not list(identities.sessions.glob('.*.tmp'))
                 path.write_text('{"version":1,"sessions":{' + ','.join(entries) + '}}', encoding='utf-8')
                 path.chmod(0o600)
                 env = {'PATH': os.environ.get('PATH', os.defpath), 'HOME': directory,
-                       'TMPDIR': '/private/tmp', 'PYTHONDONTWRITEBYTECODE': '1'}
+                       'TMPDIR': test_directory('/private/tmp'), 'PYTHONDONTWRITEBYTECODE': '1'}
                 killed = subprocess.run([sys.executable, '-c', crash, str(path), str(crash_at)],
                                         env=env, capture_output=True, timeout=15)
                 self.assertEqual(killed.returncode, -signal.SIGKILL)

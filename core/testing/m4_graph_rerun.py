@@ -1,6 +1,8 @@
 """Point 05: drive the real window action, controller, fake CLI, and handoff."""
 import json
 from pathlib import Path
+
+from .safe_temp import isolated_fixture
 import threading
 
 from core.backend import graph_dispatch
@@ -34,7 +36,7 @@ class GraphRerun(GraphHandoff, GraphDispatch):
 
     def setup(self, request):
         if (request != {'op': 'm4', 'cmd': 'setup', 'point': '05'} or self.cases
-                or not self.root.is_relative_to(Path('/private/tmp')) or self.data.name != 'data'
+                or not isolated_fixture(self.root, Path('/private/tmp')) or self.data.name != 'data'
                 or self.backend.m3.graph_builtin is None
                 or getattr(self.backend.connectors.get('fake'), 'workspace', None) != self.workspace):
             raise ValueError('point 05 requires an isolated Graph fixture service')

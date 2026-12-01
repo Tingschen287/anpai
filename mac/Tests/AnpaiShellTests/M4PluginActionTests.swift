@@ -106,7 +106,7 @@ private func buttonPanel(_ buttons: [[String: String]]) throws -> PluginPanel {
 
 @MainActor
 private func makeClient(_ transport: ActionTransport) throws -> (APIClient, URL) {
-    let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+    let directory = try TestScratch.directory(fallback: URL(fileURLWithPath: "/private/tmp", isDirectory: true))
         .appendingPathComponent("p-action-\(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12))",
                                 isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,

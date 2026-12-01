@@ -50,11 +50,17 @@ if ! sha="$(git -C "$root" rev-parse --verify --quiet "$ref^{commit}")" ||
   exit 2
 fi
 
-log_dir="$HOME/ai/tmp/local-ci"
-mkdir -p "$log_dir"
+if [[ -n "${ANPAI_TEST_TMP_ROOT+x}" ]]; then
+  temporary_root="$("$python" -I "$root/core/testing/safe_temp.py")" || exit 2
+  log_dir="$(/usr/bin/mktemp -d "$temporary_root/anpai-local-ci-log.XXXXXX")" || exit 2
+  [[ -d "$log_dir" && ! -L "$log_dir" ]] || exit 2
+else
+  temporary_root=/private/tmp
+  [[ -d "$temporary_root" ]] || temporary_root=/tmp
+  log_dir="$HOME/ai/tmp/local-ci"
+  mkdir -p "$log_dir"
+fi
 log="$log_dir/$sha.log"
-temporary_root=/private/tmp
-[[ -d "$temporary_root" ]] || temporary_root=/tmp
 tmp="$(mktemp -d "$temporary_root/anpai-local-ci.XXXXXX")"
 tree="$tmp/tree"
 run_log="$tmp/smoke.log"
@@ -101,9 +107,16 @@ finish() {
     echo "local-ci: worktree cleanup failed: $tree" >&2
     cleanup_ok=0
   fi
-  if [[ -f "$run_log" ]] && ! mv -f "$run_log" "$log"; then
-    echo "local-ci: could not save log: $log" >&2
-    cleanup_ok=0
+  if [[ -f "$run_log" ]]; then
+    if [[ -n "${ANPAI_TEST_TMP_ROOT+x}" ]]; then
+      if ! /bin/ln "$run_log" "$log"; then
+        echo "local-ci: could not save log: $log" >&2
+        cleanup_ok=0
+      fi
+    elif ! mv -f "$run_log" "$log"; then
+      echo "local-ci: could not save log: $log" >&2
+      cleanup_ok=0
+    fi
   fi
   if [[ "$cleanup_ok" -eq 1 ]]; then
     if ! rm -rf -- "${tmp:?}"; then

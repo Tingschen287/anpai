@@ -21,6 +21,8 @@ from core.connectors.wiring import production_connectors
 
 from test_service import request
 
+from core.testing.safe_temp import synthetic_account, test_directory
+
 
 FAKE = """
 import json
@@ -65,7 +67,7 @@ class ProductionTriageTests(unittest.TestCase):
         self.check_entry(explicit=False)
 
     def check_entry(self, *, explicit):
-        tmp_root = '/private/tmp' if sys.platform == 'darwin' else None
+        tmp_root = test_directory('/private/tmp' if sys.platform == 'darwin' else None)
         with tempfile.TemporaryDirectory(prefix='anpai-triage-entry-', dir=tmp_root) as tmp:
             directory = Path(tmp).resolve()
             executable = directory / 'fake-claude'
@@ -103,7 +105,8 @@ class ProductionTriageTests(unittest.TestCase):
             child_environment = {key: os.environ[key] for key in ('HOME', 'PATH', 'TMPDIR', 'LC_ALL')
                                  if key in os.environ}
             child_environment['PATH'] = os.pathsep.join((str(directory), child_environment['PATH']))
-            with (patch('core.api.service.LocalService', ProbeService),
+            with (synthetic_account(data_dir, triage=True),
+                  patch('core.api.service.LocalService', ProbeService),
                   patch('core.connectors.claude.claude_executable', return_value=str(executable)),
                   patch('core.connectors.policy.read_managed_settings', return_value=ManagedSettings()),
                   patch.dict(os.environ, child_environment, clear=True),
@@ -111,7 +114,7 @@ class ProductionTriageTests(unittest.TestCase):
                 runpy.run_module('core.api', run_name='__main__')
 
     def test_override_launches_the_validated_path_when_candidate_changes(self):
-        tmp_root = '/private/tmp' if sys.platform == 'darwin' else None
+        tmp_root = test_directory('/private/tmp' if sys.platform == 'darwin' else None)
         with tempfile.TemporaryDirectory(prefix='anpai-triage-entry-', dir=tmp_root) as tmp:
             directory = Path(tmp).resolve()
             first, second = (directory / candidate / 'claude' for candidate in ('first', 'second'))
@@ -122,7 +125,8 @@ class ProductionTriageTests(unittest.TestCase):
                 path.chmod(0o700)
             store = ledger(directory)
             try:
-                with (patch.dict(os.environ, {'PATH': str(first.parent)}),
+                with (synthetic_account(directory, triage=True),
+                      patch.dict(os.environ, {'PATH': str(first.parent)}),
                       patch('core.connectors.claude.claude_executable', side_effect=[str(first), str(second)]) as lookup,
                       patch('core.connectors.policy.read_managed_settings', return_value=ManagedSettings())):
                     adapter = production_connectors(store, directory, ['claude'])['claude-code']
@@ -132,6 +136,15 @@ class ProductionTriageTests(unittest.TestCase):
                 self.assertEqual(json.loads(result)['summary'], 'synthetic summary')
             finally:
                 store.close()
+
+    def test_real_account_ai_is_rejected_before_classifier_start(self):
+        from core.connectors.policy import account_home
+        from core.connectors.triage import classify
+        with patch('core.connectors.triage._Classifier') as classifier:
+            with self.assertRaisesRegex(ValueError, 'isolated data directory'):
+                asyncio.run(classify(account_home() / 'ai' / 'synthetic-not-created',
+                                     'synthetic input', executable='/synthetic/no-cli'))
+            classifier.assert_not_called()
 
     def check_wake(self, service):
         def call(method, path, body=None, key='fixture'):

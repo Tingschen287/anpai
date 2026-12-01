@@ -16,10 +16,12 @@ from core.store.sqlite import StoreError
 from core.testing.m4_graph_projection import COMMANDS, FOREIGN, GraphProjection
 from core.testing.m4_graph_ready import PARENT, control, write
 
+from core.testing.safe_temp import test_directory
+
 
 class GraphProjectionTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory(dir='/private/tmp')
+        temporary = tempfile.TemporaryDirectory(dir=test_directory('/private/tmp'))
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         data = root / 'data'

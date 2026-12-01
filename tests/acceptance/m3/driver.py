@@ -70,7 +70,7 @@ class Driver(m1.Driver):
             os.environ['HOME'] = str(home)
             os.environ['LC_ALL'] = 'C'
             allowed = {'PATH', 'TMPDIR', 'LANG', 'LC_ALL', 'HOME', 'PYTHONDONTWRITEBYTECODE',
-                       'SYSTEMROOT', 'WINDIR'}
+                       'SYSTEMROOT', 'WINDIR', 'ANPAI_TEST_TMP_ROOT'}
             for key in list(os.environ):
                 if key not in allowed:
                     os.environ.pop(key, None)

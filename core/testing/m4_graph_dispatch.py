@@ -2,6 +2,8 @@
 import json
 from collections import Counter
 from pathlib import Path
+
+from .safe_temp import fixture_data, isolated_fixture
 import time
 
 from core.backend.events import rows
@@ -12,7 +14,7 @@ from .m4_graph_ready import control, write, write_project
 class GraphDispatch:
     def __init__(self, testmode):
         self.backend = testmode.backend
-        self.data = self.backend.data_dir.resolve()
+        self.data = fixture_data(self.backend.data_dir)
         self.root = self.data.parent
         self.workspace = self.root / 'workspace'
         self.projects = {name: self.workspace / 'm4-dispatch' / name
@@ -25,7 +27,7 @@ class GraphDispatch:
 
     def setup(self, request):
         if (request != {'op': 'm4', 'cmd': 'setup', 'point': '03'} or self.cases
-                or not self.root.is_relative_to(Path('/private/tmp'))
+                or not isolated_fixture(self.root, Path('/private/tmp'))
                 or self.data.name != 'data' or self.backend.m3.graph_builtin is None
                 or getattr(self.backend.connectors.get('fake'), 'workspace', None) != self.workspace):
             raise ValueError('point 03 requires an isolated Graph fixture service')

@@ -12,6 +12,8 @@ import unittest
 
 from core.testing.control import call
 
+from core.testing.safe_temp import test_directory
+
 
 ROOT = Path(__file__).resolve().parents[3]
 BEFORE = '2026-11-22T16:04:59Z'
@@ -20,7 +22,7 @@ DUE = '2026-11-22T16:05:00Z'
 
 class ScheduleRouteTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory(prefix='s15-', dir='/private/tmp' if sys.platform == 'darwin' else None)
+        directory = tempfile.TemporaryDirectory(prefix='s15-', dir=test_directory('/private/tmp' if sys.platform == 'darwin' else None))
         self.addCleanup(directory.cleanup)
         root = Path(directory.name).resolve()
         home, workspace, self.data = (root / name for name in ('home', 'workspace', 'data'))
@@ -30,6 +32,8 @@ class ScheduleRouteTests(unittest.TestCase):
         config.write_text('{}', encoding='utf-8')
         env = {'HOME': str(home), 'PATH': os.environ.get('PATH', os.defpath),
                'ANPAI_TEST_MODE': '1', 'TZ': 'UTC'}
+        if 'ANPAI_TEST_TMP_ROOT' in os.environ:
+            env['ANPAI_TEST_TMP_ROOT'] = test_directory(None)
         process = subprocess.Popen([sys.executable, '-B', '-m', 'core.api',
                                     '--data-dir', str(self.data), '--workspace', str(workspace),
                                     '--test-config', str(config), '--port', '0'],

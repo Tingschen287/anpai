@@ -8,6 +8,8 @@ from core.gate import ActionGate, GRAPH_RERUN, GRAPH_RERUN_PARAMETERS
 from core.testing import TestMode, load
 from core.testing.m4_graph_rerun import GraphRerun
 
+from core.testing.safe_temp import test_directory
+
 
 REQUEST = {'target': {'kind': 'plugin', 'plugin_id': 'graph'}, 'action': 'rerun_node',
            'arguments': {'project': 'synthetic', 'node': 'build',
@@ -28,7 +30,7 @@ class GraphRerunCatalogTests(unittest.TestCase):
         self.assertEqual(ActionGate(explicit_graph).evaluate(REQUEST)['outcome'], 'deny')
 
     def test_missing_action_is_denied_before_any_dispatch_side_effect(self):
-        temporary = tempfile.TemporaryDirectory(prefix='m4-catalog-deny-', dir='/private/tmp')
+        temporary = tempfile.TemporaryDirectory(prefix='m4-catalog-deny-', dir=test_directory('/private/tmp'))
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
         workspace = root / 'workspace'

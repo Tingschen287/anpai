@@ -22,6 +22,8 @@ import test_m4_graph_dispatch as dispatch_tests
 import test_m4_graph_handoff as handoff_tests
 from core.testing import m4_graph_handoff as handoff_fixture
 
+from core.testing.safe_temp import test_directory
+
 
 def restart(case):
     case.backend.close()
@@ -359,7 +361,7 @@ class HandoffRecoveryTests(unittest.TestCase):
 
 class RecoveryFixtureTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(prefix='m4-recovery-fixture-', dir='/private/tmp')
+        temp = tempfile.TemporaryDirectory(prefix='m4-recovery-fixture-', dir=test_directory('/private/tmp'))
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         (self.root / 'workspace').mkdir()
