@@ -30,6 +30,7 @@ public final class WorkspaceWizardModel {
     private let client: APIClient
     private let preferences: UserDefaults?
     private var pending: Pending?
+    private var cancelled = false
 
     public private(set) var selection: Selection?
     public private(set) var health: AnpaiAPI.WorkspaceHealth?
@@ -45,6 +46,10 @@ public final class WorkspaceWizardModel {
         self.client = client
         self.preferences = preferences
         path = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("ai").path
+        restoreSelection()
+    }
+
+    private func restoreSelection() {
         guard let data = preferences?.data(forKey: Self.selectionKey),
               let saved = try? JSONDecoder().decode(Selection.self, from: data) else { return }
         selection = saved
@@ -63,12 +68,16 @@ public final class WorkspaceWizardModel {
 
     @discardableResult
     public func presentIfNeeded() async -> Bool {
+        if selection == nil { restoreSelection() }
         presented = selection == nil
+        if presented { cancelled = false }
         return presented
     }
 
     public func select(_ mode: Mode, path: String, studio: String, brief: String) {
         guard !confirming, selection == nil else { return }
+        cancelled = false
+        guard self.mode != mode || self.path != path || self.studio != studio || self.brief != brief else { return }
         self.mode = mode
         self.path = path
         self.studio = studio
@@ -79,7 +88,7 @@ public final class WorkspaceWizardModel {
     }
 
     public func confirm() async {
-        guard selection == nil, !confirming else { return }
+        guard selection == nil, !confirming, !cancelled else { return }
         let request = pending ?? Pending(mode: mode, path: path, studio: studio, brief: brief,
                                          key: UUID().uuidString)
         pending = request
@@ -108,13 +117,19 @@ public final class WorkspaceWizardModel {
             pending = nil
             presented = false
         } catch {
-            failure = Failure(code: Self.code(error))
+            let code = Self.code(error)
+            failure = Failure(code: code)
+            // A path fix can make the same request succeed after a recorded rejection.
+            if ["permission_denied", "path_conflict", "path_not_found"].contains(code) {
+                pending = nil
+            }
         }
     }
 
     public func cancel() {
         presented = false
         guard !confirming, selection == nil else { return }
+        cancelled = true
         pending = nil
         failure = nil
         health = nil
