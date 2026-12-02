@@ -43,13 +43,13 @@ public struct ContextColumn: View {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if panels.entries.isEmpty {
                 Text(panels.hasError ? "面板读取失败" : "暂无面板")
-                    .font(.system(size: 12)).foregroundStyle(ShellPalette.muted(dark))
+                    .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: Space.m) {
                         if panels.hasError {
-                            Text("面板读取失败").font(.caption).foregroundStyle(ShellPalette.muted(dark))
+                            Text("面板读取失败").font(.caption).foregroundStyle(ShellPalette.soft(dark))
                         }
                         ForEach(panels.entries) { entry in
                             switch entry {
@@ -63,7 +63,7 @@ public struct ContextColumn: View {
                                 VStack(alignment: .leading, spacing: Space.xxs) {
                                     Text(verbatim: failure.title).font(.system(size: 13, weight: .semibold))
                                     Text(verbatim: failure.message).font(.system(size: 12))
-                                        .foregroundStyle(ShellPalette.muted(dark))
+                                        .foregroundStyle(ShellPalette.soft(dark))
                                 }
                                 .frame(maxWidth: .infinity, alignment: .leading)
                             }

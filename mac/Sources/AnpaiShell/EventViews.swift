@@ -23,7 +23,7 @@ struct EventCenterView: View {
             HStack(spacing: 0) {
                 ScrollView {
                     LazyVStack(spacing: Space.xxs) {
-                        if model.items.isEmpty { Text("暂无事件").foregroundStyle(.secondary).padding(Space.m).accessibilityIdentifier("event-empty") }
+                        if model.items.isEmpty { Text("暂无事件").foregroundStyle(ShellPalette.soft(scheme == .dark)).padding(Space.m).accessibilityIdentifier("event-empty") }
                         ForEach(model.ordered, id: \.id) { event in
                             Button { model.select(event.id) } label: { row(event) }
                                 .buttonStyle(.plain).accessibilityIdentifier("event-\(event.id)")
@@ -47,10 +47,10 @@ struct EventCenterView: View {
                 Text(verbatim: EventText.clean(event.source)).fontWeight(.semibold).lineLimit(1)
                     .accessibilityIdentifier("event-\(event.id)-source")
                 Spacer(minLength: Space.xxs)
-                Text(SessionDate.label(EventText.clean(event.received_at))).font(.caption).foregroundStyle(.secondary)
+                Text(SessionDate.label(EventText.clean(event.received_at))).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark))
                     .accessibilityIdentifier("event-\(event.id)-time")
             }
-            Text(verbatim: EventText.clean(event.sender_id)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+            Text(verbatim: EventText.clean(event.sender_id)).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
                 .accessibilityIdentifier("event-\(event.id)-sender")
             Text(verbatim: EventText.clean(event.triage?.summary ?? "暂无摘要")).lineLimit(2)
                 .accessibilityIdentifier("event-\(event.id)-summary")
@@ -64,8 +64,8 @@ struct EventCenterView: View {
         switch event.processing?.status {
         case "failed": .red
         case "limited": .orange
-        case "pending": event.route == "ignore" ? .secondary : .blue
-        default: .secondary
+        case "pending": event.route == "ignore" ? ShellPalette.soft(scheme == .dark) : .blue
+        default: ShellPalette.soft(scheme == .dark)
         }
     }
     private func detail(_ event: AnpaiAPI.Event) -> some View {
@@ -148,13 +148,13 @@ struct EventCenterView: View {
     }
     private func field(_ title: String, _ value: String, id: String) -> some View {
         VStack(alignment: .leading, spacing: Space.xxs) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
+            Text(title).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark))
             EventValue(value: value).accessibilityIdentifier(id)
         }.frame(maxWidth: .infinity, alignment: .leading)
     }
     private func identifierField(_ title: String, _ value: String, id: String) -> some View {
         VStack(alignment: .leading, spacing: Space.xxs) {
-            Text(title).font(.caption).foregroundStyle(.secondary).accessibilityIdentifier("\(id)-label")
+            Text(title).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark)).accessibilityIdentifier("\(id)-label")
             Text(verbatim: EventText.clean(value)).lineLimit(1).truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier(id)
         }.frame(maxWidth: .infinity, alignment: .leading)

@@ -50,7 +50,7 @@ public struct MainColumn: View {
                         .lineLimit(1)
                         .accessibilityIdentifier("main-title")
                     if let node = store.selectedNode {
-                        Text(node.displayName).font(.system(size: 13)).foregroundStyle(ShellPalette.muted(dark))
+                        Text(node.displayName).font(.system(size: 13)).foregroundStyle(ShellPalette.soft(dark))
                             .lineLimit(1).truncationMode(.middle)
                             .padding(.leading, Space.xxs)
                     }
@@ -76,7 +76,7 @@ public struct MainColumn: View {
                     Image(systemName: "exclamationmark.circle").font(.system(size: 24, weight: .light))
                     Text("读取服务不可用 · \(error)").font(.system(size: 13))
                 }
-                .foregroundStyle(ShellPalette.muted(dark))
+                .foregroundStyle(ShellPalette.soft(dark))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let node {
                 VStack(alignment: .leading, spacing: Space.s) {
@@ -89,7 +89,7 @@ public struct MainColumn: View {
                         if let attempt = node.attempt { Text("第 \(attempt) 轮") }
                         if let actor = node.actor { Text(actor).lineLimit(1) }
                     }
-                    .font(.system(size: 13)).foregroundStyle(ShellPalette.muted(dark))
+                    .font(.system(size: 13)).foregroundStyle(ShellPalette.soft(dark))
                     .padding(.leading, Space.m)
                     Spacer()
                 }

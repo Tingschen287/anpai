@@ -84,6 +84,7 @@ public enum ShellPalette {
     public static let running = Color(hex: 0x3F9B4F)
     public static let waiting = Color(hex: 0xC88A1A)
     public static let blocked = Color(hex: 0xD24B3D)
+    public static func blockedText(_ dark: Bool) -> Color { Color(hex: dark ? 0xFF8F83 : 0xA42B20) }
     public static let unread = Color(hex: 0x3B78D8)
 }
 

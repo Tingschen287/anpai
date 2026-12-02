@@ -168,7 +168,7 @@ struct ConversationView: View {
         @Bindable var model = model
         VStack(spacing: 0) {
             HStack {
-                Text(model.connection).foregroundStyle(model.connection == "已连接" ? Color.secondary : Color.red)
+                Text(model.connection).foregroundStyle(model.connection == "已连接" ? ShellPalette.soft(scheme == .dark) : Color.red)
                 if let session = model.selectedSession { Text("· \(status(session.state))") }
                 Spacer()
                 if model.selectedBot != nil {
@@ -238,7 +238,7 @@ struct ConversationView: View {
                                         Text("读取失败")
                                         Button("重试") { Task { await model.retryHistoryBody(row.id) } }
                                             .accessibilityIdentifier("conversation-retry-body-\(row.id)")
-                                    }.font(.system(size: 12)).foregroundStyle(.secondary)
+                                    }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                                 } else {
                                     PlainExternalText(value: row.text)
                                 }
@@ -247,7 +247,7 @@ struct ConversationView: View {
                             if !row.outgoing { Spacer(minLength: 60) }
                         }
                       case .gap(let gap):
-                        Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                        Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
                             .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
                       case .turn(let turn):
                         let persisted = model.outputIsInHistory(turn)
@@ -262,7 +262,7 @@ struct ConversationView: View {
                                     if tool.outcome == "完成" { Image(systemName: "checkmark") }
                                     else if tool.outcome == "失败" { Image(systemName: "xmark") }
                                 }
-                            }.font(.system(size: 12)).foregroundStyle(.secondary)
+                            }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                         }
                         if turn.state != "succeeded" && turn.state != "history" {
                             VStack(alignment: .leading, spacing: Space.xs) {
@@ -271,7 +271,7 @@ struct ConversationView: View {
                                     Text(verbatim: reason)
                                         .fixedSize(horizontal: false, vertical: true)
                                 }
-                            }.font(.system(size: 11)).foregroundStyle(.secondary)
+                            }.font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                         }
                       }
                     }
@@ -326,6 +326,7 @@ struct DecisionsView: View {
     let model: ConversationModel
     @State private var chosen: [String: String] = [:]
     @State private var confirmation: AnpaiAPI.Decision?
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
         ScrollViewReader { proxy in
         ScrollView {
@@ -337,7 +338,7 @@ struct DecisionsView: View {
                         if model.retryAnswerAvailable { Button("重试原请求") { Task { await model.retryAnswer() } } }
                     }
                 }
-                if model.decisions.isEmpty { Text("暂无决定").foregroundStyle(.secondary) }
+                if model.decisions.isEmpty { Text("暂无决定").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                 ForEach(model.decisions, id: \.id) { decision in
                     VStack(alignment: .leading, spacing: Space.s) {
                         PlainExternalText(value: decision.context).font(.system(size: 15, weight: .medium))
@@ -347,7 +348,7 @@ struct DecisionsView: View {
                                     HStack {
                                         Image(systemName: chosen[decision.id] == option ? "largecircle.fill.circle" : "circle")
                                         PlainExternalText(value: option)
-                                        if option == decision.recommend { Text("推荐").font(.system(size: 11)).foregroundStyle(.secondary) }
+                                        if option == decision.recommend { Text("推荐").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                                         Spacer()
                                     }.contentShape(Rectangle())
                                 }.buttonStyle(.plain).accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
@@ -359,10 +360,10 @@ struct DecisionsView: View {
                             if let answer = decision.answer { HStack { Text("你答："); PlainExternalText(value: answer) } }
                             if let owner = decision.answered_by, let via = decision.answered_via {
                                 HStack { Image(systemName: "checkmark.seal"); Text("已验证"); PlainExternalText(value: owner); PlainExternalText(value: via) }
-                                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                                    .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                             }
                             if let status = DecisionRow.status(decision) {
-                                PlainExternalText(value: status).font(.system(size: 12)).foregroundStyle(.secondary)
+                                PlainExternalText(value: status).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                             }
                         }
                     }.padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
