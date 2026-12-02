@@ -43,7 +43,10 @@ def bundle(backend, candidate, text):
     store = backend.store
     store.execute_idempotent(*_SNAPSHOT, candidate_id, {},
                              lambda: (201, {'source': source, 'origin_trust': trust}))
-    return store.m5.bundle_candidate(candidate_id, decision['id'], path, diff)
+    proposal = store.m5.bundle_candidate(candidate_id, decision['id'], path, diff)
+    from .candidate_approval import prepare
+    prepare(backend, decision)
+    return proposal
 
 
 def get(store, candidate_id):
