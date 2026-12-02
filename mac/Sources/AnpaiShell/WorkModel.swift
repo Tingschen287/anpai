@@ -12,6 +12,7 @@ final class WorkModel {
     var reasons: [String: String] = [:]
     var handoffs: [String: [AnpaiAPI.Ref]] = [:]
     var handoffFailures: Set<String> = []
+    var graphSubmissions: [String: String] = [:]
     var error: String?
     var unreadableTasks = 0
     var content: AnpaiAPI.Content?
@@ -79,7 +80,7 @@ final class WorkModel {
     }
     func select(_ id: String) async {
         selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; error = nil
-        dispatchBlocks = []; dispatchBlocksUnavailable = false
+        dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]
         await refreshDetail()
     }
     private func pages<T: Codable & Sendable>(_ path: [String], as: T.Type) async throws -> [T] {
@@ -114,7 +115,7 @@ final class WorkModel {
             projections = projected
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
-                dispatchBlocks = []; dispatchBlocksUnavailable = false
+                dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]; generation += 1
             }
             error = nil
             if selectedID != nil { await refreshDetail() }
@@ -122,6 +123,7 @@ final class WorkModel {
     }
     func refreshDetail() async {
         guard let id = selectedID else { return }
+        generation += 1
         let current = generation
         async let newRuns = pages(["v1", "tasks", id, "runs"], as: AnpaiAPI.Run.self)
         async let newReviews = pages(["v1", "tasks", id, "reviews"], as: AnpaiAPI.Review.self)
@@ -136,20 +138,35 @@ final class WorkModel {
             let projected = hasGraph ? try? await client.get(["v1", "tasks", id, "projection"], as: Projection.self) : nil
             var loadedHandoffs: [String: [AnpaiAPI.Ref]] = [:]
             var failedHandoffs: Set<String> = []
+            var loadedSubmissions: [String: String] = [:]
             for run in loadedRuns {
                 do {
                     let messages = try await pages(["v1", "sessions", run.session_id, "messages"], as: AnpaiAPI.SessionMessage.self)
-                    loadedHandoffs[run.id] = messages.filter { $0.turn_id == run.id && $0.message.kind == "handoff" }.map(\.message.body_ref)
+                    let runMessages = messages.filter { $0.turn_id == run.id }
+                    loadedHandoffs[run.id] = runMessages.filter { $0.message.kind == "handoff" }.map(\.message.body_ref)
+                    if hasGraph, let notice = runMessages.last(where: {
+                        $0.message.kind == "notice" && $0.message.from == "@anpai-graph-handoff" && $0.message.thread == id
+                    }) {
+                        loadedSubmissions[run.id] = await graphSubmissionText(notice.message.body_ref)
+                    }
                 } catch { failedHandoffs.insert(run.id) }
             }
             guard selectedID == id, generation == current else { return }
             runs = loadedRuns; reviews = loadedReviews; handoffs = loadedHandoffs; handoffFailures = failedHandoffs; projection = projected
+            graphSubmissions = loadedSubmissions
             projections[id] = projected
             projectionUnavailable = hasGraph && projected == nil; error = nil
             await loadReasons(for: loadedRuns, generation: current)
         } catch {
             if selectedID == id, generation == current { self.error = "执行或验收读取失败" }
         }
+    }
+    private func graphSubmissionText(_ ref: AnpaiAPI.Ref) async -> String {
+        do {
+            let value = try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self)
+            guard value.body_ref == ref, value.media_type == "text/plain" else { throw APIClientError.invalidResponse }
+            return value.text
+        } catch { return "Graph 提交状态读取失败" }
     }
     private func readDispatchBlocks(taskID: String) async -> [DispatchBlock]? {
         do {

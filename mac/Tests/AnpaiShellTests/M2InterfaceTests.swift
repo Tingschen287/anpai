@@ -6,6 +6,8 @@ private func decode<T: Decodable>(_ type: T.Type, _ object: Any) throws -> T {
     try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: object))
 }
 private let reference: [String: String] = ["path": "content/note", "sha256": String(repeating: "a", count: 64)]
+private let failureRef = ["path": "content/graph-failure", "sha256": String(repeating: "b", count: 64)]
+private let recoveryRef = ["path": "content/graph-recovery", "sha256": String(repeating: "c", count: 64)]
 private func botFixture() -> [String: Any] {
     ["id": "b1", "name": "主管", "avatar": "circle", "type": "lead", "mode": "resident", "version": 3,
      "executors": [["cli": "claude-code", "model": "sonnet", "effort": "high"]], "studio": "ai", "brief": "说明",
@@ -16,10 +18,14 @@ private actor M2Transport: APITransport {
     var loseFirstWrite = true
     var badTask = false
     var retainedOnly = false
+    var graphWork = false
+    var graphRecovered = false
     let unavailableConnector: Bool
     init(unavailableConnector: Bool = false) { self.unavailableConnector = unavailableConnector }
     func breakTaskRow() { badTask = true }
     func pruneStream() { retainedOnly = true }
+    func showGraphWork() { graphWork = true }
+    func recoverGraphWork() { graphRecovered = true }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
@@ -41,7 +47,8 @@ private actor M2Transport: APITransport {
             bot["id"] = "b1"; bot["version"] = 4; value = bot
         } else if path == "/v1/tasks" {
             let task: [String: Any] = ["id": "t1", "title": "一件活", "owner_bot": "b1", "change": true,
-                "line_id": NSNull(), "graph_ref": NSNull(), "state": "waiting", "evidence": [reference],
+                "line_id": NSNull(), "graph_ref": graphWork ? ["project": "demo", "node": "build"] : NSNull(),
+                "state": "waiting", "evidence": [reference],
                 "external_ref": NSNull(), "created_by": "owner", "revision": 1]
             value = ["items": badTask ? [[:], task] : [task], "next_after": NSNull()]
         } else if path == "/v1/tasks/t1/runs" {
@@ -55,7 +62,23 @@ private actor M2Transport: APITransport {
         } else if path == "/v1/sessions/s1/messages" {
             let message: [String: Any] = ["mid": "m1", "thread": "t1", "to": "b1", "kind": "handoff", "body_ref": reference,
                                            "from": "b1", "trust": "owner", "hop": 0]
-            value = ["items": [["seq": 1, "session_id": "s1", "created_at": "2026-11-10T10:31:00Z", "turn_id": "r1", "message": message]], "next_after": NSNull()]
+            var rows: [[String: Any]] = [
+                ["seq": 1, "session_id": "s1", "created_at": "2026-11-10T10:31:00Z", "turn_id": "r1", "message": message]
+            ]
+            if graphWork {
+                let notices = [("r1", "t1", "@anpai-graph-handoff", failureRef)]
+                    + (graphRecovered ? [("r1", "t1", "@anpai-graph-handoff", recoveryRef)] : [])
+                    + [("old-turn", "t1", "@anpai-graph-handoff", reference),
+                       ("r1", "t2", "@anpai-graph-handoff", reference), ("r1", "t1", "b1", reference)]
+                for (turn, thread, sender, ref) in notices {
+                    let id = rows.count + 1
+                    let notice: [String: Any] = ["mid": "notice-\(id)", "thread": thread, "to": "b1",
+                        "kind": "notice", "body_ref": ref, "from": sender, "trust": "owner", "hop": 0]
+                    rows.append(["seq": id, "session_id": "s1", "created_at": "2026-11-10T10:31:00Z",
+                                 "turn_id": turn, "message": notice])
+                }
+            }
+            value = ["items": rows, "next_after": NSNull()]
         } else if path == "/v1/sessions/s1/turns/r1" {
             value = ["id": "r1", "session_id": "s1", "state": "succeeded", "started_at": "2026-11-10T10:31:00Z"]
         } else if path == "/v1/stream/events" {
@@ -91,6 +114,10 @@ private actor M2Transport: APITransport {
             let later: [String: Any] = ["version": 1, "epoch": "e", "seq": 4, "type": "session.output",
                 "data": ["session_id": "s1", "turn_id": "old", "offset": 6, "chunk": "实时", "late": false]]
             value = ["items": isCall ? [event] : [event, output, later], "next_after": isCall ? 1 : NSNull()] as [String: Any]
+        } else if path == "/v1/content/\(failureRef["sha256"]!)" {
+            value = ["body_ref": failureRef, "text": "Graph 第 3 次尝试提交失败。", "media_type": "text/plain"]
+        } else if path == "/v1/content/\(recoveryRef["sha256"]!)" {
+            value = ["body_ref": recoveryRef, "text": "Graph 第 3 次尝试提交已确认。", "media_type": "text/plain"]
         } else if path.hasPrefix("/v1/content/") {
             value = ["body_ref": reference, "text": "验收内容", "media_type": "text/plain"]
         } else { throw URLError(.badServerResponse) }
@@ -297,6 +324,19 @@ private func client(unavailableConnector: Bool = false) throws -> (APIClient, M2
         let failure = try decode(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "r1", "kind": "error", "late": false, "payload": ["code": "QUOTA_EXHAUSTED"]])
         model.recordReason(failure)
         #expect(model.reason("r1") == "额度用尽" && model.reason("missing") == "未提供")
+    }
+    @Test func graphSubmissionFollowsTheSelectedRunAndLatestReceipt() async throws {
+        let (client, transport, token) = try client()
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.showGraphWork()
+        let model = WorkModel(client: client)
+        await model.refresh()
+        await model.select("t1")
+        #expect(model.graphSubmissions == ["r1": "Graph 第 3 次尝试提交失败。"])
+        await transport.recoverGraphWork()
+        await model.refreshDetail()
+        #expect(model.graphSubmissions == ["r1": "Graph 第 3 次尝试提交已确认。"])
+        #expect(model.handoffs["r1"]?.count == 1)
     }
     @Test func graphProjectionCannotMisrepresentAnUnappliedOrMissingState() throws {
         let (client, _, token) = try client(); defer { try? FileManager.default.removeItem(at: token) }

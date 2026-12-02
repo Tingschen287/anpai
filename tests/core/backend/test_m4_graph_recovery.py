@@ -277,29 +277,44 @@ class HandoffRecoveryTests(unittest.TestCase):
 
     def test_lost_submit_reply_is_confirmed_without_rechecking(self):
         original = graph_dispatch._controller
+        submissions = []
 
         def lose_reply(root, *args, **kwargs):
             result = original(root, *args, **kwargs)
             if args[0] == 'submit':
+                submissions.append(result['event_id'])
                 raise TimeoutError('synthetic lost submit reply')
             return result
 
         def nonempty_artifact(root, relative, text):
             write(root, relative, 'Synthetic artifact\n' if relative == '2.code/build.txt' else text)
 
-        with patch.object(graph_dispatch, '_controller', side_effect=lose_reply), \
+        with self.assertLogs(graph_handoff.__name__, level='WARNING') as logs, \
+                patch.object(graph_dispatch, '_controller', side_effect=lose_reply), \
                 patch.object(handoff_fixture, 'write', side_effect=nonempty_artifact):
             self.fixture.run_case('fail')
         case = self.cases['fail']
         before = self.fixture.events(case)
         self.assertEqual(len([e for e in before if e['event_type'] == 'node_submitted']), 1)
-        mid = graph_handoff.handoff_id(self.backend, case['run_id'])
+        run = self.store.get_run(case['run_id'])
+        mid = graph_handoff.handoff_id(self.backend, run['id'])
+        self.assertEqual(submissions, [self.backend.dispatch_ledger.graph_submission(run['id'])['event_id']])
+        self.assertEqual(len(self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'fail'})
+                             ['observation']['checks']), 1)
+        self.assertIn('stage=submit reason=CONTROLLER_TIMEOUT', logs.output[0])
+        self.assertIn('stage=reconcile reason=SUBMISSION_RECOVERED', logs.output[1])
         backend, _ = restart(self)
         status, _ = backend.handle('post_task_dispatch', {'id': case['task']}, {}, case['body'],
                                    {'Idempotency-Key': 'm4-04-dispatch-fail', **self.fixture.headers})
         self.assertEqual(status, 201)
         self.assertEqual(backend.dispatch_ledger.graph_submission(case['run_id'])['handoff_id'], mid)
         self.assertEqual(self.fixture.events(case), before)
+        _, page = backend.handle('get_v1_sessions_id_messages', {'id': run['session_id']}, {}, None, {})
+        notices = [message for message in page['items'] if message['message']['kind'] == 'notice']
+        self.assertEqual([notice['turn_id'] for notice in notices], [run['id'], run['id']])
+        _, content = backend.handle('get_v1_content_sha256', {'sha256': notices[-1]['message']['body_ref']['sha256']},
+                                    {}, None, {})
+        self.assertIn('找回原提交回执', content['text'])
         self.assertTrue(control(self.fixture.project(case), 'validate')['valid'])
 
     def test_failed_handoff_is_consumed_once_then_new_handoff_submits(self):
@@ -575,6 +590,8 @@ class RecoveryFixtureTests(unittest.TestCase):
         original = graph_dispatch._controller
 
         def lose_reply(root, *args, **kwargs):
+            if args[0] == 'read-node':
+                raise TimeoutError('synthetic reconciliation outage')
             result = original(root, *args, **kwargs)
             if args[0] == 'submit':
                 raise TimeoutError('synthetic lost submit reply')

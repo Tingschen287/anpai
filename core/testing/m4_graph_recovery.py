@@ -171,6 +171,8 @@ class GraphRecovery(GraphDispatch):
         controller = graph_dispatch._controller
 
         def lose_submit(root, *args, **kwargs):
+            if args[0] == 'read-node':
+                raise TimeoutError('synthetic reconciliation outage')
             result = controller(root, *args, **kwargs)
             if args[0] == 'submit':
                 self.hit('after_submit_commit')
