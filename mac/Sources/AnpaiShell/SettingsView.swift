@@ -8,6 +8,8 @@ public struct SettingsView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var imageFailed = false
+    @State private var workspaceSettings: WorkspaceSettingsModel?
+    @State private var workspaceWizard: WorkspaceWizardModel?
 
     public init(preferences: ShellPreferences, chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
@@ -20,6 +22,8 @@ public struct SettingsView: View {
         self.preferences = preferences
         self.chooseFile = chooseFile
         self.pluginSettings = pluginSettings
+        _workspaceSettings = State(initialValue: WorkspaceSettingsModel.local())
+        _workspaceWizard = State(initialValue: WorkspaceWizardModel.local())
     }
 
     public var body: some View {
@@ -31,88 +35,161 @@ public struct SettingsView: View {
                 SmallIconButton("xmark", help: "关闭") { dismiss() }
             }
 
-            VStack(alignment: .leading, spacing: Space.s) {
-                Text("主题色").font(.system(size: 13, weight: .semibold))
-                HStack(spacing: Space.m) {
-                    ForEach(AccentTheme.allCases, id: \.self) { accent in
-                        Button {
-                            preferences.accent = accent
-                        } label: {
-                            VStack(spacing: Space.xs) {
-                                Circle()
-                                    .fill(accent.colors(dark: dark).accent)
-                                    .frame(width: Metrics.control, height: Metrics.control)
-                                    .overlay(Circle().stroke(ShellPalette.line(dark)))
-                                    .overlay {
-                                        if preferences.accent == accent {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 13, weight: .bold))
-                                                .foregroundStyle(accent.colors(dark: dark).ink)
-                                        }
-                                    }
-                                Text(accent.title).font(.system(size: 12))
-                            }
+            if let workspaceSettings, let workspaceWizard {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Space.l) {
+                        appearanceSections(dark: dark)
+                        if let pluginSettings {
+                            Divider()
+                            PluginSettingsView(model: pluginSettings)
+                                .task { await pluginSettings.observeWhileOpen() }
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(accent.title)
+                        Divider()
+                        workspaceSection(workspaceSettings, wizard: workspaceWizard)
                     }
                 }
-            }
-
-            VStack(alignment: .leading, spacing: Space.s) {
-                Text("Logo").font(.system(size: 13, weight: .semibold))
-                HStack(spacing: Space.m) {
-                    ForEach([LogoPreference.a4, .an, .dot], id: \.self) { logo in
-                        Button { preferences.logo = logo } label: {
-                            BrandLogo(preference: logo, customPath: preferences.customLogoPath,
-                                      accent: preferences.accent.colors(dark: dark).accent,
-                                      ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
-                                .overlay {
-                                    BrandLogo.shape(Metrics.control + Space.xs)
-                                        .stroke(preferences.logo == logo ? ShellPalette.text(dark) : .clear, lineWidth: 2)
-                                        .padding(-Space.xxs)
-                                }
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel(logo == .a4 ? "A4" : logo == .an ? "安" : "圆点")
-                    }
-                    if preferences.logo == .custom, preferences.customLogoPath != nil {
-                        BrandLogo(preference: .custom, customPath: preferences.customLogoPath,
-                                  accent: preferences.accent.colors(dark: dark).accent,
-                                  ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
-                    }
-                    SmallIconButton("square.and.arrow.up", help: "上传图片") { chooseImage() }
-                        .accessibilityIdentifier("upload-logo")
-                }
-                if imageFailed {
-                    Text("图片读取失败").font(.system(size: 12)).foregroundStyle(ShellPalette.blocked)
-                }
-            }
-
-            VStack(alignment: .leading, spacing: Space.s) {
-                Text("外观").font(.system(size: 13, weight: .semibold))
-                Picker("外观", selection: Binding(
-                    get: { preferences.appearance },
-                    set: { preferences.appearance = $0 }
-                )) {
-                    Text("浅色").tag(AppearancePreference.light)
-                    Text("深色").tag(AppearancePreference.dark)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 240)
-            }
-
-            if let pluginSettings {
-                Divider()
-                PluginSettingsView(model: pluginSettings)
-                    .task { await pluginSettings.observeWhileOpen() }
+                .frame(maxHeight: 620)
+            } else {
+                appearanceSections(dark: dark)
             }
         }
         .padding(Space.l)
         .frame(width: 520)
         .background(ShellPalette.background(dark))
         .foregroundStyle(ShellPalette.text(dark))
+    }
+
+    @ViewBuilder
+    private func appearanceSections(dark: Bool) -> some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            Text("主题色").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: Space.m) {
+                ForEach(AccentTheme.allCases, id: \.self) { accent in
+                    Button {
+                        preferences.accent = accent
+                    } label: {
+                        VStack(spacing: Space.xs) {
+                            Circle()
+                                .fill(accent.colors(dark: dark).accent)
+                                .frame(width: Metrics.control, height: Metrics.control)
+                                .overlay(Circle().stroke(ShellPalette.line(dark)))
+                                .overlay {
+                                    if preferences.accent == accent {
+                                        Image(systemName: "checkmark")
+                                            .font(.system(size: 13, weight: .bold))
+                                            .foregroundStyle(accent.colors(dark: dark).ink)
+                                    }
+                                }
+                            Text(accent.title).font(.system(size: 12))
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(accent.title)
+                }
+            }
+        }
+
+        VStack(alignment: .leading, spacing: Space.s) {
+            Text("Logo").font(.system(size: 13, weight: .semibold))
+            HStack(spacing: Space.m) {
+                ForEach([LogoPreference.a4, .an, .dot], id: \.self) { logo in
+                    Button { preferences.logo = logo } label: {
+                        BrandLogo(preference: logo, customPath: preferences.customLogoPath,
+                                  accent: preferences.accent.colors(dark: dark).accent,
+                                  ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
+                            .overlay {
+                                BrandLogo.shape(Metrics.control + Space.xs)
+                                    .stroke(preferences.logo == logo ? ShellPalette.text(dark) : .clear, lineWidth: 2)
+                                    .padding(-Space.xxs)
+                            }
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(logo == .a4 ? "A4" : logo == .an ? "安" : "圆点")
+                }
+                if preferences.logo == .custom, preferences.customLogoPath != nil {
+                    BrandLogo(preference: .custom, customPath: preferences.customLogoPath,
+                              accent: preferences.accent.colors(dark: dark).accent,
+                              ink: preferences.accent.colors(dark: dark).ink, size: Metrics.control)
+                }
+                SmallIconButton("square.and.arrow.up", help: "上传图片") { chooseImage() }
+                    .accessibilityIdentifier("upload-logo")
+            }
+            if imageFailed {
+                Text("图片读取失败").font(.system(size: 12)).foregroundStyle(ShellPalette.blocked)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: Space.s) {
+            Text("外观").font(.system(size: 13, weight: .semibold))
+            Picker("外观", selection: Binding(
+                get: { preferences.appearance },
+                set: { preferences.appearance = $0 }
+            )) {
+                Text("浅色").tag(AppearancePreference.light)
+                Text("深色").tag(AppearancePreference.dark)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+        }
+    }
+
+    private func workspaceSection(_ model: WorkspaceSettingsModel, wizard: WorkspaceWizardModel) -> some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            HStack {
+                Text("工作空间").font(.system(size: 13, weight: .semibold))
+                Spacer()
+                if wizard.selection == nil {
+                    Button("设置工作空间") { Task { await wizard.presentIfNeeded() } }
+                }
+                if model.loading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button("重新检查") { Task { try? await model.reload() } }
+                }
+            }
+            if let health = model.diagnostics.health {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    reportTitle("规约体检", passed: health.passed)
+                    ForEach(health.issues.indices, id: \.self) { index in
+                        let issue = health.issues[index]
+                        Text("\(issue.path) · \(issue.code)").textSelection(.enabled)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("workspace-health")
+            } else if model.healthFailed {
+                Text("无法读取规约体检").foregroundStyle(ShellPalette.blocked)
+            } else if wizard.selection?.mode == .disabled {
+                Text("规约未启用").foregroundStyle(.secondary)
+            }
+            if let distribution = model.diagnostics.distribution {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    reportTitle("分发检查", passed: distribution.passed)
+                    ForEach(distribution.issues.indices, id: \.self) { index in
+                        Text(verbatim: distribution.issues[index]).textSelection(.enabled)
+                    }
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("workspace-distribution")
+            } else if model.distributionFailed {
+                Text("无法读取分发检查").foregroundStyle(ShellPalette.blocked)
+            }
+        }
+        .font(.system(size: 12))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: wizard.selection) { try? await model.reload() }
+        .sheet(isPresented: Binding(get: { wizard.presented }, set: { if !$0 { wizard.cancel() } })) {
+            WorkspaceWizardView(model: wizard)
+        }
+    }
+
+    private func reportTitle(_ title: String, passed: Bool) -> some View {
+        HStack {
+            Text(title).fontWeight(.medium)
+            Text(passed ? "通过" : "发现问题")
+                .foregroundStyle(passed ? Color.secondary : ShellPalette.blocked)
+        }
     }
 
     private func chooseImage() {

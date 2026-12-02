@@ -32,10 +32,15 @@ struct WorkspaceWizardView: View {
             }
             HStack {
                 Button("暂不设置") { model.cancel() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("workspace-cancel")
                 Spacer()
                 if model.confirming { ProgressView().controlSize(.small) }
-                Button(model.mode == .mount ? "挂载并体检" : "创建工作空间") {
-                    Task { await model.confirm() }
+                Button(confirmTitle) {
+                    Task {
+                        guard model.presented else { return }
+                        await model.confirm()
+                    }
                 }
                 .keyboardShortcut(.defaultAction)
                 .disabled(model.confirming || model.path.isEmpty
@@ -46,6 +51,11 @@ struct WorkspaceWizardView: View {
         .padding(Space.l)
         .frame(width: 520)
         .disabled(model.confirming)
+    }
+
+    private var confirmTitle: String {
+        if model.failure != nil { return "重试" }
+        return model.mode == .mount ? "挂载并体检" : "创建工作空间"
     }
 
     private var explanation: String {
@@ -83,8 +93,8 @@ struct WorkspaceWizardView: View {
 
     private func message(for code: String) -> String {
         switch code {
-        case "permission_denied": "目录权限不足，请另选目录。"
-        case "path_conflict": "目录已有其他内容，请改挂已有目录或另选位置。"
+        case "permission_denied": "目录权限不足。恢复权限后可以重试，也可以另选目录。"
+        case "path_conflict": "同名文件已存在，或目录已有内容。请另选位置，或挂载已有目录。"
         case "path_not_found": "目录不存在，请重新选择。"
         default: "未能完成，请检查本机服务后重试。"
         }
