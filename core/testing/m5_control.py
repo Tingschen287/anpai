@@ -15,6 +15,7 @@ from core.store.view_events import ViewEvents
 from . import m5_candidates, m5_connector, m5_distribution, m5_memory, m5_memory_read, m5_view_indexes, m5_views
 from . import m5_weekly_review, m5_guard_rules
 from . import m5_guard
+from . import m5_workspace_health, m5_workspace_requests
 from .m5_fs import FileOperations
 
 
@@ -89,6 +90,8 @@ class M5Control:
         m5_weekly_review.install(self)
         m5_guard.install(self)
         m5_guard_rules.install(self)
+        m5_workspace_requests.install(self)
+        m5_workspace_health.install(self, _destination)
         self.fs = None
         self.journal = state / 'm5-files.jsonl'
         if fixture_root is not None:

@@ -102,7 +102,7 @@ class M5ControlTests(unittest.TestCase):
             for target in (external, root / 'outside/subdir', root / 'data/exports'):
                 self.assertFalse(command('configure', exports=str(target))['ok'])
         for cmd, args in (('observe', {'channel': 'fs'}),
-                          ('tick', {'kind': 'workspace_health'}), ('configure', {'cli_roots': {}, 'unknown': 1})):
+                          ('tick', {'kind': 'fixture_missing'}), ('configure', {'cli_roots': {}, 'unknown': 1})):
             result = command(cmd, **args)
             self.assertFalse(result['ok'])
             self.assertIn('domain not implemented', result['error'])
