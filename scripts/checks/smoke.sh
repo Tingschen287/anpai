@@ -102,7 +102,12 @@ echo "== deps =="
 "$PY" "$ROOT/scripts/checks/deps.py"
 
 echo "== /v1/status =="
-"$PY" "$ROOT/scripts/checks/status_probe.py"
+# The service uses a Unix socket; keep only this probe's temp path short.
+(
+  probe_tmp="$(mktemp -d /tmp/anp.XXXXXX)"
+  trap 'rm -rf -- "$probe_tmp"' EXIT
+  TMPDIR="$probe_tmp" "$PY" "$ROOT/scripts/checks/status_probe.py"
+)
 
 echo "== swift build =="
 # Keep SwiftPM output out of the source tree; callers may supply an offline cache copy.
