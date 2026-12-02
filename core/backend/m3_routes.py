@@ -308,7 +308,7 @@ def action(backend, params, query, body, headers):
     if path is not None and (body['target'] != {'kind': 'plugin', 'plugin_id': path[0]}
                              or body['action'] != path[1]):
         raise APIError(400, 'INVALID_REQUEST')
-    if body['target'] == {'kind': 'core'} and body['action'] == 'guarded_tool':
+    if body['target'] == {'kind': 'core'} and body['action'] in ('guarded_tool', 'read_shared_memory'):
         # The policy handler needs the authenticated session to decide its scope.
         # Backend.handle still applies the session capability allowlist.
         identity(backend, headers)

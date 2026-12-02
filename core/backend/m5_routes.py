@@ -41,6 +41,7 @@ _CORE_ACTIONS = {
     'memory_preview': 'memory_actions',
     'memory_propose': 'memory_actions',
     'memory_rollback': 'memory_actions',
+    'read_shared_memory': 'memory_read_actions',
 }
 _DECISIONS = {
     'accept_candidate': 'candidate_approval',

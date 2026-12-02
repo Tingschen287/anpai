@@ -7,6 +7,7 @@ _INTERNAL = '@anpai-supervisor-gate'
 _READ_PATH = '/supervisor/ledger-read'
 _FOREVER = '9999-12-31T23:59:59Z'
 _SESSION_TOOLS = frozenset({'get_status', 'get_decisions', 'post_decisions'})
+_MEMORY_READ_TOOLS = frozenset({'get_memory', 'get_v1_content_sha256'})
 _REVIEW_TOOLS = frozenset({'get_tasks', 'get_tasks_id', 'get_runs_id', 'get_v1_tasks_id_runs',
                            'get_run_scorecard', 'get_v1_tasks_id_reviews', 'post_reviews'})
 
@@ -56,10 +57,14 @@ class SupervisorGate:
             if not capability['effective']:
                 raise StoreError('FORBIDDEN', capability['reason'])
 
-    def authorize_request(self, session, operation, headers, *, session_callback=False):
+    def authorize_request(self, session, operation, headers, *, session_callback=False, request_body=None):
         """Authorize the operation and report whether the supervisor allowlist applied."""
+        memory_read = (operation in _MEMORY_READ_TOOLS or
+                       operation == 'post_actions' and isinstance(request_body, dict)
+                       and request_body.get('target') == {'kind': 'core'}
+                       and request_body.get('action') == 'read_shared_memory')
         if not self.applies(session, require_matching_role=True):
-            if not session_callback or operation in _SESSION_TOOLS:
+            if not session_callback or operation in _SESSION_TOOLS or memory_read:
                 return False
             if operation in _REVIEW_TOOLS:
                 bot = self.store.get_bot(session['bot_id'])
@@ -70,6 +75,8 @@ class SupervisorGate:
         capability = self.capability(session['cli'])
         if not capability['effective']:
             raise StoreError('FORBIDDEN', capability['reason'])
+        if memory_read:
+            return True  # The memory handler also checks trust and object visibility.
         configured = configuration()['capabilities']
         for name in capability['capabilities']:
             if operation in configured[name]:
