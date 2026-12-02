@@ -1,0 +1,87 @@
+"""Read only verified, indexed shared-memory files from the configured workspace."""
+from contextlib import ExitStack
+import hashlib
+import os
+import stat
+
+from core.api import APIError
+from core.store.memory_batch import MemoryBatches
+
+from .batch import BatchError, area, target
+
+MAX_ENTRY = 4 * 1024 * 1024
+
+
+def visible(backend):
+    """An incomplete or indeterminate batch is never exposed as a complete batch."""
+    journal = MemoryBatches(backend.store)
+    entries, states = journal.index_entries(), {}
+    result = []
+    for row in entries:
+        batch = row['batch_id']
+        if batch is not None:
+            if batch not in states:
+                states[batch] = journal.get(batch)['state']
+            if states[batch] != 'done':
+                continue
+        result.append(row)
+    return result
+
+
+def _report(backend, session_id, stage, memory_id):
+    probe = getattr(backend, 'memory_access_probe', None)
+    if probe is not None and session_id is not None:
+        probe(session_id, stage, memory_id)
+
+
+def read(backend, row, *, session_id=None):
+    """Pin each directory and verify the indexed file and content ref without following symlinks."""
+    from core.backend.briefs import workspace
+    from core.backend.sessions import content_ref
+
+    try:
+        root = workspace(backend)
+        folder = area(root)
+        filename = target(folder, row['path']).name
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with ExitStack() as stack:
+            directory = os.open(root, flags)
+            stack.callback(os.close, directory)
+            for part in ('03.knowledge', 'memory'):
+                directory = os.open(part, flags, dir_fd=directory)
+                stack.callback(os.close, directory)
+            _report(backend, session_id, 'mounts', row['id'])
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            source = stack.enter_context(os.fdopen(fd, 'rb'))
+            if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+                raise ValueError('not a regular file')
+            data = source.read(MAX_ENTRY + 1)
+        if len(data) > MAX_ENTRY or hashlib.sha256(data).hexdigest() != row['sha256']:
+            raise ValueError('shared entry differs from its index')
+        text = data.decode('utf-8')
+        ref = content_ref(backend, row['sha256'], backend.local_principal)
+        _report(backend, session_id, 'reads', row['id'])
+        return {'id': row['id'], 'content_ref': ref}, text
+    except (BatchError, OSError, UnicodeError, ValueError):
+        raise APIError(409, 'CONFLICT', '共享记忆与索引不一致。') from None
+
+
+def session_context(backend, session, text, memory_id):
+    """Assemble one explicitly requested entry only for an authorized normal session."""
+    from core.backend.events import atomic
+
+    with atomic(backend.store):
+        session = backend.store.get_session(session['id'])
+        if session['origin'] == 'event' or session['state'] in ('ended', 'unknown'):
+            return text
+        bot = backend.store.get_bot(session['bot_id'])
+        locked = backend.store._session_bot_definition(session, bot)
+        if locked.get('trust') != 'owner' or bot['definition'].get('trust') != 'owner':
+            return text
+        row = next((item for item in visible(backend) if item['id'] == memory_id), None)
+        if row is None:
+            raise APIError(404, 'NOT_FOUND')
+        item, content = read(backend, row, session_id=session['id'])
+        result = f"[共享记忆 {item['id']}]\n{content}\n\n{text}"
+        _report(backend, session['id'], 'context_hits', item['id'])
+        return result
