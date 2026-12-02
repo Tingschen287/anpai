@@ -148,6 +148,22 @@ class CliAdapterTests(FakeHomes):
         self.assertEqual(user_file.read_bytes(), user_bytes)
         self.assertEqual(sync.run(self.backend, write=False), [])
 
+    def test_grok_refuses_ambiguous_update_without_touching_destination(self):
+        first = self.register('guard', 'grok', json.dumps(GUARD))
+        self.assertEqual(sync.run(self.backend, write=True), [])
+        path = self.homes['grok'] / CELLS['grok', 'guard']
+        document = json.loads(path.read_bytes())
+        user = {"matcher": GUARD['matcher'], "hooks": [{"type": "command", "command": "echo user"}]}
+        document['hooks']['PreToolUse'].insert(0, user)
+        original = json.dumps(document).encode()
+        path.write_bytes(original)
+        self.store.m5.set_distribution_enabled(first['id'], False)
+        updated = self.register('guard', 'grok', json.dumps({**GUARD, 'command': '/bin/true'}))
+        self.assertEqual(sync.run(self.backend, write=True),
+                         ['corrupt:grok:guard:.grok/hooks/m5-fixture.json'])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIsNone(self.hash_of(updated))
+
     def test_check_reports_drift_of_managed_content_only_and_never_writes(self):
         for cli, kind in CELLS:
             self.register(kind, cli, SOURCES[kind])
@@ -295,6 +311,7 @@ class SourceTests(unittest.TestCase):
         first = adapter.render(None, old)
         self.assertEqual(adapter.render(first, old), first)
         second = adapter.render(first, updated)
+        self.assertEqual(adapter.render(second, updated), second)
         commands = [item['hooks'][0]['command'] for item in json.loads(second)['hooks']['PreToolUse']]
         self.assertEqual(commands, ['/bin/true'])
         self.assertEqual(json.loads(adapter.render(first, json.dumps({**GUARD, 'matcher': 'Other'}).encode()))
@@ -303,9 +320,8 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(json.loads(adapter.render(first, json.dumps(retargeted).encode()))['hooks'],
                          {'PostToolUse': [group(retargeted)]})
         duplicated = {"hooks": {"PreToolUse": [group(GUARD), group({**GUARD, 'command': '/bin/true'})]}}
-        collapsed = [item['hooks'][0]['command']
-                     for item in json.loads(adapter.render(json.dumps(duplicated).encode(), updated))['hooks']['PreToolUse']]
-        self.assertEqual(collapsed, ['/bin/true'])
+        with self.assertRaises(Corrupt):
+            adapter.render(json.dumps(duplicated).encode(), updated)
         mine = {"matcher": "UserTool", "hooks": [{"type": "command", "command": "echo user"}]}
         user = {"model": "fixture", "hooks": {"PreToolUse": [mine, group(GUARD)],
                                               "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]}}
@@ -324,6 +340,23 @@ class SourceTests(unittest.TestCase):
         for bad in (b'{"hooks": {"PreToolUse": {}}}', b'{"hooks": {"PreToolUse": [123]}}'):
             with self.assertRaises(Corrupt):
                 adapter.render(bad, old)
+
+    def test_grok_refuses_ambiguous_same_matcher_or_multi_handler_groups(self):
+        adapter = adapters.find('grok', 'guard')
+        updated = json.dumps({**GUARD, 'command': '/bin/true'}).encode()
+        user = {"matcher": GUARD['matcher'], "hooks": [{"type": "command", "command": "echo user"}]}
+        managed = group(GUARD)
+        multi = {**managed, "hooks": [*managed['hooks'], *user['hooks']]}
+        for groups in ([user, managed], [managed, user], [multi]):
+            with self.subTest(groups=groups):
+                original = json.dumps({"hooks": {"PreToolUse": groups}}).encode()
+                with self.assertRaises(Corrupt):
+                    adapter.render(original, updated)
+        for change in ({'matcher': 'Other'}, {'event': 'PostToolUse'}):
+            with self.subTest(change=change):
+                original = json.dumps({"hooks": {"PreToolUse": [multi]}}).encode()
+                with self.assertRaises(Corrupt):
+                    adapter.render(original, json.dumps({**GUARD, **change}).encode())
 
     def test_values_render_into_json_and_toml_and_read_back(self):
         entry = {"command": "x", "args": ["a b", "it's", 'say "hi"', 'line\nbreak', 'tab\t'], "env": {"A": "1", "B": ""},
