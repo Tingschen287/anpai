@@ -272,6 +272,12 @@ def _action_view(backend, value):
     result = {key: value[key] for key in ('id', 'action', 'arguments', 'effect', 'outcome',
               'status', 'output_ref', 'decision_id', 'created_at')}
     result.update(target=target, shadow=bool(value['shadow']), executed=bool(value['executed']))
+    if (target == {'kind': 'core'} and value['action'] == 'guarded_tool'
+            and value['status'] == 'awaiting_decision' and value['decision_id']):
+        decision = backend.store.get_decision(value['decision_id'])
+        if decision['state'] == 'answered' and decision['answer'] != decision['action_approve_option']:
+            # A human refusal is final; no tool recheck or effect was performed.
+            result.update(status='denied', outcome='deny')
     linked = rows(backend.store, 'SELECT event_id FROM event_links WHERE action_id=? ORDER BY rowid LIMIT 1',
                   value['id'])
     if linked:
@@ -322,15 +328,18 @@ def action(backend, params, query, body, headers):
         try:
             effect = _descriptor(backend, body, path)
             request = gate.filter_request(body)
-            verdict = gate.evaluate(request, path=path, declared_effect=effect)
-            decision_id = None
-            if verdict['outcome'] == 'decision':
-                decision = create_decision(backend, '确认动作 ' + request['action'],
-                    ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准',
-                    caller={'principal': principal})
-                decision_id = decision['id']
-            saved = gate.record_action(backend.store, principal, request, decision_id=decision_id,
-                                       path=path, declared_effect=effect)
+            with gate._lock:
+                verdict = gate.evaluate(request, path=path, declared_effect=effect)
+                decision_id = None
+                if verdict['outcome'] == 'decision':
+                    decision = create_decision(backend, '确认动作 ' + request['action'],
+                        ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准',
+                        caller={'principal': principal})
+                    decision_id = decision['id']
+                saved = gate.record_action(backend.store, principal, request, decision_id=decision_id,
+                                           path=path, declared_effect=effect)
+                from .gate import remember_rule
+                remember_rule(backend.store, gate, saved, request, path=path, declared_effect=effect)
         except ValueError:
             raise APIError(400, 'INVALID_REQUEST') from None
         return 201, _action_view(backend, saved)

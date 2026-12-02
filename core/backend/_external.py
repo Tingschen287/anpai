@@ -16,7 +16,65 @@ from .events import atomic, rows
 from .sessions import Turn, connector, dispatch, isolation_tier, live, now, save_text, set_state
 
 
+class _QuotedTriage(dict):
+    """An external reference; legacy classifiers may resolve its text on demand."""
+    def __init__(self, value, files):
+        super().__init__(value)
+        self._files = files
+
+    def __missing__(self, key):
+        if key == 'text':
+            return self._files.filter(self._files.read(self['raw_ref']))
+        raise KeyError(key)
+
+    def get(self, key, default=None):
+        return self[key] if key == 'text' else super().get(key, default)
+
+
 class ServiceIntake(Intake):
+    def _record_envelope(self, event):
+        envelope = {'external': True, 'trust': 'external', 'event_id': event['id'],
+                    'raw_ref': dict(event['raw_ref'])}
+        self.store.execute_idempotent('@anpai-external', 'INTERNAL', '/external/envelope',
+            event['id'], envelope, lambda: (201, envelope), expires_at='9999-12-31T23:59:59Z')
+        return envelope
+
+    def receive(self, *, source_receipt=None, **kwargs):
+        def record(event, inserted):
+            if event['trust'] == 'external':
+                self._record_envelope(event)
+            if source_receipt is not None:
+                source_receipt(event, inserted)
+        return super().receive(source_receipt=record, **kwargs)
+
+    @property
+    def triage(self):
+        callback = self._triage
+        if callback is None:
+            return None
+
+        async def quoted(data):
+            found = rows(self.store, "SELECT response FROM idempotency WHERE principal='@anpai-external' "
+                         "AND method='INTERNAL' AND path='/external/envelope' AND key=?", data['event_id'])
+            if len(found) == 1:
+                envelope = json.loads(found[0]['response'])
+            else:
+                event = self.store.get_event(data['event_id'])
+                if event['trust'] != 'external':
+                    return await callback(data)
+                # Events saved by older versions have an authoritative raw Ref
+                # but no envelope yet. Recover it from the ledger, not the input.
+                envelope = self._record_envelope(event)
+            result = await callback(_QuotedTriage(envelope, self.files))
+            self.store.execute_idempotent('@anpai-external', 'INTERNAL', '/external/triage-input',
+                envelope['event_id'], envelope, lambda: (201, envelope), expires_at='9999-12-31T23:59:59Z')
+            return result
+        return quoted
+
+    @triage.setter
+    def triage(self, callback):
+        self._triage = callback
+
     WAIT_USAGE = '等待未结清用量入账'
     WAIT_UNKNOWN = '等待处理结果不明的上一轮'
     WAIT_LIMIT = '等待额度熔断处理'
@@ -404,9 +462,15 @@ class ExternalWork:
                         '/event/draft-decision', turn_id, request, make_decision,
                         expires_at='9999-12-31T23:59:59Z')[1]['id']
 
-                self.runtime.action_gate.save_draft(store, event_id, 'local', action, result['draft'],
+                gate = self.runtime.action_gate
+                from .gate import remember_rule
+                base = getattr(gate, '_p15_base_evaluate', None)
+                initial = base(action, path=path, declared_effect=effect) if base is not None else None
+                saved = gate.save_draft(store, event_id, 'local', action, result['draft'],
                     lambda text, owner: save_text(self.backend, text, owner), draft_key=turn_id,
                     create_decision=pending_decision, path=path, declared_effect=effect)
+                remember_rule(store, gate, saved, gate.filter_request(action), initial=initial,
+                              path=path, declared_effect=effect)
             except (APIError, ValueError, TypeError, KeyError, StoreError):
                 store.set_event_processing(event_id, {'stage': 'routed', 'status': 'failed',
                                                       'reason': 'STRUCTURED_RESULT_OR_DRAFT_INVALID'})
