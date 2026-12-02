@@ -19,6 +19,7 @@ from tempfile import NamedTemporaryFile
 
 from core.gate import ActionGate, bind_gate
 from core.limits import Quota, load_config
+from core.lines_knowledge import weekly_review
 from core.plugin_host import Authorization, PluginError
 from core.plugin_host.schema import loads, valid
 from core.store import StoreError
@@ -609,6 +610,7 @@ class M3Runtime:
         if fresh:
             self.schedule(event['id'])
         consume_schedule(self, event, body)
+        weekly_review.consume_schedule(self, event, body)
         return event['id']
 
     async def panel(self, plugin_id, params, authorization):
