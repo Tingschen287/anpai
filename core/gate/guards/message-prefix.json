@@ -1,0 +1,5 @@
+{
+  "rule": "dingtalk_prefix",
+  "command_pattern": "\\bdws\\s+(?:(?:chat|im)\\s+message\\s+(?:send|send-by-bot|send-by-webhook|reply|edit)|ding\\s+message\\s+send)\\b",
+  "legacy_prefix": "hi，这条消息是AI代发："
+}
