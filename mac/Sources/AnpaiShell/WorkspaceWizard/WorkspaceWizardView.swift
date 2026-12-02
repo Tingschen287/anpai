@@ -51,6 +51,7 @@ struct WorkspaceWizardView: View {
         .padding(Space.l)
         .frame(width: 520)
         .disabled(model.confirming)
+        .background { WorkspaceWizardSheetTermination() }
     }
 
     private var confirmTitle: String {
@@ -97,6 +98,30 @@ struct WorkspaceWizardView: View {
         case "path_conflict": "同名文件已存在，或目录已有内容。请另选位置，或挂载已有目录。"
         case "path_not_found": "目录不存在，请重新选择。"
         default: "未能完成，请检查本机服务后重试。"
+        }
+    }
+}
+
+@MainActor
+protocol WorkspaceWizardSheetWindow: AnyObject {
+    var preventsApplicationTerminationWhenModal: Bool { get set }
+}
+
+extension NSWindow: WorkspaceWizardSheetWindow {}
+
+struct WorkspaceWizardSheetTermination: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { WindowObserver() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    static func allowTermination(in window: any WorkspaceWizardSheetWindow) {
+        // Only confirmed settings are persisted. This sheet has no draft to save before Quit.
+        window.preventsApplicationTerminationWhenModal = false
+    }
+
+    private final class WindowObserver: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { WorkspaceWizardSheetTermination.allowTermination(in: window) }
         }
     }
 }

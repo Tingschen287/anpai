@@ -102,7 +102,12 @@ echo "== deps =="
 "$PY" "$ROOT/scripts/checks/deps.py"
 
 echo "== /v1/status =="
-"$PY" "$ROOT/scripts/checks/status_probe.py"
+# The service uses a Unix socket; keep only this probe's temp path short.
+(
+  probe_tmp="$(mktemp -d /tmp/anp.XXXXXX)"
+  trap 'rm -rf -- "$probe_tmp"' EXIT
+  TMPDIR="$probe_tmp" "$PY" "$ROOT/scripts/checks/status_probe.py"
+)
 
 echo "== swift build =="
 # Keep SwiftPM output out of the source tree; callers may supply an offline cache copy.
@@ -155,7 +160,8 @@ echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
   # Explicit allowlist: never execute InteractionTests, even if window tests are enabled outside smoke.
   suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
     M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
-    QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests TestScratchTests)
+    QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests TestScratchTests
+    WorkspaceWizardTests)
   suite_pattern="$(IFS='|'; echo "${suites[*]}")"
   swift_log="$(mktemp)"
   trap 'rm -f "$swift_log"' EXIT

@@ -12,12 +12,18 @@ import Darwin
 }
 
 @MainActor final class AppLifecycle: NSObject, NSApplicationDelegate {
-    private var terminateSignal: DispatchSourceSignal?
+    private var terminateSignal: (any DispatchSourceProtocol)?
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Shell-driven launches should have the same cleanup as the normal Quit command.
         signal(SIGTERM, SIG_IGN)
-        let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
-        source.setEventHandler { NSApplication.shared.terminate(nil) }
+        installTerminationSource(DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)) {
+            NSApplication.shared.terminate(nil)
+        }
+    }
+
+    // The source must deliver events on the main queue.
+    func installTerminationSource(_ source: any DispatchSourceProtocol, terminate: @escaping @MainActor () -> Void) {
+        source.setEventHandler { MainActor.assumeIsolated { terminate() } }
         source.resume()
         terminateSignal = source
     }

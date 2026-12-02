@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import Anpai
 @testable import AnpaiShell
 
 private actor WizardTransport: APITransport {
@@ -69,7 +70,60 @@ private func wizardFixture(_ transport: WizardTransport) throws -> (APIClient, U
 }
 
 @MainActor
+private final class WizardSheetFixture: WorkspaceWizardSheetWindow {
+    var preventsApplicationTerminationWhenModal = true
+    let model: WorkspaceWizardModel
+
+    init(model: WorkspaceWizardModel) { self.model = model }
+
+    func requestTermination() -> Bool {
+        // Simulate AppKit's modal gate without creating a window or terminating the test process.
+        !model.presented || !preventsApplicationTerminationWhenModal
+    }
+}
+
+@MainActor
 struct WorkspaceWizardTests {
+    @Test func normalQuitIsAllowedWhileWizardIsPresented() async throws {
+        let transport = WizardTransport()
+        let (client, token) = try wizardFixture(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkspaceWizardModel(client: client, preferences: nil)
+        let sheet = WizardSheetFixture(model: model)
+        try #require(await model.presentIfNeeded())
+        model.select(.mount, path: "/fixture/unconfirmed", studio: "studio", brief: "studio/brief.md")
+        #expect(!sheet.requestTermination())
+
+        WorkspaceWizardSheetTermination.allowTermination(in: sheet)
+
+        #expect(model.presented)
+        #expect(sheet.requestTermination())
+        #expect(model.selection == nil)
+        #expect(await transport.records.isEmpty)
+    }
+
+    @Test(.timeLimit(.minutes(1))) func sigtermRequestsQuitWhileWizardIsPresented() async throws {
+        let (client, token) = try wizardFixture(WizardTransport())
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkspaceWizardModel(client: client, preferences: nil)
+        let sheet = WizardSheetFixture(model: model)
+        try #require(await model.presentIfNeeded())
+        WorkspaceWizardSheetTermination.allowTermination(in: sheet)
+
+        let lifecycle = AppLifecycle()
+        let source = DispatchSource.makeUserDataAddSource(queue: .main)
+        let (results, continuation) = AsyncStream<Bool>.makeStream()
+        lifecycle.installTerminationSource(source) {
+            continuation.yield(sheet.requestTermination())
+            continuation.finish()
+        }
+        defer { source.cancel() }
+        source.add(data: 1)
+
+        var iterator = results.makeAsyncIterator()
+        #expect(await iterator.next() == true)
+    }
+
     @Test(arguments: WorkspaceWizardModel.Mode.allCases)
     func selectionUsesProductionClientAndSurvivesReload(mode: WorkspaceWizardModel.Mode) async throws {
         let transport = WizardTransport()
