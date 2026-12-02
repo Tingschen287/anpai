@@ -11,8 +11,9 @@ class Access:
 
     def event(self, session_id, stage, memory_id):
         with self.lock:
-            if self.targets.get(session_id) == memory_id:
-                self.counts[session_id][stage] += 1
+            if session_id not in self.targets or self.targets[session_id] == memory_id:
+                counts = self.counts.setdefault(session_id, {'mounts': 0, 'reads': 0, 'context_hits': 0})
+                counts[stage] += 1
 
     def start(self, session_id, memory_id):
         with self.lock:

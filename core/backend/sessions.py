@@ -560,7 +560,17 @@ def post_content(backend, params, query, body, headers):
 
 
 def get_content(backend, params, query, body, headers):
-    ref = content_ref(backend, params['sha256'], caller(headers))
+    from .tasks import header
+    if header(headers, 'X-Anpai-Session') is not None:
+        from .memory_read_routes import session_content
+        return session_content(backend, params['sha256'], headers)
+    try:
+        ref = content_ref(backend, params['sha256'], caller(headers))
+    except APIError as error:
+        if error.status != 403:
+            raise
+        from .memory_read_routes import window_shared_content
+        return window_shared_content(backend, params['sha256'])
     return 200, {'body_ref': ref, 'text': load_text(backend, ref), 'media_type': 'text/plain'}
 
 

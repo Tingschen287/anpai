@@ -261,7 +261,7 @@ class Backend:
             if session:
                 try:
                     supervisor = self.supervisor_gate.authorize_request(
-                        session, operation_id, headers, session_callback=session_callback)
+                        session, operation_id, headers, session_callback=session_callback, request_body=body)
                 except StoreError as exc:
                     if operation_id == 'post_limits_reset':
                         self.m3.audit_limit_denial(identity)

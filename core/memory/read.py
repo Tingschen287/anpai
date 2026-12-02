@@ -37,7 +37,7 @@ def _report(backend, session_id, stage, memory_id):
 def read(backend, row, *, session_id=None):
     """Pin each directory and verify the indexed file and content ref without following symlinks."""
     from core.backend.briefs import workspace
-    from core.backend.sessions import content_ref
+    from core.backend.events import rows
 
     try:
         root = workspace(backend)
@@ -59,7 +59,15 @@ def read(backend, row, *, session_id=None):
         if len(data) > MAX_ENTRY or hashlib.sha256(data).hexdigest() != row['sha256']:
             raise ValueError('shared entry differs from its index')
         text = data.decode('utf-8')
-        ref = content_ref(backend, row['sha256'], backend.local_principal)
+        # The visible shared index authorizes this read independent of its creator.
+        # Require the registered reference to match the verified file digest.
+        objects = rows(backend.store, 'SELECT path FROM content_objects WHERE sha256=?', row['sha256'])
+        if len(objects) != 1:
+            raise ValueError('shared entry has no content object')
+        digest = row['sha256']
+        if objects[0]['path'] != f'content/{digest[:2]}/{digest}.txt':
+            raise ValueError('shared entry has an invalid content reference')
+        ref = {'path': objects[0]['path'], 'sha256': digest}
         _report(backend, session_id, 'reads', row['id'])
         return {'id': row['id'], 'content_ref': ref}, text
     except (BatchError, OSError, UnicodeError, ValueError):
