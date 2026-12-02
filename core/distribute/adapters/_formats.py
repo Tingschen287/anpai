@@ -216,10 +216,10 @@ class Hooks:
 class HookFile(Hooks):
     """One command hook group in its own file under `root`, named by `hook_file`.
 
-    The file belongs to one guard id. Re-distributing that id replaces its previous
-    command instead of appending a second group. Other matcher groups, events and
-    top-level keys are preserved. If multiple matching groups or handlers make
-    ownership ambiguous, refuse rather than deleting a user's hook."""
+    A same-id command update replaces the single command at its event and matcher.
+    Other events and matchers may contain user hooks. Multiple matching groups or
+    handlers cannot be attributed to the guard by the filename alone.
+    """
 
     def __init__(self, root):
         self.root = root
@@ -231,36 +231,21 @@ class HookFile(Hooks):
         event, group = hook_group(content)
 
         def update(data):
-            hooks = _slot(data, ['hooks'], dict)
-            single_managed = set(data) == {'hooks'} and len(hooks) == 1
-            def require_single_handler(item):
-                handlers = item.get('hooks')
-                if not isinstance(handlers, list) or len(handlers) != 1:
-                    raise Corrupt('ambiguous hook group: expected one handler')
-
-            if single_managed and event not in hooks:
-                only = next(iter(hooks.values()))
-                if isinstance(only, list) and len(only) == 1 and isinstance(only[0], dict):
-                    require_single_handler(only[0])
-                    hooks.clear()
-            current = hooks.get(event, [])
-            if not isinstance(current, list):
-                raise Corrupt(f'"{event}" is not a list')
-            if any(not isinstance(item, dict) for item in current):
+            groups = _slot(data, ['hooks', event], list)
+            if any(not isinstance(item, dict) for item in groups):
                 raise Corrupt(f'"{event}" must contain hook group objects')
-            matches = [i for i, item in enumerate(current) if item.get('matcher') == group.get('matcher')]
+            matches = [item for item in groups if item.get('matcher') == group.get('matcher')]
+            if not matches:
+                groups.append(group)
+                return
             if len(matches) > 1:
                 raise Corrupt('ambiguous hook groups: multiple matching groups')
-            if matches:
-                require_single_handler(current[matches[0]])
-                kept = list(current)
-                kept[matches[0]] = group
-                hooks[event] = kept
-            elif single_managed and len(current) == 1:
-                require_single_handler(current[0])
-                hooks[event] = [group]
-            else:
-                hooks[event] = [*current, group]
+            handlers = matches[0].get('hooks')
+            if not isinstance(handlers, list) or len(handlers) != 1:
+                raise Corrupt('ambiguous hook group: expected one handler')
+            if not isinstance(handlers[0], dict) or handlers[0].get('type') != 'command':
+                raise Corrupt('hook group does not contain a command handler')
+            matches[0]['hooks'] = group['hooks']
 
         return merged(existing, update)
 

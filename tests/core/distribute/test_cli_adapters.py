@@ -304,7 +304,7 @@ class SourceTests(unittest.TestCase):
             with self.assertRaises(Corrupt):
                 grok.render(None, json.dumps(item).encode())
 
-    def test_hook_file_update_replaces_its_guard_group_and_keeps_user_bytes(self):
+    def test_hook_file_update_replaces_its_guard_group_and_keeps_user_groups(self):
         adapter = adapters.find('grok', 'guard')
         old = json.dumps(GUARD).encode()
         updated = json.dumps({**GUARD, 'command': '/bin/true'}).encode()
@@ -314,11 +314,6 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(adapter.render(second, updated), second)
         commands = [item['hooks'][0]['command'] for item in json.loads(second)['hooks']['PreToolUse']]
         self.assertEqual(commands, ['/bin/true'])
-        self.assertEqual(json.loads(adapter.render(first, json.dumps({**GUARD, 'matcher': 'Other'}).encode()))
-                         ['hooks']['PreToolUse'], [group({**GUARD, 'matcher': 'Other'})])
-        retargeted = {**GUARD, 'event': 'PostToolUse', 'command': '/bin/true'}
-        self.assertEqual(json.loads(adapter.render(first, json.dumps(retargeted).encode()))['hooks'],
-                         {'PostToolUse': [group(retargeted)]})
         duplicated = {"hooks": {"PreToolUse": [group(GUARD), group({**GUARD, 'command': '/bin/true'})]}}
         with self.assertRaises(Corrupt):
             adapter.render(json.dumps(duplicated).encode(), updated)
@@ -352,11 +347,31 @@ class SourceTests(unittest.TestCase):
                 original = json.dumps({"hooks": {"PreToolUse": groups}}).encode()
                 with self.assertRaises(Corrupt):
                     adapter.render(original, updated)
-        for change in ({'matcher': 'Other'}, {'event': 'PostToolUse'}):
-            with self.subTest(change=change):
-                original = json.dumps({"hooks": {"PreToolUse": [multi]}}).encode()
+        for handler in ({"type": "http", "url": "https://example.invalid"}, "invalid"):
+            with self.subTest(handler=handler):
+                original = json.dumps({"hooks": {"PreToolUse": [{**managed, "hooks": [handler]}]}}).encode()
                 with self.assertRaises(Corrupt):
-                    adapter.render(original, json.dumps({**GUARD, **change}).encode())
+                    adapter.render(original, updated)
+
+    def test_grok_adds_guard_without_taking_over_a_lone_user_group(self):
+        adapter = adapters.find('grok', 'guard')
+        for event, matcher in (('Stop', GUARD['matcher']), ('PreToolUse', 'UserTool')):
+            with self.subTest(event=event, matcher=matcher):
+                user = {"matcher": matcher, "hooks": [{"type": "command", "command": "echo user"}]}
+                original = {"hooks": {event: [user]}}
+                expected = json.loads(json.dumps(original))
+                expected['hooks'].setdefault(GUARD['event'], []).append(group(GUARD))
+                self.assertEqual(json.loads(adapter.render(json.dumps(original).encode(), SOURCES['guard'].encode())),
+                                 expected)
+
+    def test_grok_update_keeps_existing_group_fields(self):
+        adapter = adapters.find('grok', 'guard')
+        managed = {**group(GUARD), "user_field": True}
+        original = {"hooks": {"PreToolUse": [managed]}}
+        updated = {**GUARD, 'command': '/bin/true'}
+        expected = {"hooks": {"PreToolUse": [{**group(updated), "user_field": True}]}}
+        self.assertEqual(json.loads(adapter.render(json.dumps(original).encode(), json.dumps(updated).encode())),
+                         expected)
 
     def test_values_render_into_json_and_toml_and_read_back(self):
         entry = {"command": "x", "args": ["a b", "it's", 'say "hi"', 'line\nbreak', 'tab\t'], "env": {"A": "1", "B": ""},
