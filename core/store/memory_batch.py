@@ -134,6 +134,14 @@ class MemoryBatches:
                      'pending', int(item['existed']), item.get('prior_sha256'), item.get('prior_mode'),
                      _json({key: prior[key] for key in _INDEX.split(',')}) if prior is not None else None, None, None))
 
+    def has_preview_output(self, sha256):
+        """Only the output of a completed local preview can authorize a migration proposal."""
+        with self.store._lock:
+            return self.db.execute(
+                "SELECT 1 FROM action_invocations WHERE target_kind='core' AND action='memory_preview' "
+                "AND effect='local' AND status='succeeded' AND json_extract(output_ref,'$.sha256')=? LIMIT 1",
+                (sha256,)).fetchone() is not None
+
     def start(self, batch_id):
         """`approved` → `writing` in one transaction; any other state conflicts."""
         with self.store._write():

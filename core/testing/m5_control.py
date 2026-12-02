@@ -76,7 +76,6 @@ class M5Control:
         }
         self.pending_commands = {
             'task_source': 'knowledge candidates', 'replace_input': 'knowledge approvals',
-            'index_existing': 'shared memory', 'fault': 'memory recovery',
         }
 
         m5_view_indexes.install(self)

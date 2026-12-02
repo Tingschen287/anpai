@@ -14,6 +14,12 @@ from core.backend.redact import action_history
 from core.backend.registry import caller
 from core.backend.sessions import content_ref, load_text, save_text
 from core.memory import check_root, preview
+from core.memory.batch_actions import (
+    memory_propose as memory_propose,
+    memory_rollback as memory_rollback,
+    record_answer as record_answer,
+    start_batches,
+)
 from core.plugin_host.schema import valid
 
 MEMORY_PREVIEW = ('core', None, 'memory_preview')
@@ -24,6 +30,11 @@ REGISTRATION = {'effect': 'local', 'outcome': 'allow', 'parameters': copy.deepco
 
 def startup(backend):
     """Advertise the preview in the trusted catalog from the first start; an operator rule stays."""
+    _advertise_preview(backend)
+    start_batches(backend)
+
+
+def _advertise_preview(backend):
     backend.action_gate.catalog.setdefault(MEMORY_PREVIEW, copy.deepcopy(REGISTRATION))
 
 
@@ -35,7 +46,7 @@ def memory_preview(backend, params, query, body, headers):
     """
     principal = caller(headers)
     gate, store = backend.action_gate, backend.store
-    startup(backend)
+    _advertise_preview(backend)
     forbidden = [backend.data_dir]
     try:
         forbidden.append(Path.home())

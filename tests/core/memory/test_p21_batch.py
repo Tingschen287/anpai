@@ -16,8 +16,6 @@ import uuid
 
 from core.api import LocalService
 from core.backend import Backend, ledger
-from core.backend import memory_actions
-from core.backend.memory_actions import load_preview, startup
 from core.backend.registry import LOCAL
 from core.identity import ProofAuthority
 from core.memory import KINDS
@@ -69,8 +67,6 @@ def approved(kind):
     return f'---\nkind: {kind}\n---\nM5-SYNTHETIC-{kind}-ONLY\n'.encode()
 
 
-@unittest.skipUnless(hasattr(memory_actions, 'memory_propose') and hasattr(memory_actions, 'memory_rollback'),
-                     'memory action integration has not been landed')
 class BatchTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='p21-'))).resolve()
@@ -92,12 +88,12 @@ class BatchTests(unittest.TestCase):
         return store
 
     def open_backend(self):
-        backend = Backend(self.store, self.data, proofs=ProofAuthority(self.store, LOCAL, b'k' * 32))
+        backend = Backend(self.store, self.data, proofs=ProofAuthority(self.store, LOCAL, b'k' * 32),
+                          m3_config={'plugin_dir': self.root / 'plugins'})
         self.addCleanup(backend.close)
         self.control = SimpleNamespace(backend=backend, root=self.root, commands={}, observers={}, idle_checks=[])
         m5_memory.install(self.control)
-        startup(backend)
-        return backend
+        return backend.start()
 
     def open_service(self):
         service = LocalService(self.data, self.backend, self.backend.events).start()
@@ -331,6 +327,12 @@ class BatchTests(unittest.TestCase):
                 self.assertEqual((status, body['error']['code']), (400, 'INVALID_REQUEST'))
         status, body = self.action('memory_propose', {'preview_id': 'f' * 64, 'items': offered[:1]}, 'gone')
         self.assertEqual((status, body['error']['code']), (404, 'NOT_FOUND'))  # no such preview body
+        forged = json.dumps({'items': document['items'][:1], 'excluded': []},
+                            ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        status, ref = self.call('POST', '/v1/content', {'text': forged, 'media_type': 'text/plain'})
+        self.assertEqual(status, 201)
+        status, body = self.action('memory_propose', {'preview_id': ref['sha256'], 'items': offered[:1]}, 'forged')
+        self.assertEqual((status, body['error']['code']), (404, 'NOT_FOUND'))
         status, body = self.action('memory_propose', {'preview_id': document['id'], 'items': offered, 'extra': 1}, 'extra')
         self.assertEqual(status, 400)
         self.assertEqual((self.proposals(), self.store.list_decisions()), ([], []))
