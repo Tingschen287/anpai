@@ -14,6 +14,7 @@ from core.store.view_events import ViewEvents
 
 from . import m5_candidates, m5_connector, m5_distribution, m5_memory, m5_memory_read, m5_view_indexes, m5_views
 from . import m5_weekly_review
+from . import m5_guard
 from .m5_fs import FileOperations
 
 
@@ -86,6 +87,7 @@ class M5Control:
         m5_memory.install(self)
         m5_memory_read.install(self)
         m5_weekly_review.install(self)
+        m5_guard.install(self)
         self.fs = None
         self.journal = state / 'm5-files.jsonl'
         if fixture_root is not None:
@@ -108,6 +110,9 @@ class M5Control:
         self.fs.start()
 
     def close(self):
+        guard_probe = getattr(self, 'guard_probe', None)
+        if guard_probe is not None:
+            guard_probe.enabled.clear()
         if self.fs is not None:
             self.fs.close()
 
