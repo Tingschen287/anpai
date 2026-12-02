@@ -216,9 +216,10 @@ class Hooks:
 class HookFile(Hooks):
     """One command hook group in its own file under `root`, named by `hook_file`.
 
-    The file belongs to one guard id, so its event list holds exactly this guard's
-    group: re-distributing the same id replaces the old command instead of adding a
-    second group. Other top-level keys and other events in the file are kept."""
+    The file belongs to one guard id. Re-distributing that id replaces its previous
+    command instead of appending a second group. A different matcher still replaces
+    the file's single previous group, so the old command does not remain. Other
+    matcher groups, other events and other top-level keys stay the user's."""
 
     def __init__(self, root):
         self.root = root
@@ -228,7 +229,29 @@ class HookFile(Hooks):
 
     def render(self, existing, content):
         event, group = hook_group(content)
-        return merged(existing, lambda data: _slot(data, ['hooks'], dict).__setitem__(event, [group]))
+
+        def update(data):
+            hooks = _slot(data, ['hooks'], dict)
+            current = hooks.get(event, [])
+            if not isinstance(current, list):
+                raise Corrupt(f'"{event}" is not a list')
+            matcher = group.get('matcher')
+            kept, replaced = [], False
+            for item in current:
+                if isinstance(item, dict) and item.get('matcher') == matcher:
+                    if not replaced:
+                        kept.append(group)
+                        replaced = True
+                else:
+                    kept.append(item)
+            if replaced:
+                hooks[event] = kept
+            elif len(current) == 1 and isinstance(current[0], dict):
+                hooks[event] = [group]
+            else:
+                hooks[event] = [*current, group]
+
+        return merged(existing, update)
 
 
 def _key(text):

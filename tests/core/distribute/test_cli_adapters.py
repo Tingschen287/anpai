@@ -283,18 +283,31 @@ class SourceTests(unittest.TestCase):
 
     def test_hook_file_update_replaces_its_guard_group_and_keeps_user_bytes(self):
         adapter = adapters.find('grok', 'guard')
-        first = adapter.render(None, SOURCES['guard'].encode())
-        self.assertEqual(adapter.render(first, SOURCES['guard'].encode()), first)
+        old = json.dumps(GUARD).encode()
         updated = json.dumps({**GUARD, 'command': '/bin/true'}).encode()
-        self.assertEqual(json.loads(adapter.render(first, updated))['hooks']['PreToolUse'],
-                         [group({**GUARD, 'command': '/bin/true'})])
+        first = adapter.render(None, old)
+        self.assertEqual(adapter.render(first, old), first)
+        second = adapter.render(first, updated)
+        commands = [item['hooks'][0]['command'] for item in json.loads(second)['hooks']['PreToolUse']]
+        self.assertEqual(commands, ['/bin/true'])
         self.assertEqual(json.loads(adapter.render(first, json.dumps({**GUARD, 'matcher': 'Other'}).encode()))
                          ['hooks']['PreToolUse'], [group({**GUARD, 'matcher': 'Other'})])
-        user = {"model": "fixture", "hooks": {"PreToolUse": [group(GUARD)],
+        duplicated = {"hooks": {"PreToolUse": [group(GUARD), group({**GUARD, 'command': '/bin/true'})]}}
+        collapsed = [item['hooks'][0]['command']
+                     for item in json.loads(adapter.render(json.dumps(duplicated).encode(), updated))['hooks']['PreToolUse']]
+        self.assertEqual(collapsed, ['/bin/true'])
+        mine = {"matcher": "UserTool", "hooks": [{"type": "command", "command": "echo user"}]}
+        user = {"model": "fixture", "hooks": {"PreToolUse": [mine, group(GUARD)],
                                               "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]}}
-        kept = json.loads(adapter.render(json.dumps(user).encode(), updated))
+        kept = json.loads(adapter.render(json.dumps(user, indent=2).encode(), updated))
         self.assertEqual((kept['model'], kept['hooks']['Stop'], kept['hooks']['PreToolUse']),
-                         ('fixture', user['hooks']['Stop'], [group({**GUARD, 'command': '/bin/true'})]))
+                         ('fixture', user['hooks']['Stop'], [mine, group({**GUARD, 'command': '/bin/true'})]))
+        foreign = {"hooks": {"PreToolUse": [mine, {"matcher": "Other", "hooks": [{"type": "command", "command": "echo other"}]}]}}
+        added = json.loads(adapter.render(json.dumps(foreign).encode(), old))['hooks']['PreToolUse']
+        self.assertEqual(added[:2], foreign['hooks']['PreToolUse'])
+        self.assertEqual(added[2], group(GUARD))
+        with self.assertRaises(Corrupt):
+            adapter.render(b'{"hooks": {"PreToolUse": {}}}', old)
 
     def test_values_render_into_json_and_toml_and_read_back(self):
         entry = {"command": "x", "args": ["a b", "it's", 'say "hi"', 'line\nbreak', 'tab\t'], "env": {"A": "1", "B": ""},
