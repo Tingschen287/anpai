@@ -6,11 +6,13 @@ import weakref
 
 from core.plugin_host.schema import valid
 from core.store import StoreError
+from . import guards
 
 
 _STATUS = {'allow': 'shadowed', 'decision': 'awaiting_decision', 'deny': 'denied'}
 _LOCK = threading.RLock()
 _GATES = weakref.WeakKeyDictionary()
+_GUARDED_TOOL = ('core', None, 'guarded_tool')
 
 # The M1 signed-decision fixture already exposes this one core shadow action.
 # It has no executor. The default catalog also registers Graph's local rerun.
@@ -72,6 +74,8 @@ class ActionGate:
         if not isinstance(request, dict) or set(request) != {'target', 'action', 'arguments'}:
             return denied
         key = _key(request['target'], request['action'])
+        if key == _GUARDED_TOOL:
+            return denied
         with self._lock:
             item = self.catalog.get(key)
             if (item is None or not isinstance(request['arguments'], dict)
@@ -112,6 +116,68 @@ class ActionGate:
             raise ValueError('unsafe action identity')
         return {**request, 'arguments': self._filter(request['arguments'])}
 
+    def check_guard(self, store, who, arguments, *, user_message=''):
+        """Check the requested rule using the service-authenticated session identity.
+
+        The backend supplies who and, when available, the last trusted human
+        instruction. Client claims about labels and the requested language do
+        not participate in the verdict.
+        """
+        rule = guards.rule_name(arguments)
+        receipt = {'rule': rule, 'cli': None, 'verdict': 'deny'}
+        sid = who['session_id']
+        if not sid or who['principal'] != 'session:' + sid:
+            return receipt
+        session = store.get_session(sid)
+        if session['bot_id'] != who['bot_id']:
+            return receipt
+        receipt['cli'] = session['cli']
+        bot = store.get_bot(session['bot_id'])
+        if (who['role'] != 'owner' or session['origin'] == 'event'
+                or session['state'] in ('ended', 'unknown')
+                or bot['definition'].get('trust') != 'owner'
+                or store._session_bot_definition(session, bot).get('trust') != 'owner'):
+            return receipt
+        verdict = guards.apply(rule, arguments, self._filter(bot['name']), user_message)
+        if 'rendered_text' in verdict:
+            verdict['rendered_text'] = self._filter(verdict['rendered_text'])
+        return {**receipt, **verdict}
+
+    def guarded_request(self, arguments):
+        """Canonical redacted action used to bind a pending Decision."""
+        guards.rule_name(arguments)
+        return self.filter_request({'target': {'kind': 'core'}, 'action': 'guarded_tool',
+            'arguments': {key: value for key, value in arguments.items()
+                          if key not in ('claimed_prefix', 'requested_english')}})
+
+    def record_guarded_action(self, store, who, arguments, save_receipt, *, user_message='',
+                              policy_outcome='allow', decision_id=None):
+        """Inside the caller's idempotency transaction, save one shadow Action.
+
+        save_receipt(receipt, principal) persists a content Ref. The trusted
+        policy may tighten the guard verdict. Shell and outbound execution
+        have no path through this method.
+        """
+        request = self.guarded_request(arguments)
+        receipt = self.check_guard(store, who, arguments, user_message=user_message)
+        if receipt['cli'] is None or policy_outcome not in _STATUS:
+            raise ValueError('invalid guarded action context')
+        verdicts = (receipt['verdict'], policy_outcome)
+        outcome = 'deny' if 'deny' in verdicts else 'decision' if 'decision' in verdicts else 'allow'
+        if outcome == 'decision':
+            if not decision_id:
+                raise ValueError('pending decision required')
+            decision = store.get_decision(decision_id)
+            if decision['state'] != 'open' or decision['action'] != request:
+                raise ValueError('decision binding mismatch')
+        elif decision_id is not None:
+            raise ValueError('unexpected decision')
+        principal = who['principal']
+        ref = save_receipt(receipt, principal)
+        return store.create_action_invocation(uuid.uuid4().hex, principal, request['target'], request['action'],
+            request['arguments'], effect='external', outcome=outcome, status=_STATUS[outcome],
+            shadow=True, decision_id=decision_id, output_ref=ref)
+
     def record_action(self, store, principal, request, *, decision_id=None, path=None,
                       declared_effect=None):
         """Persist a registered action and its initial check, without executing it."""
@@ -120,7 +186,7 @@ class ActionGate:
         request = self.filter_request(request)
         key = _key(request['target'], request['action'])
         item = self.catalog.get(key)
-        if (item is None or not isinstance(request['arguments'], dict)
+        if (key == _GUARDED_TOOL or item is None or not isinstance(request['arguments'], dict)
                 or not valid(item['parameters'], request['arguments'])
                 or (path is not None and (not isinstance(path, tuple) or key != ('plugin', *path)))
                 or (declared_effect is not None and declared_effect != item['effect'])):
