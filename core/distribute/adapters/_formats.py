@@ -217,9 +217,10 @@ class HookFile(Hooks):
     """One command hook group in its own file under `root`, named by `hook_file`.
 
     The file belongs to one guard id. Re-distributing that id replaces its previous
-    command instead of appending a second group. A different matcher still replaces
-    the file's single previous group, so the old command does not remain. Other
-    matcher groups, other events and other top-level keys stay the user's."""
+    command instead of appending a second group. When the file holds only a single
+    previous group, a different matcher or event replaces it so the old command does
+    not remain. Other matcher groups, other events and other top-level keys stay
+    the user's."""
 
     def __init__(self, root):
         self.root = root
@@ -232,13 +233,20 @@ class HookFile(Hooks):
 
         def update(data):
             hooks = _slot(data, ['hooks'], dict)
+            single_managed = set(data) == {'hooks'} and len(hooks) == 1
+            if single_managed and event not in hooks:
+                only = next(iter(hooks.values()))
+                if isinstance(only, list) and len(only) == 1 and isinstance(only[0], dict):
+                    hooks.clear()
             current = hooks.get(event, [])
             if not isinstance(current, list):
                 raise Corrupt(f'"{event}" is not a list')
+            if any(not isinstance(item, dict) for item in current):
+                raise Corrupt(f'"{event}" must contain hook group objects')
             matcher = group.get('matcher')
             kept, replaced = [], False
             for item in current:
-                if isinstance(item, dict) and item.get('matcher') == matcher:
+                if item.get('matcher') == matcher:
                     if not replaced:
                         kept.append(group)
                         replaced = True
@@ -246,7 +254,7 @@ class HookFile(Hooks):
                     kept.append(item)
             if replaced:
                 hooks[event] = kept
-            elif len(current) == 1 and isinstance(current[0], dict):
+            elif single_managed and len(current) == 1:
                 hooks[event] = [group]
             else:
                 hooks[event] = [*current, group]
