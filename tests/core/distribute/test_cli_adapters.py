@@ -128,6 +128,21 @@ class CliAdapterTests(FakeHomes):
             self.assertEqual(self.hash_of(row), digest((hooks / name).read_bytes()))
         self.assertEqual(sync.run(self.backend, write=False), ['corrupt:grok:guard'])
 
+    def test_same_id_guard_update_replaces_the_command_and_keeps_other_guards(self):
+        first = self.register('guard', 'grok', json.dumps(GUARD))
+        other = self.register('guard', 'grok', json.dumps({**GUARD, 'id': 'other-guard'}))
+        self.assertEqual(sync.run(self.backend, write=True), [])
+        hooks = self.homes['grok'] / '.grok/hooks'
+        other_bytes = (hooks / 'other-guard.json').read_bytes()
+        self.store.m5.set_distribution_enabled(first['id'], False)
+        updated = self.register('guard', 'grok', json.dumps({**GUARD, 'command': '/bin/true'}))
+        self.assertEqual(sync.run(self.backend, write=True), [])
+        written = (hooks / 'm5-fixture.json').read_bytes()
+        self.assertEqual(json.loads(written)['hooks']['PreToolUse'], [group({**GUARD, 'command': '/bin/true'})])
+        self.assertEqual(self.hash_of(updated), digest(written))
+        self.assertEqual(((hooks / 'other-guard.json').read_bytes(), self.hash_of(other)), (other_bytes, digest(other_bytes)))
+        self.assertEqual(sync.run(self.backend, write=False), [])
+
     def test_check_reports_drift_of_managed_content_only_and_never_writes(self):
         for cli, kind in CELLS:
             self.register(kind, cli, SOURCES[kind])
@@ -265,6 +280,21 @@ class SourceTests(unittest.TestCase):
                      {**GUARD, 'id': '../x'}, {**GUARD, 'id': None}, {**GUARD, 'id': '.hidden'},
                      {**GUARD, 'id': 'a/b'}, {**GUARD, 'id': ''}, {**GUARD, 'id': 'x' * 65}):
             self.corrupt('grok', 'guard', json.dumps(item))
+
+    def test_hook_file_update_replaces_its_guard_group_and_keeps_user_bytes(self):
+        adapter = adapters.find('grok', 'guard')
+        first = adapter.render(None, SOURCES['guard'].encode())
+        self.assertEqual(adapter.render(first, SOURCES['guard'].encode()), first)
+        updated = json.dumps({**GUARD, 'command': '/bin/true'}).encode()
+        self.assertEqual(json.loads(adapter.render(first, updated))['hooks']['PreToolUse'],
+                         [group({**GUARD, 'command': '/bin/true'})])
+        self.assertEqual(json.loads(adapter.render(first, json.dumps({**GUARD, 'matcher': 'Other'}).encode()))
+                         ['hooks']['PreToolUse'], [group({**GUARD, 'matcher': 'Other'})])
+        user = {"model": "fixture", "hooks": {"PreToolUse": [group(GUARD)],
+                                              "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]}}
+        kept = json.loads(adapter.render(json.dumps(user).encode(), updated))
+        self.assertEqual((kept['model'], kept['hooks']['Stop'], kept['hooks']['PreToolUse']),
+                         ('fixture', user['hooks']['Stop'], [group({**GUARD, 'command': '/bin/true'})]))
 
     def test_values_render_into_json_and_toml_and_read_back(self):
         entry = {"command": "x", "args": ["a b", "it's", 'say "hi"', 'line\nbreak', 'tab\t'], "env": {"A": "1", "B": ""},

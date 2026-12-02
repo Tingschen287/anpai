@@ -214,13 +214,21 @@ class Hooks:
 
 
 class HookFile(Hooks):
-    """One command hook group in its own file under `root`, named by `hook_file`."""
+    """One command hook group in its own file under `root`, named by `hook_file`.
+
+    The file belongs to one guard id, so its event list holds exactly this guard's
+    group: re-distributing the same id replaces the old command instead of adding a
+    second group. Other top-level keys and other events in the file are kept."""
 
     def __init__(self, root):
         self.root = root
 
     def relative_path(self, content):
         return f'{self.root}/{hook_file(content)}.json'
+
+    def render(self, existing, content):
+        event, group = hook_group(content)
+        return merged(existing, lambda data: _slot(data, ['hooks'], dict).__setitem__(event, [group]))
 
 
 def _key(text):
