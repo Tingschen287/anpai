@@ -85,8 +85,13 @@ def registered(backend, bot, definition, version, cli):
     return f'岗位说明 · Bot v{version} · SHA-256 {digest}\n{filtered}\n\n'
 
 
-def supervisor_input(backend, session, text):
-    if session['origin'] == 'event' or rows(backend.store,
+def supervisor_input(backend, session, text, *, memory_id=None):
+    if session['origin'] == 'event':
+        return text
+    if memory_id is not None:
+        from core.memory.read import session_context
+        text = session_context(backend, session, text, memory_id)
+    if rows(backend.store,
             'SELECT 1 FROM session_turns t JOIN session_input_resources turn_resource '
             'ON turn_resource.session_id=t.session_id JOIN session_input_resources current_resource '
             'ON current_resource.resource_id=turn_resource.resource_id WHERE current_resource.session_id=? LIMIT 1',
