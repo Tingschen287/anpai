@@ -1,6 +1,7 @@
 """Durable bindings between a human Decision, one candidate diff and its P21 batch."""
 import hashlib
 import re
+import sqlite3
 from pathlib import PurePosixPath
 
 from .memory_batch import MemoryBatches
@@ -43,16 +44,17 @@ class CandidateApprovals:
             raise StoreError('CONFLICT', 'the proposal to replace does not match')
         return action
 
-    def rebind(self, candidate_id, decision, previous):
-        """The proposal now awaits `decision`; its diff and the candidate's bytes stay.
+    def rebind(self, candidate_id, decision, previous, *, diff, source):
+        """Replace a legacy open proposal while keeping its original Decision for audit.
 
-        `previous` is the Decision being replaced: still open, it predates action records
-        and could never be answered into a run. The original proposal stays for audit."""
+        The new source and diff can contain filtered bytes when the old view masked text."""
         self._ensure()
         with self.store._write():
             self._proposal_under(candidate_id, decision, previous, state='open')
-            self.db.execute('UPDATE m5_candidate_proposals SET decision_id=? WHERE candidate_id=?',
-                            (decision['id'], candidate_id))
+            self.store._check_content_ref(source)
+            self.db.execute('UPDATE knowledge_candidates SET content_ref=? WHERE id=?', (_json(source), candidate_id))
+            self.db.execute('UPDATE m5_candidate_proposals SET decision_id=?,diff=?,diff_sha256=? WHERE candidate_id=?',
+                            (decision['id'], diff, hashlib.sha256(diff.encode()).hexdigest(), candidate_id))
 
     def repropose(self, candidate_id, decision, *, previous, diff, source, invocation):
         """A just-answered approval closes denied; the candidate now carries `source`, the bytes of `diff`.
@@ -114,6 +116,13 @@ class CandidateApprovals:
             self.db.execute('INSERT INTO m5_candidate_approvals VALUES(?,?,?,?,?,?,1)',
                             (decision['id'], candidate_id, item['diff_sha256'], item['principal'],
                              invocation['id'], batch_id))
+            # Claim the durable batch while the signed Decision is still answered. Once
+            # admitted, later TTL expiry cannot invalidate this already-authorized action.
+            changed = self.db.execute(
+                "UPDATE action_invocations SET status='running',executed=1 WHERE id=? AND status='queued'",
+                (invocation['id'],)).rowcount
+            if changed != 1:
+                raise StoreError('CONFLICT', 'approved action is not ready to start')
 
     def complete(self, batch_id):
         """After the writer's round: the batch's outcome is its action's outcome, and a done batch
@@ -128,7 +137,26 @@ class CandidateApprovals:
         state = MemoryBatches(self.store).get(batch_id)['state']
         with self.store._write():
             if state == 'done':
-                self.store.m5.transition_candidate(row['candidate_id'], 'accepted')
+                # The immutable approval and completed batch, not the current TTL state,
+                # prove this candidate was approved and its one batch finished.
+                authorized = self.db.execute("""SELECT 1 FROM m5_candidate_approvals a
+                    JOIN memory_batches b ON b.id=a.batch_id AND b.decision_id=a.decision_id
+                    JOIN m5_candidate_proposals p ON p.candidate_id=a.candidate_id
+                        AND p.decision_id=a.decision_id AND p.diff_sha256=a.diff_sha256
+                    JOIN decisions d ON d.id=a.decision_id
+                    JOIN principals h ON h.id=d.answered_by AND h.kind='human' AND h.via=d.answered_via
+                    JOIN action_invocations i ON i.id=a.invocation_id AND i.decision_id=d.id
+                    WHERE a.batch_id=? AND a.proof_consumed=1 AND b.state='done'
+                        AND b.principal=a.principal AND d.answered_by=a.principal
+                        AND d.answer=d.action_approve_option AND d.answer IS NOT NULL""", (batch_id,)).fetchone()
+                if authorized is None:
+                    raise StoreError('HUMAN_PROOF_REQUIRED', 'completed batch has no matching human approval')
+                candidate = self.store.m5.get_candidate(row['candidate_id'])
+                if candidate['state'] == 'bundled':
+                    self.db.execute("UPDATE knowledge_candidates SET state='accepted' WHERE id=? AND state='bundled'",
+                                    (row['candidate_id'],))
+                elif candidate['state'] != 'accepted':
+                    raise StoreError('CONFLICT', 'completed batch candidate has a different state')
                 self._finish(row['invocation_id'], 'succeeded')
             elif state in ('failed', 'unknown'):
                 self._finish(row['invocation_id'], state)
@@ -148,11 +176,40 @@ class CandidateApprovals:
         row = self.db.execute('SELECT status FROM action_invocations WHERE id=?', (invocation_id,)).fetchone()
         if row is None:
             raise StoreError('NOT_FOUND')
+        if row['status'] in ('queued', 'unknown') and status in ('succeeded', 'failed'):
+            # Older P19 versions could leave a queued action after its Decision expired,
+            # or generic recovery could fence it as unknown. The normal action trigger
+            # cannot move either state to a known terminal state. Reconcile only if the
+            # immutable human approval, last gate check and terminal batch all agree.
+            expected = 'done' if status == 'succeeded' else 'failed'
+            proof = self.db.execute("""SELECT 1 FROM m5_candidate_approvals a
+                JOIN memory_batches b ON b.id=a.batch_id AND b.decision_id=a.decision_id
+                JOIN m5_candidate_proposals p ON p.candidate_id=a.candidate_id
+                    AND p.decision_id=a.decision_id AND p.diff_sha256=a.diff_sha256
+                JOIN decisions d ON d.id=a.decision_id
+                JOIN principals h ON h.id=d.answered_by AND h.kind='human' AND h.via=d.answered_via
+                JOIN action_invocations i ON i.id=a.invocation_id AND i.decision_id=d.id
+                    AND i.effect='local' AND i.outcome='allow' AND i.shadow=0
+                JOIN action_gate_checks g ON g.invocation_id=i.id
+                    AND g.seq=(SELECT max(seq) FROM action_gate_checks WHERE invocation_id=i.id)
+                WHERE i.id=? AND a.proof_consumed=1 AND b.state=? AND b.principal=a.principal
+                    AND d.answered_by=a.principal AND d.answer=d.action_approve_option AND d.answer IS NOT NULL
+                    AND g.decision_id=d.id AND g.decision_proof='approval' AND g.outcome='allow' AND g.shadow=0""",
+                (invocation_id, expected)).fetchone()
+            if proof is None:
+                raise StoreError('HUMAN_PROOF_REQUIRED', 'terminal reconciliation requires the approved batch')
+            # The store's migration already uses this connection-scoped switch for
+            # immutable legacy rows. Hold the write lock and restore it immediately.
+            option = sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER
+            enabled = self.db.getconfig(option)
+            try:
+                self.db.setconfig(option, False)
+                self.db.execute('UPDATE action_invocations SET status=?,executed=1 WHERE id=?', (status, invocation_id))
+            finally:
+                self.db.setconfig(option, enabled)
+            return
         if row['status'] not in ('queued', 'running'):
             return  # already closed, or never approved for a run
-        if row['status'] == 'queued' and status != 'unknown':
-            # The schema's start gate wants the approval check as the last one; it is.
-            self.db.execute("UPDATE action_invocations SET status='running',executed=1 WHERE id=?", (invocation_id,))
         self.db.execute('UPDATE action_invocations SET status=? WHERE id=?', (status, invocation_id))
 
     def complete_done(self):
@@ -163,9 +220,21 @@ class CandidateApprovals:
                 JOIN memory_batches b ON b.id=a.batch_id
                 JOIN knowledge_candidates c ON c.id=a.candidate_id
                 JOIN action_invocations i ON i.id=a.invocation_id
-                WHERE (b.state='done' AND c.state='bundled') OR i.status IN ('queued','running')""").fetchall()
+                WHERE (b.state='done' AND c.state='bundled') OR i.status IN ('queued','running')
+                    OR (b.state IN ('done','failed') AND i.status='unknown')""").fetchall()
         for row in rows:
             self.complete(row['batch_id'])
+
+    def mark_display_changed(self, decision_id):
+        """Once a different formal view has been delivered, this Decision cannot authorize a write."""
+        self.store.execute_idempotent('@anpai-review-display', 'INTERNAL', '/knowledge/view-changed',
+                                      decision_id, {}, lambda: (200, {'changed': True}),
+                                      expires_at='9999-12-31T23:59:59Z')
+
+    def display_changed(self, decision_id):
+        with self.store._lock:
+            return self.db.execute("SELECT 1 FROM idempotency WHERE principal=? AND method=? AND path=? AND key=?",
+                ('@anpai-review-display', 'INTERNAL', '/knowledge/view-changed', decision_id)).fetchone() is not None
 
     def list(self, *, decision_id=None):
         self._ensure()

@@ -183,7 +183,7 @@ def _rollback(backend, invocation_id, batch_id, principal):
             batch = journal.get(batch_id)
             if batch['state'] not in ROLLBACKABLE:
                 raise StoreError('CONFLICT', 'batch state changed before rollback')
-            folder = area(workspace(backend))
+            folder = area(workspace(backend), path=batch['items'][0]['path'])
             result = {'batch_id': batch_id, 'was': batch['state'], 'before': verify(folder, batch['items']),
                       **undo(folder, batch_id, batch['items'], journal), 'state': 'rolled_back'}
             journal.rollback(batch_id, result['items'])
@@ -203,6 +203,9 @@ class _Writer:
         self.backend, self.journal = backend, MemoryBatches(backend.store)
         self.ready, self.lock, self.active = threading.Event(), threading.Lock(), set()
         self.journal.recover()
+        # Settle already-approved batches before generic action recovery runs: their
+        # durable journal, rather than the generic unknown fence, owns the outcome.
+        self.drain()
         backend.spawn(self.run, name='memory-batches', wake=self.ready.set)
 
     def wake(self):
@@ -252,8 +255,14 @@ class _Writer:
         except Exception as error:  # noqa: BLE001 - a handled failure keeps its detail; only a crash leaves `writing`
             self._fail(batch_id, error)
         finally:
-            with self.lock:
-                self.active.discard(batch_id)
+            try:
+                # Completion belongs to the writer itself, including its first startup
+                # drain; attaching a wrapper after the thread starts races recovery.
+                from core.store.candidate_approval import CandidateApprovals
+                CandidateApprovals(backend.store).complete(batch_id)
+            finally:
+                with self.lock:
+                    self.active.discard(batch_id)
         return False
 
     def _fail(self, batch_id, error):

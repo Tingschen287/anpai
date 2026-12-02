@@ -21,23 +21,52 @@ def _advertise(backend):
     backend.action_gate.catalog.setdefault(KEY, copy.deepcopy(REGISTRATION))
 
 
+def _watch_formal_views(backend):
+    """Bind every delivered Decision list, snapshot and event to its actual displayed diff."""
+    from .review_proposals import observe_view
+    if getattr(backend, '_p19_view_watch', False):
+        return
+    backend._p19_view_watch = True
+    list_decisions = backend.operations['get_decisions']
+    snapshot, page = backend.events.snapshot, backend.events.page
+
+    def observe(items, before, after):
+        for item in items:
+            observe_view(backend.store, item, before)
+            if after != before:
+                observe_view(backend.store, item, after)
+
+    def guarded_list(*args, **kwargs):
+        before = backend.redaction_values()
+        result = list_decisions(*args, **kwargs)
+        observe(result[1]['items'], before, backend.redaction_values())
+        return result
+
+    def guarded_snapshot(*args, **kwargs):
+        before = backend.events.redaction_values()
+        result = snapshot(*args, **kwargs)
+        observe(result['objects']['decisions'], before, backend.events.redaction_values())
+        return result
+
+    def guarded_page(*args, **kwargs):
+        before = backend.events.redaction_values()
+        result = page(*args, **kwargs)
+        items = [event['data'] for event in result['items']
+                 if event['type'] in ('decision.created', 'decision.answered', 'decision.expired')]
+        observe(items, before, backend.events.redaction_values())
+        return result
+
+    backend.operations['get_decisions'] = guarded_list
+    backend.events.snapshot, backend.events.page = guarded_snapshot, guarded_page
+
+
 def startup(backend):
     """Before the listener accepts: the rule, the batch writer's completion hook, the
     restart check, and a new Decision for every proposal that predates action records."""
     _advertise(backend)
+    _watch_formal_views(backend)
     start_batches(backend)
     approvals = CandidateApprovals(backend.store)
-    writer = backend.memory_writer
-    if not getattr(writer, '_p19_candidate_completion', False):
-        original = writer.write
-
-        def write(batch_id):
-            result = original(batch_id)
-            approvals.complete(batch_id)
-            return result
-
-        writer.write = write
-        writer._p19_candidate_completion = True
     approvals.complete_done()
     from . import review_proposals
     review_proposals.reissue_legacy(backend)
@@ -89,7 +118,10 @@ def record_answer(ctx, updated, kind, checked):
     diff = review_proposals.added_diff(proposal['path'], text)
     if diff != proposal['diff'] or hashlib.sha256(diff.encode()).hexdigest() != proposal['diff_sha256']:
         raise StoreError('CONFLICT', 'reviewed diff no longer matches candidate bytes')
-    if review_proposals.displayed(updated, ctx.redaction_values()) != diff:
+    binding = review_proposals.view_binding(updated, ctx.redaction_values())
+    if (binding['display_sha256'] != proposal['diff_sha256']
+            or any(proposal.get(key) != value for key, value in binding.items())
+            or CandidateApprovals(ctx.store).display_changed(updated['id'])):
         return review_proposals.reissue(ctx, candidate, proposal, previous=updated, text=text, invocation=checked)
     try:
         current = inspect(area(workspace(ctx), path=proposal['path']), proposal['path'])

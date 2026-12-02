@@ -48,8 +48,14 @@ class CandidateApprovalTests(unittest.TestCase):
 
     def restart(self):
         """A graceful restart on the same ledger: startup hooks run again before any request."""
+        self.service.close()
         self.backend.close()
-        self.backend = self.open_backend()
+        self.backend = Backend(self.store, self.data, proofs=self.proofs,
+                               m3_config={'plugin_dir': self.root / 'plugins'})
+        # Production starts the listener and its redaction identity before backend hooks.
+        self.service = LocalService(self.data, self.backend, self.backend.events).start()
+        self.addCleanup(self.service.close)
+        self.backend.start()
 
     def call(self, path, body, key):
         return request(self.service, 'POST', path, body, headers={'Idempotency-Key': key})[:2]
@@ -248,7 +254,7 @@ class CandidateApprovalTests(unittest.TestCase):
             self.assertEqual(status, 201)
             self.settled()
         self.assertEqual((self.store.m5.get_candidate(candidate['id'])['state'], self.action(proposal['decision_id'])['status']),
-                         ('accepted', 'queued'))
+                         ('accepted', 'running'))
         CandidateApprovals(self.store).complete_done()
         action = self.action(proposal['decision_id'])
         self.assertEqual((action['status'], action['executed'], [row['outcome'] for row in action['checks']]),
@@ -260,7 +266,7 @@ class CandidateApprovalTests(unittest.TestCase):
             self.assertEqual(status, 201)
             self.settled()
         self.assertEqual((self.store.m5.get_candidate(candidate['id'])['state'], self.action(proposal['decision_id'])['status']),
-                         ('bundled', 'queued'))
+                         ('bundled', 'running'))
         self.restart()
         self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
         action = self.action(proposal['decision_id'])
@@ -281,7 +287,7 @@ class CandidateApprovalTests(unittest.TestCase):
             del self.backend.memory_writer.drain
         self.restart()
         action = self.action(proposal['decision_id'])
-        self.assertEqual((action['status'], action['executed'], action['outcome']), ('unknown', False, 'allow'))
+        self.assertEqual((action['status'], action['executed'], action['outcome']), ('unknown', True, 'allow'))
         self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
 
     def test_a_proposal_from_before_action_records_gets_a_new_decision_at_startup(self):
@@ -319,6 +325,249 @@ class CandidateApprovalTests(unittest.TestCase):
         self.assertEqual((self.root / 'workspace' / path).read_text(), text)
         self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
         self.assertEqual(len(list(self.shared.iterdir())), 1)
+
+    def test_changed_display_filter_requires_a_fresh_decision(self):
+        """The exact formal view and its filtering configuration are part of the approval."""
+        hidden = 'synthetic-mask-value'
+        with patch.object(self.backend, 'redaction_values', return_value=(hidden,)):
+            candidate, proposal = self.bundled('filter', 'Review ' + hidden + ' here\n')
+            displayed = self.shown(proposal['decision_id'])['context'].split('\n\n', 1)[1]
+            self.assertNotEqual(displayed, proposal['diff'])
+        status, _, _ = self.answer(proposal, key='answer-filter')
+        self.assertEqual(status, 201)
+        self.settled()
+        self.assertEqual(CandidateApprovals(self.store).list(), [])
+        self.assertFalse((self.root / 'workspace' / proposal['path']).exists())
+        self.assertEqual(self.action(proposal['decision_id'])['status'], 'denied')
+        fresh = review_proposals.get(self.store, candidate['id'])
+        self.assertNotEqual(fresh['decision_id'], proposal['decision_id'])
+        self.assertEqual(self.shown(fresh['decision_id'])['context'].split('\n\n', 1)[1], fresh['diff'])
+        self.assertEqual(self.answer(fresh, key='answer-filter-fresh')[0], 201)
+        self.settled()
+        self.assertEqual((self.root / 'workspace' / fresh['path']).read_text(), 'Review ' + hidden + ' here\n')
+        receipt, = CandidateApprovals(self.store).list()
+        self.assertEqual(receipt['diff_sha256'], hashlib.sha256(fresh['diff'].encode()).hexdigest())
+
+    def test_display_change_then_filter_restore_still_requires_new_decision(self):
+        hidden = 'synthetic-transient-filter'
+        candidate, proposal = self.bundled('filter-restored', 'Review ' + hidden + ' here\n')
+        with patch.object(self.backend, 'redaction_values', return_value=(hidden,)):
+            shown = self.shown(proposal['decision_id'])['context'].split('\n\n', 1)[1]
+            self.assertNotEqual(shown, proposal['diff'])
+        self.assertEqual(self.answer(proposal, key='answer-filter-restored')[0], 201)
+        self.settled()
+        self.assertEqual(CandidateApprovals(self.store).list(), [])
+        self.assertFalse((self.root / 'workspace' / proposal['path']).exists())
+        self.assertNotEqual(review_proposals.get(self.store, candidate['id'])['decision_id'], proposal['decision_id'])
+
+    def test_masked_action_name_cannot_hide_a_changed_formal_view(self):
+        hidden = 'synthetic-body-to-mask'
+        candidate, proposal = self.bundled('masked-action', 'Review ' + hidden + ' here\n')
+        with patch.object(self.backend, 'redaction_values', return_value=(hidden, 'accept_candidate')):
+            view = self.shown(proposal['decision_id'])
+            self.assertEqual(view['action']['action'], '[REDACTED]')
+            self.assertNotIn(hidden, view['context'])
+        self.assertEqual(self.answer(proposal, key='answer-masked-action')[0], 201)
+        self.settled()
+        self.assertEqual(CandidateApprovals(self.store).list(), [])
+        self.assertFalse((self.root / 'workspace' / proposal['path']).exists())
+        self.assertNotEqual(review_proposals.get(self.store, candidate['id'])['decision_id'], proposal['decision_id'])
+
+    def test_streamed_display_change_then_restore_requires_new_decision(self):
+        for kind in ('snapshot', 'page'):
+            with self.subTest(kind=kind):
+                hidden = 'synthetic-stream-filter-' + kind
+                candidate, proposal = self.bundled('stream-' + kind, 'Review ' + hidden + ' here\n')
+                with patch.object(self.backend.events, 'redaction_values', return_value=(hidden,)):
+                    if kind == 'snapshot':
+                        decisions = self.backend.events.snapshot()['objects']['decisions']
+                    else:
+                        events = self.backend.events.page(limit=100)['items']
+                        decisions = [event['data'] for event in events if event['type'] == 'decision.created']
+                    shown = single([item for item in decisions if item['id'] == proposal['decision_id']])
+                    self.assertNotIn(hidden, shown['context'])
+                self.assertEqual(self.answer(proposal, key='answer-stream-' + kind)[0], 201)
+                self.settled()
+                self.assertEqual(CandidateApprovals(self.store).list(decision_id=proposal['decision_id']), [])
+                self.assertFalse((self.root / 'workspace' / proposal['path']).exists())
+                self.assertNotEqual(review_proposals.get(self.store, candidate['id'])['decision_id'], proposal['decision_id'])
+
+    def test_filter_configuration_change_requires_reissue_even_if_diff_is_unchanged(self):
+        with patch.object(self.backend, 'redaction_values', return_value=('synthetic-unused-filter',)):
+            candidate, proposal = self.bundled('filter-unused')
+            self.assertEqual(self.shown(proposal['decision_id'])['context'].split('\n\n', 1)[1], proposal['diff'])
+        self.assertEqual(self.answer(proposal, key='answer-filter-unused')[0], 201)
+        self.settled()
+        self.assertEqual(CandidateApprovals(self.store).list(), [])
+        fresh = review_proposals.get(self.store, candidate['id'])
+        self.assertNotEqual(fresh['decision_id'], proposal['decision_id'])
+        self.assertFalse((self.root / 'workspace' / proposal['path']).exists())
+
+    def legacy(self, key, text):
+        candidate = self.candidate(key, text)
+        path = f"03.knowledge/memory/{hashlib.sha256(candidate['id'].encode()).hexdigest()[:32]}.md"
+        diff = review_proposals.added_diff(path, text)
+        decision = create_decision(self.backend, 'P18 context\n\n' + diff,
+            [review_proposals.APPROVE, review_proposals.REJECT], review_proposals.REJECT,
+            action={'target': {'kind': 'core'}, 'action': review_proposals.ACTION,
+                    'arguments': {'candidate_id': candidate['id']}}, action_approve_option=review_proposals.APPROVE)
+        snapshot = {'source': candidate['content_ref'], 'origin_trust': candidate['origin_trust']}
+        self.store.execute_idempotent(*review_proposals._SNAPSHOT, candidate['id'], {}, lambda: (201, snapshot))
+        self.store.m5.bundle_candidate(candidate['id'], decision['id'], path, diff)
+        return candidate, decision, diff
+
+    def test_legacy_sha_proposal_survives_restart_and_is_reissued_verbatim(self):
+        digest = hashlib.sha256(b'legacy synthetic').hexdigest()
+        text = 'Previous checksum: ' + digest + '\n'
+        candidate, old, old_diff = self.legacy('legacy-sha', text)
+        self.restart()
+        fresh = review_proposals.get(self.store, candidate['id'])
+        self.assertNotEqual(fresh['decision_id'], old['id'])
+        self.assertEqual(self.store.get_decision(old['id'])['state'], 'expired')
+        self.assertIn(old_diff, self.store.get_decision(old['id'])['context'])
+        self.assertIn('[REDACTED]', fresh['diff'])
+        self.assertEqual(self.shown(fresh['decision_id'])['context'].split('\n\n', 1)[1], fresh['diff'])
+        self.assertEqual(self.answer(fresh, key='answer-legacy-sha')[0], 201)
+        self.settled()
+        self.assertEqual((self.root / 'workspace' / fresh['path']).read_text(), 'Previous checksum: 8[REDACTED]\n')
+
+    def test_one_legacy_migration_failure_is_isolated_and_retried(self):
+        bad, old, old_diff = self.legacy('legacy-failure', 'Synthetic retry\n')
+        good, good_old, _ = self.legacy('legacy-good', 'Synthetic good\n')
+        original = review_proposals.reissue
+        def fail_one(backend, candidate, proposal, **kwargs):
+            result = original(backend, candidate, proposal, **kwargs)
+            if candidate['id'] == bad['id']:
+                raise StoreError('CONFLICT', 'synthetic migration fault after reissue')
+            return result
+        with patch.object(review_proposals, 'reissue', side_effect=fail_one):
+            candidate_approval.startup(self.backend)
+        self.assertEqual(review_proposals.get(self.store, bad['id'])['decision_id'], old['id'])
+        self.assertEqual(self.store.get_decision(old['id'])['state'], 'open')
+        self.assertIn(old_diff, self.store.get_decision(old['id'])['context'])
+        self.assertNotEqual(review_proposals.get(self.store, good['id'])['decision_id'], good_old['id'])
+        candidate_approval.startup(self.backend)
+        self.assertNotEqual(review_proposals.get(self.store, bad['id'])['decision_id'], old['id'])
+
+    def test_expired_answered_decision_does_not_lose_completed_batch(self):
+        from core.backend.decisions import expire_decision
+        candidate, proposal = self.bundled('expired')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='answer-expired')[0], 201)
+        receipt, = CandidateApprovals(self.store).list()
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'approved')
+        expire_decision(self.backend, proposal['decision_id'])
+        self.backend.memory_writer.write(receipt['batch_id'])
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'done')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        self.assertEqual((self.action(proposal['decision_id'])['status'], self.action(proposal['decision_id'])['executed']),
+                         ('succeeded', True))
+        self.restart()
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        self.assertEqual(self.action(proposal['decision_id'])['status'], 'succeeded')
+        self.assertTrue((self.root / 'workspace' / proposal['path']).is_file())
+
+    def test_expired_finished_batch_completes_accounting_on_restart(self):
+        from core.backend.decisions import expire_decision
+        candidate, proposal = self.bundled('expired-crash')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='answer-expired-crash')[0], 201)
+        receipt, = CandidateApprovals(self.store).list()
+        expire_decision(self.backend, proposal['decision_id'])
+        with patch.object(CandidateApprovals, 'complete', return_value=None):
+            self.backend.memory_writer.write(receipt['batch_id'])
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'done')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
+        self.restart()
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        action = self.action(proposal['decision_id'])
+        self.assertEqual((action['status'], action['executed']), ('succeeded', True))
+        self.assertTrue((self.root / 'workspace' / proposal['path']).is_file())
+
+    def test_approved_batch_recovers_after_restart_before_writing(self):
+        candidate, proposal = self.bundled('restart-approved')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='answer-restart-approved')[0], 201)
+        receipt, = CandidateApprovals(self.store).list()
+        batch_id = receipt['batch_id']
+        self.assertEqual(MemoryBatches(self.store).get(batch_id)['state'], 'approved')
+        self.restart()
+        self.settled()
+        self.assertEqual(MemoryBatches(self.store).get(batch_id)['state'], 'done')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        action = self.action(proposal['decision_id'])
+        self.assertEqual((action['status'], action['executed']), ('succeeded', True))
+        self.assertEqual((self.root / 'workspace' / proposal['path']).read_text(), 'Synthetic approved restart-approved\n')
+
+    def legacy_action_state(self, invocation_id, status):
+        """Install an action row left by the previous P19 version, preserving its batch and proof."""
+        import sqlite3
+        db = self.store._conn
+        option = sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER
+        with self.store._write():
+            previous = db.getconfig(option)
+            try:
+                db.setconfig(option, False)
+                db.execute('UPDATE action_invocations SET status=?,executed=0 WHERE id=?', (status, invocation_id))
+            finally:
+                db.setconfig(option, previous)
+
+    def test_legacy_queued_approval_survives_expiry_and_restart(self):
+        from core.backend.decisions import expire_decision
+        candidate, proposal = self.bundled('legacy-expired-batch')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='answer-legacy-expired-batch')[0], 201)
+        receipt, = CandidateApprovals(self.store).list()
+        self.legacy_action_state(receipt['invocation_id'], 'queued')
+        expire_decision(self.backend, proposal['decision_id'])
+        self.restart()
+        self.settled()
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'done')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        action = self.action(proposal['decision_id'])
+        self.assertEqual((action['status'], action['executed']), ('succeeded', True))
+
+    def test_legacy_unknown_action_follows_proven_done_batch(self):
+        candidate, proposal = self.bundled('legacy-unknown-batch')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='answer-legacy-unknown-batch')[0], 201)
+        receipt, = CandidateApprovals(self.store).list()
+        self.legacy_action_state(receipt['invocation_id'], 'unknown')
+        self.restart()
+        self.settled()
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'done')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        action = self.action(proposal['decision_id'])
+        self.assertEqual((action['status'], action['executed']), ('succeeded', True))
+
+    def test_legacy_reconciliation_rejects_an_action_without_an_approved_batch(self):
+        import sqlite3
+        action = self.store.create_action_invocation(uuid.uuid4().hex, LOCAL, {'kind': 'core'},
+            'unrelated_fixture', {}, effect='local', outcome='allow', status='queued', shadow=False)
+        self.store.finish_local_action(action['id'], 'unknown')
+        with self.assertRaises(StoreError) as rejected:
+            CandidateApprovals(self.store).finish(action['id'], 'succeeded')
+        self.assertEqual(rejected.exception.code, 'HUMAN_PROOF_REQUIRED')
+        self.assertEqual(self.store.get_action_invocation(action['id'])['status'], 'unknown')
+        self.assertTrue(self.store._conn.getconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER))
+
+    def test_rollback_uses_each_approved_candidate_directory(self):
+        for target, folder in (('lesson', 'lessons'), ('runbook', 'runbooks'), ('rule', 'lessons'), ('memory', 'memory')):
+            with self.subTest(target=target):
+                candidate, proposal = self.bundled('rollback-' + target, target=target)
+                self.assertEqual(self.answer(proposal, key='approve-rollback-' + target)[0], 201)
+                self.settled()
+                path = self.root / 'workspace' / proposal['path']
+                self.assertEqual(path.parent.name, folder)
+                self.assertTrue(path.is_file())
+                receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+                body = {'target': {'kind': 'core'}, 'action': 'memory_rollback',
+                        'arguments': {'batch_id': receipt['batch_id']}}
+                status, action = self.call('/v1/actions', body, 'rollback-' + target)
+                self.assertEqual((status, action.get('status')), (201, 'succeeded'))
+                self.assertFalse(path.exists())
+                self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'rolled_back')
+                self.assertFalse(any(row['path'] == proposal['path'] for row in MemoryBatches(self.store).index_entries()))
 
     def test_rejection_is_durable_and_stages_no_batch(self):
         candidate, proposal = self.bundled('reject')
