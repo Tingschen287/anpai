@@ -19,11 +19,11 @@ from core.intake.content import ContentFiles
 SKILL = '---\nname: m5-fixture\ndescription: Synthetic skill.\n---\nSynthetic skill body.\n'
 RULE = 'Synthetic managed rule.\n'
 MCP = {"id": "m5-fixture", "command": "/usr/bin/false", "args": ["--synthetic"]}
-GUARD = {"event": "PreToolUse", "matcher": "M5FixtureNeverMatches", "command": "/usr/bin/false"}
+GUARD = {"id": "m5-fixture", "event": "PreToolUse", "matcher": "M5FixtureNeverMatches", "command": "/usr/bin/false"}
 SOURCES = {'skill': SKILL, 'rule': RULE, 'mcp': json.dumps(MCP), 'guard': json.dumps(GUARD)}
 MINE = {"matcher": "Bash", "hooks": [{"type": "command", "command": "echo mine"}]}
 # The frozen expectations table (drafts/cli-distribution-expectations.md), rows of these three CLIs.
-# Grok Build merges every `hooks/*.json`; a guard without an `id` is named by its event and matcher.
+# Grok Build uses each guard's stable ID as its hook file name.
 CELLS = {
     ('claude', 'skill'): '.claude/skills/m5-fixture/SKILL.md', ('claude', 'mcp'): '.claude.json',
     ('claude', 'rule'): '.claude/CLAUDE.md', ('claude', 'guard'): '.claude/settings.json',
@@ -31,7 +31,7 @@ CELLS = {
     ('codex', 'rule'): '.codex/AGENTS.md', ('codex', 'guard'): '.codex/hooks.json',
     ('grok', 'skill'): '.grok/skills/m5-fixture/SKILL.md', ('grok', 'mcp'): '.grok/config.toml',
     ('grok', 'rule'): '.grok/AGENTS.md',
-    ('grok', 'guard'): '.grok/hooks/pretooluse-m5fixturenevermatches.json',
+    ('grok', 'guard'): '.grok/hooks/m5-fixture.json',
 }
 DIRECTORIES = {'claude', 'claude/.claude', 'claude/.claude/skills', 'claude/.claude/skills/m5-fixture',
                'codex', 'codex/.agents', 'codex/.agents/skills', 'codex/.agents/skills/m5-fixture', 'codex/.codex',
@@ -114,6 +114,19 @@ class CliAdapterTests(FakeHomes):
         self.assertIsNone(self.hash_of(disabled))
         self.assertEqual((sync.run(self.backend, write=True), sync.run(self.backend, write=False)), ([], []))
         self.assertEqual(self.tree(), tree)
+
+    def test_grok_guards_need_ids_and_same_matcher_keeps_separate_targets(self):
+        no_id = {key: value for key, value in GUARD.items() if key != 'id'}
+        missing = self.register('guard', 'grok', json.dumps(no_id))
+        first = self.register('guard', 'grok', json.dumps(GUARD))
+        second = self.register('guard', 'grok', json.dumps({**GUARD, 'id': 'other-guard', 'command': '/bin/true'}))
+        self.assertEqual(sync.run(self.backend, write=True), ['corrupt:grok:guard'])
+        hooks = self.homes['grok'] / '.grok/hooks'
+        self.assertEqual({path.name for path in hooks.iterdir()}, {'m5-fixture.json', 'other-guard.json'})
+        self.assertIsNone(self.hash_of(missing))
+        for row, name in ((first, 'm5-fixture.json'), (second, 'other-guard.json')):
+            self.assertEqual(self.hash_of(row), digest((hooks / name).read_bytes()))
+        self.assertEqual(sync.run(self.backend, write=False), ['corrupt:grok:guard'])
 
     def test_check_reports_drift_of_managed_content_only_and_never_writes(self):
         for cli, kind in CELLS:
@@ -233,25 +246,24 @@ class SourceTests(unittest.TestCase):
             self.corrupt('claude', 'guard', json.dumps(item))
         for content in (b'[]', b'"text"', b'NaN', b'{', b'\xff\xfe', b'', b'{"id": "m5-fixture", "command": "x", "args": [NaN]}'):
             self.corrupt('codex', 'mcp', content)
-        self.assertEqual(adapters.find('kimi', 'skill'), None)
+        self.assertEqual(adapters.find('kimi', 'skill').relative_path(SKILL.encode()),
+                         '.kimi-code/skills/m5-fixture/SKILL.md')
 
-    def test_hook_files_are_named_by_id_else_event_and_matcher(self):
+    def test_hook_files_require_safe_ids_and_use_them_as_names(self):
         grok = adapters.find('grok', 'guard')
-        self.assertEqual(grok.relative_path(json.dumps({**GUARD, 'id': 'm5-fixture'}).encode()), '.grok/hooks/m5-fixture.json')
-        self.assertEqual(grok.relative_path(json.dumps({**GUARD, 'id': 'm5-fixture', 'timeout': 3}).encode()),
+        self.assertEqual(grok.relative_path(SOURCES['guard'].encode()), CELLS['grok', 'guard'])
+        self.assertEqual(grok.relative_path(json.dumps({**GUARD, 'timeout': 3}).encode()),
                          '.grok/hooks/m5-fixture.json')
-        self.assertEqual(single(json.loads(grok.render(None, json.dumps({**GUARD, 'id': 'm5-fixture'}).encode()).decode())
+        self.assertEqual(grok.relative_path(json.dumps({**GUARD, 'id': 'another-guard'}).encode()),
+                         '.grok/hooks/another-guard.json')
+        self.assertEqual(single(json.loads(grok.render(None, SOURCES['guard'].encode()).decode())
                                ['hooks']['PreToolUse'])['hooks'],
                          [{"type": "command", "command": GUARD['command']}])
-        self.assertEqual(grok.relative_path(SOURCES['guard'].encode()), CELLS['grok', 'guard'])
-        self.assertEqual(grok.relative_path(json.dumps({'event': 'PreToolUse', 'command': 'x'}).encode()),
-                         '.grok/hooks/pretooluse-all.json')
-        self.assertEqual(grok.relative_path(json.dumps({'event': 'Stop', 'matcher': 'Bash|Write', 'command': 'x'}).encode()),
-                         '.grok/hooks/stop-bash-write.json')
-        long = grok.relative_path(json.dumps({'event': 'PreToolUse', 'matcher': 'x' * 60, 'command': 'x'}).encode())
-        self.assertEqual((len(Path(long).name) <= 48, long), (True, grok.relative_path(json.dumps(
-            {'event': 'PreToolUse', 'matcher': 'x' * 60, 'command': 'x'}).encode())))
-        for item in ({**GUARD, 'id': '../x'}, {**GUARD, 'id': None}, {**GUARD, 'id': '.hidden'}, {**GUARD, 'id': 'a/b'}, {**GUARD, 'id': ''}):
+        for item in ({'event': 'PreToolUse', 'matcher': GUARD['matcher'], 'command': GUARD['command']},
+                     {'event': 'PreToolUse', 'command': 'x'},
+                     {'event': 'Stop', 'matcher': 'Bash|Write', 'command': 'x'},
+                     {**GUARD, 'id': '../x'}, {**GUARD, 'id': None}, {**GUARD, 'id': '.hidden'},
+                     {**GUARD, 'id': 'a/b'}, {**GUARD, 'id': ''}, {**GUARD, 'id': 'x' * 65}):
             self.corrupt('grok', 'guard', json.dumps(item))
 
     def test_values_render_into_json_and_toml_and_read_back(self):
