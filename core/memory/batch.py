@@ -15,6 +15,9 @@ from .preview import TARGET
 
 TEMP_PREFIX = '.anpai-memory-'
 AFTER_WRITE = 'memory_after_first_write'
+# Directories a batch may create files in: the shared memory area and the two
+# knowledge proposal directories. Only the first is the readable memory index.
+AREAS = ('03.knowledge/memory', '03.knowledge/lessons', '03.knowledge/runbooks')
 
 
 class Interrupted(Exception):
@@ -33,12 +36,30 @@ def digest(content):
     return hashlib.sha256(content).hexdigest()
 
 
-def area(workspace, *, create=False):
-    """`<workspace>/03.knowledge/memory` with no symlink on the way; created only on request."""
+def _relative(relative):
+    if not isinstance(relative, str):
+        raise BatchError(f'not a knowledge path: {relative!r}')
+    path = PurePosixPath(relative)
+    if path.is_absolute() or path.as_posix() != relative or '\\' in relative or '\0' in relative:
+        raise BatchError(f'not a knowledge path: {relative!r}')
+    return path
+
+
+def _directory(path):
+    if len(path.parts) != 3 or '/'.join(path.parts[:2]) not in AREAS or path.name in ('', '.', '..'):
+        raise BatchError(f'not a knowledge path: {path.as_posix()!r}')
+    return path.parts[:2]
+
+
+def area(workspace, *, create=False, path=None):
+    """`<workspace>/03.knowledge/<area>` with no symlink on the way; created only on request.
+
+    Without `path` this is the shared memory area. With an allowlisted knowledge `path`
+    it is that path's own directory, so a batch never writes beside another area."""
     root = Path(workspace)
     if not root.is_absolute():
         raise BatchError('workspace must be an absolute path')
-    parts = PurePosixPath(TARGET).parts
+    parts = PurePosixPath(TARGET).parts if path is None else _directory(_relative(path))
     chain = [root, *(root.joinpath(*parts[:count]) for count in range(1, len(parts) + 1))]
     for part in chain:
         if part.is_symlink():
@@ -52,11 +73,11 @@ def area(workspace, *, create=False):
 
 
 def target(folder, relative):
-    """The absolute path of one shared entry; only `03.knowledge/memory/<name>` is accepted."""
-    path = PurePosixPath(relative)
-    if (path.is_absolute() or path.as_posix() != relative or len(path.parts) != 3 or path.parts[:2] != PurePosixPath(TARGET).parts
-            or path.name in ('', '.', '..') or '\\' in relative or '\0' in relative):
-        raise BatchError(f'not a shared memory path: {relative!r}')
+    """The absolute path of one entry: `<area>/<name>`, where `<area>` is `folder`'s own allowlisted directory."""
+    path = _relative(relative)
+    _directory(path)
+    if folder.name != path.parts[1] or folder.parent.name != '03.knowledge':
+        raise BatchError(f'not a path in this knowledge directory: {relative!r}')
     return folder / path.name
 
 

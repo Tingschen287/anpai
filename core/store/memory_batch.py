@@ -18,6 +18,9 @@ import re
 from .sqlite import StoreError, _json, _now
 
 ROLLBACKABLE = ('done', 'unknown', 'failed')
+# Only the shared memory area is the readable index. A lesson or runbook file belongs to
+# its knowledge proposal and is never a shared-memory entry.
+_INDEXED = '03.knowledge/memory/'
 _BATCH = 'id,decision_id,preview_id,principal,state,auto_replays,detail,created_at,updated_at'
 _ITEM = 'seq,item_id,path,sha256,kind,source,state,existed,prior_sha256,prior_mode,prior_index,intent_dev,intent_ino'
 _INDEX = 'path,id,sha256,batch_id,item_id,preview_id,kind,registered_at'
@@ -177,7 +180,7 @@ class MemoryBatches:
             if not row['existed'] and current is not None:
                 raise StoreError('CONFLICT', 'the target has acquired another index entry')
             self.db.execute("UPDATE memory_batch_items SET state='written' WHERE batch_id=? AND seq=?", (batch_id, seq))
-            if not row['existed']:
+            if not row['existed'] and row['path'].startswith(_INDEXED):
                 self._upsert(row['path'], row['sha256'], row['kind'], batch_id, row['item_id'], row['preview_id'])
 
     def finish(self, batch_id, state, *, detail=None):

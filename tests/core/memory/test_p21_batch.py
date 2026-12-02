@@ -381,7 +381,10 @@ class BatchTests(unittest.TestCase):
         self.assertEqual((status, body['error']['code']), (403, 'FORBIDDEN'))
 
     def test_approval_under_the_decision_rule_rechecks_and_stages_once(self):
-        """A signed approval satisfies the pending local rule and appends an allow recheck."""
+        """A signed approval satisfies the pending local rule and appends an allow recheck.
+
+        The P15 recheck of local Decisions (`core.backend.gate`) is on this branch, so the
+        answer is 201 and the batch completes; the owner authorised this expectation on 11-26."""
         document = self.preview('gap')
         action, _ = self.propose(document, ('preference',), 'gap')
         proof = self.backend.proofs.issue(b'p21', uuid.uuid4().hex, action['decision_id'], '批准')['proof']
@@ -397,6 +400,27 @@ class BatchTests(unittest.TestCase):
                          [('decision', None), ('allow', 'approval')])
         self.assertEqual(self.call('POST', path, body, key='gap')[0], 201)
         self.assertEqual(len(self.observe('batches')), 1)
+
+    def test_without_an_approved_decision_no_batch_exists_and_nothing_is_written(self):
+        """P21 on its own: a pending Decision stages nothing, the writer has nothing to apply, and the
+        journal's own entry point refuses a Decision nobody answered."""
+        from core.memory.batch_actions import _selection, _targets
+        document = self.preview('unanswered')
+        action, _ = self.propose(document, ('preference',), 'unanswered')
+        self.backend.memory_writer.wake()
+        self.settled()
+        self.assertEqual((self.observe('batches'), self.entries(), list(self.shared.iterdir())), ([], {}, []))
+        arguments = self.store.get_action_invocation(action['id'])['arguments']  # the view masks the preview id
+        items = _targets(self.backend, _selection(self.backend, arguments))
+        with self.assertRaises(StoreError) as refused:
+            MemoryBatches(self.store).stage(uuid.uuid4().hex, decision_id=action['decision_id'],
+                                            preview_id=arguments['preview_id'], principal=LOCAL, items=items)
+        self.assertEqual(refused.exception.code, 'HUMAN_PROOF_REQUIRED')
+        status, _ = self.answer(action['decision_id'], '拒绝', 'unanswered-reject')
+        self.assertEqual((status, self.store.get_action_invocation(action['id'])['status']), (201, 'denied'))
+        self.backend.memory_writer.wake()
+        self.settled()
+        self.assertEqual((self.observe('batches'), list(self.shared.iterdir())), ([], []))
 
     def test_index_existing_registers_shared_files_through_the_product(self):
         paths = [self.shared / name for name in ('control.md', 'other-batch.md')]

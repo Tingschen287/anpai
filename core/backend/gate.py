@@ -143,6 +143,33 @@ def _valid_session(store, gate, action):
         return False
 
 
+def _local_decision(store, gate, decision, kind, invocation):
+    """A local action a human just answered: the rule is read again at answer time.
+
+    The catalog must still say local and not deny, and the P15 policy must not have
+    tightened since this invocation's first check. An approval that passes is `queued`
+    for its domain handler; a refusal, or anything else, ends `denied`."""
+    current = store.get_decision(decision['id'])
+    action = current.get('action') or {}
+    if (current != decision or current['state'] != 'answered' or kind not in ('approval', 'denial')
+            or (current['answer'] == current['action_approve_option']) != (kind == 'approval')
+            or invocation['status'] != 'awaiting_decision' or invocation['decision_id'] != current['id']
+            or invocation['action'] != action.get('action') or invocation['arguments'] != action.get('arguments')):
+        raise StoreError('HUMAN_PROOF_REQUIRED')
+    if kind == 'denial':
+        return store.record_gate_check(invocation['id'], 'deny', shadow=True, decision_id=current['id'],
+                                       decision_proof='denial', status='denied')
+    prior, present = _before_invocation(store, invocation['id']), current_policy(store)
+    try:
+        rechecked = gate.evaluate(gate.filter_request(action))
+        allowed = (rechecked['effect'] == 'local' and rechecked['outcome'] != 'deny'
+                   and not tightened(prior, present))
+    except (ValueError, TypeError):
+        allowed = False
+    return store.record_gate_check(invocation['id'], 'allow' if allowed else 'deny', shadow=not allowed,
+        decision_id=current['id'], decision_proof='approval', status='queued' if allowed else 'denied')
+
+
 def record_decision_gate(store, decision, kind):
     action = decision.get('action') or {}
     special = action.get('target') == {'kind': 'core'} and action.get('action') in ('guarded_tool', 'set_gate_policy')
@@ -160,6 +187,8 @@ def record_decision_gate(store, decision, kind):
                     raise StoreError('FORBIDDEN') from None
                 return gate.record_decision(store, decision, kind)
             raise
+        if existing['effect'] == 'local':
+            return _local_decision(store, gate, decision, kind, existing)
         base = getattr(gate, '_p15_base_evaluate', None)
         if (base is None or existing['effect'] != 'external' or kind != 'approval'):
             return gate.record_decision(store, decision, kind)

@@ -244,7 +244,7 @@ class _Writer:
             with backend.action_gate.local_action_lock:
                 self.journal.start(batch_id)
                 items = self.journal.items(batch_id)
-                folder = area(workspace(backend), create=True)
+                folder = area(workspace(backend), create=True, path=items[0]['path'])
                 write_all(folder, batch_id, items, self.journal, self._content, self._checkpoint)
                 self.journal.finish(batch_id, 'done')
         except Interrupted:

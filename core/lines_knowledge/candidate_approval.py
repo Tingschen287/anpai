@@ -15,7 +15,6 @@ KEY = ('core', None, ACTION)
 REGISTRATION = {'effect': 'local', 'outcome': 'decision', 'parameters': {
     'type': 'object', 'properties': {'candidate_id': {'type': 'string', 'minLength': 1}},
     'required': ['candidate_id'], 'additionalProperties': False}}
-_LOCAL_ANSWERS = {ACTION, 'memory_propose'}
 
 
 def _advertise(backend):
@@ -23,24 +22,9 @@ def _advertise(backend):
 
 
 def startup(backend):
+    """Before the listener accepts: the rule, the batch writer's completion hook, the
+    restart check, and a new Decision for every proposal that predates action records."""
     _advertise(backend)
-    if not getattr(backend, '_p19_answer_recheck', False):
-        original_recheck = backend.record_decision_gate
-
-        def recheck(store, decision, kind):
-            try:
-                invocation = store.get_action_invocation(decision_id=decision['id'])
-            except StoreError as error:
-                if error.code == 'NOT_FOUND':
-                    return original_recheck(store, decision, kind)
-                raise
-            action = decision.get('action') or {}
-            if invocation['effect'] != 'local' or action.get('action') not in _LOCAL_ANSWERS:
-                return original_recheck(store, decision, kind)
-            return _local_recheck(backend.action_gate, store, decision, kind, invocation)
-
-        backend.record_decision_gate = recheck
-        backend._p19_answer_recheck = True
     start_batches(backend)
     approvals = CandidateApprovals(backend.store)
     writer = backend.memory_writer
@@ -55,6 +39,8 @@ def startup(backend):
         writer.write = write
         writer._p19_candidate_completion = True
     approvals.complete_done()
+    from . import review_proposals
+    review_proposals.reissue_legacy(backend)
 
 
 def prepare(backend, decision):
@@ -74,25 +60,14 @@ def prepare(backend, decision):
     return saved
 
 
-def _local_recheck(gate, store, decision, kind, invocation):
-    current = store.get_decision(decision['id'])
-    action = current.get('action') or {}
-    if (current != decision or current['state'] != 'answered' or kind not in ('approval', 'denial')
-            or (current['answer'] == current['action_approve_option']) != (kind == 'approval')
-            or invocation['status'] != 'awaiting_decision'
-            or invocation['action'] != action.get('action') or invocation['arguments'] != action.get('arguments')):
-        raise StoreError('HUMAN_PROOF_REQUIRED')
-    try:
-        checked = gate.evaluate(gate.filter_request(action))
-    except (ValueError, TypeError):
-        raise StoreError('FORBIDDEN') from None
-    allowed = kind == 'approval' and checked['effect'] == 'local' and checked['outcome'] != 'deny'
-    outcome = 'allow' if allowed else 'deny'
-    return store.record_gate_check(invocation['id'], outcome, shadow=not allowed,
-        decision_id=current['id'], decision_proof=kind, status='queued' if allowed else 'denied')
-
-
 def record_answer(ctx, updated, kind, checked):
+    """Inside the answer's transaction, after the P15 gate recorded its recheck as `checked`.
+
+    The write is bound to what the human saw: the diff generated from the candidate's bytes
+    must equal both the bundled diff and the diff the formal Decision view displays. A view
+    that masks part of the diff means the human approved text they never saw, so nothing is
+    written; the approval closes denied and the candidate comes back as a verifiable proposal.
+    """
     from . import review_proposals
 
     arguments = updated['action']['arguments']
@@ -114,8 +89,10 @@ def record_answer(ctx, updated, kind, checked):
     diff = review_proposals.added_diff(proposal['path'], text)
     if diff != proposal['diff'] or hashlib.sha256(diff.encode()).hexdigest() != proposal['diff_sha256']:
         raise StoreError('CONFLICT', 'reviewed diff no longer matches candidate bytes')
+    if review_proposals.displayed(updated, ctx.redaction_values()) != diff:
+        return review_proposals.reissue(ctx, candidate, proposal, previous=updated, text=text, invocation=checked)
     try:
-        current = inspect(area(workspace(ctx)), proposal['path'])
+        current = inspect(area(workspace(ctx), path=proposal['path']), proposal['path'])
     except BatchError as error:
         raise StoreError(error.code, error.detail) from None
     if current['existed']:
