@@ -128,6 +128,42 @@ class CliAdapterTests(FakeHomes):
             self.assertEqual(self.hash_of(row), digest((hooks / name).read_bytes()))
         self.assertEqual(sync.run(self.backend, write=False), ['corrupt:grok:guard'])
 
+    def test_same_id_guard_update_replaces_the_command_and_keeps_other_guards(self):
+        hooks = self.homes['grok'] / '.grok/hooks'
+        hooks.mkdir(parents=True)
+        user_file = hooks / 'user-guard.json'
+        user_bytes = json.dumps({'hooks': {'PreToolUse': [MINE]}}, indent=2).encode() + b'\n'
+        user_file.write_bytes(user_bytes)
+        first = self.register('guard', 'grok', json.dumps(GUARD))
+        other = self.register('guard', 'grok', json.dumps({**GUARD, 'id': 'other-guard'}))
+        self.assertEqual(sync.run(self.backend, write=True), [])
+        other_bytes = (hooks / 'other-guard.json').read_bytes()
+        self.store.m5.set_distribution_enabled(first['id'], False)
+        updated = self.register('guard', 'grok', json.dumps({**GUARD, 'command': '/bin/true'}))
+        self.assertEqual(sync.run(self.backend, write=True), [])
+        written = (hooks / 'm5-fixture.json').read_bytes()
+        self.assertEqual(json.loads(written)['hooks']['PreToolUse'], [group({**GUARD, 'command': '/bin/true'})])
+        self.assertEqual(self.hash_of(updated), digest(written))
+        self.assertEqual(((hooks / 'other-guard.json').read_bytes(), self.hash_of(other)), (other_bytes, digest(other_bytes)))
+        self.assertEqual(user_file.read_bytes(), user_bytes)
+        self.assertEqual(sync.run(self.backend, write=False), [])
+
+    def test_grok_refuses_ambiguous_update_without_touching_destination(self):
+        first = self.register('guard', 'grok', json.dumps(GUARD))
+        self.assertEqual(sync.run(self.backend, write=True), [])
+        path = self.homes['grok'] / CELLS['grok', 'guard']
+        document = json.loads(path.read_bytes())
+        user = {"matcher": GUARD['matcher'], "hooks": [{"type": "command", "command": "echo user"}]}
+        document['hooks']['PreToolUse'].insert(0, user)
+        original = json.dumps(document).encode()
+        path.write_bytes(original)
+        self.store.m5.set_distribution_enabled(first['id'], False)
+        updated = self.register('guard', 'grok', json.dumps({**GUARD, 'command': '/bin/true'}))
+        self.assertEqual(sync.run(self.backend, write=True),
+                         ['corrupt:grok:guard:.grok/hooks/m5-fixture.json'])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertIsNone(self.hash_of(updated))
+
     def test_check_reports_drift_of_managed_content_only_and_never_writes(self):
         for cli, kind in CELLS:
             self.register(kind, cli, SOURCES[kind])
@@ -265,6 +301,77 @@ class SourceTests(unittest.TestCase):
                      {**GUARD, 'id': '../x'}, {**GUARD, 'id': None}, {**GUARD, 'id': '.hidden'},
                      {**GUARD, 'id': 'a/b'}, {**GUARD, 'id': ''}, {**GUARD, 'id': 'x' * 65}):
             self.corrupt('grok', 'guard', json.dumps(item))
+            with self.assertRaises(Corrupt):
+                grok.render(None, json.dumps(item).encode())
+
+    def test_hook_file_update_replaces_its_guard_group_and_keeps_user_groups(self):
+        adapter = adapters.find('grok', 'guard')
+        old = json.dumps(GUARD).encode()
+        updated = json.dumps({**GUARD, 'command': '/bin/true'}).encode()
+        first = adapter.render(None, old)
+        self.assertEqual(adapter.render(first, old), first)
+        second = adapter.render(first, updated)
+        self.assertEqual(adapter.render(second, updated), second)
+        commands = [item['hooks'][0]['command'] for item in json.loads(second)['hooks']['PreToolUse']]
+        self.assertEqual(commands, ['/bin/true'])
+        duplicated = {"hooks": {"PreToolUse": [group(GUARD), group({**GUARD, 'command': '/bin/true'})]}}
+        with self.assertRaises(Corrupt):
+            adapter.render(json.dumps(duplicated).encode(), updated)
+        mine = {"matcher": "UserTool", "hooks": [{"type": "command", "command": "echo user"}]}
+        user = {"model": "fixture", "hooks": {"PreToolUse": [mine, group(GUARD)],
+                                              "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]}}
+        kept = json.loads(adapter.render(json.dumps(user, indent=2).encode(), updated))
+        self.assertEqual((kept['model'], kept['hooks']['Stop'], kept['hooks']['PreToolUse']),
+                         ('fixture', user['hooks']['Stop'], [mine, group({**GUARD, 'command': '/bin/true'})]))
+        user_single = {"model": "fixture", "hooks": {"PreToolUse": [mine],
+                                                     "Stop": [{"hooks": [{"type": "command", "command": "echo stop"}]}]}}
+        kept_single = json.loads(adapter.render(json.dumps(user_single).encode(), old))
+        self.assertEqual((kept_single['model'], kept_single['hooks']['Stop'], kept_single['hooks']['PreToolUse']),
+                         ('fixture', user_single['hooks']['Stop'], [mine, group(GUARD)]))
+        foreign = {"hooks": {"PreToolUse": [mine, {"matcher": "Other", "hooks": [{"type": "command", "command": "echo other"}]}]}}
+        added = json.loads(adapter.render(json.dumps(foreign).encode(), old))['hooks']['PreToolUse']
+        self.assertEqual(added[:2], foreign['hooks']['PreToolUse'])
+        self.assertEqual(added[2], group(GUARD))
+        for bad in (b'{"hooks": {"PreToolUse": {}}}', b'{"hooks": {"PreToolUse": [123]}}'):
+            with self.assertRaises(Corrupt):
+                adapter.render(bad, old)
+
+    def test_grok_refuses_ambiguous_same_matcher_or_multi_handler_groups(self):
+        adapter = adapters.find('grok', 'guard')
+        updated = json.dumps({**GUARD, 'command': '/bin/true'}).encode()
+        user = {"matcher": GUARD['matcher'], "hooks": [{"type": "command", "command": "echo user"}]}
+        managed = group(GUARD)
+        multi = {**managed, "hooks": [*managed['hooks'], *user['hooks']]}
+        for groups in ([user, managed], [managed, user], [multi]):
+            with self.subTest(groups=groups):
+                original = json.dumps({"hooks": {"PreToolUse": groups}}).encode()
+                with self.assertRaises(Corrupt):
+                    adapter.render(original, updated)
+        for handler in ({"type": "http", "url": "https://example.invalid"}, "invalid"):
+            with self.subTest(handler=handler):
+                original = json.dumps({"hooks": {"PreToolUse": [{**managed, "hooks": [handler]}]}}).encode()
+                with self.assertRaises(Corrupt):
+                    adapter.render(original, updated)
+
+    def test_grok_adds_guard_without_taking_over_a_lone_user_group(self):
+        adapter = adapters.find('grok', 'guard')
+        for event, matcher in (('Stop', GUARD['matcher']), ('PreToolUse', 'UserTool')):
+            with self.subTest(event=event, matcher=matcher):
+                user = {"matcher": matcher, "hooks": [{"type": "command", "command": "echo user"}]}
+                original = {"hooks": {event: [user]}}
+                expected = json.loads(json.dumps(original))
+                expected['hooks'].setdefault(GUARD['event'], []).append(group(GUARD))
+                self.assertEqual(json.loads(adapter.render(json.dumps(original).encode(), SOURCES['guard'].encode())),
+                                 expected)
+
+    def test_grok_update_keeps_existing_group_fields(self):
+        adapter = adapters.find('grok', 'guard')
+        managed = {**group(GUARD), "user_field": True}
+        original = {"hooks": {"PreToolUse": [managed]}}
+        updated = {**GUARD, 'command': '/bin/true'}
+        expected = {"hooks": {"PreToolUse": [{**group(updated), "user_field": True}]}}
+        self.assertEqual(json.loads(adapter.render(json.dumps(original).encode(), json.dumps(updated).encode())),
+                         expected)
 
     def test_values_render_into_json_and_toml_and_read_back(self):
         entry = {"command": "x", "args": ["a b", "it's", 'say "hi"', 'line\nbreak', 'tab\t'], "env": {"A": "1", "B": ""},

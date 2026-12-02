@@ -12,6 +12,10 @@ class Guard(HookFile):
             raise Corrupt('Grok guard needs a stable id')
         return super().relative_path(content)
 
+    def render(self, existing, content):
+        self.relative_path(content)
+        return super().render(existing, content)
+
 ADAPTERS = {
     'skill': Skill('.grok/skills'),
     'mcp': McpTable('.grok/config.toml'),

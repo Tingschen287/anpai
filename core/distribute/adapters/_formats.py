@@ -214,13 +214,40 @@ class Hooks:
 
 
 class HookFile(Hooks):
-    """One command hook group in its own file under `root`, named by `hook_file`."""
+    """One command hook group in its own file under `root`, named by `hook_file`.
+
+    A same-id command update replaces the single command at its event and matcher.
+    Other events and matchers may contain user hooks. Multiple matching groups or
+    handlers cannot be attributed to the guard by the filename alone.
+    """
 
     def __init__(self, root):
         self.root = root
 
     def relative_path(self, content):
         return f'{self.root}/{hook_file(content)}.json'
+
+    def render(self, existing, content):
+        event, group = hook_group(content)
+
+        def update(data):
+            groups = _slot(data, ['hooks', event], list)
+            if any(not isinstance(item, dict) for item in groups):
+                raise Corrupt(f'"{event}" must contain hook group objects')
+            matches = [item for item in groups if item.get('matcher') == group.get('matcher')]
+            if not matches:
+                groups.append(group)
+                return
+            if len(matches) > 1:
+                raise Corrupt('ambiguous hook groups: multiple matching groups')
+            handlers = matches[0].get('hooks')
+            if not isinstance(handlers, list) or len(handlers) != 1:
+                raise Corrupt('ambiguous hook group: expected one handler')
+            if not isinstance(handlers[0], dict) or handlers[0].get('type') != 'command':
+                raise Corrupt('hook group does not contain a command handler')
+            matches[0]['hooks'] = group['hooks']
+
+        return merged(existing, update)
 
 
 def _key(text):
