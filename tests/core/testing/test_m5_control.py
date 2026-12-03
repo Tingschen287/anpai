@@ -87,6 +87,19 @@ class M5ControlTests(unittest.TestCase):
                 self.assertEqual(self.http(base, path + '?project=a')[0], 401)
                 self.assertEqual(self.http(base, path + '?project=a', token, session='not-issued')[0], 403)
 
+    def test_load_sources_reports_product_files(self):
+        _, control, _, _ = self.service(test_mode=True)
+        result = call(control, {'op': 'm5', 'cmd': 'observe', 'channel': 'load_sources'})
+        self.assertTrue(result['ok'], result.get('error'))
+        records = result['records']
+        self.assertEqual({row['kind'] for row in records},
+                         {'core', 'graph', 'schedule', 'workspace', 'controller'})
+        source = Path(__file__).resolve().parents[3]
+        for row in records:
+            path = Path(row['path'])
+            self.assertTrue(path.is_relative_to(source), row)
+            self.assertTrue(path.is_file(), row)
+
     def test_control_seeds_projects_and_rejects_escape_and_unimplemented_domains(self):
         root, control, base, token = self.service(test_mode=True)
         self.assertEqual(stat.S_IMODE(control.stat().st_mode), 0o600)

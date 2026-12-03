@@ -7,11 +7,11 @@ import threading
 import uuid
 
 from core.api import APIError
-from core.backend.briefs import workspace
 from core.backend.events import atomic
 from core.backend.registry import caller
 from core.backend.sessions import load_text, save_text
 from core.memory.batch import BatchError, Interrupted, area, inspect, undo, verify, write_all
+from core.memory.workspace import root as workspace
 from core.plugin_host.schema import valid
 from core.store import StoreError
 from core.store.memory_batch import ROLLBACKABLE, MemoryBatches

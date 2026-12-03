@@ -36,7 +36,7 @@ def _report(backend, session_id, stage, memory_id):
 
 def read(backend, row, *, session_id=None):
     """Pin each directory and verify the indexed file and content ref without following symlinks."""
-    from core.backend.briefs import workspace
+    from core.memory.workspace import root as workspace
     from core.backend.events import rows
 
     try:

@@ -4,11 +4,11 @@ import hashlib
 import uuid
 
 from core.api import APIError
-from core.backend.briefs import workspace
 from core.backend.events import atomic
 from core.backend.sessions import load_text
 from core.memory.batch import TEMP_PREFIX, BatchError, area, inspect
 from core.memory.batch_actions import start_batches
+from core.memory.workspace import root as workspace
 from core.store import StoreError
 from core.store.candidate_approval import CandidateApprovals
 

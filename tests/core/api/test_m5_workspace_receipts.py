@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from core.api import LocalService
 from core.backend import Backend, ledger
+from core.memory.workspace import root as memory_workspace
 from core.store import Store
 
 
@@ -75,6 +76,14 @@ class WorkspaceReceiptTests(unittest.TestCase):
         status, body = self.call('GET', '/v1/content/' + action['output_ref']['sha256'])
         self.assertEqual(status, 200)
         return json.loads(body['text'])
+
+    def test_mount_switches_default_memory_workspace(self):
+        target = self.root / 'target'
+        target.mkdir()
+        self.assertNotEqual(memory_workspace(self.backend), target.resolve())
+        status, action = self.workspace('mount', 'mount-memory-root', path=str(target))
+        self.assertEqual((status, action['status']), (201, 'succeeded'))
+        self.assertEqual(memory_workspace(self.backend), target.resolve())
 
     def test_success_and_failure_receipts_are_written_by_the_store_once(self):
         with patch.object(Store, 'finish_local_action', autospec=True, wraps=Store.finish_local_action) as finish:

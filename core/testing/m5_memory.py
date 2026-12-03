@@ -4,12 +4,12 @@ import threading
 from pathlib import Path
 
 from core.api import APIError
-from core.backend.briefs import workspace
 from core.backend.memory_actions import load_preview
 from core.backend.registry import LOCAL
 from core.backend.sessions import save_text
 from core.memory import KINDS
 from core.memory.batch import AFTER_WRITE, Interrupted, area, verify
+from core.memory.workspace import root as workspace
 from core.store import StoreError
 from core.store.memory_batch import MemoryBatches
 
