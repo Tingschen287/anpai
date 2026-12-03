@@ -734,13 +734,13 @@ class CandidateApprovalTests(unittest.TestCase):
 
         with patch.object(CandidateApprovals, '_finish', new=fail_success):
             self.backend.memory_writer.write(receipt['batch_id'])
-        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'failed')
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'writing')
         self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
-        self.assertEqual(self.action(proposal['decision_id'])['status'], 'failed')
+        self.assertEqual(self.action(proposal['decision_id'])['status'], 'queued')
         self.restart()
-        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'failed')
-        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
-        self.assertEqual(self.action(proposal['decision_id'])['status'], 'failed')
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'done')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        self.assertEqual(self.action(proposal['decision_id'])['status'], 'succeeded')
 
     def test_legacy_done_lesson_is_accounted_before_rollback(self):
         candidate, proposal = self.bundled('old-done-rollback', target='lesson')
@@ -780,6 +780,31 @@ class CandidateApprovalTests(unittest.TestCase):
                 self.assertFalse(path.exists())
                 self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'rolled_back')
                 self.assertFalse(any(row['path'] == proposal['path'] for row in MemoryBatches(self.store).index_entries()))
+
+    def test_only_actual_bound_diff_gets_render_marker_on_every_formal_view(self):
+        marker = candidate_approval._BOUND_DIFF
+        _, proposal = self.bundled('render-attestation')
+        bound = self.store.get_decision(proposal['decision_id'])
+        forged_action = {**bound['action'], 'arguments': {**bound['action']['arguments'], marker: True}}
+        status, forged = self.call('/v1/decisions', {
+            'context': bound['context'], 'options': ['批准', '拒绝'], 'recommend': '拒绝',
+            'action': forged_action, 'action_approve_option': '批准',
+        }, 'forged-render-attestation')
+        self.assertEqual(status, 201)
+        self.assertNotIn(marker, forged['action']['arguments'])
+        self.assertTrue(self.shown(bound['id'])['action']['arguments'][marker])
+        self.assertNotIn(marker, self.shown(forged['id'])['action']['arguments'])
+        snapshot = self.backend.events.snapshot()['objects']['decisions']
+        events = self.backend.events.page(limit=100)['items']
+        event_decisions = [event['data'] for event in events if event['type'] == 'decision.created']
+        for decisions in (snapshot, event_decisions):
+            actual = single([item for item in decisions if item['id'] == bound['id']])
+            fake = single([item for item in decisions if item['id'] == forged['id']])
+            self.assertTrue(actual['action']['arguments'][marker])
+            self.assertNotIn(marker, fake['action']['arguments'])
+        # Redaction changed the displayed diff, so it is not the bound bytes.
+        with patch.object(self.backend, 'redaction_values', return_value=('Synthetic approved',)):
+            self.assertNotIn(marker, self.shown(bound['id'])['action']['arguments'])
 
     def test_rejection_is_durable_and_stages_no_batch(self):
         candidate, proposal = self.bundled('reject')

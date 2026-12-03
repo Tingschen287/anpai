@@ -54,7 +54,16 @@ enum DisplayText {
 /// What a decision row shows besides its context: options only while it is open, then the
 /// answer record it keeps, and a state line for a decision that no longer takes an answer.
 enum DecisionRow {
-    static func context(_ source: String) -> AttributedString { DisplayText.attributedVerbatim(source) }
+    static func context(_ decision: AnpaiAPI.Decision) -> AttributedString {
+        let source = decision.context
+        guard decision.action?.arguments["_anpai_bound_candidate_diff"] == .bool(true),
+              let boundary = source.range(of: "\n\n") else { return DisplayText.attributed(source) }
+        // Only the server-attested candidate diff is verbatim.  Its surrounding
+        // text still follows the same cleaning rules as every other Decision.
+        var result = DisplayText.attributed(String(source[..<boundary.upperBound]))
+        result += DisplayText.attributedVerbatim(String(source[boundary.upperBound...]))
+        return result
+    }
 
     static func showsOptions(_ decision: AnpaiAPI.Decision) -> Bool { decision.state == "open" }
 
@@ -344,7 +353,7 @@ struct DecisionsView: View {
                 if model.decisions.isEmpty { Text("暂无决定").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                 ForEach(model.decisions, id: \.id) { decision in
                     VStack(alignment: .leading, spacing: Space.s) {
-                        Text(DecisionRow.context(decision.context)).textSelection(.enabled)
+                        Text(DecisionRow.context(decision)).textSelection(.enabled)
                             .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
                             .font(.system(size: 15, weight: .medium))
                         if DecisionRow.showsOptions(decision) {

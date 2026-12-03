@@ -23,6 +23,36 @@ def _advertise(backend):
     backend.action_gate.catalog.setdefault(KEY, copy.deepcopy(REGISTRATION))
 
 
+_BOUND_DIFF = '_anpai_bound_candidate_diff'
+
+
+def _mark_bound_diff(backend, decision):
+    """Attach render-only metadata only to a Decision actually bound to this exact diff.
+
+    The action arguments object is already permitted by the A2 schema.  The marker is
+    never stored or used to authorize an action; remove any caller-supplied copy first.
+    """
+    action = decision.get('action')
+    arguments = action.get('arguments') if isinstance(action, dict) else None
+    if not isinstance(arguments, dict):
+        return
+    arguments.pop(_BOUND_DIFF, None)
+    try:
+        from . import review_proposals
+        stored = backend.store.get_decision(decision['id'])
+        bound = stored.get('action') or {}
+        candidate_id = (bound.get('arguments') or {}).get('candidate_id')
+        if bound.get('target') != {'kind': 'core'} or bound.get('action') != ACTION or not isinstance(candidate_id, str):
+            return
+        proposal = review_proposals.get(backend.store, candidate_id)
+        shown = review_proposals.displayed(decision, (), already_displayed=True)
+        if (proposal['decision_id'] == decision['id'] and shown == proposal['diff']
+                and hashlib.sha256(shown.encode()).hexdigest() == proposal['diff_sha256']):
+            arguments[_BOUND_DIFF] = True
+    except (StoreError, KeyError, TypeError, AttributeError):
+        return  # Missing, stale or malformed binding is always rendered as ordinary text.
+
+
 def _watch_formal_views(backend):
     """Bind every delivered Decision list, snapshot and event to its actual displayed diff."""
     from .review_proposals import observe_view
@@ -37,6 +67,7 @@ def _watch_formal_views(backend):
             observe_view(backend.store, item, before)
             if after != before:
                 observe_view(backend.store, item, after)
+            _mark_bound_diff(backend, item)
 
     def guarded_list(*args, **kwargs):
         before = backend.redaction_values()
@@ -58,7 +89,17 @@ def _watch_formal_views(backend):
         observe(items, before, backend.events.redaction_values())
         return result
 
+    def guarded_response(operation):
+        def call(*args, **kwargs):
+            status, decision = operation(*args, **kwargs)
+            if isinstance(decision, dict):
+                _mark_bound_diff(backend, decision)
+            return status, decision
+        return call
+
     backend.operations['get_decisions'] = guarded_list
+    for operation in ('post_decisions', 'post_decisions_id_answer'):
+        backend.operations[operation] = guarded_response(backend.operations[operation])
     backend.events.snapshot, backend.events.page = guarded_snapshot, guarded_page
 
 

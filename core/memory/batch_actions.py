@@ -248,12 +248,14 @@ class _Writer:
         backend = self.backend
         with self.lock:
             self.active.add(batch_id)
+        files_written = False
         try:
             with backend.action_gate.local_action_lock:
                 self.journal.start(batch_id)
                 items = self.journal.items(batch_id)
                 folder = area(workspace(backend), create=True, path=items[0]['path'])
                 write_all(folder, batch_id, items, self.journal, self._content, self._checkpoint)
+                files_written = True
                 # No observer can see a done candidate batch before its candidate and
                 # original action are recorded in the same store transaction.
                 from core.store.candidate_approval import CandidateApprovals
@@ -262,8 +264,14 @@ class _Writer:
                     CandidateApprovals(backend.store).complete(batch_id)
         except Interrupted:
             return True
-        except Exception as error:  # noqa: BLE001 - a handled failure keeps its detail; only a crash leaves `writing`
-            self._fail(batch_id, error)
+        except Exception as error:  # noqa: BLE001 - preserve a recoverable accounting interruption
+            if files_written:
+                # The file and index journal already committed.  Never turn an
+                # accounting error into a permanent write failure: startup proves
+                # ownership and hashes before completing a candidate batch.
+                logging.getLogger(__name__).warning('memory batch accounting deferred until recovery')
+            else:
+                self._fail(batch_id, error)
         finally:
             try:
                 # Completion belongs to the writer itself, including its first startup
