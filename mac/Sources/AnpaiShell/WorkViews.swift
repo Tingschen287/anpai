@@ -83,7 +83,7 @@ struct WorkView: View {
                                     Button { Task { await model.select(task.id); board = false } } label: {
                                         VStack(alignment: .leading, spacing: Space.xs) {
                                             Text(DisplayText.clean(task.title)).font(.system(size: 13, weight: .medium))
-                                            Text(DisplayText.clean(model.name(task.owner_bot))).font(.caption).foregroundStyle(.secondary)
+                                            Text(DisplayText.clean(model.name(task.owner_bot))).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark))
                                         }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.s)
                                             .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                                     }.buttonStyle(.plain).accessibilityIdentifier("work-card-\(task.id)")
@@ -112,7 +112,7 @@ struct WorkView: View {
                             ForEach(model.dispatchBlocks.reversed()) { block in
                                 VStack(alignment: .leading, spacing: Space.xs) {
                                     Text("\(dispatchRole(block.role)) · v\(block.task_revision) · \(SessionDate.label(block.created_at))")
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(ShellPalette.soft(scheme == .dark))
                                     Text(DisplayText.clean(block.summary))
                                     Text(DisplayText.clean(block.next_action))
                                 }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
@@ -120,7 +120,7 @@ struct WorkView: View {
                             }
                         }
                         Text("执行").font(.headline)
-                        if model.runs.isEmpty { Text("暂无执行").foregroundStyle(.secondary) }
+                        if model.runs.isEmpty { Text("暂无执行").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                         ForEach(Array(model.runs.enumerated()), id: \.element.id) { index, run in
                             VStack(alignment: .leading, spacing: Space.xs) {
                                 HStack {
@@ -132,9 +132,9 @@ struct WorkView: View {
                                 }
                                 if index > 0 && model.runs[index - 1].executor != run.executor {
                                     let previous = model.runs[index - 1]
-                                    HStack { Text("换人原因"); Text("未提供") }.foregroundStyle(.secondary)
+                                    HStack { Text("换人原因"); Text("未提供") }.foregroundStyle(ShellPalette.soft(scheme == .dark))
                                     if model.reasons[previous.id] != nil {
-                                        HStack { Text("上次执行错误"); Text(DisplayText.clean(model.reason(previous.id))) }.foregroundStyle(.secondary)
+                                        HStack { Text("上次执行错误"); Text(DisplayText.clean(model.reason(previous.id))) }.foregroundStyle(ShellPalette.soft(scheme == .dark))
                                     }
                                 }
                                 if let submission = model.graphSubmissions[run.id] {
@@ -149,12 +149,12 @@ struct WorkView: View {
                             }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                         }
                         Text("验收").font(.headline)
-                        if model.reviews.isEmpty { Text("暂无验收").foregroundStyle(.secondary) }
+                        if model.reviews.isEmpty { Text("暂无验收").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                         ForEach(model.reviews, id: \.id) { review in
                             HStack {
                                 Text(DisplayText.clean(model.name(review.reviewer_bot)))
                                 Text(taskStatus(review.verdict))
-                                Text("v\(review.revision)").foregroundStyle(.secondary)
+                                Text("v\(review.revision)").foregroundStyle(ShellPalette.soft(scheme == .dark))
                                 Spacer(); reference("查看", review.notes_ref)
                                     .accessibilityIdentifier("work-review-\(review.id)-notes")
                             }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
@@ -167,7 +167,7 @@ struct WorkView: View {
                         }
                     }.font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
                 }
-            } else { Text("选择一件活").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity) }
+            } else { Text("选择一件活").foregroundStyle(ShellPalette.soft(scheme == .dark)).frame(maxWidth: .infinity, maxHeight: .infinity) }
         }
         .onChange(of: model.selectedID) { _, id in if id != nil { board = false } }
         .task {
@@ -177,7 +177,7 @@ struct WorkView: View {
             VStack(alignment: .leading, spacing: Space.m) {
                 if let content = model.content {
                     Text(DisplayText.clean(content.body_ref.path)).font(.headline)
-                    Text(String(content.body_ref.sha256.prefix(12))).font(.caption).foregroundStyle(.secondary)
+                    Text(String(content.body_ref.sha256.prefix(12))).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark))
                     ScrollView { PlainExternalText(value: content.text).frame(maxWidth: .infinity, alignment: .leading) }
                 } else if let error = model.contentError { Text(error).foregroundStyle(.red) }
                 else { ProgressView() }

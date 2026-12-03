@@ -4,13 +4,14 @@ struct GraphPanelView: View {
     let panel: PluginPanel
     let graph: GraphPanelStore
     let actions: PanelActionStore
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Text(verbatim: panel.title).font(.system(size: 13, weight: .semibold))
             if graph.loading { ProgressView().controlSize(.small) }
             if let error = graph.error {
-                Text(verbatim: error.message).foregroundStyle(.secondary)
+                Text(verbatim: error.message).foregroundStyle(ShellPalette.soft(scheme == .dark))
                 if graph.authorized {
                     Button("刷新") { graph.reload() }.buttonStyle(.plain)
                 }
@@ -22,7 +23,7 @@ struct GraphPanelView: View {
                             HStack {
                                 Text(verbatim: project.displayName)
                                 if project.short_name?.isEmpty == false {
-                                    Text(verbatim: project.displayID).foregroundStyle(.secondary)
+                                    Text(verbatim: project.displayID).foregroundStyle(ShellPalette.soft(scheme == .dark))
                                 }
                                 if graph.projectID == project.id { Image(systemName: "checkmark") }
                             }
@@ -38,10 +39,10 @@ struct GraphPanelView: View {
                                         HStack {
                                             Text(verbatim: node.displayName)
                                             if node.short_name?.isEmpty == false {
-                                                Text(verbatim: node.displayID).foregroundStyle(.secondary)
+                                                Text(verbatim: node.displayID).foregroundStyle(ShellPalette.soft(scheme == .dark))
                                             }
-                                            Text(verbatim: node.displayStatus).foregroundStyle(.secondary)
-                                            if let latest = node.latest_attempt { Text("尝试 \(latest)").foregroundStyle(.secondary) }
+                                            Text(verbatim: node.displayStatus).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                                            if let latest = node.latest_attempt { Text("尝试 \(latest)").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                                             if graph.nodeID == node.id { Image(systemName: "checkmark") }
                                         }
                                     }.buttonStyle(.plain)
@@ -80,7 +81,7 @@ struct GraphPanelView: View {
                                 Text(verbatim: "SHA-256: \(item.displayHash)")
                                     .textSelection(.enabled)
                                 Text(graph.detail?.id == item.id ? "已核验" : "未核验")
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(ShellPalette.soft(scheme == .dark))
                             }
                         }
                     }
@@ -98,12 +99,12 @@ struct GraphPanelView: View {
         case .idle:
             EmptyView()
         case .running:
-            Text("提交中…").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("提交中…").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
         case .succeeded(let result):
-            Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
         case .failed(let failure):
             HStack(spacing: Space.xxs) {
-                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                 Button("重试", action: retry).buttonStyle(.plain).font(.system(size: 11))
             }
         }

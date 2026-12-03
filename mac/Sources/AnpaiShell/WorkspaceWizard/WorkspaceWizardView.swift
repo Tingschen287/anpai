@@ -3,6 +3,7 @@ import SwiftUI
 
 struct WorkspaceWizardView: View {
     let model: WorkspaceWizardModel
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.l) {
@@ -14,7 +15,7 @@ struct WorkspaceWizardView: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
-            Text(explanation).foregroundStyle(.secondary)
+            Text(explanation).foregroundStyle(ShellPalette.soft(scheme == .dark))
             HStack {
                 TextField("工作空间目录", text: binding(\.path))
                     .accessibilityIdentifier("workspace-path")
@@ -27,7 +28,7 @@ struct WorkspaceWizardView: View {
                     .accessibilityIdentifier("workspace-brief")
             }
             if let failure = model.failure {
-                Text(message(for: failure.code)).foregroundStyle(ShellPalette.blocked)
+                Text(message(for: failure.code)).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     .accessibilityIdentifier("workspace-failure")
             }
             HStack {

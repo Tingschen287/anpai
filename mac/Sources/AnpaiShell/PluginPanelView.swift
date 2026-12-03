@@ -33,13 +33,14 @@ struct PanelTreeRow: Equatable {
 struct PluginPanelView: View {
     let panel: PluginPanel
     let actions: PanelActionStore
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(alignment: .leading, spacing: Space.xs) {
             Text(verbatim: panel.title).font(.system(size: 13, weight: .semibold))
             content.font(.system(size: 12))
             if panel.isTruncated {
-                Text(verbatim: "内容已截断").font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(verbatim: "内容已截断").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -114,12 +115,12 @@ struct PluginPanelView: View {
         case .idle:
             EmptyView()
         case .running:
-            Text("提交中…").font(.system(size: 11)).foregroundStyle(.secondary)
+            Text("提交中…").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
         case .succeeded(let result):
-            Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(.secondary)
+            Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
         case .failed(let failure):
             HStack(spacing: Space.xxs) {
-                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(.secondary)
+                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                 Button("重试", action: retry).buttonStyle(.plain).font(.system(size: 11))
             }
         }

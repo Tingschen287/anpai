@@ -115,7 +115,7 @@ public struct SettingsView: View {
                     .accessibilityIdentifier("upload-logo")
             }
             if imageFailed {
-                Text("图片读取失败").font(.system(size: 12)).foregroundStyle(ShellPalette.blocked)
+                Text("图片读取失败").font(.system(size: 12)).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
             }
         }
 
@@ -159,9 +159,9 @@ public struct SettingsView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace-health")
             } else if model.healthFailed {
-                Text("无法读取规约体检").foregroundStyle(ShellPalette.blocked)
+                Text("无法读取规约体检").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
             } else if wizard.selection?.mode == .disabled {
-                Text("规约未启用").foregroundStyle(.secondary)
+                Text("规约未启用").foregroundStyle(ShellPalette.soft(scheme == .dark))
             }
             if let distribution = model.diagnostics.distribution {
                 VStack(alignment: .leading, spacing: Space.xs) {
@@ -173,7 +173,7 @@ public struct SettingsView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace-distribution")
             } else if model.distributionFailed {
-                Text("无法读取分发检查").foregroundStyle(ShellPalette.blocked)
+                Text("无法读取分发检查").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
             }
         }
         .font(.system(size: 12))
@@ -188,7 +188,7 @@ public struct SettingsView: View {
         HStack {
             Text(title).fontWeight(.medium)
             Text(passed ? "通过" : "发现问题")
-                .foregroundStyle(passed ? Color.secondary : ShellPalette.blocked)
+                .foregroundStyle(passed ? ShellPalette.soft(scheme == .dark) : ShellPalette.blockedText(scheme == .dark))
         }
     }
 

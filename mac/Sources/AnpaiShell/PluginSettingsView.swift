@@ -20,12 +20,12 @@ struct PluginSettingsView: View {
                     Button("重新读取") { Task { await model.reload() } }
                         .buttonStyle(.plain)
                         .font(.system(size: 12))
-                        .foregroundStyle(ShellPalette.muted(dark))
+                        .foregroundStyle(ShellPalette.soft(dark))
                 }
             }
             if let failure = model.loadFailure {
                 Text(failure).font(.system(size: 12))
-                    .foregroundStyle(ShellPalette.blocked)
+                    .foregroundStyle(ShellPalette.blockedText(dark))
                     .accessibilityIdentifier("plugin-settings-error")
             }
             ScrollView {
@@ -38,7 +38,7 @@ struct PluginSettingsView: View {
                     }
                     if model.plugins.isEmpty && model.loadFailure == nil && !model.loading {
                         Text("没有已安装插件").font(.system(size: 12))
-                            .foregroundStyle(ShellPalette.muted(dark))
+                            .foregroundStyle(ShellPalette.soft(dark))
                     }
                 }
             }
@@ -59,13 +59,13 @@ struct PluginSettingsView: View {
                 Text(entry.displayName).font(.system(size: 13, weight: .medium))
                 if entry.bundled {
                     Text("内置").font(.system(size: 10))
-                        .foregroundStyle(ShellPalette.muted(dark))
+                        .foregroundStyle(ShellPalette.soft(dark))
                         .padding(.horizontal, 4)
                         .overlay(RoundedRectangle(cornerRadius: 3).stroke(ShellPalette.line(dark)))
                 }
                 Spacer()
                 Text(entry.displayRuntime).font(.system(size: 11))
-                    .foregroundStyle(ShellPalette.muted(dark))
+                    .foregroundStyle(ShellPalette.soft(dark))
                 Toggle("启用", isOn: Binding(get: { enabled },
                                             set: { model.setEnabled(entry.id, $0) }))
                     .labelsHidden()
@@ -74,7 +74,7 @@ struct PluginSettingsView: View {
                     .accessibilityIdentifier("plugin-enabled-\(entry.id)")
             }
             Text("v" + entry.displayVersion).font(.system(size: 11))
-                .foregroundStyle(ShellPalette.muted(dark))
+                .foregroundStyle(ShellPalette.soft(dark))
             if !entry.permissions.isEmpty {
                 HStack(spacing: Space.xxs) {
                     ForEach(entry.permissions, id: \.self) { permission in
@@ -100,13 +100,13 @@ struct PluginSettingsView: View {
                         .accessibilityIdentifier("plugin-cancel-\(entry.id)")
                     if let conflict = model.conflict(entry.id) {
                         Text(conflict).font(.system(size: 11))
-                            .foregroundStyle(ShellPalette.blocked)
+                            .foregroundStyle(ShellPalette.blockedText(dark))
                     }
                 }
                 .padding(.top, Space.xxs)
             } else if let conflict = model.conflict(entry.id) {
                 Text(conflict).font(.system(size: 11))
-                    .foregroundStyle(ShellPalette.blocked)
+                    .foregroundStyle(ShellPalette.blockedText(dark))
             }
         }
         .padding(.vertical, Space.xxs)
@@ -123,7 +123,7 @@ struct PluginSettingsView: View {
                     .fill(granted ? ShellPalette.hover(dark) : .clear))
                 .overlay(RoundedRectangle(cornerRadius: 4)
                     .stroke(granted ? ShellPalette.muted(dark) : ShellPalette.line(dark)))
-                .foregroundStyle(granted ? ShellPalette.text(dark) : ShellPalette.muted(dark))
+                .foregroundStyle(granted ? ShellPalette.text(dark) : ShellPalette.soft(dark))
         }
         .buttonStyle(.plain)
         .help(granted ? "撤销该项授权" : "授予该项权限")
@@ -138,7 +138,7 @@ struct PluginSettingsView: View {
                 Button("新建计划") { model.startNewPlan() }
                     .buttonStyle(.plain)
                     .font(.system(size: 12))
-                    .foregroundStyle(ShellPalette.muted(dark))
+                    .foregroundStyle(ShellPalette.soft(dark))
                     .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                     .accessibilityIdentifier("schedule-new")
             }
@@ -148,26 +148,26 @@ struct PluginSettingsView: View {
                         Text(plan.displayKind).font(.system(size: 12, weight: .medium))
                         Text(plan.displaySchedule + " · " + plan.displayTimezone)
                             .font(.system(size: 11))
-                            .foregroundStyle(ShellPalette.muted(dark))
+                            .foregroundStyle(ShellPalette.soft(dark))
                     }
                     Spacer()
                     Button("查看") { model.beginPlanEdit(plan.id) }
                         .buttonStyle(.plain)
                         .font(.system(size: 11))
-                        .foregroundStyle(ShellPalette.muted(dark))
+                        .foregroundStyle(ShellPalette.soft(dark))
                         .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                 }
             }
             if model.plans.isEmpty {
                 Text("没有定时计划").font(.system(size: 11))
-                    .foregroundStyle(ShellPalette.muted(dark))
+                    .foregroundStyle(ShellPalette.soft(dark))
             }
             if let draft = model.planDraft {
                 planForm(draft, dark: dark)
             }
             if let message = model.planMessage, message != model.planDraft?.timezoneValidationMessage {
                 Text(message).font(.system(size: 11))
-                    .foregroundStyle(model.planConflict ? ShellPalette.blocked : ShellPalette.muted(dark))
+                    .foregroundStyle(model.planConflict ? ShellPalette.blockedText(dark) : ShellPalette.soft(dark))
                     .accessibilityIdentifier("schedule-message")
             }
         }
@@ -202,7 +202,7 @@ struct PluginSettingsView: View {
                 .disabled(draft.mode == .edit)
             if let message = model.planMessage, message == draft.timezoneValidationMessage {
                 Text(message).font(.system(size: 11))
-                    .foregroundStyle(ShellPalette.blocked)
+                    .foregroundStyle(ShellPalette.blockedText(dark))
                     .accessibilityIdentifier("schedule-timezone-error")
             }
             HStack(spacing: Space.s) {
