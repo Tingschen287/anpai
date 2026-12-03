@@ -61,11 +61,12 @@ struct EventCenterView: View {
                         in: RoundedRectangle(cornerRadius: 8))
     }
     private func statusColor(_ event: AnpaiAPI.Event) -> Color {
-        switch event.processing?.status {
-        case "failed": .red
-        case "limited": .orange
-        case "pending": event.route == "ignore" ? ShellPalette.soft(scheme == .dark) : .blue
-        default: ShellPalette.soft(scheme == .dark)
+        let dark = scheme == .dark
+        return switch event.processing?.status {
+        case "failed": ShellPalette.blockedText(dark)
+        case "limited": ShellPalette.warningText(dark)
+        case "pending": event.route == "ignore" ? ShellPalette.soft(dark) : ShellPalette.pendingText(dark)
+        default: ShellPalette.soft(dark)
         }
     }
     private func detail(_ event: AnpaiAPI.Event) -> some View {
@@ -85,7 +86,7 @@ struct EventCenterView: View {
                     .disabled(model.retrying.contains(event.id))
                     .accessibilityIdentifier("event-retry-\(event.id)")
                     if model.retryFailures.contains(event.id) {
-                        Text("重试请求失败").foregroundStyle(.red)
+                        Text("重试请求失败").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                             .accessibilityIdentifier("event-retry-error-\(event.id)")
                     }
                 }
@@ -103,7 +104,7 @@ struct EventCenterView: View {
                     }
                     if let reason = event.processing?.reason { field("原因", reason, id: "event-detail-\(event.id)-reason") }
                     if let raw = model.raw { field("原文", raw, id: "event-detail-\(event.id)-raw") }
-                    else if model.rawError { Text("原文读取失败").foregroundStyle(.red).accessibilityIdentifier("event-raw-error") }
+                    else if model.rawError { Text("原文读取失败").foregroundStyle(ShellPalette.blockedText(scheme == .dark)).accessibilityIdentifier("event-raw-error") }
                 }
                 section("去了哪", id: "event-detail-\(event.id)-destination") {
                     field("去向", EventModel.route(event.route), id: "event-detail-\(event.id)-route")
@@ -122,13 +123,13 @@ struct EventCenterView: View {
                             if let draft = model.drafts[action.id] {
                                 field("草稿", draft, id: "event-action-\(action.id)-draft")
                             } else if model.draftFailures.contains(action.id) {
-                                Text("草稿读取失败").foregroundStyle(.red).accessibilityIdentifier("event-action-\(action.id)-error")
+                                Text("草稿读取失败").foregroundStyle(ShellPalette.blockedText(scheme == .dark)).accessibilityIdentifier("event-action-\(action.id)-error")
                             }
                         }.padding(Space.s).background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 8))
                     }
                     if model.actionsError || model.unreadableActions > 0 {
                         Text(model.actionsError ? "动作记录读取失败" : "动作记录读取失败：\(model.unreadableActions)")
-                            .foregroundStyle(.red).accessibilityIdentifier("event-actions-error")
+                            .foregroundStyle(ShellPalette.blockedText(scheme == .dark)).accessibilityIdentifier("event-actions-error")
                     }
                     ForEach(model.decisionIDs(decisions), id: \.self) { id in
                         Button { openDecision(id) } label: {

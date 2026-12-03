@@ -68,9 +68,9 @@ struct WorkView: View {
                     .help(board ? "查看详情" : "看板")
                     .accessibilityIdentifier("work-view-toggle")
             }.padding(.horizontal, Space.m).frame(height: Metrics.header).overlay(alignment: .bottom) { Hairline() }
-            if let error = model.error { Text(error).foregroundStyle(.red).padding(Space.s) }
+            if let error = model.error { Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark)).padding(Space.s) }
             if model.unreadableTasks > 0 {
-                Text("活读取失败：\(model.unreadableTasks)").font(.caption).foregroundStyle(.red)
+                Text("活读取失败：\(model.unreadableTasks)").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     .accessibilityIdentifier("work-task-failures")
             }
             if board {
@@ -100,11 +100,11 @@ struct WorkView: View {
                         if let projection = model.projection {
                             HStack {
                                 Text("项目状态"); Text(DisplayText.clean(projection.source_state))
-                                if !projection.applied { Text("未应用 · \(DisplayText.clean(projection.blocked_reason ?? ""))").foregroundStyle(.orange) }
+                                if !projection.applied { Text("未应用 · \(DisplayText.clean(projection.blocked_reason ?? ""))").foregroundStyle(ShellPalette.warningText(scheme == .dark)) }
                             }
-                        } else if model.projectionUnavailable { Text("项目状态不可用").foregroundStyle(.orange) }
+                        } else if model.projectionUnavailable { Text("项目状态不可用").foregroundStyle(ShellPalette.warningText(scheme == .dark)) }
                         if model.dispatchBlocksUnavailable {
-                            Text("派工记录读取失败").foregroundStyle(.red)
+                            Text("派工记录读取失败").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                                 .accessibilityIdentifier("work-dispatch-blocks-unavailable")
                         }
                         if !model.dispatchBlocks.isEmpty {
@@ -141,7 +141,7 @@ struct WorkView: View {
                                     Text(DisplayText.clean(submission))
                                         .accessibilityIdentifier("graph-submission-status-\(run.id)")
                                 }
-                                if model.handoffFailures.contains(run.id) { Text("交回读取失败").foregroundStyle(.red) }
+                                if model.handoffFailures.contains(run.id) { Text("交回读取失败").foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
                                 ForEach(model.handoffs[run.id] ?? [], id: \.sha256) { ref in
                                     reference("交回", ref)
                                         .accessibilityIdentifier("work-handoff-\(run.id)-\(ref.sha256)")
@@ -179,7 +179,7 @@ struct WorkView: View {
                     Text(DisplayText.clean(content.body_ref.path)).font(.headline)
                     Text(String(content.body_ref.sha256.prefix(12))).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark))
                     ScrollView { PlainExternalText(value: content.text).frame(maxWidth: .infinity, alignment: .leading) }
-                } else if let error = model.contentError { Text(error).foregroundStyle(.red) }
+                } else if let error = model.contentError { Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
                 else { ProgressView() }
                 HStack { Spacer(); Button("关闭") { showingContent = false }.accessibilityIdentifier("work-content-close") }
             }.padding(Space.l).frame(minWidth: 500, minHeight: 350)

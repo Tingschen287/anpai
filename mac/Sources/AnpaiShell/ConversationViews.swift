@@ -168,7 +168,7 @@ struct ConversationView: View {
         @Bindable var model = model
         VStack(spacing: 0) {
             HStack {
-                Text(model.connection).foregroundStyle(model.connection == "已连接" ? ShellPalette.soft(scheme == .dark) : Color.red)
+                Text(model.connection).foregroundStyle(model.connection == "已连接" ? ShellPalette.soft(scheme == .dark) : ShellPalette.blockedText(scheme == .dark))
                 if let session = model.selectedSession { Text("· \(status(session.state))") }
                 Spacer()
                 if model.selectedBot != nil {
@@ -283,12 +283,12 @@ struct ConversationView: View {
               }
             }
             if model.unreadableMessages > 0 {
-                Text("消息读取失败：\(model.unreadableMessages)").font(.caption).foregroundStyle(.red)
+                Text("消息读取失败：\(model.unreadableMessages)").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     .accessibilityIdentifier("conversation-history-failures")
             }
             if let message = model.message {
                 HStack {
-                    Text(message).foregroundStyle(.red)
+                    Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     Spacer()
                     if model.retrySendAvailable { Button("重试原请求") { Task { await model.retrySend() } } }
                     if model.retryResumeAvailable { Button("重试续接") { Task { await model.retryResume() } } }
@@ -331,10 +331,10 @@ struct DecisionsView: View {
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Space.m) {
-                if model.connection != "已连接" { Text(model.connection).foregroundStyle(.red) }
+                if model.connection != "已连接" { Text(model.connection).foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
                 if let message = model.message {
                     HStack {
-                        Text(message).foregroundStyle(.red)
+                        Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                         if model.retryAnswerAvailable { Button("重试原请求") { Task { await model.retryAnswer() } } }
                     }
                 }

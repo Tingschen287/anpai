@@ -141,6 +141,7 @@ final class BotEditorModel {
 
 struct BotEditor: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
     @State private var editor: BotEditorModel
     let onSave: (AnpaiAPI.Bot) -> Void
     init(client: APIClient, bot: AnpaiAPI.Bot?, onSave: @escaping (AnpaiAPI.Bot) -> Void) {
@@ -190,7 +191,7 @@ struct BotEditor: View {
                         .accessibilityIdentifier("bot-executor-add")
                 }
             }.disabled(editor.busy || editor.retryAvailable)
-            if let error = editor.error { Text(error).foregroundStyle(.red).font(.caption) }
+            if let error = editor.error { Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark)).font(.caption) }
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.disabled(editor.busy || editor.retryAvailable)

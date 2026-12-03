@@ -98,7 +98,7 @@ public struct ShellView: View {
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if conversation.unreadableSnapshotRows > 0 {
                     Text("快照读取失败：\(conversation.unreadableSnapshotRows)").font(.caption)
-                        .foregroundStyle(.red).padding(.vertical, Space.xs)
+                        .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
                         .accessibilityIdentifier("shell-snapshot-failures")
                 }
             }
