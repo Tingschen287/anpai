@@ -254,7 +254,7 @@ class CandidateApprovalTests(unittest.TestCase):
             self.assertEqual(status, 201)
             self.settled()
         self.assertEqual((self.store.m5.get_candidate(candidate['id'])['state'], self.action(proposal['decision_id'])['status']),
-                         ('accepted', 'running'))
+                         ('accepted', 'queued'))
         CandidateApprovals(self.store).complete_done()
         action = self.action(proposal['decision_id'])
         self.assertEqual((action['status'], action['executed'], [row['outcome'] for row in action['checks']]),
@@ -266,7 +266,7 @@ class CandidateApprovalTests(unittest.TestCase):
             self.assertEqual(status, 201)
             self.settled()
         self.assertEqual((self.store.m5.get_candidate(candidate['id'])['state'], self.action(proposal['decision_id'])['status']),
-                         ('bundled', 'running'))
+                         ('bundled', 'queued'))
         self.restart()
         self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
         action = self.action(proposal['decision_id'])
@@ -287,7 +287,7 @@ class CandidateApprovalTests(unittest.TestCase):
             del self.backend.memory_writer.drain
         self.restart()
         action = self.action(proposal['decision_id'])
-        self.assertEqual((action['status'], action['executed'], action['outcome']), ('unknown', True, 'allow'))
+        self.assertEqual((action['status'], action['executed'], action['outcome']), ('unknown', False, 'allow'))
         self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
 
     def test_a_proposal_from_before_action_records_gets_a_new_decision_at_startup(self):
@@ -657,6 +657,111 @@ class CandidateApprovalTests(unittest.TestCase):
         self.assertEqual(rejected.exception.code, 'HUMAN_PROOF_REQUIRED')
         self.assertEqual(self.store.get_action_invocation(action['id'])['status'], 'unknown')
         self.assertTrue(self.store._conn.getconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER))
+
+    def test_immediate_lesson_rollback_keeps_the_completed_execution(self):
+        import threading
+        candidate, proposal = self.bundled('immediate-rollback', target='lesson')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='approve-immediate-rollback')[0], 201)
+        receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+        journal = MemoryBatches(self.store)
+        reached_gap, proceed = threading.Event(), threading.Event()
+        original = CandidateApprovals.complete
+
+        def pause_if_visible_gap(approvals, batch_id):
+            if (batch_id == receipt['batch_id'] and journal.get(batch_id)['state'] == 'done'
+                    and not self.store._conn.in_transaction):
+                reached_gap.set()
+                if not proceed.wait(10):
+                    raise AssertionError('rollback did not finish')
+            return original(approvals, batch_id)
+
+        body = {'target': {'kind': 'core'}, 'action': 'memory_rollback',
+                'arguments': {'batch_id': receipt['batch_id']}}
+        with patch.object(CandidateApprovals, 'complete', new=pause_if_visible_gap):
+            worker = threading.Thread(target=self.backend.memory_writer.write, args=(receipt['batch_id'],))
+            worker.start()
+            try:
+                deadline = time.monotonic() + 10
+                while worker.is_alive() and not reached_gap.wait(.01):
+                    self.assertLess(time.monotonic(), deadline)
+                status, action = self.call('/v1/actions', body, 'immediate-rollback')
+                self.assertEqual((status, action.get('status')), (201, 'succeeded'))
+            finally:
+                proceed.set()
+                worker.join(10)
+            self.assertFalse(worker.is_alive())
+        path = self.root / 'workspace' / proposal['path']
+        self.assertFalse(path.exists())
+        self.assertEqual(journal.get(receipt['batch_id'])['state'], 'rolled_back')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        self.assertEqual((self.action(proposal['decision_id'])['status'], self.action(proposal['decision_id'])['executed']),
+                         ('succeeded', True))
+        self.restart()
+        self.assertEqual(journal.get(receipt['batch_id'])['state'], 'rolled_back')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        self.assertEqual((self.action(proposal['decision_id'])['status'], self.action(proposal['decision_id'])['executed']),
+                         ('succeeded', True))
+
+    def test_stale_action_state_cannot_stage_a_candidate(self):
+        candidate, proposal = self.bundled('stale-stage')
+        self.backend.memory_writer.drain = lambda: None
+        original = CandidateApprovals.stage
+
+        def change_action_after_gate(approvals, batch_id, **arguments):
+            # The gate's snapshot still says queued; the ledger has since changed.
+            self.legacy_action_state(arguments['invocation']['id'], 'unknown')
+            return original(approvals, batch_id, **arguments)
+
+        with patch.object(CandidateApprovals, 'stage', new=change_action_after_gate):
+            status, _, _ = self.answer(proposal, key='answer-stale-stage')
+        self.assertEqual(status, 409)
+        self.assertEqual(CandidateApprovals(self.store).list(decision_id=proposal['decision_id']), [])
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
+        self.assertFalse((self.root / 'workspace' / proposal['path']).exists())
+
+    def test_interrupted_completion_does_not_commit_done_or_candidate(self):
+        candidate, proposal = self.bundled('completion-failure', target='lesson')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='approve-completion-failure')[0], 201)
+        receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+        original = CandidateApprovals._finish
+
+        def fail_success(approvals, invocation_id, status):
+            if status == 'succeeded':
+                raise StoreError('CONFLICT', 'synthetic completion fault')
+            return original(approvals, invocation_id, status)
+
+        with patch.object(CandidateApprovals, '_finish', new=fail_success):
+            self.backend.memory_writer.write(receipt['batch_id'])
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'failed')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
+        self.assertEqual(self.action(proposal['decision_id'])['status'], 'failed')
+        self.restart()
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'failed')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
+        self.assertEqual(self.action(proposal['decision_id'])['status'], 'failed')
+
+    def test_legacy_done_lesson_is_accounted_before_rollback(self):
+        candidate, proposal = self.bundled('old-done-rollback', target='lesson')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='approve-old-done-rollback')[0], 201)
+        receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+        with patch.object(CandidateApprovals, 'complete', return_value=None):
+            self.backend.memory_writer.write(receipt['batch_id'])
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'done')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
+        self.assertEqual(self.action(proposal['decision_id'])['status'], 'queued')
+        body = {'target': {'kind': 'core'}, 'action': 'memory_rollback',
+                'arguments': {'batch_id': receipt['batch_id']}}
+        status, rollback = self.call('/v1/actions', body, 'old-done-rollback')
+        self.assertEqual((status, rollback.get('status')), (201, 'succeeded'))
+        self.restart()
+        self.assertFalse((self.root / 'workspace' / proposal['path']).exists())
+        self.assertEqual(MemoryBatches(self.store).get(receipt['batch_id'])['state'], 'rolled_back')
+        self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+        self.assertEqual((self.action(proposal['decision_id'])['status'], self.action(proposal['decision_id'])['executed']),
+                         ('succeeded', True))
 
     def test_rollback_uses_each_approved_candidate_directory(self):
         for target, folder in (('lesson', 'lessons'), ('runbook', 'runbooks'), ('rule', 'lessons'), ('memory', 'memory')):

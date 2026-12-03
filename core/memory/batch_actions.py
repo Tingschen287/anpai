@@ -183,6 +183,8 @@ def _rollback(backend, invocation_id, batch_id, principal):
             batch = journal.get(batch_id)
             if batch['state'] not in ROLLBACKABLE:
                 raise StoreError('CONFLICT', 'batch state changed before rollback')
+            from core.store.candidate_approval import CandidateApprovals
+            CandidateApprovals(store).prepare_rollback(batch_id)
             folder = area(workspace(backend), path=batch['items'][0]['path'])
             result = {'batch_id': batch_id, 'was': batch['state'], 'before': verify(folder, batch['items']),
                       **undo(folder, batch_id, batch['items'], journal), 'state': 'rolled_back'}
@@ -252,7 +254,12 @@ class _Writer:
                 items = self.journal.items(batch_id)
                 folder = area(workspace(backend), create=True, path=items[0]['path'])
                 write_all(folder, batch_id, items, self.journal, self._content, self._checkpoint)
-                self.journal.finish(batch_id, 'done')
+                # No observer can see a done candidate batch before its candidate and
+                # original action are recorded in the same store transaction.
+                from core.store.candidate_approval import CandidateApprovals
+                with atomic(backend.store):
+                    self.journal.finish(batch_id, 'done')
+                    CandidateApprovals(backend.store).complete(batch_id)
         except Interrupted:
             return True
         except Exception as error:  # noqa: BLE001 - a handled failure keeps its detail; only a crash leaves `writing`

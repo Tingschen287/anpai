@@ -1525,6 +1525,51 @@ private actor ConversationTransport: APITransport {
         #expect(denied.selectedSessionID == "s1" && !denied.canSend && !denied.retryResumeAvailable)
         #expect(denied.sessions.count == 1)
     }
+    @Test func candidateDecisionContextMatchesServiceBytes() async throws {
+        // Request the reissued Decision from an isolated local service.
+        let (serviceBytes, exitStatus) = try await Task.detached { () throws -> (Data, Int32) in
+            let repo = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            let localPython = repo.appendingPathComponent(".venv-dev/bin/python").path
+            let python = ProcessInfo.processInfo.environment["ANPAI_CONTRACT_PYTHON"] ?? localPython
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: python)
+            process.currentDirectoryURL = repo
+            process.arguments = ["-c", """
+import hashlib
+import sys
+sys.path.insert(0, 'tests/core/lines_knowledge')
+from test_candidate_approval import CandidateApprovalTests, review_proposals
+case = CandidateApprovalTests(methodName='runTest')
+case.setUp()
+try:
+    digest = hashlib.sha256(b'synthetic swift fixture').hexdigest()
+    candidate, original = case.bundled('swift-service', 'Checksum: ' + digest + ' 中文\\n')
+    assert case.answer(original)[0] == 201
+    case.settled()
+    reissued = review_proposals.get(case.store, candidate['id'])
+    shown = case.shown(reissued['decision_id'])['context']
+    assert shown.split('\\n\\n', 1)[1] == reissued['diff']
+    print(shown, end='')
+finally:
+    case.doCleanups()
+"""]
+            var environment = ProcessInfo.processInfo.environment
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            process.environment = environment
+            let output = Pipe()
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (data, process.terminationStatus)
+        }.value
+        #expect(exitStatus == 0)
+        let context = try #require(String(data: serviceBytes, encoding: .utf8))
+        #expect(context.contains("[REDACTED]"))
+        let rendered = String(DecisionRow.context(context).characters)
+        #expect(Data(rendered.utf8) == serviceBytes)
+    }
     @Test func externalTextStaysInertAndOnlyExplicitHTTPSLinksAreEnabled() throws {
         let input = "<script>alert(1)</script> <img src='https://example.test/x'> https://example.test/plain javascript:evil() [re\u{200B}dacted] \u{1B}[31m红\u{1B}[0m"
         let cleaned = DisplayText.clean(input)

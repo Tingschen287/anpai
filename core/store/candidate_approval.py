@@ -116,12 +116,11 @@ class CandidateApprovals:
             self.db.execute('INSERT INTO m5_candidate_approvals VALUES(?,?,?,?,?,?,1)',
                             (decision['id'], candidate_id, item['diff_sha256'], item['principal'],
                              invocation['id'], batch_id))
-            # Claim the durable batch while the signed Decision is still answered. Once
-            # admitted, later TTL expiry cannot invalidate this already-authorized action.
-            changed = self.db.execute(
-                "UPDATE action_invocations SET status='running',executed=1 WHERE id=? AND status='queued'",
-                (invocation['id'],)).rowcount
-            if changed != 1:
+            # The durable approval is the claim. The action stays queued until the
+            # batch's terminal outcome is known; expiry cannot revoke this receipt.
+            current = self.db.execute('SELECT status FROM action_invocations WHERE id=?',
+                                      (invocation['id'],)).fetchone()
+            if invocation['status'] != 'queued' or current is None or current['status'] != 'queued':
                 raise StoreError('CONFLICT', 'approved action is not ready to start')
 
     def writing_batches(self):
@@ -248,6 +247,22 @@ class CandidateApprovals:
                 self._finish(row['invocation_id'], 'succeeded')
             elif state in ('failed', 'unknown'):
                 self._finish(row['invocation_id'], state)
+
+    def prepare_rollback(self, batch_id):
+        """Reconcile an older done batch before allowing its effects to be undone."""
+        self._ensure()
+        with self.store._write():
+            row = self.db.execute("""SELECT b.state FROM m5_candidate_approvals a
+                JOIN memory_batches b ON b.id=a.batch_id WHERE a.batch_id=?""", (batch_id,)).fetchone()
+            if row is None or row['state'] != 'done':
+                return
+            self.complete(batch_id)
+            settled = self.db.execute("""SELECT c.state AS candidate_state,i.status AS action_status
+                FROM m5_candidate_approvals a
+                JOIN knowledge_candidates c ON c.id=a.candidate_id
+                JOIN action_invocations i ON i.id=a.invocation_id WHERE a.batch_id=?""", (batch_id,)).fetchone()
+            if settled is None or (settled['candidate_state'], settled['action_status']) != ('accepted', 'succeeded'):
+                raise StoreError('CONFLICT', 'completed candidate must be accounted before rollback')
 
     def finish(self, invocation_id, status):
         """Close an approved candidate's action with its batch's outcome; no new gate check.
