@@ -115,6 +115,23 @@ class PackagedAppTests(unittest.TestCase):
             self.assertTrue((self.resources / name).is_file(), name)
         subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(self.app)], check=True)
 
+        # An agent may run the delivered CLI in a fresh home with only system tools.
+        home = self.root / 'empty home'
+        home.mkdir()
+        command = [str(self.resources / 'bin/anpai'), 'memory', '--help']
+        isolated = {'HOME': str(home), 'PATH': '/usr/bin:/bin', 'PYTHONPATH': str(Path.cwd())}
+        result = subprocess.run(command, cwd=self.root, env=isolated, check=True,
+                                text=True, capture_output=True, timeout=10)
+        self.assertIn('usage:', result.stdout)
+        pinned = Path((self.resources / 'libexec/python-path').read_text().strip())
+        self.assertEqual(pinned, pinned.resolve(strict=True))
+        self.assertFalse(pinned.is_relative_to(Path(__file__).resolve().parents[2]))
+        self.assertFalse(pinned.is_relative_to(home))
+        workspace = self.resources / 'plugins/workspace'
+        for name in ('manifest.json', 'plugin.py', 'initialize.py', 'health.py',
+                     'health_rules.py', 'skeleton/.gitignore', 'skeleton/00.projects/INDEX.md'):
+            self.assertTrue((workspace / name).is_file(), name)
+
     def test_bundle_discovers_schedule_as_builtin(self):
         for name in ('manifest.json', 'plugin.py'):
             self.assertTrue((self.resources / 'plugins/schedule' / name).is_file(), name)
@@ -204,7 +221,7 @@ with ledger(data) as store:
     def test_service_status_and_data_survive_restart(self):
         # Hostile inherited signer settings must not override the signed app's identity.
         first = self.launch({'ANPAI_SIGNER_BUNDLE_ID': 'wrong.app', 'ANPAI_SIGNER_TEAM_ID': 'BAD',
-                             'ANPAI_SIGNER_TEST_ANCHOR': 'bad'})
+                             'ANPAI_SIGNER_TEST_ANCHOR': 'bad', 'PYTHONDONTWRITEBYTECODE': ''})
         display = subprocess.run(['/usr/bin/codesign', '--display', '--verbose=4', str(self.app)],
                                  check=True, text=True, capture_output=True)
         fields = dict(line.split('=', 1) for line in display.stderr.splitlines() if '=' in line)
@@ -234,6 +251,7 @@ with ledger(data) as store:
         self.assertEqual(self.request('GET', '/v1/bots/' + saved['id'])[1], saved)
         self.assertEqual((self.data / 'ledger.epoch').read_text(), epoch)
         self.stop(second)
+        subprocess.run(['/usr/bin/codesign', '--verify', '--deep', '--strict', str(self.app)], check=True)
 
 
 class CheckAppShellTests(unittest.TestCase):
