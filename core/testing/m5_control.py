@@ -13,7 +13,7 @@ from core.backend.sessions import issue_identity, live, set_state
 from core.store.view_events import ViewEvents
 
 from . import m5_candidates, m5_connector, m5_distribution, m5_memory, m5_memory_read, m5_view_indexes, m5_views
-from . import m5_weekly_review, m5_guard_rules
+from . import m5_approvals, m5_guard_rules, m5_weekly_review
 from . import m5_guard
 from . import m5_workspace_health, m5_workspace_requests
 from .m5_fs import FileOperations
@@ -78,13 +78,14 @@ class M5Control:
             'probe': self.probe, 'tick': self.tick, 'session': self.session, 'barrier': self.barrier, 'proof': self.proof,
         }
         self.pending_commands = {
-            'task_source': 'knowledge candidates', 'replace_input': 'knowledge approvals',
+            'task_source': 'knowledge candidates',
         }
 
         m5_view_indexes.install(self)
         m5_connector.install(self)
         m5_distribution.install(self, _destination)
         m5_candidates.install(self)
+        m5_approvals.install(self)
         m5_memory.install(self)
         m5_memory_read.install(self)
         m5_weekly_review.install(self)

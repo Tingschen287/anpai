@@ -183,7 +183,9 @@ def _rollback(backend, invocation_id, batch_id, principal):
             batch = journal.get(batch_id)
             if batch['state'] not in ROLLBACKABLE:
                 raise StoreError('CONFLICT', 'batch state changed before rollback')
-            folder = area(workspace(backend))
+            from core.store.candidate_approval import CandidateApprovals
+            CandidateApprovals(store).prepare_rollback(batch_id)
+            folder = area(workspace(backend), path=batch['items'][0]['path'])
             result = {'batch_id': batch_id, 'was': batch['state'], 'before': verify(folder, batch['items']),
                       **undo(folder, batch_id, batch['items'], journal), 'state': 'rolled_back'}
             journal.rollback(batch_id, result['items'])
@@ -202,7 +204,13 @@ class _Writer:
     def __init__(self, backend):
         self.backend, self.journal = backend, MemoryBatches(backend.store)
         self.ready, self.lock, self.active = threading.Event(), threading.Lock(), set()
-        self.journal.recover()
+        from core.lines_knowledge.candidate_approval import recover_interrupted
+        with backend.action_gate.local_action_lock:
+            recover_interrupted(backend)
+            self.journal.recover()
+        # Settle already-approved batches before generic action recovery runs: their
+        # durable journal, rather than the generic unknown fence, owns the outcome.
+        self.drain()
         backend.spawn(self.run, name='memory-batches', wake=self.ready.set)
 
     def wake(self):
@@ -240,20 +248,43 @@ class _Writer:
         backend = self.backend
         with self.lock:
             self.active.add(batch_id)
+        files_written = False
+        candidate_batch = False
         try:
             with backend.action_gate.local_action_lock:
                 self.journal.start(batch_id)
+                # Capture the durable binding before writing, while SQLite is healthy.
+                from core.store.candidate_approval import CandidateApprovals
+                decision_id = self.journal.get(batch_id)['decision_id']
+                candidate_batch = any(row['batch_id'] == batch_id for row in
+                                      CandidateApprovals(backend.store).list(decision_id=decision_id))
                 items = self.journal.items(batch_id)
-                folder = area(workspace(backend), create=True)
+                folder = area(workspace(backend), create=True, path=items[0]['path'])
                 write_all(folder, batch_id, items, self.journal, self._content, self._checkpoint)
-                self.journal.finish(batch_id, 'done')
+                files_written = True
+                # No observer can see a done candidate batch before its candidate and
+                # original action are recorded in the same store transaction.
+                with atomic(backend.store):
+                    self.journal.finish(batch_id, 'done')
+                    CandidateApprovals(backend.store).complete(batch_id)
         except Interrupted:
             return True
-        except Exception as error:  # noqa: BLE001 - a handled failure keeps its detail; only a crash leaves `writing`
-            self._fail(batch_id, error)
+        except Exception as error:  # noqa: BLE001 - preserve a recoverable candidate accounting interruption
+            if files_written and candidate_batch:
+                # Candidate recovery verifies ownership and hashes before accounting.
+                logging.getLogger(__name__).warning('memory batch accounting deferred until recovery')
+            else:
+                # Ordinary batches retain their immediately rollbackable failure state.
+                self._fail(batch_id, error)
         finally:
-            with self.lock:
-                self.active.discard(batch_id)
+            try:
+                # Completion belongs to the writer itself, including its first startup
+                # drain; attaching a wrapper after the thread starts races recovery.
+                from core.store.candidate_approval import CandidateApprovals
+                CandidateApprovals(backend.store).complete(batch_id)
+            finally:
+                with self.lock:
+                    self.active.discard(batch_id)
         return False
 
     def _fail(self, batch_id, error):

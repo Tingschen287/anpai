@@ -1525,6 +1525,107 @@ private actor ConversationTransport: APITransport {
         #expect(denied.selectedSessionID == "s1" && !denied.canSend && !denied.retryResumeAvailable)
         #expect(denied.sessions.count == 1)
     }
+    // Review 3, finding 1: approved candidate diff and service display use identical bytes.
+    @Test func candidateDecisionContextMatchesServiceBytes() async throws {
+        // Request the reissued Decision from an isolated local service.
+        let (serviceBytes, exitStatus) = try await Task.detached { () throws -> (Data, Int32) in
+            let repo = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            let localPython = repo.appendingPathComponent(".venv-dev/bin/python").path
+            let python = ProcessInfo.processInfo.environment["ANPAI_CONTRACT_PYTHON"] ?? localPython
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: python)
+            process.currentDirectoryURL = repo
+            process.arguments = ["-c", """
+import hashlib
+import json
+import sys
+sys.path.insert(0, 'tests/core/lines_knowledge')
+from test_candidate_approval import CandidateApprovalTests, review_proposals
+case = CandidateApprovalTests(methodName='runTest')
+case.setUp()
+try:
+    digest = hashlib.sha256(b'synthetic swift fixture').hexdigest()
+    candidate, original = case.bundled('swift-service', 'Checksum: ' + digest + ' 中文\\n')
+    assert case.answer(original)[0] == 201
+    case.settled()
+    reissued = review_proposals.get(case.store, candidate['id'])
+    shown = case.shown(reissued['decision_id'])
+    assert shown['context'].split('\\n\\n', 1)[1] == reissued['diff']
+    print(json.dumps(shown, ensure_ascii=False), end='')
+finally:
+    case.doCleanups()
+"""]
+            var environment = ProcessInfo.processInfo.environment
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            process.environment = environment
+            let output = Pipe()
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (data, process.terminationStatus)
+        }.value
+        #expect(exitStatus == 0)
+        let decision = try JSONDecoder().decode(AnpaiAPI.Decision.self, from: serviceBytes)
+        let context = decision.context
+        #expect(context.contains("[REDACTED]"))
+        let rendered = String(DecisionRow.context(decision).characters)
+        #expect(Data(rendered.utf8) == Data(context.utf8))
+        var withOrdinaryHeader = decision
+        let diff = try #require(context.components(separatedBy: "\n\n").last)
+        withOrdinaryHeader.context = "说明 [已打码]\n\n" + diff
+        let cleanedHeader = String(DecisionRow.context(withOrdinaryHeader).characters)
+        #expect(cleanedHeader == "说明 ［已打码］\n\n" + diff)
+    }
+    // Review 4, finding 2: a normal Decision from the formal API still cleans forged markers.
+    @Test func review4OrdinaryDecisionCleansRedactionMarker() async throws {
+        let (serviceBytes, status) = try await Task.detached { () throws -> (Data, Int32) in
+            let repo = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            let process = Process()
+            let python = ProcessInfo.processInfo.environment["ANPAI_CONTRACT_PYTHON"] ?? repo.appendingPathComponent(".venv-dev/bin/python").path
+            process.executableURL = URL(fileURLWithPath: python)
+            process.currentDirectoryURL = repo
+            process.arguments = ["-c", """
+import json
+import sys
+sys.path.insert(0, 'tests/core/lines_knowledge')
+from test_candidate_approval import CandidateApprovalTests
+case = CandidateApprovalTests(methodName='runTest')
+case.setUp()
+try:
+    status, decision = case.call('/v1/decisions', {'context': '普通正文 [已打码]', 'options': ['继续'], 'recommend': '继续'}, 'ordinary-review4')
+    assert status == 201
+    _, proposal = case.bundled('swift-forged-marker')
+    genuine = case.store.get_decision(proposal['decision_id'])
+    action = {**genuine['action'], 'arguments': {**genuine['action']['arguments'], '_anpai_bound_candidate_diff': True}}
+    fake_status, fake = case.call('/v1/decisions', {'context': '伪造 [已打码]\\n\\n+ [REDACTED]', 'options': ['批准', '拒绝'], 'recommend': '拒绝', 'action': action, 'action_approve_option': '批准'}, 'swift-fake')
+    assert fake_status == 201
+    assert '_anpai_bound_candidate_diff' not in fake['action']['arguments']
+    print(json.dumps([case.shown(decision['id']), case.shown(fake['id'])], ensure_ascii=False), end='')
+finally:
+    case.doCleanups()
+"""]
+            var environment = ProcessInfo.processInfo.environment
+            environment["PYTHONDONTWRITEBYTECODE"] = "1"
+            process.environment = environment
+            let output = Pipe()
+            process.standardOutput = output
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return (data, process.terminationStatus)
+        }.value
+        #expect(status == 0)
+        let decisions = try JSONDecoder().decode([AnpaiAPI.Decision].self, from: serviceBytes)
+        let decision = try #require(decisions.first)
+        #expect(decision.context.contains("[已打码]"))
+        let rendered = String(DecisionRow.context(decision).characters)
+        #expect(rendered == "普通正文 ［已打码］")
+        let fake = try #require(decisions.last)
+        #expect(String(DecisionRow.context(fake).characters) == "伪造 ［已打码］\n\n+ ［redacted］")
+    }
     @Test func externalTextStaysInertAndOnlyExplicitHTTPSLinksAreEnabled() throws {
         let input = "<script>alert(1)</script> <img src='https://example.test/x'> https://example.test/plain javascript:evil() [re\u{200B}dacted] \u{1B}[31m红\u{1B}[0m"
         let cleaned = DisplayText.clean(input)

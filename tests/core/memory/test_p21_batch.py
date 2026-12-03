@@ -135,8 +135,7 @@ class BatchTests(unittest.TestCase):
         return action, items
 
     def answer(self, decision_id, answer='批准', key=None, *, relaxed=False):
-        """Through the real proof path. `relaxed` lends the answer the `allow` rule, because the
-        approval re-check of P15 is not on this branch (see `approve`)."""
+        """Through the real proof path; `relaxed` exercises an already-allow trusted rule."""
         proof = self.backend.proofs.issue(b'p21', uuid.uuid4().hex, decision_id, answer)['proof']
         if not relaxed:
             return self.call('POST', f'/v1/decisions/{decision_id}/answer', {'answer': answer, 'proof': proof}, key=key)
@@ -147,15 +146,11 @@ class BatchTests(unittest.TestCase):
             self.backend.action_gate.set_outcome(MEMORY_PROPOSE, 'decision')
 
     def approve(self, document, kinds, key):
-        """Propose under the `decision` rule, then answer 批准 through the real proof path.
-
-        The approval re-check of P15 is not on this branch: under the `decision` rule the gate records
-        `decision` again and decisions.py refuses the answer, so the rule is relaxed for the answer only.
-        """
+        """Propose under the `decision` rule, then answer 批准 through the real proof and recheck."""
         action, items = self.propose(document, kinds, key)
         self.assertEqual((action['status'], action['decision_id'], action['shadow']),
                          ('awaiting_decision', action['decision_id'], True))
-        status, _ = self.answer(action['decision_id'], key='answer-' + key, relaxed=True)
+        status, _ = self.answer(action['decision_id'], key='answer-' + key)
         self.assertEqual(status, 201)
         self.settled()
         return single(self.observe('batches', decision_id=action['decision_id']))['id'], items
@@ -385,22 +380,47 @@ class BatchTests(unittest.TestCase):
         status, body = self.action('memory_rollback', {'batch_id': 'a' * 32}, 'rule')
         self.assertEqual((status, body['error']['code']), (403, 'FORBIDDEN'))
 
-    def test_approval_under_the_decision_rule_waits_for_the_recheck_ticket(self):
-        """Pins the gate as it is on this branch: the approval re-check records the rule's own outcome,
-        so `批准` under `decision` is refused and nothing is staged; the proof stays usable."""
+    def test_approval_under_the_decision_rule_rechecks_and_stages_once(self):
+        """A signed approval satisfies the pending local rule and appends an allow recheck.
+
+        The P15 recheck of local Decisions (`core.backend.gate`) is on this branch, so the
+        answer is 201 and the batch completes; the owner authorised this expectation on 11-26."""
         document = self.preview('gap')
         action, _ = self.propose(document, ('preference',), 'gap')
         proof = self.backend.proofs.issue(b'p21', uuid.uuid4().hex, action['decision_id'], '批准')['proof']
         body = {'answer': '批准', 'proof': proof}
-        status, refused = self.call('POST', f"/v1/decisions/{action['decision_id']}/answer", body, key='gap')
-        self.assertEqual((status, refused['error']['code']), (403, 'FORBIDDEN'))
-        self.assertEqual((self.observe('batches'), self.store.get_decision(action['decision_id'])['state']), ([], 'open'))
-        self.backend.action_gate.set_outcome(MEMORY_PROPOSE, 'allow')
-        status, _ = self.call('POST', f"/v1/decisions/{action['decision_id']}/answer", body, key='gap')
+        path = f"/v1/decisions/{action['decision_id']}/answer"
+        status, _ = self.call('POST', path, body, key='gap')
         self.assertEqual(status, 201)
-        self.backend.action_gate.set_outcome(MEMORY_PROPOSE, 'decision')
         self.settled()
-        self.assertEqual([row['state'] for row in self.observe('batches')], ['done'])
+        batch = single(self.observe('batches', decision_id=action['decision_id']))
+        self.assertEqual(batch['state'], 'done')
+        checks = self.store.get_action_invocation(action['id'])['checks']
+        self.assertEqual([(row['outcome'], row['decision_proof']) for row in checks],
+                         [('decision', None), ('allow', 'approval')])
+        self.assertEqual(self.call('POST', path, body, key='gap')[0], 201)
+        self.assertEqual(len(self.observe('batches')), 1)
+
+    def test_without_an_approved_decision_no_batch_exists_and_nothing_is_written(self):
+        """P21 on its own: a pending Decision stages nothing, the writer has nothing to apply, and the
+        journal's own entry point refuses a Decision nobody answered."""
+        from core.memory.batch_actions import _selection, _targets
+        document = self.preview('unanswered')
+        action, _ = self.propose(document, ('preference',), 'unanswered')
+        self.backend.memory_writer.wake()
+        self.settled()
+        self.assertEqual((self.observe('batches'), self.entries(), list(self.shared.iterdir())), ([], {}, []))
+        arguments = self.store.get_action_invocation(action['id'])['arguments']  # the view masks the preview id
+        items = _targets(self.backend, _selection(self.backend, arguments))
+        with self.assertRaises(StoreError) as refused:
+            MemoryBatches(self.store).stage(uuid.uuid4().hex, decision_id=action['decision_id'],
+                                            preview_id=arguments['preview_id'], principal=LOCAL, items=items)
+        self.assertEqual(refused.exception.code, 'HUMAN_PROOF_REQUIRED')
+        status, _ = self.answer(action['decision_id'], '拒绝', 'unanswered-reject')
+        self.assertEqual((status, self.store.get_action_invocation(action['id'])['status']), (201, 'denied'))
+        self.backend.memory_writer.wake()
+        self.settled()
+        self.assertEqual((self.observe('batches'), list(self.shared.iterdir())), ([], []))
 
     def test_index_existing_registers_shared_files_through_the_product(self):
         paths = [self.shared / name for name in ('control.md', 'other-batch.md')]

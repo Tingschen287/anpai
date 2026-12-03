@@ -106,7 +106,6 @@ def _inside(root, data_dir, value):
 def batches(control, *, id=None, decision_id=None):
     """Durable batches with each item's journal state against the disk; filters `id` or `decision_id`."""
     journal = MemoryBatches(control.backend.store)
-    folder = area(workspace(control.backend))
     if id is not None:
         try:
             found = [journal.get(id)]
@@ -118,8 +117,14 @@ def batches(control, *, id=None, decision_id=None):
         found = journal.by_decision(decision_id)
     else:
         found = journal.list()
-    return [{**{key: row[key] for key in ('id', 'decision_id', 'preview_id', 'state', 'auto_replays', 'detail')},
-             'items': verify(folder, row['items'] if 'items' in row else journal.items(row['id']))} for row in found]
+    result = []
+    for row in found:
+        items = row['items'] if 'items' in row else journal.items(row['id'])
+        # Each batch is verified against its own knowledge directory: the memory area or a proposal's.
+        folder = area(workspace(control.backend), path=items[0]['path'])
+        result.append({**{key: row[key] for key in ('id', 'decision_id', 'preview_id', 'state', 'auto_replays', 'detail')},
+                       'items': verify(folder, items)})
+    return result
 
 
 def migration_excluded(control):

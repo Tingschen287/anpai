@@ -16,8 +16,9 @@ enum DisplayText {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         return parts.scheme?.lowercased() == "https" && !(parts.host ?? "").isEmpty && parts.user == nil
     }
-    static func attributed(_ source: String) -> AttributedString {
-        let value = clean(source)
+    static func attributed(_ source: String) -> AttributedString { linked(clean(source)) }
+    static func attributedVerbatim(_ source: String) -> AttributedString { linked(source) }
+    private static func linked(_ value: String) -> AttributedString {
         var result = AttributedString(value)
         guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
         for match in detector.matches(in: value, range: NSRange(value.startIndex..., in: value)) {
@@ -53,6 +54,17 @@ enum DisplayText {
 /// What a decision row shows besides its context: options only while it is open, then the
 /// answer record it keeps, and a state line for a decision that no longer takes an answer.
 enum DecisionRow {
+    static func context(_ decision: AnpaiAPI.Decision) -> AttributedString {
+        let source = decision.context
+        guard decision.action?.arguments["_anpai_bound_candidate_diff"] == .bool(true),
+              let boundary = source.range(of: "\n\n") else { return DisplayText.attributed(source) }
+        // Only the server-attested candidate diff is verbatim.  Its surrounding
+        // text still follows the same cleaning rules as every other Decision.
+        var result = DisplayText.attributed(String(source[..<boundary.upperBound]))
+        result += DisplayText.attributedVerbatim(String(source[boundary.upperBound...]))
+        return result
+    }
+
     static func showsOptions(_ decision: AnpaiAPI.Decision) -> Bool { decision.state == "open" }
 
     /// The secondary state line; nil once the verified answer record says it all.
@@ -341,7 +353,9 @@ struct DecisionsView: View {
                 if model.decisions.isEmpty { Text("暂无决定").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                 ForEach(model.decisions, id: \.id) { decision in
                     VStack(alignment: .leading, spacing: Space.s) {
-                        PlainExternalText(value: decision.context).font(.system(size: 15, weight: .medium))
+                        Text(DecisionRow.context(decision)).textSelection(.enabled)
+                            .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
+                            .font(.system(size: 15, weight: .medium))
                         if DecisionRow.showsOptions(decision) {
                             ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
                                 Button { chosen[decision.id] = option } label: {
