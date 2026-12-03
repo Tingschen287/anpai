@@ -3,9 +3,11 @@ import copy
 import hashlib
 import uuid
 
+from core.api import APIError
 from core.backend.briefs import workspace
+from core.backend.events import atomic
 from core.backend.sessions import load_text
-from core.memory.batch import BatchError, area, inspect
+from core.memory.batch import TEMP_PREFIX, BatchError, area, inspect
 from core.memory.batch_actions import start_batches
 from core.store import StoreError
 from core.store.candidate_approval import CandidateApprovals
@@ -58,6 +60,31 @@ def _watch_formal_views(backend):
 
     backend.operations['get_decisions'] = guarded_list
     backend.events.snapshot, backend.events.page = guarded_snapshot, guarded_page
+
+
+def recover_interrupted(backend):
+    """Reconcile only P19 batches whose file state and immutable approval both prove the outcome."""
+    approvals = CandidateApprovals(backend.store)
+    for batch_id in approvals.writing_batches():
+        try:
+            with atomic(backend.store):
+                batch = approvals.writing_candidate(batch_id)
+                if batch is None:
+                    continue
+                item = batch['items'][0]
+                folder = area(workspace(backend), path=item['path'])
+                if any(folder.glob(f"{TEMP_PREFIX}{batch['id']}-*")):
+                    continue  # Never remove or adopt a leftover temporary during recovery.
+                current = inspect(folder, item['path'])
+                if item['state'] == 'pending' and not current['existed']:
+                    approvals.recover_writing(batch['id'], item_state='pending')
+                elif (item['state'] == 'written' and current['existed']
+                      and current['sha256'] == item['sha256']
+                      and (current['dev'], current['ino']) == (item['intent_dev'], item['intent_ino'])):
+                    approvals.recover_writing(batch['id'], item_state='written')
+        except (APIError, BatchError, StoreError, OSError, ValueError, KeyError, TypeError):
+            # Ambiguous or inaccessible evidence follows the existing unknown path.
+            continue
 
 
 def startup(backend):

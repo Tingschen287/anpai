@@ -202,7 +202,10 @@ class _Writer:
     def __init__(self, backend):
         self.backend, self.journal = backend, MemoryBatches(backend.store)
         self.ready, self.lock, self.active = threading.Event(), threading.Lock(), set()
-        self.journal.recover()
+        from core.lines_knowledge.candidate_approval import recover_interrupted
+        with backend.action_gate.local_action_lock:
+            recover_interrupted(backend)
+            self.journal.recover()
         # Settle already-approved batches before generic action recovery runs: their
         # durable journal, rather than the generic unknown fence, owns the outcome.
         self.drain()

@@ -499,6 +499,113 @@ class CandidateApprovalTests(unittest.TestCase):
         self.assertEqual((action['status'], action['executed']), ('succeeded', True))
         self.assertEqual((self.root / 'workspace' / proposal['path']).read_text(), 'Synthetic approved restart-approved\n')
 
+    def test_started_candidate_without_file_recovers_once_after_restart(self):
+        from core.memory import batch
+        candidate, proposal = self.bundled('started-no-file')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='answer-started-no-file')[0], 201)
+        receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+        journal = MemoryBatches(self.store)
+        journal.start(receipt['batch_id'])
+        item, = journal.items(receipt['batch_id'])
+        path = self.root / 'workspace' / proposal['path']
+        self.assertEqual((item['state'], item['intent_ino'], path.exists()), ('pending', None, False))
+        with patch.object(batch, 'write_one', wraps=batch.write_one) as writes:
+            self.restart()
+            self.settled()
+            self.assertEqual(journal.get(receipt['batch_id'])['state'], 'done')
+            self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+            self.assertEqual((self.action(proposal['decision_id'])['status'],
+                              self.action(proposal['decision_id'])['executed']), ('succeeded', True))
+            self.assertEqual(path.read_text(), 'Synthetic approved started-no-file\n')
+            inode = path.stat().st_ino
+            self.restart()
+            self.settled()
+            self.assertEqual((writes.call_count, path.stat().st_ino), (1, inode))
+
+    def test_journaled_candidate_finishes_without_rewriting_after_restart(self):
+        from core.memory import batch
+        for target in ('memory', 'lesson', 'runbook', 'rule'):
+            with self.subTest(target=target):
+                candidate, proposal = self.bundled('written-' + target, target=target)
+                self.backend.memory_writer.drain = lambda: None
+                self.assertEqual(self.answer(proposal, key='answer-written-' + target)[0], 201)
+                receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+                journal = MemoryBatches(self.store)
+                journal.start(receipt['batch_id'])
+                items = journal.items(receipt['batch_id'])
+                folder = batch.area(self.root / 'workspace', create=True, path=items[0]['path'])
+                batch.write_all(folder, receipt['batch_id'], items, journal, self.backend.memory_writer._content)
+                path = self.root / 'workspace' / proposal['path']
+                inode = path.stat().st_ino
+                self.assertEqual((journal.get(receipt['batch_id'])['state'], journal.items(receipt['batch_id'])[0]['state']),
+                                 ('writing', 'written'))
+                with patch.object(batch, 'write_one', side_effect=AssertionError('must not rewrite')) as writes:
+                    self.restart()
+                    self.settled()
+                    self.assertEqual(journal.get(receipt['batch_id'])['state'], 'done')
+                    self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'accepted')
+                    self.assertEqual((self.action(proposal['decision_id'])['status'],
+                                      self.action(proposal['decision_id'])['executed']), ('succeeded', True))
+                    self.assertEqual((path.stat().st_ino, path.read_text()),
+                                     (inode, 'Synthetic approved written-' + target + '\n'))
+                    index = journal.index_row(proposal['path'])
+                    if target == 'memory':
+                        self.assertEqual((index['batch_id'], index['sha256']),
+                                         (receipt['batch_id'], items[0]['sha256']))
+                    else:
+                        self.assertIsNone(index)
+                    self.restart()
+                    self.settled()
+                    self.assertEqual((writes.call_count, path.stat().st_ino), (0, inode))
+
+    def test_interrupted_candidate_with_unproven_ownership_stays_unknown(self):
+        from core.memory import batch
+        for kind in ('target', 'temporary', 'unjournaled', 'replaced', 'index'):
+            with self.subTest(kind=kind):
+                candidate, proposal = self.bundled('uncertain-' + kind)
+                self.backend.memory_writer.drain = lambda: None
+                self.assertEqual(self.answer(proposal, key='answer-uncertain-' + kind)[0], 201)
+                receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+                journal = MemoryBatches(self.store)
+                journal.start(receipt['batch_id'])
+                items = journal.items(receipt['batch_id'])
+                folder = batch.area(self.root / 'workspace', create=True, path=items[0]['path'])
+                path = self.root / 'workspace' / proposal['path']
+                temporary = folder / f"{batch.TEMP_PREFIX}{receipt['batch_id']}-1"
+                if kind == 'target':
+                    path.write_text('other synthetic content\n')
+                elif kind == 'temporary':
+                    temporary.write_text('unowned synthetic temporary\n')
+                elif kind == 'unjournaled':
+                    def interrupt(_):
+                        raise batch.Interrupted()
+                    with self.assertRaises(batch.Interrupted):
+                        batch.write_all(folder, receipt['batch_id'], items, journal,
+                                        self.backend.memory_writer._content, interrupt)
+                else:
+                    batch.write_all(folder, receipt['batch_id'], items, journal, self.backend.memory_writer._content)
+                    if kind == 'replaced':
+                        replacement = folder / 'synthetic-replacement'
+                        replacement.write_bytes(path.read_bytes())
+                        self.assertNotEqual(replacement.stat().st_ino, path.stat().st_ino)
+                        replacement.replace(path)
+                existing = path if path.exists() else temporary
+                old_bytes, old_inode = existing.read_bytes(), existing.stat().st_ino
+                original_index = MemoryBatches.index_row
+                def inspect_index(store, item_path):
+                    row = original_index(store, item_path)
+                    return {**row, 'batch_id': '0' * 32} if kind == 'index' and row else row
+                with patch.object(MemoryBatches, 'index_row', new=inspect_index), \
+                        patch.object(batch, 'write_one', side_effect=AssertionError('must not rewrite')) as writes:
+                    self.restart()
+                    self.settled()
+                    self.assertEqual(journal.get(receipt['batch_id'])['state'], 'unknown')
+                    self.assertEqual(self.store.m5.get_candidate(candidate['id'])['state'], 'bundled')
+                    self.assertEqual(self.action(proposal['decision_id'])['status'], 'unknown')
+                    self.assertEqual((existing.read_bytes(), existing.stat().st_ino), (old_bytes, old_inode))
+                    self.assertEqual(writes.call_count, 0)
+
     def legacy_action_state(self, invocation_id, status):
         """Install an action row left by the previous P19 version, preserving its batch and proof."""
         import sqlite3

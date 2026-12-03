@@ -124,6 +124,94 @@ class CandidateApprovals:
             if changed != 1:
                 raise StoreError('CONFLICT', 'approved action is not ready to start')
 
+    def writing_batches(self):
+        self._ensure()
+        with self.store._lock:
+            return [row['batch_id'] for row in self.db.execute("SELECT a.batch_id FROM m5_candidate_approvals a "
+                    "JOIN memory_batches b ON b.id=a.batch_id WHERE b.state='writing'")]
+
+    def writing_candidate(self, batch_id):
+        """Return only a fully bound, single-item P19 batch eligible for startup inspection."""
+        self._ensure()
+        with self.store._lock:
+            approval = self.db.execute(
+                'SELECT * FROM m5_candidate_approvals WHERE batch_id=? AND proof_consumed=1',
+                (batch_id,)).fetchone()
+            if approval is None or not re.fullmatch(r'[0-9a-f]{32}', batch_id):
+                return None
+            journal = MemoryBatches(self.store)
+            batch = journal.get(batch_id)
+            candidate = self.store.m5.get_candidate(approval['candidate_id'])
+            proposal = self.store.m5.proposal(approval['candidate_id'])
+            decision = self.store.get_decision(approval['decision_id'])
+            invocation = self.store.get_action_invocation(approval['invocation_id'])
+            human = self.db.execute("SELECT 1 FROM principals WHERE id=? AND kind='human' AND via=?",
+                                    (decision['answered_by'], decision['answered_via'])).fetchone()
+            action = {'target': {'kind': 'core'}, 'action': 'accept_candidate',
+                      'arguments': {'candidate_id': candidate['id']}}
+            checks = invocation['checks']
+            if (batch['state'] != 'writing' or len(batch['items']) != 1
+                    or batch['decision_id'] != approval['decision_id']
+                    or batch['preview_id'] != candidate['id'] or batch['principal'] != approval['principal']
+                    or candidate['state'] != 'bundled' or proposal['decision_id'] != decision['id']
+                    or proposal['diff_sha256'] != approval['diff_sha256']
+                    or hashlib.sha256(proposal['diff'].encode()).hexdigest() != approval['diff_sha256']
+                    or decision['action'] != action or decision['answer'] is None
+                    or decision['answer'] != decision['action_approve_option']
+                    or decision['answered_by'] != approval['principal'] or human is None
+                    or invocation['decision_id'] != decision['id'] or invocation['target_kind'] != 'core'
+                    or invocation['plugin_id'] is not None or invocation['action'] != 'accept_candidate'
+                    or invocation['arguments'] != action['arguments'] or invocation['effect'] != 'local'
+                    or invocation['outcome'] != 'allow' or invocation['shadow']
+                    or invocation['status'] not in ('queued', 'running', 'unknown') or len(checks) < 2
+                    or checks[-1]['decision_id'] != decision['id'] or checks[-1]['outcome'] != 'allow'
+                    or checks[-1]['decision_proof'] != 'approval' or checks[-1]['shadow']):
+                return None
+            item = batch['items'][0]
+            path = PurePosixPath(item['path'])
+            directories = {'memory': 'memory', 'lesson': 'lessons', 'runbook': 'runbooks', 'rule': 'lessons'}
+            if (item['seq'] != 1 or item['existed'] or item['prior_sha256'] is not None
+                    or item['prior_mode'] is not None or item['prior_index'] is not None
+                    or item['source'] != candidate['id'] or item['kind'] != candidate['target']
+                    or item['path'] != proposal['path'] or item['item_id'] != item['sha256']
+                    or item['sha256'] != candidate['content_ref']['sha256']
+                    or len(path.parts) != 3 or path.parts[:2] not in _AREAS
+                    or path.parts[1] != directories[candidate['target']]):
+                return None
+            index = journal.index_row(item['path'])
+            if item['state'] == 'pending':
+                if item['intent_dev'] is not None or item['intent_ino'] is not None or index is not None:
+                    return None
+            elif item['state'] == 'written':
+                if item['intent_dev'] is None or item['intent_ino'] is None:
+                    return None
+                if candidate['target'] == 'memory':
+                    if (index is None or index['batch_id'] != batch_id or index['sha256'] != item['sha256']
+                            or index['item_id'] != item['item_id'] or index['preview_id'] != batch['preview_id']
+                            or index['kind'] != item['kind']):
+                        return None
+                elif index is not None:
+                    return None
+            else:
+                return None
+            return batch
+
+    def recover_writing(self, batch_id, *, item_state):
+        """Record a P19 recovery already inspected by the caller, with all ledger checks repeated."""
+        if item_state not in ('pending', 'written'):
+            raise StoreError('INVALID_REQUEST')
+        with self.store._write():
+            batch = self.writing_candidate(batch_id)
+            if batch is None or batch['items'][0]['state'] != item_state:
+                raise StoreError('CONFLICT', 'candidate batch no longer matches recovery evidence')
+            state = 'approved' if item_state == 'pending' else 'done'
+            changed = self.db.execute("UPDATE memory_batches SET state=?,updated_at=? WHERE id=? AND state='writing'",
+                                      (state, _now(), batch_id)).rowcount
+            if changed != 1:
+                raise StoreError('CONFLICT', 'candidate batch changed during recovery')
+            if state == 'done':
+                self.complete(batch_id)
+
     def complete(self, batch_id):
         """After the writer's round: the batch's outcome is its action's outcome, and a done batch
         accepts its candidate, both in one transaction. An `approved` or `writing` batch is
