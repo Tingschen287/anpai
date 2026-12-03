@@ -249,28 +249,32 @@ class _Writer:
         with self.lock:
             self.active.add(batch_id)
         files_written = False
+        candidate_batch = False
         try:
             with backend.action_gate.local_action_lock:
                 self.journal.start(batch_id)
+                # Capture the durable binding before writing, while SQLite is healthy.
+                from core.store.candidate_approval import CandidateApprovals
+                decision_id = self.journal.get(batch_id)['decision_id']
+                candidate_batch = any(row['batch_id'] == batch_id for row in
+                                      CandidateApprovals(backend.store).list(decision_id=decision_id))
                 items = self.journal.items(batch_id)
                 folder = area(workspace(backend), create=True, path=items[0]['path'])
                 write_all(folder, batch_id, items, self.journal, self._content, self._checkpoint)
                 files_written = True
                 # No observer can see a done candidate batch before its candidate and
                 # original action are recorded in the same store transaction.
-                from core.store.candidate_approval import CandidateApprovals
                 with atomic(backend.store):
                     self.journal.finish(batch_id, 'done')
                     CandidateApprovals(backend.store).complete(batch_id)
         except Interrupted:
             return True
-        except Exception as error:  # noqa: BLE001 - preserve a recoverable accounting interruption
-            if files_written:
-                # The file and index journal already committed.  Never turn an
-                # accounting error into a permanent write failure: startup proves
-                # ownership and hashes before completing a candidate batch.
+        except Exception as error:  # noqa: BLE001 - preserve a recoverable candidate accounting interruption
+            if files_written and candidate_batch:
+                # Candidate recovery verifies ownership and hashes before accounting.
                 logging.getLogger(__name__).warning('memory batch accounting deferred until recovery')
             else:
+                # Ordinary batches retain their immediately rollbackable failure state.
                 self._fail(batch_id, error)
         finally:
             try:

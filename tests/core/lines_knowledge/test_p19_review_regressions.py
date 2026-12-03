@@ -331,6 +331,85 @@ class CandidateReviewRegressions(unittest.TestCase):
             self.settled()
             self.assertEqual((writes.call_count, path.stat().st_ino), (1, inode))
 
+    def test_review_5_finding_1_only_candidate_batches_defer_accounting(self):
+        # Fifth review, finding 1: the same SQLite failure must preserve P19
+        # recovery while leaving ordinary P21 batches immediately rollbackable.
+        faults = []
+        original_finish = MemoryBatches.finish
+
+        def failing_finish(journal, batch_id, state, **kwargs):
+            try:
+                return original_finish(journal, batch_id, state, **kwargs)
+            except sqlite3.IntegrityError as error:
+                faults.append((batch_id, str(error)))
+                raise
+
+        def interrupt_accounting(batch_id):
+            with self.store._write():
+                self.store._conn.execute("""CREATE TEMP TRIGGER review5_accounting_fault
+                    BEFORE UPDATE OF state ON memory_batches WHEN NEW.state='done'
+                    BEGIN SELECT RAISE(ABORT, 'synthetic sqlite accounting failure'); END""")
+            try:
+                with patch.object(MemoryBatches, 'finish', new=failing_finish):
+                    self.backend.memory_writer.write(batch_id)
+            finally:
+                with self.store._write():
+                    self.store._conn.execute('DROP TRIGGER review5_accounting_fault')
+
+        candidate, proposal = self.bundled('review5-candidate', target='lesson')
+        self.backend.memory_writer.drain = lambda: None
+        self.assertEqual(self.answer(proposal, key='review5-candidate-answer')[0], 201)
+        receipt, = CandidateApprovals(self.store).list(decision_id=proposal['decision_id'])
+        candidate_batch = receipt['batch_id']
+        with patch.object(batch, 'write_one', wraps=batch.write_one) as writes:
+            interrupt_accounting(candidate_batch)
+            journal = MemoryBatches(self.store)
+            item, = journal.items(candidate_batch)
+            path = self.root / 'workspace' / proposal['path']
+            inode = path.stat().st_ino
+            self.assertEqual((journal.get(candidate_batch)['state'], item['state']), ('writing', 'written'))
+            self.assertEqual((self.store.m5.get_candidate(candidate['id'])['state'],
+                              self.action(proposal['decision_id'])['status']), ('bundled', 'queued'))
+            self.restart_persisted()
+            self.settled()
+            self.assertEqual((MemoryBatches(self.store).get(candidate_batch)['state'],
+                              self.store.m5.get_candidate(candidate['id'])['state'],
+                              self.action(proposal['decision_id'])['status']), ('done', 'accepted', 'succeeded'))
+            self.assertEqual(path.read_text(), 'Synthetic approved review5-candidate\n')
+            self.assertEqual(hashlib.sha256(review_proposals.added_diff(proposal['path'], path.read_text())
+                                            .encode()).hexdigest(), receipt['diff_sha256'])
+            self.assertEqual((writes.call_count, path.stat().st_ino), (1, inode))
+
+            # Reuse the same service and database, which now contain a P19
+            # approval, to exercise a separately approved ordinary P21 batch.
+            ordinary = p21.BatchTests()
+            ordinary.root, ordinary.data, ordinary.shared = self.root, self.data, self.shared
+            ordinary.store, ordinary.backend, ordinary.service = self.store, self.backend, self.service
+            ordinary.source = self.root / 'source/claude-cache'
+            p21.cache(ordinary.source)
+            document = ordinary.preview('review5-ordinary')
+            action, items = ordinary.propose(document, ('preference',), 'review5-ordinary')
+            self.backend.memory_writer.drain = lambda: None
+            self.assertEqual(ordinary.answer(action['decision_id'], key='review5-ordinary-answer')[0], 201)
+            ordinary_batch, = MemoryBatches(self.store).by_decision(action['decision_id'])
+            ordinary_id = ordinary_batch['id']
+            self.assertEqual(CandidateApprovals(self.store).list(decision_id=action['decision_id']), [])
+            interrupt_accounting(ordinary_id)
+            journal = MemoryBatches(self.store)
+            written, = journal.items(ordinary_id)
+            ordinary_path = self.root / 'workspace' / items[0]['path']
+            self.assertEqual(faults, [(candidate_batch, 'synthetic sqlite accounting failure'),
+                                      (ordinary_id, 'synthetic sqlite accounting failure')])
+            self.assertEqual((journal.get(ordinary_id)['state'], written['state']), ('failed', 'written'))
+            self.assertTrue(ordinary_path.is_file())
+            self.assertIsNotNone(journal.index_row(items[0]['path']))
+            status, rollback = ordinary.action('memory_rollback', {'batch_id': ordinary_id}, 'review5-rollback')
+            self.assertEqual((status, rollback['status']), (201, 'succeeded'))
+            self.assertEqual(journal.get(ordinary_id)['state'], 'rolled_back')
+            self.assertFalse(ordinary_path.exists())
+            self.assertIsNone(journal.index_row(items[0]['path']))
+            self.assertEqual((writes.call_count, path.stat().st_ino), (2, inode))
+
 
 class BatchReviewRegressions(unittest.TestCase):
     setUp = p21.BatchTests.setUp
