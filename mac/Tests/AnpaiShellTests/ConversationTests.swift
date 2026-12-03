@@ -142,6 +142,8 @@ private actor ConversationTransport: APITransport {
     var dropStart = false
     var dropInterrupt = false
     var failInterruptChecks = false
+    private var turnQueryWaiter: (after: Int, continuation: CheckedContinuation<Void, Never>)?
+    func turnQueryCount() -> Int { requests.count { $0.url!.path.contains("/turns/") } }
     var interruptConflicts = 0
     var expireOnInterruptConflict = false
     var transferOnInterruptConflict = false
@@ -242,6 +244,20 @@ private actor ConversationTransport: APITransport {
     func loseInterrupt() { dropInterrupt = true; turnState = "running" }
     func failInterruptQueries() { failInterruptChecks = true }
     func restoreInterruptQueries() { failInterruptChecks = false }
+    func waitForTurnQuery(after before: Int) async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if turnQueryCount() > before { continuation.resume() }
+                else { turnQueryWaiter = (before, continuation) }
+            }
+        } onCancel: {
+            Task { await self.cancelTurnQueryWait() }
+        }
+    }
+    private func cancelTurnQueryWait() {
+        turnQueryWaiter?.continuation.resume()
+        turnQueryWaiter = nil
+    }
     func keepRunning() { turnState = "running" }
     func failTurn(replay: Bool = false) {
         turnState = "failed"
@@ -258,6 +274,10 @@ private actor ConversationTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
+        if request.url!.path.contains("/turns/"), let waiter = turnQueryWaiter, turnQueryCount() > waiter.after {
+            turnQueryWaiter = nil
+            waiter.continuation.resume()
+        }
         if failInterruptChecks, request.url!.path.contains("/lease") || request.url!.path.contains("/turns/") {
             throw URLError(.notConnectedToInternet)
         }
@@ -1072,7 +1092,7 @@ private actor ConversationTransport: APITransport {
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.turns.first?.state == "cancel_pending")
     }
-    @Test func lostInterruptThenExpiredLeaseAndFailedQueriesKeepsPendingRequest() async throws {
+    @Test(.timeLimit(.minutes(1))) func lostInterruptThenExpiredLeaseAndFailedQueriesKeepsPendingRequest() async throws {
         let clock = LeaseClock()
         let (model, transport, _, token) = try setup(clock: clock)
         defer { try? FileManager.default.removeItem(at: token) }
@@ -1086,9 +1106,9 @@ private actor ConversationTransport: APITransport {
         #expect(model.currentTurns.first?.state == "cancel_pending")
         #expect(model.retryInterruptAvailable && !model.canSend)
         #expect(model.message?.contains("未知") == true)
-        let before = await transport.requests.filter { $0.url!.path.contains("/turns/") }.count
-        try await Task.sleep(for: .milliseconds(2200))
-        let after = await transport.requests.filter { $0.url!.path.contains("/turns/") }.count
+        let before = await transport.turnQueryCount()
+        await transport.waitForTurnQuery(after: before)
+        let after = await transport.turnQueryCount()
         #expect(after > before) // Status queries continue even while the lease is unavailable.
         await transport.restoreInterruptQueries()
         await model.retryInterrupt()
