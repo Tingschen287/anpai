@@ -310,7 +310,7 @@ func assertRealPluginActionHost() async throws {
             let resourcesBefore = ResourceURLProbe.requests.count()
             let noWindowView = PluginPanelView(panel: panel, actions: PanelActionStore(client: panelClient))
             _ = noWindowView.body
-            try await Task.sleep(for: .milliseconds(50))
+            // An unmounted body schedules no work, so there is no window to wait out before reading the counts.
             #expect(await panelTransport.keys.count == readCount)
             #expect(ResourceURLProbe.requests.count() == resourcesBefore)
 

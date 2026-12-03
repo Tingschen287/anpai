@@ -122,6 +122,12 @@ private actor DetailTransport: APITransport {
 }
 private actor RacingTransport: APITransport {
     var firstResponse: CheckedContinuation<Void, Never>?
+    private var firstResponseWaiter: CheckedContinuation<Void, Never>?
+    func waitForFirstResponse() async {
+        await withCheckedContinuation { continuation in
+            if firstResponse != nil { continuation.resume() } else { firstResponseWaiter = continuation }
+        }
+    }
     func releaseFirstResponse() { firstResponse?.resume(); firstResponse = nil }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -130,7 +136,12 @@ private actor RacingTransport: APITransport {
         if url.path == "/v1/action-invocations" { result = ["items": [], "next_after": NSNull()] }
         else {
             let first = url.lastPathComponent == rawHash
-            if first { await withCheckedContinuation { firstResponse = $0 } }
+            if first {
+                await withCheckedContinuation { continuation in
+                    firstResponse = continuation
+                    firstResponseWaiter?.resume(); firstResponseWaiter = nil
+                }
+            }
             result = ["body_ref": ["path": first ? "fixture/raw" : "fixture/second", "sha256": url.lastPathComponent],
                       "media_type": "text/plain", "text": first ? "first" : "second"]
         }
@@ -345,7 +356,7 @@ struct M3EventTests {
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1", route: "escalate", links: [["action_id": "a2", "decision_id": "d1"]]))])
         model.select("e1")
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        await model.waitForIdle()
         #expect(!model.loading && !model.actionsError && !model.rawError)
         #expect(model.raw == "<script>raw</script>" && model.actions.map(\.id) == ["a1", "a2", "a3"])
         #expect(model.drafts["a1"]?.contains("synthetic-secret") == true)
@@ -355,7 +366,7 @@ struct M3EventTests {
         #expect(requests.filter { $0.url?.path == "/v1/action-invocations" }.count == 2)
         #expect(requests.allSatisfy { $0.httpMethod == "GET" && $0.url?.host == "127.0.0.1" })
         model.update(model.selected!) // A new sequence can announce a changed action with the same Event payload.
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        await model.waitForIdle()
         #expect(await transport.requests.filter { $0.url?.path == "/v1/action-invocations" }.count == 4)
         #expect(model.items.count == 1 && model.drafts["a1"] != nil)
     }
@@ -367,7 +378,7 @@ struct M3EventTests {
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1", links: [["action_id": "a2"]]))])
         model.select("e1")
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        await model.waitForIdle()
         #expect(model.unreadableActions == 2 && model.actions.map(\.id) == ["a1", "a2", "a3"])
         #expect(model.raw == "<script>raw</script>")
     }
@@ -380,14 +391,13 @@ struct M3EventTests {
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1")), try decode(AnpaiAPI.Event.self, second)])
         model.select("e1")
-        for _ in 0..<200 where await transport.firstResponse == nil {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        await transport.waitForFirstResponse()
         try #require(await transport.firstResponse != nil)
         model.select("e2")
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        await model.waitForLoads(toDropTo: 1)
         await transport.releaseFirstResponse()
-        try await Task.sleep(for: .milliseconds(30))
+        // The superseded e1 detail lands now; it must have changed nothing once its load has settled.
+        await model.waitForIdle()
         #expect(model.selectedID == "e2" && model.raw == "second" && !model.loading)
     }
     @Test @MainActor func statusAndExternalTextAreInert() throws {

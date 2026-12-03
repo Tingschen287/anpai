@@ -237,8 +237,14 @@ private actor GraphTransport: APITransport {
     private var path: String?
     private var continuation: CheckedContinuation<Void, Never>?
     private(set) var held = false
+    private var heldWaiter: CheckedContinuation<Void, Never>?
     private(set) var reads: [String: Int] = [:]
 
+    func waitForHeld() async {
+        await withCheckedContinuation { continuation in
+            if held { continuation.resume() } else { heldWaiter = continuation }
+        }
+    }
     func arm(_ path: String) { self.path = path; held = false }
     func release() { path = nil; continuation?.resume(); continuation = nil }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
@@ -247,19 +253,14 @@ private actor GraphTransport: APITransport {
         let result = try await local.data(for: request)
         if self.path == path {
             self.path = nil; held = true
-            await withCheckedContinuation { continuation = $0 }
+            await withCheckedContinuation { suspended in
+                continuation = suspended
+                heldWaiter?.resume(); heldWaiter = nil
+            }
         }
         return result
     }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { try await local.socket(for: request) }
-}
-
-@MainActor private func waitUntil(_ body: () async -> Bool) async throws {
-    for _ in 0..<1000 {
-        if await body() { return }
-        try await Task.sleep(for: .milliseconds(20))
-    }
-    throw GraphFixtureError.timeout
 }
 
 @MainActor private func withGraph(_ body: (GraphFixture, SidebarPanelStore, GraphTransport) async throws -> Void) async throws {
@@ -369,21 +370,22 @@ struct M4GraphEvidenceTests {
             let alpha = "/v1/plugins/graph/projects/alpha-project/nodes"
             await transport.arm(alpha)
             graph.selectProject("alpha-project")
-            try await waitUntil { await transport.held }
+            await transport.waitForHeld()
             graph.selectProject("beta-project"); await graph.waitForLoad()
             await transport.release()
-            try await Task.sleep(for: .milliseconds(100))
+            // The late alpha response lands now; it must have changed nothing once its load has settled.
+            await graph.waitForIdle()
             #expect(graph.projectID == "beta-project" && graph.nodes.count == 2)
             let item = try await selectArtifact(graph)
             let detailPath = alpha + "/build/attempts/1/evidence/" + item.id
             await transport.arm(detailPath)
             graph.selectEvidence(item.id)
-            try await waitUntil { await transport.held }
+            await transport.waitForHeld()
             try fixture.command("revoke")
             await graph.checkAccess()
             #expect(!graph.authorized && graph.projects.isEmpty && graph.nodes.isEmpty && graph.detail == nil)
             await transport.release()
-            try await Task.sleep(for: .milliseconds(100))
+            await graph.waitForIdle()
             #expect(graph.detail == nil && graph.error == .forbidden)
             try fixture.command("grant")
             await graph.checkAccess(); await graph.waitForLoad()
@@ -416,14 +418,14 @@ struct M4GraphEvidenceTests {
             let oldPath = "/v1/plugins/graph/projects/alpha-project/nodes/build/attempts/1/evidence"
             await transport.arm(oldPath)
             graph.selectAttempt(1)
-            try await waitUntil { await transport.held }
+            await transport.waitForHeld()
             graph.selectAttempt(2)
             #expect(graph.evidence.isEmpty && graph.detail == nil)
             await graph.waitForLoad()
             let expected = graph.evidence
             #expect(!expected.isEmpty && graph.attempt == 2)
             await transport.release()
-            try await Task.sleep(for: .milliseconds(100))
+            await graph.waitForIdle()
             #expect(graph.attempt == 2 && graph.evidence == expected)
         }
     }
@@ -434,7 +436,7 @@ struct M4GraphEvidenceTests {
             let path = "/v1/plugins/graph/projects/alpha-project/nodes"
             await transport.arm(path)
             graph.selectProject("alpha-project")
-            try await waitUntil { await transport.held }
+            await transport.waitForHeld()
             try fixture.command("review")
             await transport.release()
             await graph.waitForLoad()

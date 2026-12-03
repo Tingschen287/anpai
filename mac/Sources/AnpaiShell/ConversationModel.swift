@@ -116,6 +116,10 @@ final class ConversationModel {
         }
     }
     private let now: () -> Date
+    /// Waits out a failed calibration's backoff. Tests substitute a pause they release themselves.
+    private let pause: @Sendable (Duration) async throws -> Void
+    private let calibrations = InFlightLoads()
+    private let polls = InFlightLoads()
     private var leaseChecking = false
     var leaseStatus: String?
     private var pendingSend: PendingSend?
@@ -204,8 +208,10 @@ final class ConversationModel {
     var canSend: Bool {
         connection == "已连接" && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil && pendingSend == nil
     }
-    init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init) {
-        self.client = client; self.proof = proof; self.now = now; self.work = WorkModel(client: client)
+    init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init,
+         pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.client = client; self.proof = proof; self.now = now; self.pause = pause
+        self.work = WorkModel(client: client)
         self.events = EventModel(client: client)
     }
     private func rejected(_ status: Int) -> Bool { (400..<500).contains(status) || status == 501 }
@@ -395,10 +401,12 @@ final class ConversationModel {
         calibrationTask?.cancel()
         calibrationTask = nil
     }
+    /// Resumes once no calibration is running, including one that a restart superseded.
+    func waitForCalibrations(toDropTo value: Int = 0) async { await calibrations.wait(untilCountIs: value) }
     private func scheduleCalibration(restart: Bool = false) {
         if restart { cancelCalibration() }
         guard calibrationTask == nil, !calibrationPending.isEmpty || decisionCalibrationPending != nil else { return }
-        calibrationTask = Task { await reconcileConversations() }
+        calibrationTask = calibrations.track { await self.reconcileConversations() }
     }
     private func reconcileConversations() async {
         defer { if !Task.isCancelled { calibrationTask = nil } }
@@ -451,7 +459,7 @@ final class ConversationModel {
                 delay = .seconds(4)
             } catch {
                 guard !Task.isCancelled else { return }
-                try? await Task.sleep(for: delay)
+                try? await pause(delay)
                 delay = min(delay * 2, .seconds(60))
             }
         }
@@ -1085,10 +1093,11 @@ final class ConversationModel {
         if previous == "cancel_pending" && state == "running" { return }
         turns[i].state = state
     }
+    func waitForPolls() async { await polls.wait() }
     private func poll(_ session: String, _ turn: String) {
         let key = session + ":" + turn
         guard polling.insert(key).inserted else { return }
-        Task {
+        polls.track { [self] in
             defer { polling.remove(key) }
             while !Task.isCancelled {
                 do {
