@@ -126,7 +126,8 @@ def _redaction_values(ctx):
 
 
 def create_decision(ctx, context, options, recommend, *, action=None, action_approve_option=None,
-                    caller=None):
+                    caller=None, project=None):
+    """`project` is the default project of a workspace-level Decision, which has no action to carry one."""
     origin = {'principal': ctx.local_principal, 'session_id': None, 'bot_id': None}
     if caller is not None:
         origin.update({key: caller[key] for key in origin if key in caller})
@@ -134,6 +135,8 @@ def create_decision(ctx, context, options, recommend, *, action=None, action_app
         decision_id = 'd-' + secrets.token_hex(16)
         decision = ctx.store.create_decision(decision_id, context, options, recommend,
                                              action=action, action_approve_option=action_approve_option)
+        if project is not None:
+            ctx.store.m5.assign_decision_project(decision_id, project)
         _internal(ctx, 'origin', decision_id, {}, lambda: (201, origin))
         if getattr(ctx, 'inbox', None):
             ctx.inbox.ledger.link_origin('decision_answer', decision_id, origin['session_id'])

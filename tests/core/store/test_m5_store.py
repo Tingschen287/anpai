@@ -9,6 +9,7 @@ import unittest
 from pathlib import Path
 
 from core.store import Store, StoreError
+from core.views import read_view
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -58,6 +59,9 @@ class M5StoreTests(unittest.TestCase):
             DROP TABLE m5_candidate_proposals;
             DROP INDEX m5_candidates_state;
             DROP INDEX m5_tasks_line;
+            DROP TABLE m5_workspace_projects;
+            DROP INDEX m5_decision_projects_project;
+            DROP TABLE m5_decision_projects;
             PRAGMA foreign_keys=ON;
         """)
         def objects(db):
@@ -70,8 +74,9 @@ class M5StoreTests(unittest.TestCase):
         # Additive only: nothing outside m5_* is added or redefined.
         self.assertEqual({name: sql for name, sql in after.items() if not name.startswith("m5_")}, before)
         self.assertEqual(sorted(name for name in after if name.startswith("m5_")),
-                         ["m5_candidate_proposals", "m5_candidates_state", "m5_event_consumptions",
-                          "m5_tasks_line", "m5_workspace_check_details", "m5_workspace_check_event"])
+                         ["m5_candidate_proposals", "m5_candidates_state", "m5_decision_projects",
+                          "m5_decision_projects_project", "m5_event_consumptions", "m5_tasks_line",
+                          "m5_workspace_check_details", "m5_workspace_check_event", "m5_workspace_projects"])
         self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
         self.assertEqual([tuple(row) for row in db.execute("SELECT version,checksum FROM schema_migrations ORDER BY version")],
                          [(1, "draft-1"), (2, "m3-1"), (3, "stream-retention-1")])
@@ -144,6 +149,50 @@ class M5StoreTests(unittest.TestCase):
         self.assertEqual([(check["id"], check["issues"]) for check in checks], [("check-one", issues)])
         self.assertEqual(len(self.store.m5.list_workspace_checks(path="/workspace")), 2)
         self.assertEqual(len(self.store.list_decisions()), 1)
+
+    def test_workspace_project_is_assigned_once_and_moves_only_that_workspaces_projectless_decisions(self):
+        def decision(identifier, **options):
+            return self.store.create_decision(identifier, "fix?", ["yes", "no"], "yes", **options)
+        decision("old-check")
+        decision("elsewhere-check")
+        owned = {"target": {"kind": "core"}, "action": "fixture",
+                 "arguments": {"project": "owned", "ref": "evidence.md"}}
+        decision("old-owned", action=owned, action_approve_option="yes")
+        decision("unrelated")
+        for check, path, key, linked in (("check-old", "/workspace", "old", "old-check"),
+                                         ("check-elsewhere", "/elsewhere", "elsewhere", "elsewhere-check"),
+                                         ("check-owned", "/workspace", "owned", "old-owned")):
+            self.store.m5.record_workspace_check(check, path, False, [], event_key=key, decision_id=linked)
+        inbox = lambda project: [row["id"] for row in read_view(self.store, "inbox", project=project)]
+
+        self.assertIsNone(self.store.m5.workspace_project("/workspace"))
+        self.assertEqual(self.store.m5.ensure_workspace_project("/workspace", "ws"), "ws")
+        self.assertEqual(self.store.m5.ensure_workspace_project("/workspace", "changed"), "ws")
+        self.reopen()
+        self.assertEqual(self.store.m5.workspace_project("/workspace"), "ws")
+        stored, = self.store.m5.list_workspace_projects(path="/workspace")
+        self.assertEqual((stored["path"], stored["project"], stored["assigned_at"][-1]), ("/workspace", "ws", "Z"))
+        # Only this workspace's projectless check Decisions moved; an action's own project and
+        # Decisions of other workspaces or without a check record stay where they were.
+        self.assertEqual((inbox("ws"), inbox("owned"), inbox("elsewhere")),
+                         (["old-check"], ["old-owned"], []))
+        self.assertEqual(self.store.m5.ensure_workspace_project("/elsewhere", "elsewhere"), "elsewhere")
+        self.assertEqual((inbox("elsewhere"), inbox("ws")), (["elsewhere-check"], ["old-check"]))
+
+        self.store.m5.assign_decision_project("unrelated", "ws")
+        self.assertEqual(inbox("ws"), ["old-check", "unrelated"])
+        with self.assertRaises(StoreError) as caught:
+            self.store.m5.assign_decision_project("unrelated", "other")
+        self.assertEqual(caught.exception.code, "CONFLICT")
+        with self.assertRaises(StoreError) as caught:
+            self.store.m5.assign_decision_project("missing", "ws")
+        self.assertEqual(caught.exception.code, "NOT_FOUND")
+        for path, project in (("/workspace", "Changed"), ("/workspace", "a" * 65), ("/workspace", "-a"),
+                              ("/workspace", "a_b"), (None, "ws"), ("/work\0space", "ws"), ("", "ws")):
+            with self.subTest(path=path, project=project), self.assertRaises(StoreError) as caught:
+                self.store.m5.ensure_workspace_project(path, project)
+            self.assertEqual(caught.exception.code, "INVALID_REQUEST")
+        self.assertEqual([row["path"] for row in self.store.m5.list_workspace_projects()], ["/workspace", "/elsewhere"])
 
     def test_distribution_persists_hash_and_disabled_items_never_carry_one(self):
         item = {"id": "dist", "kind": "rule", "source": self.ref, "targets": ["claude"], "enabled": True}

@@ -66,4 +66,11 @@ def install(control, destination):
             return {'event_id': event_id}
 
     control.observers['workspace_checks'] = observe
+
+    def projects(_root, *, path=None):
+        if path is not None and not isinstance(path, str):
+            raise ValueError('workspace path must be a string')
+        return store.m5.list_workspace_projects(path=path)
+
+    control.observers['workspace_projects'] = projects
     control.ticks['workspace_health'] = tick

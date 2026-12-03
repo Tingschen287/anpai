@@ -87,6 +87,40 @@ def page(items, query, scope, version):
     return {'items': items[offset:end], 'next_cursor': following}
 
 
+def configured(connection, workspace):
+    """The built-in Graph's configured projects by id and root, read without a caller.
+
+    Raises ValueError, TypeError, OSError or UnicodeError for a configuration
+    that cannot be used; no configuration file is an empty mapping."""
+    try:
+        fd = os.open(connection.cwd / 'projects.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return {}
+    with os.fdopen(fd, 'rb') as source:
+        if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+            raise ValueError()
+        raw = source.read(MAX_CONFIG + 1)
+    values = json.loads(raw)
+    if len(raw) > MAX_CONFIG or not isinstance(values, dict) or len(values) > MAX_PROJECTS:
+        raise ValueError()
+    result = {}
+    for project, relative in values.items():
+        if not isinstance(project, str) or not PROJECT.fullmatch(project):
+            raise ValueError()
+        if not isinstance(relative, str) or not relative or '\x00' in relative:
+            raise ValueError()
+        path = Path(relative)
+        if path.is_absolute() or '..' in path.parts:
+            raise ValueError()
+        root = workspace / path
+        if root.resolve() != root:
+            raise ValueError()
+        result[project] = root
+    if len(result) != len(set(result.values())):
+        raise ValueError()
+    return result
+
+
 class Reader:
     def __init__(self, backend, headers):
         if header(headers, 'X-Anpai-Session') is not None:
@@ -113,36 +147,7 @@ class Reader:
 
     def projects(self):
         try:
-            fd = os.open(self.connection.cwd / 'projects.json',
-                         os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        except FileNotFoundError:
-            return {}
-        except OSError:
-            denied('GRAPH_SOURCE_UNAVAILABLE')
-        try:
-            with os.fdopen(fd, 'rb') as source:
-                if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
-                    raise ValueError()
-                raw = source.read(MAX_CONFIG + 1)
-            values = json.loads(raw)
-            if len(raw) > MAX_CONFIG or not isinstance(values, dict) or len(values) > MAX_PROJECTS:
-                raise ValueError()
-            result = {}
-            for project, relative in values.items():
-                if not isinstance(project, str) or not PROJECT.fullmatch(project):
-                    raise ValueError()
-                if not isinstance(relative, str) or not relative or '\x00' in relative:
-                    raise ValueError()
-                path = Path(relative)
-                if path.is_absolute() or '..' in path.parts:
-                    raise ValueError()
-                root = self.workspace / path
-                if root.resolve() != root:
-                    raise ValueError()
-                result[project] = root
-            if len(result) != len(set(result.values())):
-                raise ValueError()
-            return result
+            return configured(self.connection, self.workspace)
         except (ValueError, TypeError, OSError, UnicodeError):
             denied('GRAPH_SOURCE_UNAVAILABLE')
 

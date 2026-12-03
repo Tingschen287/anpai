@@ -90,8 +90,9 @@ class WorkspaceReceiptTests(unittest.TestCase):
             status, action = self.workspace('initialize', 'initialize-success', **self.arguments())
             self.assertEqual((status, action['status'], action['executed'], action['shadow']),
                              (201, 'succeeded', True, False))
+            # The setup receipt names the project the workspace belongs to, here named after its directory.
             self.assertEqual(self.output(action), {'id': 'workspace-fixture', 'studio': 'studio-fixture',
-                                                   'brief': 'studio-fixture/brief.md'})
+                                                   'brief': 'studio-fixture/brief.md', 'default_project': 'target'})
             failed_arguments = dict(self.arguments(), enabled=False)
             status, failed = self.workspace('initialize', 'initialize-failed', **failed_arguments)
             self.assertEqual((status, failed['status'], failed['executed']), (201, 'failed', True))

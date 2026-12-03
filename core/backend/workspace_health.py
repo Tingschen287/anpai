@@ -9,6 +9,7 @@ from core.store.workspace_checks import selected_path
 from .decisions import create_decision
 from .events import atomic
 from .registry import ROUTES, caller
+from .workspace_project import ensure
 
 _PLUGIN = 'workspace'
 _ACTION = ('workspace', 'check')
@@ -58,6 +59,8 @@ def consume_schedule(runtime, event, payload):
     path = selected_path(store)
     if path is None or store.m5.list_workspace_checks(event_key=key):
         return
+    # The Decision belongs to the workspace's default project and shows in that project's inbox.
+    project = ensure(runtime, path)
 
     report = _inspect(runtime, path)
     with atomic(store):
@@ -75,7 +78,7 @@ def consume_schedule(runtime, event, payload):
             options = ['已处理', '稍后处理']
             decision = create_decision(backend,
                 f"工作空间日检发现 {len(report['issues'])} 项问题（检查 {check_id}）。",
-                options, options[1])
+                options, options[1], project=project)
             decision_id = decision['id']
         store.m5.record_workspace_check(check_id, path, report['passed'], report['issues'],
                                         event_key=key, decision_id=decision_id)
@@ -89,9 +92,11 @@ def get_workspace_check(backend, params, query, body, headers):
     if not _available(backend.m3):
         raise APIError(403, 'FORBIDDEN')
     try:
-        return 200, _inspect(backend.m3, path)
+        report = _inspect(backend.m3, path)
     except PluginError:
         raise APIError(409, 'CONFLICT', '工作空间体检未完成。') from None
+    # The report names the project the workspace belongs to; a workspace keeps its first one.
+    return 200, {**report, 'default_project': ensure(backend.m3, path)}
 
 
 OPERATIONS = {'get_workspace_check': get_workspace_check}
