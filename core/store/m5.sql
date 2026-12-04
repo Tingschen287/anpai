@@ -36,3 +36,19 @@ CREATE TABLE IF NOT EXISTS m5_candidate_proposals(
 
 CREATE INDEX IF NOT EXISTS m5_candidates_state ON knowledge_candidates(state);
 CREATE INDEX IF NOT EXISTS m5_tasks_line ON tasks(line_id) WHERE line_id IS NOT NULL;
+
+-- The default project of each workspace the owner set up, assigned once at
+-- initialize, mount, or the first start of a build that knows default projects.
+CREATE TABLE IF NOT EXISTS m5_workspace_projects(
+  path TEXT PRIMARY KEY,
+  project TEXT NOT NULL CHECK(length(project) BETWEEN 1 AND 64 AND project NOT GLOB '*[^a-z0-9-]*'),
+  assigned_at TEXT NOT NULL
+);
+
+-- The project of a workspace-level Decision. A Decision proposed for an action
+-- keeps its project in action.arguments.project and has no row here.
+CREATE TABLE IF NOT EXISTS m5_decision_projects(
+  decision_id TEXT PRIMARY KEY REFERENCES decisions(id),
+  project TEXT NOT NULL CHECK(length(project) BETWEEN 1 AND 64 AND project NOT GLOB '*[^a-z0-9-]*')
+);
+CREATE INDEX IF NOT EXISTS m5_decision_projects_project ON m5_decision_projects(project);

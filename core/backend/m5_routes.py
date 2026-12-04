@@ -20,6 +20,7 @@ from core.plugin_host.schema import valid
 
 from .events import atomic
 from .registry import API, ROUTES, caller
+from .workspace_project import ensure
 
 
 _HTTP = {
@@ -123,6 +124,9 @@ def _workspace_action(action, backend, params, query, body, headers):
     if fresh and recorded['outcome'] == 'allow':
         try:
             result = backend.m3.deliver_workspace_action(invocation_id)
+            if action != 'check' and 'error' not in result:
+                # The receipt of a workspace that is set up or mounted names its default project.
+                result = {**result, 'default_project': ensure(backend.m3, recorded['arguments']['path'])}
             saved = _finish_workspace(backend, invocation_id, caller(headers), result)
         except Exception:
             # Fence a delivery that failed before its claim as well as one that

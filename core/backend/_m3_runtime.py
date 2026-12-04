@@ -32,6 +32,7 @@ from ._external import EventStore, ExternalWork, ServiceIntake
 from ._plugin_host import ServicePluginHost
 from .registry import SCHEMAS
 from .workspace_health import consume_schedule
+from .workspace_project import backfill
 
 # close() bounds. LAUNCH_GRACE is how long a plugin that is mid-fork gets to land
 # so its connection owns the process; KILL_GRACE is how long a killed process gets
@@ -304,6 +305,7 @@ class M3Runtime:
             if plugin_id == 'schedule' and connection.cwd == schedule_root and not connection.load_error:
                 self.schedule_builtin = connection
                 connection.manifest['run'][:1] = ['/usr/bin/env', 'TZ=UTC', sys.executable]
+        backfill(self)
         with atomic(self.backend.store):
             self.bindings.reconcile()
         self.bindings.recover()

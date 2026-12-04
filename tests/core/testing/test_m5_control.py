@@ -87,6 +87,39 @@ class M5ControlTests(unittest.TestCase):
                 self.assertEqual(self.http(base, path + '?project=a')[0], 401)
                 self.assertEqual(self.http(base, path + '?project=a', token, session='not-issued')[0], 403)
 
+    def test_workspace_projects_observed_after_mount(self):
+        root, control, base, token = self.service(test_mode=True)
+
+        def command(cmd, **values):
+            return call(control, {'op': 'm5', 'cmd': cmd, **values})
+
+        self.assertEqual(command('observe', channel='workspace_projects')['records'], [])
+        workspace = root / 'workspace'
+        status, action = self.http(base, '/v1/plugins/workspace/actions/mount', token, payload={
+            'target': {'kind': 'plugin', 'plugin_id': 'workspace'}, 'action': 'mount',
+            'arguments': {'path': str(workspace)}})
+        self.assertEqual((status, action['status']), (201, 'succeeded'), action)
+        # No Graph project is configured, so the workspace's default project is named after it.
+        records = command('observe', channel='workspace_projects')['records']
+        self.assertEqual([(row['path'], row['project']) for row in records], [(str(workspace), 'workspace')])
+        self.assertTrue(records[0]['assigned_at'].endswith('Z'))
+        self.assertEqual(command('observe', channel='workspace_projects', path=str(workspace))['records'], records)
+        self.assertEqual(command('observe', channel='workspace_projects', path='/elsewhere')['records'], [])
+        self.assertFalse(command('observe', channel='workspace_projects', path=1)['ok'])
+
+    def test_load_sources_reports_product_files(self):
+        _, control, _, _ = self.service(test_mode=True)
+        result = call(control, {'op': 'm5', 'cmd': 'observe', 'channel': 'load_sources'})
+        self.assertTrue(result['ok'], result.get('error'))
+        records = result['records']
+        self.assertEqual({row['kind'] for row in records},
+                         {'core', 'graph', 'schedule', 'workspace', 'controller'})
+        source = Path(__file__).resolve().parents[3]
+        for row in records:
+            path = Path(row['path'])
+            self.assertTrue(path.is_relative_to(source), row)
+            self.assertTrue(path.is_file(), row)
+
     def test_control_seeds_projects_and_rejects_escape_and_unimplemented_domains(self):
         root, control, base, token = self.service(test_mode=True)
         self.assertEqual(stat.S_IMODE(control.stat().st_mode), 0o600)

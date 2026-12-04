@@ -11,20 +11,31 @@ the callers; this module persists and enforces what SQLite can check.
   the caller passes `recover=True`.
 - `record_workspace_check` keeps one check per workspace and event key;
   `create_candidate` dedupes by business key.
+- `ensure_workspace_project` gives a workspace its default project once and
+  moves that workspace's projectless Decisions to it; `assign_decision_project`
+  sets a new workspace-level Decision's project.
 - A candidate is `accepted` only through a Decision a human answered with its
   approve option.
 """
 import hashlib
 import json
+import re
 import sqlite3
 from pathlib import Path
 
-from .sqlite import StoreError, _json
+from .sqlite import StoreError, _json, _now
 
+# As the Graph plugin's project ids: what every view accepts as `project`.
+PROJECT_ID = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 _LINE_FIELDS = ("id", "name", "lead_bot", "handbook_dir", "schedule", "inputs", "trust")
 _CANDIDATE_FIELDS = ("task_id", "line_id", "target", "content_ref", "dedupe_key", "origin_trust")
 _CHECK = """SELECT c.id,c.passed,c.issues,d.path,d.event_key,d.decision_id
     FROM workspace_checks c JOIN m5_workspace_check_details d ON d.check_id=c.id"""
+
+
+def _check_project(project):
+    if not isinstance(project, str) or not PROJECT_ID.fullmatch(project):
+        raise StoreError("INVALID_REQUEST", "project id")
 
 
 def _decode(row, *json_fields):
@@ -221,6 +232,46 @@ class M5Ledger:
             rows = self.db.execute(_CHECK + " WHERE (? IS NULL OR d.path=?) AND (? IS NULL OR d.event_key=?) ORDER BY c.rowid",
                                    (path, path, event_key, event_key)).fetchall()
         return [_decode(row, "issues") for row in rows]
+
+    def workspace_project(self, path):
+        """The default project of the workspace at `path`; None until one is assigned."""
+        with self.store._lock:
+            row = self.db.execute("SELECT project FROM m5_workspace_projects WHERE path=?", (path,)).fetchone()
+        return None if row is None else row["project"]
+
+    def ensure_workspace_project(self, path, project):
+        """Return the workspace's default project, storing `project` when it has none.
+
+        A workspace keeps its first project. That first assignment also moves
+        the workspace's older projectless Decisions to it: the ones its check
+        records name. Other Decisions keep no project."""
+        if not isinstance(path, str) or not path or "\0" in path:
+            raise StoreError("INVALID_REQUEST", "workspace path")
+        _check_project(project)
+        with self.store._write():
+            stored = self.workspace_project(path)
+            if stored is not None:
+                return stored
+            self.db.execute("INSERT INTO m5_workspace_projects VALUES(?,?,?)", (path, project, _now()))
+            self.db.execute("""INSERT OR IGNORE INTO m5_decision_projects(decision_id,project)
+                SELECT c.decision_id,? FROM m5_workspace_check_details c
+                  JOIN decisions d ON d.id=c.decision_id
+                 WHERE c.path=? AND json_extract(d.action,'$.arguments.project') IS NULL""", (project, path))
+            return project
+
+    def list_workspace_projects(self, *, path=None):
+        """Default projects in assignment order, optionally one workspace's."""
+        with self.store._lock:
+            rows = self.db.execute("SELECT path,project,assigned_at FROM m5_workspace_projects "
+                                   "WHERE (? IS NULL OR path=?) ORDER BY rowid", (path, path)).fetchall()
+        return [dict(row) for row in rows]
+
+    def assign_decision_project(self, decision_id, project):
+        """Set the only project of a workspace-level Decision, in the Decision's own transaction."""
+        _check_project(project)
+        with self.store._write():
+            self.store.get_decision(decision_id)
+            self.db.execute("INSERT INTO m5_decision_projects VALUES(?,?)", (decision_id, project))
 
     def consume_event(self, consumer, event_id, request, operation, *, recover=False):
         """Run `operation` at most once for this consumer, event and request.

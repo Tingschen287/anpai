@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from core.api import LocalService
 from core.backend import Backend, ledger
+from core.memory.workspace import root as memory_workspace
 from core.store import Store
 
 
@@ -76,13 +77,22 @@ class WorkspaceReceiptTests(unittest.TestCase):
         self.assertEqual(status, 200)
         return json.loads(body['text'])
 
+    def test_mount_switches_default_memory_workspace(self):
+        target = self.root / 'target'
+        target.mkdir()
+        self.assertNotEqual(memory_workspace(self.backend), target.resolve())
+        status, action = self.workspace('mount', 'mount-memory-root', path=str(target))
+        self.assertEqual((status, action['status']), (201, 'succeeded'))
+        self.assertEqual(memory_workspace(self.backend), target.resolve())
+
     def test_success_and_failure_receipts_are_written_by_the_store_once(self):
         with patch.object(Store, 'finish_local_action', autospec=True, wraps=Store.finish_local_action) as finish:
             status, action = self.workspace('initialize', 'initialize-success', **self.arguments())
             self.assertEqual((status, action['status'], action['executed'], action['shadow']),
                              (201, 'succeeded', True, False))
+            # The setup receipt names the project the workspace belongs to, here named after its directory.
             self.assertEqual(self.output(action), {'id': 'workspace-fixture', 'studio': 'studio-fixture',
-                                                   'brief': 'studio-fixture/brief.md'})
+                                                   'brief': 'studio-fixture/brief.md', 'default_project': 'target'})
             failed_arguments = dict(self.arguments(), enabled=False)
             status, failed = self.workspace('initialize', 'initialize-failed', **failed_arguments)
             self.assertEqual((status, failed['status'], failed['executed']), (201, 'failed', True))

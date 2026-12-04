@@ -29,11 +29,14 @@ SELECT kind,id,state,ref,project FROM (
     LEFT JOIN runs r ON r.id=json_extract(i.response,'$.turn_id')
    WHERE m.kind='handoff'
   UNION ALL
+  -- A Decision proposed for an action carries its project in the action; a workspace-level one in m5_decision_projects.
   SELECT 'decision',d.id,d.state,
          COALESCE(json_extract(d.action,'$.arguments.ref.path'),json_extract(d.action,'$.arguments.ref'),
                   '/v1/decisions#'||d.id),
-         json_extract(d.action,'$.arguments.project'),json_extract(d.action,'$.arguments.bot'),d.rowid
-    FROM decisions d WHERE d.state='open'
+         COALESCE(json_extract(d.action,'$.arguments.project'),p.project),
+         json_extract(d.action,'$.arguments.bot'),d.rowid
+    FROM decisions d LEFT JOIN m5_decision_projects p ON p.decision_id=d.id
+    WHERE d.state='open'
 ) AS facts
  WHERE kind=? AND (? IS NULL OR project=?) AND (? IS NULL OR bot=?) ORDER BY seq
 """
