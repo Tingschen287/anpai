@@ -120,6 +120,7 @@ final class ConversationModel {
     private let pause: @Sendable (Duration) async throws -> Void
     private let calibrations = InFlightLoads()
     private let polls = InFlightLoads()
+    private let interruptRetries = InFlightLoads()
     private var leaseChecking = false
     var leaseStatus: String?
     private var pendingSend: PendingSend?
@@ -1040,7 +1041,7 @@ final class ConversationModel {
         if interruptInFlight.contains(pending.key) {
             deferredInterruptFailures[pending.key] = .init(reason: reason)
         } else if let retry = interruptFailed(pending, reason: reason) {
-            Task { await recheckAndRetryInterrupt(retry) }
+            interruptRetries.track { await self.recheckAndRetryInterrupt(retry) }
         }
     }
     private func recoverInterruptFailure(_ pending: PendingInterrupt) async {
@@ -1094,6 +1095,7 @@ final class ConversationModel {
         turns[i].state = state
     }
     func waitForPolls() async { await polls.wait() }
+    func waitForInterruptRetries() async { await interruptRetries.wait() }
     private func poll(_ session: String, _ turn: String) {
         let key = session + ":" + turn
         guard polling.insert(key).inserted else { return }

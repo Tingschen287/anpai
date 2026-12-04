@@ -1333,7 +1333,7 @@ private actor ConversationTransport: APITransport {
         }
         #expect(await transport.requests.contains { $0.url!.path == "/v1/sessions/s1/lease" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
         model.apply(try interruptRejectedEvent(2))
-        for _ in 0..<100 { await Task.yield() }
+        await model.waitForInterruptRetries()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
         #expect(model.currentTurns.first?.state == "running")
         #expect(model.message?.contains("打断失败") == true)
@@ -1421,7 +1421,7 @@ private actor ConversationTransport: APITransport {
         }
         model.apply(try interruptRejectedEvent(10))
         await transport.releaseInterruptResponse(); await task.value
-        for _ in 0..<100 { await Task.yield() }
+        await model.waitForInterruptRetries()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
         #expect(model.currentTurns.first?.state == "cancel_pending")
     }
@@ -1469,7 +1469,7 @@ private actor ConversationTransport: APITransport {
         model.apply(try interruptRejectedEvent(21))
         model.applyTurnState(session: "s1", turn: "t1", state: "succeeded")
         await transport.releaseInterruptResponse(); await task.value
-        for _ in 0..<100 { await Task.yield() }
+        await model.waitForInterruptRetries()
         #expect(model.currentTurns.first?.state == "succeeded")
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
     }
