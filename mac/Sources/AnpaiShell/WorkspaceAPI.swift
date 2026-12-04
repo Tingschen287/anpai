@@ -14,6 +14,7 @@ extension AnpaiAPI {
         public let id: String
         public let passed: Bool
         public let issues: [Issue]
+        public let default_project: String?
     }
 }
 

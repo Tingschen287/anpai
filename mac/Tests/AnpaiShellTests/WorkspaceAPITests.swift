@@ -100,6 +100,17 @@ struct WorkspaceAPITests {
         #expect(requests.suffix(2).allSatisfy { $0.httpMethod == "GET" })
     }
 
+    @Test func healthPreservesDefaultProject() async throws {
+        let wire = #"{"id":"workspace-demo","passed":false,"issues":[{"code":"root_extra","path":"extra.tmp"}],"default_project":"fixture-project"}"#
+        let transport = WorkspaceTransport([(200, Data(wire.utf8))])
+        try await withClient(transport) { client in
+            let health = try await client.workspaceHealth()
+            let encoded = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(health)) as? NSDictionary)
+            let expected = try #require(JSONSerialization.jsonObject(with: Data(wire.utf8)) as? NSDictionary)
+            #expect(encoded.isEqual(expected))
+        }
+    }
+
     @Test func stopsOnDenialOrWrongContentRef() async throws {
         let transport = WorkspaceTransport([
             (403, Data(#"{"error":{"code":"permission_denied"}}"#.utf8)),
