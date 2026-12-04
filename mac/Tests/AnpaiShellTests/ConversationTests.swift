@@ -143,12 +143,32 @@ private actor ConversationTransport: APITransport {
     var dropInterrupt = false
     var failInterruptChecks = false
     private enum Arrival: Hashable { case turnQuery, snapshot, heldCalibration, heldHistory, backoff, inboxResume, answer, streamEvents }
-    private var arrivals: [Arrival: (after: Int, continuation: CheckedContinuation<Void, Never>)] = [:]
+    private struct ArrivalWaiter {
+        let after: Int
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Never>
+    }
+    private var arrivals: [Arrival: ArrivalWaiter] = [:]
     /// Stands in for the backoff sleep: each window is recorded, then held open until the test ends it.
     private(set) var backoffDelays: [Duration] = []
     private var backoffTime: Duration = .zero
-    private var backoffPauses: [UUID: (deadline: Duration, continuation: CheckedContinuation<Void, Error>)] = [:]
-    var pendingBackoffs: Int { backoffPauses.count }
+    /// What one advance of the backoff clock did, read in the same turn as the advance itself:
+    /// work that the advance resumed cannot have registered another window by then.
+    struct BackoffAdvance: Equatable, Sendable {
+        /// Windows the advance ended, by their position in `backoffDelays`.
+        let released: [Int]
+        /// Windows still open afterwards, in the same terms.
+        let open: [Int]
+    }
+    private struct BackoffPause {
+        let window: Int
+        let deadline: Duration
+        let continuation: CheckedContinuation<Void, Error>
+    }
+    /// Windows still held open. A window's number is its position in `backoffDelays`.
+    private var backoffPauses: [UUID: BackoffPause] = [:]
+    /// Windows still held open, by their position in `backoffDelays`.
+    var openBackoffWindows: [Int] { backoffPauses.values.map(\.window).sorted() }
     private var heldCalibrations = 0
     private var heldHistories = 0
     func turnQueryCount() -> Int { requests.count { $0.url!.path.contains("/turns/") } }
@@ -172,34 +192,43 @@ private actor ConversationTransport: APITransport {
         }
     }
     /// Resumes once more than `before` of `arrival` have happened; never polls the clock.
-    private func waitFor(_ arrival: Arrival, after before: Int) async {
+    /// The wait is bounded: an arrival that never comes is reported after a minute instead of holding the run.
+    private func waitFor(_ arrival: Arrival, after before: Int) async throws {
+        try await BoundedWait.until("a \(arrival) arrival") { await self.park(arrival, after: before) }
+    }
+    /// Registers the waiter and suspends until the arrival is signalled or the wait is ended early.
+    private func park(_ arrival: Arrival, after before: Int) async {
+        let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(); return }
                 if count(arrival) > before { continuation.resume() }
-                else { arrivals[arrival] = (before, continuation) }
+                else { arrivals[arrival] = ArrivalWaiter(after: before, id: id, continuation: continuation) }
             }
         } onCancel: {
-            Task { await self.cancelWait(arrival) }
+            Task { await self.cancelWait(arrival, id: id) }
         }
     }
-    private func cancelWait(_ arrival: Arrival) {
-        arrivals[arrival]?.continuation.resume()
+    /// Ends only the cancelled wait; a wait registered later on the same arrival stays registered.
+    private func cancelWait(_ arrival: Arrival, id: UUID) {
+        guard let waiter = arrivals[arrival], waiter.id == id else { return }
         arrivals[arrival] = nil
+        waiter.continuation.resume()
     }
-    func waitForTurnQuery(after before: Int) async { await waitFor(.turnQuery, after: before) }
-    func waitForSnapshotRequest(after before: Int) async { await waitFor(.snapshot, after: before) }
-    func waitForHeldCalibration(after before: Int) async { await waitFor(.heldCalibration, after: before) }
-    func waitForBackoff(after before: Int) async { await waitFor(.backoff, after: before) }
-    func waitForHeldHistory() async { await waitFor(.heldHistory, after: 0) }
-    func waitForInboxResume() async { await waitFor(.inboxResume, after: 0) }
-    func waitForAnswer() async { await waitFor(.answer, after: 0) }
-    func waitForStreamEvents() async { await waitFor(.streamEvents, after: 0) }
+    func waitForTurnQuery(after before: Int) async throws { try await waitFor(.turnQuery, after: before) }
+    func waitForSnapshotRequest(after before: Int) async throws { try await waitFor(.snapshot, after: before) }
+    func waitForHeldCalibration(after before: Int) async throws { try await waitFor(.heldCalibration, after: before) }
+    func waitForBackoff(after before: Int) async throws { try await waitFor(.backoff, after: before) }
+    func waitForHeldHistory() async throws { try await waitFor(.heldHistory, after: 0) }
+    func waitForInboxResume() async throws { try await waitFor(.inboxResume, after: 0) }
+    func waitForAnswer() async throws { try await waitFor(.answer, after: 0) }
+    func waitForStreamEvents() async throws { try await waitFor(.streamEvents, after: 0) }
     func pauseBackoff(_ delay: Duration) async throws {
         let id = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                 guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
-                backoffPauses[id] = (backoffTime + delay, continuation)
+                backoffPauses[id] = BackoffPause(window: backoffDelays.count, deadline: backoffTime + delay, continuation: continuation)
                 backoffDelays.append(delay)
                 signal(.backoff)
             }
@@ -208,17 +237,22 @@ private actor ConversationTransport: APITransport {
         }
     }
     /// Advances virtual time; only sleeps whose deadlines have arrived are resumed.
-    func advanceBackoff(by duration: Duration) {
+    /// The result lists what this advance ended and what it left open.
+    @discardableResult
+    func advanceBackoff(by duration: Duration) -> BackoffAdvance {
         precondition(duration >= .zero)
         backoffTime += duration
-        let due = backoffPauses.filter { $0.value.deadline <= backoffTime }.map(\.key)
-        for id in due { backoffPauses.removeValue(forKey: id)?.continuation.resume() }
+        let due = backoffPauses.filter { $0.value.deadline <= backoffTime }.sorted { $0.value.window < $1.value.window }
+        for id in due.map(\.key) { backoffPauses.removeValue(forKey: id)?.continuation.resume() }
+        return BackoffAdvance(released: due.map(\.value.window), open: backoffPauses.values.map(\.window).sorted())
     }
-    func releaseBackoff() {
+    /// Ends the open window with the earliest deadline; the result is that advance's.
+    @discardableResult
+    func releaseBackoff() -> BackoffAdvance {
         guard let deadline = backoffPauses.values.map(\.deadline).min() else {
             preconditionFailure("No backoff window is open")
         }
-        advanceBackoff(by: max(.zero, deadline - backoffTime))
+        return advanceBackoff(by: max(.zero, deadline - backoffTime))
     }
     private func cancelBackoff(_ id: UUID) {
         backoffPauses.removeValue(forKey: id)?.continuation.resume(throwing: CancellationError())
@@ -563,11 +597,11 @@ private actor ConversationTransport: APITransport {
         await model.resume()
         await transport.pauseInboxResponse()
         let first = Task { await model.resumeInbox() }
-        await transport.waitForInboxResume()
+        try await transport.waitForInboxResume()
         #expect(model.inboxFeedback == "正在恢复待送项…" && model.busy)
         await model.resumeInbox()
         await transport.finishInboxResponse()
-        await first.value
+        try await BoundedWait.until("inbox recovery to finish") { await first.value }
         await model.resumeInbox()
         #expect(await transport.inboxDeliveries == 1)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/inbox/bot/resume" }.count == 1)
@@ -660,7 +694,7 @@ private actor ConversationTransport: APITransport {
             "code": "CLAUDE_NON_DEFAULT_LOGIN", "reason": claudeLoginFailure, "stderr": "fixture stderr",
         ])
         model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, event)))
-        await model.waitForPolls()
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
         let turn = try #require(model.currentTurns.first)
         #expect(turn.state == "failed")
         #expect(turn.failureReason == claudeLoginFailure)
@@ -686,13 +720,13 @@ private actor ConversationTransport: APITransport {
         await transport.pauseHistory()
         let event = turnErrorJSON(1, payload: ["reason": claudeLoginFailure])
         model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, event)))
-        await transport.waitForHeldHistory()
+        try await transport.waitForHeldHistory()
         #expect(await transport.historyResponse != nil)
         #expect(model.currentTurns.first?.state == "failed")
         #expect(model.currentTurns.first?.failureReason == claudeLoginFailure)
         #expect(model.currentTurns.first?.displayedFailureReason == nil)
         await transport.finishHistory()
-        await model.waitForPolls()
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
         #expect(model.history.map(\.id) == ["dispatch-t1"])
         #expect(model.currentTurns.first?.displayedFailureReason == nil)
     }
@@ -703,7 +737,7 @@ private actor ConversationTransport: APITransport {
         await transport.failHistory()
         let event = turnErrorJSON(1, payload: ["reason": claudeLoginFailure])
         model.apply(.event(try decoded(AnpaiAPI.StreamEvent.self, event)))
-        await model.waitForPolls()
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
         #expect(model.message == "对话历史读取失败")
         let turn = try #require(model.currentTurns.first)
         #expect(turn.state == "failed")
@@ -767,7 +801,7 @@ private actor ConversationTransport: APITransport {
         model.apply(update)
         model.apply(update)
         #expect(model.timeline.map(\.id) == ["message-m1", "turn-unresolved", "gap-e:2"])
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.selectedSession?.state == "busy")
         #expect(model.currentTurns.first?.state == "unknown")
         #expect(model.timeline.map(\.id) == ["message-m1", "turn-unresolved", "gap-e:2", "message-m2"])
@@ -787,14 +821,14 @@ private actor ConversationTransport: APITransport {
         await transport.failCalibrationOnce()
         await transport.pauseCalibration()
         model.apply(.skipped(.init(epoch: "e", seq: 1), sessionID: "s1", turnID: nil))
-        await transport.waitForBackoff(after: 0)
+        try await transport.waitForBackoff(after: 0)
         await transport.releaseBackoff()
-        await transport.waitForHeldCalibration(after: 0)
+        try await transport.waitForHeldCalibration(after: 0)
         #expect(await transport.snapshotCount() == 2)
         model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: "s1", turnID: nil))
         await transport.finishCalibration()
         // A gap that arrives while a calibration is in flight is covered by it, never by a third read.
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.selectedSession?.state == "busy")
         #expect(model.currentStreamGaps.count == 2)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
@@ -809,8 +843,8 @@ private actor ConversationTransport: APITransport {
         model.apply(.skipped(.init(epoch: "e", seq: 1), sessionID: "s1", turnID: nil))
         let delays: [Duration] = [.seconds(4), .seconds(8), .seconds(16), .seconds(32), .seconds(60), .seconds(60)]
         for (window, delay) in delays.enumerated() {
-            await transport.waitForSnapshotRequest(after: window)
-            await transport.waitForBackoff(after: window)
+            try await transport.waitForSnapshotRequest(after: window)
+            try await transport.waitForBackoff(after: window)
             #expect(await transport.backoffDelays[window] == delay)
             if window == 0 {
                 // Additional stream gaps during the same backoff must not start another calibration.
@@ -818,16 +852,68 @@ private actor ConversationTransport: APITransport {
                 model.apply(.skipped(.init(epoch: "e", seq: 3), sessionID: "s1", turnID: nil))
             }
             // Advance to one millisecond before the deadline. The sleep must still be registered.
-            await transport.advanceBackoff(by: delay - .milliseconds(1))
-            #expect(await transport.pendingBackoffs == 1)
+            let before = await transport.advanceBackoff(by: delay - .milliseconds(1))
+            #expect(before.released == [] && before.open == [window])
             #expect(await transport.snapshotCount() == window + 1)
-            await transport.advanceBackoff(by: .milliseconds(1))
-            #expect(await transport.pendingBackoffs == 0)
+            // The advance itself says which window it ended. A count of open windows read afterwards
+            // could already include the next window, which the failed read opens as soon as this one ends.
+            let atDeadline = await transport.advanceBackoff(by: .milliseconds(1))
+            #expect(atDeadline.released == [window] && atDeadline.open == [])
         }
         #expect(await transport.backoffDelays == delays)
-        await transport.waitForSnapshotRequest(after: 6)
-        await model.waitForCalibrations()
+        try await transport.waitForSnapshotRequest(after: 6)
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(await transport.snapshotCount() == 7)
+    }
+
+    /// The read that a released window triggers fails at once and opens the next window. A count of
+    /// open windows read after the release therefore says nothing about the release: by then the
+    /// count is one again. What the advance ended is fixed when it happens, so that is what is checked.
+    @Test(.timeLimit(.minutes(1))) func releasedBackoffWindowIsNotConfusedWithTheNextOne() async throws {
+        let (model, transport, _, token) = try setup(gatedBackoff: true)
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareCalibration()
+        await transport.failCalibration(6)
+        model.apply(.skipped(.init(epoch: "e", seq: 1), sessionID: "s1", turnID: nil))
+        try await transport.waitForSnapshotRequest(after: 0)
+        try await transport.waitForBackoff(after: 0)
+        let release = await transport.advanceBackoff(by: .seconds(4))
+        // Let the second read fail and register the 8s window before anything else is read.
+        try await transport.waitForSnapshotRequest(after: 1)
+        try await transport.waitForBackoff(after: 1)
+        #expect(await transport.backoffDelays == [.seconds(4), .seconds(8)])
+        #expect(await transport.openBackoffWindows == [1])
+        #expect(release.released == [0] && release.open == [])
+        for window in 1...5 {
+            try await transport.waitForBackoff(after: window)
+            let next = await transport.releaseBackoff()
+            #expect(next.released == [window] && next.open == [])
+        }
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
+        #expect(await transport.snapshotCount() == 7)
+    }
+
+    @Test func backoffAdvanceReportsTheWindowsItEndedAndThoseStillOpen() async throws {
+        let transport = ConversationTransport()
+        let short = Task { try await transport.pauseBackoff(.seconds(4)) }
+        try await transport.waitForBackoff(after: 0)
+        let middle = Task { try await transport.pauseBackoff(.seconds(6)) }
+        try await transport.waitForBackoff(after: 1)
+        let long = Task { try await transport.pauseBackoff(.seconds(60)) }
+        try await transport.waitForBackoff(after: 2)
+        #expect(await transport.openBackoffWindows == [0, 1, 2])
+        let ended = await transport.advanceBackoff(by: .seconds(4))
+        #expect(ended == ConversationTransport.BackoffAdvance(released: [0], open: [1, 2]))
+        let endedLater = await transport.advanceBackoff(by: .seconds(2))
+        #expect(endedLater == ConversationTransport.BackoffAdvance(released: [1], open: [2]))
+        // A cancelled window is no longer open, and its pause ends in the cancellation.
+        long.cancel()
+        await #expect(throws: CancellationError.self) {
+            try await BoundedWait.until("the cancelled pause to end") { try await long.value }
+        }
+        #expect(await transport.openBackoffWindows.isEmpty)
+        try await BoundedWait.until("the released pauses to end") { try await short.value; try await middle.value }
+        #expect(await transport.backoffDelays == [.seconds(4), .seconds(6), .seconds(60)])
     }
 
     @Test func slowCalibrationCannotReplaceNewerStreamState() async throws {
@@ -836,7 +922,7 @@ private actor ConversationTransport: APITransport {
         await transport.includeDecisions()
         await transport.pauseCalibration()
         model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: "s1", turnID: nil))
-        await transport.waitForHeldCalibration(after: 0)
+        try await transport.waitForHeldCalibration(after: 0)
         let updates: [(String, [String: Any])] = [("session.state", session(state: "idle")),
             ("decision.answered", decision("d2", state: "answered"))]
         for (i, update) in updates.enumerated() {
@@ -844,7 +930,7 @@ private actor ConversationTransport: APITransport {
                 "type": update.0, "data": update.1])))
         }
         await transport.finishCalibration()
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.selectedSession?.state == "idle")
         #expect(model.decisions.first { $0.id == "d1" }?.state == "answered")
         #expect(model.decisions.first { $0.id == "d2" }?.state == "answered")
@@ -861,7 +947,7 @@ private actor ConversationTransport: APITransport {
         model.decisions = [try decoded(AnpaiAPI.Decision.self, decision())]
         await transport.includeDecisions()
         model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: nil, turnID: nil))
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         let older = try decoded(AnpaiAPI.StreamEvent.self, ["version": 1, "epoch": "e", "seq": 3,
             "type": "decision.created", "data": decision()])
         model.apply(.event(older))
@@ -883,7 +969,7 @@ private actor ConversationTransport: APITransport {
         #expect(model.activeTurn?.state == "cancel_pending")
         await transport.prepareCalibration(withTurns: false)
         model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: "s1", turnID: "t1"))
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.activeTurn?.state == "cancel_pending")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url?.path.hasSuffix("/interrupt") == true }.count == 1)
@@ -908,9 +994,9 @@ private actor ConversationTransport: APITransport {
         await transport.includeDecisions()
         await transport.breakCollections()
         model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: "s1", turnID: nil))
-        await transport.waitForBackoff(after: 0)
+        try await transport.waitForBackoff(after: 0)
         await transport.releaseBackoff()
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.selectedSession?.state == "busy" && model.decisions.first?.state == "answered")
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
     }
@@ -921,7 +1007,7 @@ private actor ConversationTransport: APITransport {
         await transport.includeDecisions()
         await transport.breakCollections()
         model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: "s1", turnID: nil))
-        await transport.waitForBackoff(after: 0)
+        try await transport.waitForBackoff(after: 0)
         try #require(model.unreadableSnapshotRows == 2)
 
         let updates: [(String, [String: Any])] = [("decision.answered", decision(state: "answered")),
@@ -934,7 +1020,7 @@ private actor ConversationTransport: APITransport {
         #expect(model.decisions.first { $0.id == "d2" }?.state == "open")
         #expect(model.selectedSession?.state == "starting")
         await transport.releaseBackoff()
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
     }
 
     @Test(.timeLimit(.minutes(1))) func cancelledCalibrationRestartsInSameEpochAndIgnoresOldReply() async throws {
@@ -942,29 +1028,31 @@ private actor ConversationTransport: APITransport {
         await transport.setSnapshotWatermark(2)
         let first = Task { await model.run() }
         defer { first.cancel() }
-        await transport.waitForStreamEvents()
+        try await transport.waitForStreamEvents()
         await transport.includeDecisions()
         await transport.pauseCalibration()
         model.apply(.skipped(.init(epoch: "e", seq: 3), sessionID: nil, turnID: nil))
-        await transport.waitForHeldCalibration(after: 0)
+        try await transport.waitForHeldCalibration(after: 0)
         #expect(await transport.calibrationResponse != nil)
-        first.cancel(); await first.value
+        first.cancel()
+        try await BoundedWait.until("the first stream to finish") { await first.value }
         await transport.setSnapshotWatermark(2)
         let second = Task { await model.run() }
         defer { second.cancel() }
         // The restarted calibration reads a snapshot that does not cover the gap, then backs off.
-        await transport.waitForBackoff(after: 0)
-        await transport.waitForSnapshotRequest(after: 3)
+        try await transport.waitForBackoff(after: 0)
+        try await transport.waitForSnapshotRequest(after: 3)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count >= 4)
         await transport.finishCalibration()
         // The old reply lands after the restart: once its task has settled, it must have changed nothing.
-        await model.waitForCalibrations(toDropTo: 1)
+        try await BoundedWait.until("calibrations to drop to one") { await model.waitForCalibrations(toDropTo: 1) }
         #expect(model.decisions.first?.state != "answered")
         await transport.setSnapshotWatermark(4)
         await transport.releaseBackoff()
-        await model.waitForCalibrations()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.decisions.first?.state == "answered")
-        second.cancel(); await second.value
+        second.cancel()
+        try await BoundedWait.until("the second stream to finish") { await second.value }
     }
 
     @Test func outputBelongsToItsTurnAndServerCompletionIsAuthoritative() throws {
@@ -1107,13 +1195,13 @@ private actor ConversationTransport: APITransport {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         await transport.pauseAnswerResponse()
         let answering = Task { await model.answer(model.decisions[0], option: "是") }
-        await transport.waitForAnswer()
+        try await transport.waitForAnswer()
         model.apply(try streamEvent(1, "decision.answered", decision(state: "answered")))
         var kept = decision(state: "answered"); kept["state"] = "expired"
         model.apply(try streamEvent(2, "decision.expired", kept))
         #expect(model.decisions[0].state == "expired")
         await transport.finishAnswerResponse()
-        await answering.value
+        try await BoundedWait.until("the decision answer to finish") { await answering.value }
         #expect(model.decisions[0] == (try decoded(AnpaiAPI.Decision.self, kept)))
         #expect(model.message == nil && !model.retryAnswerAvailable)
     }
@@ -1197,7 +1285,7 @@ private actor ConversationTransport: APITransport {
         #expect(model.retryInterruptAvailable && !model.canSend)
         #expect(model.message?.contains("未知") == true)
         let before = await transport.turnQueryCount()
-        await transport.waitForTurnQuery(after: before)
+        try await transport.waitForTurnQuery(after: before)
         let after = await transport.turnQueryCount()
         #expect(after > before) // Status queries continue even while the lease is unavailable.
         await transport.restoreInterruptQueries()
@@ -1333,7 +1421,7 @@ private actor ConversationTransport: APITransport {
         }
         #expect(await transport.requests.contains { $0.url!.path == "/v1/sessions/s1/lease" && $0.value(forHTTPHeaderField: "X-Anpai-Fence") == "1" })
         model.apply(try interruptRejectedEvent(2))
-        await model.waitForInterruptRetries()
+        try await BoundedWait.until("interrupt retries to finish") { await model.waitForInterruptRetries() }
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
         #expect(model.currentTurns.first?.state == "running")
         #expect(model.message?.contains("打断失败") == true)
@@ -1421,7 +1509,7 @@ private actor ConversationTransport: APITransport {
         }
         model.apply(try interruptRejectedEvent(10))
         await transport.releaseInterruptResponse(); await task.value
-        await model.waitForInterruptRetries()
+        try await BoundedWait.until("interrupt retries to finish") { await model.waitForInterruptRetries() }
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
         #expect(model.currentTurns.first?.state == "cancel_pending")
     }
@@ -1469,7 +1557,7 @@ private actor ConversationTransport: APITransport {
         model.apply(try interruptRejectedEvent(21))
         model.applyTurnState(session: "s1", turn: "t1", state: "succeeded")
         await transport.releaseInterruptResponse(); await task.value
-        await model.waitForInterruptRetries()
+        try await BoundedWait.until("interrupt retries to finish") { await model.waitForInterruptRetries() }
         #expect(model.currentTurns.first?.state == "succeeded")
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 1)
     }

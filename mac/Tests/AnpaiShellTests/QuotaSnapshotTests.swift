@@ -47,7 +47,7 @@ struct QuotaSnapshotTests {
 
         shell.start()
         // The first pass is over and the loop is inside its interval, which the test holds open.
-        await gate.waitForInterval()
+        try await gate.waitForInterval()
         #expect(calls.allCalls == 1 && !shell.isRefreshing)
         #expect(await gate.intervals == [.milliseconds(500)])
 
@@ -62,7 +62,7 @@ struct QuotaSnapshotTests {
         #expect(await gate.pending == 1)
         #expect(calls.allCalls == 1)
         await gate.advance(by: .milliseconds(1))
-        await gate.waitForInterval(after: 1)
+        try await gate.waitForInterval(after: 1)
         #expect(calls.allCalls == 2 && !shell.isRefreshing)
         shell.start()
         #expect(launches == 1)
@@ -166,7 +166,8 @@ private actor RefreshGate {
     private(set) var intervals: [Duration] = []
     private var time: Duration = .zero
     private var held: [UUID: (deadline: Duration, continuation: CheckedContinuation<Void, Error>)] = [:]
-    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private struct IntervalWaiter { let id: UUID; let continuation: CheckedContinuation<Void, Never> }
+    private var waiters: [IntervalWaiter] = []
     var pending: Int { held.count }
 
     func hold(_ interval: Duration) async throws {
@@ -177,21 +178,28 @@ private actor RefreshGate {
                 held[id] = (time + interval, continuation)
                 intervals.append(interval)
                 let waiters = self.waiters; self.waiters = []
-                waiters.forEach { $0.resume() }
+                waiters.forEach { $0.continuation.resume() }
             }
         } onCancel: {
             Task { await self.cancelHold(id) }
         }
     }
 
-    /// Resumes once more than `before` intervals have opened.
-    func waitForInterval(after before: Int = 0) async {
+    /// Resumes once more than `before` intervals have opened. Bounded: an interval that never opens is
+    /// reported after a minute instead of holding the run.
+    func waitForInterval(after before: Int = 0) async throws {
+        try await BoundedWait.until("refresh interval \(before + 1) to open") { await self.parkUntilInterval(after: before) }
+    }
+    private func parkUntilInterval(after before: Int) async {
+        let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                if intervals.count > before { continuation.resume() } else { waiters.append(continuation) }
+                guard !Task.isCancelled else { continuation.resume(); return }
+                if intervals.count > before { continuation.resume() }
+                else { waiters.append(IntervalWaiter(id: id, continuation: continuation)) }
             }
         } onCancel: {
-            Task { await self.cancelWait() }
+            Task { await self.cancelWait(id: id) }
         }
     }
 
@@ -202,9 +210,10 @@ private actor RefreshGate {
         for id in due { held.removeValue(forKey: id)?.continuation.resume() }
     }
 
-    private func cancelWait() {
-        let waiters = self.waiters; self.waiters = []
-        waiters.forEach { $0.resume() }
+    /// Ends only the cancelled wait; the other waits stay registered.
+    private func cancelWait(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume()
     }
     private func cancelHold(_ id: UUID) {
         held.removeValue(forKey: id)?.continuation.resume(throwing: CancellationError())

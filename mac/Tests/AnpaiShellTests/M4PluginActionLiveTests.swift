@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -239,9 +240,10 @@ private final class ActionLiveFixture {
 
 /// A real HTTP response is lost only after the service has produced it.
 private actor DropCommittedReply: APITransport {
-    let local = APILocalTransport()
+    private let local: any APITransport
     private var drop = true
     private(set) var keys: [String?] = []
+    init(local: any APITransport = APILocalTransport()) { self.local = local }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         keys.append(request.value(forHTTPHeaderField: "Idempotency-Key"))
         let reply = try await local.data(for: request)
@@ -288,6 +290,15 @@ private final class ResourceURLProbe: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private struct PanelReadCounts: Equatable {
+    let panel: Int
+    let resources: Int
+
+    static func sample(_ transport: DropCommittedReply) async -> Self {
+        await Self(panel: transport.keys.count, resources: ResourceURLProbe.requests.count())
+    }
+}
+
 @MainActor
 func assertRealPluginActionHost() async throws {
         let fixture = try ActionLiveFixture()
@@ -304,15 +315,14 @@ func assertRealPluginActionHost() async throws {
             let panel = try PluginPanel(update: .init(plugin_id: "panel_safe", panel: received))
             guard case .markdown(let text) = panel.content else { throw ActionLiveError.invalid }
             #expect(text == "<script>window.fixtureMarker=1</script> ![resource](https://example.invalid/image.png)")
-            let readCount = await panelTransport.keys.count
             guard URLProtocol.registerClass(ResourceURLProbe.self) else { throw ActionLiveError.invalid }
             defer { URLProtocol.unregisterClass(ResourceURLProbe.self) }
-            let resourcesBefore = ResourceURLProbe.requests.count()
+            let readsBefore = await PanelReadCounts.sample(panelTransport)
             let noWindowView = PluginPanelView(panel: panel, actions: PanelActionStore(client: panelClient))
             _ = noWindowView.body
-            // An unmounted body schedules no work, so there is no window to wait out before reading the counts.
-            #expect(await panelTransport.keys.count == readCount)
-            #expect(ResourceURLProbe.requests.count() == resourcesBefore)
+            // Keep the original observation window. The source guard also catches deferred work at registration.
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(await PanelReadCounts.sample(panelTransport) == readsBefore)
 
             let transport = DropCommittedReply()
             let client = try APIClient(baseURL: fixture.base, tokenFile: fixture.token, transport: transport)
@@ -406,9 +416,60 @@ func assertRealPluginActionHost() async throws {
         }
 }
 
+/// A stand-in for a panel view whose body defers its reads: the panel is read and the resource is
+/// requested once `gate` opens, and `finished` opens when both are over. Nothing here waits on the clock.
+private struct DeferredReadView: View {
+    let client: APIClient
+    let resource: URL
+    let gate: TestLatch
+    let finished: TestLatch
+
+    var body: some View {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ResourceURLProbe.self]
+        let session = URLSession(configuration: configuration)
+        Task { @MainActor in
+            defer { session.finishTasksAndInvalidate(); finished.open() }
+            do { try await gate.wait() } catch { return }
+            _ = try? await client.get(["v1", "plugins", "panel_safe", "panels", "text"], as: AnpaiAPI.Panel.self)
+            _ = try? await session.data(from: resource)
+        }
+        return Text(verbatim: "stand-in")
+    }
+}
+
+private struct OfflinePanelTransport: APITransport {
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) { throw URLError(.notConnectedToInternet) }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+}
+
 @Suite(.serialized)
 struct M4PluginActionLiveTests {
     @MainActor @Test func realHostReplaysAndRejects() async throws {
         try await assertRealPluginActionHost()
+    }
+
+    /// Positive control for the unmounted-panel check above: when a body defers its reads, nothing is
+    /// counted until the deferred moment has come, and both counters move then, each by one. The moment
+    /// is a latch the test opens, not a delay, so the outcome does not depend on the machine's speed.
+    /// The check above therefore keeps its 50ms window, and the real view's source is pinned by
+    /// `SourceBoundaryTests.pluginPanelViewSchedulesAndLoadsNothing`.
+    @MainActor @Test func deferredBodyReadsAreSeenByBothCounters() async throws {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let panelTransport = DropCommittedReply(local: OfflinePanelTransport())
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: panelTransport)
+        let gate = TestLatch(), finished = TestLatch()
+        let standIn = DeferredReadView(client: client, resource: URL(string: "https://example.invalid/image.png")!,
+                                       gate: gate, finished: finished)
+        let before = await PanelReadCounts.sample(panelTransport)
+        _ = standIn.body
+        // A read made right after the body was evaluated sees none of the deferred work.
+        #expect(await PanelReadCounts.sample(panelTransport) == before)
+        gate.open()
+        try await finished.wait()
+        #expect(await PanelReadCounts.sample(panelTransport) == PanelReadCounts(panel: before.panel + 1, resources: before.resources + 1))
     }
 }

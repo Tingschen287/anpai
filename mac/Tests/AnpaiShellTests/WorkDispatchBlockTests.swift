@@ -16,7 +16,7 @@ private actor BlockTransport: APITransport {
     private(set) var reportReads = 0
     private var firstReportHeld = false
     private var heldReport: CheckedContinuation<Void, Never>?
-    private var reportWaiters: [CheckedContinuation<Void, Never>] = []
+    private var reportWaiters: [ReportWaiter] = []
 
     init(options: Options = .init(), unavailable: Bool = false) {
         self.options = options
@@ -24,19 +24,28 @@ private actor BlockTransport: APITransport {
     }
 
     func setBlocksUnavailable(_ value: Bool) { blocksUnavailable = value }
+    private struct ReportWaiter { let id: UUID; let continuation: CheckedContinuation<Void, Never> }
     /// Resumes once more than `before` dispatch-block reads have arrived; the first task-1 read stays held.
-    func waitForReportRead(after before: Int = 0) async {
+    /// Bounded: a read that never comes is reported after a minute instead of holding the run.
+    func waitForReportRead(after before: Int = 0) async throws {
+        try await BoundedWait.until("dispatch-block read \(before + 1)") { await self.parkUntilReportRead(after: before) }
+    }
+    private func parkUntilReportRead(after before: Int) async {
+        let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
-                if reportReads > before { continuation.resume() } else { reportWaiters.append(continuation) }
+                guard !Task.isCancelled else { continuation.resume(); return }
+                if reportReads > before { continuation.resume() }
+                else { reportWaiters.append(ReportWaiter(id: id, continuation: continuation)) }
             }
         } onCancel: {
-            Task { await self.cancelReportWait() }
+            Task { await self.cancelReportWait(id: id) }
         }
     }
-    private func cancelReportWait() {
-        let waiters = reportWaiters; reportWaiters = []
-        waiters.forEach { $0.resume() }
+    /// Ends only the cancelled wait; the other waits stay registered.
+    private func cancelReportWait(id: UUID) {
+        guard let index = reportWaiters.firstIndex(where: { $0.id == id }) else { return }
+        reportWaiters.remove(at: index).continuation.resume()
     }
     func releaseHeldReportRead() { heldReport?.resume(); heldReport = nil }
 
@@ -62,7 +71,7 @@ private actor BlockTransport: APITransport {
         case "/v1/tasks/task-1/dispatch-blocks", "/v1/tasks/task-2/dispatch-blocks":
             reportReads += 1
             let waiters = reportWaiters; reportWaiters = []
-            waiters.forEach { $0.resume() }
+            waiters.forEach { $0.continuation.resume() }
             if options.holdFirst && path.contains("task-1") && !firstReportHeld {
                 firstReportHeld = true
                 await withCheckedContinuation { heldReport = $0 }
@@ -158,11 +167,12 @@ private actor BlockTransport: APITransport {
         let model = WorkModel(client: client)
         await model.refresh()
         let first = Task { await model.select("task-1") }
+        defer { first.cancel() }
         // task-1's report read is in flight and held: the switch happens while it is outstanding.
-        await transport.waitForReportRead()
+        try await transport.waitForReportRead()
         await model.select("task-2")
         await transport.releaseHeldReportRead()
-        await first.value
+        try await BoundedWait.until("the old dispatch-block read to finish") { await first.value }
         #expect(model.selectedID == "task-2")
         #expect(model.dispatchBlocks.map(\.task_id) == ["task-2"])
     }
