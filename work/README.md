@@ -2,7 +2,7 @@
 
 「安排 Anpai」（命令 `deck`；后台服务 `deckd` 是它的 `deck daemon` 子命令，不是单独的可执行文件）的源码在本目录，Go 写的，有自己的 `go.mod`
 （模块路径 `github.com/Tingschen287/terminal-deck/work`，仓库改名后没有改）。
-仓库根的 [`README.md`](../README.md) 是面向使用者的入口：是什么、平台与依赖、安装、启动与常用按键、配置路径。
+[终端版完整指南](../docs/terminal-guide.md) 是面向终端使用者的入口：是什么、平台与依赖、安装、启动与常用按键、配置路径。
 本文是它的细节补充：各部分怎么工作、有哪些约束，以及更早的 Work Deck 界面（`work`）还留着什么。
 
 仓库里另有两个 Python 写的早先启动器 `ai` 与 `host`，与本目录互不影响，见根 README 最后一节。
