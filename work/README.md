@@ -5,7 +5,7 @@
 [终端版完整指南](../docs/terminal-guide.md) 是面向终端使用者的入口：是什么、平台与依赖、安装、启动与常用按键、配置路径。
 本文是它的细节补充：各部分怎么工作、有哪些约束，以及更早的 Work Deck 界面（`work`）还留着什么。
 
-仓库里另有两个 Python 写的早先启动器 `ai` 与 `host`，与本目录互不影响，见根 README 最后一节。
+仓库里另有两个 Python 写的早先启动器 `ai` 与 `host`，与本目录互不影响，见[终端指南中的旧启动器一节](../docs/terminal-guide.md#旧启动器ai-与-host)。
 
 支持 macOS 和 Linux；本机前提是装好 tmux（要带 `--enable-sixel` 编译，侧栏的图标才显示）和 upstream agent-deck；用 Graph 项目时 projectctl 要 Python 3.11 及以上，环境变量 `DECK_PROJECTCTL_PYTHON` 可指定解释器。
 
