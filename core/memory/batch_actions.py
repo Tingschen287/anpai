@@ -121,6 +121,8 @@ def memory_rollback(backend, params, query, body, headers):
             _rollback(backend, recorded['id'], recorded['arguments']['batch_id'], principal)
         else:
             _await(store, recorded['id'])
+            if store.get_action_invocation(recorded['id'])['status'] == 'failed':
+                raise APIError(409, 'CONFLICT', '批次回滚未完成。')
     return status, _view(backend, store.get_action_invocation(recorded['id']))
 
 
@@ -194,8 +196,15 @@ def _rollback(backend, invocation_id, batch_id, principal):
             from core.store.candidate_approval import CandidateApprovals
             CandidateApprovals(store).prepare_rollback(batch_id)
             folder = area(target_root, path=batch['items'][0]['path'])
+
+            def index_owner(row):
+                if row['batch_id'] is None:
+                    return require(journal.origin('index', row['path']))
+                return batch_root(backend, journal.get(row['batch_id']))
+
             result = {'batch_id': batch_id, 'was': batch['state'], 'before': verify(folder, batch['items']),
-                      **undo(folder, batch_id, batch['items'], journal), 'state': 'rolled_back'}
+                      **undo(folder, batch_id, batch['items'], journal, index_owner=index_owner),
+                      'state': 'rolled_back'}
             journal.rollback(batch_id, result['items'])
     except (BatchError, StoreError, OSError, ValueError):
         with atomic(store):

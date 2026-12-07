@@ -308,13 +308,14 @@ class MemoryBatches:
         """An entry the shared area already held: readable, owned by no batch."""
         self._ensure()
         with self.store._write():
-            if origin is not None:
-                self.bind_origin('index', path, origin)
             previous = self.db.execute('SELECT * FROM memory_index WHERE path=?', (path,)).fetchone()
             if previous is not None:
-                if previous['batch_id'] is not None or previous['sha256'] != sha256:
-                    raise StoreError('CONFLICT', 'the index entry belongs to another file or batch')
+                if (previous['batch_id'] is not None or previous['sha256'] != sha256
+                        or (origin is not None and self.origin('index', path) != origin)):
+                    raise StoreError('CONFLICT', 'the index entry belongs to another file or workspace')
                 return dict(previous)
+            if origin is not None:
+                self.bind_origin('index', path, origin)
             self._upsert(path, sha256, kind, None, None, None)
         return self.index_row(path)
 

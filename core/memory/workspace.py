@@ -84,7 +84,14 @@ def batch_root(backend, batch):
                 if (current['existed'] and current['sha256'] == item['sha256']
                         and (current['dev'], current['ino']) == (item['intent_dev'], item['intent_ino'])):
                     info = target(folder, item['path']).stat(follow_symlinks=False)
-                    finished = datetime.fromisoformat(batch['updated_at'].replace('Z', '+00:00')).timestamp()
+                    evidence_time = batch['updated_at']
+                    if batch['state'] == 'writing' and item['state'] == 'written':
+                        index = journal.index_row(item['path'])
+                        if (index is not None and index['batch_id'] == batch['id']
+                                and index['sha256'] == item['sha256'] and index['item_id'] == item['item_id']
+                                and index['preview_id'] == batch['preview_id'] and index['kind'] == item['kind']):
+                            evidence_time = index['registered_at']
+                    finished = datetime.fromisoformat(evidence_time.replace('Z', '+00:00')).timestamp()
                     # A later move or a second hard link cannot establish the original directory.
                     if info.st_nlink == 1 and info.st_ctime <= finished:
                         matches[candidate['path']] = candidate

@@ -1,6 +1,7 @@
 """Read only verified, indexed shared-memory files from the configured workspace."""
 from contextlib import ExitStack
 import hashlib
+import logging
 import os
 import stat
 
@@ -13,11 +14,11 @@ from .workspace import batch_root, require, root as workspace
 MAX_ENTRY = 4 * 1024 * 1024
 
 
-def visible(backend):
-    """An incomplete or indeterminate batch is never exposed as a complete batch."""
+def partition(backend):
+    """Separate confirmed current-space entries from legacy entries awaiting verification."""
     journal = MemoryBatches(backend.store)
     entries, states = journal.index_entries(), {}
-    result = []
+    result, unverified = [], []
     for row in entries:
         batch = row['batch_id']
         if batch is not None:
@@ -34,13 +35,19 @@ def visible(backend):
                         try:
                             states[batch] = batch_root(backend, record) == selected
                         except (BatchError, OSError, ValueError):
-                            raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。') from None
+                            if origin is not None:
+                                raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。') from None
+                            states[batch] = None
+            if states[batch] is None:
+                unverified.append(row)
+                continue
             if not states[batch]:
                 continue
         else:
             origin = journal.origin('index', row['path'])
             if origin is None:
-                raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。')
+                unverified.append(row)
+                continue
             if origin['path'] != str(workspace(backend)):
                 continue
             try:
@@ -48,6 +55,15 @@ def visible(backend):
             except (BatchError, OSError, ValueError):
                 raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。') from None
         result.append(row)
+    return result, unverified
+
+
+def visible(backend):
+    """Expose only confirmed entries; flag the separately retained unverified count."""
+    result, unverified = partition(backend)
+    if unverified:
+        logging.getLogger(__name__).warning('shared memory has %d legacy entries awaiting workspace verification',
+                                            len(unverified))
     return result
 
 

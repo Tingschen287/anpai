@@ -200,23 +200,28 @@ def verify(folder, items):
     return result
 
 
-def undo(folder, batch_id, items, journal):
+def undo(folder, batch_id, items, journal, *, index_owner=None):
     """Remove this batch's files; the caller releases the journal afterwards.
 
-    A file goes only when it did not exist before the batch, still holds the approved bytes
-    and the index row for its path is this batch's or absent. Everything else is kept and
-    reported, so another batch's file or a later edit survives this rollback.
+    A file goes only when its bytes and inode prove this batch created it. A foreign
+    index must also have a confirmed workspace: a different workspace cannot own this
+    file, while conflicting ownership within the same workspace needs inspection.
     """
     report, removals = [], []
     for item in items:
         current = inspect(folder, item['path'])
         row = journal.index_row(item['path'])
+        foreign = row is not None and row['batch_id'] != batch_id
+        if foreign:
+            if index_owner is None:
+                raise BatchError(f'{item["path"]}: index workspace requires inspection')
+            owner = index_owner(row)
+            if owner == folder.parents[1] and current['existed'] and not item['existed']:
+                raise BatchError(f'{item["path"]}: conflicting ownership in the same workspace')
         if not current['existed']:
             action = 'absent'
         elif item['existed']:
             action = 'kept_existing'
-        elif row is not None and row['batch_id'] != batch_id:
-            action = 'kept_other_batch'
         elif (current['sha256'] != item['sha256'] or item['intent_ino'] is None
               or (current['dev'], current['ino']) != (item['intent_dev'], item['intent_ino'])):
             raise BatchError(f'{item["path"]}: file ownership or contents require inspection')

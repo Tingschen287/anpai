@@ -235,7 +235,7 @@ class WorkspaceBatchOriginTests(unittest.TestCase):
         with self.store._write():
             self.store._conn.execute("DELETE FROM memory_workspace_origins WHERE owner_type='index'")
         status, body = self.call('GET', '/v1/memory')
-        self.assertEqual((status, body['error']['code']), (409, 'CONFLICT'))
+        self.assertEqual((status, body['items']), (200, []))  # Unknown legacy entry is hidden, never adopted.
         self.assertTrue(path.is_file())
         self.assertTrue(copy.is_file())
 
