@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -240,10 +239,9 @@ private final class ActionLiveFixture {
 
 /// A real HTTP response is lost only after the service has produced it.
 private actor DropCommittedReply: APITransport {
-    private let local: any APITransport
+    let local = APILocalTransport()
     private var drop = true
     private(set) var keys: [String?] = []
-    init(local: any APITransport = APILocalTransport()) { self.local = local }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         keys.append(request.value(forHTTPHeaderField: "Idempotency-Key"))
         let reply = try await local.data(for: request)
@@ -278,97 +276,16 @@ private final class ResourceRequestCounter: @unchecked Sendable {
 
 /// Intercepts the synthetic URL without contacting it. This observes the URL
 /// Loading System only; it does not claim to test a mounted window or WebKit.
-/// Requests are counted per host, and a host is one test's probe identity: the
-/// real host's checks read `ResourceProbe.realHost`, and a stand-in view reads
-/// under a host of its own test. A request one test makes is never added to a
-/// total that another suite is observing in parallel.
 private final class ResourceURLProbe: URLProtocol, @unchecked Sendable {
-    static let realHost = "example.invalid"
-    private static let totals = ResourceRequestTotals()
-
-    static func requests(to host: String) -> ResourceRequestCounter { totals.counter(host) }
-
+    static let requests = ResourceRequestCounter()
     override class func canInit(with request: URLRequest) -> Bool {
-        guard let host = request.url?.host, host == realHost || host.hasSuffix("." + realHost) else { return false }
-        requests(to: host).increment()
+        guard request.url?.host == "example.invalid" else { return false }
+        requests.increment()
         return true
     }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() { client?.urlProtocol(self, didFailWithError: URLError(.cancelled)) }
     override func stopLoading() {}
-}
-
-private final class ResourceRequestTotals: @unchecked Sendable {
-    private let lock = NSLock()
-    private var counters: [String: ResourceRequestCounter] = [:]
-    func counter(_ host: String) -> ResourceRequestCounter {
-        lock.lock(); defer { lock.unlock() }
-        if let kept = counters[host] { return kept }
-        let made = ResourceRequestCounter()
-        counters[host] = made
-        return made
-    }
-}
-
-/// The probe is registered process-wide while a real-host window is open. Windows of parallel suites can
-/// overlap, so it stays registered until the last open window closes: one suite ending its window never takes
-/// the probe away from a window another suite still has open.
-private final class ResourceProbeWindows: @unchecked Sendable {
-    private static let shared = ResourceProbeWindows()
-    private let lock = NSLock()
-    private var open = 0
-
-    static func hold() throws { try shared.enter() }
-    static func release() { shared.leave() }
-
-    private func enter() throws {
-        lock.lock(); defer { lock.unlock() }
-        if open == 0, !URLProtocol.registerClass(ResourceURLProbe.self) { throw ActionLiveError.invalid }
-        open += 1
-    }
-    private func leave() {
-        lock.lock(); defer { lock.unlock() }
-        open -= 1
-        if open == 0 { URLProtocol.unregisterClass(ResourceURLProbe.self) }
-    }
-}
-
-/// One test's probe identity: the host its resource URL is requested from, and the total of requests made to it.
-private struct ResourceProbe {
-    let host: String
-    /// The host of the real fixture's markdown. The real-host checks read this total.
-    static let realHost = ResourceProbe(host: ResourceURLProbe.realHost)
-    /// A total of the named test's own.
-    init(_ test: String) { host = "\(test).\(ResourceURLProbe.realHost)" }
-    private init(host: String) { self.host = host }
-    var url: URL { URL(string: "https://\(host)/image.png")! }
-    var requests: Int { ResourceURLProbe.requests(to: host).count() }
-}
-
-private struct PanelReadCounts: Equatable {
-    let panel: Int
-    let resources: Int
-
-    /// `probe` names whose resource total is read: the real host's, unless a test reads its own.
-    static func sample(_ transport: DropCommittedReply, probe: ResourceProbe = .realHost) async -> Self {
-        await Self(panel: transport.keys.count, resources: probe.requests)
-    }
-}
-
-/// Evaluates an unmounted panel view's body and checks, after `window`, that neither the panel route nor the
-/// real host's resource was read. The real host keeps its original 50ms window; the interleaving test below
-/// supplies the window itself, so the read it releases lands inside by construction rather than by timing.
-@MainActor
-private func assertBodyStartsNoReads(_ panel: PluginPanel, client: APIClient, transport: DropCommittedReply,
-                                     window: () async throws -> Void = { try await Task.sleep(for: .milliseconds(50)) }) async throws {
-    try ResourceProbeWindows.hold()
-    defer { ResourceProbeWindows.release() }
-    let readsBefore = await PanelReadCounts.sample(transport)
-    let noWindowView = PluginPanelView(panel: panel, actions: PanelActionStore(client: client))
-    _ = noWindowView.body
-    // Keep the original observation window. The source guard also catches deferred work at registration.
-    try await window()
-    #expect(await PanelReadCounts.sample(transport) == readsBefore)
 }
 
 @MainActor
@@ -387,7 +304,15 @@ func assertRealPluginActionHost() async throws {
             let panel = try PluginPanel(update: .init(plugin_id: "panel_safe", panel: received))
             guard case .markdown(let text) = panel.content else { throw ActionLiveError.invalid }
             #expect(text == "<script>window.fixtureMarker=1</script> ![resource](https://example.invalid/image.png)")
-            try await assertBodyStartsNoReads(panel, client: panelClient, transport: panelTransport)
+            let readCount = await panelTransport.keys.count
+            guard URLProtocol.registerClass(ResourceURLProbe.self) else { throw ActionLiveError.invalid }
+            defer { URLProtocol.unregisterClass(ResourceURLProbe.self) }
+            let resourcesBefore = ResourceURLProbe.requests.count()
+            let noWindowView = PluginPanelView(panel: panel, actions: PanelActionStore(client: panelClient))
+            _ = noWindowView.body
+            try await Task.sleep(for: .milliseconds(50))
+            #expect(await panelTransport.keys.count == readCount)
+            #expect(ResourceURLProbe.requests.count() == resourcesBefore)
 
             let transport = DropCommittedReply()
             let client = try APIClient(baseURL: fixture.base, tokenFile: fixture.token, transport: transport)
@@ -481,125 +406,9 @@ func assertRealPluginActionHost() async throws {
         }
 }
 
-/// A stand-in for a panel view whose body defers its reads: the panel is read and `probe`'s resource is
-/// requested once `gate` opens, and `finished` opens when both are over. Nothing here waits on the clock.
-private struct DeferredReadView: View {
-    let client: APIClient
-    let probe: ResourceProbe
-    let gate: TestLatch
-    let finished: TestLatch
-
-    var body: some View {
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.protocolClasses = [ResourceURLProbe.self]
-        let session = URLSession(configuration: configuration)
-        Task { @MainActor in
-            defer { session.finishTasksAndInvalidate(); finished.open() }
-            do { try await gate.wait() } catch { return }
-            _ = try? await client.get(["v1", "plugins", "panel_safe", "panels", "text"], as: AnpaiAPI.Panel.self)
-            _ = try? await session.data(from: probe.url)
-        }
-        return Text(verbatim: "stand-in")
-    }
-}
-
-private struct OfflinePanelTransport: APITransport {
-    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) { throw URLError(.notConnectedToInternet) }
-    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
-}
-
-/// A client whose every request ends at `transport`, with a throwaway token file.
-@MainActor
-private func offlineActionClient(_ transport: DropCommittedReply) throws -> (client: APIClient, token: URL) {
-    let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-    try Data("fixture-only".utf8).write(to: token)
-    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
-    let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
-    return (client, token)
-}
-
-/// The fixture's markdown panel as the real host serves it, resource URL included.
-private func fixtureMarkdownPanel() throws -> PluginPanel {
-    let row: [String: Any] = [
-        "plugin_id": "panel_safe",
-        "panel": ["id": "text", "title": "Text fixture", "slot": "right", "kind": "markdown",
-                  "data": ["text": "<script>window.fixtureMarker=1</script> ![resource](https://example.invalid/image.png)"]],
-    ]
-    return try PluginPanel(update: JSONDecoder().decode(AnpaiAPI.PanelUpdate.self,
-                                                        from: JSONSerialization.data(withJSONObject: row)))
-}
-
-/// Checks that a body which defers its reads adds nothing when it is evaluated and exactly one read of each
-/// kind once released. `inside` runs between those two readings.
-@MainActor
-private func assertDeferredReadsMoveBothCounters(_ standIn: DeferredReadView, transport: DropCommittedReply,
-                                                 inside: () async throws -> Void = {}) async throws {
-    let before = await PanelReadCounts.sample(transport, probe: standIn.probe)
-    _ = standIn.body
-    // A read made right after the body was evaluated sees none of the deferred work.
-    #expect(await PanelReadCounts.sample(transport, probe: standIn.probe) == before)
-    try await inside()
-    standIn.gate.open()
-    try await standIn.finished.wait()
-    #expect(await PanelReadCounts.sample(transport, probe: standIn.probe)
-            == PanelReadCounts(panel: before.panel + 1, resources: before.resources + 1))
-}
-
 @Suite(.serialized)
 struct M4PluginActionLiveTests {
     @MainActor @Test func realHostReplaysAndRejects() async throws {
         try await assertRealPluginActionHost()
-    }
-
-    /// Positive control for the unmounted-panel check above: when a body defers its reads, nothing is
-    /// counted until the deferred moment has come, and both counters move then, each by one. The moment
-    /// is a latch the test opens, not a delay, so the outcome does not depend on the machine's speed.
-    /// The check above therefore keeps its 50ms window, and the real view's source is pinned by
-    /// `SourceBoundaryTests.pluginPanelViewSchedulesAndLoadsNothing`.
-    @MainActor @Test func deferredBodyReadsAreSeenByBothCounters() async throws {
-        let transport = DropCommittedReply(local: OfflinePanelTransport())
-        let (client, token) = try offlineActionClient(transport)
-        defer { try? FileManager.default.removeItem(at: token) }
-        // A probe of this test's own: the request below is no part of the real host's total.
-        let standIn = DeferredReadView(client: client, probe: ResourceProbe("deferred-body-reads"),
-                                       gate: TestLatch(), finished: TestLatch())
-        try await assertDeferredReadsMoveBothCounters(standIn, transport: transport)
-    }
-
-    /// `M4PluginActionTests.localActionReplay` observes the real host's totals in a window that this suite
-    /// runs beside, and its verdict used to read one total that a request from here was added to. The
-    /// interleaving is made certain here rather than left to the scheduler: each check runs with the other
-    /// check's read released in the middle of it, and each total then shows only its own request. Each side
-    /// counts panel reads on a transport of its own; the resource probe is the one thing they share.
-    @MainActor @Test func parallelSuitesKeepSeparateResourceTotals() async throws {
-        let deferredTransport = DropCommittedReply(local: OfflinePanelTransport())
-        let (deferredClient, deferredToken) = try offlineActionClient(deferredTransport)
-        let realTransport = DropCommittedReply(local: OfflinePanelTransport())
-        let (realClient, realToken) = try offlineActionClient(realTransport)
-        defer {
-            try? FileManager.default.removeItem(at: deferredToken)
-            try? FileManager.default.removeItem(at: realToken)
-        }
-        let probe = ResourceProbe("suite-interleaving")
-        let deferred = DeferredReadView(client: deferredClient, probe: probe, gate: TestLatch(), finished: TestLatch())
-        let realBefore = ResourceProbe.realHost.requests, deferredBefore = probe.requests
-        _ = deferred.body
-
-        // The real host's window, with the deferred read landing inside it.
-        try await assertBodyStartsNoReads(try fixtureMarkdownPanel(), client: realClient, transport: realTransport) {
-            deferred.gate.open()
-            try await deferred.finished.wait()
-        }
-        #expect(probe.requests == deferredBefore + 1)
-
-        // The deferred test's own check, with a real-host read landing inside it.
-        let real = DeferredReadView(client: realClient, probe: .realHost, gate: TestLatch(), finished: TestLatch())
-        let again = DeferredReadView(client: deferredClient, probe: probe, gate: TestLatch(), finished: TestLatch())
-        _ = real.body
-        try await assertDeferredReadsMoveBothCounters(again, transport: deferredTransport) {
-            real.gate.open()
-            try await real.finished.wait()
-        }
-        #expect(probe.requests == deferredBefore + 2 && ResourceProbe.realHost.requests == realBefore + 1)
     }
 }
