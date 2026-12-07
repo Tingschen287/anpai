@@ -122,6 +122,7 @@ private actor DetailTransport: APITransport {
 }
 private actor RacingTransport: APITransport {
     var firstResponse: CheckedContinuation<Void, Never>?
+    private var firstResponseReleased = false
     private struct FirstResponseWaiter { let id: UUID; let continuation: CheckedContinuation<Void, Never> }
     private var firstResponseWaiter: FirstResponseWaiter?
     /// Resumes once the first raw response is parked. Bounded: a response that never comes is reported
@@ -146,7 +147,13 @@ private actor RacingTransport: APITransport {
         firstResponseWaiter = nil
         waiter.continuation.resume()
     }
-    func releaseFirstResponse() { firstResponse?.resume(); firstResponse = nil }
+    /// Lets the parked first reply through, and remembers that. A first reply that arrives afterwards, which is
+    /// what a first wait ended before the reply was parked leaves behind, is served at once instead of being
+    /// parked with nobody left to release it.
+    func releaseFirstResponse() {
+        firstResponseReleased = true
+        firstResponse?.resume(); firstResponse = nil
+    }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
@@ -154,7 +161,7 @@ private actor RacingTransport: APITransport {
         if url.path == "/v1/action-invocations" { result = ["items": [], "next_after": NSNull()] }
         else {
             let first = url.lastPathComponent == rawHash
-            if first {
+            if first && !firstResponseReleased {
                 await withCheckedContinuation { continuation in
                     firstResponse = continuation
                     firstResponseWaiter?.continuation.resume(); firstResponseWaiter = nil
@@ -419,6 +426,22 @@ struct M3EventTests {
         // The superseded e1 detail lands now; it must have changed nothing once its load has settled.
         try await BoundedWait.until("the events panel to go idle") { await model.waitForIdle() }
         #expect(model.selectedID == "e2" && model.raw == "second" && !model.loading)
+    }
+    /// `lateDetailCannotReplaceNewSelection` cleans up by releasing the first reply. When the first wait ends
+    /// before that reply is parked there is nothing to release, so the release has to be remembered: a reply
+    /// that arrives after it is served at once, and no load stays pending on it. Here the release comes first
+    /// by construction; the limit only matters if a later reply is parked again.
+    @Test @MainActor func releaseBeforeTheFirstReplyIsParkedHoldsNoLaterReply() async throws {
+        let file = try token(); defer { try? FileManager.default.removeItem(at: file) }
+        let transport = RacingTransport()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: file, transport: transport)
+        let model = EventModel(client: client)
+        model.replace([try decode(AnpaiAPI.Event.self, event("e1"))])
+        await transport.releaseFirstResponse()
+        model.select("e1")
+        try await BoundedWait.until("the events panel to go idle", limit: .seconds(5)) { await model.waitForIdle() }
+        #expect(await transport.firstResponse == nil)
+        #expect(model.raw == "first" && !model.loading)
     }
     @Test @MainActor func statusAndExternalTextAreInert() throws {
         let ignored = try decode(AnpaiAPI.Event.self, event("e1", status: "pending", route: "ignore"))
