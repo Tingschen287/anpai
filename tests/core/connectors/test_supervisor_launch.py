@@ -43,16 +43,13 @@ def without(help_text, switch):
     return re.sub(r'^  ' + re.escape(switch) + r'\b.*\n(?:^ {6}.*\n)*', '', help_text, flags=re.M)
 
 
-def fake_cli(path, help_text=HELP, status=0, version='2.1.337 (Claude Code)'):
+def fake_cli(path, help_text=HELP, status=0):
     """An executable standing in for `claude`: it answers --help itself and delegates the rest."""
     path.write_text(f'#!{sys.executable} -B\n'
                     'import runpy, sys\n'
                     'if "--help" in sys.argv[1:]:\n'
                     f'    sys.stdout.write({help_text!r})\n'
                     f'    raise SystemExit({status})\n'
-                    'if "--version" in sys.argv[1:]:\n'
-                    f'    sys.stdout.write({version!r} + "\\n")\n'
-                    '    raise SystemExit(0)\n'
                     f'sys.argv[0] = {str(FAKE_CLI)!r}\n'
                     f'runpy.run_path({str(FAKE_CLI)!r}, run_name="__main__")\n', encoding='utf-8')
     path.chmod(0o700)
@@ -116,14 +113,6 @@ class SwitchProbeTests(unittest.TestCase):
         self.assertFalse(proven)
         self.assertIn('--restricted', reason)
         self.assertNotIn('--tools', reason)
-
-    def test_unverified_file_mention_guard_refuses_the_supervisor(self):
-        for version in ('2.1.338 (Claude Code)', '', 'unparseable'):
-            with self.subTest(version=version):
-                command = fake_cli(self.dir / 'claude', version=version)
-                proven, reason = SwitchProbe().check((command,))
-                self.assertIsNone(proven)
-                self.assertIn('@文件', reason)
 
     def test_failed_or_unreadable_help_proves_nothing(self):
         cases = {'exit 99': fake_cli(self.dir / 'exit', status=99),

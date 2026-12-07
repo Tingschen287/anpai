@@ -89,7 +89,9 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 `--restricted` 忽略用户、项目和本地设置。普通执行者仍传 `--allowedTools "Bash(anpai:*)"`。
 
 `SwitchProbe` 读取本机 `claude --help`，只认独立选项行，并核对空工具集的语义、`manual` 和 `none`。
-由于 `@文件` 限制未写在 `--help` 中，额外核对 CLI 版本；目前只接受已用合成文件实测的 2.1.337，未知版本拒绝启动。开关及版本核验结果按可执行文件身份和环境缓存。每轮启动前重新核对，使用通过核验的绝对路径。
+开关核验结果按可执行文件身份和环境缓存。每轮启动前重新核对，使用通过核验的绝对路径。
+`--settings` 里的 `includeGitInstructions` 和 `CLAUDE_CODE_DISABLE_FILE_MENTIONS` 不写在 `--help` 中，只在本机 CLI 2.1.337 和 2.1.339 上用合成文件和本地假模型实测过。
+CLI 升级后若不再认这两项，这两道限制会悄悄失效、启动不会被告警；空工具集仍由每次启动前的 `--help` 证明。
 缺少开关、CLI 不可用、带额外参数的启动覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
 托管策略检查覆盖启动前可读的本机设置与远端缓存。Kimi ACP、Codex 和 Grok 仍拒绝主管会话。
 

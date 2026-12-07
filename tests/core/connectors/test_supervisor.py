@@ -29,7 +29,7 @@ class ConnectorSupervisorTests(unittest.TestCase):
         for switch in sorted(REQUIRED_SWITCHES):
             self.assertIn(switch, arguments)
         self.assertIn('mcp__anpai__status', arguments[arguments.index('--allowedTools') + 1].split(','))
-        self.assertEqual(arguments[arguments.index('--tools') + 1], 'Read,Glob,Grep')
+        self.assertEqual(arguments[arguments.index('--tools') + 1], '')
 
 
 if __name__ == '__main__':

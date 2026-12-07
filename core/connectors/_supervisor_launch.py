@@ -19,9 +19,6 @@ from ._environment import child_environment
 from ._supervisor_tools import COMMANDS
 from .policy import check_managed_settings, managed_settings_locations, read_managed_files
 
-# File-mention suppression is not described by --help; only an empirically tested CLI version
-# may claim supervisor capability. Add a version after the headless synthetic-file probe passes.
-FILE_MENTION_GUARD_VERSIONS = frozenset({'2.1.337'})
 SUPERVISOR_TOOLS = ()
 SUPERVISOR_ALLOWED = tuple(f'mcp__anpai__{name}' for name in COMMANDS)
 TOOL_SERVER = Path(__file__).with_name('_supervisor_tools.py').resolve()
@@ -29,6 +26,11 @@ MCP_CONFIG = json.dumps({'mcpServers': {'anpai': {
     'type': 'stdio', 'command': sys.executable, 'args': ['-I', '-B', str(TOOL_SERVER)], 'alwaysLoad': True,
     'env': {'ANPAI_BASE_URL': '${ANPAI_BASE_URL}', 'ANPAI_SESSION': '${ANPAI_SESSION}'},
 }}}, separators=(',', ':'))
+# `includeGitInstructions` and env.CLAUDE_CODE_DISABLE_FILE_MENTIONS are settings keys that --help
+# does not describe. They stop the CLI from adding git context and from expanding `@file` mentions on
+# its own, with no built-in tool involved. Both were verified with synthetic files against the real
+# CLI and a local fake model (2.1.337, 2.1.339). A CLI that stops honouring them loses this
+# hardening only; the empty tool set above is still proven by --help on every launch.
 SETTINGS = '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"autoMemoryEnabled":false,"includeGitInstructions":false,"env":{"CLAUDE_CODE_DISABLE_FILE_MENTIONS":"1"}}'
 # Each switch must head an option in the CLI's --help. Validate named choices there too.
 SUPERVISOR_SWITCHES = (
@@ -155,18 +157,6 @@ class SwitchProbe:
         if missing:
             return False, ('Claude Code 当前版本的 --help 缺少主管限权所需开关：' + '、'.join(missing)
                            + '。不能证明工具白名单，拒绝启动主管；请升级 Claude Code 后重试。')
-        # --help does not describe the setting that suppresses @file expansion. Refuse versions
-        # whose behaviour has not been tested with synthetic files, including a failed probe.
-        try:
-            version = subprocess.run([argv[0], '--version'], env=env, timeout=self.timeout,
-                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                     stderr=subprocess.DEVNULL)
-            words = version.stdout.decode('utf-8', 'replace').split()
-            proven = version.returncode == 0 and words and words[0] in FILE_MENTION_GUARD_VERSIONS
-        except Exception:  # noqa: BLE001 - an unreadable version cannot prove this guard
-            proven = False
-        if not proven:
-            return False, 'Claude Code 当前版本的 @文件 自动读取限制尚未验证，拒绝启动主管。'
         return True, None
 
 
