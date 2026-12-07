@@ -16,11 +16,23 @@ private final class RefreshLoop {
 public final class LiveQuotaModel: QuotaDataSource {
     private let core: QuotaModel
     private let refreshInterval: Duration
+    /// Waits out the refresh interval. Tests substitute a pause they release themselves.
+    private let pause: @Sendable (Duration) async throws -> Void
     private let refreshLoop = RefreshLoop()
+    private let launch: (@escaping @MainActor () async -> Void) -> Task<Void, Never>
 
-    public init(core: QuotaModel, refreshInterval: Duration = .seconds(180)) {
+    public convenience init(core: QuotaModel, refreshInterval: Duration = .seconds(180)) {
+        self.init(core: core, refreshInterval: refreshInterval, pause: { try await Task.sleep(for: $0) },
+                  launch: { operation in Task { await operation() } })
+    }
+
+    init(core: QuotaModel, refreshInterval: Duration,
+         pause: @escaping @Sendable (Duration) async throws -> Void,
+         launch: @escaping (@escaping @MainActor () async -> Void) -> Task<Void, Never>) {
         self.core = core
         self.refreshInterval = refreshInterval
+        self.pause = pause
+        self.launch = launch
     }
 
     public convenience init() {
@@ -48,13 +60,13 @@ public final class LiveQuotaModel: QuotaDataSource {
 
     public func start() {
         guard refreshLoop.task == nil else { return }
-        let interval = refreshInterval
-        refreshLoop.task = Task { [weak self] in
+        let interval = refreshInterval, pause = pause
+        refreshLoop.task = launch { [weak self] in
             while !Task.isCancelled {
                 guard self != nil else { return }
                 await self?.refresh()
                 do {
-                    try await Task.sleep(for: interval)
+                    try await pause(interval)
                 } catch {
                     return
                 }

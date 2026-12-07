@@ -6,13 +6,17 @@ private actor BlockTransport: APITransport {
     struct Options: Sendable {
         var paged = false
         var badTask = false
-        var delayFirst = false
+        var holdFirst = false
         var failRuns = false
         var empty = false
     }
     let options: Options
     var requests: [URL] = []
     var blocksUnavailable: Bool
+    private(set) var reportReads = 0
+    private var firstReportHeld = false
+    private var heldReport: CheckedContinuation<Void, Never>?
+    private var reportWaiters: [ReportWaiter] = []
 
     init(options: Options = .init(), unavailable: Bool = false) {
         self.options = options
@@ -20,6 +24,30 @@ private actor BlockTransport: APITransport {
     }
 
     func setBlocksUnavailable(_ value: Bool) { blocksUnavailable = value }
+    private struct ReportWaiter { let id: UUID; let continuation: CheckedContinuation<Void, Never> }
+    /// Resumes once more than `before` dispatch-block reads have arrived; the first task-1 read stays held.
+    /// Bounded: a read that never comes is reported after a minute instead of holding the run.
+    func waitForReportRead(after before: Int = 0) async throws {
+        try await BoundedWait.until("dispatch-block read \(before + 1)") { await self.parkUntilReportRead(after: before) }
+    }
+    private func parkUntilReportRead(after before: Int) async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(); return }
+                if reportReads > before { continuation.resume() }
+                else { reportWaiters.append(ReportWaiter(id: id, continuation: continuation)) }
+            }
+        } onCancel: {
+            Task { await self.cancelReportWait(id: id) }
+        }
+    }
+    /// Ends only the cancelled wait; the other waits stay registered.
+    private func cancelReportWait(id: UUID) {
+        guard let index = reportWaiters.firstIndex(where: { $0.id == id }) else { return }
+        reportWaiters.remove(at: index).continuation.resume()
+    }
+    func releaseHeldReportRead() { heldReport?.resume(); heldReport = nil }
 
     func socket(for request: URLRequest) async throws -> any APIEventSocket {
         throw URLError(.notConnectedToInternet)
@@ -41,7 +69,13 @@ private actor BlockTransport: APITransport {
         case "/v1/tasks/task-1/reviews", "/v1/tasks/task-2/reviews":
             value = ["items": [], "next_after": NSNull()]
         case "/v1/tasks/task-1/dispatch-blocks", "/v1/tasks/task-2/dispatch-blocks":
-            if options.delayFirst && path.contains("task-1") { try await Task.sleep(for: .milliseconds(150)) }
+            reportReads += 1
+            let waiters = reportWaiters; reportWaiters = []
+            waiters.forEach { $0.continuation.resume() }
+            if options.holdFirst && path.contains("task-1") && !firstReportHeld {
+                firstReportHeld = true
+                await withCheckedContinuation { heldReport = $0 }
+            }
             if blocksUnavailable { throw URLError(.notConnectedToInternet) }
             let taskID = path.contains("task-1") ? "task-1" : "task-2"
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?
@@ -126,16 +160,19 @@ private actor BlockTransport: APITransport {
         #expect(model.dispatchBlocks.isEmpty && model.dispatchBlocksUnavailable)
     }
 
-    @Test func switchingTaskDoesNotShowStaleReports() async throws {
-        let transport = BlockTransport(options: .init(delayFirst: true))
+    @Test(.timeLimit(.minutes(1))) func switchingTaskDoesNotShowStaleReports() async throws {
+        let transport = BlockTransport(options: .init(holdFirst: true))
         let (client, token) = try client(transport)
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkModel(client: client)
         await model.refresh()
         let first = Task { await model.select("task-1") }
-        try await Task.sleep(for: .milliseconds(30))
+        defer { first.cancel() }
+        // task-1's report read is in flight and held: the switch happens while it is outstanding.
+        try await transport.waitForReportRead()
         await model.select("task-2")
-        await first.value
+        await transport.releaseHeldReportRead()
+        try await BoundedWait.until("the old dispatch-block read to finish") { await first.value }
         #expect(model.selectedID == "task-2")
         #expect(model.dispatchBlocks.map(\.task_id) == ["task-2"])
     }

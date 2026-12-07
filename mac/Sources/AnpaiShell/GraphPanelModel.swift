@@ -109,6 +109,7 @@ enum GraphPanelError: String, Equatable {
 final class GraphPanelStore {
     static let panelKey = PanelKey(pluginID: "graph", panelID: "directory")
     private let client: APIClient
+    private let loads = InFlightLoads()
     private var generation = 0
     private var accessGeneration = 0
     private var accessRevision: Int?
@@ -189,7 +190,7 @@ final class GraphPanelStore {
     func panelUpdated() {
         guard authorized else { return }
         directoryUpdate?.cancel()
-        directoryUpdate = Task { await self.loadDirectoryUpdate() }
+        directoryUpdate = loads.track { await self.loadDirectoryUpdate() }
     }
 
     func refreshNodes(for project: String) {
@@ -203,7 +204,7 @@ final class GraphPanelStore {
         projects = []; clearSelection(); error = nil
         guard authorized else { return }
         loading = true
-        operation = Task { await self.loadProjects(token) }
+        operation = loads.track { await self.loadProjects(token) }
     }
 
     func selectProject(_ id: String) {
@@ -211,7 +212,7 @@ final class GraphPanelStore {
         clearSelection(); error = nil
         guard authorized, projects.contains(where: { $0.id == id }) else { return }
         projectID = id; loading = true
-        operation = Task { await self.loadNodes(id, token) }
+        operation = loads.track { await self.loadNodes(id, token) }
     }
 
     func selectNode(_ id: String) {
@@ -229,7 +230,7 @@ final class GraphPanelStore {
               let latest = nodes.first(where: { $0.id == nodeID })?.latest_attempt,
               value > 0, value <= latest else { return }
         attempt = value; loading = true
-        operation = Task { await self.loadEvidence(projectID, nodeID, value, token) }
+        operation = loads.track { await self.loadEvidence(projectID, nodeID, value, token) }
     }
 
     func selectEvidence(_ id: String) {
@@ -238,8 +239,11 @@ final class GraphPanelStore {
         guard authorized, let projectID, let nodeID, let attempt, let version = evidenceVersion,
               let item = evidence.first(where: { $0.id == id }) else { return }
         evidenceID = id; loading = true
-        operation = Task { await self.loadDetail(projectID, nodeID, attempt, version, item, token) }
+        operation = loads.track { await self.loadDetail(projectID, nodeID, attempt, version, item, token) }
     }
+
+    /// Resumes once every load has finished, including one that a newer selection superseded.
+    func waitForIdle() async { await loads.wait() }
 
     func waitForLoad() async {
         await operation?.value
@@ -388,7 +392,7 @@ final class GraphPanelStore {
             guard token == generation else { return }
             // The old list version is no longer a valid basis for verification.
             clearEvidence(); error = GraphPanelError(rawValue: code); loading = true
-            operation = Task { await self.loadEvidence(project, node, attempt, token) }
+            operation = loads.track { await self.loadEvidence(project, node, attempt, token) }
         } catch { failed(error, token) }
     }
 }

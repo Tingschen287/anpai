@@ -122,7 +122,38 @@ private actor DetailTransport: APITransport {
 }
 private actor RacingTransport: APITransport {
     var firstResponse: CheckedContinuation<Void, Never>?
-    func releaseFirstResponse() { firstResponse?.resume(); firstResponse = nil }
+    private var firstResponseReleased = false
+    private struct FirstResponseWaiter { let id: UUID; let continuation: CheckedContinuation<Void, Never> }
+    private var firstResponseWaiter: FirstResponseWaiter?
+    /// Resumes once the first raw response is parked. Bounded: a response that never comes is reported
+    /// after a minute instead of holding the run.
+    func waitForFirstResponse() async throws {
+        try await BoundedWait.until("the first raw response to be parked") { await self.parkUntilFirstResponse() }
+    }
+    private func parkUntilFirstResponse() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(); return }
+                if firstResponse != nil { continuation.resume() }
+                else { firstResponseWaiter = FirstResponseWaiter(id: id, continuation: continuation) }
+            }
+        } onCancel: {
+            Task { await self.cancelFirstResponseWait(id: id) }
+        }
+    }
+    private func cancelFirstResponseWait(id: UUID) {
+        guard let waiter = firstResponseWaiter, waiter.id == id else { return }
+        firstResponseWaiter = nil
+        waiter.continuation.resume()
+    }
+    /// Lets the parked first reply through, and remembers that. A first reply that arrives afterwards, which is
+    /// what a first wait ended before the reply was parked leaves behind, is served at once instead of being
+    /// parked with nobody left to release it.
+    func releaseFirstResponse() {
+        firstResponseReleased = true
+        firstResponse?.resume(); firstResponse = nil
+    }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         let url = request.url!
@@ -130,7 +161,12 @@ private actor RacingTransport: APITransport {
         if url.path == "/v1/action-invocations" { result = ["items": [], "next_after": NSNull()] }
         else {
             let first = url.lastPathComponent == rawHash
-            if first { await withCheckedContinuation { firstResponse = $0 } }
+            if first && !firstResponseReleased {
+                await withCheckedContinuation { continuation in
+                    firstResponse = continuation
+                    firstResponseWaiter?.continuation.resume(); firstResponseWaiter = nil
+                }
+            }
             result = ["body_ref": ["path": first ? "fixture/raw" : "fixture/second", "sha256": url.lastPathComponent],
                       "media_type": "text/plain", "text": first ? "first" : "second"]
         }
@@ -345,7 +381,7 @@ struct M3EventTests {
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1", route: "escalate", links: [["action_id": "a2", "decision_id": "d1"]]))])
         model.select("e1")
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        try await BoundedWait.until("the events panel to go idle") { await model.waitForIdle() }
         #expect(!model.loading && !model.actionsError && !model.rawError)
         #expect(model.raw == "<script>raw</script>" && model.actions.map(\.id) == ["a1", "a2", "a3"])
         #expect(model.drafts["a1"]?.contains("synthetic-secret") == true)
@@ -355,7 +391,7 @@ struct M3EventTests {
         #expect(requests.filter { $0.url?.path == "/v1/action-invocations" }.count == 2)
         #expect(requests.allSatisfy { $0.httpMethod == "GET" && $0.url?.host == "127.0.0.1" })
         model.update(model.selected!) // A new sequence can announce a changed action with the same Event payload.
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        try await BoundedWait.until("the events panel to go idle") { await model.waitForIdle() }
         #expect(await transport.requests.filter { $0.url?.path == "/v1/action-invocations" }.count == 4)
         #expect(model.items.count == 1 && model.drafts["a1"] != nil)
     }
@@ -367,7 +403,7 @@ struct M3EventTests {
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1", links: [["action_id": "a2"]]))])
         model.select("e1")
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        try await BoundedWait.until("the events panel to go idle") { await model.waitForIdle() }
         #expect(model.unreadableActions == 2 && model.actions.map(\.id) == ["a1", "a2", "a3"])
         #expect(model.raw == "<script>raw</script>")
     }
@@ -379,16 +415,33 @@ struct M3EventTests {
         second["raw_ref"] = ["path": "fixture/second", "sha256": String(repeating: "c", count: 64)]
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1")), try decode(AnpaiAPI.Event.self, second)])
+        // Also when a wait below fails: a reply left parked would keep its load task pending for good.
+        defer { Task { await transport.releaseFirstResponse() } }
         model.select("e1")
-        for _ in 0..<200 where await transport.firstResponse == nil {
-            try await Task.sleep(for: .milliseconds(5))
-        }
+        try await transport.waitForFirstResponse()
         try #require(await transport.firstResponse != nil)
         model.select("e2")
-        for _ in 0..<200 where model.loading { try await Task.sleep(for: .milliseconds(5)) }
+        try await BoundedWait.until("one load to be superseded") { await model.waitForLoads(toDropTo: 1) }
         await transport.releaseFirstResponse()
-        try await Task.sleep(for: .milliseconds(30))
+        // The superseded e1 detail lands now; it must have changed nothing once its load has settled.
+        try await BoundedWait.until("the events panel to go idle") { await model.waitForIdle() }
         #expect(model.selectedID == "e2" && model.raw == "second" && !model.loading)
+    }
+    /// `lateDetailCannotReplaceNewSelection` cleans up by releasing the first reply. When the first wait ends
+    /// before that reply is parked there is nothing to release, so the release has to be remembered: a reply
+    /// that arrives after it is served at once, and no load stays pending on it. Here the release comes first
+    /// by construction; the limit only matters if a later reply is parked again.
+    @Test @MainActor func releaseBeforeTheFirstReplyIsParkedHoldsNoLaterReply() async throws {
+        let file = try token(); defer { try? FileManager.default.removeItem(at: file) }
+        let transport = RacingTransport()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: file, transport: transport)
+        let model = EventModel(client: client)
+        model.replace([try decode(AnpaiAPI.Event.self, event("e1"))])
+        await transport.releaseFirstResponse()
+        model.select("e1")
+        try await BoundedWait.until("the events panel to go idle", limit: .seconds(5)) { await model.waitForIdle() }
+        #expect(await transport.firstResponse == nil)
+        #expect(model.raw == "first" && !model.loading)
     }
     @Test @MainActor func statusAndExternalTextAreInert() throws {
         let ignored = try decode(AnpaiAPI.Event.self, event("e1", status: "pending", route: "ignore"))

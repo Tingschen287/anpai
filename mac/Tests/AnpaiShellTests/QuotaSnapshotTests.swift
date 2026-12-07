@@ -35,29 +35,41 @@ struct QuotaSnapshotTests {
         #expect(fixture.connections.allCalls == 0)
     }
 
-    @Test func startRefreshesRepeatedlyWithoutAddingLoops() async throws {
+    @Test(.timeLimit(.minutes(5))) func startRefreshesRepeatedlyWithoutAddingLoops() async throws {
         let fixture = try OfflineScene()
         defer { fixture.cleanup() }
         let calls = StubCalls()
+        let gate = RefreshGate()
+        var launches = 0
         let shell = LiveQuotaModel(core: fixture.makeCountingModel(calls: calls),
-                                   refreshInterval: .milliseconds(500))
+                                   refreshInterval: .milliseconds(500), pause: { try await gate.hold($0) },
+                                   launch: { operation in launches += 1; return Task { await operation() } })
 
         shell.start()
-        try await waitUntil { calls.allCalls >= 1 && !shell.isRefreshing }
+        // The first pass is over and the loop is inside its interval, which the test holds open.
+        try await gate.waitForInterval()
+        #expect(calls.allCalls == 1 && !shell.isRefreshing)
+        #expect(await gate.intervals == [.milliseconds(500)])
+
+        // Observe loop scheduling synchronously, before any extra task could run.
+        shell.start()
+        shell.start()
+        #expect(launches == 1)
+        #expect(await gate.intervals.count == 1)
+        #expect(calls.allCalls == 1 && !shell.isRefreshing)
+
+        await gate.advance(by: .milliseconds(499))
+        #expect(await gate.pending == 1)
         #expect(calls.allCalls == 1)
-
-        // A second window can start the same model after its first pass.
-        // An extra loop would issue an immediate additional request.
+        await gate.advance(by: .milliseconds(1))
+        try await gate.waitForInterval(after: 1)
+        #expect(calls.allCalls == 2 && !shell.isRefreshing)
         shell.start()
-        shell.start()
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(calls.allCalls == 1)
-
-        try await waitUntil { calls.allCalls >= 2 && !shell.isRefreshing }
-        #expect(calls.allCalls == 2)
-        shell.start()
-        try await Task.sleep(for: .milliseconds(100))
-        #expect(calls.allCalls == 2)
+        #expect(launches == 1)
+        await gate.advance(by: .milliseconds(499))
+        #expect(await gate.pending == 1)
+        #expect(await gate.intervals.count == 2)
+        #expect(calls.allCalls == 2 && !shell.isRefreshing)
     }
 
     @Test func switchingAccountIsIsolatedInRunningAndRestartedModels() async throws {
@@ -147,16 +159,66 @@ struct QuotaSnapshotTests {
         #expect(shell.plan(for: "opencode-go")?.quota == nil)
     }
 
-    private func waitUntil(_ condition: () -> Bool) async throws {
-        for _ in 0..<300 {
-            if condition() { return }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-        throw WaitTimeout()
-    }
 }
 
-private struct WaitTimeout: Error {}
+/// Virtual time controls refresh intervals without depending on the machine's scheduling speed.
+private actor RefreshGate {
+    private(set) var intervals: [Duration] = []
+    private var time: Duration = .zero
+    private var held: [UUID: (deadline: Duration, continuation: CheckedContinuation<Void, Error>)] = [:]
+    private struct IntervalWaiter { let id: UUID; let continuation: CheckedContinuation<Void, Never> }
+    private var waiters: [IntervalWaiter] = []
+    var pending: Int { held.count }
+
+    func hold(_ interval: Duration) async throws {
+        let id = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                guard !Task.isCancelled else { continuation.resume(throwing: CancellationError()); return }
+                held[id] = (time + interval, continuation)
+                intervals.append(interval)
+                let waiters = self.waiters; self.waiters = []
+                waiters.forEach { $0.continuation.resume() }
+            }
+        } onCancel: {
+            Task { await self.cancelHold(id) }
+        }
+    }
+
+    /// Resumes once more than `before` intervals have opened. Bounded: an interval that never opens is
+    /// reported after a minute instead of holding the run.
+    func waitForInterval(after before: Int = 0) async throws {
+        try await BoundedWait.until("refresh interval \(before + 1) to open") { await self.parkUntilInterval(after: before) }
+    }
+    private func parkUntilInterval(after before: Int) async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else { continuation.resume(); return }
+                if intervals.count > before { continuation.resume() }
+                else { waiters.append(IntervalWaiter(id: id, continuation: continuation)) }
+            }
+        } onCancel: {
+            Task { await self.cancelWait(id: id) }
+        }
+    }
+
+    func advance(by duration: Duration) {
+        precondition(duration >= .zero)
+        time += duration
+        let due = held.filter { $0.value.deadline <= time }.map(\.key)
+        for id in due { held.removeValue(forKey: id)?.continuation.resume() }
+    }
+
+    /// Ends only the cancelled wait; the other waits stay registered.
+    private func cancelWait(id: UUID) {
+        guard let index = waiters.firstIndex(where: { $0.id == id }) else { return }
+        waiters.remove(at: index).continuation.resume()
+    }
+    private func cancelHold(_ id: UUID) {
+        held.removeValue(forKey: id)?.continuation.resume(throwing: CancellationError())
+    }
+}
 
 private final class ValueBox: @unchecked Sendable {
     private let lock = NSLock()

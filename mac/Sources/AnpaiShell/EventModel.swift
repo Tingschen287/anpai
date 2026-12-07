@@ -42,6 +42,7 @@ final class EventModel {
     private var retryKeys: [String: String] = [:]
     private var retrySuperseded: Set<String> = []
     private var generation = 0
+    private let loads = InFlightLoads()
 
     init(client: APIClient) { self.client = client }
     var selected: AnpaiAPI.Event? { items.first { $0.id == selectedID } }
@@ -121,8 +122,11 @@ final class EventModel {
         generation += 1; let current = generation
         selectedID = id; raw = nil; actions = []; drafts = [:]
         rawError = false; actionsError = false; unreadableActions = 0; draftFailures = []; loading = true
-        Task { await load(event, generation: current) }
+        loads.track { await self.load(event, generation: current) }
     }
+    /// Resumes once every detail load has finished, including one that a newer selection superseded.
+    func waitForIdle() async { await loads.wait() }
+    func waitForLoads(toDropTo count: Int) async { await loads.wait(untilCountIs: count) }
     private func content(_ ref: AnpaiAPI.Ref) async throws -> String {
         let result = try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self)
         guard result.body_ref == ref, result.media_type == "text/plain" else { throw APIClientError.invalidResponse }

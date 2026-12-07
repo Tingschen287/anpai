@@ -92,4 +92,89 @@ struct SourceBoundaryTests {
             }
         }
     }
+
+    /// The view that shows plugin-chosen content is a value tree and nothing else. The live check in
+    /// `M4PluginActionLiveTests` counts what an unmounted body does at once and for the 50ms the
+    /// original test kept; work deferred for longer would pass that check. So the source is pinned too:
+    /// no rule of `ViewSourceGuard` is broken, and no name is used that is not listed here. Adding a
+    /// name to this list means having checked that it schedules, defers, loads and keeps nothing.
+    @Test func pluginPanelViewSchedulesAndLoadsNothing() throws {
+        let path = sources.appendingPathComponent("AnpaiShell/PluginPanelView.swift")
+        let text = try String(contentsOf: path, encoding: .utf8)
+        #expect(try ViewSourceGuard.violations(in: text).isEmpty)
+        #expect(try ViewSourceGuard.identifiers(in: text) == Self.pluginPanelViewNames)
+    }
+
+    /// The names `PluginPanelView.swift` uses, in the order the guard lists them.
+    private static let pluginPanelViewNames: [String] = [
+        "Array", "Button", "CGFloat", "EmptyView", "Environment", "Equatable", "ForEach", "Grid", "GridRow", "HStack",
+        "Int", "PanelActionPhase", "PanelActionRequest", "PanelActionStore", "PanelTreeRow", "PluginPanel",
+        "PluginPanelView", "ScrollView", "Set", "ShellPalette", "Space", "String", "SwiftUI", "Text", "TreeNode",
+        "VStack", "View", "ViewBuilder", "Void", "_",
+        "action", "actionStatus", "actions", "alignment", "append", "body", "button", "buttonStyle", "buttons", "case",
+        "child", "children", "colorScheme", "columns", "contains", "content", "continue", "dark", "default", "depth",
+        "disabled", "else", "enabled", "entries", "entry", "enumerated", "escaping", "expanded", "failed", "failure",
+        "filter", "flatten", "font", "fontWeight", "for", "foregroundStyle", "frame", "func", "guard", "horizontal",
+        "horizontalSpacing", "id", "idle", "ids", "if", "import", "in", "index", "indices", "infinity", "insert",
+        "inserted", "isRunning", "isTruncated", "item", "items", "key", "kv", "label", "leading", "let", "list", "m",
+        "map", "markdown", "maxWidth", "medium", "message", "min", "node", "nodes", "offset", "padding", "panel",
+        "panelID", "parent", "parentID", "phase", "plain", "pluginID", "popLast", "press", "private", "request",
+        "result", "retry", "return", "reversed", "root", "roots", "row", "rows", "running", "scheme", "semibold",
+        "size", "soft", "some", "spacing", "stack", "static", "struct", "succeeded", "switch", "system", "table",
+        "text", "textSelection", "title", "tree", "true", "value", "var", "verbatim", "verticalSpacing", "visited",
+        "weight", "where", "while", "xs", "xxs",
+    ]
+}
+
+extension SourceBoundaryTests {
+    /// The reviewer's scenario: a body that defers a read by ten milliseconds.
+    private static let deferredReadBody = #"""
+        struct PanelRow: View {
+            let client: APIClient
+            var body: some View {
+                let _ = Task { @MainActor in
+                    try await Task.sleep(for: .milliseconds(10))
+                    _ = try? await client.get(["v1", "plugins", "panel_safe", "panels", "text"], as: AnpaiAPI.Panel.self)
+                }
+                return Text(verbatim: "panel")
+            }
+        }
+        """#
+
+    @Test func viewSourceGuardCatchesTheReadThatADeferredBodySchedules() throws {
+        let caught = try ViewSourceGuard.violations(in: Self.deferredReadBody)
+        #expect(caught.contains { $0.hasPrefix("Task — starts a task") })
+        #expect(caught.contains { $0.hasPrefix("sleep( — waits on the clock") })
+    }
+
+    /// A rule whose pattern never matches would look like a clean file. Each rule has to catch its own sample.
+    @Test func viewSourceGuardEveryRuleCatchesItsOwnSample() throws {
+        for rule in ViewSourceGuard.rules {
+            let caught = try ViewSourceGuard.violations(in: rule.sample)
+            #expect(caught.contains { $0.hasSuffix("— \(rule.why)") }, "\(rule.pattern) 没有拦住：\(rule.sample)")
+        }
+    }
+
+    @Test func viewSourceGuardIgnoresCommentsAndStringLiterals() throws {
+        let source = #"""
+        // The old view did `Task { try await Task.sleep(for: .milliseconds(10)) }`; don't bring it back.
+        /* Timer, DispatchQueue.main.asyncAfter, and https://example.invalid/image.png are only named here. */
+        let note = "Task {} Timer.sleep( after \"a quote\" and a newline"
+        struct Inert: View {
+            var body: some View { Text(verbatim: "Image( the title") }
+        }
+        """#
+        #expect(try ViewSourceGuard.violations(in: source).isEmpty)
+        #expect(try ViewSourceGuard.identifiers(in: source) == ["Inert", "Text", "View", "body", "let", "note",
+                                                               "some", "struct", "var", "verbatim"])
+    }
+
+    /// Code inside string interpolation runs, so it is checked like any other code.
+    @Test func viewSourceGuardChecksCodeInsideStringInterpolation() throws {
+        let source = #"Text("\(Task {}) and \(Timer.publish(every: 1)) and \("a nested \(DispatchQueue.main) string")")"#
+        let caught = try ViewSourceGuard.violations(in: source)
+        #expect(caught.contains { $0.hasPrefix("Task — ") } && caught.contains { $0.hasPrefix("Timer — ") })
+        #expect(caught.contains { $0.hasPrefix("DispatchQueue — ") })
+        #expect(try ViewSourceGuard.identifiers(in: source) == ["DispatchQueue", "Task", "Text", "Timer", "every", "main", "publish"])
+    }
 }
