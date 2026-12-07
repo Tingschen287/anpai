@@ -4,9 +4,36 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd) || exit 1
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
 if [ -n "${ANPAI_PYTHON:-}" ]; then
   PY=$ANPAI_PYTHON
-elif [ -x "$HOME/.local/bin/python3.12" ]; then
+elif [ -n "${HOME:-}" ] && [ -x "$HOME/.local/bin/python3.12" ]; then
   PY=$HOME/.local/bin/python3.12
-else
+elif [ -x "$ROOT/.venv-dev/bin/python" ] &&
+     "$ROOT/.venv-dev/bin/python" -I -S -c 'import sys; sys.exit(sys.version_info[:2] != (3, 12))' >/dev/null 2>&1; then
+  PY=$ROOT/.venv-dev/bin/python
+elif command -v python3.12 >/dev/null 2>&1; then
   PY=python3.12
+else
+  # HOME may be isolated for a worker. Resolve only the installed interpreter
+  # through the current account; do not use its home for data or configuration.
+  account_home=
+  # macOS /usr/bin/python3 can be an app launcher, which headless sandboxes
+  # intentionally deny. The system directory service does not need that app.
+  if command -v dscl >/dev/null 2>&1 && command -v id >/dev/null 2>&1; then
+    account_name=$(id -un 2>/dev/null) || account_name=
+    if [ -n "$account_name" ]; then
+      account_record=$(dscl . -read "/Users/$account_name" NFSHomeDirectory 2>/dev/null) || account_record=
+      case "$account_record" in
+        'NFSHomeDirectory: '*) account_home=${account_record#NFSHomeDirectory: } ;;
+      esac
+    fi
+  fi
+  if [ -z "$account_home" ] && command -v python3 >/dev/null 2>&1; then
+    account_home=$(python3 -I -S -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null) || account_home=
+  fi
+  if [ -n "$account_home" ] && [ -x "$account_home/.local/bin/python3.12" ]; then
+    PY=$account_home/.local/bin/python3.12
+  else
+    printf '%s\n' 'anpai: Python 3.12 not found; install it or set ANPAI_PYTHON.' >&2
+    exit 127
+  fi
 fi
 exec "$PY" -m core.cli "$@"

@@ -67,7 +67,11 @@ class SafeTempRootTests(unittest.TestCase):
             self.assertFalse(safe_temp.isolated_fixture(self.home, Path('/private/tmp')))
         with patch.dict(os.environ, {}, clear=True):
             self.assertTrue(safe_temp.isolated_fixture(Path('/private/tmp/example'), Path('/private/tmp')))
-            self.assertFalse(safe_temp.isolated_fixture(child, Path('/private/tmp')))
+            # TMPDIR can itself be under /private/tmp. Test the legacy boundary
+            # with a guaranteed distinct root as well as the real default.
+            self.assertFalse(safe_temp.isolated_fixture(child, self.home / 'other-root'))
+            self.assertEqual(safe_temp.isolated_fixture(child, Path('/private/tmp')),
+                             child.is_relative_to('/private/tmp'))
 
     def test_real_graph_fixture_constructors_reject_aliased_backend_data(self):
         from core.backend import Backend, ledger
