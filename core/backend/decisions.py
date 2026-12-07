@@ -258,9 +258,6 @@ def post_decisions_id_answer(ctx, path_params, query, body, headers):
                     if kind == 'approval' and (checked is None or checked['outcome'] != 'allow'):
                         raise _error('FORBIDDEN')
                     domain(ctx, updated, kind, checked)
-            elif updated['context'].startswith('记忆归属待核对：'):
-                from core.memory.origin_review import answer as answer_memory_origin
-                answer_memory_origin(ctx, updated)
             origin = _read_internal(ctx, 'origin', decision_id)
             if origin and origin['session_id']:
                 delivery = {'decision_id': decision_id, 'session_id': origin['session_id'], 'answer': body['answer']}

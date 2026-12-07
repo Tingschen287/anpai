@@ -38,6 +38,7 @@ Review 绑定 revision；reviewer_bot 来自会话身份，不能是 owner_bot �
 最后一次 pass 必须覆盖对应修订及其之后全部 Run；本地 Task 终态不得再改动，后续工作新建 Task。Graph 真值重新打开终态时依下文递增 revision 并重新验收。
 Task.graph_ref 是项目/节点引用，Graph 是项目状态唯一事实源，HTTP 不直接更改它的 state。
 Memory POST 始终生成 Candidate，不能直接写共享记忆；接受候选需后续人工知识回路。
+`GET /v1/memory` 中归属待核对的旧条目成对携带 `origin_status=pending_review` 和非空 `origin_reason`；标注不授予正文读取权限。
 
 ## 鉴权边界
 

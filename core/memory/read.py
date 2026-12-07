@@ -95,7 +95,7 @@ def pending_view(row):
     """Explain an unverified entry without making it a readable shared entry."""
     sha = row['sha256']
     return {'id': row['id'], 'content_ref': {'path': f'content/{sha[:2]}/{sha}.txt', 'sha256': sha},
-            'origin_status': 'pending_review', 'origin_reason': '归属待核对：缺少可验证的工作空间归属记录，请在工作空间体检中核对。'}
+            'origin_status': 'pending_review', 'origin_reason': '归属待核对：旧索引缺少可验证的工作空间归属记录，文件与索引已保留，暂不能在产品中确认归属。'}
 
 
 def _report(backend, session_id, stage, memory_id):

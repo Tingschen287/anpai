@@ -301,12 +301,16 @@ class MemoryReviewReworkTests(unittest.TestCase):
         self.assertEqual((journal.get(batch_a), journal.index_row(relative)), (before, index))
         self.assertEqual(journal.get(batch_b)['state'], 'done')
 
-    def test_default_legacy_batch_is_visible_with_reason_and_can_be_reconciled(self):
+    def test_default_legacy_batch_is_visible_with_reason_and_preserved(self):
+        from jsonschema import Draft202012Validator
+        from test_review_origin_contract import memory_schema
+
         document = self.preview('visible-legacy')
         batch_id, items = self.approve(document, ('preference',), 'visible-legacy')
         self.forget_batch_origin(batch_id)
         path = self.root / 'workspace' / items[0]['path']
-        before = MemoryBatches(self.store).index_row(items[0]['path'])
+        journal = MemoryBatches(self.store)
+        before, index = journal.get(batch_id), journal.index_row(items[0]['path'])
         status, body = self.call('GET', '/v1/memory')
         self.assertEqual(status, 200, body)
         self.assertEqual(len(body['items']), 1, body)
@@ -314,77 +318,12 @@ class MemoryReviewReworkTests(unittest.TestCase):
         self.assertEqual(pending['origin_status'], 'pending_review')
         self.assertIn('归属待核对', pending['origin_reason'])
         self.assertIn('归属记录', pending['origin_reason'])
-        from jsonschema import Draft7Validator
-        from test_review_origin_contract import memory_schemas
-        frozen, proposed = memory_schemas()
-        self.assertFalse(Draft7Validator(frozen).is_valid(pending))
-        self.assertTrue(Draft7Validator(proposed).is_valid(pending))
+        self.assertTrue(Draft202012Validator(memory_schema()).is_valid(pending))
+        status, body, _ = self.rollback(batch_id, 'rollback-visible-legacy')
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body['error']['code'], 'CONFLICT')
         self.assertTrue(path.is_file())
-        self.assertEqual(MemoryBatches(self.store).index_row(items[0]['path']), before)
-        # The default workspace has never been explicitly mounted.
-        status, health = self.call('GET', '/v1/workspace/check')
-        self.assertEqual(status, 200, health)
-        self.assertIn({'code': 'memory_origin_unverified', 'path': items[0]['path']}, health['issues'])
-        status, decisions = self.call('GET', '/v1/decisions')
-        self.assertEqual(status, 200, decisions)
-        matching = [d for d in decisions['items'] if items[0]['path'] in d['context']
-                    and '归属待核对' in d['context'] and d['state'] == 'open']
-        self.assertEqual(len(matching), 1, decisions)
-        self.assertEqual(self.call('GET', '/v1/workspace/check')[0], 200)
-        repeated = self.call('GET', '/v1/decisions')[1]['items']
-        self.assertEqual([d['id'] for d in repeated if items[0]['path'] in d['context']
-                          and '归属待核对' in d['context'] and d['state'] == 'open'], [matching[0]['id']])
-        status, answer = self.answer(matching[0]['id'], answer='确认归属本工作空间', key='confirm-visible-legacy')
-        self.assertEqual(status, 201, answer)
-        status, body = self.call('GET', '/v1/memory')
-        self.assertEqual(status, 200, body)
-        self.assertEqual(len(body['items']), 1, body)
-        self.assertNotIn('origin_status', body['items'][0])
-        status, action, report = self.rollback(batch_id, 'rollback-confirmed-legacy')
-        self.assertEqual((status, action['status'], report['items'][0]['action']), (201, 'succeeded', 'removed'))
-        self.assertFalse(path.exists())
-        self.assertIsNone(MemoryBatches(self.store).index_row(items[0]['path']))
-
-    def test_origin_decision_rechecks_replaced_file_before_binding(self):
-        document = self.preview('origin-decision-stale')
-        batch_id, items = self.approve(document, ('preference',), 'origin-decision-stale')
-        self.forget_batch_origin(batch_id)
-        self.mount(self.root / 'workspace', 'mount-origin-decision-stale')
-        status, health = self.call('GET', '/v1/workspace/check')
-        self.assertEqual(status, 200, health)
-        status, decisions = self.call('GET', '/v1/decisions')
-        self.assertEqual(status, 200, decisions)
-        decision, = [d for d in decisions['items'] if items[0]['path'] in d['context']
-                     and '归属待核对' in d['context'] and d['state'] == 'open']
-        path = self.root / 'workspace' / items[0]['path']
-        old = path.read_bytes()
-        replacement = path.with_name('editor-replace.tmp')
-        replacement.write_bytes(old)
-        replacement.replace(path)
-        status, body = self.answer(decision['id'], answer='确认归属本工作空间', key='stale-origin-decision')
-        self.assertEqual((status, body['error']['code']), (409, 'CONFLICT'))
-        self.assertIsNone(MemoryBatches(self.store).origin('batch', batch_id))
-        self.assertEqual(self.store.get_decision(decision['id'])['state'], 'open')
-        self.assertEqual(path.read_bytes(), old)
-
-    def test_origin_decision_rechecks_selected_workspace_before_binding(self):
-        document = self.preview('origin-decision-space')
-        batch_id, items = self.approve(document, ('preference',), 'origin-decision-space')
-        self.forget_batch_origin(batch_id)
-        self.mount(self.root / 'workspace', 'mount-origin-decision-a')
-        status, health = self.call('GET', '/v1/workspace/check')
-        self.assertEqual(status, 200, health)
-        status, decisions = self.call('GET', '/v1/decisions')
-        self.assertEqual(status, 200, decisions)
-        decision, = [d for d in decisions['items'] if items[0]['path'] in d['context']
-                     and '归属待核对' in d['context'] and d['state'] == 'open']
-        other = self.root / 'other-workspace'
-        other.mkdir()
-        self.mount(other, 'mount-origin-decision-b')
-        status, body = self.answer(decision['id'], answer='确认归属本工作空间', key='moved-origin-decision')
-        self.assertEqual((status, body['error']['code']), (409, 'CONFLICT'))
-        self.assertIsNone(MemoryBatches(self.store).origin('batch', batch_id))
-        self.assertEqual(self.store.get_decision(decision['id'])['state'], 'open')
+        self.assertEqual((journal.get(batch_id), journal.index_row(items[0]['path'])), (before, index))
 
     def test_pending_memory_never_grants_session_read_access(self):
         document = self.preview('pending-session')
@@ -525,30 +464,8 @@ class MemoryReviewReworkTests(unittest.TestCase):
         self.assertEqual(path_b.read_bytes(), p21.approved('preference'))
         self.assertEqual((journal.get(batch_a), journal.index_row(relative)), (before, index))
 
-    def test_scheduled_health_emits_one_replay_safe_origin_decision(self):
-        from core.backend.workspace_health import consume_schedule
 
-        document = self.preview('scheduled-origin-review')
-        batch_id, items = self.approve(document, ('preference',), 'scheduled-origin-review')
-        self.forget_batch_origin(batch_id)
-        self.mount(self.root / 'workspace', 'mount-scheduled-origin-review')
-        event = {'dedupe_key': 'synthetic-origin-health'}
-        consume_schedule(self.backend.m3, event, {'kind': 'health'})
-        consume_schedule(self.backend.m3, event, {'kind': 'health'})
-        checks = self.store.m5.list_workspace_checks(event_key=event['dedupe_key'])
-        self.assertEqual(len(checks), 1)
-        self.assertIn({'code': 'memory_origin_unverified', 'path': items[0]['path']}, checks[0]['issues'])
-        decision_id = checks[0]['decision_id']
-        self.assertTrue(decision_id)
-        decisions = [d for d in self.store.list_decisions()
-                     if d['id'] == decision_id and d['state'] == 'open']
-        self.assertEqual(len(decisions), 1)
-        status, answer = self.answer(decision_id, answer='确认归属本工作空间', key='scheduled-origin-confirm')
-        self.assertEqual(status, 201, answer)
-        status, action, _ = self.rollback(batch_id, 'scheduled-origin-rollback')
-        self.assertEqual((status, action['status']), (201, 'succeeded'))
-
-    def test_interrupted_legacy_batch_index_is_visible_and_reconcilable(self):
+    def test_interrupted_legacy_batch_index_is_visible_and_preserved(self):
         document = self.preview('pending-interrupted-origin')
         self.control_call('fault', name=p21.FAULT, hits=2)
         batch_id, items = self.approve(document, ('preference', 'correction'), 'pending-interrupted-origin')
@@ -556,41 +473,17 @@ class MemoryReviewReworkTests(unittest.TestCase):
         journal = MemoryBatches(self.store)
         self.assertEqual(journal.get(batch_id)['state'], 'unknown')
         self.forget_batch_origin(batch_id)
+        before, index = journal.get(batch_id), journal.index_row(items[0]['path'])
         status, body = self.call('GET', '/v1/memory')
         self.assertEqual(status, 200, body)
         self.assertEqual(len(body['items']), 1, body)
         self.assertEqual(body['items'][0]['origin_status'], 'pending_review')
         self.assertIn('归属待核对', body['items'][0]['origin_reason'])
-        status, health = self.call('GET', '/v1/workspace/check')
-        self.assertEqual(status, 200, health)
-        decisions = self.call('GET', '/v1/decisions')[1]['items']
-        decision, = [d for d in decisions if items[0]['path'] in d['context']
-                     and '归属待核对' in d['context'] and d['state'] == 'open']
-        status, answer = self.answer(decision['id'], answer='确认归属本工作空间', key='confirm-interrupted-origin')
-        self.assertEqual(status, 201, answer)
-        status, action, report = self.rollback(batch_id, 'rollback-confirmed-interrupted-origin')
-        self.assertEqual((status, action['status']), (201, 'succeeded'))
-        self.assertTrue(all(item['action'] in ('removed', 'absent') for item in report['items']))
-        self.assertIsNone(journal.index_row(items[0]['path']))
-
-    def test_one_origin_decision_covers_all_files_in_the_same_batch(self):
-        document = self.preview('two-pending-origin')
-        batch_id, items = self.approve(document, ('preference', 'correction'), 'two-pending-origin')
-        self.forget_batch_origin(batch_id)
-        status, health = self.call('GET', '/v1/workspace/check')
-        self.assertEqual(status, 200, health)
-        decisions = [d for d in self.call('GET', '/v1/decisions')[1]['items']
-                     if '归属待核对' in d['context'] and d['state'] == 'open']
-        self.assertEqual(len(decisions), 1, decisions)
-        for item in items:
-            self.assertIn(item['path'], decisions[0]['context'])
-        status, answer = self.answer(decisions[0]['id'], answer='确认归属本工作空间', key='confirm-two-pending')
-        self.assertEqual(status, 201, answer)
-        status, body = self.call('GET', '/v1/memory')
-        self.assertEqual((status, len(body['items'])), (200, 2))
-        self.assertTrue(all('origin_status' not in row for row in body['items']))
-        status, action, _ = self.rollback(batch_id, 'rollback-two-pending')
-        self.assertEqual((status, action['status']), (201, 'succeeded'))
+        status, body, _ = self.rollback(batch_id, 'rollback-interrupted-unbound')
+        self.assertEqual(status, 409, body)
+        self.assertEqual(body['error']['code'], 'CONFLICT')
+        self.assertEqual((journal.get(batch_id), journal.index_row(items[0]['path'])), (before, index))
+        self.assertTrue((self.root / 'workspace' / items[0]['path']).is_file())
 
     def test_atomic_save_at_detached_unlink_remains_unsettled(self):
         from pathlib import Path
@@ -620,58 +513,58 @@ class MemoryReviewReworkTests(unittest.TestCase):
         self.assertEqual(path_b.read_bytes(), p21.approved('preference'))
         self.assertEqual((journal.get(batch_a), journal.index_row(relative)), (before, index))
 
-    def test_origin_decision_cannot_confirm_hidden_evidence(self):
-        from unittest.mock import patch
 
-        document = self.preview('redacted-origin')
-        batch_id, items = self.approve(document, ('preference',), 'redacted-origin')
+
+
+    def test_workspace_health_never_leaks_unverified_memory_path(self):
+        import json
+        from core.backend.workspace_health import consume_schedule
+
+        document = self.preview('health-private-memory')
+        batch_id, items = self.approve(document, ('preference',), 'health-private-memory')
         self.forget_batch_origin(batch_id)
-        status, health = self.call('GET', '/v1/workspace/check')
-        self.assertEqual(status, 200, health)
-        decisions = self.call('GET', '/v1/decisions')[1]['items']
-        decision, = [d for d in decisions if items[0]['path'] in d['context']
-                     and '归属待核对' in d['context'] and d['state'] == 'open']
-        with patch.object(self.backend, 'redaction_values', return_value=(items[0]['path'],)):
-            status, body = self.answer(decision['id'], answer='确认归属本工作空间', key='redacted-origin-answer')
-        self.assertEqual(status, 409, body)
-        self.assertEqual(body['error']['code'], 'CONFLICT')
-        self.assertIsNone(MemoryBatches(self.store).origin('batch', batch_id))
-        self.assertEqual(self.store.get_decision(decision['id'])['state'], 'open')
-
-    def test_inconsistent_legacy_index_cannot_be_human_confirmed(self):
-        document = self.preview('inconsistent-origin-index')
-        batch_id, items = self.approve(document, ('preference',), 'inconsistent-origin-index')
-        self.forget_batch_origin(batch_id)
-        with self.store._write():
-            self.store._conn.execute('UPDATE memory_index SET item_id=? WHERE path=?',
-                                     ('synthetic-mismatched-item', items[0]['path']))
-        status, health = self.call('GET', '/v1/workspace/check')
-        self.assertEqual(status, 200, health)
-        self.assertIn({'code': 'memory_origin_unverified', 'path': items[0]['path']}, health['issues'])
-        decisions = self.call('GET', '/v1/decisions')[1]['items']
-        self.assertFalse([d for d in decisions if '归属待核对' in d['context'] and d['state'] == 'open'])
-        self.assertIsNone(MemoryBatches(self.store).origin('batch', batch_id))
-
-    def test_unbatched_legacy_index_can_be_confirmed_by_human(self):
-        path = self.shared / 'legacy-human-review.md'
-        text = 'Synthetic unbatched legacy entry\n'
-        path.write_text(text)
-        self.control_call('index_existing', paths=[str(path)])
-        relative = '03.knowledge/memory/legacy-human-review.md'
+        self.mount(self.root / 'workspace', 'mount-health-private-memory')
+        extra = self.root / 'workspace' / 'synthetic-health-issue.tmp'
+        extra.write_text('synthetic extra\n')
         journal = MemoryBatches(self.store)
-        with self.store._write():
-            self.store._conn.execute("DELETE FROM memory_workspace_origins WHERE owner_type='index' AND owner_id=?",
-                                     (relative,))
-        self.assertEqual(self.call('GET', '/v1/memory')[1]['items'][0]['origin_status'], 'pending_review')
+        before = journal.index_row(items[0]['path'])
+        filename = (self.root / 'workspace' / items[0]['path']).name
+        watermark = self.store.stream_high_watermark()
         status, health = self.call('GET', '/v1/workspace/check')
         self.assertEqual(status, 200, health)
-        decisions = self.call('GET', '/v1/decisions')[1]['items']
-        decision, = [d for d in decisions if relative in d['context']
-                     and '归属待核对' in d['context'] and d['state'] == 'open']
-        status, answer = self.answer(decision['id'], answer='确认归属本工作空间', key='confirm-unbatched-origin')
-        self.assertEqual(status, 201, answer)
-        self.assertEqual(journal.origin('index', relative)['path'], str(self.root / 'workspace'))
-        status, page = self.call('GET', '/v1/memory')
-        self.assertEqual((status, len(page['items'])), (200, 1))
-        self.assertNotIn('origin_status', page['items'][0])
-        self.assertEqual(path.read_text(), text)
+        self.assertIn({'code': 'root_extra', 'path': extra.name}, health['issues'])
+        self.assertNotIn(filename, json.dumps(health, ensure_ascii=False))
+        key = 'synthetic-health-no-memory-path'
+        consume_schedule(self.backend.m3, {'dedupe_key': key}, {'kind': 'health'})
+        records = self.store.m5.list_workspace_checks(event_key=key)
+        self.assertEqual(len(records), 1)
+        self.assertIn({'code': 'root_extra', 'path': extra.name}, records[0]['issues'])
+        self.assertNotIn(filename, json.dumps(records, ensure_ascii=False))
+        events = self.store.stream_events(after=watermark, limit=100)['items']
+        self.assertTrue(any(e['type'] == 'check.failed' for e in events))
+        self.assertNotIn(filename, json.dumps(events, ensure_ascii=False))
+        self.assertIsNone(journal.origin('batch', batch_id))
+        self.assertEqual(journal.index_row(items[0]['path']), before)
+
+    def test_replaced_recorded_workspace_health_is_still_recorded(self):
+        from core.backend.workspace_health import consume_schedule
+
+        workspace = self.root / 'workspace'
+        self.mount(workspace, 'mount-health-replaced')
+        document = self.preview('health-replaced')
+        batch_id, items = self.approve(document, ('preference',), 'health-replaced')
+        old = self.root / 'old-workspace'
+        workspace.rename(old)
+        workspace.mkdir()
+        extra = workspace / 'synthetic-replacement-issue.tmp'
+        extra.write_text('synthetic issue\n')
+        status, health = self.call('GET', '/v1/workspace/check')
+        self.assertEqual(status, 200, health)
+        self.assertIn({'code': 'root_extra', 'path': extra.name}, health['issues'])
+        key = 'synthetic-health-replaced'
+        consume_schedule(self.backend.m3, {'dedupe_key': key}, {'kind': 'health'})
+        records = self.store.m5.list_workspace_checks(event_key=key)
+        self.assertEqual(len(records), 1)
+        self.assertIn({'code': 'root_extra', 'path': extra.name}, records[0]['issues'])
+        self.assertEqual(MemoryBatches(self.store).get(batch_id)['state'], 'done')
+        self.assertTrue((old / items[0]['path']).is_file())
