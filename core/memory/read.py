@@ -8,6 +8,7 @@ from core.api import APIError
 from core.store.memory_batch import MemoryBatches
 
 from .batch import BatchError, area, target
+from .workspace import batch_root, require, root as workspace
 
 MAX_ENTRY = 4 * 1024 * 1024
 
@@ -21,9 +22,31 @@ def visible(backend):
         batch = row['batch_id']
         if batch is not None:
             if batch not in states:
-                states[batch] = journal.get(batch)['state']
-            if states[batch] != 'done':
+                record = journal.get(batch)
+                if record['state'] != 'done':
+                    states[batch] = False
+                else:
+                    selected = workspace(backend)
+                    origin = journal.origin('batch', batch)
+                    if origin is not None and origin['path'] != str(selected):
+                        states[batch] = False
+                    else:
+                        try:
+                            states[batch] = batch_root(backend, record) == selected
+                        except (BatchError, OSError, ValueError):
+                            raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。') from None
+            if not states[batch]:
                 continue
+        else:
+            origin = journal.origin('index', row['path'])
+            if origin is None:
+                raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。')
+            if origin['path'] != str(workspace(backend)):
+                continue
+            try:
+                require(origin)
+            except (BatchError, OSError, ValueError):
+                raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。') from None
         result.append(row)
     return result
 
@@ -36,11 +59,17 @@ def _report(backend, session_id, stage, memory_id):
 
 def read(backend, row, *, session_id=None):
     """Pin each directory and verify the indexed file and content ref without following symlinks."""
-    from core.memory.workspace import root as workspace
     from core.backend.events import rows
 
     try:
         root = workspace(backend)
+        journal = MemoryBatches(backend.store)
+        if row['batch_id'] is not None:
+            original = batch_root(backend, journal.get(row['batch_id']))
+        else:
+            original = require(journal.origin('index', row['path']))
+        if original != root:
+            raise ValueError('entry belongs to another workspace')
         folder = area(root)
         filename = target(folder, row['path']).name
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW

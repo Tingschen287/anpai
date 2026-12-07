@@ -61,6 +61,11 @@ class MemoryBatches:
                 intent_dev INTEGER, intent_ino INTEGER,
                 PRIMARY KEY(batch_id, seq)
             )""")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS memory_workspace_origins (
+                owner_type TEXT NOT NULL CHECK(owner_type IN ('preview','decision','batch','index')),
+                owner_id TEXT NOT NULL, path TEXT NOT NULL, dev INTEGER, ino INTEGER,
+                PRIMARY KEY(owner_type, owner_id)
+            )""")
             self.db.execute("""CREATE TABLE IF NOT EXISTS memory_index (
                 path TEXT PRIMARY KEY,
                 id TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -90,7 +95,36 @@ class MemoryBatches:
             'registered_at=excluded.registered_at',
             (path, entry_id(path), sha256, batch_id, item_id, preview_id, kind, _now()))
 
-    def stage(self, batch_id, *, decision_id, preview_id, principal, items):
+    def bind_origin(self, owner_type, owner_id, origin):
+        """Bind once; rebinding an approved operation to another directory conflicts."""
+        self._ensure()
+        with self.store._write():
+            self.db.execute('INSERT OR IGNORE INTO memory_workspace_origins VALUES(?,?,?,?,?)',
+                            (owner_type, owner_id, origin['path'], origin['dev'], origin['ino']))
+            if self.origin(owner_type, owner_id) != origin:
+                raise StoreError('CONFLICT', 'workspace origin changed')
+
+    def origin(self, owner_type, owner_id):
+        with self.store._lock:
+            exists = self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='memory_workspace_origins'").fetchone()
+            if not exists:
+                return None
+            row = self.db.execute('SELECT path,dev,ino FROM memory_workspace_origins '
+                                  'WHERE owner_type=? AND owner_id=?', (owner_type, owner_id)).fetchone()
+        return dict(row) if row is not None else None
+
+    def preview_in_origin(self, sha256, origin):
+        """The same content-addressed preview can be produced independently in two spaces."""
+        with self.store._lock:
+            return self.db.execute("""SELECT 1 FROM action_invocations i
+                JOIN memory_workspace_origins o ON o.owner_type='preview' AND o.owner_id=i.id
+                WHERE i.target_kind='core' AND i.action='memory_preview' AND i.effect='local'
+                    AND i.status='succeeded' AND json_extract(i.output_ref,'$.sha256')=?
+                    AND o.path=? AND o.dev IS ? AND o.ino IS ? LIMIT 1""",
+                (sha256, origin['path'], origin['dev'], origin['ino'])).fetchone() is not None
+
+    def stage(self, batch_id, *, decision_id, preview_id, principal, items, origin=None):
         """Record only the selection tied to an answered Decision and its fresh gate check.
 
         The caller must also resolve the content-addressed preview and validate each path
@@ -123,14 +157,22 @@ class MemoryBatches:
                     or any(item['sha256'] != item['item_id'] or
                            (item['existed'] and item.get('prior_sha256') != item['sha256']) for item in items)):
                 raise StoreError('CONFLICT', 'batch differs from the approved selection')
+            if origin is not None and (self.origin('decision', decision_id) != origin
+                                       or origin.get('dev') is None or origin.get('ino') is None):
+                raise StoreError('CONFLICT', 'batch workspace differs from the reviewed workspace')
             self.db.execute('INSERT INTO memory_batches VALUES(?,?,?,?,?,?,?,?,?)',
                             (batch_id, decision_id, preview_id, principal, 'approved', 0, None, now, now))
+            if origin is not None:
+                self.bind_origin('batch', batch_id, origin)
             for item in items:
                 prior = self.db.execute('SELECT * FROM memory_index WHERE path=?', (item['path'],)).fetchone()
                 if prior is not None and not item['existed']:
                     raise StoreError('CONFLICT', 'the target has an existing index entry')
                 if prior is not None and item['existed'] and prior['batch_id'] is not None:
                     raise StoreError('CONFLICT', 'the target belongs to another batch')
+                if (prior is not None and item['existed'] and origin is not None
+                        and self.origin('index', item['path']) != origin):
+                    raise StoreError('CONFLICT', 'the existing index belongs to another workspace')
                 self.db.execute(
                     'INSERT INTO memory_batch_items VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                     (batch_id, item['seq'], item['item_id'], item['path'], item['sha256'], item['kind'], item['source'],
@@ -262,10 +304,12 @@ class MemoryBatches:
             rows = self.db.execute(f'SELECT {_INDEX} FROM memory_index ORDER BY path').fetchall()
         return [dict(row) for row in rows]
 
-    def register(self, path, *, sha256, kind):
+    def register(self, path, *, sha256, kind, origin=None):
         """An entry the shared area already held: readable, owned by no batch."""
         self._ensure()
         with self.store._write():
+            if origin is not None:
+                self.bind_origin('index', path, origin)
             previous = self.db.execute('SELECT * FROM memory_index WHERE path=?', (path,)).fetchone()
             if previous is not None:
                 if previous['batch_id'] is not None or previous['sha256'] != sha256:

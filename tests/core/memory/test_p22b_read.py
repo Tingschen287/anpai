@@ -15,6 +15,7 @@ from core.gate.supervisor import SupervisorGate
 from core.lines_knowledge import weekly_review
 from core.store import StoreError
 from core.store.memory_batch import MemoryBatches, entry_id
+from core.memory.workspace import capture, root as workspace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_p22_read as fixture
@@ -74,7 +75,8 @@ class SessionMemoryTests(unittest.TestCase):
         ref = save_text(self.backend, text, principal)
         self.shared.joinpath('session-owned.md').write_text(text)
         relative = '03.knowledge/memory/session-owned.md'
-        MemoryBatches(self.store).register(relative, sha256=ref['sha256'], kind='existing')
+        MemoryBatches(self.store).register(relative, sha256=ref['sha256'], kind='existing',
+                                           origin=capture(workspace(self.backend)))
         item = {'id': entry_id(relative), 'content_ref': ref}
         self.assertEqual(self.call('GET', '/v1/memory', reader), (200, {'items': [item], 'next_after': None}))
         path = '/v1/content/' + ref['sha256']

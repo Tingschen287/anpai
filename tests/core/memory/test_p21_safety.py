@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from core.memory.batch import AFTER_WRITE, BatchError, Interrupted, area, undo, verify, write_all
+from core.memory.workspace import capture
 from core.store import Store, StoreError
 from core.store.memory_batch import MemoryBatches
 from core.testing import m5_memory
@@ -178,6 +179,20 @@ class BatchSafetyTests(unittest.TestCase):
         self.assertEqual((self.folder / 'one.md').read_bytes(), self.content)
         self.assertEqual((self.journal.get('batch')['state'], self.journal.items('batch')[0]['state']),
                          ('writing', 'pending'))
+
+
+    def test_stage_refuses_a_workspace_other_than_the_reviewed_one(self):
+        self.approve()
+        reviewed = capture(self.root)
+        other = self.root / 'other'
+        other.mkdir()
+        self.journal.bind_origin('decision', 'd1', reviewed)
+        with self.assertRaises(StoreError) as error:
+            self.journal.stage('batch', decision_id='d1', preview_id=self.preview,
+                               principal='owner', items=[self.item], origin=capture(other))
+        self.assertEqual(error.exception.code, 'CONFLICT')
+        self.assertEqual(self.journal.list(), [])
+        self.assertEqual(self.journal.index_entries(), [])
 
 
 if __name__ == '__main__':

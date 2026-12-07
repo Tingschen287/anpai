@@ -8,7 +8,7 @@ from core.backend.events import atomic
 from core.backend.sessions import load_text
 from core.memory.batch import TEMP_PREFIX, BatchError, area, inspect
 from core.memory.batch_actions import start_batches
-from core.memory.workspace import root as workspace
+from core.memory.workspace import batch_root, require
 from core.store import StoreError
 from core.store.candidate_approval import CandidateApprovals
 
@@ -113,7 +113,7 @@ def recover_interrupted(backend):
                 if batch is None:
                     continue
                 item = batch['items'][0]
-                folder = area(workspace(backend), path=item['path'])
+                folder = area(batch_root(backend, batch), path=item['path'])
                 if any(folder.glob(f"{TEMP_PREFIX}{batch['id']}-*")):
                     continue  # Never remove or adopt a leftover temporary during recovery.
                 current = inspect(folder, item['path'])
@@ -191,8 +191,15 @@ def record_answer(ctx, updated, kind, checked):
             or any(proposal.get(key) != value for key, value in binding.items())
             or CandidateApprovals(ctx.store).display_changed(updated['id'])):
         return review_proposals.reissue(ctx, candidate, proposal, previous=updated, text=text, invocation=checked)
+    from core.store.memory_batch import MemoryBatches
+    origin = MemoryBatches(ctx.store).origin('decision', updated['id'])
     try:
-        current = inspect(area(workspace(ctx), path=proposal['path']), proposal['path'])
+        target_root = require(origin)
+    except BatchError:
+        # An unknown or unavailable destination needs a fresh human review, not a guess.
+        return review_proposals.reissue(ctx, candidate, proposal, previous=updated, text=text, invocation=checked)
+    try:
+        current = inspect(area(target_root, path=proposal['path']), proposal['path'])
     except BatchError as error:
         raise StoreError(error.code, error.detail) from None
     if current['existed']:
@@ -202,5 +209,5 @@ def record_answer(ctx, updated, kind, checked):
             'source': candidate_id, 'existed': False, 'prior_sha256': None, 'prior_mode': None,
             'principal': updated['answered_by'], 'diff_sha256': proposal['diff_sha256']}
     CandidateApprovals(ctx.store).stage(uuid.uuid4().hex, candidate=candidate, proposal=proposal,
-                                       decision=updated, invocation=checked, item=item)
+                                       decision=updated, invocation=checked, item=item, origin=origin)
     ctx.memory_writer.wake()

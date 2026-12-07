@@ -9,7 +9,7 @@ from core.backend.registry import LOCAL
 from core.backend.sessions import save_text
 from core.memory import KINDS
 from core.memory.batch import AFTER_WRITE, Interrupted, area, verify
-from core.memory.workspace import root as workspace
+from core.memory.workspace import batch_root, capture, root as workspace
 from core.store import StoreError
 from core.store.memory_batch import MemoryBatches
 
@@ -81,7 +81,8 @@ def index_existing(control, root, paths):
             raise ValueError('index_existing accepts UTF-8 text') from None
         if ref['sha256'] != hashlib.sha256(content).hexdigest():
             raise ValueError('index_existing accepts text the content filter leaves unchanged')
-        MemoryBatches(backend.store).register(relative, sha256=ref['sha256'], kind='existing')
+        MemoryBatches(backend.store).register(relative, sha256=ref['sha256'], kind='existing',
+                                              origin=capture(workspace(backend)))
         registered.append(relative)
     return {'registered': registered}
 
@@ -121,7 +122,7 @@ def batches(control, *, id=None, decision_id=None):
     for row in found:
         items = row['items'] if 'items' in row else journal.items(row['id'])
         # Each batch is verified against its own knowledge directory: the memory area or a proposal's.
-        folder = area(workspace(control.backend), path=items[0]['path'])
+        folder = area(batch_root(control.backend, {**row, 'items': items}), path=items[0]['path'])
         result.append({**{key: row[key] for key in ('id', 'decision_id', 'preview_id', 'state', 'auto_replays', 'detail')},
                        'items': verify(folder, items)})
     return result
