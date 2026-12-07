@@ -1,6 +1,6 @@
 """The restricted Claude Code launch for supervisor sessions, proven against the CLI's own --help.
 
-A supervisor session uses read-only built-ins and a local MCP adapter for `anpai`. This holds while the
+A supervisor session uses no built-in tools and a local MCP adapter for `anpai`. This holds while the
 installed CLI accepts every switch below, so the service asks `claude --help` (no model call, no
 configuration change) and refuses the supervisor whenever a switch is missing or the answer is
 unreadable. The capability is never assumed; it is the result of that check.
@@ -19,17 +19,22 @@ from ._environment import child_environment
 from ._supervisor_tools import COMMANDS
 from .policy import check_managed_settings, managed_settings_locations, read_managed_files
 
-SUPERVISOR_TOOLS = ('Read', 'Glob', 'Grep')
+SUPERVISOR_TOOLS = ()
 SUPERVISOR_ALLOWED = tuple(f'mcp__anpai__{name}' for name in COMMANDS)
 TOOL_SERVER = Path(__file__).with_name('_supervisor_tools.py').resolve()
 MCP_CONFIG = json.dumps({'mcpServers': {'anpai': {
     'type': 'stdio', 'command': sys.executable, 'args': ['-I', '-B', str(TOOL_SERVER)], 'alwaysLoad': True,
     'env': {'ANPAI_BASE_URL': '${ANPAI_BASE_URL}', 'ANPAI_SESSION': '${ANPAI_SESSION}'},
 }}}, separators=(',', ':'))
-SETTINGS = '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"autoMemoryEnabled":false}'
+# `includeGitInstructions` and env.CLAUDE_CODE_DISABLE_FILE_MENTIONS are settings keys that --help
+# does not describe. They stop the CLI from adding git context and from expanding `@file` mentions on
+# its own, with no built-in tool involved. Both were verified with synthetic files against the real
+# CLI and a local fake model (2.1.337, 2.1.339). A CLI that stops honouring them loses this
+# hardening only; the empty tool set above is still proven by --help on every launch.
+SETTINGS = '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"autoMemoryEnabled":false,"includeGitInstructions":false,"env":{"CLAUDE_CODE_DISABLE_FILE_MENTIONS":"1"}}'
 # Each switch must head an option in the CLI's --help. Validate named choices there too.
 SUPERVISOR_SWITCHES = (
-    ('--tools', ','.join(SUPERVISOR_TOOLS), None),
+    ('--tools', ','.join(SUPERVISOR_TOOLS), r'""\s+for\s+none\b'),
     ('--allowedTools', ','.join(SUPERVISOR_ALLOWED), None),
     ('--permission-mode', 'manual', r'\bmanual\b'),
     ('--permission-prompts', 'none', r'\bnone\b'),
