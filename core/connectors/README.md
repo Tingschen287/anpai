@@ -79,19 +79,33 @@ Claude Code 2.1.322 的 `--help` 提供 `--tools`、`--allowedTools`、`--safe-m
 
 ## 主管档
 
-主管人工会话只启用 `Read`、`Glob`、`Grep`。Claude Code 的 Bash 会自动批准部分只读命令，所以主管不启用 Bash。
+主管人工会话不启用任何内置工具。查找和读取文件等执行工作必须派给小弟。
 本地 stdio MCP 仅提供 `anpai status/ask/task/dispatch/run`，其中 `run` 保留旧派工入口。MCP 适配器把固定操作送到
 `/v1/supervisor/tools` 或旧派工路由，服务继续逐项验证身份、参数和操作权限。会话凭据走子进程环境。
 
-启动参数为 `--tools Read,Glob,Grep`、`--allowedTools`（五个 `mcp__anpai__*` 工具逐项列出）、
+启动参数为 `--tools ""`（内置工具集为空）、`--allowedTools`（五个 `mcp__anpai__*` 工具逐项列出）、
 `--permission-mode manual`、`--permission-prompts none`、`--strict-mcp-config`、`--mcp-config`（只加载本地 anpai）、
-`--settings`（关闭 hook、Claude.ai 连接器和自动记忆）、`--disable-slash-commands`、`--restricted`、`--no-chrome`。
+`--settings`（关闭 hook、Claude.ai 连接器、自动记忆、Git 工作流上下文及 `@文件` 自动展开）、`--disable-slash-commands`、`--restricted`、`--no-chrome`。
 `--restricted` 忽略用户、项目和本地设置。普通执行者仍传 `--allowedTools "Bash(anpai:*)"`。
 
-`SwitchProbe` 读取本机 `claude --help`，只认独立选项行，并核对 `manual` 和 `none`。
-开关核验结果按可执行文件身份和环境缓存。每轮启动前重新核对，使用通过核验的绝对路径。
+`SwitchProbe` 读取本机 `claude --help`，只认独立选项行，并核对空工具集的语义、`manual` 和 `none`。
+由于 `@文件` 限制未写在 `--help` 中，额外核对 CLI 版本；目前只接受已用合成文件实测的 2.1.337，未知版本拒绝启动。开关及版本核验结果按可执行文件身份和环境缓存。每轮启动前重新核对，使用通过核验的绝对路径。
 缺少开关、CLI 不可用、带额外参数的启动覆盖、无法确认或可能覆盖白名单的本机及缓存托管策略均拒绝。
 托管策略检查覆盖启动前可读的本机设置与远端缓存。Kimi ACP、Codex 和 Grok 仍拒绝主管会话。
+
+主管能力清单：
+
+| 来源 | 限制 |
+| --- | --- |
+| 原生读、搜、写、执行及网络工具 | `--tools ""` 关闭全部内置工具，CLI 帮助未证明空工具集时拒绝启动。 |
+| 斜杠命令和技能 | `--disable-slash-commands` 关闭。 |
+| `@文件` 自动展开 | `--settings` 内设置 `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`；本机 CLI 的合成文件探针验证相对与绝对路径均未自动读出。 |
+| hooks 与插件 | 显式关闭 hooks；受限模式忽略用户及项目设置、不启动插件语言服务器。托管 hooks、额外托管 MCP 或未知托管设置会使启动被拒绝。 |
+| MCP 和连接器 | 严格只加载本地 anpai；显式关闭 Claude.ai 连接器及 Chrome，人工权限提示关闭。 |
+| 自动记忆和指令文件 | 关闭自动记忆；本机受限模式的合成探针没有加载用户或项目 `CLAUDE.md`。 |
+| Git 上下文 | `includeGitInstructions: false` 关闭 Git 工作流上下文；本机合成探针未再观察到自动 `git log`。CLI 自身仍会为配置安全检查自动运行 `git ls-files`，这不是模型可选工具。 |
+
+这是 CLI 工具限制，不是操作系统沙箱。已有会话的历史，以及服务主动提供的岗位说明，仍可能包含先前提供的文件内容。
 
 ## 标准事件与取消
 

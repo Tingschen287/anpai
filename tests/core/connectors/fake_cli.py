@@ -17,6 +17,9 @@ def emit(value, split=False):
 
 
 args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.337 (Claude Code)")
+    sys.exit(0)
 if args == ["--help"]:
     # The service proves the supervisor launch against this listing, as it does with a real CLI.
     sys.stdout.write(Path(__file__).with_name("fake_help.txt").read_text(encoding="utf-8"))

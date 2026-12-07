@@ -1,6 +1,6 @@
 """The restricted Claude Code launch for supervisor sessions, proven against the CLI's own --help.
 
-A supervisor session uses read-only built-ins and a local MCP adapter for `anpai`. This holds while the
+A supervisor session uses no built-in tools and a local MCP adapter for `anpai`. This holds while the
 installed CLI accepts every switch below, so the service asks `claude --help` (no model call, no
 configuration change) and refuses the supervisor whenever a switch is missing or the answer is
 unreadable. The capability is never assumed; it is the result of that check.
@@ -19,17 +19,20 @@ from ._environment import child_environment
 from ._supervisor_tools import COMMANDS
 from .policy import check_managed_settings, managed_settings_locations, read_managed_files
 
-SUPERVISOR_TOOLS = ('Read', 'Glob', 'Grep')
+# File-mention suppression is not described by --help; only an empirically tested CLI version
+# may claim supervisor capability. Add a version after the headless synthetic-file probe passes.
+FILE_MENTION_GUARD_VERSIONS = frozenset({'2.1.337'})
+SUPERVISOR_TOOLS = ()
 SUPERVISOR_ALLOWED = tuple(f'mcp__anpai__{name}' for name in COMMANDS)
 TOOL_SERVER = Path(__file__).with_name('_supervisor_tools.py').resolve()
 MCP_CONFIG = json.dumps({'mcpServers': {'anpai': {
     'type': 'stdio', 'command': sys.executable, 'args': ['-I', '-B', str(TOOL_SERVER)], 'alwaysLoad': True,
     'env': {'ANPAI_BASE_URL': '${ANPAI_BASE_URL}', 'ANPAI_SESSION': '${ANPAI_SESSION}'},
 }}}, separators=(',', ':'))
-SETTINGS = '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"autoMemoryEnabled":false}'
+SETTINGS = '{"disableAllHooks":true,"disableClaudeAiConnectors":true,"autoMemoryEnabled":false,"includeGitInstructions":false,"env":{"CLAUDE_CODE_DISABLE_FILE_MENTIONS":"1"}}'
 # Each switch must head an option in the CLI's --help. Validate named choices there too.
 SUPERVISOR_SWITCHES = (
-    ('--tools', ','.join(SUPERVISOR_TOOLS), None),
+    ('--tools', ','.join(SUPERVISOR_TOOLS), r'""\s+for\s+none\b'),
     ('--allowedTools', ','.join(SUPERVISOR_ALLOWED), None),
     ('--permission-mode', 'manual', r'\bmanual\b'),
     ('--permission-prompts', 'none', r'\bnone\b'),
@@ -152,6 +155,18 @@ class SwitchProbe:
         if missing:
             return False, ('Claude Code 当前版本的 --help 缺少主管限权所需开关：' + '、'.join(missing)
                            + '。不能证明工具白名单，拒绝启动主管；请升级 Claude Code 后重试。')
+        # --help does not describe the setting that suppresses @file expansion. Refuse versions
+        # whose behaviour has not been tested with synthetic files, including a failed probe.
+        try:
+            version = subprocess.run([argv[0], '--version'], env=env, timeout=self.timeout,
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL)
+            words = version.stdout.decode('utf-8', 'replace').split()
+            proven = version.returncode == 0 and words and words[0] in FILE_MENTION_GUARD_VERSIONS
+        except Exception:  # noqa: BLE001 - an unreadable version cannot prove this guard
+            proven = False
+        if not proven:
+            return False, 'Claude Code 当前版本的 @文件 自动读取限制尚未验证，拒绝启动主管。'
         return True, None
 
 
