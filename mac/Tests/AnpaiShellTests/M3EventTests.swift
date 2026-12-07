@@ -408,6 +408,8 @@ struct M3EventTests {
         second["raw_ref"] = ["path": "fixture/second", "sha256": String(repeating: "c", count: 64)]
         let model = EventModel(client: client)
         model.replace([try decode(AnpaiAPI.Event.self, event("e1")), try decode(AnpaiAPI.Event.self, second)])
+        // Also when a wait below fails: a reply left parked would keep its load task pending for good.
+        defer { Task { await transport.releaseFirstResponse() } }
         model.select("e1")
         try await transport.waitForFirstResponse()
         try #require(await transport.firstResponse != nil)
