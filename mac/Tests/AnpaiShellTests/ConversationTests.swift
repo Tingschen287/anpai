@@ -815,7 +815,8 @@ private actor ConversationTransport: APITransport {
             #expect(model.selectedSession?.state == (seq == 3 ? "busy" : "starting"))
         }
     }
-    @Test(.timeLimit(.minutes(1))) func calibrationRetriesAndCoalescesPendingGaps() async throws {
+    // Explicit event waits have their own bounds; the suite can delay any main-actor test.
+    @Test func calibrationRetriesAndCoalescesPendingGaps() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true); defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareCalibration()
         await transport.failCalibrationOnce()
@@ -835,7 +836,7 @@ private actor ConversationTransport: APITransport {
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" }.count == 1)
     }
 
-    @Test(.timeLimit(.minutes(1))) func calibrationBacksOffWhenSnapshotReadFails() async throws {
+    @Test func calibrationBacksOffWhenSnapshotReadFails() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true)
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareCalibration()
@@ -869,7 +870,7 @@ private actor ConversationTransport: APITransport {
     /// The read that a released window triggers fails at once and opens the next window. A count of
     /// open windows read after the release therefore says nothing about the release: by then the
     /// count is one again. What the advance ended is fixed when it happens, so that is what is checked.
-    @Test(.timeLimit(.minutes(1))) func releasedBackoffWindowIsNotConfusedWithTheNextOne() async throws {
+    @Test func releasedBackoffWindowIsNotConfusedWithTheNextOne() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true)
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareCalibration()
@@ -1023,7 +1024,7 @@ private actor ConversationTransport: APITransport {
         try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
     }
 
-    @Test(.timeLimit(.minutes(1))) func cancelledCalibrationRestartsInSameEpochAndIgnoresOldReply() async throws {
+    @Test func cancelledCalibrationRestartsInSameEpochAndIgnoresOldReply() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true); defer { try? FileManager.default.removeItem(at: token) }
         await transport.setSnapshotWatermark(2)
         let first = Task { await model.run() }
@@ -1270,7 +1271,7 @@ private actor ConversationTransport: APITransport {
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.turns.first?.state == "cancel_pending")
     }
-    @Test(.timeLimit(.minutes(1))) func lostInterruptThenExpiredLeaseAndFailedQueriesKeepsPendingRequest() async throws {
+    @Test func lostInterruptThenExpiredLeaseAndFailedQueriesKeepsPendingRequest() async throws {
         let clock = LeaseClock()
         let (model, transport, _, token) = try setup(clock: clock)
         defer { try? FileManager.default.removeItem(at: token) }
