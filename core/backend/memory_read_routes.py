@@ -1,6 +1,6 @@
 """A2 shared-memory list; the ledger index is the only source of visible entries."""
 from core.api import APIError
-from core.memory.read import read, visible
+from core.memory.read import pending_in_workspace, pending_view, read, visible
 
 from .events import atomic
 from .registry import SCHEMAS
@@ -26,9 +26,12 @@ def get_memory(backend, params, query, body, headers):
             session = backend.store.get_session(who['session_id'])
             if session['origin'] == 'event' or query.get('bot') not in (None, who['bot_id']):
                 raise APIError(403, 'FORBIDDEN')
-        rows = visible(backend)
+        rows = [(row, False) for row in visible(backend)]
+        if who['role'] == 'window':
+            rows.extend((row, True) for row in pending_in_workspace(backend))
+            rows.sort(key=lambda pair: pair[0]['path'])
         selected = rows[after:after + limit]
-        items = [read(backend, row)[0] for row in selected]
+        items = [pending_view(row) if pending else read(backend, row)[0] for row, pending in selected]
         next_after = after + len(selected) if after + len(selected) < len(rows) else None
         return 200, {'items': items, 'next_after': next_after}
 

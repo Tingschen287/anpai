@@ -815,7 +815,8 @@ private actor ConversationTransport: APITransport {
             #expect(model.selectedSession?.state == (seq == 3 ? "busy" : "starting"))
         }
     }
-    @Test(.timeLimit(.minutes(1))) func calibrationRetriesAndCoalescesPendingGaps() async throws {
+    // Explicit event waits have their own bounds; the suite can delay any main-actor test.
+    @Test func calibrationRetriesAndCoalescesPendingGaps() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true); defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareCalibration()
         await transport.failCalibrationOnce()
@@ -835,7 +836,7 @@ private actor ConversationTransport: APITransport {
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" }.count == 1)
     }
 
-    @Test(.timeLimit(.minutes(1))) func calibrationBacksOffWhenSnapshotReadFails() async throws {
+    @Test func calibrationBacksOffWhenSnapshotReadFails() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true)
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareCalibration()
@@ -869,7 +870,7 @@ private actor ConversationTransport: APITransport {
     /// The read that a released window triggers fails at once and opens the next window. A count of
     /// open windows read after the release therefore says nothing about the release: by then the
     /// count is one again. What the advance ended is fixed when it happens, so that is what is checked.
-    @Test(.timeLimit(.minutes(1))) func releasedBackoffWindowIsNotConfusedWithTheNextOne() async throws {
+    @Test func releasedBackoffWindowIsNotConfusedWithTheNextOne() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true)
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareCalibration()
@@ -1023,7 +1024,7 @@ private actor ConversationTransport: APITransport {
         try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
     }
 
-    @Test(.timeLimit(.minutes(1))) func cancelledCalibrationRestartsInSameEpochAndIgnoresOldReply() async throws {
+    @Test func cancelledCalibrationRestartsInSameEpochAndIgnoresOldReply() async throws {
         let (model, transport, _, token) = try setup(gatedBackoff: true); defer { try? FileManager.default.removeItem(at: token) }
         await transport.setSnapshotWatermark(2)
         let first = Task { await model.run() }
@@ -1270,17 +1271,17 @@ private actor ConversationTransport: APITransport {
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.turns.first?.state == "cancel_pending")
     }
-    @Test(.timeLimit(.minutes(1))) func lostInterruptThenExpiredLeaseAndFailedQueriesKeepsPendingRequest() async throws {
+    @Test func lostInterruptThenExpiredLeaseAndFailedQueriesKeepsPendingRequest() async throws {
         let clock = LeaseClock()
         let (model, transport, _, token) = try setup(clock: clock)
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.configureLease(at: clock.date)
         model.turns = [.init(id: "t1", sessionID: "s1")]
         await transport.loseInterrupt()
-        await model.interrupt()
+        try await BoundedWait.until("the first interrupt to finish") { await model.interrupt() }
         clock.advance(31); await transport.advanceLease(to: clock.date)
         await transport.failInterruptQueries()
-        await model.retryInterrupt()
+        try await BoundedWait.until("the first interrupt retry to finish") { await model.retryInterrupt() }
         #expect(model.currentTurns.first?.state == "cancel_pending")
         #expect(model.retryInterruptAvailable && !model.canSend)
         #expect(model.message?.contains("未知") == true)
@@ -1289,7 +1290,7 @@ private actor ConversationTransport: APITransport {
         let after = await transport.turnQueryCount()
         #expect(after > before) // Status queries continue even while the lease is unavailable.
         await transport.restoreInterruptQueries()
-        await model.retryInterrupt()
+        try await BoundedWait.until("the second interrupt retry to finish") { await model.retryInterrupt() }
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         try #require(writes.count == 2)
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))

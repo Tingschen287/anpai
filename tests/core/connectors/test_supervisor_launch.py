@@ -75,6 +75,12 @@ class HelpListingTests(unittest.TestCase):
     def test_permission_prompts_must_document_none(self):
         self.assertEqual(unproven_switches(HELP.replace('"none"', '"nobody"')), ['--permission-prompts'])
 
+    def test_empty_builtin_set_must_be_documented(self):
+        changed = HELP.replace('"" for\n                                        none',
+                               '"" for\n                                        default')
+        self.assertNotEqual(changed, HELP)
+        self.assertEqual(unproven_switches(changed), ['--tools'])
+
     def test_unreadable_listings_prove_nothing(self):
         every = [switch for switch, _value, _evidence in SUPERVISOR_SWITCHES]
         for text in ('', 'Usage: claude [options]', HELP.replace('\n  --', '\n    --'), HELP.upper()):
@@ -232,7 +238,7 @@ class SupervisorLaunchTests(unittest.TestCase):
         first_args, second_args = [call['args'] for call in self.calls()]
         for args in (first_args, second_args):
             self.assertTrue(carries(args, supervisor_arguments()), args)
-            self.assertEqual(args[args.index('--tools') + 1], 'Read,Glob,Grep')
+            self.assertEqual(args[args.index('--tools') + 1], '')
             self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
                 'mcp__anpai__status', 'mcp__anpai__ask', 'mcp__anpai__task',
                 'mcp__anpai__dispatch', 'mcp__anpai__run',
@@ -244,6 +250,51 @@ class SupervisorLaunchTests(unittest.TestCase):
             self.assertEqual(servers['anpai']['env']['ANPAI_SESSION'], '${ANPAI_SESSION}')
         self.assertEqual((first_args[-2:], second_args[-2:]),
                          (['--session-id', session['cli_session_id']], ['--resume', session['cli_session_id']]))
+
+    def assert_no_native_file_tools(self, args):
+        self.assertEqual(args[args.index('--tools') + 1], '')
+        self.assertEqual(args[args.index('--allowedTools') + 1].split(','), [
+            'mcp__anpai__status', 'mcp__anpai__ask', 'mcp__anpai__task',
+            'mcp__anpai__dispatch', 'mcp__anpai__run',
+        ])
+        self.assertFalse({'Read', 'Glob', 'Grep'} & set(args))
+        settings = json.loads(args[args.index('--settings') + 1])
+        self.assertEqual(settings['env']['CLAUDE_CODE_DISABLE_FILE_MENTIONS'], '1')
+
+    def test_supervisor_settings_disable_implicit_git_context(self):
+        settings = json.loads(supervisor_arguments()[supervisor_arguments().index('--settings') + 1])
+        self.assertIs(settings['includeGitInstructions'], False)
+        self.assertIs(settings['disableAllHooks'], True)
+        self.assertIs(settings['disableClaudeAiConnectors'], True)
+        self.assertIs(settings['autoMemoryEnabled'], False)
+        self.assertEqual(settings['env']['CLAUDE_CODE_DISABLE_FILE_MENTIONS'], '1')
+
+    def test_first_turn_has_no_native_file_tools(self):
+        session, fence = self.session()
+        self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
+        args = self.calls()[0]['args']
+        self.assertEqual(args[-2:], ['--session-id', session['cli_session_id']])
+        self.assert_no_native_file_tools(args)
+
+    def test_resumed_turn_has_no_native_file_tools(self):
+        session, fence = self.session()
+        self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
+        self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
+        args = self.calls()[1]['args']
+        self.assertEqual(args[-2:], ['--resume', session['cli_session_id']])
+        self.assert_no_native_file_tools(args)
+
+    def test_actual_headless_launch_omits_native_file_tools(self):
+        session, fence = self.session()
+        self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
+        self.assertEqual(self.settle(session, self.send(session, fence)), 'succeeded')
+        calls = self.calls()
+        self.assertEqual(len(calls), 2)
+        for call in calls:
+            self.assert_no_native_file_tools(call['args'])
+            command = ' '.join(call['args'])
+            for name in ('Read', 'Glob', 'Grep'):
+                self.assertNotRegex(command, rf'(?<![A-Za-z]){name}(?![A-Za-z])')
 
     def test_worker_keeps_the_plain_anpai_allowance(self):
         session, fence = self.session(WORKER)

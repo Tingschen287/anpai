@@ -14,6 +14,8 @@ from core.backend.redact import action_history
 from core.backend.registry import caller
 from core.backend.sessions import content_ref, load_text, save_text
 from core.memory import check_root, preview
+from core.memory.workspace import capture, root as workspace
+from core.store.memory_batch import MemoryBatches
 from core.memory.batch_actions import (
     memory_propose as memory_propose,
     memory_rollback as memory_rollback,
@@ -72,6 +74,7 @@ def memory_preview(backend, params, query, body, headers):
                 saved = store.create_action_invocation(uuid.uuid4().hex, principal, request['target'],
                     request['action'], request['arguments'], effect='local', outcome='allow',
                     status='queued', shadow=False)
+                MemoryBatches(store).bind_origin('preview', saved['id'], capture(workspace(backend), missing_ok=True))
             else:
                 saved = gate.record_action(store, principal, request, decision_id=decision_id)
         except ValueError:

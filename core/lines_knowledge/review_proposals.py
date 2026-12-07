@@ -9,6 +9,9 @@ from core.backend.decisions import create_decision, expire_decision
 from core.backend.events import atomic, rows
 from core.backend.redact import redact
 from core.backend.sessions import load_text, save_text
+from core.memory.batch import BatchError
+from core.memory.workspace import capture, require, root as workspace
+from core.store.memory_batch import MemoryBatches
 from core.store import StoreError
 from core.store.candidate_approval import CandidateApprovals
 
@@ -99,6 +102,7 @@ def bundle(backend, candidate, text):
         action={'target': {'kind': 'core'}, 'action': ACTION, 'arguments': {'candidate_id': candidate_id}},
         action_approve_option=APPROVE)
     store = backend.store
+    MemoryBatches(store).bind_origin('decision', decision['id'], capture(workspace(backend), missing_ok=True))
     snapshot = {'source': source, 'origin_trust': trust, **view_binding(decision, backend.redaction_values())}
     store.execute_idempotent(*_SNAPSHOT, candidate_id, {}, lambda: (201, snapshot))
     proposal = store.m5.bundle_candidate(candidate_id, decision['id'], path, diff)
@@ -133,6 +137,14 @@ def reissue(backend, candidate, proposal, *, previous, text=None, invocation=Non
     decision = create_decision(backend, context_, [APPROVE, REJECT], REJECT,
         action={'target': {'kind': 'core'}, 'action': ACTION, 'arguments': {'candidate_id': candidate_id}},
         action_approve_option=APPROVE)
+    origins = MemoryBatches(store)
+    origin = origins.origin('decision', previous['id'])
+    try:
+        require(origin)
+    except BatchError:
+        # A fresh Decision may bind the current space when the old one is unavailable.
+        origin = capture(workspace(backend), missing_ok=True)
+    origins.bind_origin('decision', decision['id'], origin)
     snapshot = {'source': source, 'origin_trust': trust, **view_binding(decision, secrets)}
     # Keyed by the new Decision: the plain key already holds the first proposal.
     store.execute_idempotent(*_SNAPSHOT, f'{candidate_id}:{decision["id"]}', {}, lambda: (201, snapshot))
