@@ -76,7 +76,7 @@ class CandidateApprovals:
             self.db.execute('UPDATE m5_candidate_proposals SET decision_id=?,diff=?,diff_sha256=? WHERE candidate_id=?',
                             (decision['id'], diff, hashlib.sha256(diff.encode()).hexdigest(), candidate_id))
 
-    def stage(self, batch_id, *, candidate, proposal, decision, invocation, item):
+    def stage(self, batch_id, *, candidate, proposal, decision, invocation, item, origin=None):
         """Stage exactly the source, path and diff authorized by this answered Decision."""
         self._ensure()
         with self.store._write():
@@ -103,9 +103,14 @@ class CandidateApprovals:
                     or item['path'] != proposal['path']
                     or len(path.parts) != 3 or path.parts[:2] not in _AREAS):
                 raise StoreError('HUMAN_PROOF_REQUIRED', 'candidate, diff, Decision and gate must agree')
+            if origin is not None and (MemoryBatches(self.store).origin('decision', decision['id']) != origin
+                                       or origin.get('dev') is None or origin.get('ino') is None):
+                raise StoreError('CONFLICT', 'candidate workspace differs from the reviewed workspace')
             now = _now()
             self.db.execute('INSERT INTO memory_batches VALUES(?,?,?,?,?,?,?,?,?)',
                             (batch_id, decision['id'], candidate_id, item['principal'], 'approved', 0, None, now, now))
+            if origin is not None:
+                MemoryBatches(self.store).bind_origin('batch', batch_id, origin)
             prior = self.db.execute('SELECT * FROM memory_index WHERE path=?', (item['path'],)).fetchone()
             if prior is not None:
                 raise StoreError('CONFLICT', 'the candidate target already has an index entry')

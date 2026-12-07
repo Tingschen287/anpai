@@ -17,6 +17,7 @@ from core.backend.registry import LOCAL
 from core.backend.sessions import save_text
 from core.identity import ProofAuthority
 from core.store.memory_batch import MemoryBatches, entry_id
+from core.memory.workspace import capture, root as workspace
 from core.testing.m5_control import M5Control
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -48,7 +49,8 @@ class MemoryReadTests(unittest.TestCase):
         path.write_text(text, encoding='utf-8')
         ref = save_text(self.backend, text, LOCAL)
         relative = '03.knowledge/memory/' + name
-        MemoryBatches(self.store).register(relative, sha256=ref['sha256'], kind='existing')
+        MemoryBatches(self.store).register(relative, sha256=ref['sha256'], kind='existing',
+                                           origin=capture(workspace(self.backend)))
         return {'id': entry_id(relative), 'content_ref': ref}
 
     def get(self, path='/v1/memory', session=None):

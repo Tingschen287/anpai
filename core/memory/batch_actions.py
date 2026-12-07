@@ -11,7 +11,7 @@ from core.backend.events import atomic
 from core.backend.registry import caller
 from core.backend.sessions import load_text, save_text
 from core.memory.batch import BatchError, Interrupted, area, inspect, undo, verify, write_all
-from core.memory.workspace import root as workspace
+from core.memory.workspace import batch_root, capture, require, root as workspace
 from core.plugin_host.schema import valid
 from core.store import StoreError
 from core.store.memory_batch import ROLLBACKABLE, MemoryBatches
@@ -60,13 +60,15 @@ def memory_propose(backend, params, query, body, headers):
             verdict = gate.evaluate(request)
             if verdict['outcome'] == 'allow':
                 raise APIError(403, 'FORBIDDEN')  # a shared write binds to a Decision
-            _targets(backend, _selection(backend, request['arguments']))
+            origin = capture(workspace(backend))
+            _targets(backend, _selection(backend, request['arguments'], origin=origin), require(origin))
             decision_id = None
             if verdict['outcome'] == 'decision':
                 from core.backend.decisions import create_decision
                 decision_id = create_decision(backend, '确认动作 memory_propose', ['批准', '拒绝'], '拒绝',
                                               action=request, action_approve_option='批准',
                                               caller={'principal': principal})['id']
+                MemoryBatches(store).bind_origin('decision', decision_id, origin)
             saved = gate.record_action(store, principal, request, decision_id=decision_id)
         except ValueError:
             raise APIError(400, 'INVALID_REQUEST') from None
@@ -119,6 +121,8 @@ def memory_rollback(backend, params, query, body, headers):
             _rollback(backend, recorded['id'], recorded['arguments']['batch_id'], principal)
         else:
             _await(store, recorded['id'])
+            if store.get_action_invocation(recorded['id'])['status'] == 'failed':
+                raise APIError(409, 'CONFLICT', '批次回滚未完成。')
     return status, _view(backend, store.get_action_invocation(recorded['id']))
 
 
@@ -131,15 +135,17 @@ def record_answer(ctx, updated, kind, checked):
         raise StoreError('FORBIDDEN')
     arguments = updated['action']['arguments']
     try:
-        items = _targets(ctx, _selection(ctx, arguments))
+        origin = MemoryBatches(ctx.store).origin('decision', updated['id'])
+        target_root = require(origin)
+        items = _targets(ctx, _selection(ctx, arguments, origin=origin), target_root)
     except BatchError as error:
         raise StoreError(error.code, error.detail) from None
     MemoryBatches(ctx.store).stage(uuid.uuid4().hex, decision_id=updated['id'], preview_id=arguments['preview_id'],
-                                   principal=updated['answered_by'], items=items)
+                                   principal=updated['answered_by'], items=items, origin=origin)
     ctx.memory_writer.wake()
 
 
-def _selection(backend, arguments):
+def _selection(backend, arguments, *, origin=None):
     """The preview's shareable items for the requested ids, in request order; any other id is refused."""
     from core.backend.memory_actions import load_preview
 
@@ -152,17 +158,20 @@ def _selection(backend, arguments):
         raise APIError(404, 'NOT_FOUND')
     output = json.dumps({**document, 'id': preview_id}, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
     output_sha256 = hashlib.sha256(output.encode('utf-8')).hexdigest()
-    if not MemoryBatches(backend.store).has_preview_output(output_sha256):
+    journal = MemoryBatches(backend.store)
+    if not journal.has_preview_output(output_sha256):
         raise APIError(404, 'NOT_FOUND')
+    if origin is not None and not journal.preview_in_origin(output_sha256, origin):
+        raise APIError(409, 'CONFLICT', '请在当前工作空间重新预览。')
     shareable = {item['id']: item for item in document['items']}
     if any(item_id not in shareable for item_id in arguments['items']):
         raise APIError(400, 'INVALID_REQUEST')
     return [shareable[item_id] for item_id in arguments['items']]
 
 
-def _targets(backend, selected):
+def _targets(backend, selected, target_root=None):
     """The write list with each target's state now; a same-name entry holding other bytes conflicts."""
-    folder = area(workspace(backend))
+    folder = area(target_root if target_root is not None else workspace(backend))
     rows = []
     for seq, item in enumerate(selected, 1):
         current = inspect(folder, item['path'])
@@ -183,11 +192,19 @@ def _rollback(backend, invocation_id, batch_id, principal):
             batch = journal.get(batch_id)
             if batch['state'] not in ROLLBACKABLE:
                 raise StoreError('CONFLICT', 'batch state changed before rollback')
+            target_root = batch_root(backend, batch)
             from core.store.candidate_approval import CandidateApprovals
             CandidateApprovals(store).prepare_rollback(batch_id)
-            folder = area(workspace(backend), path=batch['items'][0]['path'])
+            folder = area(target_root, path=batch['items'][0]['path'])
+
+            def index_owner(row):
+                if row['batch_id'] is None:
+                    return require(journal.origin('index', row['path']))
+                return batch_root(backend, journal.get(row['batch_id']))
+
             result = {'batch_id': batch_id, 'was': batch['state'], 'before': verify(folder, batch['items']),
-                      **undo(folder, batch_id, batch['items'], journal), 'state': 'rolled_back'}
+                      **undo(folder, batch_id, batch['items'], journal, index_owner=index_owner),
+                      'state': 'rolled_back'}
             journal.rollback(batch_id, result['items'])
     except (BatchError, StoreError, OSError, ValueError):
         with atomic(store):
@@ -258,8 +275,9 @@ class _Writer:
                 decision_id = self.journal.get(batch_id)['decision_id']
                 candidate_batch = any(row['batch_id'] == batch_id for row in
                                       CandidateApprovals(backend.store).list(decision_id=decision_id))
-                items = self.journal.items(batch_id)
-                folder = area(workspace(backend), create=True, path=items[0]['path'])
+                batch = self.journal.get(batch_id)
+                items = batch['items']
+                folder = area(batch_root(backend, batch), create=True, path=items[0]['path'])
                 write_all(folder, batch_id, items, self.journal, self._content, self._checkpoint)
                 files_written = True
                 # No observer can see a done candidate batch before its candidate and

@@ -71,6 +71,18 @@ class SchemaTests(unittest.TestCase):
             for status in ('400','401','403','404','409','410','422','429','501'):
                 self.assertEqual(op['responses'][status]['content']['application/json']['schema']['$ref'], '#/components/schemas/Error')
 
+    def test_memory_origin_annotations_are_optional_and_paired(self):
+        base = next(f for f in FIXTURES if f['method'] == 'get' and f['path'] == '/v1/memory')['response']['items'][0]
+        schema = {'$ref': '#/components/schemas/Memory'}
+        pending = base | {'origin_status': 'pending_review', 'origin_reason': 'synthetic reason'}
+        validate(schema, base)
+        validate(schema, pending)
+        for bad in (base | {'origin_status': 'pending_review'}, base | {'origin_reason': 'synthetic reason'},
+                    pending | {'origin_reason': ''}, pending | {'origin_status': 'verified'},
+                    pending | {'origin_reason': None}, pending | {'origin_status': None}):
+            with self.subTest(value=bad), self.assertRaises(ValidationError):
+                validate(schema, bad)
+
     def test_session_message_turn_id_is_optional(self):
         legacy = next(f for f in FIXTURES if f['method'] == 'get' and f['path'] == '/v1/sessions/{id}/messages')['response']['items'][0]
         for value in (legacy, legacy | {'turn_id': 'turn-1'}):

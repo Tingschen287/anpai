@@ -1,31 +1,101 @@
 """Read only verified, indexed shared-memory files from the configured workspace."""
 from contextlib import ExitStack
 import hashlib
+import logging
 import os
 import stat
 
 from core.api import APIError
 from core.store.memory_batch import MemoryBatches
 
-from .batch import BatchError, area, target
+from .batch import BatchError, area, inspect, target
+from .workspace import batch_root, require, root as workspace
 
 MAX_ENTRY = 4 * 1024 * 1024
 
 
-def visible(backend):
-    """An incomplete or indeterminate batch is never exposed as a complete batch."""
+def partition(backend):
+    """Separate confirmed current-space entries from legacy entries awaiting verification."""
     journal = MemoryBatches(backend.store)
     entries, states = journal.index_entries(), {}
-    result = []
+    result, unverified = [], []
     for row in entries:
         batch = row['batch_id']
         if batch is not None:
             if batch not in states:
-                states[batch] = journal.get(batch)['state']
-            if states[batch] != 'done':
+                record = journal.get(batch)
+                if record['state'] != 'done':
+                    # An interrupted legacy batch remains unreadable, but its
+                    # indexed files must not disappear from the owner's review.
+                    states[batch] = (None if record['state'] in ('unknown', 'failed')
+                                     and journal.origin('batch', batch) is None else False)
+                else:
+                    selected = workspace(backend)
+                    origin = journal.origin('batch', batch)
+                    if origin is not None and origin['path'] != str(selected):
+                        states[batch] = False
+                    else:
+                        try:
+                            states[batch] = batch_root(backend, record) == selected
+                        except (BatchError, OSError, ValueError):
+                            if origin is not None:
+                                raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。') from None
+                            states[batch] = None
+            if states[batch] is None:
+                unverified.append(row)
                 continue
+            if not states[batch]:
+                continue
+        else:
+            origin = journal.origin('index', row['path'])
+            if origin is None:
+                unverified.append(row)
+                continue
+            if origin['path'] != str(workspace(backend)):
+                continue
+            try:
+                require(origin)
+            except (BatchError, OSError, ValueError):
+                raise APIError(409, 'CONFLICT', '共享记忆的工作空间无法确认。') from None
         result.append(row)
+    return result, unverified
+
+
+def visible(backend):
+    """Expose only confirmed entries; flag the separately retained unverified count."""
+    result, unverified = partition(backend)
+    if unverified:
+        logging.getLogger(__name__).warning('shared memory has %d legacy entries awaiting workspace verification',
+                                            len(unverified))
     return result
+
+
+def pending_in_workspace(backend):
+    """Find unverified index entries whose bytes are present in the selected workspace.
+
+    This is a window-only diagnostic. It never authorizes reading the indexed body.
+    """
+    _, pending = partition(backend)
+    try:
+        folder = area(workspace(backend))
+    except (BatchError, OSError, ValueError):
+        return []
+    result = []
+    for row in pending:
+        try:
+            current = inspect(folder, row['path'])
+        except (BatchError, OSError, ValueError):
+            continue
+        if current['existed'] and current['sha256'] == row['sha256']:
+            result.append(row)
+    return result
+
+
+def pending_view(row):
+    """Explain an unverified entry without making it a readable shared entry."""
+    sha = row['sha256']
+    return {'id': row['id'], 'content_ref': {'path': f'content/{sha[:2]}/{sha}.txt', 'sha256': sha},
+            'origin_status': 'pending_review', 'origin_reason': '归属待核对：旧索引缺少可验证的工作空间归属记录，文件与索引已保留，暂不能在产品中确认归属。'}
 
 
 def _report(backend, session_id, stage, memory_id):
@@ -36,11 +106,17 @@ def _report(backend, session_id, stage, memory_id):
 
 def read(backend, row, *, session_id=None):
     """Pin each directory and verify the indexed file and content ref without following symlinks."""
-    from core.memory.workspace import root as workspace
     from core.backend.events import rows
 
     try:
         root = workspace(backend)
+        journal = MemoryBatches(backend.store)
+        if row['batch_id'] is not None:
+            original = batch_root(backend, journal.get(row['batch_id']))
+        else:
+            original = require(journal.origin('index', row['path']))
+        if original != root:
+            raise ValueError('entry belongs to another workspace')
         folder = area(root)
         filename = target(folder, row['path']).name
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
