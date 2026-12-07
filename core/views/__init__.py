@@ -71,7 +71,7 @@ SELECT sm.session_id AS session, COALESCE(NULLIF(owner.name,''),t.owner_bot,'未
        COALESCE((SELECT s.state FROM session_turns s
                    JOIN runs r ON r.id=s.id JOIN tasks stopped_task ON stopped_task.id=r.task_id
                   WHERE s.session_id=sm.session_id
-                    AND json_extract(stopped_task.graph_ref,'$.project') IS json_extract(t.graph_ref,'$.project')
+                    AND json_extract(stopped_task.graph_ref,'$.project') = json_extract(t.graph_ref,'$.project')
                     AND s.state IN ('cancel_pending','interrupted','unknown')
                   ORDER BY s.rowid DESC LIMIT 1), '暂无停点') AS stop
   FROM messages m JOIN session_messages sm ON sm.mid=m.mid
@@ -86,9 +86,12 @@ SELECT sm.session_id AS session, COALESCE(NULLIF(owner.name,''),t.owner_bot,'未
 """
 
 
+_LINE_BREAKS = dict.fromkeys(map(ord, '\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029'), ' ')
+
+
 def _legacy_cell(value):
-    # Match the existing index reader, which unescapes pipes but not backslashes.
-    return str(value).replace('|', r'\|').replace('\r', ' ').replace('\n', ' ')
+    # The old reader splits all of these line boundaries and only unescapes pipes.
+    return str(value).translate(_LINE_BREAKS).replace('|', r'\|')
 
 
 def render_legacy(store, *, project=None, bot=None):

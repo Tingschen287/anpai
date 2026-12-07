@@ -144,6 +144,22 @@ class HandoffIndexExportTests(unittest.TestCase):
         self.assertNotIn(self.refs['handoff-other']['sha256'], text)
         self.assertTrue(all(row[3] for row in rows))
 
+    def test_all_splitlines_separators_keep_one_readable_four_column_row(self):
+        separators = ('\n', '\r', '\r\n', '\v', '\f', '\x1c', '\x1d', '\x1e',
+                      '\x85', '\u2028', '\u2029')
+        for separator in separators:
+            with self.subTest(separator=repr(separator)):
+                bot = self.store.get_bot('manager-id')
+                self.store.update_bot('manager-id', bot['definition'], bot['version'],
+                                      name='before' + separator + 'after')
+                headers, records = old_index_rows(self.export('project-a'))
+                self.assertEqual(headers, list(HEADERS))
+                self.assertEqual(len(records), 4)
+                expected_name = 'before' + ('  ' if separator == '\r\n' else ' ') + 'after'
+                matching = [row for row in records if row[2] == self.refs['handoff-clean']['path']]
+                self.assertEqual(matching, [('session-clean', expected_name,
+                                             self.refs['handoff-clean']['path'], '暂无停点')])
+
     def test_each_relative_reference_resolves_to_the_original_content(self):
         _, rows = old_index_rows(self.export('project-a'))
         expected = ['handoff-one', 'handoff-two', 'handoff-clean', 'handoff-cross-a']
@@ -190,6 +206,22 @@ class HandoffIndexExportTests(unittest.TestCase):
         _, rows = old_index_rows(render_legacy(self.store))
         self.assertIn(('session-clean', '未记录归属', ref['path'], '暂无停点'), rows)
         self.assertNotIn(ref['sha256'], self.export('project-a'))
+
+    def test_unscoped_handoff_never_inherits_an_unassigned_task_stop(self):
+        self.store.create_task('task-unassigned', {'title': 'unassigned',
+            'owner_bot': 'manager-id', 'change': False}, 'local')
+        with self.store._write():
+            self.store._conn.execute("UPDATE tasks SET state='running',revision=2 WHERE id='task-unassigned'")
+        self.stop('stop-unassigned', 'session-clean', 'task-unassigned')
+        self.handoff('unassigned-run', 'session-clean', 'task-unassigned', 'manager-id')
+        ref = save_text(self.backend, 'Synthetic unassigned without task', 'local')
+        self.store.append_message('session-clean', {'mid': 'unassigned-no-task', 'thread': 'no-task',
+            'from': 'worker', 'to': 'manager-id', 'kind': 'handoff', 'trust': 'owner',
+            'hop': 0, 'body_ref': ref})
+        _, records = old_index_rows(render_legacy(self.store))
+        self.assertIn(('session-clean', 'manager-a', self.refs['unassigned-run']['path'], '暂无停点'), records)
+        self.assertIn(('session-clean', '未记录归属', ref['path'], '暂无停点'), records)
+        self.assertIn(('session-alpha', 'manager|a', self.refs['handoff-one']['path'], 'interrupted'), records)
 
     def test_old_reader_also_reads_an_independent_old_sample(self):
         sample = ('# 旧索引\n| 会话 | 归哪个主会话 | 交接 | 停点 |\n'
