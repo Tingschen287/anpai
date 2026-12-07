@@ -1278,10 +1278,10 @@ private actor ConversationTransport: APITransport {
         await transport.configureLease(at: clock.date)
         model.turns = [.init(id: "t1", sessionID: "s1")]
         await transport.loseInterrupt()
-        await model.interrupt()
+        try await BoundedWait.until("the first interrupt to finish") { await model.interrupt() }
         clock.advance(31); await transport.advanceLease(to: clock.date)
         await transport.failInterruptQueries()
-        await model.retryInterrupt()
+        try await BoundedWait.until("the first interrupt retry to finish") { await model.retryInterrupt() }
         #expect(model.currentTurns.first?.state == "cancel_pending")
         #expect(model.retryInterruptAvailable && !model.canSend)
         #expect(model.message?.contains("未知") == true)
@@ -1290,7 +1290,7 @@ private actor ConversationTransport: APITransport {
         let after = await transport.turnQueryCount()
         #expect(after > before) // Status queries continue even while the lease is unavailable.
         await transport.restoreInterruptQueries()
-        await model.retryInterrupt()
+        try await BoundedWait.until("the second interrupt retry to finish") { await model.retryInterrupt() }
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         try #require(writes.count == 2)
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
