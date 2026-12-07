@@ -9,6 +9,7 @@ another batch owns through the index, or a file changed since is kept and report
 import hashlib
 import os
 import stat
+import tempfile
 from pathlib import Path, PurePosixPath
 
 from .preview import TARGET
@@ -127,19 +128,82 @@ def write_one(path, batch_id, seq, content, intent):
         return info.st_dev, info.st_ino
     finally:
         if os.path.lexists(temporary):
-            current = temporary.lstat()
-            if (current.st_dev, current.st_ino) != (original.st_dev, original.st_ino):
+            current = _snapshot_file(temporary)
+            if (current['dev'], current['ino']) != (original.st_dev, original.st_ino):
                 raise BatchError(f'{temporary.name}: temporary ownership changed')
-            temporary.unlink()
+            remove_one(temporary, current)
 
 
-def remove_one(path):
-    path.unlink()
-    _sync(path.parent)
+def _snapshot_file(path):
+    """Capture an opened regular file's identity and bytes, refusing unstable reads."""
+    try:
+        before = path.lstat()
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd, 'rb') as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or (before.st_dev, before.st_ino) != (opened.st_dev, opened.st_ino):
+                raise BatchError(f'{path.name}: file changed while checking')
+            sha256 = digest(stream.read())
+            after = os.fstat(stream.fileno())
+            if (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+                raise BatchError(f'{path.name}: file changed while checking')
+            return {'dev': opened.st_dev, 'ino': opened.st_ino, 'sha256': sha256}
+    except OSError as error:
+        raise BatchError(f'{path.name}: file cannot be checked') from error
+
+
+def remove_one(path, expected):
+    """Detach a verified file into a private directory before its final identity/hash check.
+
+    An editor may replace the public name at any time. Never unlink that name after
+    checking it: only the detached, rechecked inode is removed. If verification fails,
+    restore without overwriting another save; otherwise leave the detached file in place.
+    """
+    wanted = {key: expected[key] for key in ('dev', 'ino', 'sha256')}
+    if _snapshot_file(path) != wanted:
+        raise BatchError(f'{path.name}: file changed before removal')
+    staging = Path(tempfile.mkdtemp(prefix='.anpai-remove-', dir=path.parent))
+    parked = staging / path.name
+    try:
+        _sync(path.parent)
+        os.rename(path, parked)
+        try:
+            _sync(staging)
+            _sync(path.parent)
+            if _snapshot_file(parked) != wanted or os.path.lexists(path):
+                raise BatchError(f'{path.name}: file changed before removal')
+            parked.unlink()
+            if os.path.lexists(path):
+                raise BatchError(f'{path.name}: file appeared during removal')
+        except BaseException:
+            if os.path.lexists(parked):
+                try:
+                    os.link(parked, path, follow_symlinks=False)
+                except OSError:
+                    # Another save occupies the name: preserve both copies, including the
+                    # parked one, and leave the directory for manual recovery.
+                    pass
+                else:
+                    parked.unlink()
+            raise
+    finally:
+        try:
+            staging.rmdir()
+        except OSError:
+            pass
+        _sync(path.parent)
 
 
 def cleanup(folder, batch_id, items):
     """Remove only temporaries whose recorded identity proves they belong to this batch."""
+    # An interrupted detach may hold the only link to a file. Never treat its
+    # original name as absent and finalize the ledger while that file is parked.
+    for staging in folder.glob('.anpai-remove-*'):
+        try:
+            if staging.is_symlink() or not staging.is_dir() or any(staging.iterdir()):
+                raise BatchError(f'{staging.name}: interrupted removal requires inspection')
+        except OSError as error:
+            raise BatchError(f'{staging.name}: interrupted removal requires inspection') from error
     removed = []
     identities = {f'{TEMP_PREFIX}{batch_id}-{item["seq"]}': (item['intent_dev'], item['intent_ino'])
                   for item in items}
@@ -149,9 +213,11 @@ def cleanup(folder, batch_id, items):
         if (not stat.S_ISREG(info.st_mode) or path.name not in identities
                 or identities[path.name] != (info.st_dev, info.st_ino)):
             raise BatchError(f'unverified temporary file requires inspection: {path.name}')
-        pending.append(path)
-    for path in pending:
-        path.unlink()
+        pending.append((path, _snapshot_file(path)))
+    for path, observed in pending:
+        if (observed['dev'], observed['ino']) != identities[path.name]:
+            raise BatchError(f'unverified temporary file requires inspection: {path.name}')
+        remove_one(path, observed)
         removed.append(path.name)
     if removed:
         _sync(folder)
@@ -227,10 +293,10 @@ def undo(folder, batch_id, items, journal, *, index_owner=None):
             raise BatchError(f'{item["path"]}: file ownership or contents require inspection')
         else:
             action = 'removed'
-            removals.append(target(folder, item['path']))
+            removals.append((target(folder, item['path']), current))
         report.append({'seq': item['seq'], 'path': item['path'], 'action': action, 'on_disk': current['existed'],
                        'matches': current['existed'] and current['sha256'] == item['sha256']})
     temp_removed = cleanup(folder, batch_id, items)
-    for path in removals:
-        remove_one(path)
+    for path, observed in removals:
+        remove_one(path, observed)
     return {'items': report, 'temp_removed': temp_removed}

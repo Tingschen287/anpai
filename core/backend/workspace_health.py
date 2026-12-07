@@ -1,4 +1,4 @@
-"""Scheduled workspace health and the window's current, read-only report."""
+"""Scheduled workspace health, current report, and human origin reviews."""
 import uuid
 
 from core.api import APIError
@@ -46,7 +46,12 @@ def _inspect(runtime, path):
     if failed:
         result = {'id': invocation, 'passed': False,
                   'issues': [{'code': result['error']['code'], 'path': '.'}]}
-    return gate._filter(result)
+    result = gate._filter(result)
+    from core.memory.origin_review import issues as memory_origin_issues
+    extra = memory_origin_issues(backend)
+    if extra:
+        result = {**result, 'passed': False, 'issues': [*result['issues'], *extra]}
+    return result
 
 
 def consume_schedule(runtime, event, payload):
@@ -68,6 +73,8 @@ def consume_schedule(runtime, event, payload):
         # commit together, including when a previous schedule ACK was lost.
         if store.m5.list_workspace_checks(event_key=key):
             return
+        from core.memory.origin_review import ISSUE, ensure_decisions
+        memory_decisions = ensure_decisions(backend, path, project)
         check_id = 'check-' + uuid.uuid4().hex
         decision_id = None
         if not report['passed']:
@@ -75,11 +82,15 @@ def consume_schedule(runtime, event, payload):
                 'id': check_id, 'passed': False,
                 'issues': [f"{issue['code']}:{issue['path']}" for issue in report['issues']],
             })
-            options = ['已处理', '稍后处理']
-            decision = create_decision(backend,
-                f"工作空间日检发现 {len(report['issues'])} 项问题（检查 {check_id}）。",
-                options, options[1], project=project)
-            decision_id = decision['id']
+            other_issues = [issue for issue in report['issues'] if issue['code'] != ISSUE]
+            if other_issues:
+                options = ['已处理', '稍后处理']
+                decision = create_decision(backend,
+                    f"工作空间日检发现 {len(other_issues)} 项问题（检查 {check_id}）。",
+                    options, options[1], project=project)
+                decision_id = decision['id']
+            elif memory_decisions:
+                decision_id = memory_decisions[0]
         store.m5.record_workspace_check(check_id, path, report['passed'], report['issues'],
                                         event_key=key, decision_id=decision_id)
 
@@ -88,7 +99,13 @@ def get_workspace_check(backend, params, query, body, headers):
     caller(headers)
     path = selected_path(backend.store)
     if path is None:
-        raise APIError(404, 'NOT_FOUND')
+        # A legacy default space was never recorded as a mount, but a visible
+        # pending memory still needs the existing human-review channel.
+        from core.memory.read import pending_in_workspace
+        from core.memory.workspace import root as memory_workspace
+        if not pending_in_workspace(backend):
+            raise APIError(404, 'NOT_FOUND')
+        path = str(memory_workspace(backend))
     if not _available(backend.m3):
         raise APIError(403, 'FORBIDDEN')
     try:
@@ -96,7 +113,10 @@ def get_workspace_check(backend, params, query, body, headers):
     except PluginError:
         raise APIError(409, 'CONFLICT', '工作空间体检未完成。') from None
     # The report names the project the workspace belongs to; a workspace keeps its first one.
-    return 200, {**report, 'default_project': ensure(backend.m3, path)}
+    project = ensure(backend.m3, path)
+    from core.memory.origin_review import ensure_decisions
+    ensure_decisions(backend, path, project)
+    return 200, {**report, 'default_project': project}
 
 
 OPERATIONS = {'get_workspace_check': get_workspace_check}

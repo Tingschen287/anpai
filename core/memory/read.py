@@ -8,7 +8,7 @@ import stat
 from core.api import APIError
 from core.store.memory_batch import MemoryBatches
 
-from .batch import BatchError, area, target
+from .batch import BatchError, area, inspect, target
 from .workspace import batch_root, require, root as workspace
 
 MAX_ENTRY = 4 * 1024 * 1024
@@ -25,7 +25,10 @@ def partition(backend):
             if batch not in states:
                 record = journal.get(batch)
                 if record['state'] != 'done':
-                    states[batch] = False
+                    # An interrupted legacy batch remains unreadable, but its
+                    # indexed files must not disappear from the owner's review.
+                    states[batch] = (None if record['state'] in ('unknown', 'failed')
+                                     and journal.origin('batch', batch) is None else False)
                 else:
                     selected = workspace(backend)
                     origin = journal.origin('batch', batch)
@@ -65,6 +68,34 @@ def visible(backend):
         logging.getLogger(__name__).warning('shared memory has %d legacy entries awaiting workspace verification',
                                             len(unverified))
     return result
+
+
+def pending_in_workspace(backend):
+    """Find unverified index entries whose bytes are present in the selected workspace.
+
+    This is a window-only diagnostic. It never authorizes reading the indexed body.
+    """
+    _, pending = partition(backend)
+    try:
+        folder = area(workspace(backend))
+    except (BatchError, OSError, ValueError):
+        return []
+    result = []
+    for row in pending:
+        try:
+            current = inspect(folder, row['path'])
+        except (BatchError, OSError, ValueError):
+            continue
+        if current['existed'] and current['sha256'] == row['sha256']:
+            result.append(row)
+    return result
+
+
+def pending_view(row):
+    """Explain an unverified entry without making it a readable shared entry."""
+    sha = row['sha256']
+    return {'id': row['id'], 'content_ref': {'path': f'content/{sha[:2]}/{sha}.txt', 'sha256': sha},
+            'origin_status': 'pending_review', 'origin_reason': '归属待核对：缺少可验证的工作空间归属记录，请在工作空间体检中核对。'}
 
 
 def _report(backend, session_id, stage, memory_id):
