@@ -65,10 +65,40 @@ def render_view(view, records):
     return HEADER + _table(records)
 
 
+_HANDOFF_INDEX = """
+SELECT sm.session_id AS session, COALESCE(NULLIF(owner.name,''),t.owner_bot,'未记录归属') AS recipient,
+       json_extract(m.body_ref,'$.path') AS ref,
+       COALESCE((SELECT s.state FROM session_turns s
+                   JOIN runs r ON r.id=s.id JOIN tasks stopped_task ON stopped_task.id=r.task_id
+                  WHERE s.session_id=sm.session_id
+                    AND json_extract(stopped_task.graph_ref,'$.project') IS json_extract(t.graph_ref,'$.project')
+                    AND s.state IN ('cancel_pending','interrupted','unknown')
+                  ORDER BY s.rowid DESC LIMIT 1), '暂无停点') AS stop
+  FROM messages m JOIN session_messages sm ON sm.mid=m.mid
+  LEFT JOIN idempotency msg_turn ON msg_turn.principal='@anpai-turns' AND msg_turn.method='INTERNAL'
+       AND msg_turn.path='/messages/turn' AND msg_turn.key=m.mid
+  LEFT JOIN runs handoff_run ON handoff_run.id=json_extract(msg_turn.response,'$.turn_id')
+  LEFT JOIN tasks t ON t.id=COALESCE(handoff_run.task_id,m.thread)
+  LEFT JOIN bots owner ON owner.id=t.owner_bot
+ WHERE m.kind='handoff' AND (? IS NULL OR json_extract(t.graph_ref,'$.project')=?)
+   AND (? IS NULL OR t.owner_bot=?)
+ ORDER BY sm.seq
+"""
+
+
+def _legacy_cell(value):
+    # Match the existing index reader, which unescapes pipes but not backslashes.
+    return str(value).replace('|', r'\|').replace('\r', ' ').replace('\n', ' ')
+
+
 def render_legacy(store, *, project=None, bot=None):
-    sections = (('停点', 'stop'), ('下一步', 'inbox'), ('证据', 'handoff'), ('交接', 'handoff'))
-    return HEADER + '\n'.join('## ' + label + '\n\n' +
-        _table(read_view(store, view, project=project, bot=bot)) for label, view in sections)
+    records = rows(store, _HANDOFF_INDEX, project, project, bot, bot)
+    lines = ['| 会话 | 归哪个主会话 | 交接 | 停点 |', '|---|---|---|---|']
+    for row in records:
+        ref = row['ref']
+        lines.append('| ' + ' | '.join(_legacy_cell(value) for value in
+            (row['session'], row['recipient'], ref, row['stop'])) + ' |')
+    return HEADER + '\n'.join(lines) + '\n'
 
 
 def rebuild(store, destination, *, project=None, bot=None):

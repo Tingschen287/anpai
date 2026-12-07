@@ -112,9 +112,8 @@ class LedgerViewTests(unittest.TestCase):
         self.assertEqual(before, (self.store.get_task('fixture-task'), self.store.list_decisions()))
         legacy = views_routes.get_views_handoff_export(
             self.backend, {}, {'project': 'view-fixture'}, None, {})[1]['markdown']
-        for label in ('停点', '下一步', '证据', '交接'):
-            self.assertIn(label, legacy)
-        self.assertIn(self.expected('handoff', 'handoff'), legacy)
+        self.assertIn('| 会话 | 归哪个主会话 | 交接 | 停点 |', legacy)
+        self.assertIn(f"| session | Worker | {self.refs['handoff']['path']} | interrupted |", legacy)
 
     def test_existing_http_views_and_rebuild_action_use_the_same_renderer(self):
         status, body = self.call('GET', '/v1/views/board?project=view-fixture')

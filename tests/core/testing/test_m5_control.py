@@ -166,7 +166,10 @@ class M5ControlTests(unittest.TestCase):
                              ('inbox', 'decision'), ('handoff/export', 'handoff')]:
             status, body = self.http(base, f'/v1/views/{suffix}?project=fixture', token)
             self.assertEqual(status, 200)
-            self.assertIn(f'fixture-{kind}', body['markdown'])
+            if suffix == 'handoff/export':
+                self.assertIn(facts[2]['ref'], body['markdown'])
+            else:
+                self.assertIn(f'fixture-{kind}', body['markdown'])
             self.assertNotIn('other-fixture', body['markdown'])
         status, _ = self.http(base, '/v1/actions', token,
                               payload={'target': {'kind': 'core'}, 'action': 'rebuild_views',
