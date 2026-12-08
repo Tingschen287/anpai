@@ -104,9 +104,9 @@ private actor BlockTransport: APITransport {
 }
 
 // This boundary is shared with the regression that simulates a stuck selection.
-@MainActor private func selectTaskTwo(limit: Duration = BoundedWait.limit,
-                                      _ select: @escaping @MainActor @Sendable () async -> Void) async throws {
-    try await BoundedWait.until("task-2 selection to finish", limit: limit) { await select() }
+@MainActor private func selectTaskTwo(_ selection: Task<Void, Never>,
+                                      limit: Duration = BoundedWait.limit) async throws {
+    try await BoundedWait.until("task-2 selection to finish", limit: limit) { await selection.value }
 }
 
 @MainActor struct WorkDispatchBlockTests {
@@ -186,8 +186,10 @@ private actor BlockTransport: APITransport {
         defer { first.cancel() }
         // task-1's report read is in flight and held: the switch happens while it is outstanding.
         try await transport.waitForReportRead()
+        let selection = Task { await model.select("task-2") }
+        defer { selection.cancel() }
         do {
-            try await selectTaskTwo { await model.select("task-2") }
+            try await selectTaskTwo(selection)
         } catch {
             await transport.releaseHeldReportRead()
             try? await BoundedWait.until("the old dispatch-block read to finish after a failed switch") { await first.value }
@@ -206,15 +208,14 @@ private actor BlockTransport: APITransport {
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkModel(client: client)
         await model.refresh()
-        let selection = Task {
-            try await selectTaskTwo(limit: .milliseconds(50)) { await model.select("task-2") }
-        }
+        let selection = Task { await model.select("task-2") }
         defer { release.open(); selection.cancel() }
+        // Start the one-second guard only after the request is actually held; scheduling cannot beat it.
         try await started.wait()
         var message: String?
         do {
-            try await BoundedWait.until("the selection timeout to surface", limit: .seconds(5)) {
-                try await selection.value
+            try await BoundedWait.until("the selection timeout to surface", limit: .seconds(10)) {
+                try await selectTaskTwo(selection, limit: .seconds(1))
             }
         } catch let error as BoundedWait.TimedOut {
             message = error.what

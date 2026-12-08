@@ -70,16 +70,16 @@ finally:
 """#
 
 private enum PanelFixtureError: Error, Equatable {
-    case invalidReply, helperFailed, timedOut, cleanupTimedOut
+    case invalidReply, helperFailed, timedOut
+    case cleanupTimedOut(pid: Int32)
     case readTimedOut(bytesRead: Int, helperIsRunning: Bool)
 }
 
 private struct PanelCleanupLimits {
     let graceful: DispatchTimeInterval
     let terminate: DispatchTimeInterval
-    let kill: DispatchTimeInterval
-    static let normal = Self(graceful: .seconds(35), terminate: .seconds(35), kill: .seconds(10))
-    static let testing = Self(graceful: .milliseconds(50), terminate: .milliseconds(50), kill: .seconds(5))
+    static let normal = Self(graceful: .seconds(35), terminate: .seconds(35))
+    static let testing = Self(graceful: .milliseconds(50), terminate: .milliseconds(50))
 }
 
 private final class PanelFixture {
@@ -91,7 +91,8 @@ private final class PanelFixture {
     private let output: FileHandle
     private let exited: DispatchSemaphore
     private let cleanupLimits: PanelCleanupLimits
-    private var stopped = false
+    private var cleanupAttempted = false
+    private var cleanupFailure: (any Error)?
     private let commandReady: ((Int32, Int32) throws -> Bool)?
 
     init(driver: String = panelDriver,
@@ -172,11 +173,17 @@ private final class PanelFixture {
     }
 
     func stop(requireSuccess: Bool = true) throws {
-        if !stopped {
-            try Self.closeAndReap(process, input: input, exited: exited, limits: cleanupLimits)
-            stopped = true
-            try FileManager.default.removeItem(at: root)
+        if !cleanupAttempted {
+            cleanupAttempted = true
+            do {
+                try Self.closeAndReap(process, input: input, exited: exited, limits: cleanupLimits)
+                try FileManager.default.removeItem(at: root)
+            } catch {
+                cleanupFailure = error
+                throw error
+            }
         }
+        if let cleanupFailure { throw cleanupFailure }
         if requireSuccess && process.terminationStatus != 0 { throw PanelFixtureError.helperFailed }
     }
 
@@ -186,11 +193,11 @@ private final class PanelFixture {
         do { try input.close() }
         catch { Issue.record("Panel fixture input close failed: \(error)") }
         if exited.wait(timeout: .now() + limits.graceful) == .success { return }
-        if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGTERM) }
+        if !process.isRunning { return }
+        process.terminate()
         if exited.wait(timeout: .now() + limits.terminate) == .success { return }
-        if process.isRunning { _ = Darwin.kill(process.processIdentifier, SIGKILL) }
-        if exited.wait(timeout: .now() + limits.kill) == .success { return }
-        throw PanelFixtureError.cleanupTimedOut
+        if !process.isRunning { return }
+        throw PanelFixtureError.cleanupTimedOut(pid: process.processIdentifier)
     }
 
     // The deadline is only a hang guard; a ready reply is consumed immediately.
@@ -377,40 +384,76 @@ private func decodedPanel(_ kind: String, _ data: [String: Any], title: String =
     return try PluginPanel(update: update)
 }
 
-// Owns only the process launched by this fixture; the fallback prevents a red test from leaving it behind.
+// The fake helper waits on its own FIFO, so the test can release it without sending a signal.
 private final class PanelChildProbe: @unchecked Sendable {
     private let lock = NSLock()
     private var process: Process?
     let launched = TestLatch()
     let ready = TestLatch()
-    func record(_ child: Process) { lock.withLock { process = child }; launched.open() }
-    func killIfRunning() {
-        let child = lock.withLock { process }
-        if let child, child.isRunning { _ = Darwin.kill(child.processIdentifier, SIGKILL) }
+    let exited = TestLatch()
+    func record(_ child: Process) {
+        let previous = child.terminationHandler
+        child.terminationHandler = { [weak self] process in previous?(process); self?.exited.open() }
+        lock.withLock { process = child }
+        launched.open()
     }
+    var pid: Int32? { lock.withLock { process?.processIdentifier } }
     var isRunning: Bool { lock.withLock { process?.isRunning ?? false } }
-    var wasKilled: Bool {
+    var exitedNormally: Bool {
         lock.withLock {
             guard let process, !process.isRunning else { return false }
-            return process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL
+            return process.terminationReason == .exit && process.terminationStatus == 0
         }
+    }
+    func release() -> Bool {
+        let child = lock.withLock { process }
+        guard let root = child?.arguments?.last else { return false }
+        let path = root + "/release"
+        // Keep a read end open too, so an exiting child cannot cause SIGPIPE here.
+        let fd = Darwin.open(path, O_RDWR | O_NONBLOCK)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        var byte: UInt8 = 1
+        return Darwin.write(fd, &byte, 1) == 1
+    }
+    func removeRoot() throws {
+        let child = lock.withLock { process }
+        if let root = child?.arguments?.last, !isRunning { try FileManager.default.removeItem(atPath: root) }
     }
 }
 
-private func checkStuckPanelChild(initialReply: Bool) async throws {
+private final class PanelIssueCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String] = []
+    func add(_ value: String) { lock.withLock { values.append(value) } }
+    var messages: [String] { lock.withLock { values } }
+}
+private enum PanelIssueScope {
+    @TaskLocal static var capture: PanelIssueCapture?
+}
+
+private func checkStuckPanelChild(initialReply: Bool, capture: PanelIssueCapture) async throws {
     let probe = PanelChildProbe()
     let script = initialReply ? #"""
-import signal, sys, threading
+import os, signal, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+fifo = sys.argv[2] + '/release'
+os.mkfifo(fifo, 0o600)
+gate = os.open(fifo, os.O_RDWR)
 print('x', end='', flush=True)
-threading.Event().wait()
+os.read(gate, 1)
+os.close(gate)
 """# : #"""
-import json, signal, sys, threading
+import json, os, signal, sys
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
+fifo = sys.argv[2] + '/release'
+os.mkfifo(fifo, 0o600)
+gate = os.open(fifo, os.O_RDWR)
 print(json.dumps({'base': 'http://127.0.0.1', 'token_file': sys.argv[2] + '/synthetic'}), flush=True)
-threading.Event().wait()
+os.read(gate, 1)
+os.close(gate)
 """#
-    let operation = Task.detached { () -> PanelFixtureError? in
+    let operation = Task { () -> PanelFixtureError? in
         var firstRead = true
         let startup: ((Int32, Int32) throws -> Bool)? = initialReply ? { fd, _ in
             guard firstRead else { return false }
@@ -425,36 +468,74 @@ threading.Event().wait()
                 commandReady: initialReply ? nil : { _, _ in probe.ready.open(); return false },
                 onLaunch: { probe.record($0) }, cleanupLimits: .testing)
             do { try fixture.emit("fixture", "fixture", [:]) }
-            catch { try? fixture.stop(requireSuccess: false); throw error }
+            catch {
+                let original = error
+                do { try fixture.stop(requireSuccess: false) }
+                catch { Issue.record("Panel fixture cleanup failed: \(error)") }
+                throw original
+            }
             try? fixture.stop()
             return nil
         } catch { return error as? PanelFixtureError }
     }
-    defer { probe.killIfRunning(); operation.cancel() }
+    defer {
+        let released = probe.release()
+        if !released && probe.isRunning { Issue.record("Panel test helper still running, pid: \(probe.pid ?? 0)") }
+        operation.cancel()
+    }
     try await probe.launched.wait()
     try await probe.ready.wait()
     var returnedBeforeFallback = true
     do {
-        try await BoundedWait.until("fixture read failure to return", limit: .seconds(5)) { _ = await operation.value }
+        // The inner two cleanup stages total 100 ms; this guard leaves ample scheduling room.
+        try await BoundedWait.until("fixture read failure to return", limit: .seconds(10)) { _ = await operation.value }
     } catch is BoundedWait.TimedOut {
         returnedBeforeFallback = false
-        probe.killIfRunning()
+        _ = probe.release()
     }
-    try await BoundedWait.until("fixture child to be reaped", limit: .seconds(10)) { _ = await operation.value }
+    try await BoundedWait.until("fixture error to return", limit: .seconds(10)) { _ = await operation.value }
     #expect(returnedBeforeFallback)
     #expect(await operation.value == .readTimedOut(bytesRead: initialReply ? 1 : 0, helperIsRunning: true))
+    let pid = try #require(probe.pid)
+    #expect(probe.isRunning)
+    #expect(capture.messages.count == 1)
+    #expect(capture.messages.first?.contains("pid: \(pid)") == true)
+    let released = probe.release()
+    #expect(released)
+    if released { try await probe.exited.wait(limit: .seconds(10)) }
     #expect(!probe.isRunning)
-    #expect(probe.wasKilled)
+    #expect(probe.exitedNormally)
+    try probe.removeRoot()
 }
 
 @Suite(.serialized)
 struct M4SidebarPanelTests {
-    @Test func stuckHelperDuringStartupReportsErrorAndIsReaped() async throws {
-        try await checkStuckPanelChild(initialReply: true)
+    @Test(.compactMapIssues { issue in
+        guard let capture = PanelIssueScope.capture,
+              let message = issue.comments.first(where: { $0.rawValue.hasPrefix("Panel fixture cleanup failed:") && $0.rawValue.contains("cleanupTimedOut") })
+        else { return issue }
+        capture.add(message.rawValue)
+        return nil
+    })
+    func stuckHelperDuringStartupReportsErrorAndIsReaped() async throws {
+        let capture = PanelIssueCapture()
+        try await PanelIssueScope.$capture.withValue(capture) {
+            try await checkStuckPanelChild(initialReply: true, capture: capture)
+        }
     }
 
-    @Test func stuckHelperDuringCommandReportsErrorAndIsReaped() async throws {
-        try await checkStuckPanelChild(initialReply: false)
+    @Test(.compactMapIssues { issue in
+        guard let capture = PanelIssueScope.capture,
+              let message = issue.comments.first(where: { $0.rawValue.hasPrefix("Panel fixture cleanup failed:") && $0.rawValue.contains("cleanupTimedOut") })
+        else { return issue }
+        capture.add(message.rawValue)
+        return nil
+    })
+    func stuckHelperDuringCommandReportsErrorAndIsReaped() async throws {
+        let capture = PanelIssueCapture()
+        try await PanelIssueScope.$capture.withValue(capture) {
+            try await checkStuckPanelChild(initialReply: false, capture: capture)
+        }
     }
 
     @Test func fixtureReadReportsPartialBytesAndHelperState() throws {
