@@ -68,15 +68,31 @@ class Channel:
             path.write_text(json.dumps(packet), encoding="utf-8")
         return b""
 
+    def _record_inject_failure(self, exc):
+        payload = json.dumps(
+            {"error": f"{type(exc).__name__}: {exc}", "probe": self.last_probe},
+            ensure_ascii=False,
+        )
+        temporary = self.root / "inject-error.json.tmp"
+        try:
+            temporary.write_text(payload, encoding="utf-8")
+            temporary.replace(self.root / "inject-error.json")
+        except OSError:
+            temporary.unlink(missing_ok=True)
+
     async def inject(self):
-        while True:
-            path = self.root / "send.json"
-            if path.is_file():
-                packet = json.loads(path.read_bytes())
-                if packet["id"] != self.last_probe:
-                    self.last_probe = packet["id"]
-                    self.send(packet)
-            await asyncio.sleep(.02)
+        try:
+            while True:
+                path = self.root / "send.json"
+                if path.is_file():
+                    packet = json.loads(path.read_bytes())
+                    if packet["id"] != self.last_probe:
+                        self.last_probe = packet["id"]
+                        self.send(packet)
+                await asyncio.sleep(.02)
+        except Exception as exc:
+            self._record_inject_failure(exc)
+            raise
 
     async def foreign_peer(self):
         while line := await self.readline():

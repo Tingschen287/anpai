@@ -2,7 +2,9 @@
 import asyncio
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
+import stat
 
 from .safe_temp import fixture_data, isolated_fixture
 import sys
@@ -28,6 +30,183 @@ def check(condition, message):
         raise ValueError(message)
 
 
+_DIAG_KEEP = 20
+_DIAG_PREFIX = 'm4-step-failure-'
+# The frozen driver classifies an error containing "unknown" as "入口未接线".
+# The request name stays unknown-state; only the label shown beside it changes.
+_DISPLAY_PHASE = {'unknown-state': 'invalid-state'}
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+
+
+def _display_phase(phase):
+    return _DISPLAY_PHASE.get(phase, phase)
+
+
+def _scrub_text(value, home):
+    """Replace a home path only when both sides are a path boundary."""
+    if not home:
+        return value
+    parts = []
+    start = 0
+    while True:
+        found = value.find(home, start)
+        if found < 0:
+            parts.append(value[start:])
+            return ''.join(parts)
+        end = found + len(home)
+        before = found == 0 or not _path_char(value[found - 1])
+        after = end == len(value) or value[end] == '/'
+        parts.append(value[start:found])
+        if before and after:
+            parts.append('~')
+        else:
+            parts.append(value[found:end])
+        start = end
+
+
+def _path_char(character):
+    return character.isalnum() or character in '._-'
+
+
+def _scrub(value):
+    """Drop nothing but a complete home-directory prefix. Other paths stay as written."""
+    home = str(Path.home())
+    if isinstance(value, str):
+        return _scrub_text(value, home)
+    if isinstance(value, dict):
+        return {_scrub(key): _scrub(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub(item) for item in value]
+    return value
+
+
+def _diag_directory():
+    chosen = os.environ.get('ANPAI_TEST_DIAG_DIR')
+    if chosen:
+        return Path(chosen)
+    return Path(os.environ.get('TMPDIR') or '/tmp') / 'anpai-m4-step-failures'
+
+
+def _claim_private(path):
+    """A real directory we own. A symlink, a file, or someone else's directory is refused."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            os.mkdir(path, 0o700)
+        except OSError:
+            return False
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return False
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        return False
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        return False
+    return True
+
+
+def _durable_directory():
+    """Outside the acceptance temp root. env -i drops ANPAI_TEST_DIAG_DIR, and TMPDIR is deleted."""
+    root = Path('/private/tmp') / f'anpai-test-diag-{os.getuid()}'
+    target = root / 'm4-step'
+    if not _claim_private(root) or not _claim_private(target):
+        return None
+    return target
+
+
+def _diag_files(directory):
+    found = []
+    try:
+        names = list(directory.iterdir())
+    except OSError:
+        return found
+    for path in names:
+        if not (path.name.startswith(_DIAG_PREFIX) and path.suffix == '.json'):
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            found.append(path)
+    return sorted(found)
+
+
+def _write_diag(directory, payload):
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    name = f'{_DIAG_PREFIX}{time.strftime("%Y%m%dT%H%M%S")}-{time.time_ns()}.json'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+    directory_fd = os.open(directory, os.O_RDONLY | _NOFOLLOW)
+    try:
+        descriptor = os.open(f'.{name}.tmp', flags, 0o600, dir_fd=directory_fd)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(payload)
+        os.replace(f'.{name}.tmp', name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    for stale in _diag_files(directory)[:-_DIAG_KEEP]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+def _write_durable(directory, payload):
+    name = f'{_DIAG_PREFIX}{time.strftime("%Y%m%dT%H%M%S")}-{time.time_ns()}.json'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+    try:
+        info = os.fstat(directory_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return
+        descriptor = os.open(f'.{name}.tmp', flags, 0o600, dir_fd=directory_fd)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(payload)
+        os.replace(f'.{name}.tmp', name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    for stale in _diag_files(directory)[:-_DIAG_KEEP]:
+        try:
+            if not stat.S_ISREG(stale.lstat().st_mode):
+                continue
+            stale.unlink()
+        except OSError:
+            pass
+
+
+# Tests point this at their own directories. None keeps the production locations.
+_directories_for_test = None
+
+
+def _persist_step_failure(record, directories=None):
+    """Best-effort. A write error must not change the step failure itself."""
+    payload = json.dumps(_scrub(record), ensure_ascii=False, default=str)
+    chosen = directories if directories is not None else _directories_for_test
+    if chosen is not None:
+        for directory in chosen:
+            try:
+                _write_diag(Path(directory), payload)
+            except Exception:
+                pass
+        return
+    try:
+        _write_diag(_diag_directory(), payload)
+    except Exception:
+        pass
+    try:
+        durable = _durable_directory()
+        if durable is not None:
+            _write_durable(durable, payload)
+    except Exception:
+        pass
+
+
 class GraphProjection:
     def __init__(self, testmode):
         self.backend = testmode.backend
@@ -45,6 +224,7 @@ class GraphProjection:
         self.probe = 1_000_000
         self.reply = None
         self.review = None
+        self._failed_reply = None
 
     def call(self, operation, body=None, headers=None, **params):
         return self.backend.handle(operation, params, {}, body,
@@ -163,10 +343,12 @@ class GraphProjection:
         Path(staged.name).replace(root / 'send.json')
         reply = self.wait(lambda: self.read(root / f'reply-{self.probe}.json'))
         (root / 'send.json').unlink()
+        self._failed_reply = reply
         if error is not None:
             check(reply.get('error', {}).get('code') == error, 'projection request hit the wrong guard')
         else:
             check(reply.get('result') == {'projection': 'applied', 'reason': None}, 'unexpected replay reply')
+        self._failed_reply = None
         self.reply = reply
         return reply
 
@@ -183,8 +365,12 @@ class GraphProjection:
             row = self.call('post_reviews', {'task_id': self.task, 'revision': revision or task['revision'],
                             'verdict': 'pass', 'notes_ref': self.notes}, {'X-Anpai-Session': token})
         except APIError as exc:
+            if not (error is not None and exc.code == error):
+                self._failed_reply = {'status': exc.status, 'code': exc.code, 'message': exc.message}
             check(error is not None and exc.code == error, 'review request hit the wrong guard')
             return
+        if error is not None:
+            self._failed_reply = row
         check(error is None, 'invalid local review was recorded')
         self.review = row
 
@@ -264,30 +450,67 @@ class GraphProjection:
         else:
             self.send(params, error=-32003, foreign=phase == 'unregistered')
 
+    def _inject_errors(self):
+        found = []
+        for root in (getattr(self, 'audit', None), getattr(self, 'foreign', None)):
+            if root is None:
+                continue
+            path = Path(root) / 'inject-error.json'
+            try:
+                found.append(json.loads(path.read_text(encoding='utf-8')))
+            except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+                continue
+        return found
+
+    def _failure_text(self, phase, exc):
+        # The socket error stays the original sentence. The frozen driver prints
+        # that as "step 返回失败" and then deletes its temp dir, so the scene
+        # also goes to a directory that outlives the run.
+        head = str(exc) if type(exc) is ValueError else f'{type(exc).__name__}: {exc}'
+        try:
+            _persist_step_failure({
+                'phase': _display_phase(phase),
+                'request': phase,
+                'raw': self._failed_reply,
+                'state': {
+                    'probe': self.probe,
+                    'task': getattr(self, 'task', None),
+                    'scan': self.scan[1] if self.scan else None,
+                    'inject_errors': self._inject_errors(),
+                },
+            })
+        except Exception:
+            pass
+        return head
+
     def step(self, request):
         check(self.started and request.keys() == {'op', 'cmd', 'name'}, 'invalid Graph projection phase')
         phase = request['name']
-        if phase == 'advance':
-            self.advance()
-        elif phase in {'disconnect', 'reconnect'}:
-            self.loss(phase)
-        elif phase == 'accepted-open-run':
-            self.accept()
-        elif phase == 'accepted-no-review':
-            self.store.transition_run('fixture-run-open', 'done')
-            self.record_review('fixture-worker', error='FORBIDDEN')
-            self.expect_scan()
-        elif phase == 'stale-review':
-            self.stale_review()
-        elif phase == 'independent-review':
-            self.record_review()
-            self.expect_scan()
-        else:
-            check(phase in {'duplicate', 'backwards', 'same-revision-changed', 'wrong-project', 'wrong-node',
-                            'unknown-state', 'bad-mapping', 'unregistered', 'disabled', 'revoked'},
-                  'unsupported point 07 step')
-            self.rejected(phase)
-        return {}
+        self._failed_reply = None
+        try:
+            if phase == 'advance':
+                self.advance()
+            elif phase in {'disconnect', 'reconnect'}:
+                self.loss(phase)
+            elif phase == 'accepted-open-run':
+                self.accept()
+            elif phase == 'accepted-no-review':
+                self.store.transition_run('fixture-run-open', 'done')
+                self.record_review('fixture-worker', error='FORBIDDEN')
+                self.expect_scan()
+            elif phase == 'stale-review':
+                self.stale_review()
+            elif phase == 'independent-review':
+                self.record_review()
+                self.expect_scan()
+            else:
+                check(phase in {'duplicate', 'backwards', 'same-revision-changed', 'wrong-project', 'wrong-node',
+                                'unknown-state', 'bad-mapping', 'unregistered', 'disabled', 'revoked'},
+                      'unsupported point 07 step')
+                self.rejected(phase)
+            return {}
+        except Exception as exc:
+            raise ValueError(self._failure_text(phase, exc)) from exc
 
     def observe(self, request):
         check(self.started and request.keys() == {'op', 'cmd', 'name'}, 'invalid Graph observation request')
