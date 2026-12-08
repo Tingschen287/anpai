@@ -72,6 +72,34 @@ class ScheduleUpdateRouteTests(unittest.TestCase):
         self.assertEqual(request(self.service, 'GET', PATH)[1], original)
         self.assertEqual(self.store.list_events()['items'], [])
 
+    def test_attempts_listing_names_the_dropped_retry_of_a_replaced_definition(self):
+        plans = self.backend.m3.plans
+        # The old definition's 00:05 delivery is claimed under revision 1.
+        seq = plans.claim_attempt('moved', '2026-11-22T16:05:00Z', datetime(2026, 11, 22, 16, 5, tzinfo=UTC),
+                                  retry=False, revision=1)
+        status, _, _ = request(self.service, 'PATCH', PATH, CHANGE)
+        self.assertEqual(status, 200)
+        # It fails after the change: settled under its own revision, no retry, reason on record.
+        self.assertFalse(plans.finish_attempt(seq))
+        status, page, _ = request(self.service, 'GET', PATH + '/attempts')
+        self.assertEqual(status, 200)
+        self.assertEqual(page, {'items': [{
+            'plan_id': 'moved', 'nominal_utc': '2026-11-22T16:05:00Z', 'number': 1,
+            'at_utc': '2026-11-22T16:05:00Z', 'result': 'failed', 'event_id': None,
+            'retry_dropped': 'PLAN_CHANGED'}], 'next_after': None})
+        self.assertEqual(plans.due_retries(datetime(2026, 12, 1, tzinfo=UTC)), [])
+        # A retry still owed when the change lands is dropped the same way.
+        later = plans.claim_attempt('moved', '2026-11-22T16:20:00Z', datetime(2026, 11, 22, 16, 20, tzinfo=UTC),
+                                    retry=False, revision=2)
+        self.assertFalse(plans.finish_attempt(later))
+        self.assertEqual(len(plans.due_retries(datetime(2026, 11, 22, 16, 21, tzinfo=UTC))), 1)
+        status, _, _ = request(self.service, 'PATCH', PATH, CHANGE | {'schedule': '25 0 * * *'},
+                               headers={'Idempotency-Key': 'later', 'If-Match': '"2"'})
+        self.assertEqual((status, plans.get('moved')['revision']), (200, 3))
+        self.assertEqual(plans.due_retries(datetime(2026, 12, 1, tzinfo=UTC)), [])
+        self.assertEqual([item.get('retry_dropped') for item in plans.attempts_page('moved', None, 0, 50)['items']],
+                         ['PLAN_CHANGED', 'PLAN_CHANGED'])
+
 
 if __name__ == '__main__':
     unittest.main()

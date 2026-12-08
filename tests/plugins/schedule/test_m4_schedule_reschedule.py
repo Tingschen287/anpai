@@ -253,6 +253,85 @@ class RescheduleTests(unittest.TestCase):
         self.tick("2026-11-23T16:20:00Z")
         self.assertEqual(self.slots("probe"), [(NEW, "daily"), ("2026-11-23T16:20:00Z", "daily")])
 
+    def attempts_page(self, plan_id):
+        return self.backend.handle("get_schedule_attempts", {"id": plan_id}, {}, None, {})[1]["items"]
+
+    def test_failed_old_delivery_settles_under_its_own_revision_and_is_never_retried(self):
+        self.setup()
+        self.create("probe")
+        emit = self.backend.m3.host.handlers["event.emit"]
+
+        async def change_then_fail(plugin_id, params, auth):
+            # 00:05 was claimed under revision 1. At 00:05:30 the plan changes to a
+            # rule that also contains 00:05, then the claimed delivery fails.
+            self.backend.m3.schedule_override = parse_utc("2026-11-22T16:05:30Z")
+            self.assertEqual(self.update("probe", 1, UPDATE | {"kind": "weekly", "schedule": "5 0 * * *"})[1]
+                             ["revision"], 2)
+            raise StoreError('FORBIDDEN')
+
+        with patch.dict(self.backend.m3.host.handlers, {"event.emit": change_then_fail}):
+            self.assertEqual(self.mode.m4.handle({"op": "m4", "cmd": "clock", "utc": OLD, "wake": False}),
+                             {"process_timezone": "UTC"})
+            self.assertEqual(self.mode.m4.handle({"op": "m4", "cmd": "settle"}), {"idle": False})
+        self.assertEqual(self.slots("probe"), [])
+        self.assertEqual(self.attempts("probe"), [(OLD, 1, "failed")])
+
+        # The retry time of the discarded definition passes: nothing is rebuilt
+        # from the newer definition for the old slot.
+        self.restart()
+        self.tick("2026-11-22T16:06:30Z")
+        self.assertEqual(self.slots("probe"), [])
+        self.assertEqual(self.attempts("probe"), [(OLD, 1, "failed")])
+        self.assertIsNone(self.read("probe")["last_confirmed_nominal_utc"])
+        self.tick(NEW)
+        self.assertEqual(self.slots("probe"), [])
+
+        # The record keeps the attempt and says why no retry followed.
+        record, = self.attempts_page("probe")
+        self.assertEqual({key: record[key] for key in ("plan_id", "nominal_utc", "number", "result", "event_id")},
+                         {"plan_id": "probe", "nominal_utc": OLD, "number": 1, "result": "failed",
+                          "event_id": None})
+        self.assertEqual(record.get("retry_dropped"), "PLAN_CHANGED")
+
+        # The changed definition fires on its own next 00:05, once.
+        next_day = "2026-11-23T16:05:00Z"
+        self.tick(next_day)
+        self.assertEqual(self.slots("probe"), [(next_day, "weekly")])
+        self.assertEqual(self.read("probe")["last_confirmed_nominal_utc"], next_day)
+        self.tick(next_day)
+        self.assertEqual(self.slots("probe"), [(next_day, "weekly")])
+        later, = [item for item in self.attempts_page("probe") if item["nominal_utc"] == next_day]
+        self.assertNotIn("retry_dropped", later)
+
+    def rewind_case(self, restart):
+        """00:20 scanned through 00:10, clock back to 00:02, change to 00:05, on to 00:10."""
+        self.setup()
+        self.create("probe", "20 0 * * *")
+        self.tick("2026-11-22T16:10:00Z")
+        self.assertEqual((self.slots("probe"), self.attempts("probe")), ([], []))
+        self.tick("2026-11-22T16:02:00Z")
+        self.assertEqual(self.update("probe", 1, UPDATE | {"schedule": "5 0 * * *"})[1]["revision"], 2)
+        if restart:
+            self.restart()
+            self.assertEqual(self.backend.m3.schedule_override, parse_utc("2026-11-22T16:02:00Z"))
+        self.tick("2026-11-22T16:04:00Z")
+        self.assertEqual(self.slots("probe"), [])
+        self.tick("2026-11-22T16:10:00Z")
+        self.assertEqual(self.slots("probe"), [(OLD, "daily")])
+        self.assertEqual(self.attempts("probe"), [(OLD, 1, "confirmed")])
+        # The new definition's own scan progress still holds under another rewind.
+        self.tick("2026-11-22T16:02:00Z")
+        self.tick("2026-11-22T16:10:00Z")
+        self.assertEqual(self.slots("probe"), [(OLD, "daily")])
+        self.tick(NEW)
+        self.assertEqual(self.slots("probe"), [(OLD, "daily")])
+
+    def test_change_during_a_clock_rewind_fires_the_new_slot(self):
+        self.rewind_case(restart=False)
+
+    def test_change_during_a_clock_rewind_fires_the_new_slot_after_a_restart(self):
+        self.rewind_case(restart=True)
+
 
 if __name__ == "__main__":
     unittest.main()
