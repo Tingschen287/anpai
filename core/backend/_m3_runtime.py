@@ -532,12 +532,15 @@ class M3Runtime:
         if self._halt.is_set():
             return False
         slot = schedule_rules.utc_stamp(nominal)
-        seq = self.plans.claim_attempt(item['id'], slot, clock(), retry=retry)
+        # A scan that read the definition before a change never claims the old slot.
+        seq = self.plans.claim_attempt(item['id'], slot, clock(), retry=retry,
+                                       revision=None if retry else item.get('revision'))
         if seq is None:
             return True
         plan = schedule_rules.Plan.parse({key: item[key] for key in schedule_rules.PLAN_FIELDS})
         event = plan.event(nominal)
-        window = item | {'after_utc': schedule_rules.utc_stamp(nominal - timedelta(seconds=1))}
+        window = {key: item[key] for key in schedule_rules.PLAN_FIELDS}
+        window['after_utc'] = schedule_rules.utc_stamp(nominal - timedelta(seconds=1))
         c = self.schedule_builtin
         accepted = False
         self._schedule_expected = {event['dedupe_key']: event}

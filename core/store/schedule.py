@@ -27,9 +27,14 @@ class ScheduleLedger:
                     schedule TEXT NOT NULL,
                     timezone TEXT NOT NULL,
                     created_utc TEXT NOT NULL,
+                    updated_utc TEXT,
                     revision INTEGER NOT NULL DEFAULT 1 CHECK(revision >= 1),
                     last_confirmed_nominal_utc TEXT
                 )""")
+            columns = {row['name'] for row in self.db.execute('PRAGMA table_info(schedule_plans)')}
+            if 'updated_utc' not in columns:
+                # Ledgers written before plans could change never updated one.
+                self.db.execute('ALTER TABLE schedule_plans ADD COLUMN updated_utc TEXT')
             self.db.execute("""
                 CREATE TABLE IF NOT EXISTS schedule_attempts (
                     seq INTEGER PRIMARY KEY,
@@ -57,6 +62,25 @@ class ScheduleLedger:
                 raise StoreError('CONFLICT')
             return self.get(plan['id'])
 
+    def update(self, plan_id, fields, expected_revision, updated_utc):
+        """Replace a plan's definition under its revision; one transaction with the retry drop."""
+        with self.store._write():
+            row = self.db.execute('SELECT revision FROM schedule_plans WHERE id=?', (plan_id,)).fetchone()
+            if row is None:
+                raise StoreError('NOT_FOUND')
+            if row['revision'] != expected_revision:
+                raise StoreError('CONFLICT')
+            self.db.execute("""
+                UPDATE schedule_plans SET kind=:kind,schedule=:schedule,timezone=:timezone,
+                       revision=revision+1,updated_utc=:updated_utc WHERE id=:id AND revision=:expected""",
+                {**fields, 'id': plan_id, 'updated_utc': updated_utc, 'expected': expected_revision})
+            # A retry still owed for the previous definition can no longer produce that
+            # definition's event, so it ends here. An attempt already in flight keeps running.
+            self.db.execute("""
+                UPDATE schedule_attempts SET retry_at=NULL
+                WHERE plan_id=? AND retry_at IS NOT NULL""", (plan_id,))
+            return self.get(plan_id)
+
     def get(self, plan_id):
         with self.store._lock:
             row = self.db.execute(f'SELECT {_COLUMNS} FROM schedule_plans WHERE id=?', (plan_id,)).fetchone()
@@ -77,11 +101,13 @@ class ScheduleLedger:
         return {'items': items, 'next_after': next_after}
 
     def scan_plans(self):
-        # A selected slot survives restart even when it never gets an ACK.
+        # A selected slot survives restart even when it never gets an ACK. A changed
+        # plan is scanned from its change, like a new plan from its registration.
         with self.store._lock:
             return [dict(row) for row in self.db.execute("""
-                SELECT id,kind,schedule,timezone,
-                       max(created_utc, coalesce(last_confirmed_nominal_utc, ''),
+                SELECT id,kind,schedule,timezone,revision,
+                       max(created_utc, coalesce(updated_utc, ''),
+                           coalesce(last_confirmed_nominal_utc, ''),
                            coalesce((SELECT max(nominal_utc) FROM schedule_attempts
                                      WHERE plan_id=p.id), '')) AS after_utc
                 FROM schedule_plans p ORDER BY p.rowid""")]
@@ -115,9 +141,16 @@ class ScheduleLedger:
                                        (_attempt_timestamp(after),)).fetchone()[0]
         return datetime.fromisoformat(deadline) if deadline is not None else None
 
-    def claim_attempt(self, plan_id, nominal_utc, at, *, retry):
+    def claim_attempt(self, plan_id, nominal_utc, at, *, retry, revision=None):
         at_utc = _attempt_timestamp(at)
         with self.store._write():
+            if not retry and revision is not None:
+                # The scan read this definition before a change landed; the changed
+                # plan is scanned from its change instead of firing the old slot.
+                current = self.db.execute('SELECT revision FROM schedule_plans WHERE id=?',
+                                          (plan_id,)).fetchone()
+                if current is None or current['revision'] != revision:
+                    return None
             previous = self.db.execute("""
                 SELECT seq,number,retry_at FROM schedule_attempts
                 WHERE plan_id=? AND nominal_utc=? ORDER BY number DESC LIMIT 1

@@ -651,6 +651,92 @@ struct M4PluginSettingsTests {
         try await assertRealScheduleHost()
     }
 
+    @MainActor @Test func rescheduleSavedPlanAfterRestart() async throws {
+        // Unit: a saved plan changes under its revision through one PATCH on the
+        // same id; cancel sends nothing; a stale revision keeps the form and the
+        // service value.
+        let transport = SettingsTransport()
+        let schedule = try pluginJSON("schedule", name: "Schedule", enabled: true, grants: ["events.emit"],
+                                      permissions: ["events.emit"], revision: 3)
+        await transport.queue("GET", "/v1/plugins", [try reply(page([schedule]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans",
+                              [try reply(page([planJSON(id: "moved", schedule: "5 0 * * *")]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+        #expect(model.plans.map(\.id) == ["moved"])
+
+        // The read-only view of a saved plan still writes nothing.
+        model.beginPlanEdit("moved")
+        #expect(model.planDraft?.mode == .edit)
+        await model.savePlan()
+        #expect(await transport.writes().isEmpty)
+        model.cancelPlanDraft()
+
+        // Open the saved plan for a change, edit the time, cancel: no request.
+        model.beginPlanReschedule("moved")
+        #expect(model.planDraft?.mode == .reschedule)
+        #expect(model.planDraft?.baseRevision == 1)
+        #expect(model.planMessage == nil)
+        model.updatePlanDraft(schedule: "20 0 * * *")
+        #expect(model.planDraft?.schedule == "20 0 * * *")
+        model.cancelPlanDraft()
+        #expect(model.planDraft == nil)
+        var writes = await transport.writes()
+        #expect(writes.isEmpty)
+        #expect(model.plans.first?.schedule == "5 0 * * *")
+
+        // An invalid change never leaves the window.
+        model.beginPlanReschedule("moved")
+        model.updatePlanDraft(timezone: "Mars/Olympus")
+        await model.savePlan()
+        writes = await transport.writes()
+        #expect(writes.isEmpty)
+        #expect(model.planMessage == "需要有效的 IANA 时区")
+        model.cancelPlanDraft()
+
+        // Save under the loaded revision: one PATCH with the new time and no id.
+        model.beginPlanReschedule("moved")
+        model.updatePlanDraft(schedule: "20 0 * * *")
+        await transport.queue("PATCH", "/v1/plugins/schedule/plans/moved",
+                              [try reply(planJSON(id: "moved", schedule: "20 0 * * *", revision: 2))])
+        await model.savePlan()
+        writes = await transport.writes()
+        #expect(writes.count == 1)
+        let patch = try #require(writes.first)
+        #expect(patch.method == "PATCH")
+        #expect(patch.path == "/v1/plugins/schedule/plans/moved")
+        #expect(patch.ifMatch == "\"1\"")
+        #expect((patch.key ?? "").isEmpty == false)
+        let body = try bodyObject(patch.body)
+        #expect(body["schedule"] as? String == "20 0 * * *")
+        #expect(body["timezone"] as? String == "Asia/Taipei")
+        #expect(body["id"] == nil)
+        #expect(model.planDraft == nil)
+        #expect(model.planMessage == nil)
+        #expect(model.plans.first?.id == "moved")
+        #expect(model.plans.first?.schedule == "20 0 * * *")
+        #expect(model.plans.first?.revision == 2)
+
+        // A stale revision is reported; the typed time stays in the form.
+        model.beginPlanReschedule("moved")
+        model.updatePlanDraft(schedule: "25 0 * * *")
+        await transport.queue("PATCH", "/v1/plugins/schedule/plans/moved",
+                              [SettingsTransport.Reply(status: 409, body: errorData("CONFLICT"))])
+        await model.savePlan()
+        #expect(model.planConflict)
+        #expect(model.planDraft?.schedule == "25 0 * * *")
+        #expect((model.planMessage ?? "").contains("409"))
+        #expect(model.plans.first?.schedule == "20 0 * * *")
+        #expect(model.plans.first?.revision == 2)
+        writes = await transport.writes()
+        #expect(writes.count == 2)
+        #expect(writes[1].ifMatch == "\"2\"")
+
+        try await assertRealReschedule()
+    }
+
     @MainActor @Test func bundledPlugins() async throws {
         let transport = SettingsTransport()
         let graph = try pluginJSON("graph", name: "Graph", enabled: false, grants: [],
@@ -780,6 +866,72 @@ private func assertRealScheduleHost() async throws {
         let after = try #require(try fixture.command("scheduled")["items"] as? [[String: Any]])
         #expect(after.count == 1)
         #expect(after.first?["plan_id"] as? String == "settings-probe")
+        #expect(after.first?["nominal_utc"] as? String == "2026-11-22T16:20:00Z")
+        try fixture.stop()
+    } catch {
+        try? fixture.stop()
+        throw error
+    }
+}
+
+/// Real service, real schedule plugin. One saved plan keeps its id through the
+/// change; after a restart the clock crosses the old slot, then the new one.
+@MainActor
+private func assertRealReschedule() async throws {
+    let fixture = try SettingsLiveFixture()
+    do {
+        let transport = WriteCountingTransport()
+        let client = try APIClient(baseURL: fixture.base, tokenFile: fixture.token, transport: transport)
+        let model = PluginSettingsModel(client: client)
+        let observer = Task { await model.observeWhileOpen() }
+        defer { observer.cancel() }
+        #expect(await settingsEventually { model.entry("schedule") != nil && !model.loading })
+        #expect(model.loadFailure == nil)
+
+        // Register the plan at the old slot through the form.
+        model.startNewPlan()
+        model.updatePlanDraft(id: "reschedule-probe", kind: "daily",
+                              schedule: "5 0 * * *", timezone: "Asia/Taipei")
+        await model.savePlan()
+        #expect(model.planMessage == nil)
+        #expect(await transport.count() == 1)
+        #expect(model.plans.contains { $0.id == "reschedule-probe" && $0.schedule == "5 0 * * *" && $0.revision == 1 })
+
+        // Open the saved plan, change its time, cancel: still one write in total.
+        model.beginPlanReschedule("reschedule-probe")
+        model.updatePlanDraft(schedule: "20 0 * * *")
+        model.cancelPlanDraft()
+        #expect(await transport.count() == 1)
+        #expect(model.plans.first(where: { $0.id == "reschedule-probe" })?.schedule == "5 0 * * *")
+
+        // Save the change: one PATCH on the same plan id.
+        model.beginPlanReschedule("reschedule-probe")
+        model.updatePlanDraft(schedule: "20 0 * * *")
+        await model.savePlan()
+        #expect(model.planMessage == nil)
+        #expect(await transport.count() == 2)
+        let changed = model.plans.first(where: { $0.id == "reschedule-probe" })
+        #expect(changed?.schedule == "20 0 * * *")
+        #expect(changed?.revision == 2)
+
+        // The actual service restarts and reads back the changed plan.
+        try fixture.command("restart")
+        #expect(await settingsEventually { await transport.connections() >= 2 })
+        #expect(await settingsEventually {
+            model.plans.contains { $0.id == "reschedule-probe" && $0.schedule == "20 0 * * *" && $0.revision == 2 }
+        })
+
+        // Cross the old slot first, then the new one.
+        let early = try fixture.command("tick", ["utc": "2026-11-22T16:05:00Z"])
+        #expect(early["idle"] as? Bool == true)
+        let before = try #require(try fixture.command("scheduled")["items"] as? [[String: Any]])
+        #expect(before.isEmpty)
+
+        let due = try fixture.command("tick", ["utc": "2026-11-22T16:20:00Z"])
+        #expect(due["idle"] as? Bool == true)
+        let after = try #require(try fixture.command("scheduled")["items"] as? [[String: Any]])
+        #expect(after.count == 1)
+        #expect(after.first?["plan_id"] as? String == "reschedule-probe")
         #expect(after.first?["nominal_utc"] as? String == "2026-11-22T16:20:00Z")
         try fixture.stop()
     } catch {
