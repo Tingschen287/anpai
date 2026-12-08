@@ -266,6 +266,12 @@ store 先持久保存原始观察，再独立事务应用最新观察；`GET /v1
 
 `GET /v1/actions` 发现核心动作，插件发现结果列出插件动作；描述各自有 id、参数与 effect。`POST /v1/actions` 的 target 为 `{kind:"core"}` 或 `{kind:"plugin",plugin_id}`，插件专用路径中的 id/action 必须与请求体一致。effect 由服务的受信动作登记和安全策略确定，客户端不能提交；插件清单声明 effect，但宿主不得把策略认定的对外动作降为本地。未知动作或无法判定 effect 一律拒绝。核心和插件动作均先经闸门，local allow 可以执行，例如 workspace 初始化、Graph 的本机重跑、核心知识候选批准落盘；返回状态、服务生成的输出引用，并在 `action_invocations` 持久化供 `GET /v1/actions/{id}` 按权限查询。路径引用仍须原子落盘、哈希校验与对象级授权。执行中断、超时或重启无法证明结果时记 unknown，保留调用和已知输出，不自动重放；人工核查后另建新调用。
 
+### Graph 面板重跑的回执核对
+
+`GRAPH_RERUN_UNCONFIRMED` 为 Graph 重跑的 HTTP 409 结果码：开工后的本地回执或 CLI 输入是否送达尚待核对；界面显示待核对并允许以原键查询，不视为执行失败。
+
+仅对 Graph 的 `rerun_node` 面板动作，控制器开工或回读结果未确认时，服务返回原动作的 `unknown`（待核对）。相同主体、路径、幂等键和正文的人工重试继续核对同一动作：先核验是否已有动作 ID 绑定的控制器开工事件，并核对执行者和原 attempt；能证明尚未启动 CLI 且无关联 Run 时，才续建唯一 Run 并启动。已有 Run 而启动结果不明时不重发输入，仍返回 `unknown`。核对或权限不足时不新增开工或执行。确认受理后，重试和动作查询返回同一动作 ID 的 `succeeded`；原始动作记录和核对证据保留。该专门恢复流程不重新调用插件动作，其他动作的未知结果处理不变。
+
 external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shadowed 草稿或输出引用；deny 为 denied；decision 为 awaiting_decision。服务不会在影子模式调用能产生对外副作用的插件动作。即使人的答案批准，服务也必须重新执行闸门并记录新的 `action_gate_checks`；新规则可再次拒绝或要求决定，不能复用旧 allow。Decision 有 action 时必须指定属于 options 的 `action_approve_option`；只有人签名答出的该选项才可触发允许路径的重新评估，且动作目标、名称和规范化参数必须与原 Decision 绑定。拒绝或过期不等于批准。答复、调度记录和人类证明消费的原子性与 P1-2 不变；外部影子结果不能使 Decision 冒充已执行。action 身份、effect 和闸门记录不可篡改或删除。
 
 人选非批准选项表示拒绝时，服务验证绑定该 Decision 和拒绝答案的 owner 身份证明，记录 `action_gate_checks.decision_proof=denial`、`outcome=deny`，并将动作记为 denied；不能要求批准证明，也不能用拒绝证明放行。批准证明记为 approval，即使重新评估的策略结果是 deny 也要保留其来源。`owner_principals` 只能由可信身份适配器写入已验证的人类 owner；客户端不得声明或修改该身份。证明签发、消费和答复落账仍遵守 P1-2 的绑定与同事务规则。

@@ -546,6 +546,35 @@ struct M4PluginActionTests {
         }
     }
 
+    @MainActor @Test func graphUnknownKeepsOriginalRetryAfterRefresh() async throws {
+        let request = PanelActionRequest.rerun(projectID: "fixture-project", nodeID: "build", expectedAttempt: 1)
+        let transport = ActionTransport()
+        await transport.queue(request.route, [.init(status: 201,
+            body: try actionBody(id: "fixture-rerun", status: "unknown"))])
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PanelActionStore(client: client)
+        store.press(request)
+        await idle(store)
+        guard case .succeeded(let result) = store.phase(for: request) else {
+            Issue.record("unknown outcome was not displayed"); return
+        }
+        #expect(result.message.contains("待核对"))
+        let unconfirmed = PanelActionFailure(APIClientError.remote(status: 409, code: "GRAPH_RERUN_UNCONFIRMED"))
+        #expect(unconfirmed.message.contains("待核对"))
+        #expect(store.pendingRerun(projectID: "fixture-project", nodeID: "build",
+                                   status: "running", latestAttempt: 2) == request)
+        #expect(store.pendingRerun(projectID: "another-project", nodeID: "build",
+                                   status: "running", latestAttempt: 2) == nil)
+        #expect(store.pendingRerun(projectID: "fixture-project", nodeID: "build",
+                                   status: "running", latestAttempt: 3) == nil)
+        store.retry(request)
+        await idle(store)
+        let snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 2)
+        #expect(snapshot.records[0].key == snapshot.records[1].key)
+    }
+
     @MainActor @Test func titleOverRemainingBudgetUsesFixedLabel() throws {
         // `panel_a/bulk` already spends 11 bytes of the 262,144-byte panel
         // budget on its identifiers; a 262,140-byte title cannot fit even

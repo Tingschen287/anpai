@@ -85,7 +85,7 @@ struct PanelActionResult: Equatable, Sendable {
         } else if status == "awaiting_decision" || outcome == "decision" {
             text = "等待决定 · \(status)"
         } else if status == "unknown" {
-            text = "结果未知 · \(status)"
+            text = "待核对（结果未知） · \(status)"
         } else if status == "failed" {
             text = "执行失败 · \(status)"
         } else if status == "running" {
@@ -109,6 +109,8 @@ struct PanelActionFailure: Equatable, Sendable {
     init(_ error: any Error) {
         let text: String
         switch error {
+        case APIClientError.remote(status: 409, code: "GRAPH_RERUN_UNCONFIRMED"):
+            text = "待核对（结果未知）"
         case APIClientError.remote(let status, let code):
             text = "服务拒绝 · HTTP \(status) · \(PanelDisplayText.display(code))"
         case APIClientError.invalidResponse:
@@ -160,6 +162,27 @@ final class PanelActionStore {
         let phase = phases[request.key] ?? .idle
         guard clickKeys[request.key]?.request == request else { return .idle }
         return phase
+    }
+
+    /// Keep the original click available when Graph refresh reveals that its
+    /// new attempt is already running. A later attempt is a different request.
+    func pendingRerun(projectID: String, nodeID: String, status: String,
+                      latestAttempt: Int?) -> PanelActionRequest? {
+        let key = PanelActionKey(pluginID: "graph", panelID: "directory", buttonID: "rerun:" + nodeID,
+                                 contextID: projectID)
+        guard let request = clickKeys[key]?.request,
+              case .integer(let expected)? = request.arguments["expected_attempt"],
+              let latest = latestAttempt,
+              (status == "rework" && latest == expected ||
+               status == "running" && expected < Int.max && latest == expected + 1) else { return nil }
+        switch phases[key] ?? .idle {
+        case .running, .failed:
+            return request
+        case .succeeded(let result) where result.status == "unknown":
+            return request
+        default:
+            return nil
+        }
     }
 
     func isRunning(_ key: PanelActionKey) -> Bool { inFlight.contains(key) }

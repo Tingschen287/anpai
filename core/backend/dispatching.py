@@ -295,7 +295,7 @@ def _tagged_start(backend, task, reason):
         return None
 
 
-def _reconcile_graph(backend, task, executor, model, reason, node, receipts):
+def _reconcile_graph(backend, task, executor, model, reason, node, receipts, *, allow_handoff_recovery=True):
     """Reuse a provably linked start or a failed formal handoff under the writer lock."""
     history = node['status_history']
     starts = [event for event in history if event['event_type'] == 'node_started']
@@ -310,7 +310,8 @@ def _reconcile_graph(backend, task, executor, model, reason, node, receipts):
             if (latest['event_id'] == start['event_id'] and not linked
                     and reason and _digest_matches(start.get('reason_digest'), reason)):
                 return receipt
-            if (latest['event_type'] == 'verification_failed' and latest.get('attempt') == attempt
+            if (allow_handoff_recovery and latest['event_type'] == 'verification_failed'
+                    and latest.get('attempt') == attempt
                     and (latest.get('actor') or {}).get('id') == executor and linked
                     and receipts[-1] == linked[-1]
                     and not any(item.get('failure_event_id') == latest['event_id'] for item in receipts)):
@@ -463,7 +464,8 @@ def _commit_impl(backend, who, body, selected, fresh_session, previous_run, *,
             graph_receipt = graph_dispatch.start(backend, task['graph_ref'], selected, spec['model'], attempts,
                 deadline=deadline, start_reason=start_reason,
                 reconcile=(lambda node, receipts: _reconcile_graph(
-                    backend, task, selected, spec['model'], start_reason, node, receipts))
+                    backend, task, selected, spec['model'], start_reason, node, receipts,
+                    allow_handoff_recovery=expected_graph is None))
                     if start_reason else None, **guards)
             # Restore the normal handoff lease without replacing its id or fence.
             from .sessions import LEASE_SECONDS
