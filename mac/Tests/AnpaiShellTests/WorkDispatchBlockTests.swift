@@ -17,10 +17,15 @@ private actor BlockTransport: APITransport {
     private var firstReportHeld = false
     private var heldReport: CheckedContinuation<Void, Never>?
     private var reportWaiters: [ReportWaiter] = []
+    private let secondGate: TestLatch?
+    private let secondEntered: TestLatch?
 
-    init(options: Options = .init(), unavailable: Bool = false) {
+    init(options: Options = .init(), unavailable: Bool = false,
+         secondGate: TestLatch? = nil, secondEntered: TestLatch? = nil) {
         self.options = options
         self.blocksUnavailable = unavailable
+        self.secondGate = secondGate
+        self.secondEntered = secondEntered
     }
 
     func setBlocksUnavailable(_ value: Bool) { blocksUnavailable = value }
@@ -76,6 +81,10 @@ private actor BlockTransport: APITransport {
                 firstReportHeld = true
                 await withCheckedContinuation { heldReport = $0 }
             }
+            if path.contains("task-2"), let secondGate {
+                secondEntered?.open()
+                try await secondGate.wait()
+            }
             if blocksUnavailable { throw URLError(.notConnectedToInternet) }
             let taskID = path.contains("task-1") ? "task-1" : "task-2"
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?
@@ -92,6 +101,12 @@ private actor BlockTransport: APITransport {
         return (try JSONSerialization.data(withJSONObject: value),
             HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
+}
+
+// This boundary is shared with the regression that simulates a stuck selection.
+@MainActor private func selectTaskTwo(limit: Duration = BoundedWait.limit,
+                                      _ select: @escaping @MainActor @Sendable () async -> Void) async throws {
+    try await BoundedWait.until("task-2 selection to finish", limit: limit) { await select() }
 }
 
 @MainActor struct WorkDispatchBlockTests {
@@ -171,11 +186,40 @@ private actor BlockTransport: APITransport {
         defer { first.cancel() }
         // task-1's report read is in flight and held: the switch happens while it is outstanding.
         try await transport.waitForReportRead()
-        await model.select("task-2")
+        do {
+            try await selectTaskTwo { await model.select("task-2") }
+        } catch {
+            await transport.releaseHeldReportRead()
+            try? await BoundedWait.until("the old dispatch-block read to finish after a failed switch") { await first.value }
+            throw error
+        }
         await transport.releaseHeldReportRead()
         try await BoundedWait.until("the old dispatch-block read to finish") { await first.value }
         #expect(model.selectedID == "task-2")
         #expect(model.dispatchBlocks.map(\.task_id) == ["task-2"])
+    }
+
+    @Test func stalledSecondSelectionReportsItsOwnTimeout() async throws {
+        let started = TestLatch(), release = TestLatch()
+        let transport = BlockTransport(secondGate: release, secondEntered: started)
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh()
+        let selection = Task {
+            try await selectTaskTwo(limit: .milliseconds(50)) { await model.select("task-2") }
+        }
+        defer { release.open(); selection.cancel() }
+        try await started.wait()
+        var message: String?
+        do {
+            try await BoundedWait.until("the selection timeout to surface", limit: .seconds(5)) {
+                try await selection.value
+            }
+        } catch let error as BoundedWait.TimedOut {
+            message = error.what
+        }
+        #expect(message == "task-2 selection to finish")
     }
 
     @Test func emptyHistoryDoesNotInventABlock() async throws {

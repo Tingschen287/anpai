@@ -569,7 +569,34 @@ private actor ConversationTransport: APITransport {
     return (model, transport, proof, token)
 }
 
+private final class BackoffIssueCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func record() { lock.withLock { value += 1 } }
+    var count: Int { lock.withLock { value } }
+}
+
+private enum BackoffIssueScope {
+    @TaskLocal static var capture: BackoffIssueCapture?
+}
+
 @MainActor struct ConversationTests {
+    @Test(.compactMapIssues { issue in
+        guard case .unconditional = issue.kind,
+              issue.comments.contains(where: { $0.rawValue == "No backoff window is open" }),
+              let capture = BackoffIssueScope.capture else { return issue }
+        capture.record()
+        return nil
+    })
+    func missingBackoffWindowRecordsTheDefaultIssue() async {
+        let transport = ConversationTransport()
+        let capture = BackoffIssueCapture()
+        await BackoffIssueScope.$capture.withValue(capture) {
+            _ = await transport.releaseBackoff()
+        }
+        #expect(capture.count == 1)
+    }
+
     @Test func missingBackoffWindowReportsAnIssueWithoutCrashing() async throws {
         let transport = ConversationTransport()
         let reported = TestLatch()
