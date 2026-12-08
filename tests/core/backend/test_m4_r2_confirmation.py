@@ -152,6 +152,19 @@ class CompletedRerunReceiptTests(unittest.TestCase):
         self.assertIsNotNone(self.backend.dispatch_ledger.graph_submission(run_id))
         return action_id, run_id
 
+    def test_nested_confirmation_never_calls_controller(self):
+        from core.backend import graph_dispatch, graph_rerun_confirmation, m3_routes
+
+        action_id, run_id = self._completed_but_unconfirmed('nested-confirmation')
+        action = self.store.get_action_invocation(action_id)
+        with self.store._write(), patch.object(graph_dispatch, '_controller') as controller:
+            self.assertFalse(graph_rerun_confirmation.confirm_completed(self.backend, action))
+            controller.assert_not_called()
+            self.assertIsNone(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'))
+        self.assertTrue(graph_rerun_confirmation.confirm_completed(self.backend, action))
+        self.assertEqual(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'),
+                         {'action_id': action_id, 'run_id': run_id})
+
     def test_controller_wait_does_not_block_unrelated_conversation(self):
         import subprocess
         import threading

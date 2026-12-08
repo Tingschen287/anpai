@@ -97,9 +97,8 @@ def confirm_completed(backend, action):
     try:
         action_id = action['id']
         # A nested caller must leave its transaction before asking the controller.
-        with store._lock:
-            if store._conn.in_transaction:
-                return False
+        if store.in_transaction():
+            return False
         with atomic(store):
             evidence = _local_evidence(backend, action_id)
         if evidence is None:
