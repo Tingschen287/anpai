@@ -49,6 +49,13 @@ class HealthJunkTests(unittest.TestCase):
             (root / name).write_bytes(b"junk")
         self.assertEqual(self.root_extras(root), [{"code": "root_extra", "path": "extra.tmp"}])
 
+    def test_junk_directories_are_still_reported(self):
+        for name in ("._notes", ".localized"):
+            with self.subTest(name=name):
+                root = self.directory()
+                (root / name).mkdir()
+                self.assertEqual(self.root_extras(root), [{"code": "root_extra", "path": name}])
+
     def test_near_miss_names_are_still_reported(self):
         for name in NEAR_MISS:
             with self.subTest(name=name):

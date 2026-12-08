@@ -14,6 +14,11 @@ SKELETON = Path(__file__).resolve().parent / "skeleton"
 BRIEF = "# 工作室\n\n记录当前目标、背景和约束。\n".encode("utf-8")
 
 
+def system_junk_name(name):
+    """Finder debris names. Only a regular file with one of these names is ignorable."""
+    return name in {".DS_Store", ".localized", "Icon\r"} or name.startswith("._")
+
+
 def _parts(value):
     if not isinstance(value, str) or not value or "\0" in value or "\\" in value:
         raise ValueError("invalid workspace path")
@@ -74,6 +79,9 @@ def _outside(root, expected_directories, expected_files):
                     directories.add(name)
                     visit(entry.path, name + "/")
                 elif entry.is_file(follow_symlinks=False):
+                    # Root-level junk files do not make an otherwise empty directory nonempty.
+                    if prefix == "" and system_junk_name(entry.name):
+                        continue
                     if name not in expected_files:
                         raise FileExistsError(str(root))
                     files[name] = Path(entry.path)

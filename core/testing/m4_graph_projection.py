@@ -2,8 +2,8 @@
 import asyncio
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
-import re
 
 from .safe_temp import fixture_data, isolated_fixture
 import sys
@@ -29,20 +29,47 @@ def check(condition, message):
         raise ValueError(message)
 
 
-# The frozen M4 driver treats these words in the control error as "入口未接线".
-# Break only the added scene so a real step failure still prints "step 返回失败".
-_DRIVER_ENTRY_WORDS = re.compile(r'unknown|not implemented|unsupported', re.I)
+_DIAG_KEEP = 20
+# The frozen driver classifies an error containing "unknown" as "入口未接线".
+# The request name stays unknown-state; only the label shown beside it changes.
+_DISPLAY_PHASE = {'unknown-state': 'invalid-state'}
 
 
-def _keep_step_failure_line(text):
-    return _DRIVER_ENTRY_WORDS.sub(lambda match: match.group(0)[0] + '\u200b' + match.group(0)[1:], text)
+def _display_phase(phase):
+    return _DISPLAY_PHASE.get(phase, phase)
 
 
-def _dump(value):
-    try:
-        return json.dumps(value, ensure_ascii=False, default=str)
-    except (TypeError, ValueError):
-        return repr(value)
+def _scrub(value):
+    """Drop nothing but a home-directory prefix. Other paths stay as written."""
+    home = str(Path.home())
+    if isinstance(value, str):
+        return value.replace(home, '~')
+    if isinstance(value, dict):
+        return {_scrub(key): _scrub(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub(item) for item in value]
+    return value
+
+
+def _diag_directory():
+    chosen = os.environ.get('ANPAI_TEST_DIAG_DIR')
+    if chosen:
+        return Path(chosen)
+    return Path(os.environ.get('TMPDIR') or '/tmp') / 'anpai-m4-step-failures'
+
+
+def _persist_step_failure(record):
+    """Best-effort. A write error must not change the step failure itself."""
+    directory = _diag_directory()
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    name = f'{time.strftime("%Y%m%dT%H%M%S")}-{time.time_ns()}.json'
+    temporary = directory / f'.{name}.tmp'
+    temporary.write_text(json.dumps(_scrub(record), ensure_ascii=False, default=str), encoding='utf-8')
+    os.chmod(temporary, 0o600)
+    temporary.replace(directory / name)
+    kept = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix == '.json')
+    for stale in kept[:-_DIAG_KEEP]:
+        stale.unlink(missing_ok=True)
 
 
 class GraphProjection:
@@ -203,6 +230,8 @@ class GraphProjection:
             row = self.call('post_reviews', {'task_id': self.task, 'revision': revision or task['revision'],
                             'verdict': 'pass', 'notes_ref': self.notes}, {'X-Anpai-Session': token})
         except APIError as exc:
+            if not (error is not None and exc.code == error):
+                self._failed_reply = {'status': exc.status, 'code': exc.code, 'message': exc.message}
             check(error is not None and exc.code == error, 'review request hit the wrong guard')
             return
         check(error is None, 'invalid local review was recorded')
@@ -297,25 +326,25 @@ class GraphProjection:
         return found
 
     def _failure_text(self, phase, exc):
-        # Original sentence stays on the first line. Scene follows, so the frozen
-        # driver line "step 返回失败" is unchanged and the evidence is on the next lines.
+        # The socket error stays the original sentence. The frozen driver prints
+        # that as "step 返回失败" and then deletes its temp dir, so the scene
+        # also goes to a directory that outlives the run.
+        head = str(exc) if type(exc) is ValueError else f'{type(exc).__name__}: {exc}'
         try:
-            state = {
-                'probe': self.probe,
-                'task': getattr(self, 'task', None),
-                'started': self.started,
-                'scan': self.scan[1] if self.scan else None,
-                'inject_errors': self._inject_errors(),
-            }
-            scene = '\n'.join((
-                f'phase={phase}',
-                'raw=' + _dump(self._failed_reply),
-                'state=' + _dump(state),
-            ))
-            head = str(exc) if type(exc) is ValueError else f'{type(exc).__name__}: {exc}'
-            return f'{head}\n{_keep_step_failure_line(scene)}'
+            _persist_step_failure({
+                'phase': _display_phase(phase),
+                'request': phase,
+                'raw': self._failed_reply,
+                'state': {
+                    'probe': self.probe,
+                    'task': getattr(self, 'task', None),
+                    'scan': self.scan[1] if self.scan else None,
+                    'inject_errors': self._inject_errors(),
+                },
+            })
         except Exception:
-            return str(exc) if type(exc) is ValueError else f'{type(exc).__name__}: {exc}'
+            pass
+        return head
 
     def step(self, request):
         check(self.started and request.keys() == {'op', 'cmd', 'name'}, 'invalid Graph projection phase')

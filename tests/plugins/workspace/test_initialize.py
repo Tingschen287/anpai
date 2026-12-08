@@ -114,6 +114,42 @@ class InitializeTests(unittest.TestCase):
                     self.initialize(target)
                 self.assertEqual(snapshot(case), before)
 
+    def test_only_system_junk_files_count_as_empty(self):
+        target = self.root / "junk-only"
+        target.mkdir()
+        for name in (".DS_Store", "._synthetic", ".localized", "Icon\r"):
+            (target / name).write_bytes(b"junk")
+        result = self.initialize(target)
+        self.assertRegex(result["id"], re.compile(r"^[A-Za-z0-9_.:-]+$"))
+        self.assertTrue((target / "README.md").is_file())
+        self.assertTrue((target / "00.projects").is_dir())
+        self.assertTrue((target / BRIEF).is_file())
+        for name in (".DS_Store", "._synthetic", ".localized", "Icon\r"):
+            self.assertEqual((target / name).read_bytes(), b"junk")
+        before = snapshot(target)
+        self.assertEqual(self.initialize(target), result)
+        self.assertEqual(snapshot(target), before)
+
+    def test_system_junk_directory_still_conflicts(self):
+        target = self.root / "junk-dir"
+        target.mkdir()
+        (target / ".localized").mkdir()
+        (target / "._notes").mkdir()
+        before = snapshot(target)
+        with self.assertRaises(FileExistsError):
+            self.initialize(target)
+        self.assertEqual(snapshot(target), before)
+
+    def test_junk_file_plus_other_entry_still_conflicts(self):
+        target = self.root / "mixed"
+        target.mkdir()
+        (target / ".DS_Store").write_bytes(b"junk")
+        (target / "extra.tmp").write_bytes(b"keep")
+        before = snapshot(target)
+        with self.assertRaises(FileExistsError):
+            self.initialize(target)
+        self.assertEqual(snapshot(target), before)
+
     def test_same_names_different_bytes_still_conflict(self):
         target = self.root / "replay"
         self.initialize(target)
