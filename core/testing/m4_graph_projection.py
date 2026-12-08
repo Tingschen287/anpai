@@ -43,7 +43,7 @@ def _display_phase(phase):
 
 
 def _scrub_text(value, home):
-    """Replace a home path only when the next character ends it or starts a child."""
+    """Replace a home path only when both sides are a path boundary."""
     if not home:
         return value
     parts = []
@@ -54,12 +54,18 @@ def _scrub_text(value, home):
             parts.append(value[start:])
             return ''.join(parts)
         end = found + len(home)
+        before = found == 0 or not _path_char(value[found - 1])
+        after = end == len(value) or value[end] == '/'
         parts.append(value[start:found])
-        if end == len(value) or value[end] == '/':
+        if before and after:
             parts.append('~')
         else:
             parts.append(value[found:end])
         start = end
+
+
+def _path_char(character):
+    return character.isalnum() or character in '._-'
 
 
 def _scrub(value):
@@ -174,9 +180,21 @@ def _write_durable(directory, payload):
             pass
 
 
-def _persist_step_failure(record):
+# Tests point this at their own directories. None keeps the production locations.
+_directories_for_test = None
+
+
+def _persist_step_failure(record, directories=None):
     """Best-effort. A write error must not change the step failure itself."""
     payload = json.dumps(_scrub(record), ensure_ascii=False, default=str)
+    chosen = directories if directories is not None else _directories_for_test
+    if chosen is not None:
+        for directory in chosen:
+            try:
+                _write_diag(Path(directory), payload)
+            except Exception:
+                pass
+        return
     try:
         _write_diag(_diag_directory(), payload)
     except Exception:

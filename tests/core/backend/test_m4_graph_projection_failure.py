@@ -4,11 +4,11 @@ import os
 from pathlib import Path
 import stat
 import tempfile
-import time
 import unittest
 from unittest.mock import patch
 
 from core.api import APIError
+from core.testing import m4_graph_projection as projection
 from core.testing.m4_graph_projection import (
     GraphProjection, _claim_private, _persist_step_failure, check,
 )
@@ -34,29 +34,56 @@ def _fresh(directory):
 
 
 class StepFailureSceneTests(unittest.TestCase):
-    started = time.time()
+    @classmethod
+    def setUpClass(cls):
+        # Stands in for /private/tmp/anpai-test-diag-<uid>/m4-step/. Nothing here may change.
+        cls._stand_in = tempfile.TemporaryDirectory()
+        cls.stand_in = Path(cls._stand_in.name)
+        cls.kept_json = cls.stand_in / "m4-step-failure-000-kept.json"
+        cls.kept_txt = cls.stand_in / "m4-step-failure-000-kept.txt"
+        cls.kept_json.write_text('{"kept": true}', encoding="utf-8")
+        cls.kept_txt.write_text("keep", encoding="utf-8")
+        cls._durable = patch(
+            "core.testing.m4_graph_projection._durable_directory",
+            return_value=cls.stand_in,
+        )
+        cls._durable.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        try:
+            names = sorted(path.name for path in cls.stand_in.iterdir())
+            if names != ["m4-step-failure-000-kept.json", "m4-step-failure-000-kept.txt"]:
+                raise AssertionError(names)
+            if cls.kept_json.read_text(encoding="utf-8") != '{"kept": true}':
+                raise AssertionError("prefixed json changed")
+            if cls.kept_txt.read_text(encoding="utf-8") != "keep":
+                raise AssertionError("prefixed txt changed")
+        finally:
+            cls._durable.stop()
+            cls._stand_in.cleanup()
 
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.diag = Path(temporary.name)
-        self.environ = patch.dict(os.environ, {"ANPAI_TEST_DIAG_DIR": str(self.diag)})
-        self.environ.start()
-        self.addCleanup(self.environ.stop)
+        self.primary = self.diag / "primary"
+        self.durable = self.diag / "durable"
+        self.primary.mkdir()
+        self.durable.mkdir()
+        projection._directories_for_test = (self.primary, self.durable)
+        self.addCleanup(self._clear_directories)
+
+    @staticmethod
+    def _clear_directories():
+        projection._directories_for_test = None
 
     def tearDown(self):
-        root = Path(f"/private/tmp/anpai-test-diag-{os.getuid()}/m4-step")
-        if not root.is_dir() or root.is_symlink():
-            return
-        for path in root.glob("m4-step-failure-*"):
-            try:
-                if path.lstat().st_mtime >= self.started - 1 and stat.S_ISREG(path.lstat().st_mode):
-                    path.unlink()
-            except OSError:
-                pass
+        # The temporary directory above is the only thing this case removes.
+        projection._directories_for_test = None
 
     def written(self):
-        return sorted(path for path in self.diag.iterdir()
+        return sorted(path for path in self.primary.iterdir()
                       if path.name.startswith("m4-step-failure-") and path.suffix == ".json")
 
     def test_fake_failure_response_is_stored_without_rewriting(self):
@@ -142,12 +169,17 @@ class StepFailureSceneTests(unittest.TestCase):
             _persist_step_failure({
                 "phase": "duplicate",
                 "request": "duplicate",
-                "raw": {"kept": "/home/fixture-other/x", "trimmed": "/home/fixture/x"},
-                "state": {},
+                "raw": {
+                "kept": "/home/fixture-other/x",
+                "trimmed": "/home/fixture/x",
+                "nested": "/tmp/home/fixture/x",
+            },
+            "state": {},
             })
         saved = json.loads(self.written()[0].read_text(encoding="utf-8"))
         self.assertEqual(saved["raw"]["kept"], "/home/fixture-other/x")
         self.assertEqual(saved["raw"]["trimmed"], "~/x")
+        self.assertEqual(saved["raw"]["nested"], "/tmp/home/fixture/x")
 
     def test_private_directory_refuses_a_symlink(self):
         real = self.diag / "real"
@@ -176,7 +208,7 @@ class StepFailureSceneTests(unittest.TestCase):
         self.assertEqual(self.written(), [])
 
     def test_only_the_newest_twenty_diag_files_remain(self):
-        other = self.diag / "000-other.json"
+        other = self.primary / "000-other.json"
         other.write_text("{}", encoding="utf-8")
         for index in range(21):
             _persist_step_failure({"phase": "duplicate", "n": index, "raw": None, "state": {}})
@@ -185,6 +217,12 @@ class StepFailureSceneTests(unittest.TestCase):
         saved = [json.loads(path.read_text(encoding="utf-8"))["n"] for path in files]
         self.assertEqual(saved, list(range(1, 21)))
         self.assertEqual(other.read_text(encoding="utf-8"), "{}")
+
+    def test_z_stand_in_real_directory_keeps_its_old_file(self):
+        self.assertEqual(self.kept_json.read_text(encoding="utf-8"), '{"kept": true}')
+        self.assertEqual(self.kept_txt.read_text(encoding="utf-8"), "keep")
+        self.assertEqual(sorted(path.name for path in self.stand_in.iterdir()), [
+            "m4-step-failure-000-kept.json", "m4-step-failure-000-kept.txt"])
 
 
 if __name__ == "__main__":
