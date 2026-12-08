@@ -171,6 +171,6 @@ extension TestScratchTests {
         let latch = TestLatch()
         let waiter = Task { try await latch.wait(limit: .seconds(5)) }
         latch.open()
-        try await BoundedWait.until("the latch waiter to return") { try await waiter.value }
+        try await waiter.value
     }
 }

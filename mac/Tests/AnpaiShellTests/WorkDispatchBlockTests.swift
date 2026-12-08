@@ -17,11 +17,11 @@ private actor BlockTransport: APITransport {
     private var firstReportHeld = false
     private var heldReport: CheckedContinuation<Void, Never>?
     private var reportWaiters: [ReportWaiter] = []
-    private let secondGate: TestLatch?
+    private let secondGate: AsyncStream<Void>?
     private let secondEntered: TestLatch?
 
     init(options: Options = .init(), unavailable: Bool = false,
-         secondGate: TestLatch? = nil, secondEntered: TestLatch? = nil) {
+         secondGate: AsyncStream<Void>? = nil, secondEntered: TestLatch? = nil) {
         self.options = options
         self.blocksUnavailable = unavailable
         self.secondGate = secondGate
@@ -83,7 +83,8 @@ private actor BlockTransport: APITransport {
             }
             if path.contains("task-2"), let secondGate {
                 secondEntered?.open()
-                try await secondGate.wait()
+                // The test releases this stream explicitly; it has no competing deadline.
+                for await _ in secondGate {}
             }
             if blocksUnavailable { throw URLError(.notConnectedToInternet) }
             let taskID = path.contains("task-1") ? "task-1" : "task-2"
@@ -202,21 +203,20 @@ private actor BlockTransport: APITransport {
     }
 
     @Test func stalledSecondSelectionReportsItsOwnTimeout() async throws {
-        let started = TestLatch(), release = TestLatch()
-        let transport = BlockTransport(secondGate: release, secondEntered: started)
+        let started = TestLatch()
+        let (gate, release) = AsyncStream<Void>.makeStream()
+        let transport = BlockTransport(secondGate: gate, secondEntered: started)
         let (client, token) = try client(transport)
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkModel(client: client)
         await model.refresh()
         let selection = Task { await model.select("task-2") }
-        defer { release.open(); selection.cancel() }
+        defer { release.finish(); selection.cancel() }
         // Start the one-second guard only after the request is actually held; scheduling cannot beat it.
         try await started.wait()
         var message: String?
         do {
-            try await BoundedWait.until("the selection timeout to surface", limit: .seconds(10)) {
-                try await selectTaskTwo(selection, limit: .seconds(1))
-            }
+            try await selectTaskTwo(selection, limit: .seconds(1))
         } catch let error as BoundedWait.TimedOut {
             message = error.what
         }
