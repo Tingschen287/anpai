@@ -619,7 +619,8 @@ private enum BackoffIssueScope {
         try await parked.wait()
         let second = Task { try await transport.pauseBackoff(.seconds(8)) }
         defer { second.cancel() }
-        try await BoundedWait.until("the next backoff to open") { try await waiter.value }
+        // waitForBackoff already has a bound; preserve its error without racing another timer.
+        try await waiter.value
         #expect(await transport.openBackoffWindows == [1])
         await transport.releaseBackoff()
         try await BoundedWait.until("the second backoff to finish") { try await second.value }

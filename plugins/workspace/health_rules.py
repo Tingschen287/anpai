@@ -6,7 +6,7 @@ import runpy
 import stat
 import sys
 
-from initialize import BRIEF, DIRECTORIES
+from initialize import BRIEF, DIRECTORIES, system_junk_name
 
 
 # Workspace AGENTS.md §1 and the generated studio created by initialize.
@@ -110,8 +110,15 @@ def check_graph(files, path):
         yield "chain_hash", location
 
 
+def _ignored_root_file(name, info):
+    # Only regular files. A directory named .localized or ._notes is still an extra.
+    return stat.S_ISREG(info.st_mode) and system_junk_name(name)
+
+
 def root_extras(files):
-    extras = {path for path in files.entries if len(path) == 1 and path[0] not in ROOT_ALLOWED}
+    extras = {path for path in files.entries
+              if len(path) == 1 and path[0] not in ROOT_ALLOWED
+              and not _ignored_root_file(path[0], files.entries[path])}
     studios = {path for path in extras if stat.S_ISDIR(files.entries[path].st_mode)}
     if studios:
         for path, info in files.entries.items():
