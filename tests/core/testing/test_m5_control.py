@@ -157,8 +157,14 @@ class M5ControlTests(unittest.TestCase):
         for _ in range(2):
             result = command('seed', project='fixture', facts=facts)
             self.assertTrue(result['ok'], result)
+        status, other_handoff = self.http(base, '/v1/content', token,
+                                           payload={'media_type': 'text/plain', 'text': 'Synthetic other handoff'})
+        self.assertEqual(status, 201)
+        self.assertNotEqual(other_handoff['path'], facts[2]['ref'])
         self.assertTrue(command('seed', project='other', facts=[
-            fact | {'id': 'other-' + fact['id']} for fact in facts])['ok'])
+            fact | {'id': 'other-' + fact['id'],
+                    'ref': other_handoff['path'] if fact['kind'] == 'handoff' else fact['ref']}
+            for fact in facts])['ok'])
         before = command('observe', channel='facts', project='fixture')['records']
         self.assertEqual(before['items'], facts)
         self.assertTrue(before['version'])
@@ -166,7 +172,11 @@ class M5ControlTests(unittest.TestCase):
                              ('inbox', 'decision'), ('handoff/export', 'handoff')]:
             status, body = self.http(base, f'/v1/views/{suffix}?project=fixture', token)
             self.assertEqual(status, 200)
-            self.assertIn(f'fixture-{kind}', body['markdown'])
+            if suffix == 'handoff/export':
+                self.assertIn(facts[2]['ref'], body['markdown'])
+                self.assertNotIn(other_handoff['path'], body['markdown'])
+            else:
+                self.assertIn(f'fixture-{kind}', body['markdown'])
             self.assertNotIn('other-fixture', body['markdown'])
         status, _ = self.http(base, '/v1/actions', token,
                               payload={'target': {'kind': 'core'}, 'action': 'rebuild_views',
