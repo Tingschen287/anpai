@@ -85,10 +85,10 @@ struct SchedulePlanEntry: Codable, Equatable, Identifiable, Sendable {
 }
 
 /// A plan form. New plans are created through `POST /v1/plugins/schedule/plans`.
-/// The service contract currently has no update or delete operation, so a
-/// saved plan is read-only here; `edit` only loads it for display.
+/// `edit` loads a saved plan read-only; `reschedule` loads it so its time can be
+/// changed through `PATCH /v1/plugins/schedule/plans/{id}` under its revision.
 struct SchedulePlanDraft: Equatable, Sendable {
-    enum Mode: Equatable, Sendable { case create, edit }
+    enum Mode: Equatable, Sendable { case create, edit, reschedule }
     var mode: Mode
     var id: String
     var kind: String
@@ -96,7 +96,7 @@ struct SchedulePlanDraft: Equatable, Sendable {
     var timezone: String
     var baseRevision: Int?
 
-    var displayID: String { mode == .edit ? PanelDisplayText.display(id) : id }
+    var displayID: String { mode == .create ? id : PanelDisplayText.display(id) }
 
     static let kinds = ["daily", "weekly", "health", "pull"]
 
@@ -156,9 +156,17 @@ final class PluginSettingsModel {
     private struct PlanBody: Encodable, Sendable {
         let id: String; let kind: String; let schedule: String; let timezone: String
     }
+    /// The body of a saved plan's change: the id is the path, the revision is If-Match.
+    private struct PlanUpdateBody: Encodable, Sendable {
+        let kind: String; let schedule: String; let timezone: String
+    }
+    private enum PlanWrite: Sendable {
+        case create(PlanBody)
+        case update(id: String, body: PlanUpdateBody)
+    }
     private struct PendingPlanWrite: Sendable {
         let draft: SchedulePlanDraft
-        let body: PlanBody
+        let write: PlanWrite
         let key: String
     }
 
@@ -379,16 +387,28 @@ final class PluginSettingsModel {
         planConflict = false
     }
 
-    /// Loading a saved plan into the form is local only. The service contract
-    /// has no plan update operation, so the UI marks saving an existing plan
-    /// unavailable instead of inventing a route.
+    /// Loading a saved plan into the form is local only: `edit` is the read-only
+    /// view and saving it sends nothing. `beginPlanReschedule` is the form that
+    /// changes a saved plan.
     func beginPlanEdit(_ id: String) {
         guard !scheduleSaving, pendingPlan == nil, let plan = plans.first(where: { $0.id == id }) else { return }
         planDraft = SchedulePlanDraft(mode: .edit, id: plan.id, kind: plan.kind,
                                       schedule: PanelDisplayText.display(plan.schedule),
                                       timezone: PanelDisplayText.display(plan.timezone),
                                       baseRevision: plan.revision)
-        planMessage = "服务暂未提供计划修改接口；可取消后新建计划"
+        planMessage = nil
+        planConflict = false
+    }
+
+    /// Load a saved plan so its time can be changed and saved under the
+    /// revision it was loaded from. The id and kind stay as saved.
+    func beginPlanReschedule(_ id: String) {
+        guard !scheduleSaving, pendingPlan == nil, let plan = plans.first(where: { $0.id == id }) else { return }
+        planDraft = SchedulePlanDraft(mode: .reschedule, id: plan.id, kind: plan.kind,
+                                      schedule: PanelDisplayText.display(plan.schedule),
+                                      timezone: PanelDisplayText.display(plan.timezone),
+                                      baseRevision: plan.revision)
+        planMessage = nil
         planConflict = false
     }
 
@@ -415,11 +435,8 @@ final class PluginSettingsModel {
 
     func savePlan() async {
         guard let draft = planDraft, !scheduleSaving else { return }
-        guard draft.mode == .create else {
-            planMessage = PanelDisplayText.display("服务暂未提供计划修改接口")
-            planConflict = true
-            return
-        }
+        // The read-only view of a saved plan never writes; it has no pending write either.
+        guard draft.mode != .edit else { return }
         let pending: PendingPlanWrite
         if let existing = pendingPlan {
             pending = existing
@@ -429,16 +446,35 @@ final class PluginSettingsModel {
                 planConflict = false
                 return
             }
-            pending = PendingPlanWrite(draft: draft,
-                body: PlanBody(id: draft.id, kind: draft.kind, schedule: draft.schedule, timezone: draft.timezone),
-                key: UUID().uuidString)
+            let write: PlanWrite
+            switch draft.mode {
+            case .create:
+                write = .create(PlanBody(id: draft.id, kind: draft.kind,
+                                         schedule: draft.schedule, timezone: draft.timezone))
+            case .reschedule:
+                // A saved plan is changed under the revision it was loaded from.
+                guard draft.baseRevision != nil else { return }
+                write = .update(id: draft.id, body: PlanUpdateBody(kind: draft.kind, schedule: draft.schedule,
+                                                                   timezone: draft.timezone))
+            case .edit:
+                return
+            }
+            pending = PendingPlanWrite(draft: draft, write: write, key: UUID().uuidString)
             pendingPlan = pending
         }
         scheduleSaving = true
         defer { scheduleSaving = false }
         do {
-            let saved = try await client.write(["v1", "plugins", "schedule", "plans"], method: .post,
-                                               body: pending.body, key: pending.key, as: SchedulePlanEntry.self)
+            let saved: SchedulePlanEntry
+            switch pending.write {
+            case .create(let body):
+                saved = try await client.write(["v1", "plugins", "schedule", "plans"],
+                                               body: body, key: pending.key, as: SchedulePlanEntry.self)
+            case .update(let id, let body):
+                saved = try await client.write(["v1", "plugins", "schedule", "plans", id], method: .patch,
+                                               body: body, key: pending.key,
+                                               version: pending.draft.baseRevision, as: SchedulePlanEntry.self)
+            }
             plans.removeAll { $0.id == saved.id }
             plans.append(saved)
             plans.sort { $0.id < $1.id }
