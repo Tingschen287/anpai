@@ -185,7 +185,9 @@ class M3Runtime:
         self._workspace_lock = asyncio.Lock()
         self._schedule_lock = asyncio.Lock()
         self._schedule_task = None
+        # Scan progress in memory, tagged with the plan revision it was made under.
         self._schedule_through = {}
+        self._schedule_through_revision = {}
         self._schedule_expected = {}
         self._schedule_receipts = []
         self.loop = self.thread = None
@@ -515,7 +517,11 @@ class M3Runtime:
                                                         clock, retry=True)
                 complete = complete and accepted
             for plan_id, item in items.items():
-                cutoff = max(item['after_utc'], self._schedule_through.get(plan_id, ''))
+                cutoff = item['after_utc']
+                # Progress belongs to the definition that was scanned. A changed plan
+                # starts over from its change, exactly as it does after a restart.
+                if self._schedule_through_revision.get(plan_id, item['revision']) == item['revision']:
+                    cutoff = max(cutoff, self._schedule_through.get(plan_id, ''))
                 if utc <= cutoff:
                     continue
                 plan = schedule_rules.Plan.parse({key: item[key] for key in schedule_rules.PLAN_FIELDS})
@@ -524,6 +530,7 @@ class M3Runtime:
                     accepted = await self._attempt_schedule(item, nominal, clock, retry=False)
                     complete = complete and accepted
                 self._schedule_through[plan_id] = utc
+                self._schedule_through_revision[plan_id] = item['revision']
             return complete
 
     async def _attempt_schedule(self, item, nominal, clock, *, retry):
@@ -532,12 +539,16 @@ class M3Runtime:
         if self._halt.is_set():
             return False
         slot = schedule_rules.utc_stamp(nominal)
-        seq = self.plans.claim_attempt(item['id'], slot, clock(), retry=retry)
+        # A scan that read the definition before a change never claims or retries the
+        # old slot, and a retry never carries a definition newer than its own attempt.
+        seq = self.plans.claim_attempt(item['id'], slot, clock(), retry=retry,
+                                       revision=item.get('revision'))
         if seq is None:
             return True
         plan = schedule_rules.Plan.parse({key: item[key] for key in schedule_rules.PLAN_FIELDS})
         event = plan.event(nominal)
-        window = item | {'after_utc': schedule_rules.utc_stamp(nominal - timedelta(seconds=1))}
+        window = {key: item[key] for key in schedule_rules.PLAN_FIELDS}
+        window['after_utc'] = schedule_rules.utc_stamp(nominal - timedelta(seconds=1))
         c = self.schedule_builtin
         accepted = False
         self._schedule_expected = {event['dedupe_key']: event}
