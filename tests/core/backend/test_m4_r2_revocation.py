@@ -225,3 +225,443 @@ class RerunRevocationTests(unittest.TestCase):
         self.assertNotEqual(self.store.get_turn(outer.id)['state'], 'failed')
         _, view = self.backend.handle('get_action_invocation', {'id': action['id']}, {}, None, {})
         self.assertEqual(view['status'], 'unknown')
+
+    def _complete_late_prompt(self, key):
+        import os
+
+        action, outer, gate, native, reader, writer = self._guarded_pipe(key)
+        prompt = b'synthetic complete prompt'
+        native._rerun_input_guard.expect(len(prompt))
+        self.assertEqual(gate.write(native, writer, prompt, check_running=True), len(prompt))
+        self.assertEqual(os.read(reader, 128), prompt)
+        self.assertTrue(native._rerun_input_guard.done.is_set())
+        self.assertEqual(outer._rerun_send_outcome, 'sent')
+        self.assertEqual(self.store.get_turn(outer.id)['state'], 'running')
+        return action
+
+    def _restart_backend(self):
+        from core.backend import Backend, ledger
+        from core.testing import TestMode, load
+
+        root = self.fixture.root
+        self.backend.close()
+        self.store.close()
+        self.store = ledger(root / 'data')
+        self.addCleanup(self.store.close)
+        mode = TestMode(load(root / 'test.json'))
+        self.backend = Backend(self.store, root / 'data', mode.connectors(self.store, root / 'workspace', root / 'data'))
+        self.addCleanup(self.backend.close)
+        mode.attach(self.backend)
+        mode.prepare()
+        self.backend.start()
+        self.fixture.backend, self.fixture.store, self.fixture.testmode = self.backend, self.store, mode
+        self.fixture.wait(lambda: self.backend.m3.graph_builtin is not None
+                          and self.backend.m3.graph_builtin.state == 'running')
+
+    def test_late_complete_prompt_is_confirmed_on_read_and_same_key_retry(self):
+        from core.backend import m3_routes
+
+        key = 'late-complete-input'
+        action = self._complete_late_prompt(key)
+        run_id = self.fixture._runs()[0]['id']
+        status, view = self.backend.handle('get_action_invocation', {'id': action['id']}, {}, None, {})
+        self.assertEqual((status, view['id'], view['status']), (200, action['id'], 'succeeded'))
+        self.assertEqual(m3_routes._rerun_receipt(self.backend, action['id'], 'confirmed'),
+                         {'action_id': action['id'], 'run_id': run_id})
+        status, replay = self.action('legal', key)
+        self.assertEqual((status, replay['id'], replay['status']), (201, action['id'], 'succeeded'))
+        self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 0))
+
+    def test_late_complete_prompt_confirmation_survives_service_restart(self):
+        from core.backend import m3_routes
+
+        key = 'late-complete-before-restart'
+        action = self._complete_late_prompt(key)
+        run_id = self.fixture._runs()[0]['id']
+        self._restart_backend()
+        self.assertEqual(m3_routes._rerun_receipt(self.backend, action['id'], 'confirmed'),
+                         {'action_id': action['id'], 'run_id': run_id})
+        status, view = self.backend.handle('get_action_invocation', {'id': action['id']}, {}, None, {})
+        self.assertEqual((status, view['id'], view['status']), (200, action['id'], 'succeeded'))
+        status, replay = self.action('legal', key)
+        self.assertEqual((status, replay['id'], replay['status']), (201, action['id'], 'succeeded'))
+        self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 0))
+
+    def test_pending_native_input_after_activate_failure_is_confirmed(self):
+        import threading
+        from core.backend import m3_routes
+
+        key = 'writer-queued-activate-failed'
+        entered, release, written = (threading.Event() for _ in range(3))
+        driver = self.backend.connectors['fake']
+        gate = driver.claude.gate
+        write = gate.write
+        activate = dispatching._activate
+
+        def delayed_write(turn, fd, data, **kwargs):
+            if kwargs.get('check_running'):
+                entered.set()
+                if not release.wait(15):
+                    raise RuntimeError('synthetic writer barrier expired')
+            sent = write(turn, fd, data, **kwargs)
+            if kwargs.get('check_running') and turn._rerun_input_guard.done.is_set():
+                written.set()
+            return sent
+
+        def fail_after_queue(backend, pending):
+            activate(backend, pending)
+            self.assertTrue(entered.wait(5), 'native writer was not queued')
+            raise TimeoutError('synthetic activation result lost before input')
+
+        try:
+            with patch.object(gate, 'write', side_effect=delayed_write), \
+                    patch.object(dispatching, '_activate', side_effect=fail_after_queue):
+                with self.assertRaises(APIError) as error:
+                    self.action('legal', key)
+                self.assertEqual((error.exception.status, error.exception.code), (409, 'GRAPH_RERUN_UNCONFIRMED'))
+                action_id = self.store.list_action_invocations()['items'][0]['id']
+                run_id = self.fixture._runs()[0]['id']
+                self.assertEqual(self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})[1]['status'],
+                                 'unknown')
+                self.assertIsNone(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'))
+                self.assertEqual(self.fixture._launches(), [])
+                release.set()
+                self.assertTrue(written.wait(10), 'queued native input was not completely written')
+                self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+                status, view = self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})
+                self.assertEqual((status, view['id'], view['status']), (200, action_id, 'succeeded'))
+                self.assertEqual(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'),
+                                 {'action_id': action_id, 'run_id': run_id})
+                status, replay = self.action('legal', key)
+                self.assertEqual((status, replay['id'], replay['status']), (201, action_id, 'succeeded'))
+                self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 1))
+        finally:
+            release.set()
+            self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+            self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'handoff'})
+
+    def test_timeout_and_completed_writer_race_still_persists_confirmation(self):
+        import threading
+        from core.backend import m3_routes
+        from core.connectors import service as cli_service
+
+        key = 'timeout-and-complete-race'
+        completed = threading.Event()
+        driver = self.backend.connectors['fake']
+        gate = driver.claude.gate
+        write = gate.write
+        make_guard = cli_service.rerun_input_guard
+        activate = dispatching._activate
+
+        def completed_write(turn, fd, data, **kwargs):
+            sent = write(turn, fd, data, **kwargs)
+            if kwargs.get('check_running') and turn._rerun_input_guard.done.is_set():
+                completed.set()
+            return sent
+
+        def racing_guard(turn):
+            guard = make_guard(turn)
+            if guard is not None:
+                def timeout_at_completion(_timeout):
+                    if not completed.wait(10):
+                        raise RuntimeError('synthetic writer did not complete')
+                    # Simulate wait timing out just before the writer signalled.
+                    return False
+                guard.done.wait = timeout_at_completion
+            return guard
+
+        def lose_reply(backend, pending):
+            activate(backend, pending)
+            self.assertTrue(completed.is_set())
+            raise TimeoutError('synthetic activation reply lost')
+
+        try:
+            with patch.object(cli_service, 'rerun_input_guard', side_effect=racing_guard), \
+                    patch.object(gate, 'write', side_effect=completed_write), \
+                    patch.object(dispatching, '_activate', side_effect=lose_reply):
+                with self.assertRaises(APIError) as error:
+                    self.action('legal', key)
+                self.assertEqual((error.exception.status, error.exception.code), (409, 'GRAPH_RERUN_UNCONFIRMED'))
+                action_id = self.store.list_action_invocations()['items'][0]['id']
+                run_id = self.fixture._runs()[0]['id']
+                self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+                self.assertEqual(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'),
+                                 {'action_id': action_id, 'run_id': run_id})
+                status, view = self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})
+                self.assertEqual((status, view['id'], view['status']), (200, action_id, 'succeeded'))
+                status, replay = self.action('legal', key)
+                self.assertEqual((status, replay['id'], replay['status']), (201, action_id, 'succeeded'))
+                self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 1))
+        finally:
+            self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+            self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'handoff'})
+
+    def test_timed_out_input_confirmation_survives_run_settling_first(self):
+        import threading
+        from core.backend import m3_routes
+        from core.connectors import service as cli_service
+
+        key = 'timeout-after-run-settled'
+        completed, settled = threading.Event(), threading.Event()
+        driver = self.backend.connectors['fake']
+        gate = driver.claude.gate
+        write = gate.write
+        make_guard = cli_service.rerun_input_guard
+        activate = dispatching._activate
+        transition = self.store.transition_run
+
+        def completed_write(turn, fd, data, **kwargs):
+            sent = write(turn, fd, data, **kwargs)
+            if kwargs.get('check_running') and turn._rerun_input_guard.done.is_set():
+                completed.set()
+            return sent
+
+        def observed_transition(run_id, status, **kwargs):
+            result = transition(run_id, status, **kwargs)
+            if status == 'done':
+                settled.set()
+            return result
+
+        def racing_guard(turn):
+            guard = make_guard(turn)
+            if guard is not None:
+                def timeout_after_settlement(_timeout):
+                    if not completed.wait(10):
+                        raise RuntimeError('synthetic writer did not complete')
+                    self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+                    self.fixture.testmode.inject(turn.session['id'], {'steps': []})
+                    if not settled.wait(10):
+                        raise RuntimeError('synthetic run did not settle')
+                    self.assertEqual(self.store.get_turn(turn.id)['state'], 'succeeded')
+                    self.assertEqual(self.store.get_run(turn.id)['status'], 'done')
+                    # Reproduce the waiter losing the race to completion and settlement.
+                    return False
+                guard.done.wait = timeout_after_settlement
+            return guard
+
+        def lose_reply(backend, pending):
+            activate(backend, pending)
+            self.assertTrue(settled.is_set())
+            raise TimeoutError('synthetic activation reply lost')
+
+        with patch.object(cli_service, 'rerun_input_guard', side_effect=racing_guard), \
+                patch.object(gate, 'write', side_effect=completed_write), \
+                patch.object(self.store, 'transition_run', side_effect=observed_transition), \
+                patch.object(dispatching, '_activate', side_effect=lose_reply):
+            with self.assertRaises(APIError) as error:
+                self.action('legal', key)
+            self.assertEqual((error.exception.status, error.exception.code), (409, 'GRAPH_RERUN_UNCONFIRMED'))
+            action_id = self.store.list_action_invocations()['items'][0]['id']
+            run_id = self.fixture._runs()[0]['id']
+            self.assertEqual(self.store.get_turn(run_id)['state'], 'succeeded')
+            self.assertEqual(self.store.get_run(run_id)['status'], 'done')
+            self.assertIsNone(self.backend.dispatch_ledger.graph_submission(run_id))
+            self.assertEqual(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'),
+                             {'action_id': action_id, 'run_id': run_id})
+            status, view = self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})
+            self.assertEqual((status, view['id'], view['status']), (200, action_id, 'succeeded'))
+            status, replay = self.action('legal', key)
+            self.assertEqual((status, replay['id'], replay['status']), (201, action_id, 'succeeded'))
+            self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 1))
+
+    def test_late_input_does_not_confirm_a_changed_graph_binding(self):
+        import os
+        from core.backend import m3_routes
+
+        action, outer, gate, native, reader, writer = self._guarded_pipe('late-changed-start')
+        graph = self.backend.dispatch_ledger.graph_run(outer.id)
+        prompt = b'synthetic input'
+        native._rerun_input_guard.expect(len(prompt))
+        with patch.object(self.backend.dispatch_ledger, 'graph_run',
+                          return_value={**graph, 'event_id': 'different-start'}):
+            with self.assertRaises(ValueError):
+                gate.write(native, writer, prompt, check_running=True)
+        self.assertEqual(os.read(reader, 128), prompt)
+        self.assertIsNone(m3_routes._rerun_receipt(self.backend, action['id'], 'confirmed'))
+        _, view = self.backend.handle('get_action_invocation', {'id': action['id']}, {}, None, {})
+        self.assertEqual(view['status'], 'unknown')
+
+    def test_timed_out_input_confirmation_survives_failed_run_settling_first(self):
+        import threading
+        from core.backend import m3_routes
+        from core.connectors import service as cli_service
+
+        key = 'timeout-after-failed-run'
+        completed, settled = threading.Event(), threading.Event()
+        driver = self.backend.connectors['fake']
+        gate = driver.claude.gate
+        write = gate.write
+        make_guard = cli_service.rerun_input_guard
+        activate = dispatching._activate
+        transition = self.store.transition_run
+
+        def completed_write(turn, fd, data, **kwargs):
+            sent = write(turn, fd, data, **kwargs)
+            if kwargs.get('check_running') and turn._rerun_input_guard.done.is_set():
+                completed.set()
+            return sent
+
+        def observed_transition(run_id, status, **kwargs):
+            result = transition(run_id, status, **kwargs)
+            if status == 'failed':
+                settled.set()
+            return result
+
+        def racing_guard(turn):
+            guard = make_guard(turn)
+            if guard is not None:
+                def timeout_after_failure(_timeout):
+                    if not completed.wait(10):
+                        raise RuntimeError('synthetic writer did not complete')
+                    self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+                    self.fixture.testmode.inject(turn.session['id'],
+                                                 {'steps': [{'result': 'error'}, {'exit': 1}]})
+                    if not settled.wait(10):
+                        raise RuntimeError('synthetic run did not fail')
+                    self.assertEqual(self.store.get_turn(turn.id)['state'], 'failed')
+                    self.assertEqual(self.store.get_run(turn.id)['status'], 'failed')
+                    return False
+                guard.done.wait = timeout_after_failure
+            return guard
+
+        def lose_reply(backend, pending):
+            activate(backend, pending)
+            self.assertTrue(settled.is_set())
+            raise TimeoutError('synthetic activation reply lost')
+
+        with patch.object(cli_service, 'rerun_input_guard', side_effect=racing_guard), \
+                patch.object(gate, 'write', side_effect=completed_write), \
+                patch.object(self.store, 'transition_run', side_effect=observed_transition), \
+                patch.object(dispatching, '_activate', side_effect=lose_reply):
+            with self.assertRaises(APIError) as error:
+                self.action('legal', key)
+            self.assertEqual((error.exception.status, error.exception.code), (409, 'GRAPH_RERUN_UNCONFIRMED'))
+            action_id = self.store.list_action_invocations()['items'][0]['id']
+            run_id = self.fixture._runs()[0]['id']
+            self.assertEqual(self.store.get_turn(run_id)['state'], 'failed')
+            self.assertEqual(self.store.get_run(run_id)['status'], 'failed')
+            self.assertIsNone(self.backend.dispatch_ledger.graph_submission(run_id))
+            self.assertEqual(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'),
+                             {'action_id': action_id, 'run_id': run_id})
+            status, view = self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})
+            self.assertEqual((status, view['id'], view['status']), (200, action_id, 'succeeded'))
+            status, replay = self.action('legal', key)
+            self.assertEqual((status, replay['id'], replay['status']), (201, action_id, 'succeeded'))
+            self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 1))
+
+    def test_timeout_writer_race_rejects_changed_graph_binding(self):
+        import threading
+        from core.backend import m3_routes
+        from core.connectors import service as cli_service
+
+        key = 'timeout-with-changed-graph-binding'
+        completed, changed = threading.Event(), threading.Event()
+        driver = self.backend.connectors['fake']
+        gate = driver.claude.gate
+        write = gate.write
+        make_guard = cli_service.rerun_input_guard
+        graph_run = self.backend.dispatch_ledger.graph_run
+
+        def completed_write(turn, fd, data, **kwargs):
+            sent = write(turn, fd, data, **kwargs)
+            if kwargs.get('check_running') and turn._rerun_input_guard.done.is_set():
+                completed.set()
+            return sent
+
+        def racing_guard(turn):
+            guard = make_guard(turn)
+            if guard is not None:
+                def timeout_at_completion(_timeout):
+                    if not completed.wait(10):
+                        raise RuntimeError('synthetic writer did not complete')
+                    changed.set()
+                    return False
+                guard.done.wait = timeout_at_completion
+            return guard
+
+        def changed_graph(run_id):
+            value = graph_run(run_id)
+            if changed.is_set() and value is not None:
+                return {**value, 'event_id': 'unrelated-start'}
+            return value
+
+        try:
+            with patch.object(cli_service, 'rerun_input_guard', side_effect=racing_guard), \
+                    patch.object(gate, 'write', side_effect=completed_write), \
+                    patch.object(self.backend.dispatch_ledger, 'graph_run', side_effect=changed_graph):
+                try:
+                    response = self.action('legal', key)
+                except APIError as error:
+                    self.assertEqual((error.status, error.code), (409, 'GRAPH_RERUN_UNCONFIRMED'))
+                    response = None
+                action_id = self.store.list_action_invocations()['items'][0]['id']
+                self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+                status, view = self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})
+                self.assertEqual(status, 200)
+                status, replay = self.action('legal', key)
+                self.assertEqual((status, replay['id']), (201, action_id))
+                self.assertIsNone(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'))
+                if response is not None:
+                    self.assertEqual(response[1]['status'], 'unknown')
+                self.assertEqual((view['status'], replay['status']), ('unknown', 'unknown'))
+                self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 1))
+        finally:
+            changed.clear()
+            self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+            run = self.fixture._runs()[0]
+            if self.store.get_turn(run['id'])['state'] == 'running':
+                self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'handoff'})
+            else:
+                session = driver.sessions.get(self.store.get_run(run['id'])['session_id'])
+                handle = session.turn if session is not None else None
+                if handle is not None and handle.process is not None and handle.process.poll() is None:
+                    handle.process.terminate()
+                    handle.drained.wait(10)
+
+    def test_deferred_interrupt_does_not_confirm_previously_sent_unknown_action(self):
+        from core.backend import m3_routes, sessions
+
+        key = 'deferred-interrupt-does-not-confirm'
+        activate = dispatching._activate
+        captured = []
+
+        def lose_reply(backend, pending):
+            activate(backend, pending)
+            captured.append(pending['turn'])
+            self.assertEqual(pending['turn']._rerun_send_outcome, 'sent')
+            raise TimeoutError('synthetic activation reply lost after input')
+
+        try:
+            with patch.object(dispatching, '_activate', side_effect=lose_reply):
+                with self.assertRaises(APIError) as error:
+                    self.action('legal', key)
+            self.assertEqual((error.exception.status, error.exception.code), (409, 'GRAPH_RERUN_UNCONFIRMED'))
+            self.assertEqual(len(captured), 1)
+            turn = captured[0]
+            action_id = self.store.list_action_invocations()['items'][0]['id']
+            self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+            self.assertEqual(self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})[1]['status'],
+                             'unknown')
+            self.assertIsNone(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'))
+
+            deferred = []
+            def defer(function, backend, actual_turn, method, *args):
+                if method == 'interrupt':
+                    deferred.append((function, backend, actual_turn, args))
+                    return True
+                return False
+
+            with patch.object(self.backend.probe, 'defer', side_effect=defer), \
+                    patch.object(turn, '_rerun_confirm_candidate', wraps=turn._rerun_confirm_candidate) as confirm:
+                sessions.dispatch(self.backend, turn, 'interrupt')
+            self.assertEqual(len(deferred), 1)
+            self.assertEqual(confirm.call_count, 0, 'deferring interrupt must not confirm sent input')
+            self.assertIsNone(m3_routes._rerun_receipt(self.backend, action_id, 'confirmed'))
+            status, view = self.backend.handle('get_action_invocation', {'id': action_id}, {}, None, {})
+            self.assertEqual((status, view['id'], view['status']), (200, action_id, 'unknown'))
+            status, replay = self.action('legal', key)
+            self.assertEqual((status, replay['id'], replay['status']), (201, action_id, 'unknown'))
+            self.assertEqual((len(self.fixture._runs()), len(self.fixture._launches())), (1, 1))
+        finally:
+            self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
+            self.fixture.step({'op': 'm4', 'cmd': 'step', 'name': 'handoff'})

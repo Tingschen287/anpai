@@ -229,3 +229,28 @@ class RerunRediscoveryTests(unittest.TestCase):
         receipt = self.backend.dispatch_ledger.graph_run(after['runs'][0]['id'])
         self.assertEqual((receipt['event_id'], receipt['attempt']),
                          (after['starts'][0]['event_id'], after['starts'][0]['attempt']))
+
+    def test_directory_hides_recovery_when_action_gate_refuses(self):
+        from core.api import APIError
+        from core.gate import GRAPH_RERUN
+
+        self.fixture.settles += 1
+        self.fixture.settings(True, ['events.emit', 'actions.invoke', 'panels.update'])
+        self.backend.m3.graph_builtin.manifest['run'][-1] = str(self.fixture.workspace)
+        self._timeout_after_start('directory-gate-refusal')
+        case = self.cases['legal']
+        for outcome in ('deny', 'decision'):
+            with self.subTest(outcome=outcome):
+                self.backend.action_gate.set_outcome(GRAPH_RERUN, outcome)
+                with self.assertRaises(APIError) as refused:
+                    self.action('legal', 'directory-gate-' + outcome)
+                self.assertEqual((refused.exception.status, refused.exception.code), (403, 'FORBIDDEN'))
+                _, page = self.backend.handle('get_graph_nodes', {'project': case['project']}, {}, None, {})
+                node = next(item for item in page['items'] if item['id'] == case['node'])
+                self.assertNotIn('rerun_recoverable', node)
+        self.backend.action_gate.set_outcome(GRAPH_RERUN, 'allow')
+        _, page = self.backend.handle('get_graph_nodes', {'project': case['project']}, {}, None, {})
+        node = next(item for item in page['items'] if item['id'] == case['node'])
+        self.assertIs(node.get('rerun_recoverable'), True)
+        observed = self.fixture.observe({'op': 'm4', 'cmd': 'observe', 'name': 'legal'})['observation']
+        self.assertEqual(tuple(len(observed[k]) for k in ('starts', 'runs', 'launches')), (1, 0, 0))

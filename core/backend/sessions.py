@@ -509,6 +509,9 @@ class _RerunInputGuard:
                             record()
                 if not denied:
                     yield
+                    if self.expected is not None and self.written == self.expected:
+                        if (record := getattr(turn, '_rerun_confirm_sent', None)) is not None:
+                            record()
             # Notify only after the authorizing transaction commits. A partial
             # write is never proof that the complete input was delivered.
             if denied or (self.expected is not None and self.written == self.expected):
@@ -531,6 +534,23 @@ def rerun_input_guard(turn):
     return turn._rerun_input_guard
 
 
+def _enable_late_rerun_confirmation(turn):
+    candidate = getattr(turn, '_rerun_confirm_candidate', None)
+    if candidate is None:
+        return
+    with turn.lock:
+        sent = getattr(turn, '_rerun_send_outcome', None)
+        if sent == 'sent':
+            try:
+                with atomic(turn.backend.store):
+                    candidate()
+            except Exception:
+                turn._rerun_send_outcome = 'pending'
+                raise
+        elif sent in ('pending', 'attempting'):
+            turn._rerun_confirm_sent = candidate
+
+
 def dispatch(backend, turn, method, *args):
     """Hand a committed turn to its connector; a crashing connector leaves the turn unknown."""
     if method == 'send' and turn.session.get('origin') == 'event':
@@ -540,6 +560,8 @@ def dispatch(backend, turn, method, *args):
             return
     probe = getattr(backend, 'probe', None)
     if probe is not None and probe.defer(dispatch, backend, turn, method, *args):
+        if method == 'send':
+            _enable_late_rerun_confirmation(turn)
         return  # test mode: held until the pausing fault is cleared; the request still answers
     try:
         if method == 'send':
@@ -601,7 +623,8 @@ def dispatch(backend, turn, method, *args):
                     return
             if starting:
                 # The writer needs these locks to finish; never wait while holding them.
-                turn._rerun_input_guard.done.wait(2)
+                if not turn._rerun_input_guard.done.wait(2):
+                    _enable_late_rerun_confirmation(turn)
                 return
             if not turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False}):
                 turn.finish('failed', {'code': 'NOT_STARTED'})
