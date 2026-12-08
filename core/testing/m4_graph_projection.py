@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 
 from .safe_temp import fixture_data, isolated_fixture
 import sys
@@ -30,20 +31,42 @@ def check(condition, message):
 
 
 _DIAG_KEEP = 20
+_DIAG_PREFIX = 'm4-step-failure-'
 # The frozen driver classifies an error containing "unknown" as "入口未接线".
 # The request name stays unknown-state; only the label shown beside it changes.
 _DISPLAY_PHASE = {'unknown-state': 'invalid-state'}
+_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 
 
 def _display_phase(phase):
     return _DISPLAY_PHASE.get(phase, phase)
 
 
+def _scrub_text(value, home):
+    """Replace a home path only when the next character ends it or starts a child."""
+    if not home:
+        return value
+    parts = []
+    start = 0
+    while True:
+        found = value.find(home, start)
+        if found < 0:
+            parts.append(value[start:])
+            return ''.join(parts)
+        end = found + len(home)
+        parts.append(value[start:found])
+        if end == len(value) or value[end] == '/':
+            parts.append('~')
+        else:
+            parts.append(value[found:end])
+        start = end
+
+
 def _scrub(value):
-    """Drop nothing but a home-directory prefix. Other paths stay as written."""
+    """Drop nothing but a complete home-directory prefix. Other paths stay as written."""
     home = str(Path.home())
     if isinstance(value, str):
-        return value.replace(home, '~')
+        return _scrub_text(value, home)
     if isinstance(value, dict):
         return {_scrub(key): _scrub(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -58,18 +81,112 @@ def _diag_directory():
     return Path(os.environ.get('TMPDIR') or '/tmp') / 'anpai-m4-step-failures'
 
 
+def _claim_private(path):
+    """A real directory we own. A symlink, a file, or someone else's directory is refused."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        try:
+            os.mkdir(path, 0o700)
+        except OSError:
+            return False
+        try:
+            info = os.lstat(path)
+        except OSError:
+            return False
+    except OSError:
+        return False
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        return False
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        return False
+    return True
+
+
+def _durable_directory():
+    """Outside the acceptance temp root. env -i drops ANPAI_TEST_DIAG_DIR, and TMPDIR is deleted."""
+    root = Path('/private/tmp') / f'anpai-test-diag-{os.getuid()}'
+    target = root / 'm4-step'
+    if not _claim_private(root) or not _claim_private(target):
+        return None
+    return target
+
+
+def _diag_files(directory):
+    found = []
+    try:
+        names = list(directory.iterdir())
+    except OSError:
+        return found
+    for path in names:
+        if not (path.name.startswith(_DIAG_PREFIX) and path.suffix == '.json'):
+            continue
+        try:
+            info = path.lstat()
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            found.append(path)
+    return sorted(found)
+
+
+def _write_diag(directory, payload):
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    name = f'{_DIAG_PREFIX}{time.strftime("%Y%m%dT%H%M%S")}-{time.time_ns()}.json'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+    directory_fd = os.open(directory, os.O_RDONLY | _NOFOLLOW)
+    try:
+        descriptor = os.open(f'.{name}.tmp', flags, 0o600, dir_fd=directory_fd)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(payload)
+        os.replace(f'.{name}.tmp', name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    for stale in _diag_files(directory)[:-_DIAG_KEEP]:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+
+
+def _write_durable(directory, payload):
+    name = f'{_DIAG_PREFIX}{time.strftime("%Y%m%dT%H%M%S")}-{time.time_ns()}.json'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | _NOFOLLOW)
+    try:
+        info = os.fstat(directory_fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            return
+        descriptor = os.open(f'.{name}.tmp', flags, 0o600, dir_fd=directory_fd)
+        with os.fdopen(descriptor, 'w', encoding='utf-8') as handle:
+            handle.write(payload)
+        os.replace(f'.{name}.tmp', name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    for stale in _diag_files(directory)[:-_DIAG_KEEP]:
+        try:
+            if not stat.S_ISREG(stale.lstat().st_mode):
+                continue
+            stale.unlink()
+        except OSError:
+            pass
+
+
 def _persist_step_failure(record):
     """Best-effort. A write error must not change the step failure itself."""
-    directory = _diag_directory()
-    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    name = f'{time.strftime("%Y%m%dT%H%M%S")}-{time.time_ns()}.json'
-    temporary = directory / f'.{name}.tmp'
-    temporary.write_text(json.dumps(_scrub(record), ensure_ascii=False, default=str), encoding='utf-8')
-    os.chmod(temporary, 0o600)
-    temporary.replace(directory / name)
-    kept = sorted(path for path in directory.iterdir() if path.is_file() and path.suffix == '.json')
-    for stale in kept[:-_DIAG_KEEP]:
-        stale.unlink(missing_ok=True)
+    payload = json.dumps(_scrub(record), ensure_ascii=False, default=str)
+    try:
+        _write_diag(_diag_directory(), payload)
+    except Exception:
+        pass
+    try:
+        durable = _durable_directory()
+        if durable is not None:
+            _write_durable(durable, payload)
+    except Exception:
+        pass
 
 
 class GraphProjection:
@@ -234,6 +351,8 @@ class GraphProjection:
                 self._failed_reply = {'status': exc.status, 'code': exc.code, 'message': exc.message}
             check(error is not None and exc.code == error, 'review request hit the wrong guard')
             return
+        if error is not None:
+            self._failed_reply = row
         check(error is None, 'invalid local review was recorded')
         self.review = row
 
