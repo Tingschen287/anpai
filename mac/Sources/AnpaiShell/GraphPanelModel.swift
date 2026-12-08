@@ -11,6 +11,13 @@ struct GraphNode: Decodable, Equatable, Identifiable, Sendable {
     let short_name: String?
     let status: String
     let latest_attempt: Int?
+    let rerun_recoverable: Bool?
+
+    var recoverableRerunAttempt: Int? {
+        guard rerun_recoverable == true, status == "running", let latest = latest_attempt,
+              latest > 1 else { return nil }
+        return latest - 1
+    }
 }
 
 struct GraphEvidence: Decodable, Equatable, Identifiable, Sendable {

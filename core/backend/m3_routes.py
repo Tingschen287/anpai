@@ -289,9 +289,18 @@ def _action_view(backend, value):
     if (target == {'kind': 'plugin', 'plugin_id': 'graph'} and value['action'] == 'rerun_node'
             and value['status'] in ('unknown', 'failed')):
         confirmed = _rerun_receipt(backend, value['id'], 'confirmed')
+        not_sent = _rerun_receipt(backend, value['id'], 'not-sent')
         linked = _rerun_receipt(backend, value['id'], 'run')
-        if confirmed and confirmed == linked and confirmed.get('action_id') == value['id']:
+        if linked and not confirmed and not not_sent:
+            from .graph_rerun_confirmation import confirm_completed
+            if confirm_completed(backend, value):
+                confirmed = _rerun_receipt(backend, value['id'], 'confirmed')
+        if confirmed and not_sent:
+            result['status'] = 'unknown'
+        elif confirmed and confirmed == linked and confirmed.get('action_id') == value['id']:
             result['status'] = 'succeeded'
+        elif not_sent and not_sent == linked and not_sent.get('action_id') == value['id']:
+            result['status'] = 'failed'
         elif value['status'] == 'failed' and _rerun_receipt(backend, value['id'], 'recoverable'):
             result['status'] = 'unknown'
     if (target == {'kind': 'core'} and value['action'] == 'guarded_tool'
@@ -415,12 +424,18 @@ def graph_rerun(backend, body, headers, gate):
             raise APIError(409, 'CONFLICT')
         return task
 
-    def state(root):
+    def state(root, *, allow_recovery=False):
         node = graph_dispatch._controller(root, 'read-node', ref['node'])['node']
         attempts = node['attempts']
-        if (node['id'] != ref['node'] or node['status'] != args['expected_status'] or not attempts
-                or attempts[-1]['attempt'] != args['expected_attempt']):
-            raise APIError(409, 'CONFLICT')
+        if (node['id'] == ref['node'] and node['status'] == args['expected_status'] and attempts
+                and attempts[-1]['attempt'] == args['expected_attempt']):
+            return None
+        if allow_recovery:
+            from .graph_rerun_lookup import find_bound
+            bound = find_bound(backend, ref, args['expected_attempt'], node)
+            if bound is not None:
+                return bound[0]
+        raise APIError(409, 'CONFLICT')
 
     with gate.local_action_lock:
         action_id = pending = None
@@ -428,15 +443,22 @@ def graph_rerun(backend, body, headers, gate):
         phase = 'prepare'
         try:
             authorization()  # Replays still require current authorization.
+            reused = []
             def prepare():
                 root = authorization()
                 binding()
-                state(root)
+                saved = state(root, allow_recovery=True)
+                if saved is not None:
+                    reused.append(True)
+                    return 201, _action_view(backend, saved)
                 saved = gate.record_action(store, who['principal'], request, path=path, declared_effect='local')
                 return 201, _action_view(backend, saved)
             status, recorded, fresh = backend.once('post_plugins_id_actions_action',
                                                     {'id': 'graph', 'action': 'rerun_node'}, headers, body, prepare)
             action_id = recorded['id']
+            if fresh and reused:
+                recovering = True
+                saved = store.get_action_invocation(action_id)
             if not fresh:
                 # A different service process may still own this recorded invocation.
                 deadline = time.monotonic() + 35
@@ -449,6 +471,8 @@ def graph_rerun(backend, body, headers, gate):
                             saved['status'] == 'failed' and _rerun_receipt(backend, action_id, 'recoverable')):
                         recovering = True
                         break
+                    if saved['status'] == 'failed' and _rerun_receipt(backend, action_id, 'not-started'):
+                        raise APIError(409, 'GRAPH_RERUN_NOT_STARTED', '未开工，可以重新运行。')
                     if saved['status'] not in ('queued', 'running'):
                         raise APIError(409, 'CONFLICT')
                     if time.monotonic() >= deadline:
@@ -485,6 +509,7 @@ def graph_rerun(backend, body, headers, gate):
                     return status, safe_action_history(_action_view(backend, saved), backend.redaction_values())
                 if not recovering:
                     state(root)
+                phase = 'selection'
                 selected, choice, revision, brief = dispatching._choose_role(backend, task, who, {'role': 'code'})
                 phase = 'dispatch'
                 pending = dispatching._commit(backend, who,
@@ -494,8 +519,12 @@ def graph_rerun(backend, body, headers, gate):
                     expected_graph={'expected_status': args['expected_status'],
                                     'expected_attempt': args['expected_attempt']})
                 phase = 'checks'
+                pending['turn']._rerun_authorize = authorization
+                pending['turn']._rerun_send_outcome = 'pending'
                 run = pending['run']
-                _record_rerun_receipt(backend, action_id, 'run', {'action_id': action_id, 'run_id': run['id']})
+                evidence = {'action_id': action_id, 'run_id': run['id']}
+                pending['turn']._rerun_not_sent = lambda: _record_rerun_receipt(backend, action_id, 'not-sent', evidence)
+                _record_rerun_receipt(backend, action_id, 'run', evidence)
                 # Keep the original input fence alive for all three controller reads.
                 resource = store.lease_status(run['session_id'])['resource_id']
                 store.renew_lease(resource, *pending['lease'],
@@ -521,8 +550,12 @@ def graph_rerun(backend, body, headers, gate):
             # Once the handoff is accepted, later execution is reported by the Run.
             with atomic(store):
                 turn_state = store.get_turn(run['id'])['state']
-                action_state = ('unknown' if turn_state == 'unknown' else
-                                'failed' if turn_state in ('failed', 'interrupted') else 'succeeded')
+                sent = pending['turn']._rerun_send_outcome
+                action_state = ('failed' if turn_state in ('failed', 'interrupted') or sent == 'not_sent' else
+                                'unknown' if turn_state == 'unknown' or sent != 'sent' else 'succeeded')
+                if sent == 'not_sent':
+                    _record_rerun_receipt(backend, action_id, 'not-sent',
+                                          {'action_id': action_id, 'run_id': run['id']})
                 if recovering:
                     if action_state == 'succeeded':
                         _record_rerun_receipt(backend, action_id, 'confirmed',
@@ -550,6 +583,8 @@ def graph_rerun(backend, body, headers, gate):
                 uncertain = dispatching._tagged_start(backend, task, 'anpai-graph-rerun:' + action_id) is not False
             recoverable = (claimed and not committed and phase == 'checks' and pending and not uncertain
                            and getattr(exc, 'code', None) != 'FORBIDDEN')
+            not_started = (claimed and not committed and phase == 'selection'
+                           and isinstance(exc, APIError) and exc.status == 409)
             if claimed and store.get_action_invocation(action_id)['status'] == 'running':
                 with atomic(store):
                     store.record_gate_check(action_id, 'allow', shadow=False,
@@ -558,6 +593,10 @@ def graph_rerun(backend, body, headers, gate):
                         # Preserve the original failure with evidence that the
                         # rolled-back Run was never handed to a CLI.
                         _record_rerun_receipt(backend, action_id, 'recoverable', {'action_id': action_id})
+                    if not_started:
+                        _record_rerun_receipt(backend, action_id, 'not-started', {'action_id': action_id})
+            if not_started:
+                raise APIError(409, 'GRAPH_RERUN_NOT_STARTED', '未开工，可以重新运行。') from None
             if getattr(exc, 'code', None) == 'FORBIDDEN':
                 raise
             if recoverable:

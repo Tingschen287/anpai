@@ -5,7 +5,7 @@ import shutil
 import uuid
 
 from core.backend import Connector, ConnectorError as Refused
-from core.backend.sessions import InterruptNotDispatched, record_process
+from core.backend.sessions import InterruptNotDispatched, record_process, rerun_input_guard
 
 from .acp import ACPConnector
 from .claude import ConnectorError, LeaseGate, Session
@@ -111,6 +111,10 @@ class NativeCLI(Connector):
 
             session._persist_native = persist_native
             self.driver.command = command
+            guard = rerun_input_guard(turn)
+            if guard is not None:
+                session._rerun_input_guard = guard
+                turn._rerun_async_input = True
             try:
                 handle = self.driver.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal)
@@ -118,6 +122,9 @@ class NativeCLI(Connector):
                 return turn.finish('failed', {'code': exc.code})
             except ValueError:
                 return turn.finish('failed', {'code': 'INVALID_REQUEST'})
+            finally:
+                if guard is not None:
+                    del session._rerun_input_guard
         record_process(turn.backend, turn.id, handle.process)
         start_pump(turn, handle, ClaudeCode._pump, bind_native=True)
 

@@ -546,6 +546,59 @@ struct M4PluginActionTests {
         }
     }
 
+    @MainActor @Test func graphRecoverySurvivesFreshPanelStore() async throws {
+        let node = try JSONDecoder().decode(GraphNode.self, from: Data(
+            #"{"id":"build","short_name":null,"status":"running","latest_attempt":2,"rerun_recoverable":true}"#.utf8))
+        let oldNode = try JSONDecoder().decode(GraphNode.self, from: Data(
+            #"{"id":"build","short_name":null,"status":"running","latest_attempt":2}"#.utf8))
+        #expect(node.recoverableRerunAttempt == 1)
+        #expect(oldNode.recoverableRerunAttempt == nil)
+        let request = PanelActionRequest.rerun(projectID: "fixture-project", nodeID: node.id,
+                                               expectedAttempt: try #require(node.recoverableRerunAttempt))
+        #expect(request.arguments["expected_attempt"] == .integer(1))
+        let transport = ActionTransport()
+        await transport.queue(request.route, [.init(status: 201,
+            body: try actionBody(id: "original-action", status: "succeeded"))])
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let freshStore = PanelActionStore(client: client)
+        freshStore.press(request)
+        await idle(freshStore)
+        guard case .succeeded(let result) = freshStore.phase(for: request) else {
+            Issue.record("fresh panel could not recover the server action"); return
+        }
+        #expect(result.actionID == "original-action")
+        let snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 1)
+        #expect(snapshot.records[0].key != nil)
+    }
+
+    @MainActor @Test func graphDefinitiveRefusalOffersFreshClick() async throws {
+        let request = PanelActionRequest.rerun(projectID: "fixture-project", nodeID: "build", expectedAttempt: 1)
+        let transport = ActionTransport()
+        await transport.queue(request.route, [.init(status: 409, body: try errorBody("GRAPH_RERUN_NOT_STARTED")),
+                                            .init(status: 201, body: try actionBody(id: "fresh-rerun"))])
+        let (client, directory) = try makeClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PanelActionStore(client: client)
+        store.press(request)
+        await idle(store)
+        guard case .failed = store.phase(for: request) else {
+            Issue.record("selection refusal must remain visible"); return
+        }
+        #expect(store.pendingRerun(projectID: "fixture-project", nodeID: "build",
+                                   status: "rework", latestAttempt: 1) == nil)
+        store.press(request)
+        await idle(store)
+        let snapshot = await transport.snapshot()
+        #expect(snapshot.records.count == 2)
+        #expect(snapshot.records[0].key != snapshot.records[1].key)
+        guard case .succeeded(let result) = store.phase(for: request) else {
+            Issue.record("a fresh click should start"); return
+        }
+        #expect(result.actionID == "fresh-rerun")
+    }
+
     @MainActor @Test func graphUnknownKeepsOriginalRetryAfterRefresh() async throws {
         let request = PanelActionRequest.rerun(projectID: "fixture-project", nodeID: "build", expectedAttempt: 1)
         let transport = ActionTransport()

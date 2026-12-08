@@ -1,5 +1,5 @@
 """Claude print-mode adapter; no authentication/configuration file access."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 import ctypes
 import errno
@@ -69,14 +69,19 @@ class LeaseGate:
     def write(self, turn, fd, data, *, handle=None, check_running=False, on_write=None):
         """Validate and write under the lease lock, including every partial write."""
         lease_id, generation, principal = handle or (turn.lease_id, turn.generation, turn.principal)
+        guard = getattr(turn, '_rerun_input_guard', None) if check_running else None
         try:
-            with self.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id):
-                if check_running and turn.state != "running":
-                    raise ConnectorError("INPUT_CANCELLED")
-                sent = os.write(fd, data)
-                if on_write is not None:
-                    on_write(sent)
-                return sent
+            # The rerun guard takes the outer Turn lock before this lease lock.
+            with guard.hold() if guard is not None else nullcontext():
+                with self.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id):
+                    if check_running and turn.state != "running":
+                        raise ConnectorError("INPUT_CANCELLED")
+                    sent = os.write(fd, data)
+                    if guard is not None:
+                        guard.wrote(sent)
+                    if on_write is not None:
+                        on_write(sent)
+                    return sent
         except ConnectorError as error:
             raise ConnectorError("LEASE_REVOKED" if error.code == "CONFLICT" else error.code) from error
 
@@ -311,6 +316,9 @@ class ClaudeConnector:
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
+            turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
+            if turn._rerun_input_guard is not None:
+                turn._rerun_input_guard.expect(len(prompt))
             # Event launches never inherit a configurable wrapper or extra arguments.
             command = self.command
             if session.external:

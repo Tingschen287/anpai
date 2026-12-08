@@ -109,6 +109,9 @@ class CodexConnector(ProcessLifecycle):
             if session.native_id and not session.fresh:
                 self._usage.setdefault(session.native_id, (None, None))
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
+            turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
+            if turn._rerun_input_guard is not None:
+                turn._rerun_input_guard.expect(len(prompt))
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             env = child_environment("codex", session.env)

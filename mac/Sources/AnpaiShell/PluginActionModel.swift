@@ -103,14 +103,25 @@ struct PanelActionResult: Equatable, Sendable {
 
 struct PanelActionFailure: Equatable, Sendable {
     let message: String
+    let isDefiniteNotStarted: Bool
+    let isRerunUnconfirmed: Bool
 
     /// Service refusals keep their status and code so an operator can tell a
     /// stale attempt (409) from a missing action (404) or a lost grant (403).
     init(_ error: any Error) {
+        if case APIClientError.remote(let status, let code) = error {
+            isDefiniteNotStarted = status == 409 && code == "GRAPH_RERUN_NOT_STARTED"
+            isRerunUnconfirmed = status == 409 && code == "GRAPH_RERUN_UNCONFIRMED"
+        } else {
+            isDefiniteNotStarted = false
+            isRerunUnconfirmed = false
+        }
         let text: String
         switch error {
         case APIClientError.remote(status: 409, code: "GRAPH_RERUN_UNCONFIRMED"):
             text = "待核对（结果未知）"
+        case APIClientError.remote(status: 409, code: "GRAPH_RERUN_NOT_STARTED"):
+            text = "未开工，可以重新运行"
         case APIClientError.remote(let status, let code):
             text = "服务拒绝 · HTTP \(status) · \(PanelDisplayText.display(code))"
         case APIClientError.invalidResponse:
@@ -176,6 +187,8 @@ final class PanelActionStore {
               (status == "rework" && latest == expected ||
                status == "running" && expected < Int.max && latest == expected + 1) else { return nil }
         switch phases[key] ?? .idle {
+        case .failed(let failure) where failure.isDefiniteNotStarted:
+            return nil
         case .running, .failed:
             return request
         case .succeeded(let result) where result.status == "unknown":

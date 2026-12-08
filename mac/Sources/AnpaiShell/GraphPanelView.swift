@@ -52,6 +52,17 @@ struct GraphPanelView: View {
                                         actionStatus(actions.phase(for: request)) {
                                             actions.retry(request) { graph.refreshNodes(for: projectID) }
                                         }
+                                    } else if let attempt = node.recoverableRerunAttempt {
+                                        let request = PanelActionRequest.rerun(projectID: projectID, nodeID: node.id,
+                                                                               expectedAttempt: attempt)
+                                        Button("核对本轮") {
+                                            actions.press(request) { graph.refreshNodes(for: projectID) }
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(actions.isRunning(request.key))
+                                        actionStatus(actions.phase(for: request)) {
+                                            actions.retry(request) { graph.refreshNodes(for: projectID) }
+                                        }
                                     } else if let latest = node.latest_attempt, node.status == "rework" {
                                         let request = PanelActionRequest.rerun(projectID: projectID, nodeID: node.id,
                                                                                expectedAttempt: latest)
@@ -110,13 +121,16 @@ struct GraphPanelView: View {
             HStack(spacing: Space.xxs) {
                 Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                 if result.status == "unknown" {
-                    Button("核对并重试", action: retry).buttonStyle(.plain).font(.system(size: 11))
+                    Button("核对本轮", action: retry).buttonStyle(.plain).font(.system(size: 11))
                 }
             }
         case .failed(let failure):
             HStack(spacing: Space.xxs) {
                 Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                Button("重试", action: retry).buttonStyle(.plain).font(.system(size: 11))
+                if !failure.isDefiniteNotStarted {
+                    Button(failure.isRerunUnconfirmed ? "核对本轮" : "重试", action: retry)
+                        .buttonStyle(.plain).font(.system(size: 11))
+                }
             }
         }
     }

@@ -6,6 +6,7 @@ import re
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
 
 from core.api.events import APIError
@@ -468,6 +469,68 @@ class InterruptContext:
         return getattr(self.turn, name)
 
 
+def _rerun_not_sent(turn, payload, *, stop=False):
+    """Record a proven unsent rerun together with its action receipt."""
+    turn._rerun_send_outcome = 'not_sent'
+    if not stop or not turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False}):
+        turn.finish('failed', {**payload, 'started': False})
+    if (record := getattr(turn, '_rerun_not_sent', None)) is not None:
+        record()
+
+
+class _RerunInputGuard:
+    """Fence every asynchronous prompt write against grant revocation."""
+    def __init__(self, turn):
+        self.turn = turn
+        self.written = 0
+        self.expected = None
+        self.done = threading.Event()
+
+    def expect(self, count):
+        self.expected = count
+
+    @contextmanager
+    def hold(self):
+        # This is the same lock order as dispatch and Turn.finish.
+        turn, store = self.turn, self.turn.backend.store
+        denied = False
+        with turn.lock, store._lock:
+            with atomic(store):
+                try:
+                    turn._rerun_authorize()
+                except Exception:
+                    denied = True
+                    if not self.written:
+                        # A native process already exists. Record the action
+                        # evidence now, but let its pump finish the Turn only
+                        # after the process has been drained and inspected.
+                        turn._rerun_send_outcome = 'not_sent'
+                        if (record := getattr(turn, '_rerun_not_sent', None)) is not None:
+                            record()
+                if not denied:
+                    yield
+            # Notify only after the authorizing transaction commits. A partial
+            # write is never proof that the complete input was delivered.
+            if denied or (self.expected is not None and self.written == self.expected):
+                if not denied:
+                    turn._rerun_send_outcome = 'sent'
+                self.done.set()
+        if denied:
+            # Raise only after any not-sent receipt commits.
+            from core.connectors.claude import ConnectorError as DriverError
+            raise DriverError('GRAPH_RERUN_UNCONFIRMED' if self.written else 'GRAPH_RERUN_NOT_SENT')
+
+    def wrote(self, count):
+        self.written += count
+
+
+def rerun_input_guard(turn):
+    if getattr(turn, '_rerun_authorize', None) is None:
+        return None
+    turn._rerun_input_guard = _RerunInputGuard(turn)
+    return turn._rerun_input_guard
+
+
 def dispatch(backend, turn, method, *args):
     """Hand a committed turn to its connector; a crashing connector leaves the turn unknown."""
     if method == 'send' and turn.session.get('origin') == 'event':
@@ -481,13 +544,26 @@ def dispatch(backend, turn, method, *args):
     try:
         if method == 'send':
             # Recheck after any delay, under the same lock as lease mutation and connector spawn.
-            with turn.lock, backend.store._lock:
+            # A Graph panel rerun also takes the SQLite writer lock, so a grant
+            # revocation from another service cannot commit between the recheck
+            # and the actual connector handoff.
+            rerun_authorize = getattr(turn, '_rerun_authorize', None)
+            transaction = atomic(backend.store) if rerun_authorize is not None else nullcontext()
+            with turn.lock, backend.store._lock, transaction:
                 # After close() began nothing would observe the CLI: the turn ends like one
                 # whose connector never started.
                 starting = not backend.closing.is_set() and (
                     turn.writable() or (getattr(turn, 'inbox_item_id', None)
                                         and backend.inbox.renew_released_window_lease(turn)))
                 if starting:
+                    if rerun_authorize is not None:
+                        try:
+                            rerun_authorize()
+                        except Exception:
+                            # No input reached the connector, even if the grant
+                            # lookup itself failed. Do not expose its diagnostics.
+                            _rerun_not_sent(turn, {'code': 'GRAPH_RERUN_NOT_SENT'})
+                            return
                     cli = turn.session['cli']
                     driver = connector(backend, cli)
                     if backend.supervisor_gate.applies(turn.session):
@@ -498,14 +574,35 @@ def dispatch(backend, turn, method, *args):
                                 raise StoreError('FORBIDDEN', '无法验证会话原岗位。')
                             backend.supervisor_gate.require_session(bot, {'cli': cli}, locked_definition=locked)
                         except StoreError as exc:
-                            turn.finish('failed', {'code': exc.code, 'reason': str(exc)})
+                            payload = {'code': exc.code, 'reason': str(exc)}
+                            if rerun_authorize is not None:
+                                _rerun_not_sent(turn, payload)
+                            else:
+                                turn.finish('failed', payload)
                             return
                     reason = connector_unavailable(driver, cli)
-                    if reason and driver is not UNCONFIGURED:
-                        turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': cli, 'reason': reason})
-                    else:
-                        driver.send(turn, *args)
+                    if reason and (driver is not UNCONFIGURED or rerun_authorize is not None):
+                        payload = {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': cli, 'reason': reason}
+                        if rerun_authorize is not None:
+                            _rerun_not_sent(turn, payload)
+                        else:
+                            turn.finish('failed', payload)
+                        return
+                    if rerun_authorize is not None:
+                        turn._rerun_send_outcome = 'attempting'
+                    driver.send(turn, *args)
+                    if rerun_authorize is not None:
+                        turn._rerun_send_outcome = (
+                            'pending' if getattr(turn, '_rerun_async_input', False) else 'sent')
+                    if not getattr(turn, '_rerun_async_input', False):
+                        return
+                elif rerun_authorize is not None:
+                    _rerun_not_sent(turn, {'code': 'NOT_STARTED'}, stop=True)
                     return
+            if starting:
+                # The writer needs these locks to finish; never wait while holding them.
+                turn._rerun_input_guard.done.wait(2)
+                return
             if not turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False}):
                 turn.finish('failed', {'code': 'NOT_STARTED'})
             return
