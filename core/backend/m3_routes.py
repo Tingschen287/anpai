@@ -23,6 +23,7 @@ from .tasks import header, identity
 
 
 _PLAN_INPUT = API['paths']['/v1/plugins/schedule/plans']['post']['requestBody']['content']['application/json']['schema']
+_PLAN_UPDATE_INPUT = API['paths']['/v1/plugins/schedule/plans/{id}']['patch']['requestBody']['content']['application/json']['schema']
 
 
 def _m3(backend):
@@ -249,6 +250,29 @@ def schedule_plan(backend, params, query, body, headers):
     if not schedule_rules.PLAN_ID.fullmatch(plan_id):
         raise APIError(400, 'INVALID_REQUEST')
     return 200, _m3(backend).plans.get(plan_id)
+
+
+def update_schedule_plan(backend, params, query, body, headers):
+    """Replace a saved plan's definition; the id stays and the revision must match."""
+    _schedule_window(headers)
+    revision, plan_id = if_match(headers), params['id']
+    if not header(headers, 'Idempotency-Key') or not schedule_rules.PLAN_ID.fullmatch(plan_id):
+        raise APIError(400, 'INVALID_REQUEST')
+    if not valid(_PLAN_UPDATE_INPUT, body):
+        raise APIError(400, 'INVALID_REQUEST')
+    m3 = _m3(backend)
+
+    def update():
+        # The same rules as registration, applied to the saved id.
+        try:
+            schedule_rules.Plan.parse({'id': plan_id, **body})
+        except ValueError:
+            raise APIError(400, 'INVALID_REQUEST') from None
+        if any(secret in field for secret in backend.redaction_values() for field in body.values()):
+            raise APIError(400, 'INVALID_REQUEST')
+        return 200, m3.plans.update(plan_id, body, revision, schedule_rules.utc_stamp(m3.schedule_now()))
+
+    return backend.once('patch_schedule_plan', params, headers, {'body': body, 'if_match': revision}, update)[:2]
 
 
 def schedule_attempts(backend, params, query, body, headers):
@@ -678,7 +702,8 @@ OPERATIONS = {
     'get_events': events, 'post_events': receive, 'post_events_id_retry': retry_event,
     'get_plugins': plugins, 'get_v1_plugins_id': plugin, 'patch_v1_plugins_id': update_plugin,
     'post_schedule_plans': create_schedule_plan, 'get_schedule_plans': schedule_plans,
-    'get_schedule_plan': schedule_plan, 'get_schedule_attempts': schedule_attempts,
+    'get_schedule_plan': schedule_plan, 'patch_schedule_plan': update_schedule_plan,
+    'get_schedule_attempts': schedule_attempts,
     'get_plugins_id_panels_panel': panel,
     'post_actions': action, 'post_plugins_id_actions_action': action,
     'get_action_invocation': action_read, 'get_action_invocations': action_history,

@@ -248,6 +248,14 @@ Bot.listen 和 Line.inputs 使用 `{version:1,rules:[...]}`，不再接受任意
 
 首次之后最多重试 3 次，两次尝试至少间隔 60 秒，从上次实际开始时间起算。时钟跳过多个间隔时，同一时段只执行当前到期的一次重试。尝试号先于调用持久化，重启按已提交的 Event 和确认结果结算中断的尝试，并沿用原业务键、到期时刻与尝试上限。时段确认或耗尽后停止自动重试，后续正常时段继续扫描。
 
+`PATCH /v1/plugins/schedule/plans/{id}`（2026-12-08 增补）更新已保存的计划，仅接受本机窗口身份。请求须带 `Idempotency-Key` 和带引号的 `If-Match`（计划当前 `revision`），正文恰含 `kind`、`schedule`、`timezone`，不含 `id`。三项沿用登记的校验：非法时刻、时区或类别返回 `400 INVALID_REQUEST`，计划、修订号和 Event 均不变。修订号不符返回 `409 CONFLICT` 且值不变，未知 ID 返回 `404 NOT_FOUND`，会话身份返回 `403 FORBIDDEN`。成功返回 `200` 和新计划对象：`revision` 加一，`last_confirmed_nominal_utc` 保持原值；之后列出与查询读到新值和新修订号。同主体、路径、幂等键和 `If-Match` 重放返回原回执，换正文或换修订号返回 `409 IDEMPOTENCY_CONFLICT`。登记、列出、查询三个接口的形状与语义不变。
+
+更新与重试作废在同一事务提交。新定义自更新时刻起参与扫描：更新时刻之前的时段（含新定义下的）不补，旧定义下的时段不再选中。更新前已确认的时段保持已确认，新定义到达的首个时段照常投递一次。更新时正在投递的那一次按原定义完成并按原时段记账，不重复也不丢弃。旧定义下尚未成功的重试随更新作废：原尝试记录保留，不再重试。
+
+每次尝试记下领取时的计划修订，并按该修订和原时段结算。未获确认、本应重试的尝试，若它所属的定义已被改期替换，则不再重试，也不会用新定义补投：记录保留，带可选字段 `retry_dropped`（现只有 `PLAN_CHANGED`）写明原因；其他记录不带该字段。改期前已挂起的重试同样作废并带此字段。
+
+内存里的扫描进度按修订分开。改期后的新定义从更新时刻起扫描，旧修订留下的进度不盖过新定义的首次到点，与重启后的行为一致。
+
 动作 parameters 是 JSON Schema 的受限子集：object、具名标量属性（string/integer/number/boolean）、required、additionalProperties=false；服务校验声明中 required 必须属于 properties，枚举值类型与声明一致，拒绝引用、脚本、嵌套或未知关键词，并在调用前按该 schema 验证 arguments。插件动作 HTTP 路径中的 id/action 必须与请求体完全一致，并且动作在该插件清单中声明；否则拒绝调用。扩展参数类型须另行版本化。面板清单只声明描述，实时数据用 `GET /v1/plugins/{id}/panels/{panel}` 获取。
 
 插件 id 与其内部 panel/action id 均为 1–64 位字母、数字、`.`、`_`、`-`，首位为字母或数字；同一插件内唯一，可在不同插件重复。全局身份始终是有序对 `(plugin_id,panel_id)`，不可用拼接字符串猜测。RPC `panel.update` 只传该插件的本地 Panel，宿主从认证连接确定 plugin_id、拒绝未声明 id/kind，然后发布 WS `panel.updated` 的 `{plugin_id,panel}`；客户端按有序对更新。按钮 action 也按相同插件作用域解析。不得信任插件自报其他插件身份或跨插件覆盖面板。

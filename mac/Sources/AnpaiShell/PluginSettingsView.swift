@@ -151,6 +151,12 @@ struct PluginSettingsView: View {
                             .foregroundStyle(ShellPalette.soft(dark))
                     }
                     Spacer()
+                    Button("改期") { model.beginPlanReschedule(plan.id) }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(ShellPalette.soft(dark))
+                        .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
+                        .accessibilityIdentifier("schedule-change-\(plan.id)")
                     Button("查看") { model.beginPlanEdit(plan.id) }
                         .buttonStyle(.plain)
                         .font(.system(size: 11))
@@ -181,14 +187,14 @@ struct PluginSettingsView: View {
                                   text: Binding(get: { model.planDraft?.displayID ?? draft.displayID },
                                                 set: { model.updatePlanDraft(id: $0) }))
                     .frame(width: 140)
-                    .disabled(draft.mode == .edit)
+                    .disabled(draft.mode != .create)
                 Picker("", selection: Binding(get: { model.planDraft?.kind ?? draft.kind },
                                               set: { model.updatePlanDraft(kind: $0) })) {
                     ForEach(SchedulePlanDraft.kinds, id: \.self) { Text($0).tag($0) }
                 }
                 .labelsHidden()
                 .frame(width: 100)
-                .disabled(draft.mode == .edit)
+                .disabled(draft.mode != .create)
             }
             ScheduleTextField("五段定时，例如 5 0 * * *", identifier: "schedule-expression",
                               text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
