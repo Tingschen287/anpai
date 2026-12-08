@@ -17,10 +17,15 @@ private actor BlockTransport: APITransport {
     private var firstReportHeld = false
     private var heldReport: CheckedContinuation<Void, Never>?
     private var reportWaiters: [ReportWaiter] = []
+    private let secondGate: TestLatch?
+    private let secondEntered: TestLatch?
 
-    init(options: Options = .init(), unavailable: Bool = false) {
+    init(options: Options = .init(), unavailable: Bool = false,
+         secondGate: TestLatch? = nil, secondEntered: TestLatch? = nil) {
         self.options = options
         self.blocksUnavailable = unavailable
+        self.secondGate = secondGate
+        self.secondEntered = secondEntered
     }
 
     func setBlocksUnavailable(_ value: Bool) { blocksUnavailable = value }
@@ -76,6 +81,10 @@ private actor BlockTransport: APITransport {
                 firstReportHeld = true
                 await withCheckedContinuation { heldReport = $0 }
             }
+            if path.contains("task-2"), let secondGate {
+                secondEntered?.open()
+                try await secondGate.wait()
+            }
             if blocksUnavailable { throw URLError(.notConnectedToInternet) }
             let taskID = path.contains("task-1") ? "task-1" : "task-2"
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?
@@ -92,6 +101,12 @@ private actor BlockTransport: APITransport {
         return (try JSONSerialization.data(withJSONObject: value),
             HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
     }
+}
+
+// This boundary is shared with the regression that simulates a stuck selection.
+@MainActor private func selectTaskTwo(_ selection: Task<Void, Never>,
+                                      limit: Duration = BoundedWait.limit) async throws {
+    try await BoundedWait.until("task-2 selection to finish", limit: limit) { await selection.value }
 }
 
 @MainActor struct WorkDispatchBlockTests {
@@ -160,7 +175,8 @@ private actor BlockTransport: APITransport {
         #expect(model.dispatchBlocks.isEmpty && model.dispatchBlocksUnavailable)
     }
 
-    @Test(.timeLimit(.minutes(1))) func switchingTaskDoesNotShowStaleReports() async throws {
+    // Each event wait has its own bound; the whole test must not race those bounds.
+    @Test func switchingTaskDoesNotShowStaleReports() async throws {
         let transport = BlockTransport(options: .init(holdFirst: true))
         let (client, token) = try client(transport)
         defer { try? FileManager.default.removeItem(at: token) }
@@ -170,11 +186,41 @@ private actor BlockTransport: APITransport {
         defer { first.cancel() }
         // task-1's report read is in flight and held: the switch happens while it is outstanding.
         try await transport.waitForReportRead()
-        await model.select("task-2")
+        let selection = Task { await model.select("task-2") }
+        defer { selection.cancel() }
+        do {
+            try await selectTaskTwo(selection)
+        } catch {
+            await transport.releaseHeldReportRead()
+            try? await BoundedWait.until("the old dispatch-block read to finish after a failed switch") { await first.value }
+            throw error
+        }
         await transport.releaseHeldReportRead()
         try await BoundedWait.until("the old dispatch-block read to finish") { await first.value }
         #expect(model.selectedID == "task-2")
         #expect(model.dispatchBlocks.map(\.task_id) == ["task-2"])
+    }
+
+    @Test func stalledSecondSelectionReportsItsOwnTimeout() async throws {
+        let started = TestLatch(), release = TestLatch()
+        let transport = BlockTransport(secondGate: release, secondEntered: started)
+        let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkModel(client: client)
+        await model.refresh()
+        let selection = Task { await model.select("task-2") }
+        defer { release.open(); selection.cancel() }
+        // Start the one-second guard only after the request is actually held; scheduling cannot beat it.
+        try await started.wait()
+        var message: String?
+        do {
+            try await BoundedWait.until("the selection timeout to surface", limit: .seconds(10)) {
+                try await selectTaskTwo(selection, limit: .seconds(1))
+            }
+        } catch let error as BoundedWait.TimedOut {
+            message = error.what
+        }
+        #expect(message == "task-2 selection to finish")
     }
 
     @Test func emptyHistoryDoesNotInventABlock() async throws {
