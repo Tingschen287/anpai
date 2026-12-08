@@ -3,6 +3,7 @@ import asyncio
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 
 from .safe_temp import fixture_data, isolated_fixture
 import sys
@@ -28,6 +29,22 @@ def check(condition, message):
         raise ValueError(message)
 
 
+# The frozen M4 driver treats these words in the control error as "入口未接线".
+# Break only the added scene so a real step failure still prints "step 返回失败".
+_DRIVER_ENTRY_WORDS = re.compile(r'unknown|not implemented|unsupported', re.I)
+
+
+def _keep_step_failure_line(text):
+    return _DRIVER_ENTRY_WORDS.sub(lambda match: match.group(0)[0] + '\u200b' + match.group(0)[1:], text)
+
+
+def _dump(value):
+    try:
+        return json.dumps(value, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return repr(value)
+
+
 class GraphProjection:
     def __init__(self, testmode):
         self.backend = testmode.backend
@@ -45,6 +62,7 @@ class GraphProjection:
         self.probe = 1_000_000
         self.reply = None
         self.review = None
+        self._failed_reply = None
 
     def call(self, operation, body=None, headers=None, **params):
         return self.backend.handle(operation, params, {}, body,
@@ -163,10 +181,12 @@ class GraphProjection:
         Path(staged.name).replace(root / 'send.json')
         reply = self.wait(lambda: self.read(root / f'reply-{self.probe}.json'))
         (root / 'send.json').unlink()
+        self._failed_reply = reply
         if error is not None:
             check(reply.get('error', {}).get('code') == error, 'projection request hit the wrong guard')
         else:
             check(reply.get('result') == {'projection': 'applied', 'reason': None}, 'unexpected replay reply')
+        self._failed_reply = None
         self.reply = reply
         return reply
 
@@ -264,30 +284,67 @@ class GraphProjection:
         else:
             self.send(params, error=-32003, foreign=phase == 'unregistered')
 
+    def _inject_errors(self):
+        found = []
+        for root in (getattr(self, 'audit', None), getattr(self, 'foreign', None)):
+            if root is None:
+                continue
+            path = Path(root) / 'inject-error.json'
+            try:
+                found.append(json.loads(path.read_text(encoding='utf-8')))
+            except (OSError, UnicodeError, json.JSONDecodeError, TypeError):
+                continue
+        return found
+
+    def _failure_text(self, phase, exc):
+        # Original sentence stays on the first line. Scene follows, so the frozen
+        # driver line "step 返回失败" is unchanged and the evidence is on the next lines.
+        try:
+            state = {
+                'probe': self.probe,
+                'task': getattr(self, 'task', None),
+                'started': self.started,
+                'scan': self.scan[1] if self.scan else None,
+                'inject_errors': self._inject_errors(),
+            }
+            scene = '\n'.join((
+                f'phase={phase}',
+                'raw=' + _dump(self._failed_reply),
+                'state=' + _dump(state),
+            ))
+            head = str(exc) if type(exc) is ValueError else f'{type(exc).__name__}: {exc}'
+            return f'{head}\n{_keep_step_failure_line(scene)}'
+        except Exception:
+            return str(exc) if type(exc) is ValueError else f'{type(exc).__name__}: {exc}'
+
     def step(self, request):
         check(self.started and request.keys() == {'op', 'cmd', 'name'}, 'invalid Graph projection phase')
         phase = request['name']
-        if phase == 'advance':
-            self.advance()
-        elif phase in {'disconnect', 'reconnect'}:
-            self.loss(phase)
-        elif phase == 'accepted-open-run':
-            self.accept()
-        elif phase == 'accepted-no-review':
-            self.store.transition_run('fixture-run-open', 'done')
-            self.record_review('fixture-worker', error='FORBIDDEN')
-            self.expect_scan()
-        elif phase == 'stale-review':
-            self.stale_review()
-        elif phase == 'independent-review':
-            self.record_review()
-            self.expect_scan()
-        else:
-            check(phase in {'duplicate', 'backwards', 'same-revision-changed', 'wrong-project', 'wrong-node',
-                            'unknown-state', 'bad-mapping', 'unregistered', 'disabled', 'revoked'},
-                  'unsupported point 07 step')
-            self.rejected(phase)
-        return {}
+        self._failed_reply = None
+        try:
+            if phase == 'advance':
+                self.advance()
+            elif phase in {'disconnect', 'reconnect'}:
+                self.loss(phase)
+            elif phase == 'accepted-open-run':
+                self.accept()
+            elif phase == 'accepted-no-review':
+                self.store.transition_run('fixture-run-open', 'done')
+                self.record_review('fixture-worker', error='FORBIDDEN')
+                self.expect_scan()
+            elif phase == 'stale-review':
+                self.stale_review()
+            elif phase == 'independent-review':
+                self.record_review()
+                self.expect_scan()
+            else:
+                check(phase in {'duplicate', 'backwards', 'same-revision-changed', 'wrong-project', 'wrong-node',
+                                'unknown-state', 'bad-mapping', 'unregistered', 'disabled', 'revoked'},
+                      'unsupported point 07 step')
+                self.rejected(phase)
+            return {}
+        except Exception as exc:
+            raise ValueError(self._failure_text(phase, exc)) from exc
 
     def observe(self, request):
         check(self.started and request.keys() == {'op', 'cmd', 'name'}, 'invalid Graph observation request')

@@ -110,8 +110,14 @@ def check_graph(files, path):
         yield "chain_hash", location
 
 
+def _system_junk(name):
+    # Finder debris only. The create allow-list stays ROOT_ALLOWED; extra.tmp is still an extra.
+    return name in {".DS_Store", ".localized", "Icon\r"} or name.startswith("._")
+
+
 def root_extras(files):
-    extras = {path for path in files.entries if len(path) == 1 and path[0] not in ROOT_ALLOWED}
+    extras = {path for path in files.entries
+              if len(path) == 1 and path[0] not in ROOT_ALLOWED and not _system_junk(path[0])}
     studios = {path for path in extras if stat.S_ISDIR(files.entries[path].st_mode)}
     if studios:
         for path, info in files.entries.items():
