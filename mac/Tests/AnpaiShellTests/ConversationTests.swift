@@ -179,7 +179,8 @@ private actor ConversationTransport: APITransport {
         case .snapshot: return snapshotCount()
         case .heldCalibration: return heldCalibrations
         case .heldHistory: return heldHistories
-        case .backoff: return backoffDelays.count
+        // A cancelled or already released window cannot be released again.
+        case .backoff: return backoffPauses.values.map(\.window).max().map { $0 + 1 } ?? 0
         case .inboxResume: return requests.count { $0.url?.path == "/v1/inbox/bot/resume" }
         case .answer: return requests.count { $0.url?.path == "/v1/decisions/d1/answer" }
         case .streamEvents: return requests.count { $0.url?.path == "/v1/stream/events" }
@@ -193,17 +194,20 @@ private actor ConversationTransport: APITransport {
     }
     /// Resumes once more than `before` of `arrival` have happened; never polls the clock.
     /// The wait is bounded: an arrival that never comes is reported after a minute instead of holding the run.
-    private func waitFor(_ arrival: Arrival, after before: Int) async throws {
-        try await BoundedWait.until("a \(arrival) arrival") { await self.park(arrival, after: before) }
+    private func waitFor(_ arrival: Arrival, after before: Int, parked: TestLatch? = nil) async throws {
+        try await BoundedWait.until("a \(arrival) arrival") { await self.park(arrival, after: before, parked: parked) }
     }
     /// Registers the waiter and suspends until the arrival is signalled or the wait is ended early.
-    private func park(_ arrival: Arrival, after before: Int) async {
+    private func park(_ arrival: Arrival, after before: Int, parked: TestLatch? = nil) async {
         let id = UUID()
         await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard !Task.isCancelled else { continuation.resume(); return }
                 if count(arrival) > before { continuation.resume() }
-                else { arrivals[arrival] = ArrivalWaiter(after: before, id: id, continuation: continuation) }
+                else {
+                    arrivals[arrival] = ArrivalWaiter(after: before, id: id, continuation: continuation)
+                    parked?.open()
+                }
             }
         } onCancel: {
             Task { await self.cancelWait(arrival, id: id) }
@@ -218,7 +222,7 @@ private actor ConversationTransport: APITransport {
     func waitForTurnQuery(after before: Int) async throws { try await waitFor(.turnQuery, after: before) }
     func waitForSnapshotRequest(after before: Int) async throws { try await waitFor(.snapshot, after: before) }
     func waitForHeldCalibration(after before: Int) async throws { try await waitFor(.heldCalibration, after: before) }
-    func waitForBackoff(after before: Int) async throws { try await waitFor(.backoff, after: before) }
+    func waitForBackoff(after before: Int, parked: TestLatch? = nil) async throws { try await waitFor(.backoff, after: before, parked: parked) }
     func waitForHeldHistory() async throws { try await waitFor(.heldHistory, after: 0) }
     func waitForInboxResume() async throws { try await waitFor(.inboxResume, after: 0) }
     func waitForAnswer() async throws { try await waitFor(.answer, after: 0) }
@@ -248,9 +252,10 @@ private actor ConversationTransport: APITransport {
     }
     /// Ends the open window with the earliest deadline; the result is that advance's.
     @discardableResult
-    func releaseBackoff() -> BackoffAdvance {
+    func releaseBackoff(reportMissing: @Sendable () -> Void = { _ = Issue.record("No backoff window is open") }) -> BackoffAdvance {
         guard let deadline = backoffPauses.values.map(\.deadline).min() else {
-            preconditionFailure("No backoff window is open")
+            reportMissing()
+            return BackoffAdvance(released: [], open: [])
         }
         return advanceBackoff(by: max(.zero, deadline - backoffTime))
     }
@@ -564,7 +569,62 @@ private actor ConversationTransport: APITransport {
     return (model, transport, proof, token)
 }
 
+private final class BackoffIssueCapture: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    func record() { lock.withLock { value += 1 } }
+    var count: Int { lock.withLock { value } }
+}
+
+private enum BackoffIssueScope {
+    @TaskLocal static var capture: BackoffIssueCapture?
+}
+
 @MainActor struct ConversationTests {
+    @Test(.compactMapIssues { issue in
+        guard case .unconditional = issue.kind,
+              issue.comments.contains(where: { $0.rawValue == "No backoff window is open" }),
+              let capture = BackoffIssueScope.capture else { return issue }
+        capture.record()
+        return nil
+    })
+    func missingBackoffWindowRecordsTheDefaultIssue() async {
+        let transport = ConversationTransport()
+        let capture = BackoffIssueCapture()
+        await BackoffIssueScope.$capture.withValue(capture) {
+            _ = await transport.releaseBackoff()
+        }
+        #expect(capture.count == 1)
+    }
+
+    @Test func missingBackoffWindowReportsAnIssueWithoutCrashing() async throws {
+        let transport = ConversationTransport()
+        let reported = TestLatch()
+        let result = await transport.releaseBackoff(reportMissing: { reported.open() })
+        try await reported.wait()
+        #expect(result.released == [] && result.open == [])
+    }
+
+    @Test func aClosedBackoffWindowCannotSatisfyANewWait() async throws {
+        let transport = ConversationTransport()
+        let first = Task { try await transport.pauseBackoff(.seconds(4)) }
+        defer { first.cancel() }
+        try await transport.waitForBackoff(after: 0)
+        await transport.releaseBackoff()
+        try await BoundedWait.until("the first backoff to finish") { try await first.value }
+
+        let parked = TestLatch()
+        let waiter = Task { try await transport.waitForBackoff(after: 0, parked: parked) }
+        defer { waiter.cancel() }
+        try await parked.wait()
+        let second = Task { try await transport.pauseBackoff(.seconds(8)) }
+        defer { second.cancel() }
+        try await BoundedWait.until("the next backoff to open") { try await waiter.value }
+        #expect(await transport.openBackoffWindows == [1])
+        await transport.releaseBackoff()
+        try await BoundedWait.until("the second backoff to finish") { try await second.value }
+    }
+
     @Test func inboxProofBridgeBindsTheBotRecoveryAndGeneration() async throws {
         let socket = try InboxProofSocket()
         defer { socket.close() }
