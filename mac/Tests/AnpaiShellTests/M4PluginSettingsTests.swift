@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 import Testing
 @testable import AnpaiShell
 
@@ -41,6 +42,9 @@ private actor SettingsTransport: APITransport {
     private var replay: [String: (String, Reply)] = [:]
     private var blockNext: Set<String> = []
     private var blocked: [String: CheckedContinuation<Void, Never>] = [:]
+    private let firstConnection = TestLatch()
+    private let secondConnection = TestLatch()
+    private let initialPlanReads = TestLatch()
 
     init(_ replies: [String: [Reply]] = [:]) { self.replies = replies }
 
@@ -56,6 +60,9 @@ private actor SettingsTransport: APITransport {
     func release(_ method: String, _ path: String) { blocked.removeValue(forKey: method + " " + path)?.resume() }
     func connections() -> Int { sockets.count }
     func disconnect() { sockets.last?.disconnect() }
+    func waitForFirstConnection() async throws { try await firstConnection.wait() }
+    func waitForSecondConnection() async throws { try await secondConnection.wait() }
+    func waitForInitialPlanReads() async throws { try await initialPlanReads.wait() }
 
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         guard let url = request.url else { throw APIClientError.invalidResponse }
@@ -88,6 +95,11 @@ private actor SettingsTransport: APITransport {
         }
         let reply = pending.removeFirst()
         replies[key] = pending
+        // The open observer reloads once directly and once after its first connection.
+        if method == "GET", url.path == "/v1/plugins/schedule/plans",
+           records.filter({ $0.method == method && $0.path == url.path }).count >= 2 {
+            initialPlanReads.open()
+        }
         if dropNext.remove(key) != nil {
             guard let requestKey = request.value(forHTTPHeaderField: "Idempotency-Key") else {
                 throw APIClientError.invalidRequest
@@ -101,6 +113,8 @@ private actor SettingsTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket {
         let socket = SettingsSocket()
         sockets.append(socket)
+        firstConnection.open()
+        if sockets.count >= 2 { secondConnection.open() }
         return socket
     }
 
@@ -348,6 +362,16 @@ private func bodyObject(_ data: Data) throws -> [String: Any] {
     try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
 }
 
+// Observe model changes instead of guessing when a reload has finished.
+@MainActor
+private func waitForSettingsChange(_ condition: @MainActor () -> Bool) async throws {
+    while true {
+        let changed = TestLatch()
+        if withObservationTracking({ condition() }, onChange: { changed.open() }) { return }
+        try await changed.wait()
+    }
+}
+
 @MainActor
 private func settingsEventually(_ condition: @MainActor () async -> Bool) async -> Bool {
     for _ in 0..<300 {
@@ -370,12 +394,18 @@ struct M4PluginSettingsTests {
         let model = PluginSettingsModel(client: client)
         let task = Task { await model.observeWhileOpen() }
         defer { task.cancel() }
+        try await waitForSettingsChange { model.entry("graph")?.revision == 1 }
         #expect(await settingsEventually { model.entry("graph")?.revision == 1 })
+        try await transport.waitForFirstConnection()
         #expect(await settingsEventually { await transport.connections() == 1 })
+        // Drain the first connection's reload before installing the reconnect responses.
+        try await transport.waitForInitialPlanReads()
         let latest = try pluginJSON("graph", grants: [], permissions: ["events.emit"], revision: 2)
         await transport.queue("GET", "/v1/plugins", [try reply(page([latest, schedule]))])
         await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([planJSON(id: "new-plan")]))])
         await transport.disconnect()
+        try await transport.waitForSecondConnection()
+        try await waitForSettingsChange { model.entry("graph")?.revision == 2 && model.plans.first?.id == "new-plan" }
         #expect(await settingsEventually { model.entry("graph")?.revision == 2 && model.plans.first?.id == "new-plan" })
         #expect(await transport.connections() >= 2)
         #expect(model.entry("graph")?.grants == [])

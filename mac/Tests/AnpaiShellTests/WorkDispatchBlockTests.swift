@@ -160,7 +160,8 @@ private actor BlockTransport: APITransport {
         #expect(model.dispatchBlocks.isEmpty && model.dispatchBlocksUnavailable)
     }
 
-    @Test(.timeLimit(.minutes(1))) func switchingTaskDoesNotShowStaleReports() async throws {
+    // Each event wait has its own bound; the whole test must not race those bounds.
+    @Test func switchingTaskDoesNotShowStaleReports() async throws {
         let transport = BlockTransport(options: .init(holdFirst: true))
         let (client, token) = try client(transport)
         defer { try? FileManager.default.removeItem(at: token) }

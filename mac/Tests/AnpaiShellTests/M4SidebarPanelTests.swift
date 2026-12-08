@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import AnpaiShell
@@ -60,8 +61,9 @@ finally:
         case.control('cleanup')
 """#
 
-private enum PanelFixtureError: Error {
+private enum PanelFixtureError: Error, Equatable {
     case invalidReply, helperFailed, timedOut
+    case readTimedOut(bytesRead: Int, helperIsRunning: Bool)
 }
 
 private final class PanelFixture {
@@ -111,7 +113,7 @@ private final class PanelFixture {
         process.standardInput = stdin; process.standardOutput = stdout; process.standardError = FileHandle.nullDevice
         try process.run()
         do {
-            let response = try Self.read(output)
+            let response = try Self.read(output, process: process)
             guard let base = response["base"] as? String, let url = URL(string: base),
                   let token = response["token_file"] as? String else { throw PanelFixtureError.invalidReply }
             baseURL = url; tokenFile = URL(fileURLWithPath: token)
@@ -134,7 +136,7 @@ private final class PanelFixture {
         var message = try JSONSerialization.data(withJSONObject: object)
         message.append(0x0A)
         try input.write(contentsOf: message)
-        guard try Self.read(output)["ok"] as? Bool == true else { throw PanelFixtureError.helperFailed }
+        guard try Self.read(output, process: process)["ok"] as? Bool == true else { throw PanelFixtureError.helperFailed }
     }
 
     func stop() throws {
@@ -144,9 +146,34 @@ private final class PanelFixture {
         try FileManager.default.removeItem(at: root)
     }
 
-    private static func read(_ handle: FileHandle) throws -> [String: Any] {
+    // The deadline is only a hang guard; a ready reply is consumed immediately.
+    static func read(_ handle: FileHandle, process: Process,
+                     waitForReadable: ((Int32, Int32) throws -> Bool)? = nil) throws -> [String: Any] {
         var bytes = Data()
-        while let byte = try handle.read(upToCount: 1), !byte.isEmpty {
+        let deadline = DispatchTime.now().uptimeNanoseconds + 300_000_000_000
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else {
+                throw PanelFixtureError.readTimedOut(bytesRead: bytes.count, helperIsRunning: process.isRunning)
+            }
+            let remaining = Int32((deadline - now + 999_999) / 1_000_000)
+            let ready: Bool
+            if let waitForReadable {
+                ready = try waitForReadable(handle.fileDescriptor, remaining)
+            } else {
+                var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+                let result = Darwin.poll(&descriptor, 1, remaining)
+                if result < 0 {
+                    let code = errno
+                    if code == EINTR { continue }
+                    throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+                }
+                ready = result > 0
+            }
+            guard ready else {
+                throw PanelFixtureError.readTimedOut(bytesRead: bytes.count, helperIsRunning: process.isRunning)
+            }
+            guard let byte = try handle.read(upToCount: 1), !byte.isEmpty else { break }
             if byte[0] == 0x0A { break }
             bytes.append(byte)
             guard bytes.count < 4096 else { throw PanelFixtureError.invalidReply }
@@ -301,6 +328,16 @@ private func decodedPanel(_ kind: String, _ data: [String: Any], title: String =
 
 @Suite(.serialized)
 struct M4SidebarPanelTests {
+    @Test func fixtureReadReportsPartialBytesAndHelperState() throws {
+        let pipe = Pipe()
+        defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
+        try pipe.fileHandleForWriting.write(contentsOf: Data("abc".utf8))
+        var events = [true, true, true, false].makeIterator()
+        #expect(throws: PanelFixtureError.readTimedOut(bytesRead: 3, helperIsRunning: false)) {
+            try PanelFixture.read(pipe.fileHandleForReading, process: Process()) { _, _ in events.next()! }
+        }
+    }
+
     @Test func malformedPanelsAreRejected() throws {
         #expect(throws: PluginPanel.ParseError.self) { try decodedPanel("iframe", ["url": "https://example.invalid"]) }
         #expect(throws: PluginPanel.ParseError.self) { try decodedPanel("markdown", ["text": "safe"], slot: "left") }
