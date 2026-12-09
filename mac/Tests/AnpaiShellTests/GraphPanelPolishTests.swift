@@ -1,0 +1,333 @@
+import Foundation
+import Testing
+@testable import AnpaiShell
+
+/// A canned Graph service: plugin access, project directory, node directory,
+/// evidence lists and evidence checks. Everything is synthetic and in memory.
+private struct StubNode: Sendable {
+    let id: String
+    let short: String
+    let status: String
+    let attempt: Int?
+    var row: [String: Any] {
+        ["id": id, "short_name": short, "status": status, "latest_attempt": attempt.map { $0 as Any } ?? NSNull()]
+    }
+}
+
+private actor GraphStub: APITransport {
+    var revision = 1
+    var grants = ["panels.update"]
+    var projects = ["alpha"]
+    var nodes: [String: [StubNode]] = [
+        "alpha": [StubNode(id: "build", short: "Build", status: "rework", attempt: 2)],
+        "beta": [StubNode(id: "lint", short: "Lint", status: "planned", attempt: nil)],
+    ]
+    var evidence: [[String: Any]] = [
+        ["id": "e1", "path": "2.code/build.txt", "kind": "artifact", "type": "file", "submitted_sha256": GraphStub.hash],
+    ]
+    /// Error codes to answer, once each, for a path.
+    private var failures: [String: [(Int, String)]] = [:]
+    private(set) var reads: [String: Int] = [:]
+    static let hash = String(repeating: "a", count: 64)
+
+    func set(revision: Int? = nil, grants: [String]? = nil, projects: [String]? = nil) {
+        if let revision { self.revision = revision }
+        if let grants { self.grants = grants }
+        if let projects { self.projects = projects }
+    }
+    func set(nodes value: [StubNode], for project: String) { nodes[project] = value }
+    func fail(_ path: String, status: Int, code: String) { failures[path, default: []].append((status, code)) }
+    func readCount(_ path: String) -> Int { reads[path, default: 0] }
+
+    private func page(_ items: [[String: Any]], project: String? = nil, node: String? = nil,
+                      attempt: Int? = nil) -> [String: Any] {
+        ["project": project ?? NSNull(), "node": node ?? NSNull(), "attempt": attempt ?? NSNull(),
+         "version": "v1", "items": items, "next_cursor": NSNull()]
+    }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        guard let url = request.url else { throw APIClientError.invalidResponse }
+        let path = url.path
+        reads[path, default: 0] += 1
+        var status = 200
+        let body: [String: Any]
+        let parts = path.split(separator: "/").map(String.init)
+        if var queued = failures[path], !queued.isEmpty {
+            let (code, name) = queued.removeFirst()
+            failures[path] = queued
+            status = code
+            body = ["error": ["code": name, "message": "fixture"]]
+        } else if path == "/v1/plugins/graph" {
+            body = ["id": "graph", "name": "Graph", "version": "1", "manifest_hash": Self.hash,
+                    "enabled": true, "revision": revision, "activation": [], "events": [],
+                    "panels": [["id": "directory", "title": "Projects", "slot": "right", "kind": "list"]],
+                    "actions": [], "permissions": ["panels.update"], "grants": grants, "subscriptions": []]
+        } else if path == "/v1/plugins/graph/projects" {
+            body = page(projects.map { ["id": $0, "short_name": $0.capitalized] })
+        } else if parts.count == 6, parts[5] == "nodes" {
+            body = page((nodes[parts[4]] ?? []).map(\.row), project: parts[4])
+        } else if parts.count == 10, parts[9] == "evidence", let attempt = Int(parts[8]) {
+            body = page(evidence, project: parts[4], node: parts[6], attempt: attempt)
+        } else if parts.count == 11, let attempt = Int(parts[8]),
+                  let item = evidence.first(where: { $0["id"] as? String == parts[10] }) {
+            body = item.merging(["project": parts[4], "node": parts[6], "attempt": attempt, "version": "v1",
+                                 "current_sha256": item["submitted_sha256"] ?? "", "verified": true]) { $1 }
+        } else {
+            status = 404
+            body = ["error": ["code": "NOT_FOUND", "message": "fixture"]]
+        }
+        let data = try JSONSerialization.data(withJSONObject: body)
+        guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                                             headerFields: ["Content-Type": "application/json"]) else {
+            throw APIClientError.invalidResponse
+        }
+        return (data, response)
+    }
+
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+}
+
+/// Remembers one project in memory, as the shell's preferences would across launches.
+@MainActor private final class MemoryBox {
+    var value: String?
+    var saved: [String] = []
+    init(_ value: String?) { self.value = value }
+    var memory: GraphProjectMemory {
+        GraphProjectMemory(load: { self.value }, save: { self.value = $0; self.saved.append($0) })
+    }
+}
+
+private func makeClient(_ stub: GraphStub) throws -> (APIClient, URL) {
+    let directory = try TestScratch.directory(fallback: URL(fileURLWithPath: "/private/tmp", isDirectory: true))
+        .appendingPathComponent("g-polish-\(UUID().uuidString.prefix(12))", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                            attributes: [.posixPermissions: 0o700])
+    let token = directory.appendingPathComponent("token")
+    try Data("synthetic-graph-token\n".utf8).write(to: token)
+    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+    return (try APIClient(baseURL: URL(string: "http://127.0.0.1:18762")!, tokenFile: token, transport: stub), directory)
+}
+
+@MainActor
+private func makeStore(_ stub: GraphStub, memory: GraphProjectMemory? = nil) throws -> (GraphPanelStore, URL) {
+    let (client, directory) = try makeClient(stub)
+    let store = GraphPanelStore(client: client)
+    store.projectMemory = memory
+    return (store, directory)
+}
+
+/// Grants access and lets every load it started, chained ones included, finish.
+@MainActor private func open(_ store: GraphPanelStore) async {
+    await store.checkAccess()
+    await store.waitForIdle()
+}
+
+@MainActor private func openEvidence(_ store: GraphPanelStore) async {
+    store.selectProject("alpha"); await store.waitForIdle()
+    store.selectNode("build"); await store.waitForIdle()
+    store.selectEvidence("e1"); await store.waitForIdle()
+}
+
+@MainActor private func eventually(_ predicate: @MainActor () -> Bool) async -> Bool {
+    for _ in 0..<300 {
+        if predicate() { return true }
+        try? await Task.sleep(for: .milliseconds(10))
+    }
+    return predicate()
+}
+
+@Suite(.serialized)
+struct GraphPanelPolishTests {
+    @MainActor @Test func revisionChangeKeepsWhatIsOpen() async throws {
+        let stub = GraphStub()
+        await stub.set(projects: ["alpha", "beta"])
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        await openEvidence(store)
+        let detail = try #require(store.detail)
+        let nodeReads = await stub.readCount("/v1/plugins/graph/projects/alpha/nodes")
+
+        await stub.set(revision: 2)
+        await open(store)
+        #expect(store.projectID == "alpha" && store.nodeID == "build" && store.attempt == 2)
+        #expect(store.evidenceID == "e1" && store.detail == detail && store.error == nil)
+        #expect(await stub.readCount("/v1/plugins/graph/projects/alpha/nodes") > nodeReads)
+    }
+
+    @MainActor @Test func revisionChangeClosesOnlyTheVanishedLayer() async throws {
+        let stub = GraphStub()
+        await stub.set(projects: ["alpha", "beta"])
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        await openEvidence(store)
+
+        await stub.set(nodes: [StubNode(id: "other", short: "Other", status: "ready", attempt: nil)], for: "alpha")
+        await stub.set(revision: 2)
+        await open(store)
+        #expect(store.projectID == "alpha" && store.nodes.map(\.id) == ["other"])
+        #expect(store.nodeID == nil && store.attempt == nil && store.evidence.isEmpty && store.detail == nil)
+    }
+
+    @MainActor @Test func revokeStillClearsAndANewGrantOpensNothing() async throws {
+        let stub = GraphStub()
+        let box = MemoryBox("alpha")
+        let (store, directory) = try makeStore(stub, memory: box.memory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        #expect(store.projectID == "alpha")
+
+        await stub.set(revision: 2, grants: [])
+        await open(store)
+        #expect(!store.authorized && store.projects.isEmpty && store.projectID == nil && store.detail == nil)
+        #expect(store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)))
+        #expect(store.error?.shownMessage == "项目访问已关闭")
+
+        await stub.set(revision: 3, grants: ["panels.update"])
+        await open(store)
+        #expect(store.authorized && store.projects.map(\.id) == ["alpha"])
+        #expect(store.projectID == nil)
+    }
+
+    @MainActor @Test func theOnlyProjectOpensOnTheFirstRead() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        #expect(store.projectID == "alpha" && store.nodes.map(\.id) == ["build"])
+        #expect(store.reading == nil && store.error == nil)
+    }
+
+    @MainActor @Test func theRememberedProjectOpensAmongSeveral() async throws {
+        let stub = GraphStub()
+        await stub.set(projects: ["alpha", "beta"])
+        let box = MemoryBox("beta")
+        let (store, directory) = try makeStore(stub, memory: box.memory)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        #expect(store.projectID == "beta" && store.nodes.map(\.id) == ["lint"])
+        store.selectProject("alpha"); await store.waitForIdle()
+        #expect(box.value == "alpha")
+
+        let gone = MemoryBox("deleted")
+        let (other, otherDirectory) = try makeStore(stub, memory: gone.memory)
+        defer { try? FileManager.default.removeItem(at: otherDirectory) }
+        await open(other)
+        #expect(other.projects.count == 2 && other.projectID == nil && gone.saved.isEmpty)
+    }
+
+    @MainActor @Test func leavingTheWindowSuspendsInsteadOfClearing() async throws {
+        let stub = GraphStub()
+        await stub.set(projects: ["alpha", "beta"])
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = Task { await store.run() }
+        #expect(await eventually { store.authorized && store.projects.count == 2 })
+        await store.waitForIdle()
+        await openEvidence(store)
+        let detail = try #require(store.detail)
+        first.cancel(); await first.value
+        #expect(store.suspended)
+        #expect(store.projectID == "alpha" && store.nodeID == "build" && store.detail == detail)
+
+        let second = Task { await store.run() }
+        #expect(await eventually { !store.suspended })
+        second.cancel(); await second.value
+        #expect(store.projectID == "alpha" && store.nodeID == "build" && store.detail == detail)
+        #expect(store.suspended)
+    }
+
+    @MainActor @Test func aMovedSnapshotDuringTheCheckIsReadAgainWithoutAsking() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        store.selectNode("build"); await store.waitForIdle()
+        let list = "/v1/plugins/graph/projects/alpha/nodes/build/attempts/2/evidence"
+        await stub.fail(list + "/e1", status: 409, code: "GRAPH_SNAPSHOT_CHANGED")
+        store.selectEvidence("e1"); await store.waitForIdle()
+        #expect(store.error == nil && store.evidenceID == "e1" && store.detail?.verified == true)
+        #expect(await stub.readCount(list) == 2)
+        #expect(await stub.readCount(list + "/e1") == 2)
+
+        // A second move in a row is shown, once, instead of looping.
+        await stub.fail(list + "/e1", status: 409, code: "GRAPH_SNAPSHOT_CHANGED")
+        await stub.fail(list + "/e1", status: 409, code: "GRAPH_SNAPSHOT_CHANGED")
+        store.selectEvidence("e1"); await store.waitForIdle()
+        #expect(store.failure == GraphFailure(error: .snapshotChanged, place: .read(.detail)))
+        #expect(store.error?.shownMessage == "读不到最新数据")
+    }
+
+    @MainActor @Test func rereadKeepsWhatIsOpenAndReadsTheFailedList() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        let list = "/v1/plugins/graph/projects/alpha/nodes/build/attempts/2/evidence"
+        await stub.fail(list, status: 503, code: "GRAPH_SOURCE_UNAVAILABLE")
+        store.selectNode("build"); await store.waitForIdle()
+        #expect(store.failure == GraphFailure(error: .sourceUnavailable, place: .read(.evidence)))
+        #expect(store.evidence.isEmpty && store.attempt == 2)
+
+        store.reread(); await store.waitForIdle()
+        #expect(store.error == nil && store.projectID == "alpha" && store.nodeID == "build" && store.attempt == 2)
+        #expect(store.evidence.map(\.id) == ["e1"])
+    }
+
+    @MainActor @Test func rerunQuestionCarriesTheExactClickUntilTheNodeMovesOn() throws {
+        let node = GraphNode(id: "build", short_name: "Build", status: "rework", latest_attempt: 2,
+                             rerun_recoverable: nil)
+        let asked = GraphRerunQuestion(projectID: "alpha", node: node, attempt: 2)
+        #expect(asked.title == "重新运行「Build」？")
+        #expect(asked.message == "会开第 3 轮。")
+        #expect(asked.request == PanelActionRequest.rerun(projectID: "alpha", nodeID: "build", expectedAttempt: 2))
+        #expect(asked.stillAsked(projectID: "alpha", nodes: [node]))
+        let running = GraphNode(id: "build", short_name: "Build", status: "running", latest_attempt: 3,
+                                rerun_recoverable: nil)
+        #expect(!asked.stillAsked(projectID: "alpha", nodes: [running]))
+        let later = GraphNode(id: "build", short_name: "Build", status: "rework", latest_attempt: 3,
+                              rerun_recoverable: nil)
+        #expect(!asked.stillAsked(projectID: "alpha", nodes: [later]))
+        #expect(!asked.stillAsked(projectID: "beta", nodes: [node]))
+        #expect(!asked.stillAsked(projectID: "alpha", nodes: []))
+    }
+
+    @Test func statusWordsEvidenceNamesAndShownErrors() throws {
+        let words = ["planned": "未开始", "ready": "可以开工", "running": "进行中", "submitted": "待验收",
+                     "accepted": "已通过", "rework": "要返工", "blocked": "卡住了", "failed": "失败",
+                     "superseded": "已被取代"]
+        for (raw, word) in words { #expect(GraphNodeStatusText.label(raw) == word) }
+        #expect(GraphNodeStatusText.label("paused") == "paused")
+
+        func item(_ path: String, _ type: String = "file") -> GraphEvidence {
+            GraphEvidence(id: "e", path: path, kind: "artifact", type: type, submitted_sha256: GraphStub.hash)
+        }
+        #expect(item("2.code/build.txt").displayName == "build.txt")
+        #expect(item("4.eval/loops/").displayName == "loops")
+        #expect(item("/").displayName == "/")
+        #expect(item("2.code/token=synthetic-only.txt").displayName == "[REDACTED]")
+        #expect(item("4.eval/loops", "directory").isDirectory && !item("2.code/build.txt").isDirectory)
+
+        #expect(GraphPanelError.snapshotChanged.shownMessage == "读不到最新数据")
+        #expect(GraphPanelError.cursorExpired.shownMessage == "读不到最新数据")
+        #expect(GraphPanelError.evidenceChanged.shownMessage == "这份证据与记录不一致")
+        #expect(GraphPanelError.forbidden.shownMessage == "项目访问已关闭")
+    }
+
+    @MainActor @Test func contextColumnUsesTheShellPanelStore() throws {
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = ShellState(preferences: ShellPreferences(defaults: defaults))
+        let (client, directory) = try makeClient(GraphStub())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let shared = SidebarPanelStore(client: client)
+        let column = ContextColumn(store: ProjectStore(snapshot: .fixture), state: state,
+                                   actions: shared.actions, panels: shared) {}
+        let again = ContextColumn(store: ProjectStore(snapshot: .fixture), state: state,
+                                  actions: shared.actions, panels: shared) {}
+        #expect(column.panels === shared && again.panels === shared)
+        #expect(column.panels.graph === again.panels.graph && column.panels.actions === shared.actions)
+    }
+}
