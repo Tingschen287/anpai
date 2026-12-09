@@ -357,7 +357,7 @@ struct Confirmation {
         case "decision":
             (title, identifier, button) = ("确认提交所选答复？", "decision-confirm", "确认答复")
         case "resume":
-            (title, identifier, button) = ("确认续接这个会话？", "conversation-confirm-resume", "确认续接")
+            (title, identifier, button) = ("接着上次的对话聊？", "conversation-confirm-resume", "接着聊")
         default:
             return nil
         }
