@@ -1,4 +1,6 @@
 """M2 assertions through the single window and read-back through isolated HTTP."""
+import re
+
 from fake_work import ARTIFACT, HANDOFFS, NOTES, TITLES
 from runtime import require, wait_for
 
@@ -7,9 +9,12 @@ EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
 BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'waiting': '等待中', 'done': '已完成',
                 'unknown': '状态不明', 'dropped': '已取消'}
 EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高', 'xhigh': '更高', 'max': '最高'}
-# Hints under each box (shown only after 保存 is pressed with that box missing or wrong).
-BOT_FORM_HINTS = ('起个名字', '写几句这位员工负责什么', '选一个工作目录', '工作目录要在工作空间里面',
-                  '至少加一个执行者', '选一个执行者', '填一个模型', '选一档思考程度')
+# The old whole-sentence check is still recognised; hints under single boxes are the current form.
+BOT_FORM_VALIDATION = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
+FIELD_HINTS = {'起个名字': 'bot-name', '选一个工作目录': 'bot-studio', '工作目录要在工作空间里面': 'bot-studio',
+               '写几句这位员工负责什么': 'bot-brief'}
+ROW_HINTS = {'选一个执行者': 'cli', '填一个模型': 'model', '选一档思考程度': 'effort'}
+BOT_FORM_LABELS = (BOT_FORM_VALIDATION, *FIELD_HINTS, *ROW_HINTS)
 MISSING_STAFF = '界面没有这个入口：员工页新建及编辑 bot'
 MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
 
@@ -30,8 +35,8 @@ def created_bot(ui, name):
     if saved is not None:
         return saved
 
-    sheet_by_node, saves, validation_errors = [], set(), set()
-    for index, row in enumerate(ui.nodes(BOT_FORM_HINTS)):
+    sheet_by_node, saves, validation_errors, fields = [], set(), set(), {}
+    for index, row in enumerate(ui.nodes(BOT_FORM_LABELS)):
         parent = row.get('parent')
         sheet = sheet_by_node[parent] if type(parent) is int and 0 <= parent < index else None
         if row.get('role') == 'AXSheet':
@@ -39,11 +44,36 @@ def created_bot(ui, name):
         sheet_by_node.append(sheet)
         if sheet is None:
             continue
-        if row.get('id') == 'bot-save':
+        identifier = row.get('id')
+        if identifier == 'bot-save':
             saves.add(sheet)
-        if row.get('role') == 'AXStaticText' and any(row.get('matches') or ()):
-            validation_errors.add(sheet)
+        if identifier in BOT_FIELDS or re.fullmatch(r'bot-executor-\d+-(?:cli|model|effort)', identifier or ''):
+            fields.setdefault(sheet, []).append((identifier, parent))
+        if row.get('role') == 'AXStaticText':
+            for label, hit in zip(BOT_FORM_LABELS, row.get('matches') or ()):
+                if hit and hint_belongs(label, row, fields.get(sheet, [])):
+                    validation_errors.add(sheet)
     require(not saves & validation_errors, '新建员工表单校验拒绝保存：框下出现了提示')
+    return None
+
+
+def hint_belongs(label, row, fields):
+    """A hint counts only under its own box: the nearest earlier box is the one it is written for."""
+    if label == BOT_FORM_VALIDATION:
+        return True
+    if label in FIELD_HINTS:
+        return bool(fields) and fields[-1] == (FIELD_HINTS[label], row.get('parent'))
+    kind = ROW_HINTS[label]
+    return any(re.fullmatch(rf'bot-executor-\d+-{kind}', identifier) for identifier, _ in fields)
+
+
+def chosen_effort(ui, index):
+    """Chinese name of the step the row shows as chosen, read from the row's read-only group."""
+    labels = tuple(EFFORT_LABELS.values())
+    for row in ui.nodes(labels):
+        if row.get('id') == f'bot-executor-{index}-effort':
+            names = [label for label, hit in zip(labels, row.get('matches') or ()) if hit]
+            return names[0] if len(names) == 1 else None
     return None
 
 
@@ -138,8 +168,10 @@ def m2_staff(ui):
         require(ui.value_is(field, *values), '重启后字段读回一致：' + field)
     for index, executor in enumerate(edited['executors']):
         for field in EDITABLE_EXECUTOR_FIELDS:
-            shown = EFFORT_LABELS.get(executor[field], executor[field]) if field == 'effort' else executor[field]
-            require(ui.value_is(f'bot-executor-{index}-{field}', shown), '重启后执行者各字段及顺序一致')
+            if field == 'effort':
+                require(chosen_effort(ui, index) == EFFORT_LABELS.get(executor[field]), '重启后执行者思考程度档位一致')
+            else:
+                require(ui.value_is(f'bot-executor-{index}-{field}', executor[field]), '重启后执行者各字段及顺序一致')
 
     # Syntactically valid CLI name with no configured connector. Never launch it.
     invalid = 'anpai-ui-unavailable'

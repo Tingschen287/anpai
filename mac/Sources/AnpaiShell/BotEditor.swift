@@ -49,12 +49,14 @@ enum EffortLevel: String, CaseIterable {
 
 /// Unconfirmed saves outlive the sheet: the same key and body are retried, so a
 /// lost reply never creates a second bot. One slot per bot ("new" for creation).
-@MainActor
+@MainActor @Observable
 final class PendingBotWriteStore {
     static let shared = PendingBotWriteStore(defaults: .standard)
     private static let storageKey = "anpai.bot-editor.unconfirmed-saves"
-    private let defaults: UserDefaults?
+    @ObservationIgnored private let defaults: UserDefaults?
     private var slots: [String: BotEditorModel.PendingWrite]
+    /// Which request key is on the wire right now, per slot. Not persisted: a restart has nothing in flight.
+    private var sending: [String: String] = [:]
     init(defaults: UserDefaults? = nil) {
         self.defaults = defaults
         slots = defaults?.data(forKey: Self.storageKey)
@@ -63,6 +65,18 @@ final class PendingBotWriteStore {
     func pending(_ slot: String) -> BotEditorModel.PendingWrite? { slots[slot] }
     func set(_ value: BotEditorModel.PendingWrite?, for slot: String) {
         slots[slot] = value
+        persist()
+    }
+    /// Clears the slot only if it still holds this request: a late receipt must not drop a newer save's record.
+    func clear(_ slot: String, ifKey key: String) {
+        guard slots[slot]?.key == key else { return }
+        slots[slot] = nil
+        persist()
+    }
+    func isSending(_ slot: String) -> Bool { sending[slot] != nil }
+    func begin(_ slot: String, key: String) { sending[slot] = key }
+    func end(_ slot: String, key: String) { if sending[slot] == key { sending[slot] = nil } }
+    private func persist() {
         guard let defaults else { return }
         if let data = try? JSONEncoder().encode(slots) { defaults.set(data, forKey: Self.storageKey) }
     }
@@ -117,9 +131,11 @@ final class BotEditorModel {
     /// The service named a particular executor row; its sentence is shown under that row, not at the bottom.
     var errorShownInRow: Bool { rowNotice != nil }
     private var slot: String { original?.id ?? "new" }
-    private var pending: PendingWrite?
-    private func setPending(_ value: PendingWrite?) { pending = value; store.set(value, for: slot) }
+    /// The unconfirmed save lives in the store only, so every editor of this employee sees the same one.
+    private var pending: PendingWrite? { store.pending(slot) }
     var retryAvailable: Bool { pending != nil }
+    /// This editor, or an earlier one of the same employee that was closed, still has a request on the wire.
+    var isBusy: Bool { busy || store.isSending(slot) }
 
     init(client: APIClient, bot: AnpaiAPI.Bot?, store: PendingBotWriteStore = PendingBotWriteStore()) {
         self.client = client; self.store = store; original = bot
@@ -130,11 +146,10 @@ final class BotEditorModel {
             ?? [ExecutorRow(cli: "claude-code", model: "sonnet", effort: "high")]
         if let saved = store.pending(bot?.id ?? "new") {
             // An earlier save never got an answer. Show what it carried; 再试一次 sends it again unchanged.
-            pending = saved
             name = saved.input.name; role = saved.input.type; brief = saved.input.brief
             studio = WorkspacePath.display(saved.input.studio)
             executors = saved.input.executors.map { ExecutorRow(cli: $0.cli, model: $0.model, effort: $0.effort, source: $0) }
-            error = "上次没确认保存成功"
+            error = "上次没确认保存成功"; reopenedNotice = true
         }
     }
 
@@ -220,7 +235,7 @@ final class BotEditorModel {
     // MARK: saving
 
     func save() async -> AnpaiAPI.Bot? {
-        guard !busy else { return nil }
+        guard !isBusy else { return nil }
         if pending == nil {
             submitted = true
             error = nil; errorDetail = nil; conflict = false; rowNotice = nil
@@ -234,18 +249,20 @@ final class BotEditorModel {
                                          mode: original?.mode ?? (role == "supervisor" ? "resident" : "oneshot"), executors: values,
                                          studio: directory, brief: Self.trimmed(brief),
                                          listen: original?.listen ?? .init(version: 1, rules: []), trust: original?.trust ?? "owner")
-            setPending(PendingWrite(input: input, key: UUID().uuidString, botID: original?.id, version: original?.version))
+            store.set(PendingWrite(input: input, key: UUID().uuidString, botID: original?.id, version: original?.version), for: slot)
         }
         guard let request = pending else { return nil }
-        busy = true; defer { busy = false }
+        let slot = self.slot
+        busy = true; store.begin(slot, key: request.key)
+        defer { busy = false; store.end(slot, key: request.key) }
         do {
             let bot = try await client.write(request.botID.map { ["v1", "bots", $0] } ?? ["v1", "bots"],
                 method: request.botID == nil ? .post : .put, body: request.input, key: request.key,
                 version: request.version, as: AnpaiAPI.Bot.self)
-            setPending(nil); error = nil; errorDetail = nil; conflict = false; return bot
+            store.clear(slot, ifKey: request.key); error = nil; errorDetail = nil; conflict = false; return bot
         } catch let failure as APIClientError {
             if case .remote(let status, _) = failure, (400..<500).contains(status) || status == 501 {
-                setPending(nil)
+                store.clear(slot, ifKey: request.key)
                 let detail = EventModel.errorDetail(failure)
                 errorDetail = detail.detail
                 if status == 409, let problem = await connectorProblem(request.input.executors) {
@@ -264,9 +281,23 @@ final class BotEditorModel {
         return nil
     }
 
+    /// The sheet was closed (cancel, Esc). A save still in flight finishes in the background.
+    var closed = false
+    /// Hands a saved employee to the open sheet's owner, or, if the sheet was closed meanwhile, only to the
+    /// background callback: a closed sheet must not pull the selection to the employee.
+    /// Returns true when the open sheet got it, so the view should dismiss.
+    func saveAndDeliver(foreground: (AnpaiAPI.Bot) -> Void, background: ((AnpaiAPI.Bot) -> Void)?) async -> Bool {
+        guard let bot = await save() else { return false }
+        if closed { background?(bot); return false }
+        foreground(bot); return true
+    }
+    /// The 上次没确认 notice only makes sense while that unconfirmed save is still there.
+    var shownError: String? { reopenedNotice && !retryAvailable ? nil : error }
+    private var reopenedNotice = false
+
     /// Loads what is stored now, dropping this form's edits.
     func loadLatest() async {
-        guard let id = original?.id, !busy else { return }
+        guard let id = original?.id, !isBusy else { return }
         busy = true; defer { busy = false }
         do {
             let bot = try await client.get(["v1", "bots", id], as: AnpaiAPI.Bot.self)
@@ -340,8 +371,12 @@ struct BotEditor: View {
     @State private var editor: BotEditorModel
     @FocusState private var focus: BotEditorModel.Field?
     let onSave: (AnpaiAPI.Bot) -> Void
-    init(client: APIClient, bot: AnpaiAPI.Bot?, onSave: @escaping (AnpaiAPI.Bot) -> Void) {
-        _editor = State(initialValue: BotEditorModel(client: client, bot: bot, store: .shared)); self.onSave = onSave
+    /// Called instead of `onSave` when the sheet was closed before the save finished. Must not change the selection.
+    let onSavedAfterClose: ((AnpaiAPI.Bot) -> Void)?
+    init(client: APIClient, bot: AnpaiAPI.Bot?, onSave: @escaping (AnpaiAPI.Bot) -> Void,
+         onSavedAfterClose: ((AnpaiAPI.Bot) -> Void)? = nil) {
+        _editor = State(initialValue: BotEditorModel(client: client, bot: bot, store: .shared))
+        self.onSave = onSave; self.onSavedAfterClose = onSavedAfterClose
     }
     private func hint(_ field: BotEditorModel.Field, id: String) -> some View {
         Group {
@@ -398,7 +433,7 @@ struct BotEditor: View {
                                         }
                                     } label: { Image(systemName: "chevron.down") }
                                         .menuStyle(.borderlessButton).fixedSize()
-                                        .accessibilityLabel("选执行者")
+                                        .accessibilityLabel("执行者")
                                         .accessibilityIdentifier("bot-executor-\(index)-cli-menu")
                                 }
                                 HStack(spacing: 0) {
@@ -411,7 +446,7 @@ struct BotEditor: View {
                                         ForEach(models, id: \.self) { model in Button(DisplayText.clean(model)) { row.model = model } }
                                     } label: { Image(systemName: "chevron.down") }
                                         .menuStyle(.borderlessButton).fixedSize()
-                                        .accessibilityLabel("选模型")
+                                        .accessibilityLabel("模型")
                                         .accessibilityIdentifier("bot-executor-\(index)-model-menu")
                                 }
                                 EffortPicker(index: index, value: $row.effort)
@@ -436,32 +471,39 @@ struct BotEditor: View {
                     Button { editor.executors.append(.init(cli: "", model: "", effort: "high")) } label: { Label("添加执行者", systemImage: "plus") }
                         .accessibilityIdentifier("bot-executor-add")
                 }
-            }.disabled(editor.busy || editor.retryAvailable)
-            if let error = editor.error, !editor.errorShownInRow {
+            }.disabled(editor.isBusy || editor.retryAvailable)
+            if let error = editor.shownError, !editor.errorShownInRow {
                 VStack(alignment: .leading, spacing: Space.xxs) {
                     Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark)).font(.caption)
-                        .help(editor.errorDetail ?? "")
                     if editor.conflict && editor.isDirty {
                         Text("载入最新会丢掉你这次的改动").font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
+            if let detail = editor.errorDetail {
+                // Raw code and status: only after opening 详细 (consult §10.1, second tier).
+                DisclosureGroup("详细") { Text(detail).font(.caption).textSelection(.enabled) }
+                    .font(.caption).accessibilityIdentifier("bot-error-detail")
+            }
             HStack {
                 Spacer()
                 // Closing never stops a save in flight; an unconfirmed one is kept and offered again next time.
-                Button("取消") { dismiss() }
+                Button("取消") { editor.closed = true; dismiss() }
                     .accessibilityIdentifier("bot-cancel")
                 if editor.conflict {
-                    Button("载入最新") { Task { await editor.loadLatest() } }.disabled(editor.busy)
+                    Button("载入最新") { Task { await editor.loadLatest() } }.disabled(editor.isBusy)
                         .accessibilityIdentifier("bot-reload")
                 }
                 Button(editor.retryAvailable ? "再试一次" : "保存") {
-                    Task { if let bot = await editor.save() { onSave(bot); dismiss() } }
-                }.disabled(editor.busy).keyboardShortcut(.defaultAction)
+                    Task {
+                        if await editor.saveAndDeliver(foreground: onSave, background: onSavedAfterClose) { dismiss() }
+                    }
+                }.disabled(editor.isBusy).keyboardShortcut(.defaultAction)
                     .accessibilityIdentifier("bot-save")
             }
         }.padding(Space.l).frame(minWidth: 720, minHeight: 420)
             .task { await editor.load() }
+            .onDisappear { editor.closed = true }
             .onChange(of: editor.focusTick) { _, _ in focus = editor.focusRequest }
             .onChange(of: focus) { old, _ in
                 if case .cli(let id)? = old { editor.leftExecutorBoxes.insert(id) }

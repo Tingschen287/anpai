@@ -8,9 +8,13 @@ private actor BotEditorTransport: APITransport {
     private var writes: [Int]
     private let connectors: [(String, String?)]
     private let bots: [[String: Any]]
-    init(writes: [Int] = [200], connectors: [(String, String?)] = [], bots: [[String: Any]] = []) {
-        self.writes = writes; self.connectors = connectors; self.bots = bots
+    private let holdWrites: Bool
+    private var held: [CheckedContinuation<Void, Never>] = []
+    init(writes: [Int] = [200], connectors: [(String, String?)] = [], bots: [[String: Any]] = [], holdWrites: Bool = false) {
+        self.writes = writes; self.connectors = connectors; self.bots = bots; self.holdWrites = holdWrites
     }
+    var writeCount: Int { requests.filter { $0.httpMethod == "POST" || $0.httpMethod == "PUT" }.count }
+    func releaseWrites() { held.forEach { $0.resume() }; held = [] }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         requests.append(request)
@@ -26,6 +30,7 @@ private actor BotEditorTransport: APITransport {
         }
         if request.httpMethod == "GET" && path == "/v1/bots" { return try reply(["items": bots]) }
         if request.httpMethod == "GET" && path.hasPrefix("/v1/bots/") { return try reply(bots[0]) }
+        if holdWrites { await withCheckedContinuation { held.append($0) } }
         let status = writes.isEmpty ? 200 : writes.removeFirst()
         if status == 0 { throw URLError(.networkConnectionLost) }
         if status != 200 { return try reply(["error": ["code": "CONFLICT", "message": "m", "request_id": "r"]], status) }
@@ -125,5 +130,63 @@ private func decodedBot(_ value: [String: Any]) throws -> AnpaiAPI.Bot {
         editor.brief = "又改了"
         #expect(await editor.save() == nil && editor.error == "没保存上：提交的内容不对" && !editor.retryAvailable)
         #expect(!BotEditorModel(client: client, bot: try decodedBot(bot()), store: store).retryAvailable)
+    }
+
+    @Test func reopenedEditorCannotResendWhileTheClosedOnesSaveIsStillOnTheWire() async throws {
+        let transport = BotEditorTransport(writes: [200], holdWrites: true); let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let store = PendingBotWriteStore()
+        let first = BotEditorModel(client: client, bot: nil, store: store)
+        first.name = "新人"; first.brief = "负责安排"; first.studio = "ai"
+        let sending = Task { await first.save() }
+        for _ in 0..<200 where await transport.writeCount == 0 { await Task.yield() }
+        #expect(await transport.writeCount == 1)
+        first.closed = true
+        // Reopened while the first request is unanswered: it shows the same save and must not send it again.
+        let reopened = BotEditorModel(client: client, bot: nil, store: store)
+        #expect(reopened.retryAvailable && reopened.isBusy && reopened.shownError == "上次没确认保存成功")
+        #expect(await reopened.save() == nil)
+        #expect(await transport.writeCount == 1)
+        await transport.releaseWrites()
+        #expect(await sending.value != nil)
+        #expect(!reopened.isBusy && !reopened.retryAvailable && reopened.shownError == nil)
+        #expect(await transport.writeCount == 1)
+    }
+
+    @Test func aLateReceiptCannotClearANewerSavesRecord() throws {
+        let store = PendingBotWriteStore()
+        let input = AnpaiAPI.BotInput(name: "n", avatar: "circle", type: "worker", mode: "oneshot", executors: [],
+                                      studio: "ai", brief: "b", listen: .init(version: 1, rules: []), trust: "owner")
+        let older = BotEditorModel.PendingWrite(input: input, key: "A", botID: nil, version: nil)
+        let newer = BotEditorModel.PendingWrite(input: input, key: "B", botID: nil, version: nil)
+        store.set(older, for: "new"); store.begin("new", key: "A")
+        store.set(newer, for: "new"); store.begin("new", key: "B")
+        store.clear("new", ifKey: "A"); store.end("new", key: "A")
+        #expect(store.pending("new") == newer && store.isSending("new"))
+        store.clear("new", ifKey: "B"); store.end("new", key: "B")
+        #expect(store.pending("new") == nil && !store.isSending("new"))
+    }
+
+    @Test func aSaveFinishingAfterTheSheetClosedDoesNotReachTheSheetsOwner() async throws {
+        let transport = BotEditorTransport(writes: [200, 200]); let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        var foreground = 0, background = 0
+        let closed = BotEditorModel(client: client, bot: nil)
+        closed.name = "新人"; closed.brief = "负责安排"; closed.studio = "ai"; closed.closed = true
+        #expect(await closed.saveAndDeliver(foreground: { _ in foreground += 1 }, background: { _ in background += 1 }) == false)
+        #expect(foreground == 0 && background == 1)
+        let open = BotEditorModel(client: client, bot: nil)
+        open.name = "新人"; open.brief = "负责安排"; open.studio = "ai"
+        #expect(await open.saveAndDeliver(foreground: { _ in foreground += 1 }, background: { _ in background += 1 }))
+        #expect(foreground == 1 && background == 1)
+    }
+
+    @Test func serviceRefusalKeepsTheRawCodeForTheDetailLineOnly() async throws {
+        let transport = BotEditorTransport(writes: [422]); let (client, token) = try client(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let editor = BotEditorModel(client: client, bot: nil)
+        editor.name = "新人"; editor.brief = "负责安排"; editor.studio = "ai"
+        #expect(await editor.save() == nil)
+        #expect(editor.error == "没保存上：提交的内容不对" && editor.errorDetail == "CONFLICT · 422")
     }
 }

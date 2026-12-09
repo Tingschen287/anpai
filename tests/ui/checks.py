@@ -1093,9 +1093,9 @@ class BundleSigningTests(unittest.TestCase):
 
 class M2StaffTests(unittest.TestCase):
     def test_m2_staff_reports_sheet_validation_after_accepted_save(self):
-        # m2-19: accepted clicks leave an enabled save button and a hint
+        # m2-19: accepted clicks leave an enabled save button and a 28-character
         # static text in the form. The live helper returns only exact-match bits.
-        validation = '起个名字'
+        validation = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
         rows = [
             {'role': 'AXApplication', 'parent': None},
             {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
@@ -1105,7 +1105,7 @@ class M2StaffTests(unittest.TestCase):
             {'id': 'bot-role-lead', 'role': 'AXPopUpButton', 'parent': 3, 'value_length': 2, 'enabled': True},
             {'id': 'bot-studio', 'role': 'AXTextField', 'parent': 3, 'value_length': 2, 'enabled': True},
             {'id': 'bot-brief', 'role': 'AXTextField', 'parent': 3, 'value_length': 11, 'enabled': True},
-            {'role': 'AXStaticText', 'parent': 3, 'value_length': 4, 'enabled': True},
+            {'role': 'AXStaticText', 'parent': 3, 'value_length': 28, 'enabled': True},
             {'id': 'bot-save', 'role': 'AXButton', 'parent': 3, 'description_length': 2, 'enabled': True},
         ]
         for error_parent in (3, 1):
@@ -1124,6 +1124,49 @@ class M2StaffTests(unittest.TestCase):
                         milestones.m2_staff(ui)
                 ui.press_once.assert_called_once_with('bot-save')
                 self.assertEqual(ui.notes, ['新建主管第二次保存：AX 已接受点击'])
+
+    def _created_bot_with_rows(self, rows, hint):
+        ui = Mock(notes=[])
+        ui.service.get.return_value = {'items': []}
+        ui.nodes.side_effect = lambda labels: [
+            {**row, 'matches': [label == hint and row.get('role') == 'AXStaticText' for label in labels]}
+            for row in rows]
+        return ui
+
+    def _form(self, hint, after):
+        """Sheet with the name, studio and brief boxes; the hint text sits right after box `after`."""
+        rows = [
+            {'role': 'AXApplication', 'parent': None},
+            {'role': 'AXWindow', 'parent': 0},
+            {'role': 'AXSheet', 'parent': 1},
+            {'id': 'bot-name', 'role': 'AXTextField', 'parent': 2},
+            {'id': 'bot-studio', 'role': 'AXTextField', 'parent': 2},
+            {'id': 'bot-brief', 'role': 'AXTextField', 'parent': 2},
+            {'id': 'bot-save', 'role': 'AXButton', 'parent': 2},
+        ]
+        position = [row.get('id') for row in rows].index(after) + 1
+        rows.insert(position, {'role': 'AXStaticText', 'parent': 2})
+        return self._created_bot_with_rows(rows, hint)
+
+    def test_created_bot_reports_a_hint_written_under_its_own_box(self):
+        for hint, box in (('起个名字', 'bot-name'), ('选一个工作目录', 'bot-studio'), ('写几句这位员工负责什么', 'bot-brief')):
+            with self.subTest(hint=hint):
+                with self.assertRaisesRegex(runtime.CheckFailed, '表单校验拒绝保存'):
+                    milestones.created_bot(self._form(hint, box), '名字')
+
+    def test_created_bot_ignores_a_hint_that_is_not_under_its_box(self):
+        # The same words sitting under another box (or another sheet) are not this field's validation.
+        self.assertIsNone(milestones.created_bot(self._form('起个名字', 'bot-brief'), '名字'))
+        self.assertIsNone(milestones.created_bot(self._form('写几句这位员工负责什么', 'bot-name'), '名字'))
+
+    def test_chosen_effort_is_read_from_the_rows_read_only_group(self):
+        def ui(rows):
+            return Mock(nodes=lambda labels: [{**row, 'matches': [label == row.get('shown') for label in labels]} for row in rows])
+        rows = [{'id': 'bot-executor-0-effort', 'shown': '更高'}, {'id': 'bot-executor-1-effort', 'shown': '低'}]
+        self.assertEqual(milestones.chosen_effort(ui(rows), 0), '更高')
+        self.assertEqual(milestones.chosen_effort(ui(rows), 1), '低')
+        self.assertIsNone(milestones.chosen_effort(ui(rows), 2))
+        self.assertIsNone(milestones.chosen_effort(ui([{'id': 'bot-executor-0-effort', 'shown': 'low'}]), 0))
 
     def test_m2_staff_reads_back_supervisor_type_before_and_after_restart(self):
         executor = {'cli': 'fake', 'model': 'fixture', 'effort': 'low'}
@@ -1146,6 +1189,10 @@ class M2StaffTests(unittest.TestCase):
         responses = {'/v1/bots': {'items': [supervisor, worker, reviewer, edited]},
                      '/v1/bots/supervisor': supervisor, '/v1/bots/worker': edited, '/v1/bots/reviewer': reviewer}
         ui.service.get.side_effect = responses.__getitem__
+        # The restarted form shows each row's chosen step (中, 低) on its read-only group.
+        ui.nodes.side_effect = lambda labels: [
+            {'id': f'bot-executor-{i}-effort', 'role': 'AXGroup', 'matches': [label == shown for label in labels]}
+            for i, shown in enumerate(('中', '低'))]
 
         milestones.m2_staff(ui)
 
