@@ -39,14 +39,23 @@ final class ConversationModel {
         var kind: Kind = .unknown
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
     }
+    private struct DraftKey: Hashable {
+        let botID: String, sessionID: String?
+    }
+    private struct DraftState {
+        var text = ""
+        var version = 0
+    }
     private struct PendingSend {
         let sessionID: String, input: AnpaiAPI.MessageInput, key: String
+        let draftKey: DraftKey, draftVersion: Int
     }
     private struct PendingAnswer {
         let decisionID: String, body: AnpaiAPI.AnswerInput
     }
     private struct PendingResume {
         let sessionID: String, body: AnpaiAPI.ResumeInput, key: String
+        let conversationKey: DraftKey, knownSessionIDs: Set<String>
     }
     private struct InboxRecovery: Decodable, Sendable {
         let id: String, recipient_bot_id: String, service_generation: String, state: String
@@ -63,10 +72,11 @@ final class ConversationModel {
         let recovery_id: String, confirm: Bool, proof: String
     }
     private struct PendingInboxResume {
-        let recoveryID: String, body: InboxResumeInput, key: String
+        let recoveryID: String, serviceGeneration: String, body: InboxResumeInput, key: String
     }
     private struct PendingStart {
         let body: AnpaiAPI.SessionInput, key: String
+        let conversationKey: DraftKey, originSessionID: String?
     }
     private struct TurnKey: Hashable {
         let sessionID: String, turnID: String
@@ -122,23 +132,26 @@ final class ConversationModel {
     private let polls = InFlightLoads()
     private let interruptRetries = InFlightLoads()
     private var leaseChecking = false
+    private var leaseReadFailures: [String: Int] = [:]
     var leaseStatus: String?
-    private var pendingSend: PendingSend?
-    private var pendingAnswer: PendingAnswer?
-    private var pendingResume: PendingResume?
+    private var pendingSends: [String: PendingSend] = [:]
+    private var pendingAnswers: [String: PendingAnswer] = [:]
+    private var answerIntents: [String: String] = [:]
+    private var answerNotices: [String: String] = [:]
+    private var answerBusy: Set<String> = []
+    private var lastAnswerNoticeID: String?
+    private var pendingResumes: [String: PendingResume] = [:]
     private var inboxRecovery: InboxRecovery?
     private var pendingInboxResumes: [String: PendingInboxResume] = [:]
     private var inboxInFlight: Set<String> = []
     private var inboxGeneration = 0
-    private var pendingStart: PendingStart?
+    private var pendingStarts: [DraftKey: PendingStart] = [:]
     private var pendingInterrupts: [TurnKey: PendingInterrupt] = [:]
     private var acceptedInterrupts: [TurnKey: PendingInterrupt] = [:]
     private var interruptInFlight: Set<String> = []
     private var deferredInterruptFailures: [String: InterruptFailure] = [:]
     private var seenInterruptFailures: Set<String> = []
     private var interruptCursors: [String: AnpaiAPI.Cursor] = [:]
-    private var interruptMessages: [TurnKey: String] = [:]
-    private var displayedInterruptMessage: TurnKey?
     private var polling: Set<String> = []
     private var historyGeneration = 0
     private var replayCursor: AnpaiAPI.Cursor?
@@ -155,6 +168,34 @@ final class ConversationModel {
     private var streamGaps: [StreamGap] = []
     private var streamSessionCursors: [String: AnpaiAPI.Cursor] = [:]
     private var retryingBodies: Set<String> = []
+    enum ConnectionState {
+        case connecting, connected, unavailable
+        var displayText: String? {
+            switch self {
+            case .connecting, .connected: nil
+            case .unavailable: "连不上本机服务，正在重连"
+            }
+        }
+    }
+    private struct Notice {
+        enum Category { case stream, history, outputConflict, send, start, resume, interrupt, turnStatus }
+        let category: Category, text: String
+    }
+    private var notices: [DraftKey: Notice] = [:]
+    private var streamNotice: Notice?
+    private var drafts: [DraftKey: DraftState] = [:]
+    private var selectedDraftKey: DraftKey? {
+        selectedBotID.map { DraftKey(botID: $0, sessionID: selectedSessionID) }
+    }
+    private func draftKey(for sessionID: String) -> DraftKey? {
+        guard let botID = sessions.first(where: { $0.id == sessionID })?.bot_id ?? selectedBotID else { return nil }
+        return DraftKey(botID: botID, sessionID: sessionID)
+    }
+    private func setNotice(_ text: String?, category: Notice.Category, for key: DraftKey?) {
+        guard let key else { return }
+        if let text { notices[key] = Notice(category: category, text: text) }
+        else if notices[key]?.category == category { notices.removeValue(forKey: key) }
+    }
     var bots: [AnpaiAPI.Bot] = []
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
@@ -163,30 +204,75 @@ final class ConversationModel {
     var selectedSessionID: String?
     var history: [History] = []
     var turns: [Turn] = []
-    var draft = ""
-    var connection = "连接中"
-    var message: String?
+    var draft: String {
+        get { selectedDraftKey.flatMap { drafts[$0]?.text } ?? "" }
+        set {
+            guard let key = selectedDraftKey else { return }
+            var state = drafts[key] ?? DraftState()
+            guard state.text != newValue else { return }
+            state.text = newValue; state.version += 1; drafts[key] = state
+        }
+    }
+    var connection: ConnectionState = .connecting
+    var conversationMessage: String? {
+        selectedDraftKey.flatMap { notices[$0]?.text } ?? streamNotice?.text
+    }
+    var message: String? {
+        conversationMessage ?? lastAnswerNoticeID.flatMap { answerNotices[$0] }
+    }
+    private enum InboxFeedbackCategory { case checking, recovered, readFailed, resumeRejected, resumeUnknown }
+    private var inboxFeedbackCategory: InboxFeedbackCategory?
     var inboxFeedback: String?
     var inboxReadFailed = false
     var inboxChecking = false
-    var busy = false
+    private var busyConversations: Set<DraftKey> = []
+    var busy: Bool {
+        if let key = selectedDraftKey, busyConversations.contains(key) { return true }
+        return selectedBotID.map { inboxInFlight.contains($0) } ?? false
+    }
+    private func beginBusy(_ key: DraftKey) -> Bool {
+        guard !busyConversations.contains(key) else { return false }
+        busyConversations.insert(key); return true
+    }
+    private func endBusy(_ key: DraftKey) { busyConversations.remove(key) }
+    var leaseNeedsReacquisition: Bool {
+        selectedSessionID.flatMap { leases[leaseOwner($0)]?.uncertain } ?? false
+    }
     var leaseHolder: String?
     var isReadOnly = false
-    var retrySendAvailable: Bool { pendingSend != nil }
-    var retryAnswerAvailable: Bool { pendingAnswer != nil }
-    var retryResumeAvailable: Bool { pendingResume != nil }
+    var retrySendAvailable: Bool { selectedSessionID.flatMap { pendingSends[$0] } != nil }
+    var retryAnswerAvailable: Bool { !pendingAnswers.isEmpty || !answerIntents.isEmpty }
+    func retryAnswerAvailable(for decisionID: String) -> Bool {
+        pendingAnswers[decisionID] != nil || answerIntents[decisionID] != nil
+    }
+    func answerIsBusy(_ decisionID: String) -> Bool { answerBusy.contains(decisionID) }
+    func answerMessage(_ decisionID: String) -> String? { answerNotices[decisionID] }
+    private func setAnswerNotice(_ text: String?, for decisionID: String) {
+        if let text { answerNotices[decisionID] = text; lastAnswerNoticeID = decisionID }
+        else {
+            answerNotices.removeValue(forKey: decisionID)
+            if lastAnswerNoticeID == decisionID { lastAnswerNoticeID = nil }
+        }
+    }
+    var retryResumeAvailable: Bool { selectedSessionID.flatMap { pendingResumes[$0] } != nil }
     var retryInboxResumeAvailable: Bool {
         selectedBotID.map { pendingInboxResumes[$0] != nil } ?? false
     }
+    private func inboxDisplayName(_ bot: String) -> String {
+        bots.first(where: { $0.id == bot }).map { DisplayText.clean($0.name) } ?? "主管"
+    }
+    private func setInboxFeedback(_ text: String?, category: InboxFeedbackCategory? = nil) {
+        inboxFeedback = text; inboxFeedbackCategory = text == nil ? nil : category
+    }
     var canRefreshInboxRecovery: Bool {
-        inboxReadFailed || (inboxFeedback?.hasPrefix("恢复待送失败") ?? false)
+        inboxReadFailed || inboxFeedbackCategory == .resumeRejected
     }
     var canResumeInbox: Bool {
         guard let bot = selectedBotID, selectedSession?.bot_id == bot else { return false }
         return pendingInboxResumes[bot] != nil ||
             (inboxRecovery?.recipient_bot_id == bot && inboxRecovery?.state == "pending")
     }
-    var retryStartAvailable: Bool { pendingStart != nil }
+    var retryStartAvailable: Bool { selectedDraftKey.flatMap { pendingStarts[$0] } != nil }
     var retryInterruptAvailable: Bool {
         guard let turn = activeTurn else { return false }
         return pendingInterrupts[.init(sessionID: turn.sessionID, turnID: turn.id)] != nil
@@ -207,7 +293,8 @@ final class ConversationModel {
     }
     var activeTurn: Turn? { currentTurns.last { $0.sessionID == selectedSessionID && ["running", "cancel_pending", "unknown"].contains($0.state) } }
     var canSend: Bool {
-        connection == "已连接" && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil && pendingSend == nil
+        connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil
+            && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
     }
     init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init,
          pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
@@ -223,17 +310,17 @@ final class ConversationModel {
     /// Why the service refused an answer: its own words when it gives a reason beyond the code
     /// (a late answer is told 决定已过期), the fixed texts otherwise.
     static func refusalMessage(code: String, reason: String?) -> String {
-        if let reason, !reason.isEmpty, reason != code { return "答复失败 · " + String(DisplayText.clean(reason).prefix(160)) }
-        return code == "HUMAN_PROOF_REQUIRED" ? "答复失败 · 证明过期或无效" : "答复失败 · 服务拒绝请求"
+        if let reason, !reason.isEmpty, reason != code { return "答复没成功：" + String(DisplayText.clean(reason).prefix(160)) }
+        return code == "HUMAN_PROOF_REQUIRED" ? "确认失效了" : "答复没成功：服务拒绝了这次请求"
     }
     private func proofFailure(_ error: Error, action: String) -> String {
-        guard let error = error as? HumanProofError else { return action + "失败 · 输入权或服务不可用" }
+        guard let error = error as? HumanProofError else { return action + "没成功：连不上本机服务" }
         switch error {
-        case .unavailable: return action + "失败 · 连不上签名桥"
-        case .identityMismatch: return action + "失败 · 身份不符"
-        case .expired: return action + "失败 · 证明过期"
-        case .rejected: return action + "失败 · 服务拒绝"
-        case .invalidResponse: return action + "失败 · 签名桥响应无效"
+        case .unavailable: return action + "没成功：没能确认是你本人在操作"
+        case .identityMismatch: return "这份安排不是正式签名的版本，不能做这一步"
+        case .expired: return "确认超时了"
+        case .rejected: return action + "没成功：服务拒绝了这次请求"
+        case .invalidResponse: return action + "没成功：确认出了错"
         }
     }
 
@@ -268,13 +355,13 @@ final class ConversationModel {
                 } catch is CancellationError { return }
                 catch APIClientError.unverifiedStreamStart {
                     guard !Task.isCancelled else { return }
-                    message = "实时连接失败"
+                    streamNotice = Notice(category: .stream, text: "实时连接失败")
                     while !Task.isCancelled, connectionGeneration == generation {
                         try? await Task.sleep(for: .seconds(1))
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
-                    message = "实时连接失败"
+                    streamNotice = Notice(category: .stream, text: "实时连接失败")
                     try? await Task.sleep(for: .seconds(3))
                 }
             }
@@ -296,12 +383,12 @@ final class ConversationModel {
             do {
                 _ = try await client.status()
                 guard !Task.isCancelled else { return }
-                if connection == "服务不可用" {
+                if connection == .unavailable {
                     connectionGeneration += 1
                     scheduleCalibration(restart: true)
                 }
-                connection = "已连接"
-            } catch { if !Task.isCancelled { connection = "服务不可用" } }
+                connection = .connected
+            } catch { if !Task.isCancelled { connection = .unavailable } }
             try? await Task.sleep(for: .seconds(5))
         }
     }
@@ -327,7 +414,7 @@ final class ConversationModel {
             work.bots = bots
             mergeConversationSnapshot(snapshot, cursor: cursor)
             events.replace(snapshot.objects.events ?? [])
-            if message == "实时连接失败" { message = nil }
+            if streamNotice?.category == .stream { streamNotice = nil }
             if !bots.contains(where: { $0.id == selectedBotID }) {
                 selectBot(bots.first?.id)
             } else if !sessions.contains(where: { $0.id == selectedSessionID && $0.bot_id == selectedBotID }) {
@@ -496,7 +583,9 @@ final class ConversationModel {
     }
     private func recordOutput(_ output: AnpaiAPI.Output, index: Int) {
         if let existing = turns[index].chunks[output.offset] {
-            if existing != output.chunk { message = "输出片段冲突" }
+            if existing != output.chunk {
+                setNotice("输出片段冲突", category: .outputConflict, for: draftKey(for: output.session_id))
+            }
         } else { turns[index].chunks[output.offset] = output.chunk }
     }
     private func recordFailureReason(_ event: AnpaiAPI.TurnEvent, index: Int? = nil) {
@@ -581,7 +670,7 @@ final class ConversationModel {
     }
     func selectBot(_ id: String?) {
         if selectedBotID != id {
-            inboxGeneration += 1; inboxRecovery = nil; inboxFeedback = nil
+            inboxGeneration += 1; inboxRecovery = nil; setInboxFeedback(nil)
             inboxReadFailed = false; inboxChecking = false
         }
         selectedBotID = id
@@ -592,9 +681,6 @@ final class ConversationModel {
         guard selectedSessionID != id else { return }
         historyGeneration += 1
         selectedSessionID = id; history = []; unreadableMessages = 0; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
-        if let turn = activeTurn, let saved = interruptMessages[.init(sessionID: turn.sessionID, turnID: turn.id)] {
-            message = saved; displayedInterruptMessage = .init(sessionID: turn.sessionID, turnID: turn.id)
-        } else if displayedInterruptMessage != nil { message = nil; displayedInterruptMessage = nil }
         if let id, load { Task { await loadHistory(id); await checkLease(id); await refreshInboxRecovery() } }
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
@@ -606,21 +692,48 @@ final class ConversationModel {
     }
     func startSession() async {
         guard !busy else { return }
-        busy = true; defer { busy = false }
-        if pendingStart == nil {
-            guard canStartNewSession, let bot = selectedBot else { return }
-            pendingStart = PendingStart(body: .init(bot_id: bot.id, workdir: bot.studio), key: UUID().uuidString)
+        let pending: PendingStart
+        if let key = selectedDraftKey, let existing = pendingStarts[key] {
+            pending = existing
+        } else {
+            guard canStartNewSession, let bot = selectedBot, let key = selectedDraftKey else { return }
+            pending = PendingStart(body: .init(bot_id: bot.id, workdir: bot.studio), key: UUID().uuidString,
+                                   conversationKey: key, originSessionID: selectedSessionID)
+            pendingStarts[key] = pending
         }
-        guard let pending = pendingStart else { return }
+        guard beginBusy(pending.conversationKey) else { return }
+        defer { endBusy(pending.conversationKey) }
         do {
             let session = try await client.write(["v1", "sessions"], body: pending.body, key: pending.key, as: AnpaiAPI.Session.self)
-            pendingStart = nil; upsert(session)
-            if selectedBotID == session.bot_id { selectSession(session.id) }
-            message = nil
+            completeStart(pending, session: session)
         } catch let error as APIClientError {
-            if rejected(error) { pendingStart = nil; message = "启动失败 · 服务拒绝请求" }
-            else { message = "启动结果未知 · 可重试原请求" }
-        } catch { message = "启动结果未知 · 可重试原请求" }
+            if rejected(error) {
+                pendingStarts.removeValue(forKey: pending.conversationKey)
+                setNotice("开不了新对话：服务拒绝了这次请求", category: .start, for: pending.conversationKey)
+            } else { await reconcileUnknownStart(pending) }
+        } catch { await reconcileUnknownStart(pending) }
+    }
+    private func completeStart(_ pending: PendingStart, session: AnpaiAPI.Session) {
+        guard pendingStarts[pending.conversationKey]?.key == pending.key, session.bot_id == pending.body.bot_id,
+              session.workdir == pending.body.workdir else { return }
+        pendingStarts.removeValue(forKey: pending.conversationKey); upsert(session)
+        if selectedBotID == session.bot_id && selectedSessionID == pending.originSessionID { selectSession(session.id) }
+        setNotice(nil, category: .start, for: pending.conversationKey)
+    }
+    private func reconcileUnknownStart(_ pending: PendingStart) async {
+        _ = try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self)
+        setNotice("还没确认对话已打开", category: .start, for: pending.conversationKey)
+    }
+    private func readAllPages<Value: Decodable & Sendable>(_ path: [String], as: Value.Type) async throws -> [Value] {
+        var values: [Value] = [], after = 0
+        while true {
+            let page = try await client.get(path, query: ["after": String(after), "limit": "100"], as: AvailablePage<Value>.self)
+            guard page.failures == 0 else { throw APIClientError.invalidResponse }
+            values += page.values
+            guard let next = page.next_after else { return values }
+            guard next > after else { throw APIClientError.invalidResponse }
+            after = next
+        }
     }
     @discardableResult
     func loadHistory(_ id: String) async -> Bool {
@@ -685,7 +798,11 @@ final class ConversationModel {
                 unreadableMessages = failures
                 loaded = true
             }
-        } catch { if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration { message = "对话历史读取失败" } }
+        } catch {
+            if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
+                setNotice("对话历史读取失败", category: .history, for: draftKey(for: id))
+            }
+        }
         if !Task.isCancelled, selectedSessionID == id, generation == historyGeneration, let cursor = replayCursor {
             await restoreTools(id, cursor: cursor)
         }
@@ -718,6 +835,7 @@ final class ConversationModel {
         return formatter.date(from: value) ?? ISO8601DateFormatter().date(from: value) ?? .distantPast
     }
     private func acceptLease(_ view: AnpaiAPI.LeaseView, for id: String) {
+        leaseReadFailures[id] = 0
         let expires = expiry(view)
         if view.can_write, view.holder == "window", let value = view.lease_id, view.generation > 0, expires > now() {
             // Use the server's remaining TTL, capped at the contract's recommended 10 s.
@@ -731,8 +849,8 @@ final class ConversationModel {
             leaseHolder = view.holder
             isReadOnly = view.held && expires > now()
             if isReadOnly {
-                leaseStatus = "输入权由" + (view.holder == "terminal" ? "终端" : "其他窗口") + "占用 · 只读"
-            } else { leaseStatus = view.held ? "输入权已过期 · 操作前重新申请" : nil }
+                leaseStatus = view.holder == "terminal" ? "终端在用这个会话，这里只读" : "另一个窗口在用这个会话，这里只读"
+            } else { leaseStatus = nil }
         }
     }
     func checkLease(_ id: String) async {
@@ -743,15 +861,16 @@ final class ConversationModel {
             acceptLease(view, for: id)
         } catch {
             leases[leaseOwner(id)]?.uncertain = true
+            leaseReadFailures[id, default: 0] += 1
             if displaysLease(id) {
                 isReadOnly = false
-                leaseStatus = "输入权查询失败 · 操作前重新申请"
+                leaseStatus = leaseReadFailures[id]! > 1 ? "这个会话暂时发不了消息" : nil
             }
+            if leaseReadFailures[id] == 1 { Task { await checkLease(id) } }
         }
     }
     private func acquire(_ id: String) async throws -> AnpaiAPI.LeaseHandle {
         if let held = leases[leaseOwner(id)], !held.uncertain, held.expires > now() { return held.handle }
-        if displaysLease(id) { leaseStatus = "输入权已失效 · 正在重新申请" }
         // A failed renewal may only have lost its response. Check our fence before acquiring.
         if leases[leaseOwner(id)] != nil { await checkLease(id) }
         if let held = leases[leaseOwner(id)], !held.uncertain, held.expires > now() { return held.handle }
@@ -763,7 +882,7 @@ final class ConversationModel {
         } catch {
             await checkLease(id)
             if displaysLease(id), !isReadOnly {
-                leaseStatus = "输入权重取失败 · 旧输入通道尚未释放或服务不可达"
+                leaseStatus = "这个会话暂时发不了消息"
             }
             throw error
         }
@@ -776,7 +895,7 @@ final class ConversationModel {
             if held.expires <= now() {
                 leases[id]?.uncertain = true
                 if selectedSessionID == id {
-                    isReadOnly = false; leaseStatus = "输入权已过期 · 操作前重新申请"
+                    isReadOnly = false; leaseStatus = nil
                 }
                 continue
             }
@@ -788,52 +907,94 @@ final class ConversationModel {
                 guard leases[id]?.handle == held.handle else { continue }
                 leases[id]?.uncertain = true
                 if selectedSessionID == id {
-                    isReadOnly = false; leaseStatus = "输入权续期失败 · 操作前重新申请"
+                    isReadOnly = false; leaseStatus = nil
                 }
             }
         }
     }
     func send() async {
-        guard canSend, let session = selectedSession, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        busy = true; defer { busy = false }
+        guard canSend, let session = selectedSession, let conversationKey = draftKey(for: session.id) else { return }
+        let captured = drafts[conversationKey] ?? DraftState()
+        guard !captured.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard beginBusy(conversationKey) else { return }
+        defer { endBusy(conversationKey) }
         do {
             _ = try await acquire(session.id)
-            let ref = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: draft, media_type: "text/plain"), key: UUID().uuidString, as: AnpaiAPI.Ref.self)
-            pendingSend = PendingSend(sessionID: session.id, input: .init(mid: UUID().uuidString, thread: session.id, to: session.bot_id, kind: "question", body_ref: ref), key: UUID().uuidString)
-            await performSend()
-        } catch { message = "发送失败 · " + (leaseStatus ?? "服务不可达") }
+            let ref = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: captured.text, media_type: "text/plain"), key: UUID().uuidString, as: AnpaiAPI.Ref.self)
+            let pending = PendingSend(sessionID: session.id,
+                                      input: .init(mid: UUID().uuidString, thread: session.id, to: session.bot_id, kind: "question", body_ref: ref),
+                                      key: UUID().uuidString, draftKey: conversationKey, draftVersion: captured.version)
+            pendingSends[session.id] = pending
+            await performSend(pending)
+        } catch {
+            setNotice("没送到 · 草稿已保留", category: .send, for: conversationKey)
+        }
     }
     func retrySend() async {
-        guard !busy else { return }
-        busy = true; defer { busy = false }
-        await performSend()
+        guard !busy, let id = selectedSessionID, let pending = pendingSends[id], beginBusy(pending.draftKey) else { return }
+        defer { endBusy(pending.draftKey) }
+        await performSend(pending)
     }
-    private func performSend() async {
-        guard let pending = pendingSend else { return }
+    private func performSend(_ pending: PendingSend) async {
+        guard pendingSends[pending.sessionID]?.key == pending.key else { return }
         let handle: AnpaiAPI.LeaseHandle
         do { handle = try await acquire(pending.sessionID) }
-        catch { message = "发送失败 · " + (leaseStatus ?? "输入权重取失败"); return }
+        catch {
+            setNotice("没送到 · 草稿已保留", category: .send, for: pending.draftKey)
+            return
+        }
         do {
             let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: pending.input, key: pending.key, lease: handle, as: AnpaiAPI.SessionSendReceipt.self)
-            pendingSend = nil; draft = ""; message = nil
-            let i = turnIndex(receipt.turn.id, sessionID: pending.sessionID)
-            turns[i].state = receipt.turn.state; turns[i].inputMID = receipt.message.mid
-            turns[i].kind = .conversation
+            completeSend(pending, message: receipt.message, turn: receipt.turn)
             await loadHistory(pending.sessionID); poll(pending.sessionID, receipt.turn.id)
         } catch let error as APIClientError {
             if rejected(error) {
-                pendingSend = nil
+                pendingSends.removeValue(forKey: pending.sessionID)
                 await checkLease(pending.sessionID)
-                message = "发送失败 · " + (leaseStatus ?? "服务拒绝请求")
+                setNotice("没送到 · 草稿已保留", category: .send, for: pending.draftKey)
+            } else { await reconcileUnknownSend(pending) }
+        } catch { await reconcileUnknownSend(pending) }
+    }
+    private func completeSend(_ pending: PendingSend, message: AnpaiAPI.Message, turn: AnpaiAPI.SessionTurn) {
+        guard pendingSends[pending.sessionID]?.key == pending.key, message.mid == pending.input.mid,
+              turn.session_id == pending.sessionID else { return }
+        pendingSends.removeValue(forKey: pending.sessionID)
+        if var captured = drafts[pending.draftKey], captured.version == pending.draftVersion {
+            captured.text = ""; captured.version += 1; drafts[pending.draftKey] = captured
+        }
+        setNotice(nil, category: .send, for: pending.draftKey)
+        let i = turnIndex(turn.id, sessionID: pending.sessionID)
+        turns[i].state = turn.state; turns[i].inputMID = message.mid; turns[i].kind = .conversation
+    }
+    private func reconcileUnknownSend(_ pending: PendingSend) async {
+        do {
+            var after = 0
+            while true {
+                let page = try await client.get(["v1", "sessions", pending.sessionID, "messages"],
+                                                query: ["after": String(after), "limit": "100"],
+                                                as: AvailablePage<AnpaiAPI.SessionMessage>.self)
+                if let record = page.values.first(where: {
+                    $0.session_id == pending.sessionID && $0.message.mid == pending.input.mid
+                        && $0.message.thread == pending.input.thread && $0.message.body_ref == pending.input.body_ref
+                }), let turnID = record.turn_id {
+                    let turn = try await client.get(["v1", "sessions", pending.sessionID, "turns", turnID], as: AnpaiAPI.SessionTurn.self)
+                    guard turn.id == turnID, turn.session_id == pending.sessionID else { throw APIClientError.invalidResponse }
+                    completeSend(pending, message: record.message, turn: turn)
+                    await loadHistory(pending.sessionID); poll(pending.sessionID, turnID)
+                    return
+                }
+                guard let next = page.next_after, next > after else { break }
+                after = next
             }
-            else { message = "发送结果未知 · 可重试原请求" }
-        } catch { message = "发送结果未知 · 可重试原请求" }
+        } catch { /* The original request stays available for an explicit same-key retry. */ }
+        setNotice("还没确认消息送到", category: .send, for: pending.draftKey)
     }
     func interrupt() async {
-        guard let id = selectedSessionID, let turn = activeTurn, turn.state == "running", !busy else { return }
+        guard let id = selectedSessionID, let key = selectedDraftKey, let turn = activeTurn,
+              turn.state == "running", !busy, beginBusy(key) else { return }
         let turnKey = TurnKey(sessionID: id, turnID: turn.id)
-        guard pendingInterrupts[turnKey] == nil else { return }
-        busy = true; defer { busy = false }
+        guard pendingInterrupts[turnKey] == nil else { endBusy(key); return }
+        defer { endBusy(key) }
         if turn.kind == .background {
             await requestRunInterrupt(turn)
             return
@@ -851,15 +1012,16 @@ final class ConversationModel {
                let run = try? await client.get(["v1", "runs", turn.id], as: AnpaiAPI.Run.self),
                run.id == turn.id, run.session_id == id, run.status == "running" {
                 await requestRunInterrupt(turn)
-            } else if selectedSessionID == id {
-                message = "打断失败 · " + (leaseStatus ?? "服务不可达")
+            } else {
+                setNotice("打断没成功：" + (leaseStatus ?? "连不上本机服务"), category: .interrupt, for: key)
             }
         }
     }
     func retryInterrupt() async {
         guard !busy, let turn = activeTurn,
-              let pending = pendingInterrupts[.init(sessionID: turn.sessionID, turnID: turn.id)] else { return }
-        busy = true; defer { busy = false }
+              let pending = pendingInterrupts[.init(sessionID: turn.sessionID, turnID: turn.id)],
+              let key = draftKey(for: pending.sessionID), beginBusy(key) else { return }
+        defer { endBusy(key) }
         if pending.runProof != nil { await performRunInterrupt(pending) }
         else { await performInterrupt(pending) }
     }
@@ -878,7 +1040,7 @@ final class ConversationModel {
             pendingInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, nil)
             await performRunInterrupt(pending)
         } catch {
-            if selectedSessionID == turn.sessionID { message = proofFailure(error, action: "打断") }
+            setNotice(proofFailure(error, action: "打断"), category: .interrupt, for: draftKey(for: turn.sessionID))
         }
     }
     private func performRunInterrupt(_ pending: PendingInterrupt) async {
@@ -897,12 +1059,12 @@ final class ConversationModel {
         } catch let error as APIClientError where rejected(error) {
             forgetInterrupt(pending)
             if case .remote(_, "TURN_STOP_UNCONFIRMED") = error {
-                setInterruptMessage(pending, "打断失败 · 无法确认后台活的控制权")
+                setInterruptMessage(pending, "打断没成功：确认不了这一轮归谁管")
             } else {
-                setInterruptMessage(pending, "打断失败 · 服务拒绝请求")
+                setInterruptMessage(pending, "打断没成功：服务拒绝了这次请求")
             }
         } catch {
-            setInterruptMessage(pending, "打断结果未知 · 可重试原请求")
+            setInterruptMessage(pending, "还没确认已打断")
         }
     }
     private func performInterrupt(_ requested: PendingInterrupt) async {
@@ -915,11 +1077,11 @@ final class ConversationModel {
         do { handle = try await acquire(pending.sessionID) }
         catch {
             if pending.mayHaveBeenDispatched {
-                setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+                setInterruptMessage(pending, "还没确认已打断")
                 poll(pending.sessionID, pending.turnID)
             } else {
                 forgetInterrupt(pending); restoreRunning(pending)
-                setInterruptMessage(pending, "打断失败 · " + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "输入权重取失败"))
+                setInterruptMessage(pending, "打断没成功：" + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "这个会话暂时发不了消息"))
             }
             return
         }
@@ -937,11 +1099,11 @@ final class ConversationModel {
             } catch {
                 if pendingInterrupts[pending.turnKey]?.key == pending.key {
                     if pending.mayHaveBeenDispatched {
-                        setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+                        setInterruptMessage(pending, "还没确认已打断")
                         poll(pending.sessionID, pending.turnID)
                     } else {
                         forgetInterrupt(pending); restoreRunning(pending)
-                        setInterruptMessage(pending, "打断失败 · 无法核对事件状态")
+                        setInterruptMessage(pending, "打断没成功：查不到这一轮的状态")
                     }
                 }
                 return
@@ -978,17 +1140,17 @@ final class ConversationModel {
                 if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
             } else if previouslyUncertain && rejected(error) {
                 acceptedInterrupts[pending.turnKey] = pending
-                setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+                setInterruptMessage(pending, "还没确认已打断")
             } else if case .remote(status: 409, code: "CONFLICT") = error {
                 if let retry = interruptFailed(pending, reason: "CONFLICT") { await recheckAndRetryInterrupt(retry) }
             } else if rejected(error) { _ = interruptFailed(pending, reason: nil) }
-            else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "打断结果未知 · 可重试原请求") }
+            else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已打断") }
             poll(pending.sessionID, pending.turnID)
         } catch {
             interruptInFlight.remove(pending.key)
             if let failure = takeDeferredFailure(pending) {
                 if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
-            } else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "打断结果未知 · 可重试原请求") }
+            } else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已打断") }
             poll(pending.sessionID, pending.turnID)
         }
     }
@@ -1001,10 +1163,7 @@ final class ConversationModel {
         interruptCursors.removeValue(forKey: pending.key)
     }
     private func setInterruptMessage(_ pending: PendingInterrupt, _ value: String?) {
-        interruptMessages[pending.turnKey] = value
-        if selectedSessionID == pending.sessionID {
-            message = value; displayedInterruptMessage = value == nil ? nil : pending.turnKey
-        }
+        setNotice(value, category: .interrupt, for: draftKey(for: pending.sessionID))
     }
     private func restoreRunning(_ pending: PendingInterrupt) {
         if let i = turns.firstIndex(where: { $0.id == pending.turnID && $0.sessionID == pending.sessionID }),
@@ -1020,7 +1179,7 @@ final class ConversationModel {
             return retry
         }
         let status = displaysLease(pending.sessionID) ? leaseStatus : nil
-        setInterruptMessage(pending, "打断失败 · " + (status ?? (reason == "CONFLICT" ? "输入权或回合状态冲突" : "连接器未接收请求")))
+        setInterruptMessage(pending, "打断没成功：" + (status ?? (reason == "CONFLICT" ? "这一轮的状态变了" : "CLI 没收到")))
         return nil
     }
     private func interruptNotDispatched(_ event: AnpaiAPI.TurnEvent, epoch: String, seq: Int) {
@@ -1031,7 +1190,7 @@ final class ConversationModel {
         // A rejection from an earlier lost response may arrive after a retry was
         // dispatched. It is not evidence that the later attempt was undelivered.
         if pending.ambiguousRetry {
-            setInterruptMessage(pending, "打断结果未知 · 可查询或重试原请求")
+            setInterruptMessage(pending, "还没确认已打断")
             poll(pending.sessionID, pending.turnID)
             return
         }
@@ -1082,7 +1241,7 @@ final class ConversationModel {
             await performInterrupt(pending)
         } catch {
             if pendingInterrupts[pending.turnKey]?.key == pending.key {
-                forgetInterrupt(pending); setInterruptMessage(pending, "打断失败 · 回合状态查询失败")
+                forgetInterrupt(pending); setInterruptMessage(pending, "打断没成功：查不到这一轮的状态")
             }
         }
     }
@@ -1117,43 +1276,69 @@ final class ConversationModel {
                         if let accepted = acceptedInterrupts[turnKey] { forgetInterrupt(accepted) }
                         await loadHistory(session); return
                     }
-                } catch { if selectedSessionID == session { message = "回合状态未知" } }
+                } catch {
+                    setNotice("正在重新查这一轮的状态…", category: .turnStatus, for: draftKey(for: session))
+                }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
     }
     func resume() async {
-        guard let session = selectedSession, session.state == "unknown", !busy, pendingResume == nil else { return }
-        busy = true; defer { busy = false }
+        guard let session = selectedSession, let conversationKey = selectedDraftKey,
+              session.state == "unknown", !busy, pendingResumes[session.id] == nil, beginBusy(conversationKey) else { return }
+        defer { endBusy(conversationKey) }
         do {
             let handle = try await acquire(session.id)
             let token = try await proof.resume(sessionID: session.id, lease: handle)
             let body = AnpaiAPI.ResumeInput(lease_id: handle.lease_id, generation: handle.generation, confirm: true, proof: token)
-            pendingResume = PendingResume(sessionID: session.id, body: body, key: UUID().uuidString)
-            await performResume()
-        } catch { message = proofFailure(error, action: "续接") }
+            let pending = PendingResume(sessionID: session.id, body: body, key: UUID().uuidString,
+                                        conversationKey: conversationKey, knownSessionIDs: Set(sessions.map(\.id)))
+            pendingResumes[session.id] = pending
+            await performResume(pending)
+        } catch { setNotice(proofFailure(error, action: "续接"), category: .resume, for: conversationKey) }
     }
     func retryResume() async {
-        guard !busy else { return }
-        busy = true; defer { busy = false }
-        await performResume()
+        guard !busy, let id = selectedSessionID, let pending = pendingResumes[id], beginBusy(pending.conversationKey) else { return }
+        defer { endBusy(pending.conversationKey) }
+        await performResume(pending)
     }
-    private func performResume() async {
-        guard let pending = pendingResume else { return }
+    private func performResume(_ pending: PendingResume) async {
+        guard pendingResumes[pending.sessionID]?.key == pending.key else { return }
         do {
             let resumed = try await client.write(["v1", "sessions", pending.sessionID, "resume"], body: pending.body, key: pending.key, as: AnpaiAPI.Session.self)
-            pendingResume = nil; upsert(resumed)
-            transferLease(from: pending.sessionID, to: resumed.id)
-            if selectedSessionID == pending.sessionID {
-                selectSession(resumed.id, load: false)
-                await loadHistory(resumed.id); await checkLease(resumed.id)
-            }
-            message = nil
-            if selectedSessionID == resumed.id { await refreshInboxRecovery() }
+            completeResume(pending, session: resumed)
+            if selectedSessionID == resumed.id { await loadHistory(resumed.id); await checkLease(resumed.id); await refreshInboxRecovery() }
         } catch let error as APIClientError {
-            if rejected(error) { pendingResume = nil; message = "续接失败 · 服务拒绝请求" }
-            else { message = "续接结果未知 · 可重试原请求" }
-        } catch { message = "续接结果未知 · 可重试原请求" }
+            if rejected(error) {
+                pendingResumes.removeValue(forKey: pending.sessionID)
+                setNotice("续接没成功：服务拒绝了这次请求", category: .resume, for: pending.conversationKey)
+            } else { await reconcileUnknownResume(pending) }
+        } catch { await reconcileUnknownResume(pending) }
+    }
+    private func completeResume(_ pending: PendingResume, session resumed: AnpaiAPI.Session) {
+        guard pendingResumes[pending.sessionID]?.key == pending.key else { return }
+        pendingResumes.removeValue(forKey: pending.sessionID); upsert(resumed)
+        transferLease(from: pending.sessionID, to: resumed.id)
+        if selectedSessionID == pending.sessionID { selectSession(resumed.id, load: false) }
+        setNotice(nil, category: .resume, for: pending.conversationKey)
+    }
+    private func reconcileUnknownResume(_ pending: PendingResume) async {
+        guard let original = sessions.first(where: { $0.id == pending.sessionID }),
+              let nativeID = original.cli_session_id else {
+            setNotice("没确认续接上", category: .resume, for: pending.conversationKey); return
+        }
+        let matches = (try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self))?.filter {
+            !pending.knownSessionIDs.contains($0.id) && $0.bot_id == original.bot_id
+                && $0.cli == original.cli && $0.cli_session_id == nativeID
+        } ?? []
+        if matches.count == 1, let resumed = matches.first {
+            // The list confirms identity; an already received stream update may be newer.
+            let current = sessions.first(where: { $0.id == resumed.id }) ?? resumed
+            completeResume(pending, session: current)
+            if selectedSessionID == resumed.id { await loadHistory(resumed.id); await checkLease(resumed.id); await refreshInboxRecovery() }
+            return
+        }
+        setNotice("没确认续接上", category: .resume, for: pending.conversationKey)
     }
     func refreshInboxRecovery() async {
         guard let bot = selectedBotID, selectedSession?.bot_id == bot, !inboxInFlight.contains(bot) else { return }
@@ -1168,12 +1353,12 @@ final class ConversationModel {
                 guard record.recipient_bot_id == bot, !record.id.isEmpty, !record.service_generation.isEmpty,
                       ["pending", "confirmed"].contains(record.state) else { throw APIClientError.invalidResponse }
             }
-            if inboxReadFailed { inboxFeedback = nil }
+            if inboxReadFailed { setInboxFeedback(nil) }
             inboxReadFailed = false
             if let pending = pendingInboxResumes[bot], let record = page.recovery {
                 if record.id == pending.recoveryID && record.state == "confirmed" {
                     pendingInboxResumes.removeValue(forKey: bot)
-                    inboxFeedback = "已恢复，符合条件的待送项将按顺序处理"
+                    setInboxFeedback("已接着送。能送的消息会按顺序送给\(inboxDisplayName(bot))", category: .recovered)
                 } else if record.id != pending.recoveryID {
                     pendingInboxResumes.removeValue(forKey: bot)
                 }
@@ -1181,23 +1366,24 @@ final class ConversationModel {
             inboxRecovery = page.recovery?.state == "pending" ? page.recovery : nil
         } catch {
             guard generation == inboxGeneration, selectedBotID == bot else { return }
-            inboxRecovery = nil; inboxReadFailed = true; inboxFeedback = "待送状态读取失败"
+            inboxRecovery = nil; inboxReadFailed = true; setInboxFeedback("没读出来有没有消息要送给\(inboxDisplayName(bot))", category: .readFailed)
         }
     }
     func resumeInbox() async {
         guard !busy, canResumeInbox, let bot = selectedBotID else { return }
-        busy = true; inboxInFlight.insert(bot); inboxGeneration += 1; inboxChecking = false
-        inboxReadFailed = false; inboxFeedback = "正在恢复待送项…"
-        defer { busy = false; inboxInFlight.remove(bot) }
+        inboxInFlight.insert(bot); inboxGeneration += 1; inboxChecking = false
+        inboxReadFailed = false; setInboxFeedback("正在继续送…", category: .checking)
+        defer { inboxInFlight.remove(bot) }
         if pendingInboxResumes[bot] == nil {
             guard let record = inboxRecovery, record.recipient_bot_id == bot, record.state == "pending" else { return }
             do {
                 let token = try await proof.resumeInbox(botID: bot, recoveryID: record.id,
                                                         serviceGeneration: record.service_generation)
                 let body = InboxResumeInput(recovery_id: record.id, confirm: true, proof: token)
-                pendingInboxResumes[bot] = PendingInboxResume(recoveryID: record.id, body: body, key: UUID().uuidString)
+                pendingInboxResumes[bot] = PendingInboxResume(recoveryID: record.id, serviceGeneration: record.service_generation,
+                                                               body: body, key: UUID().uuidString)
             } catch {
-                if selectedBotID == bot { inboxFeedback = proofFailure(error, action: "恢复待送") }
+                if selectedBotID == bot { setInboxFeedback(proofFailure(error, action: "继续送"), category: .resumeRejected) }
                 return
             }
         }
@@ -1208,50 +1394,114 @@ final class ConversationModel {
             guard result.id == pending.recoveryID, result.recipient_bot_id == bot, result.state == "confirmed" else {
                 throw APIClientError.invalidResponse
             }
-            pendingInboxResumes.removeValue(forKey: bot)
-            if selectedBotID == bot {
-                inboxRecovery = nil; inboxFeedback = "已恢复，符合条件的待送项将按顺序处理"
-            }
+            completeInboxResume(pending, bot: bot)
         } catch let error as APIClientError where rejected(error) {
             pendingInboxResumes.removeValue(forKey: bot)
             if selectedBotID == bot {
-                inboxRecovery = nil; inboxReadFailed = true; inboxFeedback = "恢复待送失败 · 服务拒绝请求"
+                inboxRecovery = nil; inboxReadFailed = true; setInboxFeedback("继续送没成功：服务拒绝了这次请求", category: .resumeRejected)
             }
         } catch {
-            if selectedBotID == bot { inboxFeedback = "恢复结果未知 · 可重试原请求" }
+            await reconcileUnknownInbox(pending, bot: bot)
+        }
+    }
+    private func completeInboxResume(_ pending: PendingInboxResume, bot: String) {
+        guard pendingInboxResumes[bot]?.key == pending.key else { return }
+        pendingInboxResumes.removeValue(forKey: bot)
+        if selectedBotID == bot {
+            inboxRecovery = nil; inboxReadFailed = false
+            setInboxFeedback("已接着送。能送的消息会按顺序送给\(inboxDisplayName(bot))", category: .recovered)
+        }
+    }
+    private func reconcileUnknownInbox(_ pending: PendingInboxResume, bot: String) async {
+        do {
+            let page = try await client.get(["v1", "inbox", bot, "items"], query: ["limit": "1"], as: InboxPage.self)
+            if let record = page.recovery {
+                guard record.id == pending.recoveryID, record.recipient_bot_id == bot,
+                      record.service_generation == pending.serviceGeneration,
+                      ["pending", "confirmed"].contains(record.state) else { throw APIClientError.invalidResponse }
+                if record.state == "confirmed" {
+                    completeInboxResume(pending, bot: bot)
+                    return
+                }
+            }
+        } catch { /* Keep the original request for an explicit same-key retry. */ }
+        if pendingInboxResumes[bot]?.key == pending.key, selectedBotID == bot {
+            setInboxFeedback("没确认继续送", category: .resumeUnknown)
         }
     }
     func answer(_ decision: AnpaiAPI.Decision, option: String) async {
         // The caller's copy may predate an expiry the stream already applied.
         guard let live = decisions.first(where: { $0.id == decision.id }), live.state == "open",
-              live.options.contains(option), !busy, pendingAnswer == nil else { return }
-        busy = true; defer { busy = false }
+              live.options.contains(option), !answerBusy.contains(decision.id), pendingAnswers[decision.id] == nil else { return }
+        answerBusy.insert(decision.id); answerIntents.removeValue(forKey: decision.id)
+        defer { answerBusy.remove(decision.id) }
         do {
             let token = try await proof.answer(decisionID: decision.id, answer: option)
-            pendingAnswer = PendingAnswer(decisionID: decision.id, body: .init(answer: option, proof: token))
-            await performAnswer()
-        } catch { message = proofFailure(error, action: "答复") }
+            let pending = PendingAnswer(decisionID: decision.id, body: .init(answer: option, proof: token))
+            pendingAnswers[decision.id] = pending
+            await performAnswer(pending)
+        } catch {
+            if canRetryProof(error) { answerIntents[decision.id] = option }
+            setAnswerNotice(proofFailure(error, action: "答复"), for: decision.id)
+        }
     }
-    func retryAnswer() async {
-        guard !busy else { return }
-        busy = true; defer { busy = false }
-        await performAnswer()
+    private func canRetryProof(_ error: Error) -> Bool {
+        guard let error = error as? HumanProofError else { return false }
+        return [.unavailable, .expired, .invalidResponse].contains(error)
     }
-    private func performAnswer() async {
-        guard let pending = pendingAnswer else { return }
+    func answerRequiresConfirmation(for decisionID: String) -> Bool {
+        pendingAnswers[decisionID] == nil && answerIntents[decisionID] != nil
+    }
+    func retryAnswer(_ decisionID: String? = nil) async {
+        let id = decisionID ?? lastAnswerNoticeID ?? pendingAnswers.keys.first ?? answerIntents.keys.first
+        guard let id, !answerBusy.contains(id) else { return }
+        if answerRequiresConfirmation(for: id) { return }
+        guard let pending = pendingAnswers[id] else { return }
+        answerBusy.insert(id); defer { answerBusy.remove(id) }
+        await performAnswer(pending)
+    }
+    private func performAnswer(_ pending: PendingAnswer) async {
+        guard pendingAnswers[pending.decisionID]?.body == pending.body else { return }
         do {
-            applyAnswerReceipt(try await client.answer(decisionID: pending.decisionID, body: pending.body, key: pending.decisionID))
-            pendingAnswer = nil; message = nil
+            let receipt = try await client.answer(decisionID: pending.decisionID, body: pending.body, key: pending.decisionID)
+            completeAnswer(pending, receipt: receipt)
         } catch let refusal as APIRefusal {
-            guard rejected(refusal.status) else { message = "答复结果未知 · 可重试原请求"; return }
-            pendingAnswer = nil
-            message = Self.refusalMessage(code: refusal.code, reason: refusal.message)
+            guard rejected(refusal.status) else { await reconcileUnknownAnswer(pending); return }
+            pendingAnswers.removeValue(forKey: pending.decisionID)
+            if refusal.code == "HUMAN_PROOF_REQUIRED" { answerIntents[pending.decisionID] = pending.body.answer }
+            setAnswerNotice(Self.refusalMessage(code: refusal.code, reason: refusal.message), for: pending.decisionID)
         } catch let error as APIClientError {
             if rejected(error) {
-                pendingAnswer = nil
-                if case .remote(_, "HUMAN_PROOF_REQUIRED") = error { message = "答复失败 · 证明过期或无效" }
-                else { message = "答复失败 · 服务拒绝请求" }
-            } else { message = "答复结果未知 · 可重试原请求" }
-        } catch { message = "答复结果未知 · 可重试原请求" }
+                pendingAnswers.removeValue(forKey: pending.decisionID)
+                if case .remote(_, "HUMAN_PROOF_REQUIRED") = error {
+                    answerIntents[pending.decisionID] = pending.body.answer
+                    setAnswerNotice("确认失效了", for: pending.decisionID)
+                } else { setAnswerNotice("答复没成功：服务拒绝了这次请求", for: pending.decisionID) }
+            } else { await reconcileUnknownAnswer(pending) }
+        } catch { await reconcileUnknownAnswer(pending) }
+    }
+    private func completeAnswer(_ pending: PendingAnswer, receipt: AnpaiAPI.Decision) {
+        guard receipt.id == pending.decisionID, receipt.answer == pending.body.answer else { return }
+        applyAnswerReceipt(receipt)
+        pendingAnswers.removeValue(forKey: pending.decisionID)
+        answerIntents.removeValue(forKey: pending.decisionID)
+        setAnswerNotice(nil, for: pending.decisionID)
+    }
+    private func reconcileUnknownAnswer(_ pending: PendingAnswer) async {
+        if let records = try? await readAllPages(["v1", "decisions"], as: AnpaiAPI.Decision.self),
+           let receipt = records.first(where: { $0.id == pending.decisionID }) {
+            if receipt.state != "open", receipt.answer == pending.body.answer {
+                completeAnswer(pending, receipt: receipt); return
+            }
+            if receipt.state == "expired" {
+                pendingAnswers.removeValue(forKey: pending.decisionID)
+                setAnswerNotice("答复没成功：决定已过期", for: pending.decisionID); return
+            }
+            if receipt.state != "open" {
+                pendingAnswers.removeValue(forKey: pending.decisionID)
+                setAnswerNotice("答复没成功：和现在的状态对不上", for: pending.decisionID); return
+            }
+        }
+        setAnswerNotice("没确认答复送到", for: pending.decisionID)
     }
 }

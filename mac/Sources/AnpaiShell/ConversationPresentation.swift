@@ -11,7 +11,12 @@ struct ToolActivity: Identifiable, Equatable {
     var title: String
     var call: String = ""
     var result: String = ""
-    var outcome: String = ""
+    enum Outcome {
+        case completed, failed
+        var displayText: String { self == .completed ? "完成" : "失败" }
+    }
+    var outcomeKind: Outcome?
+    var outcome: String { outcomeKind?.displayText ?? "" }
 
     static func record(_ event: AnpaiAPI.TurnEvent, in tools: inout [ToolActivity]) {
         let p = event.payload
@@ -27,8 +32,8 @@ struct ToolActivity: Identifiable, Equatable {
             let index = id.flatMap { key in tools.lastIndex { $0.id == key } }
                 ?? (id == nil ? tools.lastIndex { $0.result.isEmpty } : nil)
             let failed = p["is_error"]?.bool == true || ["failed", "error"].contains(p["status"]?.string ?? "")
-            if let index { tools[index].result = json; tools[index].outcome = failed ? "失败" : "完成" }
-            else { tools.append(ToolActivity(id: id ?? UUID().uuidString, title: "工具结果", result: json, outcome: failed ? "失败" : "完成")) }
+            if let index { tools[index].result = json; tools[index].outcomeKind = failed ? .failed : .completed }
+            else { tools.append(ToolActivity(id: id ?? UUID().uuidString, title: "工具结果", result: json, outcomeKind: failed ? .failed : .completed)) }
         }
     }
 }
