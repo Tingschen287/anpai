@@ -6,6 +6,7 @@ import re
 import stat
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 PLUGIN = Path(__file__).resolve().parents[3] / "plugins" / "workspace"
@@ -112,6 +113,77 @@ class InitializeTests(unittest.TestCase):
                 with self.assertRaises(FileExistsError):
                     self.initialize(target)
                 self.assertEqual(snapshot(case), before)
+
+    def test_only_system_junk_files_count_as_empty(self):
+        target = self.root / "junk-only"
+        target.mkdir()
+        for name in (".DS_Store", "._synthetic", ".localized", "Icon\r"):
+            (target / name).write_bytes(b"junk")
+        result = self.initialize(target)
+        self.assertRegex(result["id"], re.compile(r"^[A-Za-z0-9_.:-]+$"))
+        self.assertTrue((target / "README.md").is_file())
+        self.assertTrue((target / "00.projects").is_dir())
+        self.assertTrue((target / BRIEF).is_file())
+        for name in (".DS_Store", "._synthetic", ".localized", "Icon\r"):
+            self.assertEqual((target / name).read_bytes(), b"junk")
+        before = snapshot(target)
+        self.assertEqual(self.initialize(target), result)
+        self.assertEqual(snapshot(target), before)
+
+    def test_system_junk_directory_still_conflicts(self):
+        target = self.root / "junk-dir"
+        target.mkdir()
+        (target / ".localized").mkdir()
+        (target / "._notes").mkdir()
+        before = snapshot(target)
+        with self.assertRaises(FileExistsError):
+            self.initialize(target)
+        self.assertEqual(snapshot(target), before)
+
+    def test_junk_file_plus_other_entry_still_conflicts(self):
+        target = self.root / "mixed"
+        target.mkdir()
+        (target / ".DS_Store").write_bytes(b"junk")
+        (target / "extra.tmp").write_bytes(b"keep")
+        before = snapshot(target)
+        with self.assertRaises(FileExistsError):
+            self.initialize(target)
+        self.assertEqual(snapshot(target), before)
+
+    def test_same_names_different_bytes_still_conflict(self):
+        target = self.root / "replay"
+        self.initialize(target)
+        readme = target / "README.md"
+        readme.write_bytes(readme.read_bytes() + b"\n")
+        before = snapshot(target)
+        with self.assertRaises(FileExistsError):
+            self.initialize(target)
+        self.assertEqual(snapshot(target), before)
+
+    def test_create_on_nonempty_conflicts_without_reading_the_outsider(self):
+        target = self.root / "selected"
+        target.mkdir()
+        outsider = target / "extra-dir"
+        outsider.mkdir()
+        secret = outsider / "secret.bin"
+        secret.write_bytes(b"do-not-read")
+        outsider.chmod(0)
+        reads = []
+        original = MODULE.Path.read_bytes
+
+        def record(self, *args, **kwargs):
+            reads.append(self)
+            return original(self, *args, **kwargs)
+
+        try:
+            with patch.object(MODULE.Path, "read_bytes", record):
+                with self.assertRaises(FileExistsError):
+                    self.initialize(target)
+        finally:
+            outsider.chmod(0o700)
+        self.assertFalse(any(path.is_relative_to(outsider) for path in reads))
+        self.assertEqual(secret.read_bytes(), b"do-not-read")
+        self.assertFalse((target / "README.md").exists())
 
     def test_read_only_empty_directory_is_not_modified(self):
         target = self.root / "denied"

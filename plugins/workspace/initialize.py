@@ -14,6 +14,11 @@ SKELETON = Path(__file__).resolve().parent / "skeleton"
 BRIEF = "# 工作室\n\n记录当前目标、背景和约束。\n".encode("utf-8")
 
 
+def system_junk_name(name):
+    """Finder debris names. Only a regular file with one of these names is ignorable."""
+    return name in {".DS_Store", ".localized", "Icon\r"} or name.startswith("._")
+
+
 def _parts(value):
     if not isinstance(value, str) or not value or "\0" in value or "\\" in value:
         raise ValueError("invalid workspace path")
@@ -57,7 +62,8 @@ def _skeleton(enabled, studio, brief):
     return directories, files
 
 
-def _actual(root):
+def _outside(root, expected_directories, expected_files):
+    """Names only. The first entry outside the skeleton conflicts before any file is read."""
     directories = set()
     files = {}
 
@@ -68,10 +74,17 @@ def _actual(root):
                 if entry.is_symlink():
                     raise FileExistsError(name)
                 if entry.is_dir(follow_symlinks=False):
+                    if name not in expected_directories:
+                        raise FileExistsError(str(root))
                     directories.add(name)
                     visit(entry.path, name + "/")
                 elif entry.is_file(follow_symlinks=False):
-                    files[name] = Path(entry.path).read_bytes()
+                    # Root-level junk files do not make an otherwise empty directory nonempty.
+                    if prefix == "" and system_junk_name(entry.name):
+                        continue
+                    if name not in expected_files:
+                        raise FileExistsError(str(root))
+                    files[name] = Path(entry.path)
                 else:
                     raise FileExistsError(name)
 
@@ -113,11 +126,16 @@ def initialize(path, studio, brief, enabled):
     if _prepare(root):
         root.mkdir(mode=0o700, parents=True)
     else:
-        actual = _actual(root)
-        if actual == expected:
+        found_directories, found_files = _outside(root, expected[0], expected[1])
+        if found_directories or found_files:
+            names_match = (found_directories == expected[0]
+                           and set(found_files) == set(expected[1]))
+            # Bytes are read only when every name is already in the skeleton.
+            actual_files = ({name: path.read_bytes() for name, path in found_files.items()}
+                            if names_match else None)
+            if not names_match or actual_files != expected[1]:
+                raise FileExistsError(str(root))
             return result
-        if actual != (set(), {}):
-            raise FileExistsError(str(root))
         _writable(root)
 
     directories, files = expected
