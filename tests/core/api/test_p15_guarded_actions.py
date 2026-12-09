@@ -185,10 +185,10 @@ class GuardedActionsTests(unittest.TestCase):
             '要运行：glab mr view 7\nglab mr view 7\n第二行')
         self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
             'rule': 'dingtalk_prefix', 'command': "dws chat message send --text '合成正文'", 'text': '合成正文'}},
-            window), "要发一条钉钉消息\n合成正文\ndws chat message send --text '合成正文'")
+            window), "要发一条消息\n合成正文\ndws chat message send --text '合成正文'")
         self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
             'rule': 'dingtalk_prefix', 'command': 'dws chat message send', 'text': '合成正文'}}, window),
-            '要发一条钉钉消息\n合成正文\ndws chat message send')
+            '要发一条消息\n合成正文\ndws chat message send')
         self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
             'rule': 'reply_language', 'reply': 'Hello there'}}, window), '要发一段回复\nHello there')
         for level, first in (('shadow', '要出一份草稿'), ('answer', '要发一条消息'),

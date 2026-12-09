@@ -94,7 +94,8 @@ def _context(store, request, who):
     if rule == _MESSAGE_RULE:
         # 顾问 §21.0 规则 B：要批的原文单独成行、照原样写。命令里嵌了正文也照样保留正文那一行：
         # 命令超过 2000 字时会省略中段，两份只差一个字的正文拼进命令后命令行一样。
-        return '\n'.join([f'{name}要发一条钉钉消息', _raw(arguments['text']), _raw(arguments['command'])])
+        # 第一行用 §21.1 里不带渠道名的写法：这条守卫动作的请求里没有插件编号，core 拿不到渠道显示名。
+        return '\n'.join([f'{name}要发一条消息', _raw(arguments['text']), _raw(arguments['command'])])
     if rule == 'reply_language':
         return f'{name}要发一段回复\n' + _raw(arguments['reply'])
     return f'{name}{_LEVEL_FIRST[arguments["level"]]}\n没说具体要做什么'
