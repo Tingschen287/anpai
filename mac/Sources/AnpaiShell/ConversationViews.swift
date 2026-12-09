@@ -196,12 +196,20 @@ enum ComposerKeys {
     }
 }
 
+/// How far the last row of the timeline sits below the visible bottom edge, in points.
+private struct TimelineBottomKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
+}
+
 struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
     @State private var editing = false
     @State private var armedStop: String?
+    @State private var follow = TimelineFollow()
     @Environment(\.colorScheme) private var scheme
+    private static let scrollSpace = "conversation-timeline"
     private func status(_ state: String) -> String {
         switch state {
         case "starting": "正在开"
@@ -218,6 +226,17 @@ struct ConversationView: View {
     }
     private func echoRetries(_ phase: ConversationModel.Echo.Phase) -> Bool {
         model.currentEchoes.contains { $0.phase == phase }
+    }
+    /// New content is in the timeline: follow it only when the reader was at the bottom or has just
+    /// sent a message themselves; otherwise 「↓ 新消息」 takes over.
+    private func arrived(_ proxy: ScrollViewProxy, ownMessage: Bool) {
+        var next = follow
+        guard next.contentArrived(ownMessage: ownMessage) else {
+            if next != follow { follow = next }
+            return
+        }
+        if next != follow { follow = next }
+        proxy.scrollTo("conversation-bottom", anchor: .bottom)
     }
     private func bubble(_ row: ConversationModel.History, width: CGFloat) -> some View {
         HStack {
@@ -351,6 +370,11 @@ struct ConversationView: View {
               ScrollViewReader { proxy in
                ScrollView {
                 VStack(alignment: .leading, spacing: Space.m) {
+                    // 换了对象：300ms 内留空槽，超过才写「正在读取…」。
+                    if model.timelineReading == .reading {
+                        Text("正在读取…").font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                            .accessibilityIdentifier("conversation-reading")
+                    }
                     let drawnByTurns = model.repliesDrawnByTurns
                     let drawn = Set(drawnByTurns.values.joined().map(\.id))
                     ForEach(model.timeline) { item in
@@ -396,15 +420,50 @@ struct ConversationView: View {
                       }
                     }
                     Color.clear.frame(height: 1).id("conversation-bottom")
+                        .background(GeometryReader { marker in
+                            Color.clear.preference(key: TimelineBottomKey.self, value: marker.frame(in: .named(Self.scrollSpace)).maxY - geometry.size.height)
+                        })
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
                }
-               .onChange(of: model.currentTurns) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
-               .onChange(of: model.history.map(\.id)) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
-               .onChange(of: model.currentEchoes.map(\.id)) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
+               .coordinateSpace(name: Self.scrollSpace)
+               .onPreferenceChange(TimelineBottomKey.self) { distance in
+                   var next = follow
+                   next.moved(distance: distance)
+                   if next != follow { follow = next }
+               }
+               // 只在本来就在底部、或自己刚发了消息时跟到底；不在底部只出「↓ 新消息」。
+               .onChange(of: model.currentTurns) { _, _ in arrived(proxy, ownMessage: false) }
+               .onChange(of: model.history.map(\.id)) { _, _ in arrived(proxy, ownMessage: false) }
+               .onChange(of: model.currentEchoes) { old, new in arrived(proxy, ownMessage: new.count > old.count) }
+               // 换一个对话：读完直接落在底部，不从顶部滚下来。
+               .onChange(of: model.selectedSessionID) { _, _ in follow = TimelineFollow() }
+               .onChange(of: model.timelineReading) { _, reading in
+                   guard reading == .none else { return }
+                   var next = follow
+                   next.landed()
+                   if next != follow { follow = next }
+                   proxy.scrollTo("conversation-bottom", anchor: .bottom)
+               }
+               .overlay(alignment: .bottom) {
+                   if follow.hasNewBelow {
+                       Button {
+                           var next = follow
+                           next.landed()
+                           follow = next
+                           proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                       } label: { Text("↓ 新消息") }
+                           .accessibilityIdentifier("conversation-new-messages")
+                           .padding(.bottom, Space.s)
+                   }
+               }
               }
             }
-            if model.unreadableMessages > 0 {
-                Text("消息读取失败：\(model.unreadableMessages)").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+            if model.unreadableMessages > 0, !model.unreadableMessagesRereading {
+                HStack(spacing: Space.xs) {
+                    Text("有 \(model.unreadableMessages) 条消息没读出来").font(.caption)
+                    Button("重新读取") { Task { await model.rereadUnreadableMessages() } }
+                        .accessibilityIdentifier("conversation-history-reread")
+                }.foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     .accessibilityIdentifier("conversation-history-failures")
             }
             if let message = model.footerMessage {

@@ -310,6 +310,9 @@ private actor ConversationTransport: APITransport {
     func breakCollections() { badCollections = true }
     var calibrationResponse: CheckedContinuation<Void, Never>?
     var malformedMessage = false
+    /// Only the next history read gets a row that cannot be read; a re-read after it comes out whole.
+    var malformedNextPage = false
+    func breakNextHistoryPage() { malformedNextPage = true; paginateHistory = true }
     func failCalibrationOnce() { failCalibration(1) }
     func failCalibration(_ count: Int) { calibrationFailures = count }
     func includeDecisions() { calibrationDecisions = true; snapshotWatermark = 4 }
@@ -571,7 +574,9 @@ private actor ConversationTransport: APITransport {
             ]
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value
             let firstPage = paginateHistory && after == "0"
-            let items = malformedMessage && firstPage ? [[:]] : paginateHistory ? [rows[firstPage ? 0 : 1]] : rows + sentRows
+            let malformed = malformedMessage || malformedNextPage
+            malformedNextPage = false
+            let items = malformed && firstPage ? [[:]] : paginateHistory ? [rows[firstPage ? 0 : 1]] : rows + sentRows
             object = ["items": items, "next_after": firstPage ? 1 as Any : NSNull()]
         case ("/v1/sessions/s2/messages", false):
             object = ["items": newHistory ? [["seq": 3, "session_id": "s2", "created_at": "2026-11-09T00:00:02Z", "message": msg("m3", from: "human", to: "bot", body: "a")]] : [], "next_after": NSNull()] as [String: Any]
@@ -2242,5 +2247,213 @@ finally:
         #expect(links.count == 1 && links[0].absoluteString == "https://example.test/plain")
         #expect(!DisplayText.safeLink(URL(string: "javascript:alert(1)")!))
         #expect(!DisplayText.safeLink(URL(string: "https://user@example.test/")!))
+    }
+
+    // C12：一行说清这次调用做了什么（照顾问稿 §5 的对照表）。
+    @Test func aToolLineSaysWhatTheCallDid() throws {
+        func title(_ payload: [String: Any]) throws -> String {
+            var tools: [ToolActivity] = []
+            let event = try decoded(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "t1", "kind": "tool_call",
+                                                               "late": false, "payload": payload])
+            ToolActivity.record(event, in: &tools)
+            return try #require(tools.first).title
+        }
+        let cases: [([String: Any], String)] = [
+            // 第 1 步：有命令；命令取第一行。
+            (["name": "Bash", "input": ["command": "git status\n第二条"]], "运行 git status"),
+            (["type": "command_execution", "command": ["bash", "-lc", "ls -l"]], "运行 bash -lc ls -l"),
+            // 5.2 主管的五个工具：标题里不放编号。
+            (["name": "mcp__anpai__status"], "查进展"),
+            (["name": "mcp__anpai__ask", "input": ["input": ["context": "正文"]]], "提一件事要你定"),
+            (["name": "mcp__anpai__task", "input": ["input": ["title": "核对账目", "owner_bot": "b1"]]], "记一件活：核对账目"),
+            (["name": "mcp__anpai__task", "input": ["input": [:]]], "记一件活"),
+            (["name": "mcp__anpai__dispatch", "input": ["task_id": "t-1"]], "派活"),
+            (["name": "mcp__anpai__run", "input": ["task_id": "t-1"]], "派活"),
+            // 5.3 常见的原生工具：文件名只取最后一段；取不到参数用右列。
+            (["name": "Read", "input": ["file_path": "/a/b/账目.md"]], "读 账目.md"),
+            (["name": "read_file", "input": ["path": "x/y.txt"]], "读 y.txt"),
+            (["name": "Read", "input": [:]], "读文件"),
+            (["name": "Write", "input": ["file_path": "a/b.md"]], "写 b.md"),
+            (["name": "write_file", "input": ["path": "a/b.md"]], "写 b.md"),
+            (["name": "Edit", "input": ["file_path": "a/b.md"]], "改 b.md"),
+            (["name": "MultiEdit", "input": ["file_path": "a/b.md"]], "改 b.md"),
+            (["name": "NotebookEdit", "input": ["notebook_path": "a/b.ipynb"]], "改 b.ipynb"),
+            (["name": "edit_file", "input": ["path": "a/b.md"]], "改 b.md"),
+            (["name": "Glob", "input": ["pattern": "**/*.md"]], "找文件 **/*.md"),
+            (["name": "Glob", "input": [:]], "找文件"),
+            (["name": "Grep", "input": ["pattern": "TODO"]], "搜 TODO"),
+            (["name": "Grep", "input": [:]], "搜索"),
+            (["name": "WebFetch", "input": ["url": "https://example.test/a/b"]], "打开网页 example.test"),
+            (["name": "WebFetch", "input": [:]], "打开网页"),
+            (["name": "WebSearch", "input": ["query": "天气"]], "上网搜 天气"),
+            (["name": "WebSearch", "input": [:]], "上网搜索"),
+            (["name": "Task", "input": ["description": "查一下账"]], "交给帮手：查一下账"),
+            (["name": "Agent", "input": [:]], "交给帮手"),
+            (["name": "TodoWrite", "input": ["todos": []]], "更新待办清单"),
+            (["name": "Bash", "input": [:]], "运行命令"),
+            // 第 4 步：外接工具。
+            (["name": "mcp__github__list_issues"], "用 github 的 list_issues"),
+            // 5.4 Codex 的六种项。
+            (["type": "file_change"], "改文件"),
+            (["type": "mcp_tool_call"], "用外接工具"),
+            (["type": "web_search"], "上网搜索"),
+            (["type": "collab_tool_call"], "交给帮手"),
+            (["type": "todo_list"], "更新待办清单"),
+            // 5.5 kind：有 locations 才带文件名；other 不算。名字在 5.3 里时先按名字取。
+            (["kind": "read", "locations": [["path": "/a/b.md"]]], "读 b.md"),
+            (["toolName": "read_file", "kind": "read", "rawInput": ["path": "x/y.md"], "locations": [["path": "/a/b.md"]]], "读 y.md"),
+            (["kind": "edit", "locations": [["path": "/a/b.md"]]], "改 b.md"),
+            (["kind": "delete", "locations": [["path": "/a/b.md"]]], "删 b.md"),
+            (["kind": "read", "locations": []], "读文件"),
+            (["kind": "move"], "移动文件"),
+            (["kind": "search"], "搜索"),
+            (["kind": "execute"], "运行命令"),
+            (["kind": "think"], "在想"),
+            (["kind": "fetch"], "打开网页"),
+            (["kind": "switch_mode"], "换了工作方式"),
+            (["kind": "other", "title": "CLI 自己写的标题"], "CLI 自己写的标题"),
+            // 第 7、8 步：CLI 自己给的标题；都对不上时的兜底。
+            (["title": "读三个文件"], "读三个文件"),
+            (["name": "weird_tool"], "用工具 weird_tool"),
+            ([:], "用了一个工具"),
+            // 5.6 细则：参数那一段最多 40 个字，标题不出现完整路径。
+            (["name": "Grep", "input": ["pattern": String(repeating: "字", count: 60)]], "搜 " + String(repeating: "字", count: 40)),
+            (["name": "Read", "input": ["file_path": "/a/" + String(repeating: "b", count: 200)]], "读 " + String(repeating: "b", count: 40))
+        ]
+        for (payload, expected) in cases {
+            let actual = try title(payload)
+            #expect(actual == expected, "实际：\(actual)")
+        }
+        // 配不上调用的结果行仍是「工具结果」，结果仍写「完成」。
+        var tools: [ToolActivity] = []
+        let call = try decoded(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "t1", "kind": "tool_call", "late": false,
+                                                         "payload": ["id": "tool-1", "name": "Read", "input": ["file_path": "a/b.md"]]])
+        let result = try decoded(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "t1", "kind": "tool_result", "late": true,
+                                                           "payload": ["tool_use_id": "tool-9", "content": "完成", "is_error": false]])
+        ToolActivity.record(call, in: &tools); ToolActivity.record(result, in: &tools)
+        #expect(tools.count == 2 && tools[1].title == "工具结果" && tools[1].outcome == "完成")
+        #expect(tools[0].title == "读 b.md")
+    }
+
+    // C5、动效 B3：只在本来就在底部、或自己刚发消息时跟到底；不在底部出「↓ 新消息」。
+    @Test func theTimelineFollowsOnlyAtTheBottomOrAfterOwnMessage() {
+        var follow = TimelineFollow()
+        #expect(follow.isAtBottom && !follow.hasNewBelow)
+        var followed = follow.contentArrived(ownMessage: false)
+        #expect(followed && !follow.hasNewBelow)
+        follow.moved(distance: 400)
+        #expect(!follow.isAtBottom)
+        followed = follow.contentArrived(ownMessage: false)
+        #expect(!followed && follow.hasNewBelow)
+        followed = follow.contentArrived(ownMessage: true)
+        #expect(followed && !follow.hasNewBelow)
+        follow.moved(distance: 400)
+        followed = follow.contentArrived(ownMessage: false)
+        #expect(!followed && follow.hasNewBelow)
+        follow.moved(distance: TimelineFollow.slack)
+        #expect(follow.isAtBottom && !follow.hasNewBelow)
+        follow.moved(distance: 400)
+        follow.landed()
+        #expect(follow.isAtBottom && !follow.hasNewBelow)
+    }
+
+    // C6、动效 D2：换对象先留空槽，300ms 内不写字，超过才写「正在读取…」；读完就收起。
+    @Test func aNewConversationKeepsAnEmptySlotUntilItSaysItIsReading() async throws {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let transport = ConversationTransport()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        // 读取槽的 300ms 由测试放行：放行之前不写字，放行之后才写「正在读取…」。
+        let slot = TestLatch()
+        let model = ConversationModel(client: client, proof: ProofStub(), slotDelay: { _ in try await slot.wait(limit: .seconds(5)) })
+        model.bots = [try decoded(AnpaiAPI.Bot.self, bot())]
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session())]
+        model.selectedBotID = "bot"; model.connection = .connected
+        await transport.pauseHistory()
+        model.selectedSessionID = nil
+        model.selectSession("s1")
+        try await transport.waitForHeldHistory()
+        #expect(model.timelineReading == .slot && model.history.isEmpty)
+        slot.open()
+        try await BoundedWait.until("the slot to say it is reading", limit: .seconds(5)) {
+            while await model.timelineReading != .reading { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        await transport.finishHistory()
+        try await BoundedWait.until("the read to settle", limit: .seconds(5)) {
+            while await model.timelineReading != .none { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        #expect(model.history.map(\.id) == ["m1", "m2"])
+        // 同一个对象刷新不清空：再读一次，历史一直在。
+        await model.loadHistory("s1")
+        #expect(model.history.map(\.id) == ["m1", "m2"] && model.timelineReading == .none)
+    }
+
+    // C11：消息没读全时先自己补读一次；补上了这一行就没有了。
+    @Test func unreadableMessagesAreReadAgainOnceAndThenDisappear() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.breakNextHistoryPage()
+        await model.loadHistory("s1")
+        #expect(model.history.map(\.id) == ["m2"] && model.unreadableMessages == 1)
+        try await BoundedWait.until("the automatic re-read to clear the row", limit: .seconds(5)) {
+            while await model.unreadableMessages != 0 { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        #expect(model.history.map(\.id) == ["m1", "m2"])
+        let reads = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "GET" }
+        // 首次两页，补读一次两页：只补一次，不循环。
+        #expect(reads.count == 4)
+    }
+
+    // C11：补读一次仍补不上时留给「重新读取」，自动补读不再循环。
+    @Test func unreadableMessagesThatStayUnreadableLeaveTheEntry() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.breakMessageMetadata()
+        await model.loadHistory("s1")
+        try await BoundedWait.until("the automatic re-read to settle", limit: .seconds(5)) {
+            while await transport.requests.filter({ $0.url?.path == "/v1/sessions/s1/messages" }).count < 4 {
+                try await Task.sleep(for: .milliseconds(2))
+            }
+        }
+        try await BoundedWait.until("the automatic re-read to end", limit: .seconds(5)) { await model.waitForHistoryRereads() }
+        #expect(model.unreadableMessages == 1)
+        let before = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" }.count
+        #expect(before == 4)
+        await model.rereadUnreadableMessages()
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" }.count == 6)
+        #expect(model.unreadableMessages == 1)
+    }
+
+    // X4：首读有行没读出来时自己补读一次；补上了底部这一行就没有了。
+    @Test func aFirstSnapshotWithUnreadableRowsIsReadAgainOnce() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.setSnapshotWatermark(6)
+        var damaged = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 6,
+            "objects": ["bots": [bot()], "sessions": [session()], "tasks": [], "decisions": [decision(), decision("d2")]]])
+        damaged.unreadableRows = 2
+        model.apply(.snapshot(damaged))
+        #expect(model.unreadableSnapshotRows == 2)
+        try await BoundedWait.until("the snapshot re-read to clear the row", limit: .seconds(5)) {
+            while await model.unreadableSnapshotRows != 0 { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 1)
+    }
+
+    // X4：补读一次仍补不上才写这一行，并给「重新读取」；自动补读只做一次。
+    @Test func aSnapshotThatStaysDamagedLeavesTheEntry() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.setSnapshotWatermark(6)
+        await transport.breakCollections()
+        var damaged = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 6,
+            "objects": ["bots": [bot()], "sessions": [session()], "tasks": [], "decisions": [decision(), decision("d2")]]])
+        damaged.unreadableRows = 2
+        model.apply(.snapshot(damaged))
+        try await BoundedWait.until("the automatic snapshot re-read to end", limit: .seconds(5)) { await model.waitForSnapshotRereads() }
+        #expect(model.unreadableSnapshotRows == 2)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 1)
+        await model.rereadSnapshot()
+        try await BoundedWait.until("the entry's re-read to end", limit: .seconds(5)) { await model.waitForSnapshotRereads() }
+        #expect(model.unreadableSnapshotRows == 0)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
     }
 }
