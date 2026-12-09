@@ -90,7 +90,7 @@ public struct SettingsView: View {
         }
 
         VStack(alignment: .leading, spacing: Space.s) {
-            Text("Logo").font(.system(size: 13, weight: .semibold))
+            Text("图标").font(.system(size: 13, weight: .semibold))
             HStack(spacing: Space.m) {
                 ForEach([LogoPreference.a4, .an, .dot], id: \.self) { logo in
                     Button { preferences.logo = logo } label: {
@@ -150,7 +150,7 @@ public struct SettingsView: View {
             }
             if let health = model.diagnostics.health {
                 VStack(alignment: .leading, spacing: Space.xs) {
-                    reportTitle("规约体检", passed: health.passed)
+                    reportTitle("工作空间检查", passed: health.passed)
                     ForEach(health.issues.indices, id: \.self) { index in
                         let issue = health.issues[index]
                         Text("\(issue.path) · \(issue.code)").textSelection(.enabled)
@@ -159,13 +159,13 @@ public struct SettingsView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace-health")
             } else if model.healthFailed {
-                Text("无法读取规约体检").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Text("读不到检查结果").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
             } else if wizard.selection?.mode == .disabled {
-                Text("规约未启用").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                Text("只建了工作室，不做工作空间检查").foregroundStyle(ShellPalette.soft(scheme == .dark))
             }
             if let distribution = model.diagnostics.distribution {
                 VStack(alignment: .leading, spacing: Space.xs) {
-                    reportTitle("分发检查", passed: distribution.passed)
+                    reportTitle("工具配置检查", passed: distribution.passed)
                     ForEach(distribution.issues.indices, id: \.self) { index in
                         Text(verbatim: distribution.issues[index]).textSelection(.enabled)
                     }
@@ -173,7 +173,7 @@ public struct SettingsView: View {
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("workspace-distribution")
             } else if model.distributionFailed {
-                Text("无法读取分发检查").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Text("读不到检查结果").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
             }
         }
         .font(.system(size: 12))

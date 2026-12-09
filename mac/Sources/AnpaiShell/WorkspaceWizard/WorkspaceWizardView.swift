@@ -9,9 +9,9 @@ struct WorkspaceWizardView: View {
         VStack(alignment: .leading, spacing: Space.l) {
             Text("选择工作空间").font(.system(size: 20, weight: .semibold))
             Picker("工作空间", selection: binding(\.mode)) {
-                Text("按规约新建").tag(WorkspaceWizardModel.Mode.create)
-                Text("挂已有目录").tag(WorkspaceWizardModel.Mode.mount)
-                Text("不启用规约").tag(WorkspaceWizardModel.Mode.disabled)
+                Text("新建全套目录").tag(WorkspaceWizardModel.Mode.create)
+                Text("接入已有目录").tag(WorkspaceWizardModel.Mode.mount)
+                Text("只建工作室").tag(WorkspaceWizardModel.Mode.disabled)
             }
             .pickerStyle(.inline)
             .labelsHidden()
@@ -22,9 +22,9 @@ struct WorkspaceWizardView: View {
                 Button("选择…") { chooseDirectory() }
             }
             if model.mode != .mount {
-                TextField("工作室目录名", text: binding(\.studio))
+                TextField("工作室", text: binding(\.studio))
                     .accessibilityIdentifier("workspace-studio")
-                TextField("Brief 路径，例如 studio/brief.md", text: binding(\.brief))
+                TextField("说明文件", text: binding(\.brief))
                     .accessibilityIdentifier("workspace-brief")
             }
             if let failure = model.failure {
@@ -56,15 +56,15 @@ struct WorkspaceWizardView: View {
     }
 
     private var confirmTitle: String {
-        if model.failure != nil { return "重试" }
-        return model.mode == .mount ? "挂载并体检" : "创建工作空间"
+        if model.failure != nil { return "再试一次" }
+        return model.mode == .mount ? "接入这个目录" : "新建工作空间"
     }
 
     private var explanation: String {
         switch model.mode {
-        case .create: "生成 00–08 目录、规约文件、工作室和 brief。"
-        case .mount: "只报告已有目录的问题，不修改其中内容。"
-        case .disabled: "只建立工作室和 brief，不生成规约目录。"
+        case .create: "00 到 08 九个目录、说明文件、工作室"
+        case .mount: "只检查，不改文件"
+        case .disabled: "不建 00 到 08"
         }
     }
 
@@ -95,10 +95,10 @@ struct WorkspaceWizardView: View {
 
     private func message(for code: String) -> String {
         switch code {
-        case "permission_denied": "目录权限不足。恢复权限后可以重试，也可以另选目录。"
-        case "path_conflict": "同名文件已存在，或目录已有内容。请另选位置，或挂载已有目录。"
-        case "path_not_found": "目录不存在，请重新选择。"
-        default: "未能完成，请检查本机服务后重试。"
+        case "permission_denied": "这里无法用作工作空间"
+        case "path_conflict": model.mode == .mount ? "这里无法用作工作空间" : "没做成：这个目录里已经有东西，没有动它。可以改为接入，也可以另选一个目录。"
+        case "path_not_found": "没做成：这个目录找不到了，可能被挪走或删掉了。"
+        default: "没做成：原因没认出来"
         }
     }
 }
