@@ -275,6 +275,21 @@ struct GraphPanelPolishTests {
         #expect(store.evidence.map(\.id) == ["e1"])
     }
 
+    @MainActor @Test func rereadOfANodeListThatNeverLoadedSaysItIsReading() async throws {
+        let stub = GraphStub()
+        await stub.fail("/v1/plugins/graph/projects/alpha/nodes", status: 503, code: "GRAPH_SOURCE_UNAVAILABLE")
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        #expect(store.projectID == "alpha" && store.nodes.isEmpty)
+        #expect(store.failure == GraphFailure(error: .sourceUnavailable, place: .read(.nodes)))
+
+        store.reread()
+        #expect(store.reading == .nodes && store.failure == nil && store.projectID == "alpha")
+        await store.waitForIdle()
+        #expect(store.nodes.map(\.id) == ["build"] && store.reading == nil && store.error == nil)
+    }
+
     @MainActor @Test func rerunQuestionCarriesTheExactClickUntilTheNodeMovesOn() throws {
         let node = GraphNode(id: "build", short_name: "Build", status: "rework", latest_attempt: 2,
                              rerun_recoverable: nil)

@@ -84,7 +84,7 @@ public struct ShellView: View {
                         if showsContext {
                             ContextColumn(store: store, state: state, actions: panels.actions, panels: panels,
                                           pluginSettings: pluginSettings,
-                                          openSettings: { settingsPresentation.open($0, state: state) }) {
+                                          openSettings: { section in settingsPresentation.open(section, state: state) }) {
                                 preferences.contextVisible = false
                             }
                             .frame(width: layout.context)

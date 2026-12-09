@@ -311,8 +311,13 @@ final class GraphPanelStore {
     /// has vanished closes (G1); a list that failed to load is read again.
     func reread() {
         guard authorized else { return }
-        guard projectID != nil else { reload(); return }
-        if case .read(let layer)? = failure?.place, layer != .detail { failure = nil }
+        guard let projectID else { reload(); return }
+        if case .read(let layer)? = failure?.place {
+            // A node list that never loaded is read in its own layer, so it says
+            // 正在读取… and never 还没有节点 before the read settles.
+            if layer == .nodes && nodes.isEmpty { selectProject(projectID); return }
+            if layer != .detail { failure = nil }
+        }
         panelUpdated()
         if let attempt, evidenceVersion == nil, reading != .evidence { selectAttempt(attempt) }
     }
