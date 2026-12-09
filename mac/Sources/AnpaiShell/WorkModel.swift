@@ -20,6 +20,9 @@ final class WorkModel {
     var projection: Projection?
     var projectionUnavailable = false
     var projections: [String: Projection] = [:]
+    /// Graph tasks whose project state has never been read successfully. They stay
+    /// on the board in "状态不明" with "项目状态暂不可用" instead of disappearing.
+    var projectionFailures: Set<String> = []
     var dispatchBlocks: [DispatchBlock] = []
     var dispatchBlocksUnavailable = false
     /// Dispatch blocks for board cards that are waiting to be dispatched. The detail
@@ -53,6 +56,8 @@ final class WorkModel {
         let role: String
         let summary: String
         let next_action: String
+        /// Old records may not have one; the card then says only "派不出去".
+        let reason_code: String?
         let created_at: String
     }
 
@@ -109,10 +114,7 @@ final class WorkModel {
             return .empty
         case "ready":
             guard let block = latestBlock(for: task) else { return Note(word: "可以开工", sentence: nil) }
-            let sentence = [block.next_action, block.summary]
-                .map { DisplayText.clean($0) }
-                .first { !$0.isEmpty }
-            return Note(word: "派不出去", sentence: sentence)
+            return Note(word: "派不出去", sentence: blockSentence(block))
         case "submitted":
             return Note(word: "待验收", sentence: nil)
         case "rework":
@@ -129,9 +131,35 @@ final class WorkModel {
     }
 
     /// A task without its project state read yet stays off the board instead of
-    /// appearing in the "unknown" column and then jumping.
+    /// appearing in the "unknown" column and then jumping. A failed first read is
+    /// different: the card belongs in "状态不明" with the unavailable sentence.
     func isPlaceable(_ task: AnpaiAPI.Task) -> Bool {
-        task.graph_ref == nil || projections[task.id] != nil
+        task.graph_ref == nil || projections[task.id] != nil || projectionFailures.contains(task.id)
+    }
+
+    /// The dispatch block's reason is a code; the sentences that used to come
+    /// from `summary`/`next_action` name Bot, Run and the task revision.
+    func blockSentence(_ block: DispatchBlock) -> String? {
+        guard let code = block.reason_code else { return nil }
+        switch code {
+        case "NO_ELIGIBLE_EXECUTOR": return "没有能接这件活的员工"
+        case "QUOTA_UNAVAILABLE": return "额度用完了，恢复后再派"
+        case "CONNECTOR_NOT_CONFIGURED": return "这位员工要用的工具还没装好"
+        case "BRIEF_UNAVAILABLE": return "读不到这位员工的说明"
+        case "WORKDIR_UNCONFIRMED": return "工作目录还没确认"
+        case "TASK_REVISION_CONFLICT": return "这件活刚被改过，要重新派"
+        case "TASK_RUN_ACTIVE": return "这件活已经有人在做"
+        case "WORKDIR_BUSY": return "工作目录正被别的活占着"
+        case "GRAPH_START_UNCONFIRMED": return "没确认项目里是不是已经开工"
+        case "SESSION_UNAVAILABLE": return "没能为这位员工开好对话"
+        default: return "原因没认出来"
+        }
+    }
+
+    /// The version number only matters when it changed between two runs.
+    func runVersionLabel(at index: Int) -> String? {
+        guard index > 0, index < runs.count else { return nil }
+        return runs[index - 1].bot_version == runs[index].bot_version ? nil : "v\(runs[index].bot_version)"
     }
 
     private func latestBlock(for task: AnpaiAPI.Task) -> DispatchBlock? {
@@ -216,16 +244,22 @@ final class WorkModel {
             }
             unreadableTasks = failures
             // Keep the last state we read. A failed projection read must not move a card
-            // to the "unknown" column and then back on the next poll.
+            // to the "unknown" column and then back on the next poll. A task whose first
+            // read fails still belongs on the board, marked unavailable.
             var projected = projections.filter { id, _ in items.contains { $0.id == id } }
+            var failedProjections: Set<String> = []
             for task in items where task.graph_ref != nil {
                 if let value = try? await client.get(["v1", "tasks", task.id, "projection"], as: Projection.self) {
                     projected[task.id] = value
+                } else if projected[task.id] == nil {
+                    failedProjections.insert(task.id)
                 }
             }
-            // Assign both in one turn so no card is drawn without its project state.
-            tasks = items
+            // A live update that arrived while the projections were read must win over
+            // the older list snapshot; a task created in that window stays too.
+            tasks = mergeReadTasks(items)
             projections = projected
+            projectionFailures = failedProjections
             await loadBoardBlocks()
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
@@ -237,9 +271,25 @@ final class WorkModel {
             if selectedID != nil { await refreshDetail() }
         } catch {
             self.error = "活读取失败"
-            // Keep the cards already read; only an empty board has to admit it failed.
-            if tasks.isEmpty { finishList(.failed) }
+            // A live update may have filled the list before this read failed; do not
+            // leave the first read looking unfinished. Loaded content is kept as is.
+            if listPhase != .loaded { finishList(.failed) }
         }
+    }
+
+    /// Applies a list snapshot without dropping tasks that a live update made newer
+    /// while the snapshot was being read.
+    private func mergeReadTasks(_ snapshot: [AnpaiAPI.Task]) -> [AnpaiAPI.Task] {
+        var merged = snapshot
+        for index in merged.indices {
+            if let live = tasks.first(where: { $0.id == merged[index].id }), live.revision > merged[index].revision {
+                merged[index] = live
+            }
+        }
+        for live in tasks where !snapshot.contains(where: { $0.id == live.id }) {
+            merged.append(live)
+        }
+        return merged
     }
 
     /// Reads the blocked-dispatch record that decides whether a ready card says
@@ -264,8 +314,13 @@ final class WorkModel {
         async let newBlocks = readDispatchBlocks(taskID: id)
         let loadedBlocks = await newBlocks
         guard selectedID == id, generation == current else { return }
-        dispatchBlocks = loadedBlocks ?? []
-        dispatchBlocksUnavailable = loadedBlocks == nil
+        // A failed re-read keeps the last record; only a successful read replaces it.
+        if let loadedBlocks {
+            dispatchBlocks = loadedBlocks
+            dispatchBlocksUnavailable = false
+        } else {
+            dispatchBlocksUnavailable = true
+        }
         do {
             let (loadedRuns, loadedReviews) = try await (newRuns, newReviews)
             let hasGraph = selected?.graph_ref != nil
@@ -283,21 +338,33 @@ final class WorkModel {
                     }) {
                         loadedSubmissions[run.id] = await graphSubmissionText(notice.message.body_ref)
                     }
-                } catch { failedHandoffs.insert(run.id) }
+                } catch {
+                    failedHandoffs.insert(run.id)
+                    // Keep what was read last time for this run instead of clearing it.
+                    if let previous = handoffs[run.id] { loadedHandoffs[run.id] = previous }
+                }
             }
             guard selectedID == id, generation == current else { return }
-            runs = loadedRuns; reviews = loadedReviews; handoffs = loadedHandoffs; handoffFailures = failedHandoffs; projection = projected
+            runs = loadedRuns; reviews = loadedReviews; handoffs = loadedHandoffs; handoffFailures = failedHandoffs
             graphSubmissions = loadedSubmissions
-            projections[id] = projected
-            projectionUnavailable = hasGraph && projected == nil; error = nil
+            if let projected {
+                projection = projected
+                projections[id] = projected
+                projectionFailures.remove(id)
+                projectionUnavailable = false
+            } else if hasGraph {
+                // Keep the last known state; a first read that failed is unavailable.
+                if projection == nil { projectionUnavailable = true }
+                if projections[id] == nil { projectionFailures.insert(id) }
+            }
+            error = nil
             finishDetail(.loaded)
             await loadReasons(for: loadedRuns, generation: current)
         } catch {
             if selectedID == id, generation == current {
                 self.error = "执行或验收读取失败"
-                if detailPhase != .loaded, runs.isEmpty, reviews.isEmpty {
-                    finishDetail(.failed)
-                }
+                // A live message may have filled a run before this first read failed.
+                if detailPhase != .loaded { finishDetail(.failed) }
             }
         }
     }
@@ -306,7 +373,7 @@ final class WorkModel {
             let value = try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self)
             guard value.body_ref == ref, value.media_type == "text/plain" else { throw APIClientError.invalidResponse }
             return value.text
-        } catch { return "Graph 提交状态读取失败" }
+        } catch { return "读不到提交到项目的情况" }
     }
     private func readDispatchBlocks(taskID: String) async -> [DispatchBlock]? {
         do {
@@ -338,6 +405,6 @@ final class WorkModel {
             let value = try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self)
             guard value.body_ref == ref else { throw APIClientError.invalidResponse }
             content = value
-        } catch { contentError = "内容读取失败" }
+        } catch { contentError = "读不到这份内容" }
     }
 }

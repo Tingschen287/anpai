@@ -261,9 +261,12 @@ def m2_work(ui, bot):
         ui.wait_text(run['model'], label='详情显示 HTTP 对应的模型')
         ui.wait_text(EFFORT_LABELS[run['effort']], label='详情显示 HTTP 对应的思考程度')
         # The bot version is only shown when it differs from the previous run's.
+        # Both runs of the change task use the same bot version, so none is shown.
         versions = {r['bot_version'] for r in runs(task) if 'bot_version' in r}
         require(len(versions) <= 1 and (not versions or run['bot_version'] in versions),
-                '夹具里这件活的各次执行版本相同，详情不必显示版本号')
+                '夹具里这件活的各次执行版本相同')
+        require(not ui.contains(f"v{run['bot_version']}"),
+                '两次执行版本相同时详情不显示版本号')
         ui.wait_text('已结束', label='详情显示已结束的执行')
         ui.wait_text('还没有验收记录', label='详情显示还没有验收记录')
         if task['change']:

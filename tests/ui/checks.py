@@ -1229,8 +1229,11 @@ class M2WorkNavigationTests(unittest.TestCase):
                         self_outer.assertEqual(text, 'UI派活')
 
                 def contains(self, text, *, exact=False):
-                    self_outer.assertEqual((text, exact), ('看板', True))
-                    return self.in_work and self.board
+                    if (text, exact) == ('看板', True):
+                        return self.in_work and self.board
+                    # The no-window simulation has no detail text tree; the window
+                    # run is where the detail's version label is checked.
+                    return False
 
                 def element(self, identifier):
                     if identifier.startswith('work-task-'):

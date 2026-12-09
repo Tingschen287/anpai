@@ -118,7 +118,7 @@ struct WorkView: View {
                     .accessibilityIdentifier("work-view-toggle")
             }.padding(.horizontal, Space.m).frame(height: Metrics.header).overlay(alignment: .bottom) { Hairline() }
             if model.unreadableTasks > 0 {
-                Text("活读取失败：\(model.unreadableTasks)").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Text("有 \(model.unreadableTasks) 件活读不到").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     .accessibilityIdentifier("work-task-failures")
             }
             if board {
@@ -170,7 +170,7 @@ struct WorkView: View {
                             Text("项目状态暂不可用").foregroundStyle(ShellPalette.warningText(scheme == .dark))
                         }
                         if model.dispatchBlocksUnavailable {
-                            Text("派工记录读取失败").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                            Text("读不到派工记录").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                                 .accessibilityIdentifier("work-dispatch-blocks-unavailable")
                         }
                         if !model.dispatchBlocks.isEmpty {
@@ -179,8 +179,9 @@ struct WorkView: View {
                                 VStack(alignment: .leading, spacing: Space.xs) {
                                     Text("\(dispatchRole(block.role)) · v\(block.task_revision) · \(SessionDate.label(block.created_at))")
                                         .foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                    Text(DisplayText.clean(block.summary))
-                                    Text(DisplayText.clean(block.next_action))
+                                    if let sentence = model.blockSentence(block) {
+                                        Text(sentence)
+                                    }
                                 }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                                     .accessibilityIdentifier("work-dispatch-block-\(block.id)")
                             }
@@ -204,8 +205,8 @@ struct WorkView: View {
                                 HStack {
                                     Text(DisplayText.clean(model.name(run.executor))).fontWeight(.medium)
                                     Text(DisplayText.clean(run.model)); Text(effortText(run.effort))
-                                    if index > 0, model.runs[index - 1].bot_version != run.bot_version {
-                                        Text("v\(run.bot_version)")
+                                    if let label = model.runVersionLabel(at: index) {
+                                        Text(label).accessibilityIdentifier("work-run-version-\(run.id)")
                                     }
                                     Spacer()
                                     Text(run.status == "done" ? "已结束" : taskStatus(run.status))
@@ -222,7 +223,7 @@ struct WorkView: View {
                                     Text(DisplayText.clean(submission))
                                         .accessibilityIdentifier("graph-submission-status-\(run.id)")
                                 }
-                                if model.handoffFailures.contains(run.id) { Text("交回读取失败").foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
+                                if model.handoffFailures.contains(run.id) { Text("读不到这一轮的交回").foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
                                 ForEach(model.handoffs[run.id] ?? [], id: \.sha256) { ref in
                                     reference("交回", ref)
                                         .accessibilityIdentifier("work-handoff-\(run.id)-\(ref.sha256)")
@@ -233,6 +234,8 @@ struct WorkView: View {
                         if model.reviews.isEmpty {
                             if model.detailPhase == .loading, model.detailShowsProgress {
                                 Text("正在读取验收记录…").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                            } else if model.detailPhase == .failed {
+                                Text("读不到验收记录").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                             } else if model.detailPhase == .loaded {
                                 Text("还没有验收记录").foregroundStyle(ShellPalette.soft(scheme == .dark))
                             }
@@ -286,22 +289,22 @@ struct WorkView: View {
                 // Tasks exist but their project state is still unread, so no card may
                 // enter a column yet. Never call this board empty.
                 ProgressView()
-                Text("正在读取活…").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
             } else {
                 switch model.listPhase {
                 case .none, .loading:
                     if model.listShowsProgress {
                         ProgressView()
-                        Text("正在读取活…").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                        Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
                     }
                 case .failed:
-                    Text("读不到活").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                    Text("读不到活的列表").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     Button("重新读取") { Task { await model.refresh() } }
                         .accessibilityIdentifier("work-board-retry")
                 case .loaded:
                     // A partial read cannot call the board empty.
                     if model.unreadableTasks > 0 {
-                        Text("读不到活").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                        Text("有 \(model.unreadableTasks) 件活读不到").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                         Button("重新读取") { Task { await model.refresh() } }
                             .accessibilityIdentifier("work-board-retry")
                     } else {
