@@ -651,17 +651,52 @@ struct M3EventTests {
         let source = root.appendingPathComponent("mac/Sources/AnpaiShell/EventViews.swift")
         let view = try String(contentsOf: source, encoding: .utf8)
         #expect(view.contains("model.needsSettings(event)"))
-        #expect(view.contains("\"去设置\""))
+        #expect(view.contains("Button(\"去设置\") { triggerOpenSettings(for: event) }"))
         #expect(view.contains("\"再试一次\""))
         #expect(!view.contains("\"重试\""))
         #expect(!view.contains("\"重试中\""))
         #expect(!view.contains("\"正在处理…\""))
         #expect(!view.contains("\"状态不明\""))
 
+        // Windowless behavioral test: pressing「去设置」opens Settings targeting SettingsSection.plugins,
+        // dismissing clears the targeted section, and non-unconfigured events do not trigger settings navigation.
+        let preferences = ShellPreferences(defaults: nil)
+        let shellState = ShellState(preferences: preferences)
+        let presentation = SettingsPresentation()
+        let eventView = EventCenterView(
+            model: model, decisions: [], bots: [],
+            openSettings: { presentation.open($0, state: shellState) },
+            openDecision: { _ in }
+        )
+        var retryableEvent = unconfigured
+        retryableEvent["id"] = "e-retryable"
+        retryableEvent["processing"] = ["stage": "received", "status": "failed", "reason": "PROCESSING_FAILED"]
+        eventView.triggerOpenSettings(for: try decode(AnpaiAPI.Event.self, retryableEvent))
+        #expect(!shellState.showsSettings)
+        #expect(presentation.section == nil)
+
+        eventView.triggerOpenSettings(for: decoded)
+        #expect(shellState.showsSettings)
+        #expect(presentation.section == .plugins)
+        let settingsView = SettingsView(
+            preferences: preferences,
+            pluginSettings: PluginSettingsModel(client: model.client),
+            initialSection: presentation.section
+        )
+        #expect(settingsView.initialSection == .plugins)
+
+        presentation.setPresented(false, state: shellState)
+        #expect(!shellState.showsSettings)
+        #expect(presentation.section == nil)
+
         let shellSource = root.appendingPathComponent("mac/Sources/AnpaiShell/ShellView.swift")
         let shell = try String(contentsOf: shellSource, encoding: .utf8)
-        #expect(shell.contains("EventCenterView(model: conversation.events"))
-        #expect(shell.contains("openSettings: { state.showsSettings = true }"))
+        #expect(shell.contains("openSettings: { settingsPresentation.open($0, state: state) }"))
+        #expect(shell.contains("initialSection: settingsPresentation.section"))
+        let settingsSource = root.appendingPathComponent("mac/Sources/AnpaiShell/SettingsView.swift")
+        let settingsText = try String(contentsOf: settingsSource, encoding: .utf8)
+        #expect(settingsText.contains(".id(SettingsSection.plugins)"))
+        #expect(settingsText.contains("proxy.scrollTo(section, anchor: .top)"))
     }
 
     @Test @MainActor func processingReasonsAndErrorFallbackUseHumanCopyAndTruncateRawCodes() throws {
@@ -695,26 +730,37 @@ struct M3EventTests {
         #expect(unknown.rawCode.count == 64)
         #expect(unknown.rawCode.hasSuffix("…"))
 
-        func makeAction(effect: String = "external", status: String, shadow: Bool, executed: Bool) throws -> AnpaiAPI.Action {
-            var dict = action("act-\(status)")
+        func makeAction(effect: String, status: String, shadow: Bool, executed: Bool,
+                        outcome: String = "allow", decisionID: String? = nil) throws -> AnpaiAPI.Action {
+            var dict = action("act-\(effect)-\(status)")
             dict["effect"] = effect
+            dict["outcome"] = outcome
             dict["status"] = status
             dict["shadow"] = shadow
             dict["executed"] = executed
+            dict["decision_id"] = decisionID as Any? ?? NSNull()
             return try decode(AnpaiAPI.Action.self, dict)
         }
-        #expect(EventModel.actionStatus(try makeAction(status: "shadowed", shadow: true, executed: false)) == ("影子草稿", nil))
-        #expect(EventModel.actionStatus(try makeAction(status: "awaiting_decision", shadow: true, executed: false)) == ("等待决定", nil))
-        #expect(EventModel.actionStatus(try makeAction(status: "denied", shadow: true, executed: false)) == ("已拒绝", nil))
-        #expect(EventModel.actionStatus(try makeAction(status: "queued", shadow: false, executed: false)) == ("还没开始", nil))
-        #expect(EventModel.actionStatus(try makeAction(status: "running", shadow: false, executed: false)) == ("在做", nil))
-        #expect(EventModel.actionStatus(try makeAction(status: "succeeded", shadow: false, executed: true)) == ("做完了", nil))
-        #expect(EventModel.actionStatus(try makeAction(status: "failed", shadow: false, executed: false)) == ("没做成", nil))
-        #expect(EventModel.actionStatus(try makeAction(status: "unknown", shadow: false, executed: false)) == ("结果不明", nil))
-        // Mismatched flags or unrecognized status fall back to「状态没认出来」with raw code for「详细」.
-        #expect(EventModel.actionStatus(try makeAction(status: "shadowed", shadow: true, executed: true)) == ("状态没认出来", "shadowed"))
-        #expect(EventModel.actionStatus(try makeAction(status: "succeeded", shadow: false, executed: false)) == ("状态没认出来", "succeeded"))
-        #expect(EventModel.actionStatus(try makeAction(status: "mystery", shadow: false, executed: false)) == ("状态没认出来", "mystery"))
+        // External shadow actions (contracts/openapi.json: effect=external => shadow=true, executed=false).
+        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "shadowed", shadow: true, executed: false)) == ("影子草稿", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "awaiting_decision", shadow: true, executed: false, outcome: "decision", decisionID: "d1")) == ("等待决定", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "denied", shadow: true, executed: false, outcome: "deny")) == ("已拒绝", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "unknown", shadow: true, executed: false)) == ("结果不明", nil))
+        // Local actions (contracts/openapi.json: running/succeeded/failed => effect=local, shadow=false, executed=true).
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "queued", shadow: false, executed: false)) == ("还没开始", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "running", shadow: false, executed: true)) == ("在做", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "succeeded", shadow: false, executed: true)) == ("做完了", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "failed", shadow: false, executed: true)) == ("没做成", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "awaiting_decision", shadow: false, executed: false, outcome: "decision", decisionID: "d1")) == ("等待决定", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "denied", shadow: false, executed: false, outcome: "deny")) == ("已拒绝", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "unknown", shadow: false, executed: false)) == ("结果不明", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "unknown", shadow: false, executed: true)) == ("结果不明", nil))
+        // Contract-mismatched flags or unrecognized status fall back to「状态没认出来」with raw code for「详细」.
+        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "shadowed", shadow: true, executed: true)) == ("状态没认出来", "shadowed"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "running", shadow: false, executed: false)) == ("状态没认出来", "running"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "succeeded", shadow: false, executed: false)) == ("状态没认出来", "succeeded"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "failed", shadow: false, executed: false)) == ("状态没认出来", "failed"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "mystery", shadow: false, executed: false)) == ("状态没认出来", "mystery"))
 
         let errorCases: [(any Error, String, String?)] = [
             (APIClientError.remote(status: 400, code: "INVALID_REQUEST"), "提交的内容不对", "INVALID_REQUEST · 400"),
@@ -890,6 +936,9 @@ struct M3EventTests {
 
         // Partial refresh failure: a1 is unreadable/missing while a2 succeeds; previously shown a1 and draft must remain.
         var a2Running = action("a2", eventID: "e1", draft: false)
+        a2Running["effect"] = "local"
+        a2Running["shadow"] = false
+        a2Running["executed"] = true
         a2Running["status"] = "running"
         let partialPayload = try json(["items": [[:], a2Running], "next_after": NSNull()])
         await transport.setActionsPayload(partialPayload)
@@ -897,7 +946,9 @@ struct M3EventTests {
         try await BoundedWait.until("partial e1 refresh") { await model.waitForIdle() }
         #expect(model.unreadableActions == 1)
         #expect(model.actions.map(\.id) == ["a1", "a2"])
-        #expect(model.actions.first(where: { $0.id == "a2" })?.status == "running")
+        let refreshedA2 = try #require(model.actions.first(where: { $0.id == "a2" }))
+        #expect(refreshedA2.status == "running" && refreshedA2.executed)
+        #expect(EventModel.actionStatus(refreshedA2) == ("在做", nil))
         #expect(model.drafts["a1"] == "draft-v1")
 
         // Complete refresh succeeds without unreadable rows: authoritative list replaces cleanly.

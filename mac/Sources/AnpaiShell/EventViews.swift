@@ -15,14 +15,14 @@ struct EventCenterView: View {
     let model: EventModel
     let decisions: [AnpaiAPI.Decision]
     let bots: [AnpaiAPI.Bot]
-    let openSettings: (() -> Void)?
+    let openSettings: ((SettingsSection) -> Void)?
     let openDecision: (String) -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var detailsExpanded = false
     @State private var listLoadingVisible = false
 
     init(model: EventModel, decisions: [AnpaiAPI.Decision], bots: [AnpaiAPI.Bot],
-         openSettings: (() -> Void)? = nil,
+         openSettings: ((SettingsSection) -> Void)? = nil,
          openDecision: @escaping (String) -> Void) {
         self.model = model
         self.decisions = decisions
@@ -155,8 +155,8 @@ struct EventCenterView: View {
                         .accessibilityIdentifier("event-detail-\(event.id)-time")
                 }.font(.caption)
                 if model.needsSettings(event) {
-                    if let openSettings {
-                        Button("去设置") { openSettings() }
+                    if openSettings != nil {
+                        Button("去设置") { triggerOpenSettings(for: event) }
                             .accessibilityIdentifier("event-open-settings-\(event.id)")
                     }
                 } else if model.canRetry(event) {
@@ -303,6 +303,11 @@ struct EventCenterView: View {
         .font(.caption)
         .accessibilityIdentifier("event-detail-\(event.id)-details")
     }
+    func triggerOpenSettings(for event: AnpaiAPI.Event) {
+        guard model.needsSettings(event) else { return }
+        openSettings?(.plugins)
+    }
+
     private func section<Content: View>(_ title: String, id: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: Space.s) {
             Text(title).font(.headline).accessibilityIdentifier(id)

@@ -488,28 +488,28 @@ final class EventModel {
     }
     static func actionStatus(_ action: AnpaiAPI.Action) -> (text: String, unrecognizedRaw: String?) {
         let raw = cleanCode(action.status)
-        if action.shadow {
-            guard action.effect == "external" && !action.executed else {
+        if action.effect == "external" {
+            guard action.shadow && !action.executed else {
                 return ("状态没认出来", raw)
             }
             switch action.status {
             case "shadowed": return ("影子草稿", nil)
             case "awaiting_decision": return ("等待决定", nil)
             case "denied": return ("已拒绝", nil)
-            case "queued": return ("还没开始", nil)
-            case "running": return ("在做", nil)
-            case "failed": return ("没做成", nil)
             case "unknown": return ("结果不明", nil)
             default: return ("状态没认出来", raw)
             }
         }
+        guard action.effect == "local", !action.shadow else {
+            return ("状态没认出来", raw)
+        }
         switch action.status {
+        case "queued": return action.executed ? ("状态没认出来", raw) : ("还没开始", nil)
+        case "running": return action.executed ? ("在做", nil) : ("状态没认出来", raw)
+        case "succeeded": return action.executed ? ("做完了", nil) : ("状态没认出来", raw)
+        case "failed": return action.executed ? ("没做成", nil) : ("状态没认出来", raw)
         case "awaiting_decision": return action.executed ? ("状态没认出来", raw) : ("等待决定", nil)
         case "denied": return action.executed ? ("状态没认出来", raw) : ("已拒绝", nil)
-        case "queued": return action.executed ? ("状态没认出来", raw) : ("还没开始", nil)
-        case "running": return action.executed ? ("状态没认出来", raw) : ("在做", nil)
-        case "succeeded": return action.executed ? ("做完了", nil) : ("状态没认出来", raw)
-        case "failed": return ("没做成", nil)
         case "unknown": return ("结果不明", nil)
         default: return ("状态没认出来", raw)
         }

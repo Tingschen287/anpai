@@ -1,27 +1,53 @@
 import AppKit
 import SwiftUI
 
+public enum SettingsSection: String, Sendable, Equatable, Hashable {
+    case appearance
+    case plugins
+    case workspace
+}
+
+@MainActor @Observable
+final class SettingsPresentation {
+    var section: SettingsSection?
+
+    func open(_ target: SettingsSection, state: ShellState) {
+        section = target
+        state.showsSettings = true
+    }
+
+    func setPresented(_ presented: Bool, state: ShellState) {
+        state.showsSettings = presented
+        if !presented { section = nil }
+    }
+}
+
 public struct SettingsView: View {
     let preferences: ShellPreferences
     var chooseFile: () -> URL?
     var pluginSettings: PluginSettingsModel?
+    let initialSection: SettingsSection?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var imageFailed = false
     @State private var workspaceSettings: WorkspaceSettingsModel?
     @State private var workspaceWizard: WorkspaceWizardModel?
 
-    public init(preferences: ShellPreferences, chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
+    public init(preferences: ShellPreferences, initialSection: SettingsSection? = nil,
+                chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
         self.chooseFile = chooseFile
         self.pluginSettings = nil
+        self.initialSection = initialSection
     }
 
     init(preferences: ShellPreferences, pluginSettings: PluginSettingsModel,
+         initialSection: SettingsSection? = nil,
          chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
         self.chooseFile = chooseFile
         self.pluginSettings = pluginSettings
+        self.initialSection = initialSection
         _workspaceSettings = State(initialValue: WorkspaceSettingsModel.local())
         _workspaceWizard = State(initialValue: WorkspaceWizardModel.local())
     }
@@ -36,19 +62,32 @@ public struct SettingsView: View {
             }
 
             if let workspaceSettings, let workspaceWizard {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: Space.l) {
-                        appearanceSections(dark: dark)
-                        if let pluginSettings {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Space.l) {
+                            appearanceSections(dark: dark)
+                                .id(SettingsSection.appearance)
+                            if let pluginSettings {
+                                Divider()
+                                PluginSettingsView(model: pluginSettings)
+                                    .id(SettingsSection.plugins)
+                                    .accessibilityElement(children: .contain)
+                                    .accessibilityIdentifier("settings-section-plugins")
+                                    .task { await pluginSettings.observeWhileOpen() }
+                            }
                             Divider()
-                            PluginSettingsView(model: pluginSettings)
-                                .task { await pluginSettings.observeWhileOpen() }
+                            workspaceSection(workspaceSettings, wizard: workspaceWizard)
+                                .id(SettingsSection.workspace)
                         }
-                        Divider()
-                        workspaceSection(workspaceSettings, wizard: workspaceWizard)
+                    }
+                    .frame(maxHeight: 620)
+                    .onAppear {
+                        if let section = initialSection { proxy.scrollTo(section, anchor: .top) }
+                    }
+                    .onChange(of: initialSection) { _, section in
+                        if let section { proxy.scrollTo(section, anchor: .top) }
                     }
                 }
-                .frame(maxHeight: 620)
             } else {
                 appearanceSections(dark: dark)
             }
