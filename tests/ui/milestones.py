@@ -5,7 +5,8 @@ from runtime import require, wait_for
 BOT_FIELDS = {'bot-name': 'name', 'bot-studio': 'studio', 'bot-brief': 'brief'}
 EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
 BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'waiting': '等待中', 'done': '已完成',
-                'unknown': '状态未知', 'dropped': '已取消'}
+                'unknown': '状态不明', 'dropped': '已取消'}
+EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高', 'xhigh': '更高', 'max': '最高'}
 BOT_FORM_VALIDATION = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
 MISSING_STAFF = '界面没有这个入口：员工页新建及编辑 bot'
 MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
@@ -176,10 +177,34 @@ def board_state(ui, tasks):
     return True
 
 
+def check_work_run_versions(ui, history):
+    # Check the individual run's label as well as its text. Other rows can
+    # contain the same v-number, so a global text match alone is insufficient.
+    for index, run in enumerate(history):
+        identifier = f"work-run-version-{run['id']}"
+        if index and history[index - 1]['bot_version'] != run['bot_version']:
+            wait_for(lambda: ui.element(identifier) and ui.contains(f"v{run['bot_version']}", exact=True),
+                     '版本变化后详情显示版本号')
+        else:
+            require(not ui.element(identifier), '两次执行版本相同时详情不显示版本号')
+
+
+def prepare_work_version_fixture(service, crew):
+    # The failed worker remains at v1; its replacement gets v2 before dispatch.
+    replacement = crew['change']
+    definition = {key: value for key, value in replacement.items() if key not in ('id', 'version')}
+    status, updated = service.request('PUT', f"/v1/bots/{replacement['id']}", definition,
+                                      {'If-Match': f"\"{replacement['version']}\""})
+    require(status == 200 and updated['id'] == replacement['id']
+            and updated['version'] == replacement['version'] + 1, '准备版本变化的执行者夹具')
+    crew['change'] = updated
+
+
 def m2_work(ui, bot):
     service = ui.service
     ui.ready(bot)
     crew = service.seed_crew(bot)
+    prepare_work_version_fixture(service, crew)
 
     def tasks():
         matches = {task['title']: task for task in service.get('/v1/tasks')['items'] if task['title'] in TITLES.values()}
@@ -237,6 +262,7 @@ def m2_work(ui, bot):
     require([(r['executor'], r['status']) for r in change_runs] ==
             [(crew['quota']['id'], 'failed'), (crew['change']['id'], 'done')]
             and check_runs[0]['executor'] == crew['read']['id'], '额度故障后的换人、只查活执行人')
+    require(change_runs[0]['bot_version'] != change_runs[1]['bot_version'], '夹具的两次执行版本不同')
     require((service.workspace / 'change' / ARTIFACT).read_text().strip() == HANDOFFS[True]
             and not (service.workspace / 'read' / ARTIFACT).exists(), '改动执行留下产物，只查执行未写该产物')
 
@@ -258,10 +284,10 @@ def m2_work(ui, bot):
         open_card(task)
         ui.wait_text(executor['name'], label='详情显示 HTTP 对应的执行者')
         ui.wait_text(run['model'], label='详情显示 HTTP 对应的模型')
-        ui.wait_text(run['effort'], label='详情显示 HTTP 对应的思考程度')
-        ui.wait_text(f"v{run['bot_version']}", label='详情显示 HTTP 对应的 bot 版本')
+        ui.wait_text(EFFORT_LABELS[run['effort']], label='详情显示 HTTP 对应的思考程度')
+        check_work_run_versions(ui, runs(task))
         ui.wait_text('已结束', label='详情显示已结束的执行')
-        ui.wait_text('暂无验收', label='详情显示暂无验收')
+        ui.wait_text('还没有验收记录', label='详情显示还没有验收记录')
         if task['change']:
             ui.wait_text(crew['quota']['name'], label='详情保留额度耗尽的执行者')
             ui.wait_text('额度用尽', label='详情显示上次执行错误')
@@ -274,7 +300,7 @@ def m2_work(ui, bot):
     # The board has a read-only review history. Use the fake independent reviewer
     # from its conversation to exercise that history, without claiming board writes.
     reviewer = crew['reviewer']
-    for verdict, label in (('rework', '返工'), ('pass', '通过')):
+    for verdict, label, shown in (('rework', '返工', '要返工'), ('pass', '通过', '通过')):
         ui.ready(reviewer)
         ui.send('UI验收' + label)
         targets = (changed, checked) if verdict == 'pass' else (changed,)
@@ -293,7 +319,7 @@ def m2_work(ui, bot):
         for task, review in records:
             open_card(task)
             ui.wait_text(reviewer['name'], label='详情显示 HTTP 对应的验收者')
-            ui.wait_text(label, label='详情显示 HTTP 对应的验收结论')
+            ui.wait_text(shown, label='详情显示 HTTP 对应的验收结论')
             open_content(f"work-review-{review['id']}-notes", review['notes_ref'], NOTES[verdict])
 
     ui.ready(bot)
