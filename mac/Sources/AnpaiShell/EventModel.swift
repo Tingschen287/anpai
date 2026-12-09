@@ -85,7 +85,9 @@ final class EventModel {
 
     func retryFeedback(for id: String) -> (message: String, detail: String?)? {
         switch retryStates[id] {
-        case .unconfirmed(_, let error), .failed(let error):
+        case .unconfirmed(_, let error):
+            return ("没确认重新处理", error.detail)
+        case .failed(let error):
             return ("没成功：\(error.reason)", error.detail)
         case .submitting, .none:
             return nil
@@ -183,16 +185,28 @@ final class EventModel {
         } catch {
             let superseded: Bool = if case .submitting(_, let flag) = retryStates[id] { flag } else { true }
             let stillEligible = items.first(where: { $0.id == id }).map(canRetry) ?? false
-            guard !superseded && stillEligible else {
+            guard stillEligible else {
                 retryStates[id] = nil
                 return
             }
             let detail = Self.errorDetail(error)
-            if case APIClientError.remote(let status, _) = error, status < 500 {
-                retryStates[id] = .failed(error: detail)
+            if Self.isDefinitiveRetryFailure(error) {
+                retryStates[id] = superseded ? nil : .failed(error: detail)
             } else {
                 retryStates[id] = .unconfirmed(key: key, error: detail)
             }
+        }
+    }
+
+    private static func isDefinitiveRetryFailure(_ error: any Error) -> Bool {
+        guard let apiError = error as? APIClientError else { return false }
+        switch apiError {
+        case .remote(let status, _):
+            return (400..<500).contains(status)
+        case .invalidEndpoint, .insecureToken, .invalidRequest:
+            return true
+        case .invalidResponse, .streamAlreadyRunning, .unverifiedStreamStart:
+            return false
         }
     }
 
@@ -346,12 +360,41 @@ final class EventModel {
         case .success(let result):
             actionsError = false
             actionsErrorDetail = nil
-            if actions != result.actions { actions = result.actions }
-            if unreadableActions != result.failures { unreadableActions = result.failures }
-            if drafts != nextDrafts { drafts = nextDrafts }
-            loadedDraftRefs = nextDraftRefs
-            if draftFailures != nextDraftFailures { draftFailures = nextDraftFailures }
-            if draftErrorDetails != nextDraftErrorDetails { draftErrorDetails = nextDraftErrorDetails }
+            if preserveExisting && result.failures > 0 {
+                // Partial refresh: keep previously loaded actions and drafts that failed to read this round,
+                // while updating every action that was read successfully.
+                let fetchedIDs = Set(result.actions.map(\.id))
+                var mergedByID = Dictionary(uniqueKeysWithValues: actions.map { ($0.id, $0) })
+                for action in result.actions {
+                    mergedByID[action.id] = action
+                }
+                let mergedActions = mergedByID.values.sorted {
+                    $0.created_at == $1.created_at ? $0.id < $1.id : $0.created_at < $1.created_at
+                }
+                var mergedDrafts = nextDrafts
+                var mergedDraftRefs = nextDraftRefs
+                var mergedDraftFailures = nextDraftFailures
+                var mergedDraftErrorDetails = nextDraftErrorDetails
+                for previous in actions where !fetchedIDs.contains(previous.id) {
+                    if let cached = drafts[previous.id] { mergedDrafts[previous.id] = cached }
+                    if let cachedRef = loadedDraftRefs[previous.id] { mergedDraftRefs[previous.id] = cachedRef }
+                    if draftFailures.contains(previous.id) { mergedDraftFailures.insert(previous.id) }
+                    if let detail = draftErrorDetails[previous.id] { mergedDraftErrorDetails[previous.id] = detail }
+                }
+                if actions != mergedActions { actions = mergedActions }
+                if unreadableActions != result.failures { unreadableActions = result.failures }
+                if drafts != mergedDrafts { drafts = mergedDrafts }
+                loadedDraftRefs = mergedDraftRefs
+                if draftFailures != mergedDraftFailures { draftFailures = mergedDraftFailures }
+                if draftErrorDetails != mergedDraftErrorDetails { draftErrorDetails = mergedDraftErrorDetails }
+            } else {
+                if actions != result.actions { actions = result.actions }
+                if unreadableActions != result.failures { unreadableActions = result.failures }
+                if drafts != nextDrafts { drafts = nextDrafts }
+                loadedDraftRefs = nextDraftRefs
+                if draftFailures != nextDraftFailures { draftFailures = nextDraftFailures }
+                if draftErrorDetails != nextDraftErrorDetails { draftErrorDetails = nextDraftErrorDetails }
+            }
         }
 
         loadingDelayTask?.cancel()
@@ -413,18 +456,62 @@ final class EventModel {
         }
         return ErrorDetail(reason: "原因没认出来", detail: nil)
     }
-    static func processingReason(_ code: String?) -> (text: String, rawCode: String)? {
+    static func processingReason(_ code: String?, status: String? = nil) -> (label: String, text: String, rawCode: String)? {
         guard let code else { return nil }
         let cleaned = cleanCode(code)
         guard !cleaned.isEmpty else { return nil }
+        let label = (status == "failed" || status == "limited") ? "原因" : "进展"
+        let text: String
         switch code {
-        case "TRIAGE_NOT_CONFIGURED": return ("还没设置怎么处理这类消息", cleaned)
-        case "PROCESSING_FAILED": return ("处理出错了", cleaned)
-        case "PROCESSING_INTERRUPTED": return ("处理到一半被打断了", cleaned)
-        case "RECOVERY_REQUIRED": return ("服务重启后没处理完", cleaned)
-        case "WAKE_LIMIT": return ("叫醒次数到上限了", cleaned)
-        case "RATE_LIMITED": return ("太频繁，稍后自动再处理", cleaned)
-        default: return ("原因没认出来", cleaned)
+        case "TRIAGE_NOT_CONFIGURED": text = "还没设置怎么处理这类消息"
+        case "PROCESSING_FAILED": text = "处理出错了"
+        case "PROCESSING_INTERRUPTED": text = "处理到一半被打断了"
+        case "RECOVERY_REQUIRED": text = "服务重启后没处理完"
+        case "WAKE_LIMIT": text = "叫醒次数到上限了"
+        case "RATE_LIMITED": text = "太频繁，稍后自动再处理"
+        case "QUEUED": text = "在排队，轮到了就送过去"
+        case "DELIVERED": text = "已经送到了"
+        case "TRIAGE_RETRY_REQUESTED": text = "已经要求重新处理，在排队"
+        case "DELIVERY_UNCONFIRMED":
+            switch status {
+            case "processing": text = "正在送，还没确认送到"
+            case "failed": text = "没确认送到"
+            default: text = "原因没认出来"
+            }
+        case "等待未结清用量入账": text = "前面有一笔用量还没记上，记上后再送"
+        case "等待处理结果不明的上一轮": text = "上一轮的结果还不明，弄清后再送"
+        case "等待额度熔断处理": text = "额度到上限了，先停着"
+        case "等待全局运行名额结算": text = "在等前面的活结算完，再送"
+        default: text = "原因没认出来"
+        }
+        return (label, text, cleaned)
+    }
+    static func actionStatus(_ action: AnpaiAPI.Action) -> (text: String, unrecognizedRaw: String?) {
+        let raw = cleanCode(action.status)
+        if action.shadow {
+            guard action.effect == "external" && !action.executed else {
+                return ("状态没认出来", raw)
+            }
+            switch action.status {
+            case "shadowed": return ("影子草稿", nil)
+            case "awaiting_decision": return ("等待决定", nil)
+            case "denied": return ("已拒绝", nil)
+            case "queued": return ("还没开始", nil)
+            case "running": return ("在做", nil)
+            case "failed": return ("没做成", nil)
+            case "unknown": return ("结果不明", nil)
+            default: return ("状态没认出来", raw)
+            }
+        }
+        switch action.status {
+        case "awaiting_decision": return action.executed ? ("状态没认出来", raw) : ("等待决定", nil)
+        case "denied": return action.executed ? ("状态没认出来", raw) : ("已拒绝", nil)
+        case "queued": return action.executed ? ("状态没认出来", raw) : ("还没开始", nil)
+        case "running": return action.executed ? ("状态没认出来", raw) : ("在做", nil)
+        case "succeeded": return action.executed ? ("做完了", nil) : ("状态没认出来", raw)
+        case "failed": return ("没做成", nil)
+        case "unknown": return ("结果不明", nil)
+        default: return ("状态没认出来", raw)
         }
     }
     static func botName(for id: String, bots: [AnpaiAPI.Bot]) -> String? {

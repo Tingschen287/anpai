@@ -62,7 +62,8 @@ public struct ShellView: View {
                         if state.showsWork {
                             WorkView(model: conversation.work).frame(width: layout.main)
                         } else if eventsShown && state.route.section == .conversation {
-                            EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots) { id in
+                            EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
+                                            openSettings: { state.showsSettings = true }) { id in
                                 conversation.focusedDecisionID = id
                                 eventsShown = false; decisionsShown = true
                             }.frame(width: layout.main)

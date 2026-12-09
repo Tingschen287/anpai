@@ -141,7 +141,7 @@ struct EventCenterView: View {
     private func detail(_ event: AnpaiAPI.Event) -> some View {
         let status = EventModel.status(event, bots: bots)
         let senderName = EventModel.botName(for: event.sender_id, bots: bots)
-        let reason = EventModel.processingReason(event.processing?.reason)
+        let reason = EventModel.processingReason(event.processing?.reason, status: event.processing?.status)
         let links = linkItems(for: event)
         let relatedDecisions = model.decisionIDs(decisions)
         let retryFeedback = model.retryFeedback(for: event.id)
@@ -160,7 +160,7 @@ struct EventCenterView: View {
                             .accessibilityIdentifier("event-open-settings-\(event.id)")
                     }
                 } else if model.canRetry(event) {
-                    Button(model.retrying.contains(event.id) ? "正在处理…" : "再试一次") {
+                    Button("再试一次") {
                         Task { await model.retry(event.id) }
                     }
                     .disabled(model.retrying.contains(event.id))
@@ -179,7 +179,7 @@ struct EventCenterView: View {
                         field("摘要", triage.summary, id: "event-detail-\(event.id)-summary")
                     }
                     if let reason {
-                        field("原因", reason.text, id: "event-detail-\(event.id)-reason")
+                        field(reason.label, reason.text, id: "event-detail-\(event.id)-reason")
                     }
                     if let raw = model.raw {
                         field("原文", raw, id: "event-detail-\(event.id)-raw")
@@ -203,7 +203,7 @@ struct EventCenterView: View {
                     }
                     ForEach(model.actions, id: \.id) { action in
                         VStack(alignment: .leading, spacing: Space.xs) {
-                            field("状态", actionStatus(action), id: "event-action-\(action.id)-status")
+                            field("状态", EventModel.actionStatus(action).text, id: "event-action-\(action.id)-status")
                             if let draft = model.drafts[action.id] {
                                 field("草稿", draft, id: "event-action-\(action.id)-draft")
                             } else if model.draftFailures.contains(action.id) {
@@ -241,7 +241,7 @@ struct EventCenterView: View {
         }.accessibilityIdentifier("event-detail-\(event.id)")
     }
     private func technicalDetails(_ event: AnpaiAPI.Event, senderShown: Bool,
-                                  reason: (text: String, rawCode: String)?,
+                                  reason: (label: String, text: String, rawCode: String)?,
                                   links: [EventLinkItem], decisions: [String],
                                   retryDetail: String?) -> some View {
         DisclosureGroup("详细", isExpanded: $detailsExpanded) {
@@ -250,32 +250,35 @@ struct EventCenterView: View {
                 identifierField("发送者编号", event.sender_id,
                                 id: senderShown ? "event-detail-\(event.id)-sender-id" : "event-detail-\(event.id)-sender")
                 if let group = event.group_id {
-                    identifierField("群", group, id: "event-detail-\(event.id)-group")
+                    identifierField("群编号", group, id: "event-detail-\(event.id)-group")
                 }
                 if let thread = event.thread_id {
-                    identifierField("对话", thread, id: "event-detail-\(event.id)-thread")
+                    identifierField("来源对话编号", thread, id: "event-detail-\(event.id)-thread")
                 }
                 if let reason {
-                    identifierField("原因代码", reason.rawCode, id: "event-detail-\(event.id)-reason-code")
+                    identifierField("处理代码", reason.rawCode, id: "event-detail-\(event.id)-reason-code")
                 }
                 if let retryDetail {
-                    identifierField("操作错误", retryDetail, id: "event-retry-error-detail-\(event.id)")
+                    identifierField("再试一次时的错误", retryDetail, id: "event-retry-error-detail-\(event.id)")
                 }
                 if let rawDetail = model.rawErrorDetail?.detail {
-                    identifierField("原文错误", rawDetail, id: "event-raw-error-detail")
+                    identifierField("读原文时的错误", rawDetail, id: "event-raw-error-detail")
                 }
                 if let actionsDetail = model.actionsErrorDetail?.detail {
-                    identifierField("动作错误", actionsDetail, id: "event-actions-error-detail")
+                    identifierField("读动作记录时的错误", actionsDetail, id: "event-actions-error-detail")
                 }
                 ForEach(model.actions, id: \.id) { action in
                     VStack(alignment: .leading, spacing: Space.xxs) {
                         identifierField("动作编号", action.id, id: "event-action-\(action.id)-id")
-                        identifierField("动作", action.action, id: "event-action-\(action.id)-name")
+                        identifierField("动作代码", action.action, id: "event-action-\(action.id)-name")
                         if let plugin = action.target.plugin_id {
-                            identifierField("目标", plugin, id: "event-action-\(action.id)-target")
+                            identifierField("插件编号", plugin, id: "event-action-\(action.id)-target")
+                        }
+                        if let rawStatus = EventModel.actionStatus(action).unrecognizedRaw {
+                            identifierField("动作状态", rawStatus, id: "event-action-\(action.id)-raw-status")
                         }
                         if let draftDetail = model.draftErrorDetails[action.id]?.detail {
-                            identifierField("草稿错误", draftDetail, id: "event-action-\(action.id)-error-detail")
+                            identifierField("读草稿时的错误", draftDetail, id: "event-action-\(action.id)-error-detail")
                         }
                     }
                 }
@@ -318,16 +321,5 @@ struct EventCenterView: View {
             Text(verbatim: EventText.clean(value)).lineLimit(1).truncationMode(.tail).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).accessibilityIdentifier(id)
         }.frame(maxWidth: .infinity, alignment: .leading)
-    }
-    private func actionStatus(_ action: AnpaiAPI.Action) -> String {
-        if action.effect == "external" && action.shadow && !action.executed {
-            switch action.status {
-            case "shadowed": return "影子草稿"
-            case "awaiting_decision": return "等待决定"
-            case "denied": return "已拒绝"
-            default: return "状态不明"
-            }
-        }
-        return "状态不明"
     }
 }

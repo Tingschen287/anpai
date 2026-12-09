@@ -190,6 +190,7 @@ private actor TriageRetryTransport: APITransport {
 private actor ScriptedRetryTransport: APITransport {
     enum Outcome: Sendable {
         case networkError
+        case invalidRequest
         case remoteError(Int, String)
         case success(Data)
     }
@@ -202,6 +203,8 @@ private actor ScriptedRetryTransport: APITransport {
         switch next {
         case .networkError:
             throw URLError(.networkConnectionLost)
+        case .invalidRequest:
+            throw APIClientError.invalidRequest
         case .remoteError(let status, let code):
             let payload = try json(["error": ["code": code, "message": code, "request_id": "req-1"]])
             return (payload, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
@@ -212,22 +215,109 @@ private actor ScriptedRetryTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
 }
 
+private actor ParkedRetryTransport: APITransport {
+    enum Resolution: Sendable {
+        case timeout
+        case success(Data)
+    }
+    private var parked: CheckedContinuation<Resolution, Never>?
+    private var waiter: (id: UUID, continuation: CheckedContinuation<Void, Never>)?
+    private var pendingResolution: Resolution?
+    private(set) var requests: [URLRequest] = []
+
+    func waitUntilParked() async throws {
+        try await BoundedWait.until("retry request to be parked") { await self.parkedWait() }
+    }
+    private func parkedWait() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || parked != nil {
+                    continuation.resume()
+                } else {
+                    waiter = (id, continuation)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+    private func cancelWaiter(id: UUID) {
+        guard waiter?.id == id else { return }
+        let current = waiter?.continuation
+        waiter = nil
+        current?.resume()
+    }
+    func resolveNext(_ resolution: Resolution) {
+        if let continuation = parked {
+            parked = nil
+            continuation.resume(returning: resolution)
+        } else {
+            pendingResolution = resolution
+        }
+    }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let resolution: Resolution
+        if let queued = pendingResolution {
+            pendingResolution = nil
+            resolution = queued
+        } else {
+            resolution = await withCheckedContinuation { continuation in
+                parked = continuation
+                let current = waiter?.continuation
+                waiter = nil
+                current?.resume()
+            }
+        }
+        switch resolution {
+        case .timeout:
+            throw URLError(.timedOut)
+        case .success(let data):
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+}
+
 private actor ParkedRefreshTransport: APITransport {
     private var parkActions = false
-    private var actionList: [[String: Any]] = [action("a1", draft: true)]
+    private var actionPayload: Data
     private var parked: CheckedContinuation<Void, Never>?
-    private var waiter: CheckedContinuation<Void, Never>?
+    private var waiter: (id: UUID, continuation: CheckedContinuation<Void, Never>)?
 
-    func armPark(nextActions: [[String: Any]]) {
+    init() throws {
+        actionPayload = try json(["items": [action("a1", draft: true)], "next_after": NSNull()])
+    }
+    func setActionsPayload(_ data: Data) {
+        actionPayload = data
+    }
+    func armPark(nextActionsPayload data: Data) {
         parkActions = true
-        actionList = nextActions
+        actionPayload = data
     }
     func waitUntilParked() async throws {
         try await BoundedWait.until("refresh action request to be parked") { await self.parkedWait() }
     }
     private func parkedWait() async {
-        if parked != nil { return }
-        await withCheckedContinuation { continuation in waiter = continuation }
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                if Task.isCancelled || parked != nil {
+                    continuation.resume()
+                } else {
+                    waiter = (id, continuation)
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id: id) }
+        }
+    }
+    private func cancelWaiter(id: UUID) {
+        guard waiter?.id == id else { return }
+        let current = waiter?.continuation
+        waiter = nil
+        current?.resume()
     }
     func releaseParked() {
         parkActions = false
@@ -242,11 +332,12 @@ private actor ParkedRefreshTransport: APITransport {
             if parkActions {
                 await withCheckedContinuation { continuation in
                     parked = continuation
-                    waiter?.resume()
+                    let current = waiter?.continuation
                     waiter = nil
+                    current?.resume()
                 }
             }
-            value = ["items": actionList, "next_after": NSNull()]
+            return (actionPayload, HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
         case "/v1/content/\(rawHash)":
             value = ["body_ref": ["path": "fixture/raw", "sha256": rawHash], "media_type": "text/plain", "text": "raw-v1"]
         case "/v1/content/\(draftHash)":
@@ -564,27 +655,66 @@ struct M3EventTests {
         #expect(view.contains("\"再试一次\""))
         #expect(!view.contains("\"重试\""))
         #expect(!view.contains("\"重试中\""))
+        #expect(!view.contains("\"正在处理…\""))
+        #expect(!view.contains("\"状态不明\""))
+
+        let shellSource = root.appendingPathComponent("mac/Sources/AnpaiShell/ShellView.swift")
+        let shell = try String(contentsOf: shellSource, encoding: .utf8)
+        #expect(shell.contains("EventCenterView(model: conversation.events"))
+        #expect(shell.contains("openSettings: { state.showsSettings = true }"))
     }
 
     @Test @MainActor func processingReasonsAndErrorFallbackUseHumanCopyAndTruncateRawCodes() throws {
-        let expectedReasons: [(String, String)] = [
-            ("TRIAGE_NOT_CONFIGURED", "还没设置怎么处理这类消息"),
-            ("PROCESSING_FAILED", "处理出错了"),
-            ("PROCESSING_INTERRUPTED", "处理到一半被打断了"),
-            ("RECOVERY_REQUIRED", "服务重启后没处理完"),
-            ("WAKE_LIMIT", "叫醒次数到上限了"),
-            ("RATE_LIMITED", "太频繁，稍后自动再处理"),
+        let expectedReasons: [(String, String, String, String)] = [
+            ("TRIAGE_NOT_CONFIGURED", "failed", "原因", "还没设置怎么处理这类消息"),
+            ("PROCESSING_FAILED", "failed", "原因", "处理出错了"),
+            ("PROCESSING_INTERRUPTED", "failed", "原因", "处理到一半被打断了"),
+            ("RECOVERY_REQUIRED", "failed", "原因", "服务重启后没处理完"),
+            ("WAKE_LIMIT", "limited", "原因", "叫醒次数到上限了"),
+            ("RATE_LIMITED", "limited", "原因", "太频繁，稍后自动再处理"),
+            ("QUEUED", "pending", "进展", "在排队，轮到了就送过去"),
+            ("DELIVERED", "recovered", "进展", "已经送到了"),
+            ("TRIAGE_RETRY_REQUESTED", "pending", "进展", "已经要求重新处理，在排队"),
+            ("DELIVERY_UNCONFIRMED", "processing", "进展", "正在送，还没确认送到"),
+            ("DELIVERY_UNCONFIRMED", "failed", "原因", "没确认送到"),
+            ("等待未结清用量入账", "pending", "进展", "前面有一笔用量还没记上，记上后再送"),
+            ("等待处理结果不明的上一轮", "pending", "进展", "上一轮的结果还不明，弄清后再送"),
+            ("等待额度熔断处理", "limited", "原因", "额度到上限了，先停着"),
+            ("等待全局运行名额结算", "pending", "进展", "在等前面的活结算完，再送"),
         ]
-        for (code, text) in expectedReasons {
-            let mapped = try #require(EventModel.processingReason(code))
+        for (code, status, expectedLabel, text) in expectedReasons {
+            let mapped = try #require(EventModel.processingReason(code, status: status))
+            #expect(mapped.label == expectedLabel)
             #expect(mapped.text == text)
             #expect(mapped.rawCode == code)
         }
         let longCode = String(repeating: "X", count: 80)
-        let unknown = try #require(EventModel.processingReason(longCode))
+        let unknown = try #require(EventModel.processingReason(longCode, status: "failed"))
+        #expect(unknown.label == "原因")
         #expect(unknown.text == "原因没认出来")
         #expect(unknown.rawCode.count == 64)
         #expect(unknown.rawCode.hasSuffix("…"))
+
+        func makeAction(effect: String = "external", status: String, shadow: Bool, executed: Bool) throws -> AnpaiAPI.Action {
+            var dict = action("act-\(status)")
+            dict["effect"] = effect
+            dict["status"] = status
+            dict["shadow"] = shadow
+            dict["executed"] = executed
+            return try decode(AnpaiAPI.Action.self, dict)
+        }
+        #expect(EventModel.actionStatus(try makeAction(status: "shadowed", shadow: true, executed: false)) == ("影子草稿", nil))
+        #expect(EventModel.actionStatus(try makeAction(status: "awaiting_decision", shadow: true, executed: false)) == ("等待决定", nil))
+        #expect(EventModel.actionStatus(try makeAction(status: "denied", shadow: true, executed: false)) == ("已拒绝", nil))
+        #expect(EventModel.actionStatus(try makeAction(status: "queued", shadow: false, executed: false)) == ("还没开始", nil))
+        #expect(EventModel.actionStatus(try makeAction(status: "running", shadow: false, executed: false)) == ("在做", nil))
+        #expect(EventModel.actionStatus(try makeAction(status: "succeeded", shadow: false, executed: true)) == ("做完了", nil))
+        #expect(EventModel.actionStatus(try makeAction(status: "failed", shadow: false, executed: false)) == ("没做成", nil))
+        #expect(EventModel.actionStatus(try makeAction(status: "unknown", shadow: false, executed: false)) == ("结果不明", nil))
+        // Mismatched flags or unrecognized status fall back to「状态没认出来」with raw code for「详细」.
+        #expect(EventModel.actionStatus(try makeAction(status: "shadowed", shadow: true, executed: true)) == ("状态没认出来", "shadowed"))
+        #expect(EventModel.actionStatus(try makeAction(status: "succeeded", shadow: false, executed: false)) == ("状态没认出来", "succeeded"))
+        #expect(EventModel.actionStatus(try makeAction(status: "mystery", shadow: false, executed: false)) == ("状态没认出来", "mystery"))
 
         let errorCases: [(any Error, String, String?)] = [
             (APIClientError.remote(status: 400, code: "INVALID_REQUEST"), "提交的内容不对", "INVALID_REQUEST · 400"),
@@ -617,10 +747,16 @@ struct M3EventTests {
         #expect(view.contains("\"还没有事件\""))
         #expect(view.contains("\"选一个事件\""))
         #expect(view.contains("\"还没有摘要\""))
+        for detailLabel in ["\"群编号\"", "\"来源对话编号\"", "\"处理代码\"", "\"再试一次时的错误\"",
+                            "\"读原文时的错误\"", "\"读动作记录时的错误\"", "\"动作代码\"", "\"插件编号\"",
+                            "\"动作状态\"", "\"读草稿时的错误\""] {
+            #expect(view.contains(detailLabel), "EventViews 缺少定稿详细栏名 \(detailLabel)")
+        }
         #expect(!view.contains("\"暂无事件\""))
         #expect(!view.contains("\"暂无摘要\""))
         #expect(!view.contains("field(\"bot\""))
         #expect(!view.contains("\"状态未知\""))
+        #expect(!view.contains("\"状态不明\""))
     }
 
     @Test @MainActor func routeAndStatusLabelsFollowPolishTerminology() throws {
@@ -657,7 +793,7 @@ struct M3EventTests {
     @Test @MainActor func sameEventRefreshKeepsDetailVisibleAndUpdatesInPlace() async throws {
         let fixtureToken = try token()
         defer { try? FileManager.default.removeItem(at: fixtureToken) }
-        let transport = ParkedRefreshTransport()
+        let transport = try ParkedRefreshTransport()
         defer { Task { await transport.releaseParked() } }
         let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: fixtureToken, transport: transport)
         let model = EventModel(client: client, loadingIndicatorDelay: .milliseconds(10))
@@ -677,8 +813,11 @@ struct M3EventTests {
         #expect(model.drafts["a1"] == "draft-v1")
         #expect(model.hasLoadedDetail && !model.loading && !model.showsLoadingIndicator)
 
+        let twoActions = try json(["items": [action("a1", draft: true), action("a2", eventID: "e1", draft: false)], "next_after": NSNull()])
+        let noActions = try json(["items": [], "next_after": NSNull()])
+
         // Update same event: detail must NOT collapse while refresh is in flight.
-        await transport.armPark(nextActions: [action("a1", draft: true), action("a2", eventID: "e1", draft: false)])
+        await transport.armPark(nextActionsPayload: twoActions)
         let e1Updated = try decode(AnpaiAPI.Event.self, event("e1", status: "recovered", route: "list"))
         model.update(e1Updated)
         try await transport.waitUntilParked()
@@ -692,7 +831,7 @@ struct M3EventTests {
         #expect(model.drafts["a1"] == "draft-v1")
 
         // Snapshot replace containing same event must also preserve detail while refreshing.
-        await transport.armPark(nextActions: [action("a1", draft: true), action("a2", eventID: "e1", draft: false)])
+        await transport.armPark(nextActionsPayload: twoActions)
         model.replace([e1Updated, e2])
         try await transport.waitUntilParked()
         #expect(model.raw == "raw-v1" && model.actions.map(\.id) == ["a1", "a2"] && model.drafts["a1"] == "draft-v1")
@@ -706,7 +845,7 @@ struct M3EventTests {
             "action": NSNull(), "state": "open", "answer": NSNull(), "answered_by": NSNull(),
             "answered_via": NSNull(), "action_approve_option": NSNull(), "event_id": "e1",
         ])
-        await transport.armPark(nextActions: [action("a1", draft: true), action("a2", eventID: "e1", draft: false)])
+        await transport.armPark(nextActionsPayload: twoActions)
         model.decisionChanged(decision)
         try await transport.waitUntilParked()
         #expect(model.raw == "raw-v1" && model.actions.map(\.id) == ["a1", "a2"] && model.drafts["a1"] == "draft-v1")
@@ -715,7 +854,7 @@ struct M3EventTests {
         try await BoundedWait.until("decisionChanged refresh e1 detail load") { await model.waitForIdle() }
 
         // Switching to a different event clears the previous event's detail immediately.
-        await transport.armPark(nextActions: [])
+        await transport.armPark(nextActionsPayload: noActions)
         model.select("e2")
         #expect(model.selectedID == "e2")
         #expect(model.raw == nil && model.actions.isEmpty && model.drafts.isEmpty)
@@ -723,13 +862,52 @@ struct M3EventTests {
         try await transport.waitUntilParked()
         try await BoundedWait.until("delayed loading indicator to appear", limit: .seconds(2)) {
             while await !MainActor.run(body: { model.showsLoadingIndicator }) {
-                try? await Task.sleep(for: .milliseconds(5))
+                try await Task.sleep(for: .milliseconds(5))
             }
         }
         #expect(model.showsLoadingIndicator)
         await transport.releaseParked()
         try await BoundedWait.until("e2 detail load") { await model.waitForIdle() }
         #expect(model.raw == "other-raw" && !model.loading && !model.showsLoadingIndicator && model.hasLoadedDetail)
+    }
+
+    @Test @MainActor func partialActionRefreshPreservesExistingActionsAndDraftsUntilComplete() async throws {
+        let fixtureToken = try token()
+        defer { try? FileManager.default.removeItem(at: fixtureToken) }
+        let transport = try ParkedRefreshTransport()
+        let initialPayload = try json(["items": [action("a1", draft: true), action("a2", eventID: "e1", draft: false)], "next_after": NSNull()])
+        await transport.setActionsPayload(initialPayload)
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: fixtureToken, transport: transport)
+        let model = EventModel(client: client)
+
+        let e1 = try decode(AnpaiAPI.Event.self, event("e1", status: "processing", route: "list"))
+        model.replace([e1])
+        model.select("e1")
+        try await BoundedWait.until("initial e1 load with two actions") { await model.waitForIdle() }
+        #expect(model.actions.map(\.id) == ["a1", "a2"])
+        #expect(model.drafts["a1"] == "draft-v1")
+        #expect(model.unreadableActions == 0)
+
+        // Partial refresh failure: a1 is unreadable/missing while a2 succeeds; previously shown a1 and draft must remain.
+        var a2Running = action("a2", eventID: "e1", draft: false)
+        a2Running["status"] = "running"
+        let partialPayload = try json(["items": [[:], a2Running], "next_after": NSNull()])
+        await transport.setActionsPayload(partialPayload)
+        model.update(e1)
+        try await BoundedWait.until("partial e1 refresh") { await model.waitForIdle() }
+        #expect(model.unreadableActions == 1)
+        #expect(model.actions.map(\.id) == ["a1", "a2"])
+        #expect(model.actions.first(where: { $0.id == "a2" })?.status == "running")
+        #expect(model.drafts["a1"] == "draft-v1")
+
+        // Complete refresh succeeds without unreadable rows: authoritative list replaces cleanly.
+        let completePayload = try json(["items": [a2Running], "next_after": NSNull()])
+        await transport.setActionsPayload(completePayload)
+        model.update(e1)
+        try await BoundedWait.until("complete e1 refresh") { await model.waitForIdle() }
+        #expect(model.unreadableActions == 0)
+        #expect(model.actions.map(\.id) == ["a2"])
+        #expect(model.drafts["a1"] == nil)
     }
 
     @Test @MainActor func retryClearsKeyOnClientRefusalAndProvidesHumanFeedback() async throws {
@@ -743,6 +921,8 @@ struct M3EventTests {
 
         let transport = ScriptedRetryTransport([
             .remoteError(403, "FORBIDDEN"),
+            .invalidRequest,
+            .remoteError(503, "SERVICE_DOWN"),
             .networkError,
             .success(try json(queued)),
         ])
@@ -750,29 +930,94 @@ struct M3EventTests {
                                                    tokenFile: fixtureToken, transport: transport))
         model.replace([try decode(AnpaiAPI.Event.self, failed)])
 
-        // 4xx refusal: human feedback + technical detail, idempotency key discarded.
+        // 4xx refusal: definitive failure -> human reason + detail, key discarded.
         await model.retry("e1")
         let refusal = try #require(model.retryFeedback(for: "e1"))
         #expect(refusal.message == "没成功：没被允许")
         #expect(refusal.detail == "FORBIDDEN · 403")
         #expect(model.retryFailures == ["e1"])
 
-        // Network error: new key generated (since 403 cleared the first one), then retained for next retry.
+        // Request never sent (invalidRequest): definitive failure -> key discarded.
         await model.retry("e1")
-        let unconfirmed = try #require(model.retryFeedback(for: "e1"))
-        #expect(unconfirmed.message == "没成功：连不上本机服务")
-        #expect(unconfirmed.detail == nil)
+        let notSent = try #require(model.retryFeedback(for: "e1"))
+        #expect(notSent.message == "没成功：这次请求没发出去")
+        #expect(notSent.detail == nil)
 
-        // Retry succeeds reusing the network-error key and clears all retry state.
+        // 5xx: unconfirmed ->「没确认重新处理」+ detail, key retained.
+        await model.retry("e1")
+        let serverUnconfirmed = try #require(model.retryFeedback(for: "e1"))
+        #expect(serverUnconfirmed.message == "没确认重新处理")
+        #expect(serverUnconfirmed.detail == "SERVICE_DOWN · 503")
+
+        // Network error: unconfirmed ->「没确认重新处理」, still reuses the 5xx key.
+        await model.retry("e1")
+        let networkUnconfirmed = try #require(model.retryFeedback(for: "e1"))
+        #expect(networkUnconfirmed.message == "没确认重新处理")
+        #expect(networkUnconfirmed.detail == nil)
+
+        // Retry succeeds reusing the same unconfirmed key and clears retry state.
         await model.retry("e1")
         #expect(model.retryFailures.isEmpty)
         #expect(model.retryFeedback(for: "e1") == nil)
 
         let keys = await transport.requests.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }
-        #expect(keys.count == 3)
-        if keys.count == 3 {
+        #expect(keys.count == 5)
+        if keys.count == 5 {
             #expect(keys[0] != keys[1])
-            #expect(keys[1] == keys[2])
+            #expect(keys[1] != keys[2])
+            #expect(keys[2] == keys[3])
+            #expect(keys[3] == keys[4])
         }
+    }
+
+    @Test @MainActor func retryTimeoutAfterEligibleUpdateKeepsOriginalKeyAndReportsUnconfirmed() async throws {
+        let fixtureToken = try token()
+        defer { try? FileManager.default.removeItem(at: fixtureToken) }
+        var failed = event("e1", status: "failed", links: [["bot_id": "bot"]])
+        failed["triage"] = NSNull()
+        failed["processing"] = ["stage": "received", "status": "failed", "reason": "PROCESSING_FAILED"]
+        var updatedStillFailed = failed
+        updatedStillFailed["processing"] = ["stage": "received", "status": "failed", "reason": "RECOVERY_REQUIRED"]
+        var queued = failed
+        queued["processing"] = ["stage": "received", "status": "pending", "reason": "TRIAGE_RETRY_REQUESTED"]
+
+        let transport = ParkedRetryTransport()
+        defer { Task { await transport.resolveNext(.timeout) } }
+        let model = try EventModel(client: APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!,
+                                                   tokenFile: fixtureToken, transport: transport))
+        model.replace([try decode(AnpaiAPI.Event.self, failed)])
+
+        // Start retry and park it; deliver an update that keeps the event retryable, then time out.
+        let firstRetry = Task { @MainActor in await model.retry("e1") }
+        try await transport.waitUntilParked()
+        model.update(try decode(AnpaiAPI.Event.self, updatedStillFailed))
+        await transport.resolveNext(.timeout)
+        await firstRetry.value
+
+        #expect(model.retryFailures == ["e1"])
+        let feedback = try #require(model.retryFeedback(for: "e1"))
+        #expect(feedback.message == "没确认重新处理")
+
+        // Next retry MUST reuse the original idempotency key from the timed-out request.
+        await transport.resolveNext(.success(try json(queued)))
+        await model.retry("e1")
+        #expect(model.retryFailures.isEmpty)
+        #expect(model.retryFeedback(for: "e1") == nil)
+
+        let keys = await transport.requests.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }
+        #expect(keys.count == 2)
+        if keys.count == 2 {
+            #expect(keys[0] == keys[1])
+        }
+
+        // If an update transitions the event out of retryable state while in flight, timeout clears retry state.
+        model.update(try decode(AnpaiAPI.Event.self, failed))
+        let secondRetry = Task { @MainActor in await model.retry("e1") }
+        try await transport.waitUntilParked()
+        model.update(try decode(AnpaiAPI.Event.self, queued))
+        await transport.resolveNext(.timeout)
+        await secondRetry.value
+        #expect(model.retryFailures.isEmpty)
+        #expect(model.retryFeedback(for: "e1") == nil)
     }
 }
