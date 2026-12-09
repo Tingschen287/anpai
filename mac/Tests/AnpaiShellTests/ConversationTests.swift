@@ -129,12 +129,16 @@ private actor ConversationTransport: APITransport {
     var answerResponse: CheckedContinuation<Void, Never>?
     var dropResume = false
     var sessionItems: [[String: Any]] = []
+    var holdSessionList = false
+    var sessionListResponse: CheckedContinuation<Void, Never>?
+    private let sessionListParked = TestLatch()
     var hasInboxRecovery = false
     var pendingInboxRecovery = false
     var inboxDeliveries = 0
     var inboxKeys: Set<String> = []
     var dropInboxResponse = false
     var dropUnconfirmedInboxResponse = false
+    var dropHeldInboxResponse = false
     var rejectInboxResume = false
     var failInboxRead = false
     var omitInboxRecovery = false
@@ -362,15 +366,22 @@ private actor ConversationTransport: APITransport {
     func prepareInboxRecovery() { hasInboxRecovery = true; pendingInboxRecovery = true }
     func loseInboxResponse() { dropInboxResponse = true }
     func loseUnconfirmedInboxResponse() { dropUnconfirmedInboxResponse = true }
+    func loseHeldInboxResponse() { dropHeldInboxResponse = true }
     func denyInboxResume() { rejectInboxResume = true }
     func failInboxStatus(_ fail: Bool) { failInboxRead = fail }
     func omitInboxStatus(_ omit: Bool) { omitInboxRecovery = omit }
     func overrideInboxState(_ state: String?) { inboxStateOverride = state }
     func pauseInboxResponse() { holdInboxResponse = true }
     func finishInboxResponse() { inboxResponse?.resume(); inboxResponse = nil }
+    func inboxResponseIsHeld() -> Bool { inboxResponse != nil }
     func waitForInboxHold() async throws { try await inboxParked.wait() }
     func denyResume() { rejectResume = true }
-    func includeSessionInList() { sessionItems = [session("s2", state: "starting")] }
+    func includeSessionInList(cli: String = "fake", state: String = "starting") {
+        var item = session("s2", state: state); item["cli"] = cli; sessionItems = [item]
+    }
+    func pauseSessionList() { holdSessionList = true }
+    func finishSessionList() { sessionListResponse?.resume(); sessionListResponse = nil }
+    func waitForSessionListHold() async throws { try await sessionListParked.wait() }
     func loseStart() { dropStart = true }
     func loseMessageResponse() { dropMessageResponse = true }
     func pauseMessageResponse() { holdMessageResponse = true }
@@ -459,12 +470,13 @@ private actor ConversationTransport: APITransport {
                 guard pendingInboxRecovery else { throw APIClientError.remote(status: 409, code: "CONFLICT") }
                 inboxKeys.insert(key); pendingInboxRecovery = false; inboxDeliveries += 1
             }
+            if dropInboxResponse { dropInboxResponse = false; throw URLError(.networkConnectionLost) }
             if holdInboxResponse {
                 holdInboxResponse = false
                 inboxParked.open()
                 await withCheckedContinuation { inboxResponse = $0 }
             }
-            if dropInboxResponse { dropInboxResponse = false; throw URLError(.networkConnectionLost) }
+            if dropHeldInboxResponse { dropHeldInboxResponse = false; throw URLError(.networkConnectionLost) }
             object = ["id": "recovery-1", "recipient_bot_id": "bot", "service_generation": "generation-1", "state": "confirmed"]
         case ("/v1/status", false):
             object = ["service": "anpai", "contract_version": "1", "connectors": [], "plugins": [], "tripped": false]
@@ -501,6 +513,11 @@ private actor ConversationTransport: APITransport {
                       "next_after": interruptFailurePublished && first ? 1 as Any : NSNull()]
         case ("/v1/sessions", false):
             object = ["items": sessionItems, "next_after": NSNull()]
+            if holdSessionList {
+                holdSessionList = false
+                sessionListParked.open()
+                await withCheckedContinuation { sessionListResponse = $0 }
+            }
         case ("/v1/sessions", true):
             if dropStart { dropStart = false; throw URLError(.networkConnectionLost) }
             object = session("s2", state: "starting")
@@ -990,6 +1007,47 @@ private enum BackoffIssueScope {
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/resume" }.count == 1)
     }
 
+    @Test func delayedResumeStatusCheckDoesNotReplaceNewerStreamState() async throws {
+        let (model, transport, _, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.includeSessionInList(state: "idle")
+        await transport.pauseSessionList()
+        await transport.loseResume()
+        let resuming = Task { await model.resume() }
+        try await transport.waitForSessionListHold()
+        model.apply(try streamEvent(10, "session.state", session("s2", state: "busy")))
+        #expect(model.sessions.first { $0.id == "s2" }?.state == "busy")
+        await transport.finishSessionList()
+        try await BoundedWait.until("the resumed status check to finish") { await resuming.value }
+        #expect(model.selectedSessionID == "s2" && !model.retryResumeAvailable)
+        #expect(model.sessions.first { $0.id == "s2" }?.state == "busy")
+    }
+
+    @Test func unknownResumeRequiresBothConnectorAndNativeIDToMatch() async throws {
+        let (model, transport, _, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.includeSessionInList(cli: "different")
+        await transport.loseResume()
+        await model.resume()
+        #expect(model.selectedSessionID == "s1" && model.retryResumeAvailable)
+        #expect(model.conversationMessage == "没确认续接上")
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/resume" }.count == 1)
+    }
+
+    @Test func sharedInboxFixtureDropsImmediatelyWhenBothFlagsAreSet() async throws {
+        let (model, transport, _, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await model.resume()
+        await transport.pauseInboxResponse()
+        await transport.loseInboxResponse()
+        let continuing = Task { await model.resumeInbox() }
+        try await transport.waitForInboxResume()
+        let wasHeld = await transport.inboxResponseIsHeld()
+        if wasHeld { await transport.finishInboxResponse() }
+        try await BoundedWait.until("the dropped inbox response to finish") { await continuing.value }
+        #expect(!wasHeld)
+        #expect(await transport.holdInboxResponse)
+        #expect(await transport.inboxDeliveries == 1)
+    }
+
     @Test func lostInboxResponseChecksTheOriginalRecoveryAfterSwitchingBots() async throws {
         let (model, transport, _, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareInboxRecovery()
@@ -997,7 +1055,7 @@ private enum BackoffIssueScope {
         var other = bot(); other["id"] = "other"
         model.bots.append(try decoded(AnpaiAPI.Bot.self, other))
         await transport.pauseInboxResponse()
-        await transport.loseInboxResponse()
+        await transport.loseHeldInboxResponse()
         let continuing = Task { await model.resumeInbox() }
         try await transport.waitForInboxHold()
         model.selectBot("other")

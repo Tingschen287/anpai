@@ -1328,10 +1328,13 @@ final class ConversationModel {
             setNotice("没确认续接上", category: .resume, for: pending.conversationKey); return
         }
         let matches = (try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self))?.filter {
-            !pending.knownSessionIDs.contains($0.id) && $0.bot_id == original.bot_id && $0.cli_session_id == nativeID
+            !pending.knownSessionIDs.contains($0.id) && $0.bot_id == original.bot_id
+                && $0.cli == original.cli && $0.cli_session_id == nativeID
         } ?? []
         if matches.count == 1, let resumed = matches.first {
-            completeResume(pending, session: resumed)
+            // The list confirms identity; an already received stream update may be newer.
+            let current = sessions.first(where: { $0.id == resumed.id }) ?? resumed
+            completeResume(pending, session: current)
             if selectedSessionID == resumed.id { await loadHistory(resumed.id); await checkLease(resumed.id); await refreshInboxRecovery() }
             return
         }
