@@ -163,6 +163,8 @@ private actor ConversationTransport: APITransport {
     var echoSent = false
     var sentRows: [[String: Any]] = []
     func rejectNextMessage() { rejectMessage = true }
+    var answerAnotherMessage = false
+    func answerWithAnotherMessage() { answerAnotherMessage = true }
     func storeSentMessages() { echoSent = true }
     private enum Arrival: Hashable { case turnQuery, snapshot, heldCalibration, heldHistory, backoff, inboxResume, answer, streamEvents }
     private struct ArrivalWaiter {
@@ -550,7 +552,9 @@ private actor ConversationTransport: APITransport {
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
             if rejectMessage { rejectMessage = false; throw APIClientError.remote(status: 409, code: "CONFLICT") }
             if echoSent { sentRows.append(["seq": 3 + sentRows.count, "session_id": "s1", "created_at": "2026-11-09T00:00:02Z", "turn_id": "t1", "message": result]) }
-            let receipt: [String: Any] = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
+            let answered = answerAnotherMessage ? result.merging(["mid": "another"]) { $1 } : result
+            answerAnotherMessage = false
+            let receipt: [String: Any] = ["message": answered, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
             if dropMessageResponse { dropMessageResponse = false; throw URLError(.networkConnectionLost) }
             if holdMessageResponse {
                 holdMessageResponse = false
@@ -966,6 +970,20 @@ private enum BackoffIssueScope {
         #expect(model.currentEchoes.first?.line == "还没确认消息送到" && model.footerMessage == nil && model.retrySendAvailable)
         await model.retrySend()
         #expect(model.currentEchoes.first?.phase == .sent && !model.retrySendAvailable)
+    }
+    @Test func aReceiptForAnotherMessageIsCheckedOnceAndKeepsTheSameRequest() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.answerWithAnotherMessage()
+        model.draft = "回执对不上"
+        await model.send()
+        #expect(model.currentEchoes.first?.line == "还没确认消息送到" && model.retrySendAvailable)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "GET" }.count == 1)
+        await model.retrySend()
+        let writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
+        try #require(writes.count == 2)
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(model.currentEchoes.first?.phase == .sent && !model.retrySendAvailable)
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
     }
     @Test func withoutAConversationSendingOpensOneAndSendsOnceItIsIdle() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
