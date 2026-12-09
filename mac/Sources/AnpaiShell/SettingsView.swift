@@ -10,6 +10,7 @@ public enum SettingsSection: String, Sendable, Equatable, Hashable {
 @MainActor @Observable
 final class SettingsPresentation {
     var section: SettingsSection?
+    private(set) var showsUnsavedCloseAlert = false
 
     func open(_ target: SettingsSection, state: ShellState) {
         section = target
@@ -20,6 +21,33 @@ final class SettingsPresentation {
         state.showsSettings = presented
         if !presented { section = nil }
     }
+
+    func unsavedCloseTitle(_ model: PluginSettingsModel) -> String {
+        if model.hasUnsavedPlanChanges { return "定时计划还没保存" }
+        let ids = model.dirtyPluginIDs
+        if ids.count == 1, let entry = model.entry(ids[0]) {
+            return "\(entry.displayName)的改动还没保存"
+        }
+        return "\(ids.count) 个插件的改动还没保存"
+    }
+
+    func requestClose(state: ShellState, model: PluginSettingsModel) {
+        if model.hasUnsavedChanges {
+            showsUnsavedCloseAlert = true
+        } else {
+            setPresented(false, state: state)
+        }
+    }
+
+    func cancelClose() {
+        showsUnsavedCloseAlert = false
+    }
+
+    func discardAndClose(state: ShellState, model: PluginSettingsModel) {
+        guard model.discardUnsavedChanges() else { return }
+        showsUnsavedCloseAlert = false
+        setPresented(false, state: state)
+    }
 }
 
 public struct SettingsView: View {
@@ -27,6 +55,7 @@ public struct SettingsView: View {
     var chooseFile: () -> URL?
     var pluginSettings: PluginSettingsModel?
     let initialSection: SettingsSection?
+    var onRequestClose: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var imageFailed = false
@@ -39,15 +68,18 @@ public struct SettingsView: View {
         self.chooseFile = chooseFile
         self.pluginSettings = nil
         self.initialSection = initialSection
+        onRequestClose = nil
     }
 
     init(preferences: ShellPreferences, pluginSettings: PluginSettingsModel,
          initialSection: SettingsSection? = nil,
+         onRequestClose: (() -> Void)? = nil,
          chooseFile: @escaping () -> URL? = { SettingsView.chooseWithPanel() }) {
         self.preferences = preferences
         self.chooseFile = chooseFile
         self.pluginSettings = pluginSettings
         self.initialSection = initialSection
+        self.onRequestClose = onRequestClose
         _workspaceSettings = State(initialValue: WorkspaceSettingsModel.local())
         _workspaceWizard = State(initialValue: WorkspaceWizardModel.local())
     }
@@ -58,7 +90,9 @@ public struct SettingsView: View {
             HStack {
                 Text("设置").font(.system(size: 15, weight: .semibold))
                 Spacer()
-                SmallIconButton("xmark", help: "关闭") { dismiss() }
+                SmallIconButton("xmark", help: "关闭") {
+                    if let onRequestClose { onRequestClose() } else { dismiss() }
+                }
             }
 
             if let workspaceSettings, let workspaceWizard {

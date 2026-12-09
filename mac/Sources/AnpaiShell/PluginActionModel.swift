@@ -79,23 +79,23 @@ struct PanelActionResult: Equatable, Sendable {
     var message: String {
         let text: String
         if !isCoherent {
-            text = "服务返回不一致：影子动作报告已执行"
+            text = "本机服务回的内容看不懂"
         } else if status == "denied" || outcome == "deny" {
-            text = "服务拒绝 · \(status)"
+            text = "服务拒绝"
         } else if status == "awaiting_decision" || outcome == "decision" {
-            text = "等待决定 · \(status)"
+            text = "等待决定"
         } else if status == "unknown" {
-            text = "待核对（结果未知） · \(status)"
+            text = "待核对（结果未知）"
         } else if status == "failed" {
-            text = "执行失败 · \(status)"
+            text = "执行失败"
         } else if status == "running" {
-            text = "执行中 · \(status)"
+            text = "执行中"
         } else if status == "succeeded" && executed {
-            text = "已执行 · \(status)"
+            text = "已执行"
         } else if status == "shadowed" && shadow {
-            text = "草稿（未外发） · \(status)"
+            text = "草稿（未外发）"
         } else {
-            text = "未执行 · \(status)"
+            text = "未执行"
         }
         return PanelDisplayText.display(text)
     }
@@ -122,16 +122,8 @@ struct PanelActionFailure: Equatable, Sendable {
             text = "待核对（结果未知）"
         case APIClientError.remote(status: 409, code: "GRAPH_RERUN_NOT_STARTED"):
             text = "未开工，可以重新运行"
-        case APIClientError.remote(let status, let code):
-            text = "服务拒绝 · HTTP \(status) · \(PanelDisplayText.display(code))"
-        case APIClientError.invalidResponse:
-            text = "动作响应无效"
-        case APIClientError.invalidRequest:
-            text = "动作请求无效"
-        case APIClientError.invalidEndpoint, APIClientError.insecureToken:
-            text = "本地服务不可用"
         default:
-            text = "动作请求失败"
+            text = PluginServiceErrorText.action(error)
         }
         message = PanelDisplayText.display(text)
     }
