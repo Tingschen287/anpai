@@ -681,7 +681,7 @@ private enum BackoffIssueScope {
         await transport.pauseInboxResponse()
         let first = Task { await model.resumeInbox() }
         try await transport.waitForInboxResume()
-        #expect(model.inboxFeedback == "正在恢复待送项…" && model.busy)
+        #expect(model.inboxFeedback == "正在继续送…" && model.busy)
         await model.resumeInbox()
         await transport.finishInboxResponse()
         try await BoundedWait.until("inbox recovery to finish") { await first.value }
@@ -689,7 +689,7 @@ private enum BackoffIssueScope {
         #expect(await transport.inboxDeliveries == 1)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/inbox/bot/resume" }.count == 1)
         #expect(await proof.calls == ["resume:s1:lease-1:1", "inbox:bot:recovery-1:generation-1"])
-        #expect(!model.canResumeInbox && model.inboxFeedback == "已恢复，符合条件的待送项将按顺序处理")
+        #expect(!model.canResumeInbox && model.inboxFeedback == "已接着送。能送的消息会按顺序送给主管")
     }
     @Test func inboxRecoveryRetriesAnUnknownResultWithTheOriginalRequest() async throws {
         let (model, transport, proof, token) = try setup("unknown")
@@ -698,7 +698,7 @@ private enum BackoffIssueScope {
         await model.resume()
         await transport.loseInboxResponse()
         await model.resumeInbox()
-        #expect(model.retryInboxResumeAvailable && model.inboxFeedback?.contains("未知") == true)
+        #expect(model.retryInboxResumeAvailable && model.inboxFeedback == "没确认继续送")
         await model.resumeInbox()
         let writes = await transport.requests.filter { $0.url?.path == "/v1/inbox/bot/resume" }
         try #require(writes.count == 2)
@@ -714,7 +714,7 @@ private enum BackoffIssueScope {
         await transport.prepareInboxRecovery()
         await transport.failInboxStatus(true)
         await model.resume()
-        #expect(model.inboxReadFailed && model.inboxFeedback == "待送状态读取失败")
+        #expect(model.inboxReadFailed && model.inboxFeedback == "没读出来有没有消息要送给主管")
         await transport.failInboxStatus(false)
         await model.refreshInboxRecovery()
         #expect(model.canResumeInbox && !model.inboxReadFailed)
@@ -739,7 +739,7 @@ private enum BackoffIssueScope {
         #expect(model.inboxReadFailed && model.retryInboxResumeAvailable)
         await transport.failInboxStatus(false); await model.refreshInboxRecovery()
         #expect(!model.inboxReadFailed && !model.retryInboxResumeAvailable)
-        #expect(model.inboxFeedback == "已恢复，符合条件的待送项将按顺序处理")
+        #expect(model.inboxFeedback == "已接着送。能送的消息会按顺序送给主管")
         #expect(await transport.inboxDeliveries == 1)
     }
     @Test func malformedInboxStatusShowsAnErrorInsteadOfHidingRecovery() async throws {
@@ -747,7 +747,7 @@ private enum BackoffIssueScope {
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareInboxRecovery(); await transport.omitInboxStatus(true)
         await model.resume()
-        #expect(model.inboxReadFailed && model.inboxFeedback == "待送状态读取失败")
+        #expect(model.inboxReadFailed && model.inboxFeedback == "没读出来有没有消息要送给主管")
         await transport.omitInboxStatus(false); await transport.overrideInboxState("invalid")
         await model.refreshInboxRecovery()
         #expect(model.inboxReadFailed && !model.canResumeInbox)
@@ -1455,7 +1455,7 @@ private enum BackoffIssueScope {
         try await BoundedWait.until("the first interrupt retry to finish") { await model.retryInterrupt() }
         #expect(model.currentTurns.first?.state == "cancel_pending")
         #expect(model.retryInterruptAvailable && !model.canSend)
-        #expect(model.message?.contains("未知") == true)
+        #expect(model.message == "还没确认已打断")
         let before = await transport.turnQueryCount()
         try await transport.waitForTurnQuery(after: before)
         let after = await transport.turnQueryCount()
@@ -1478,7 +1478,7 @@ private enum BackoffIssueScope {
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(writes.count == 2)
         #expect(model.currentTurns.first?.state == "cancel_pending")
-        #expect(model.retryInterruptAvailable && model.message?.contains("未知") == true)
+        #expect(model.retryInterruptAvailable && model.message == "还没确认已打断")
     }
     @Test func lateRefusalFromLostAttemptCannotClearAnAmbiguousRetry() async throws {
         let (model, transport, _, token) = try setup()
@@ -1498,7 +1498,7 @@ private enum BackoffIssueScope {
         await transport.releaseInterruptResponse(); await retry.value
         model.apply(try interruptRejectedEvent(2))
         #expect(model.currentTurns.first?.state == "cancel_pending")
-        #expect(model.retryInterruptAvailable && model.message?.contains("未知") == true)
+        #expect(model.retryInterruptAvailable && model.message == "还没确认已打断")
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
     }
     @Test func silentBackgroundRunUsesSignedStopAndRetriesSameRequest() async throws {
@@ -1557,7 +1557,7 @@ private enum BackoffIssueScope {
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(writes.count == 1 && writes.first?.value(forHTTPHeaderField: "X-Anpai-Fence") == "1")
         #expect(model.currentTurns.first?.state == "running")
-        #expect(model.message?.contains("其他窗口") == true && model.isReadOnly)
+        #expect(model.message == "打断没成功：另一个窗口在用这个会话，这里只读" && model.isReadOnly)
     }
     @Test func repeatedHTTPConflictStopsAutomaticRetryAndAllowsAnotherClick() async throws {
         let clock = LeaseClock()
@@ -1568,7 +1568,7 @@ private enum BackoffIssueScope {
         await transport.rejectInterrupts(2)
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
-        #expect(model.currentTurns.first?.state == "running" && model.message?.contains("打断失败") == true)
+        #expect(model.currentTurns.first?.state == "running" && model.message == "打断没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
     }
@@ -1596,7 +1596,7 @@ private enum BackoffIssueScope {
         try await BoundedWait.until("interrupt retries to finish") { await model.waitForInterruptRetries() }
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
         #expect(model.currentTurns.first?.state == "running")
-        #expect(model.message?.contains("打断失败") == true)
+        #expect(model.message == "打断没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
     }
@@ -1711,7 +1711,7 @@ private enum BackoffIssueScope {
         #expect(model.turns.first { $0.sessionID == "s2" }?.state == "cancel_pending" && model.message == nil)
         model.selectSession("s1", load: false)
         #expect(model.turns.first { $0.sessionID == "s1" }?.state == "running")
-        #expect(model.message?.contains("打断失败") == true)
+        #expect(model.message == "打断没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s1/interrupt" }.count == 3)
         #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s2/interrupt" }.count == 1)
@@ -1790,7 +1790,7 @@ private enum BackoffIssueScope {
         model.draft = "第一轮"; await model.send()
         clock.advance(10); await transport.advanceLease(to: clock.date)
         await transport.failRenewal(); await model.maintainLease()
-        #expect(model.leaseStatus?.contains("续期失败") == true)
+        #expect(model.leaseStatus == nil)
         model.turns = []; model.draft = "第二轮"
         await model.send()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/acquire") }.count == 1)
@@ -1814,10 +1814,10 @@ private enum BackoffIssueScope {
         await transport.configureLease(at: clock.date, holder: "window", retainExpired: true)
         clock.advance(31); await transport.advanceLease(to: clock.date)
         await model.checkLease("s1")
-        #expect(model.leaseStatus?.contains("过期") == true && !model.isReadOnly)
+        #expect(model.leaseStatus == nil && !model.isReadOnly)
         model.turns = [.init(id: "t1", sessionID: "s1")]
         await model.interrupt()
-        #expect(model.message?.contains("旧输入通道尚未释放") == true)
+        #expect(model.message == "打断没成功：这个会话暂时发不了消息")
         #expect(await transport.requests.allSatisfy { !$0.url!.path.hasSuffix("/interrupt") && !$0.url!.path.hasSuffix("/release") })
     }
     @Test func resumeTransfersFenceAndRenewsOnlyTheNewSession() async throws {
@@ -1864,7 +1864,7 @@ private enum BackoffIssueScope {
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.configureLease(at: clock.date, holder: "window")
         await model.checkLease("s1")
-        #expect(model.isReadOnly && model.leaseStatus?.contains("其他窗口") == true)
+        #expect(model.isReadOnly && model.leaseStatus == "另一个窗口在用这个会话，这里只读")
         await model.resume()
         #expect(model.selectedSessionID == "s1" && !model.canSend)
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/resume") }.isEmpty)

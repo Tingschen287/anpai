@@ -259,6 +259,9 @@ final class ConversationModel {
     var retryInboxResumeAvailable: Bool {
         selectedBotID.map { pendingInboxResumes[$0] != nil } ?? false
     }
+    private func inboxDisplayName(_ bot: String) -> String {
+        bots.first(where: { $0.id == bot }).map { DisplayText.clean($0.name) } ?? "主管"
+    }
     private func setInboxFeedback(_ text: String?, category: InboxFeedbackCategory? = nil) {
         inboxFeedback = text; inboxFeedbackCategory = text == nil ? nil : category
     }
@@ -1349,7 +1352,7 @@ final class ConversationModel {
             if let pending = pendingInboxResumes[bot], let record = page.recovery {
                 if record.id == pending.recoveryID && record.state == "confirmed" {
                     pendingInboxResumes.removeValue(forKey: bot)
-                    setInboxFeedback("已恢复，符合条件的待送项将按顺序处理", category: .recovered)
+                    setInboxFeedback("已接着送。能送的消息会按顺序送给\(inboxDisplayName(bot))", category: .recovered)
                 } else if record.id != pending.recoveryID {
                     pendingInboxResumes.removeValue(forKey: bot)
                 }
@@ -1357,13 +1360,13 @@ final class ConversationModel {
             inboxRecovery = page.recovery?.state == "pending" ? page.recovery : nil
         } catch {
             guard generation == inboxGeneration, selectedBotID == bot else { return }
-            inboxRecovery = nil; inboxReadFailed = true; setInboxFeedback("待送状态读取失败", category: .readFailed)
+            inboxRecovery = nil; inboxReadFailed = true; setInboxFeedback("没读出来有没有消息要送给\(inboxDisplayName(bot))", category: .readFailed)
         }
     }
     func resumeInbox() async {
         guard !busy, canResumeInbox, let bot = selectedBotID else { return }
         inboxInFlight.insert(bot); inboxGeneration += 1; inboxChecking = false
-        inboxReadFailed = false; setInboxFeedback("正在恢复待送项…", category: .checking)
+        inboxReadFailed = false; setInboxFeedback("正在继续送…", category: .checking)
         defer { inboxInFlight.remove(bot) }
         if pendingInboxResumes[bot] == nil {
             guard let record = inboxRecovery, record.recipient_bot_id == bot, record.state == "pending" else { return }
@@ -1386,7 +1389,7 @@ final class ConversationModel {
             }
             pendingInboxResumes.removeValue(forKey: bot)
             if selectedBotID == bot {
-                inboxRecovery = nil; setInboxFeedback("已恢复，符合条件的待送项将按顺序处理", category: .recovered)
+                inboxRecovery = nil; setInboxFeedback("已接着送。能送的消息会按顺序送给\(inboxDisplayName(bot))", category: .recovered)
             }
         } catch let error as APIClientError where rejected(error) {
             pendingInboxResumes.removeValue(forKey: bot)
