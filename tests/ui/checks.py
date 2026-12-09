@@ -1159,14 +1159,32 @@ class M2StaffTests(unittest.TestCase):
         self.assertIsNone(milestones.created_bot(self._form('起个名字', 'bot-brief'), '名字'))
         self.assertIsNone(milestones.created_bot(self._form('写几句这位员工负责什么', 'bot-name'), '名字'))
 
-    def test_chosen_effort_is_read_from_the_rows_read_only_group(self):
+    def test_effort_is_read_from_the_rows_read_only_group(self):
+        labels = tuple(milestones.EFFORT_LABELS.values())
         def ui(rows):
-            return Mock(nodes=lambda labels: [{**row, 'matches': [label == row.get('shown') for label in labels]} for row in rows])
+            ax = Mock()
+            ax.call.side_effect = lambda command, **kw: {'ok': True, 'nodes': [
+                {**row, 'matches': [label == row.get('shown') for label in kw['labels']]} for row in rows]}
+            return runtime.UI(ax, Mock(), Mock())
         rows = [{'id': 'bot-executor-0-effort', 'shown': '更高'}, {'id': 'bot-executor-1-effort', 'shown': '低'}]
-        self.assertEqual(milestones.chosen_effort(ui(rows), 0), '更高')
-        self.assertEqual(milestones.chosen_effort(ui(rows), 1), '低')
-        self.assertIsNone(milestones.chosen_effort(ui(rows), 2))
-        self.assertIsNone(milestones.chosen_effort(ui([{'id': 'bot-executor-0-effort', 'shown': 'low'}]), 0))
+        self.assertTrue(ui(rows).shows_only('bot-executor-0-effort', '更高', labels))
+        self.assertTrue(ui(rows).shows_only('bot-executor-1-effort', '低', labels))
+        self.assertFalse(ui(rows).shows_only('bot-executor-1-effort', '更高', labels))
+        self.assertFalse(ui(rows).shows_only('bot-executor-2-effort', '低', labels))
+        self.assertFalse(ui([{'id': 'bot-executor-0-effort', 'shown': 'low'}]).shows_only('bot-executor-0-effort', '低', labels))
+
+    def test_row_hint_must_sit_under_a_row_that_has_that_box(self):
+        def form(boxes, hint):
+            rows = [{'role': 'AXApplication', 'parent': None}, {'role': 'AXWindow', 'parent': 0}, {'role': 'AXSheet', 'parent': 1},
+                    *({'id': box, 'role': 'AXTextField', 'parent': 2} for box in boxes),
+                    {'role': 'AXStaticText', 'parent': 2}, {'id': 'bot-save', 'role': 'AXButton', 'parent': 2}]
+            return self._created_bot_with_rows(rows, hint)
+        own = ['bot-name', 'bot-executor-0-cli', 'bot-executor-0-model']
+        with self.assertRaisesRegex(runtime.CheckFailed, '表单校验拒绝保存'):
+            milestones.created_bot(form(own, '填一个模型'), '名字')
+        # Row 1 has no model box; row 0's box must not vouch for it.
+        self.assertIsNone(milestones.created_bot(form(own + ['bot-executor-1-cli'], '填一个模型'), '名字'))
+        self.assertIsNone(milestones.created_bot(form(['bot-name', 'bot-brief'], '填一个模型'), '名字'))
 
     def test_m2_staff_reads_back_supervisor_type_before_and_after_restart(self):
         executor = {'cli': 'fake', 'model': 'fixture', 'effort': 'low'}
@@ -1189,10 +1207,6 @@ class M2StaffTests(unittest.TestCase):
         responses = {'/v1/bots': {'items': [supervisor, worker, reviewer, edited]},
                      '/v1/bots/supervisor': supervisor, '/v1/bots/worker': edited, '/v1/bots/reviewer': reviewer}
         ui.service.get.side_effect = responses.__getitem__
-        # The restarted form shows each row's chosen step (中, 低) on its read-only group.
-        ui.nodes.side_effect = lambda labels: [
-            {'id': f'bot-executor-{i}-effort', 'role': 'AXGroup', 'matches': [label == shown for label in labels]}
-            for i, shown in enumerate(('中', '低'))]
 
         milestones.m2_staff(ui)
 

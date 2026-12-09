@@ -63,18 +63,10 @@ def hint_belongs(label, row, fields):
         return True
     if label in FIELD_HINTS:
         return bool(fields) and fields[-1] == (FIELD_HINTS[label], row.get('parent'))
-    kind = ROW_HINTS[label]
-    return any(re.fullmatch(rf'bot-executor-\d+-{kind}', identifier) for identifier, _ in fields)
-
-
-def chosen_effort(ui, index):
-    """Chinese name of the step the row shows as chosen, read from the row's read-only group."""
-    labels = tuple(EFFORT_LABELS.values())
-    for row in ui.nodes(labels):
-        if row.get('id') == f'bot-executor-{index}-effort':
-            names = [label for label, hit in zip(labels, row.get('matches') or ()) if hit]
-            return names[0] if len(names) == 1 else None
-    return None
+    # A row hint is written after its row's boxes: the last box before it names the row, and that
+    # same row must have the box the hint is about.
+    last = re.fullmatch(r'bot-executor-(\d+)-(?:cli|model|effort)', fields[-1][0]) if fields else None
+    return bool(last) and any(identifier == f'bot-executor-{last.group(1)}-{ROW_HINTS[label]}' for identifier, _ in fields)
 
 
 def m2_staff(ui):
@@ -169,7 +161,8 @@ def m2_staff(ui):
     for index, executor in enumerate(edited['executors']):
         for field in EDITABLE_EXECUTOR_FIELDS:
             if field == 'effort':
-                require(chosen_effort(ui, index) == EFFORT_LABELS.get(executor[field]), '重启后执行者思考程度档位一致')
+                require(ui.shows_only(f'bot-executor-{index}-effort', EFFORT_LABELS.get(executor[field]), tuple(EFFORT_LABELS.values())),
+                        '重启后执行者思考程度档位一致')
             else:
                 require(ui.value_is(f'bot-executor-{index}-{field}', executor[field]), '重启后执行者各字段及顺序一致')
 
