@@ -308,7 +308,13 @@ final class ConversationModel {
         return pendingInboxResumes[bot] != nil ||
             (inboxRecovery?.recipient_bot_id == bot && inboxRecovery?.state == "pending")
     }
-    var retryStartAvailable: Bool { selectedDraftKey.flatMap { pendingStarts[$0] } != nil }
+    /// The start this view continues: its own, or the one sent before the bot had a conversation,
+    /// which every conversation of the bot shows until the service says where it went.
+    private var selectedPendingStart: PendingStart? {
+        guard let key = selectedDraftKey else { return nil }
+        return pendingStarts[key] ?? pendingStarts[DraftKey(botID: key.botID, sessionID: nil)]
+    }
+    var retryStartAvailable: Bool { selectedPendingStart != nil }
     var retryInterruptAvailable: Bool {
         guard let turn = activeTurn else { return false }
         return pendingInterrupts[.init(sessionID: turn.sessionID, turnID: turn.id)] != nil
@@ -332,10 +338,13 @@ final class ConversationModel {
         connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil
             && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
     }
-    /// Echoes of the selected conversation that its history does not carry yet.
+    /// Echoes of the selected conversation that its history does not carry yet. One sent before the
+    /// bot had a conversation has no other place to be seen, so it shows in whichever one is open.
     var currentEchoes: [Echo] {
         let read = Set(history.map(\.id))
-        return echoes.filter { $0.botID == selectedBotID && $0.sessionID == selectedSessionID && !read.contains($0.id) }
+        return echoes.filter {
+            $0.botID == selectedBotID && ($0.sessionID == selectedSessionID || $0.sessionID == nil) && !read.contains($0.id)
+        }
     }
     private var openingInFlight: Bool { currentEchoes.contains { $0.phase == .opening || $0.phase == .startUnconfirmed } }
     /// With no conversation, or after one ended, Send opens a new conversation and then sends.
@@ -343,7 +352,8 @@ final class ConversationModel {
         connection == .connected && selectedBot != nil && !busy && !isReadOnly && !openingInFlight && !retryStartAvailable
             && (selectedSession == nil || selectedSession?.state == "ended")
     }
-    var canSubmit: Bool { canSend || opensConversationOnSend }
+    /// A message still opening its conversation goes first.
+    var canSubmit: Bool { (canSend || opensConversationOnSend) && !openingInFlight }
     /// Typing needs a conversation to receive the text and the right to write into it.
     var canType: Bool { selectedBot != nil && !isReadOnly }
     private var answering: Bool { activeTurn != nil || selectedSession?.state == "busy" }
@@ -760,6 +770,8 @@ final class ConversationModel {
     }
     func selectSession(_ id: String?, load: Bool = true) {
         guard selectedSessionID != id else { return }
+        // Once the bot has a conversation to show, its box without one is out of reach: the text follows.
+        if let id, let bot = selectedBotID { carryDraft(from: DraftKey(botID: bot, sessionID: nil), to: DraftKey(botID: bot, sessionID: id)) }
         historyGeneration += 1
         selectedSessionID = id; history = []; unreadableMessages = 0; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
         if let id, load { Task { await loadHistory(id); await checkLease(id); await refreshInboxRecovery() } }
@@ -774,7 +786,7 @@ final class ConversationModel {
     func startSession() async {
         guard !busy else { return }
         let pending: PendingStart
-        if let key = selectedDraftKey, let existing = pendingStarts[key] {
+        if let existing = selectedPendingStart {
             pending = existing
         } else {
             guard canStartNewSession, let bot = selectedBot, let key = selectedDraftKey else { return }
@@ -808,13 +820,32 @@ final class ConversationModel {
             return
         }
         pendingStarts.removeValue(forKey: pending.conversationKey)
+        // A same-key retry replays the first receipt, which can be older than what the stream or a
+        // snapshot already said about this conversation: a known row stays as it is.
+        let known = sessions.first(where: { $0.id == session.id })?.state
+        if known == nil { sessions.append(session) }
         if let mid = pending.openingMID, let i = echoes.firstIndex(where: { $0.id == mid }) {
             echoes[i].sessionID = session.id
-            openingWatches.track { await self.watchOpening(mid) }
+            switch known {
+            case "idle": openingWatches.track { await self.deliverOpening(mid) }
+            case "ended", "unknown": failEcho(mid)
+            default: openingWatches.track { await self.watchOpening(mid) }
+            }
         }
-        upsert(session)
-        if selectedBotID == session.bot_id && selectedSessionID == pending.originSessionID { selectSession(session.id) }
+        if selectedBotID == session.bot_id && (selectedSessionID == pending.originSessionID || pending.originSessionID == nil) {
+            carryDraft(from: pending.conversationKey, to: DraftKey(botID: session.bot_id, sessionID: session.id))
+            selectSession(session.id)
+        }
         setNotice(nil, category: .start, for: pending.conversationKey)
+    }
+    /// What was written while a conversation opened goes on after the new conversation's own draft.
+    private func carryDraft(from origin: DraftKey, to target: DraftKey) {
+        guard origin != target, let moved = drafts[origin], !moved.text.isEmpty else { return }
+        var current = drafts[target] ?? DraftState()
+        current.text = current.text.isEmpty ? moved.text : current.text + "\n" + moved.text
+        current.version += 1
+        drafts[target] = current
+        drafts[origin] = DraftState(text: "", version: moved.version + 1)
     }
     private func reconcileUnknownStart(_ pending: PendingStart) async {
         _ = try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self)
@@ -822,15 +853,13 @@ final class ConversationModel {
         if let mid = pending.openingMID { setEchoPhase(mid, .startUnconfirmed) }
     }
     /// Waits a bounded time for the opened conversation to become idle; the stream usually says so
-    /// first, the service's session list covers a quiet stream.
+    /// first, the service's session list covers a quiet stream. The receipt's state is never used:
+    /// a replayed one can be older than the conversation.
     private func watchOpening(_ mid: String) async {
         for _ in 0..<30 {
             guard let echo = echoes.first(where: { $0.id == mid }), echo.phase == .opening, let id = echo.sessionID else { return }
-            var state = sessions.first(where: { $0.id == id })?.state
-            if state == "starting" {
-                state = (try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self))?.first { $0.id == id }?.state
-                guard echoes.first(where: { $0.id == mid })?.phase == .opening else { return }
-            }
+            let state = (try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self))?.first { $0.id == id }?.state
+            guard echoes.first(where: { $0.id == mid })?.phase == .opening else { return }
             if state == "idle" { await deliverOpening(mid); return }
             if state == "ended" || state == "unknown" { failEcho(mid); return }
             try? await Task.sleep(for: .seconds(1))
@@ -1055,7 +1084,7 @@ final class ConversationModel {
         guard let echo = currentEchoes.first(where: { $0.id == mid }), echo.phase == .failed,
               let bot = selectedBot, let key = selectedDraftKey, canSubmit else { return }
         echoes.removeAll { $0.id == mid }
-        setNotice(nil, category: .send, for: key)
+        setNotice(nil, category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
         await submitNew(echo.text, bot: bot, key: key)
     }
     private func submitNew(_ text: String, bot: AnpaiAPI.Bot, key: DraftKey) async {
@@ -1112,7 +1141,9 @@ final class ConversationModel {
         }
         do {
             let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: pending.input, key: pending.key, lease: handle, as: AnpaiAPI.SessionSendReceipt.self)
-            return completeSend(pending, message: receipt.message, turn: receipt.turn) ? receipt.turn.id : nil
+            if completeSend(pending, message: receipt.message, turn: receipt.turn) { return receipt.turn.id }
+            // A receipt for another message confirms nothing: check once, the same request stays.
+            return pendingSends[pending.sessionID]?.key == pending.key ? await reconcileUnknownSend(pending) : nil
         } catch let error as APIClientError {
             if rejected(error) {
                 pendingSends.removeValue(forKey: pending.sessionID)
