@@ -89,6 +89,9 @@ class WorkspaceHealthTests(unittest.TestCase):
         decision, = self.decisions()
         self.assertEqual((decision['id'], decision['state']), (failed['decision_id'], 'open'))
         self.assertIn(failed['id'], decision['context'])
+        self.assertEqual(decision['context'].splitlines(), [
+            '工作空间检查发现 1 个问题',
+            f'根目录多了「extra.tmp」（检查 {failed["id"]}）'])
         stream = self.store.stream_events(limit=100)['items']
         self.assertEqual([e['data']['id'] for e in stream if e['type'] == 'check.failed'], [failed['id']])
         self.assertEqual([e['data']['id'] for e in stream if e['type'] == 'decision.created'], [decision['id']])
@@ -102,6 +105,26 @@ class WorkspaceHealthTests(unittest.TestCase):
         self.assertEqual(self.runtime.plans.get(PLAN['id'])['last_confirmed_nominal_utc'], utc_stamp(due))
         self.assertEqual(self.decisions(), [decision])
         self.assertEqual(self.store.m5.list_workspace_checks(path=str(self.workspace)), [healthy, failed])
+
+    def test_check_decisions_name_the_real_problem_and_the_project(self):
+        """评审：整个目录查不了时不能写「没认出来」；账本对不上要写项目名。"""
+        from core.backend.workspace_health import _check_context, _issue_text
+        self.assertEqual(_check_context([{'code': 'path_not_found', 'path': '.'}], 'check-1').splitlines(),
+                         ['工作空间检查没做成',
+                          '工作空间的目录找不到了，可能被挪走或删掉了（检查 check-1）'])
+        self.assertEqual(_check_context([{'code': 'permission_denied', 'path': '.'}], 'check-2').splitlines(),
+                         ['工作空间检查没做成', '工作空间的目录读不了（检查 check-2）'])
+        self.assertEqual(_check_context([{'code': 'path_conflict', 'path': '.'}], 'check-3').splitlines(),
+                         ['工作空间检查没做成', '工作空间的目录不能用了，可能被换成了文件或链接（检查 check-3）'])
+        self.assertEqual(_issue_text({'code': 'chain_hash',
+                                      'path': '00.projects/my-project/4.eval/control/events.jsonl'}),
+                         '「my-project」的账本对不上')
+        self.assertEqual(_issue_text({'code': 'chain_hash', 'path': 'other/ledger.jsonl'}),
+                         '「other/ledger.jsonl」的账本对不上')
+        self.assertEqual(_issue_text({'code': 'frontmatter_invalid', 'path': '00.projects/p/work-graph.yaml'}),
+                         '「00.projects/p/work-graph.yaml」的内容看不懂')
+        self.assertEqual(_issue_text({'code': 'frontmatter_invalid', 'path': '00.projects/p/README.md'}),
+                         '「00.projects/p/README.md」开头的信息格式不对')
 
     def test_settings_reports_current_issues_without_creating_decisions(self):
         (self.workspace / 'extra.tmp').touch()

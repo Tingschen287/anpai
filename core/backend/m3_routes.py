@@ -309,6 +309,69 @@ def _action_view(backend, value):
     return result
 
 
+def _raw(text):
+    """规则 B2、B3：原文照原样；超过 2000 个字留头尾各 1000 个字，中间单独一行。"""
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + f'\n…中间省略 {len(text) - 2000} 个字…\n' + text[-1000:]
+
+
+def _action_title(backend, request):
+    """The plugin action's manifest title; None when the target is not a plugin action."""
+    target = request['target']
+    if target.get('kind') != 'plugin':
+        return None
+    info = _plugin(backend, target['plugin_id'])
+    return next((item.get('title') for item in info['actions'] if item['id'] == request['action']), None)
+
+
+def _declared(backend, request):
+    """The action descriptor's parameter declarations, in declaration order."""
+    target = request['target']
+    if target.get('kind') != 'plugin':
+        return {}
+    info = _plugin(backend, target['plugin_id'])
+    item = next((entry for entry in info['actions'] if entry['id'] == request['action']), {})
+    return (item.get('parameters') or {}).get('properties') or {}
+
+
+def _param_name(gate, key, declared):
+    """参数名：优先用插件写的 description 的第一行，没有就照写参数原名。"""
+    description = declared.get('description') if isinstance(declared, dict) else None
+    if isinstance(description, str) and description.strip():
+        first = (gate._filter(description).splitlines() or [''])[0]
+        return first if len(first) <= 20 else first[:19] + '…'
+    return gate._filter(key)
+
+
+def _param_value(value):
+    """参数值：文字照原样，空文字写「（空）」，开关写「是」「否」，数字照写。"""
+    if isinstance(value, str):
+        return _raw(value) if value else '（空）'
+    if isinstance(value, bool):
+        return '是' if value else '否'
+    return str(value)
+
+
+def _plugin_context(backend, gate, request):
+    """决定正文：插件动作第一行说要用哪个插件做什么，之后每个参数一行（顾问 §21.1）。
+
+    发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
+    核心动作没有插件名和动作标题，不写第一行，只列参数。
+    """
+    target = request['target']
+    lines = []
+    if target.get('kind') == 'plugin':
+        name, title = _plugin(backend, target['plugin_id']).get('name'), _action_title(backend, request)
+        if name and title:
+            lines.append(f'要用{name}{title}')
+    declared = _declared(backend, request)
+    arguments = request['arguments']
+    order = [key for key in declared if key in arguments] + sorted(set(arguments) - set(declared))
+    lines += [f'{_param_name(gate, key, declared.get(key))}：{_param_value(arguments[key])}' for key in order]
+    return '\n'.join(lines)
+
+
 def _descriptor(backend, request, path):
     target = request['target']
     if path is not None and (target != {'kind': 'plugin', 'plugin_id': path[0]}
@@ -356,7 +419,7 @@ def action(backend, params, query, body, headers):
                 verdict = gate.evaluate(request, path=path, declared_effect=effect)
                 decision_id = None
                 if verdict['outcome'] == 'decision':
-                    decision = create_decision(backend, '确认动作 ' + request['action'],
+                    decision = create_decision(backend, _plugin_context(backend, gate, request),
                         ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准',
                         caller={'principal': principal})
                     decision_id = decision['id']

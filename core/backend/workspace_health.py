@@ -13,6 +13,12 @@ from .workspace_project import ensure
 
 _PLUGIN = 'workspace'
 _ACTION = ('workspace', 'check')
+# 顾问 §21.1：整个目录查不了时，卡上没有「这里」指的那个目录，所以不照搬第 20.6 节的原句。
+_FAILED = {
+    'path_not_found': '工作空间的目录找不到了，可能被挪走或删掉了',
+    'permission_denied': '工作空间的目录读不了',
+    'path_conflict': '工作空间的目录不能用了，可能被换成了文件或链接',
+}
 
 
 def _available(runtime):
@@ -49,6 +55,57 @@ def _inspect(runtime, path):
     return gate._filter(result)
 
 
+def _raw(text):
+    """规则 B2、B3：原文照原样；超过 2000 个字留头尾各 1000 个字，中间单独一行。"""
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + f'\n…中间省略 {len(text) - 2000} 个字…\n' + text[-1000:]
+
+
+def _project(path):
+    """chain_hash 的项目名：路径第一段是 00.projects 时取第二段，否则没有项目名。"""
+    parts = path.split('/')
+    return parts[1] if len(parts) > 1 and parts[0] == '00.projects' else None
+
+
+def _issue_text(issue):
+    """一条问题一句话：六种已知的码照 §5.5 和第 20.4 节，没见过的走兜底。"""
+    code, path = issue.get('code'), _raw(issue.get('path') or '')
+    if code == 'root_extra':
+        return f'根目录多了「{path}」'
+    if code == 'frontmatter_invalid':
+        return f'「{path}」的内容看不懂' if path.endswith('work-graph.yaml') else f'「{path}」开头的信息格式不对'
+    if code == 'number_conflict':
+        return f'「{path}」的编号和别的重复了'
+    if code == 'chain_hash':
+        project = _project(path)
+        return f'「{project}」的账本对不上' if project else f'「{path}」的账本对不上'
+    if code == 'symlink_broken':
+        return f'「{path}」这个链接指向的东西不在了'
+    if code == 'symlink_escape':
+        return f'「{path}」这个链接指到了工作空间外面'
+    if path in ('', '.'):
+        return '工作空间有个问题，没认出来是哪一种'
+    return f'「{path}」有个问题，没认出来是哪一种'
+
+
+def _check_context(issues, check_id):
+    """决定正文两行（顾问 §21.1）：整个目录查不了和正常查出问题分开写。
+
+    检查编号留在句尾：设置页要凭它把这条决定和这次检查对上。
+    """
+    if len(issues) == 1 and (issues[0].get('path') or '') in ('', '.'):
+        first = '工作空间检查没做成'
+        second = _FAILED.get(issues[0].get('code'), '工作空间有个问题，没认出来是哪一种')
+    else:
+        first = f'工作空间检查发现 {len(issues)} 个问题'
+        items = [_issue_text(issue) for issue in issues[:3]]
+        if len(issues) > 3:
+            items.append('等')
+        second = '、'.join(items)
+    return f'{first}\n{second}（检查 {check_id}）'
+
+
 def consume_schedule(runtime, event, payload):
     """Only called from the built-in schedule's verified delivery receipt."""
     if payload['kind'] != 'health' or not _available(runtime):
@@ -76,9 +133,8 @@ def consume_schedule(runtime, event, payload):
                 'issues': [f"{issue['code']}:{issue['path']}" for issue in report['issues']],
             })
             options = ['已处理', '稍后处理']
-            decision = create_decision(backend,
-                f"工作空间日检发现 {len(report['issues'])} 项问题（检查 {check_id}）。",
-                options, options[1], project=project)
+            decision = create_decision(backend, _check_context(report['issues'], check_id),
+                                       options, options[1], project=project)
             decision_id = decision['id']
         store.m5.record_workspace_check(check_id, path, report['passed'], report['issues'],
                                         event_key=key, decision_id=decision_id)

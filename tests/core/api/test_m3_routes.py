@@ -29,6 +29,25 @@ class Host:
         return {'state': 'stopped', 'reason': None}
 
 
+class DecisionBodyTests(unittest.TestCase):
+    """评审：参数名用插件写的说明，值按类型写成人话，一个都不漏。"""
+
+    def test_parameter_names_and_values_read_as_people_read_them(self):
+        from core.backend.m3_routes import _param_name, _param_value
+        gate = SimpleNamespace(_filter=lambda value: value)
+        self.assertEqual(_param_name(gate, 'count', {'type': 'integer'}), 'count')
+        self.assertEqual(_param_name(gate, 'count', {'type': 'integer', 'description': '要写几条\n第二行'}),
+                         '要写几条')
+        self.assertEqual(_param_name(gate, 'count', {'type': 'integer', 'description': '一' * 21}),
+                         '一' * 19 + '…')
+        self.assertEqual(_param_value('原文\n第二行'), '原文\n第二行')
+        self.assertEqual(_param_value(''), '（空）')
+        self.assertEqual(_param_value(True), '是')
+        self.assertEqual(_param_value(False), '否')
+        self.assertEqual(_param_value(2), '2')
+        self.assertEqual(_param_value(0.5), '0.5')
+
+
 class ServiceM3(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
