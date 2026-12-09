@@ -164,24 +164,28 @@ struct ConversationView: View {
     @Environment(\.colorScheme) private var scheme
     private func status(_ state: String) -> String {
         switch state {
-        case "starting": "启动中"
+        case "starting": "正在开"
         case "idle": "空闲"
-        case "busy", "running": "进行中"
+        case "busy", "running": "在回答"
         case "cancel_pending": "正在打断"
         case "interrupted": "已打断"
-        case "failed": "失败"
-        case "succeeded": "已完成"
-        case "unknown": "状态未知"
+        case "failed": "出错了"
+        case "succeeded": "答完了"
+        case "unknown": "状态不明"
         case "ended": "已结束"
-        default: "状态未知"
+        default: "状态不明"
         }
     }
     var body: some View {
         @Bindable var model = model
         VStack(spacing: 0) {
             HStack {
-                Text(model.connection).foregroundStyle(model.connection == "已连接" ? ShellPalette.soft(scheme == .dark) : ShellPalette.blockedText(scheme == .dark))
-                if let session = model.selectedSession { Text("· \(status(session.state))") }
+                if let connection = model.connection.displayText {
+                    Text(connection).foregroundStyle(model.connection == .connected ? ShellPalette.soft(scheme == .dark) : ShellPalette.blockedText(scheme == .dark))
+                }
+                if let session = model.selectedSession {
+                    Text(model.connection.displayText == nil ? status(session.state) : "· \(status(session.state))")
+                }
                 Spacer()
                 if model.selectedBot != nil {
                     SmallIconButton("slider.horizontal.3", help: "修改 bot") { editing = true }
@@ -196,12 +200,12 @@ struct ConversationView: View {
                     }.labelsHidden().frame(maxWidth: 210)
                 }
                 if model.selectedSession?.state == "unknown" {
-                    Button("续接") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
+                    Button("接着聊") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
                         .accessibilityIdentifier("conversation-resume")
                 }
                 if model.canStartNewSession && !model.retryStartAvailable {
                     Button(model.selectedSession == nil ? "启动会话" : "新建会话") { Task { await model.startSession() } }
-                        .disabled(model.busy || model.connection != "已连接")
+                        .disabled(model.busy || model.connection != .connected)
                         .accessibilityIdentifier("conversation-start")
                 }
             }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
@@ -213,9 +217,9 @@ struct ConversationView: View {
                 VStack(alignment: .leading, spacing: Space.xs) {
                     if model.canResumeInbox {
                         HStack {
-                            Text("恢复此主管所有对话中待确认的待送项")
+                            Text("服务重启前，有消息还没送给\(DisplayText.clean(model.selectedBot?.name ?? "主管"))")
                             Spacer()
-                            Button(model.retryInboxResumeAvailable ? "重试恢复" : "确认恢复") {
+                            Button(model.retryInboxResumeAvailable ? "再试一次" : "继续送") {
                                 Task { await model.resumeInbox() }
                             }.disabled(model.busy || model.inboxChecking)
                                 .accessibilityIdentifier("conversation-resume-inbox")
@@ -231,7 +235,7 @@ struct ConversationView: View {
                                     .accessibilityIdentifier("conversation-retry-inbox-status")
                             }
                         }
-                    } else if model.inboxChecking { Text("正在检查待送状态…") }
+                    } else if model.inboxChecking { Text("正在检查…") }
                 }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
                     .accessibilityIdentifier("conversation-inbox-recovery")
             }
@@ -271,8 +275,11 @@ struct ConversationView: View {
                             } label: {
                                 HStack {
                                     Text(DisplayText.clean(tool.title)).lineLimit(1)
-                                    if tool.outcome == "完成" { Image(systemName: "checkmark") }
-                                    else if tool.outcome == "失败" { Image(systemName: "xmark") }
+                                    switch tool.outcomeKind {
+                                    case .completed: Image(systemName: "checkmark")
+                                    case .failed: Image(systemName: "xmark")
+                                    case nil: EmptyView()
+                                    }
                                 }
                             }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                         }
@@ -298,14 +305,14 @@ struct ConversationView: View {
                 Text("消息读取失败：\(model.unreadableMessages)").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     .accessibilityIdentifier("conversation-history-failures")
             }
-            if let message = model.message {
+            if let message = model.conversationMessage {
                 HStack {
                     Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     Spacer()
-                    if model.retrySendAvailable { Button("重试原请求") { Task { await model.retrySend() } } }
-                    if model.retryResumeAvailable { Button("重试续接") { Task { await model.retryResume() } } }
-                    if model.retryStartAvailable { Button("重试启动") { Task { await model.startSession() } } }
-                    if model.retryInterruptAvailable { Button("重试打断") { Task { await model.retryInterrupt() } } }
+                    if model.retrySendAvailable { Button("再试一次") { Task { await model.retrySend() } } }
+                    if model.retryResumeAvailable { Button("再试一次") { Task { await model.retryResume() } } }
+                    if model.retryStartAvailable { Button("再试一次") { Task { await model.startSession() } } }
+                    if model.retryInterruptAvailable { Button("再试一次") { Task { await model.retryInterrupt() } } }
                 }.font(.system(size: 12)).padding(.horizontal, Space.m)
             }
             HStack(alignment: .bottom, spacing: Space.xs) {
@@ -324,9 +331,12 @@ struct ConversationView: View {
                 }
             }.padding(Space.m)
         }
-        .confirmationDialog("确认续接这个会话？", isPresented: $confirmResume) {
-            Button("确认续接") { Task { await model.resume() } }
+        .confirmationDialog("接着上次的对话聊？", isPresented: $confirmResume) {
+            Button("接着聊") { Task { await model.resume() } }
                 .accessibilityIdentifier("conversation-confirm-resume")
+            Button("取消", role: .cancel) { }
+        } message: {
+            Text("终端里也开着它的话，先关掉。")
         }
         .sheet(isPresented: $editing) {
             if let bot = model.selectedBot { BotEditor(client: model.client, bot: bot) { model.savedBot($0) } }
@@ -343,13 +353,7 @@ struct DecisionsView: View {
         ScrollViewReader { proxy in
         ScrollView {
             LazyVStack(alignment: .leading, spacing: Space.m) {
-                if model.connection != "已连接" { Text(model.connection).foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
-                if let message = model.message {
-                    HStack {
-                        Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                        if model.retryAnswerAvailable { Button("重试原请求") { Task { await model.retryAnswer() } } }
-                    }
-                }
+                if let connection = model.connection.displayText { Text(connection).foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
                 if model.decisions.isEmpty { Text("暂无决定").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
                 ForEach(model.decisions, id: \.id) { decision in
                     VStack(alignment: .leading, spacing: Space.s) {
@@ -368,7 +372,7 @@ struct DecisionsView: View {
                                 }.buttonStyle(.plain).accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
                             }
                             Button("按这个办") { confirmation = decision }
-                                .disabled(chosen[decision.id] == nil || model.busy || model.retryAnswerAvailable)
+                                .disabled(chosen[decision.id] == nil || model.answerIsBusy(decision.id) || model.retryAnswerAvailable(for: decision.id))
                                 .accessibilityIdentifier("decision-\(decision.id)-submit")
                         } else {
                             if let answer = decision.answer { HStack { Text("你答："); PlainExternalText(value: answer) } }
@@ -379,6 +383,14 @@ struct DecisionsView: View {
                             if let status = DecisionRow.status(decision) {
                                 PlainExternalText(value: status).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                             }
+                        }
+                        if let message = model.answerMessage(decision.id) {
+                            HStack {
+                                Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                                if model.retryAnswerAvailable(for: decision.id) {
+                                    Button("再试一次") { Task { await model.retryAnswer(decision.id) } }
+                                }
+                            }.font(.system(size: 12))
                         }
                     }.padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
                         .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))

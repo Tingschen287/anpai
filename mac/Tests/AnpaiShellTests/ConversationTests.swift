@@ -123,6 +123,7 @@ private final class InboxProofSocket: @unchecked Sendable {
 private actor ConversationTransport: APITransport {
     var requests: [URLRequest] = []
     var dropAnswer = false
+    var answerPersisted = false
     var answerRefusal: (status: Int, code: String, message: String?)?
     var holdAnswerResponse = false
     var answerResponse: CheckedContinuation<Void, Never>?
@@ -140,6 +141,10 @@ private actor ConversationTransport: APITransport {
     var inboxResponse: CheckedContinuation<Void, Never>?
     var rejectResume = false
     var dropStart = false
+    var dropMessageResponse = false
+    var holdMessageResponse = false
+    var messageResponse: CheckedContinuation<Void, Never>?
+    private let messageParked = TestLatch()
     var dropInterrupt = false
     var failInterruptChecks = false
     private enum Arrival: Hashable { case turnQuery, snapshot, heldCalibration, heldHistory, backoff, inboxResume, answer, streamEvents }
@@ -346,6 +351,7 @@ private actor ConversationTransport: APITransport {
         return (try JSONSerialization.data(withJSONObject: object), HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!)
     }
     func loseAnswer() { dropAnswer = true }
+    func loseAppliedAnswer() { dropAnswer = true; answerPersisted = true }
     func refuseAnswer(status: Int, code: String, message: String? = nil) { answerRefusal = (status, code, message) }
     func pauseAnswerResponse() { holdAnswerResponse = true }
     func finishAnswerResponse() { answerResponse?.resume(); answerResponse = nil }
@@ -360,6 +366,10 @@ private actor ConversationTransport: APITransport {
     func finishInboxResponse() { inboxResponse?.resume(); inboxResponse = nil }
     func denyResume() { rejectResume = true }
     func loseStart() { dropStart = true }
+    func loseMessageResponse() { dropMessageResponse = true }
+    func pauseMessageResponse() { holdMessageResponse = true }
+    func finishMessageResponse() { messageResponse?.resume(); messageResponse = nil }
+    func waitForMessageHold() async throws { try await messageParked.wait() }
     func loseInterrupt() { dropInterrupt = true; turnState = "running" }
     func failInterruptQueries() { failInterruptChecks = true }
     func restoreInterruptQueries() { failInterruptChecks = false }
@@ -490,7 +500,14 @@ private actor ConversationTransport: APITransport {
         case ("/v1/sessions/s1/messages", true), ("/v1/sessions/s2/messages", true):
             let input = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
-            object = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
+            let receipt: [String: Any] = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
+            if dropMessageResponse { dropMessageResponse = false; throw URLError(.networkConnectionLost) }
+            if holdMessageResponse {
+                holdMessageResponse = false
+                messageParked.open()
+                await withCheckedContinuation { messageResponse = $0 }
+            }
+            object = receipt
         case ("/v1/sessions/s1/messages", false):
             if historyReadFails { throw URLError(.networkConnectionLost) }
             if holdHistory {
@@ -534,6 +551,9 @@ private actor ConversationTransport: APITransport {
             }
             if queueInterruptFailure && !interruptFailurePublished { interruptFailurePublished = true; snapshotWatermark = 2 }
             object = session(path.contains("/s2/") ? "s2" : "s1", state: "busy")
+        case ("/v1/decisions/d1", false):
+            guard answerPersisted else { throw URLError(.badServerResponse) }
+            object = decision(state: "answered")
         case ("/v1/decisions/d1/answer", true):
             if dropAnswer { dropAnswer = false; throw URLError(.networkConnectionLost) }
             if holdAnswerResponse {
@@ -541,6 +561,8 @@ private actor ConversationTransport: APITransport {
                 await withCheckedContinuation { answerResponse = $0 }
             }
             object = decision(state: "answered")
+        case ("/v1/decisions/d2/answer", true):
+            object = decision("d2", state: "answered")
         case ("/v1/sessions/s1/resume", true):
             if rejectResume { throw APIClientError.remote(status: 409, code: "CONFLICT") }
             if dropResume { dropResume = false; throw URLError(.networkConnectionLost) }
@@ -565,7 +587,7 @@ private actor ConversationTransport: APITransport {
     model.bots = [try decoded(AnpaiAPI.Bot.self, bot())]
     model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: state))]
     model.decisions = [try decoded(AnpaiAPI.Decision.self, decision()), try decoded(AnpaiAPI.Decision.self, decision("d2"))]
-    model.selectedBotID = "bot"; model.selectedSessionID = "s1"; model.connection = "已连接"
+    model.selectedBotID = "bot"; model.selectedSessionID = "s1"; model.connection = .connected
     return (model, transport, proof, token)
 }
 
@@ -698,14 +720,14 @@ private enum BackoffIssueScope {
         #expect(model.canResumeInbox && !model.inboxReadFailed)
         await proof.denyInbox()
         await model.resumeInbox()
-        #expect(model.canResumeInbox && model.inboxFeedback?.contains("失败") == true)
+        #expect(model.canResumeInbox && model.inboxFeedback?.contains("没成功") == true)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/inbox/bot/resume" }.isEmpty)
 
         let (denied, service, _, deniedToken) = try setup("unknown")
         defer { try? FileManager.default.removeItem(at: deniedToken) }
         await service.prepareInboxRecovery(); await denied.resume()
         await service.denyInboxResume(); await denied.resumeInbox()
-        #expect(denied.inboxReadFailed && denied.inboxFeedback?.contains("失败") == true)
+        #expect(denied.inboxReadFailed && denied.inboxFeedback?.contains("没成功") == true)
         #expect(await service.inboxDeliveries == 0)
     }
     @Test func recoveredReadReportsAConfirmationAfterALostResponse() async throws {
@@ -835,6 +857,94 @@ private enum BackoffIssueScope {
         #expect(model.history.map(\.text) == ["中文🙂\n第一轮", "回复🙂"])
         #expect(model.history.map(\.outgoing) == [true, false])
     }
+    @Test func draftsBelongToTheirBotAndSession() async throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        var second = session("s2"); second["started_at"] = "2026-11-10T00:00:00Z"
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, second))
+        model.draft = "给第一段对话"
+        model.selectSession("s2", load: false)
+        #expect(model.draft.isEmpty)
+        model.draft = "给第二段对话"
+        model.selectSession("s1", load: false)
+        #expect(model.draft == "给第一段对话")
+        var other = bot(); other["id"] = "other"
+        model.bots.append(try decoded(AnpaiAPI.Bot.self, other))
+        model.selectBot("other")
+        #expect(model.draft.isEmpty)
+        model.draft = "给另一位主管"
+        model.selectBot("bot")
+        #expect(model.selectedSessionID == "s2" && model.draft == "给第二段对话")
+        model.selectBot("other")
+        #expect(model.draft == "给另一位主管")
+    }
+
+    @Test func lateSendReceiptDoesNotClearANewerDraftVersion() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.draft = "发送时的原文"
+        await transport.pauseMessageResponse()
+        let sending = Task { await model.send() }
+        try await transport.waitForMessageHold()
+        model.draft = "回执未到又写的新稿"
+        await transport.finishMessageResponse()
+        try await BoundedWait.until("the send to finish") { await sending.value }
+        #expect(model.draft == "回执未到又写的新稿")
+    }
+
+    @Test func lateSendReceiptOnlyClearsItsOwnConversationDraft() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
+        model.draft = "第一段"
+        await transport.pauseMessageResponse()
+        let sending = Task { await model.send() }
+        try await transport.waitForMessageHold()
+        model.selectSession("s2", load: false)
+        model.draft = "第二段的新稿"
+        #expect(model.canSend && !model.retrySendAvailable)
+        await transport.finishMessageResponse()
+        try await BoundedWait.until("the first send to finish") { await sending.value }
+        #expect(model.selectedSessionID == "s2" && model.draft == "第二段的新稿")
+        model.selectSession("s1", load: false)
+        #expect(model.draft.isEmpty)
+    }
+
+    @Test func unknownSendChecksHistoryBeforeOfferingSameKeyRetry() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.draft = "不能重复发送"
+        await transport.loseMessageResponse()
+        await model.send()
+        #expect(model.message == "还没确认消息送到" && model.retrySendAvailable)
+        var writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
+        #expect(writes.count == 1)
+        #expect(await transport.requests.contains { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "GET" })
+        await model.retrySend()
+        writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
+        try #require(writes.count == 2)
+        #expect(writes[0].httpBody == writes[1].httpBody)
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+
+    @Test func unknownAnswerUsesAConfirmedStatusWithoutRetryingTheWrite() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.loseAppliedAnswer()
+        await model.answer(model.decisions[0], option: "是")
+        #expect(model.decisions[0].state == "answered")
+        #expect(!model.retryAnswerAvailable(for: "d1") && model.answerMessage("d1") == nil)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1/answer" }.count == 1)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1" && $0.httpMethod == "GET" }.count == 1)
+    }
+
+    @Test func anUnknownAnswerOnlyLocksItsOwnDecision() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.loseAnswer()
+        await model.answer(model.decisions[0], option: "是")
+        #expect(model.retryAnswerAvailable(for: "d1") && model.answerMessage("d1") == "没确认答复送到")
+        await model.answer(model.decisions[1], option: "是")
+        #expect(model.decisions[0].state == "open" && model.decisions[1].state == "answered")
+        #expect(!model.retryAnswerAvailable(for: "d2") && model.answerMessage("d2") == nil)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1/answer" }.count == 1)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d2/answer" }.count == 1)
+    }
+
     @Test func unreadableBodyKeepsHistoryOrder() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         await transport.failNextBody()
@@ -1237,20 +1347,20 @@ private enum BackoffIssueScope {
         let (model, transport, proof, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         await transport.refuseAnswer(status: 409, code: "CONFLICT", message: "\u{1B}[31m决定已过期")
         await model.answer(model.decisions[0], option: "是")
-        #expect(model.message == "答复失败 · 决定已过期")
+        #expect(model.message == "答复没成功：决定已过期")
         #expect(model.decisions[0].state == "open" && !model.retryAnswerAvailable)  // the event has not arrived yet
         #expect(await proof.calls == ["answer:d1:是"])
         #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1/answer" }.count == 1)
         var expired = decision(); expired["state"] = "expired"
         model.apply(try streamEvent(1, "decision.expired", expired))
-        #expect(model.decisions[0].state == "expired" && model.message == "答复失败 · 决定已过期")
+        #expect(model.decisions[0].state == "expired" && model.message == "答复没成功：决定已过期")
         // The service's words are the reason; its other refusals keep their fixed text.
         await transport.refuseAnswer(status: 403, code: "HUMAN_PROOF_REQUIRED", message: "HUMAN_PROOF_REQUIRED")
         await model.answer(model.decisions[1], option: "是")
-        #expect(model.message == "答复失败 · 证明过期或无效" && model.decisions[1].state == "open")
+        #expect(model.message == "确认失效了" && model.decisions[1].state == "open")
         await transport.refuseAnswer(status: 503, code: "UNAVAILABLE", message: "UNAVAILABLE")
         await model.answer(model.decisions[1], option: "是")
-        #expect(model.message == "答复结果未知 · 可重试原请求" && model.retryAnswerAvailable)
+        #expect(model.message == "没确认答复送到" && model.retryAnswerAvailable)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d2/answer" }.count == 2)
     }
     @Test func anAnswerReceiptThatLandsAfterTheExpiryEventKeepsTheRecordExpired() async throws {
@@ -1641,7 +1751,7 @@ private enum BackoffIssueScope {
         #expect(!model.isReadOnly && model.leaseStatus == nil)
         clock.advance(31); await transport.advanceLease(to: clock.date)
         await model.maintainLease()
-        #expect(model.leaseStatus?.contains("已过期") == true)
+        #expect(model.leaseStatus == nil && model.leaseNeedsReacquisition)
         await model.interrupt() // Lost response is retried using the same idempotency key.
         await model.retryInterrupt()
         let requests = await transport.requests
