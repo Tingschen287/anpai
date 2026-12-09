@@ -47,11 +47,13 @@ extension ConversationModel.Turn {
 
 enum ConversationRow: Identifiable, Equatable {
     case message(ConversationModel.History)
+    case echo(ConversationModel.Echo)
     case turn(ConversationModel.Turn)
     case gap(ConversationModel.StreamGap)
     var id: String {
         switch self {
         case .message(let value): "message-" + value.id
+        case .echo(let value): "echo-" + value.id
         case .turn(let value): "turn-" + value.id
         case .gap(let value): "gap-" + value.id
         }
@@ -61,16 +63,40 @@ enum ConversationRow: Identifiable, Equatable {
 extension ConversationModel {
     var conversationRows: [ConversationRow] {
         var rows: [ConversationRow] = [], used: Set<String> = []
+        func attach(_ id: String, turnID: String?) {
+            for turn in currentTurns where !used.contains(turn.id) && (turnID == turn.id || id == turn.inputMID) {
+                rows.append(.turn(turn)); used.insert(turn.id)
+            }
+        }
         for message in history {
             rows.append(.message(message))
             guard message.outgoing else { continue }
-            for turn in currentTurns where !used.contains(turn.id) && (message.turnID == turn.id || message.id == turn.inputMID) {
-                rows.append(.turn(turn)); used.insert(turn.id)
-            }
+            attach(message.id, turnID: message.turnID)
+        }
+        // A message just sent sits at the bottom under its own mid until history carries it.
+        for echo in currentEchoes {
+            rows.append(.echo(echo))
+            attach(echo.id, turnID: nil)
         }
         // Unlinked legacy events cannot safely be assigned to a later message.
         let unlinked = currentTurns.filter { !used.contains($0.id) }.map(ConversationRow.turn)
         return unlinked + rows
+    }
+    /// Stored replies that a turn row draws itself, so the reply keeps the turn as its identity
+    /// from the first streamed chunk to the stored record. Keyed by turn ID.
+    var repliesDrawnByTurns: [String: [History]] {
+        var result: [String: [History]] = [:]
+        var owner: Turn?
+        for row in conversationRows {
+            switch row {
+            case .turn(let turn): owner = outputIsInHistory(turn) ? turn : nil
+            case .message(let message) where !message.outgoing:
+                if let turn = owner, message.turnID == nil || message.turnID == turn.id { result[turn.id, default: []].append(message) }
+                else { owner = nil }
+            default: owner = nil
+            }
+        }
+        return result
     }
     var timeline: [ConversationRow] {
         let rows = conversationRows
