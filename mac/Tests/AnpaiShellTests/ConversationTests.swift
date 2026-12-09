@@ -396,6 +396,8 @@ private actor ConversationTransport: APITransport {
     func waitForSessionListHold() async throws { try await sessionListParked.wait() }
     func loseStart() { dropStart = true }
     func answerStartsWith(_ state: String) { startState = state }
+    var refuseStart = false
+    func refuseNextStart() { refuseStart = true }
     func pauseStartResponse() { holdStartResponse = true }
     func finishStartResponse() { startResponse?.resume(); startResponse = nil }
     func waitForStartHold() async throws { try await startParked.wait() }
@@ -536,6 +538,7 @@ private actor ConversationTransport: APITransport {
             }
         case ("/v1/sessions", true):
             if dropStart { dropStart = false; throw URLError(.networkConnectionLost) }
+            if refuseStart { refuseStart = false; throw APIClientError.remote(status: 409, code: "CONFLICT") }
             object = session("s2", state: startState)
             if holdStartResponse {
                 holdStartResponse = false
@@ -1119,6 +1122,55 @@ private enum BackoffIssueScope {
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s2/messages" && $0.httpMethod == "POST" }.isEmpty)
         #expect(model.selectedSessionID == "s2" && model.currentEchoes.first?.text == "首句")
         #expect(model.currentEchoes.first?.line == "没送到" && !model.canSubmit)
+    }
+    @Test func aFreshListOutranksAReplayedIdleReceiptUntilASnapshotSaysItCanTakeMessages() async throws {
+        let (model, transport, _, token) = try setup("ended"); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.loseStart()
+        await transport.answerStartsWith("idle")
+        model.draft = "首句"
+        await model.send()
+        let mid = try #require(model.currentEchoes.first?.id)
+        #expect(model.currentEchoes.first?.line == "还没确认对话已打开")
+        await transport.includeSessionInList(state: "unknown")
+        await model.startSession()
+        #expect(model.selectedSessionID == "s2" && model.selectedSession?.state != "idle")
+        try await BoundedWait.until("the opening to settle") { await model.waitForOpenings() }
+        #expect(model.selectedSession?.state == "unknown" && model.currentEchoes.first?.line == "没送到" && !model.canSubmit)
+        await model.retryEcho(mid)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s2/messages" && $0.httpMethod == "POST" }.isEmpty)
+        model.apply(.snapshot(try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 3,
+            "objects": ["bots": [bot()], "sessions": [session(state: "ended"), session("s2", state: "idle")],
+                        "tasks": [], "decisions": []]])))
+        #expect(model.selectedSession?.state == "idle" && model.canSubmit)
+        await model.retryEcho(mid)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s2/messages" && $0.httpMethod == "POST" }.count == 1)
+        #expect(model.currentEchoes.first?.text == "首句" && model.currentEchoes.first?.phase == .sent)
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
+    }
+    @Test func aRefusedOpeningKeepsItsFailedEchoOutOfTheNextConversation() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions = []; model.selectedSessionID = nil
+        await transport.refuseNextStart()
+        model.draft = "第一句"
+        await model.send()
+        let first = try #require(model.currentEchoes.first)
+        #expect(first.line == "没送到" && model.canSubmit)
+        await transport.includeSessionInList(state: "idle")
+        model.draft = "第二句"
+        await model.send()
+        #expect(model.selectedSessionID == "s2")
+        model.apply(try streamEvent(5, "session.state", session("s2", state: "idle")))
+        try await BoundedWait.until("the opened conversation to take the message") { await model.waitForOpenings() }
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
+        #expect(model.currentEchoes.map(\.text) == ["第二句"] && model.canSubmit)
+        await model.retryEcho(first.id)
+        let writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s2/messages" && $0.httpMethod == "POST" }
+        try #require(writes.count == 1)
+        let body = try #require(JSONSerialization.jsonObject(with: writes[0].httpBody!) as? [String: Any])
+        #expect(body["mid"] as? String != first.id)
+        #expect(model.echoes.first { $0.id == first.id }.map { $0.sessionID == nil && $0.phase == .failed } == true)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions" && $0.httpMethod == "POST" }.count == 2)
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
     }
     @Test func theInputStaysWritableWhileItAnswersAndSaysWhySendWaits() async throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }

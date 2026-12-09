@@ -339,11 +339,14 @@ final class ConversationModel {
             && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
     }
     /// Echoes of the selected conversation that its history does not carry yet. One sent before the
-    /// bot had a conversation has no other place to be seen, so it shows in whichever one is open.
+    /// bot had a conversation shows in whichever one is open while its start still waits; once that
+    /// start is refused, the echo and its retry stay where it was sent.
     var currentEchoes: [Echo] {
         let read = Set(history.map(\.id))
+        let waiting = Set(pendingStarts.values.compactMap(\.openingMID))
         return echoes.filter {
-            $0.botID == selectedBotID && ($0.sessionID == selectedSessionID || $0.sessionID == nil) && !read.contains($0.id)
+            $0.botID == selectedBotID && !read.contains($0.id)
+                && ($0.sessionID == selectedSessionID || $0.sessionID == nil && waiting.contains($0.id))
         }
     }
     private var openingInFlight: Bool { currentEchoes.contains { $0.phase == .opening || $0.phase == .startUnconfirmed } }
@@ -823,7 +826,13 @@ final class ConversationModel {
         // A same-key retry replays the first receipt, which can be older than what the stream or a
         // snapshot already said about this conversation: a known row stays as it is.
         let known = sessions.first(where: { $0.id == session.id })?.state
-        if known == nil { sessions.append(session) }
+        if known == nil {
+            // Until a fresh read says otherwise, a conversation waiting for its first message shows as
+            // opening, not as whatever the receipt said.
+            var row = session
+            if pending.openingMID != nil { row.state = "starting" }
+            sessions.append(row)
+        }
         if let mid = pending.openingMID, let i = echoes.firstIndex(where: { $0.id == mid }) {
             echoes[i].sessionID = session.id
             switch known {
@@ -859,6 +868,10 @@ final class ConversationModel {
         for _ in 0..<30 {
             guard let echo = echoes.first(where: { $0.id == mid }), echo.phase == .opening, let id = echo.sessionID else { return }
             let state = (try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self))?.first { $0.id == id }?.state
+            // A row only the receipt has spoken for takes the fresh state; the stream and snapshots keep their own.
+            if let state, streamSessionCursors[id] == nil, let i = sessions.firstIndex(where: { $0.id == id }) {
+                sessions[i].state = state
+            }
             guard echoes.first(where: { $0.id == mid })?.phase == .opening else { return }
             if state == "idle" { await deliverOpening(mid); return }
             if state == "ended" || state == "unknown" { failEcho(mid); return }
