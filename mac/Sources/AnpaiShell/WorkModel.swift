@@ -22,8 +22,23 @@ final class WorkModel {
     var projections: [String: Projection] = [:]
     var dispatchBlocks: [DispatchBlock] = []
     var dispatchBlocksUnavailable = false
+    /// Dispatch blocks for board cards that are waiting to be dispatched. The detail
+    /// view keeps its own copy in `dispatchBlocks`; this is only read for card notes.
+    var boardBlocks: [String: [DispatchBlock]] = [:]
+
+    /// How far a read has got. The view shows a progress line in place of an empty
+    /// state only after `progressDelay`, so a quick read does not flash.
+    enum LoadPhase: Equatable, Sendable { case none, loading, loaded, failed }
+    var listPhase: LoadPhase = .none
+    var listShowsProgress = false
+    var detailPhase: LoadPhase = .none
+    var detailShowsProgress = false
+
     private var generation = 0
     private var loading = false
+    private var listSlowTask: Task<Void, Never>?
+    private var detailSlowTask: Task<Void, Never>?
+    private static let progressDelay: Duration = .milliseconds(300)
 
     struct Projection: Decodable, Sendable {
         let source_state: String
@@ -65,6 +80,65 @@ final class WorkModel {
         default: return "unknown"
         }
     }
+
+    /// One state word for a card, plus the single sentence that explains it when
+    /// the state alone would make someone open the card. The words follow the
+    /// project panel's vocabulary; the column already carries the coarser state.
+    struct Note: Equatable, Sendable {
+        let word: String?
+        let sentence: String?
+        static let empty = Note(word: nil, sentence: nil)
+    }
+
+    func note(_ task: AnpaiAPI.Task) -> Note {
+        guard task.graph_ref != nil else { return .empty }
+        guard let projection = projections[task.id] else {
+            return Note(word: "项目状态暂不可用", sentence: nil)
+        }
+        guard projection.applied else {
+            let sentence: String
+            switch projection.source_state {
+            case "accepted": sentence = "项目里已通过，这里还缺一次验收"
+            case "superseded": sentence = "项目里已被取代，这里还缺一次验收"
+            default: sentence = "项目里的状态变了，这里还没跟上"
+            }
+            return Note(word: "待验收", sentence: sentence)
+        }
+        switch projection.source_state {
+        case "planned", "running", "accepted":
+            return .empty
+        case "ready":
+            guard let block = latestBlock(for: task) else { return Note(word: "可以开工", sentence: nil) }
+            let sentence = [block.next_action, block.summary]
+                .map { DisplayText.clean($0) }
+                .first { !$0.isEmpty }
+            return Note(word: "派不出去", sentence: sentence)
+        case "submitted":
+            return Note(word: "待验收", sentence: nil)
+        case "rework":
+            return Note(word: "要返工", sentence: nil)
+        case "blocked":
+            return Note(word: "卡住了", sentence: "点开看卡在哪")
+        case "failed":
+            return Note(word: "失败", sentence: "这一轮没做成，点开看原因")
+        case "superseded":
+            return Note(word: "已被取代", sentence: nil)
+        default:
+            return Note(word: "项目状态暂不可用", sentence: nil)
+        }
+    }
+
+    /// A task without its project state read yet stays off the board instead of
+    /// appearing in the "unknown" column and then jumping.
+    func isPlaceable(_ task: AnpaiAPI.Task) -> Bool {
+        task.graph_ref == nil || projections[task.id] != nil
+    }
+
+    private func latestBlock(for task: AnpaiAPI.Task) -> DispatchBlock? {
+        let blocks = task.id == selectedID ? dispatchBlocks : (boardBlocks[task.id] ?? [])
+        return blocks.last { $0.task_id == task.id && $0.task_revision == task.revision }
+    }
+
     func update(_ task: AnpaiAPI.Task) {
         if let i = tasks.firstIndex(where: { $0.id == task.id }) { tasks[i] = task } else { tasks.append(task) }
     }
@@ -79,9 +153,42 @@ final class WorkModel {
         }
     }
     func select(_ id: String) async {
+        beginSelecting(id)
+        await refreshDetail()
+    }
+    /// Switches to a task at once, before the read starts, so the header and the
+    /// blank read slot appear in the same frame as the click.
+    func beginSelecting(_ id: String) {
         selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; error = nil
         dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]
-        await refreshDetail()
+        beginDetailLoad()
+    }
+    /// Starts the blank slot that only turns into a progress line after the delay.
+    private func beginDetailLoad() {
+        detailPhase = .loading; detailShowsProgress = false
+        detailSlowTask?.cancel()
+        detailSlowTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.progressDelay)
+            guard !Task.isCancelled else { return }
+            self?.detailShowsProgress = true
+        }
+    }
+    private func beginListLoad() {
+        listPhase = .loading; listShowsProgress = false
+        listSlowTask?.cancel()
+        listSlowTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.progressDelay)
+            guard !Task.isCancelled else { return }
+            self?.listShowsProgress = true
+        }
+    }
+    private func finishList(_ result: LoadPhase) {
+        listSlowTask?.cancel(); listSlowTask = nil
+        listPhase = result; listShowsProgress = false
+    }
+    private func finishDetail(_ result: LoadPhase) {
+        detailSlowTask?.cancel(); detailSlowTask = nil
+        detailPhase = result; detailShowsProgress = false
     }
     private func pages<T: Codable & Sendable>(_ path: [String], as: T.Type) async throws -> [T] {
         var after = 0, result: [T] = []
@@ -95,6 +202,7 @@ final class WorkModel {
     func refresh() async {
         guard !loading else { return }
         loading = true; defer { loading = false }
+        if listPhase == .none || listPhase == .failed { beginListLoad() }
         do {
             var after = 0, items: [AnpaiAPI.Task] = [], failures = 0
             while true {
@@ -106,25 +214,51 @@ final class WorkModel {
                 guard next > after else { throw APIClientError.invalidResponse }
                 after = next
             }
-            tasks = items
             unreadableTasks = failures
-            var projected: [String: Projection] = [:]
-            for task in tasks where task.graph_ref != nil {
-                projected[task.id] = try? await client.get(["v1", "tasks", task.id, "projection"], as: Projection.self)
+            // Keep the last state we read. A failed projection read must not move a card
+            // to the "unknown" column and then back on the next poll.
+            var projected = projections.filter { id, _ in items.contains { $0.id == id } }
+            for task in items where task.graph_ref != nil {
+                if let value = try? await client.get(["v1", "tasks", task.id, "projection"], as: Projection.self) {
+                    projected[task.id] = value
+                }
             }
+            // Assign both in one turn so no card is drawn without its project state.
+            tasks = items
             projections = projected
+            await loadBoardBlocks()
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
                 dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]; generation += 1
+                detailPhase = .none; detailShowsProgress = false; detailSlowTask?.cancel(); detailSlowTask = nil
             }
             error = nil
+            finishList(.loaded)
             if selectedID != nil { await refreshDetail() }
-        } catch { self.error = "活读取失败" }
+        } catch {
+            self.error = "活读取失败"
+            // Keep the cards already read; only an empty board has to admit it failed.
+            if tasks.isEmpty { finishList(.failed) }
+        }
+    }
+
+    /// Reads the blocked-dispatch record that decides whether a ready card says
+    /// "派不出去". Only ready cards on the board need it; a failed read keeps the
+    /// previous record instead of inventing a different state.
+    private func loadBoardBlocks() async {
+        var next = boardBlocks.filter { id, _ in tasks.contains { $0.id == id } }
+        for task in tasks where task.graph_ref != nil {
+            guard let projection = projections[task.id], projection.applied,
+                  projection.source_state == "ready" else { continue }
+            if let blocks = await readDispatchBlocks(taskID: task.id) { next[task.id] = blocks }
+        }
+        boardBlocks = next
     }
     func refreshDetail() async {
         guard let id = selectedID else { return }
         generation += 1
         let current = generation
+        if detailPhase == .none || detailPhase == .failed { beginDetailLoad() }
         async let newRuns = pages(["v1", "tasks", id, "runs"], as: AnpaiAPI.Run.self)
         async let newReviews = pages(["v1", "tasks", id, "reviews"], as: AnpaiAPI.Review.self)
         async let newBlocks = readDispatchBlocks(taskID: id)
@@ -156,9 +290,15 @@ final class WorkModel {
             graphSubmissions = loadedSubmissions
             projections[id] = projected
             projectionUnavailable = hasGraph && projected == nil; error = nil
+            finishDetail(.loaded)
             await loadReasons(for: loadedRuns, generation: current)
         } catch {
-            if selectedID == id, generation == current { self.error = "执行或验收读取失败" }
+            if selectedID == id, generation == current {
+                self.error = "执行或验收读取失败"
+                if detailPhase != .loaded, runs.isEmpty, reviews.isEmpty {
+                    finishDetail(.failed)
+                }
+            }
         }
     }
     private func graphSubmissionText(_ ref: AnpaiAPI.Ref) async -> String {
