@@ -1,4 +1,8 @@
+import AppKit
 import Foundation
+import LiangUI
+import Observation
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -14,10 +18,10 @@ import Testing
         return (WorkModel(client: client), token)
     }
 
-    private func task(graph: Bool = true, revision: Int = 1) throws -> AnpaiAPI.Task {
+    private func task(graph: Bool = true, revision: Int = 1, state: String = "new") throws -> AnpaiAPI.Task {
         try JSONDecoder().decode(AnpaiAPI.Task.self, from: JSONSerialization.data(withJSONObject: [
             "id": "t1", "title": "一件活", "owner_bot": "b1", "change": true, "line_id": NSNull(),
-            "graph_ref": graph ? ["project": "p", "node": "n"] : NSNull(), "state": "new",
+            "graph_ref": graph ? ["project": "p", "node": "n"] : NSNull(), "state": state,
             "evidence": [], "external_ref": NSNull(), "created_by": "owner", "revision": revision,
         ]))
     }
@@ -184,6 +188,190 @@ import Testing
         #expect(model.tasks.map(\.revision) == [2])
     }
 
+    @Test func aSameRevisionLiveStateSurvivesAnOlderListRead() async throws {
+        let transport = ListMergeTransport()
+        let (model, token) = try model(transport: transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let refresh = Task { await model.refresh() }
+        defer { refresh.cancel(); Task { await transport.releaseProjection() } }
+        try await transport.entered.wait()
+        model.update(try task(graph: false, revision: 1, state: "running"))
+        await transport.releaseProjection()
+        await refresh.value
+        let task = try #require(model.tasks.first { $0.id == "t1" })
+        #expect(task.revision == 1)
+        #expect(task.state == "running")
+        #expect(model.state(task) == "running")
+    }
+
+    @Test func aLaterOlderLiveRevisionDoesNotEraseANewerOneDuringTheRead() async throws {
+        let transport = ListMergeTransport()
+        let (model, token) = try model(transport: transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let refresh = Task { await model.refresh() }
+        defer { refresh.cancel(); Task { await transport.releaseProjection() } }
+        try await transport.entered.wait()
+        model.update(try task(graph: false, revision: 2, state: "new"))
+        model.update(try task(graph: false, revision: 2, state: "running"))
+        model.update(try task(graph: false, revision: 1, state: "waiting"))
+        await transport.releaseProjection()
+        await refresh.value
+        let task = try #require(model.tasks.first { $0.id == "t1" })
+        #expect(task.revision == 2)
+        #expect(model.state(task) == "running")
+    }
+
+    @Test func aLowerLiveRevisionDoesNotEraseAHigherPreReadRevision() async throws {
+        let transport = ListMergeTransport()
+        let (model, token) = try model(transport: transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.update(try task(graph: false, revision: 2, state: "running"))
+        let refresh = Task { await model.refresh() }
+        defer { refresh.cancel(); Task { await transport.releaseProjection() } }
+        try await transport.entered.wait()
+        model.update(try task(graph: false, revision: 1, state: "waiting"))
+        await transport.releaseProjection()
+        await refresh.value
+        let task = try #require(model.tasks.first { $0.id == "t1" })
+        #expect(task.revision == 2)
+        #expect(model.state(task) == "running")
+    }
+
+    @Test func listReadRespectsItsStartAndHigherSnapshotRevisions() async throws {
+        for earlierEvent in [true, false] {
+            let transport = ListMergeTransport(revision: earlierEvent ? 1 : 2)
+            let (model, token) = try model(transport: transport)
+            defer { try? FileManager.default.removeItem(at: token) }
+            if earlierEvent { model.update(try task(graph: false, state: "running")) }
+            let refresh = Task { await model.refresh() }
+            defer { refresh.cancel(); Task { await transport.releaseProjection() } }
+            try await transport.entered.wait()
+            if !earlierEvent { model.update(try task(graph: false, revision: 1, state: "running")) }
+            await transport.releaseProjection()
+            await refresh.value
+            let task = try #require(model.tasks.first { $0.id == "t1" })
+            #expect(task.revision == (earlierEvent ? 1 : 2))
+            #expect(task.state == "new")
+            #expect(model.state(task) == "new")
+        }
+    }
+
+    @Test func aSnapshotTaskWaitsForTheSlowReadAndShowsListFailure() async throws {
+        let transport = GatedProjectionTransport()
+        let clock = WorkListClock()
+        let (model, token) = try model(transport: transport, listSleep: { try await clock.sleep($0) })
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.tasks = [try task()]
+        #expect(!workNodes(model).contains { $0.value == "正在读取…" })
+        let refresh = Task { await model.refresh() }
+        defer { refresh.cancel(); Task { await transport.releaseProjection(); await clock.advance(.seconds(1)) } }
+        try await transport.entered.wait()
+        try await clock.entered.wait()
+        #expect(await clock.requested == .milliseconds(300))
+        #expect(model.listPhase == .loading && !model.listShowsProgress)
+        await clock.advance(.milliseconds(299))
+        #expect(!workNodes(model).contains { $0.value == "正在读取…" })
+        let progress = TestLatch()
+        withObservationTracking { _ = model.listShowsProgress } onChange: { progress.open() }
+        await clock.advance(.milliseconds(1))
+        try await progress.wait()
+        #expect(model.listShowsProgress)
+        #expect(workNodes(model).contains { $0.value == "正在读取…" })
+        await transport.releaseProjection()
+        await refresh.value
+
+        let failure = FlakyTransport()
+        await failure.breakTasks(true)
+        let (failedModel, failedToken) = try self.model(transport: failure)
+        defer { try? FileManager.default.removeItem(at: failedToken) }
+        failedModel.update(try task())
+        await failedModel.refresh()
+        #expect(failedModel.listPhase == .failed)
+        let nodes = workNodes(failedModel)
+        #expect(!nodes.contains { $0.value == "正在读取…" })
+        #expect(nodes.contains { $0.value == "读不到活的列表" })
+        #expect(nodes.contains { $0.id == "work-board-retry" && $0.label == "重新读取" })
+    }
+
+    @Test func theDetailActuallyShowsOnlyAChangedVersionWithoutAWindow() throws {
+        let (model, token) = try model(transport: FlakyTransport()); defer { try? FileManager.default.removeItem(at: token) }
+        model.tasks = [try task(graph: false)]
+        model.selectedID = "t1"
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        for secondVersion in [1, 2] {
+            model.runs = [try run("r1", version: 1), try run("r2", version: secondVersion)]
+            let host = NSHostingView(rootView: WorkView(model: model))
+            host.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+            host.layoutSubtreeIfNeeded()
+            let toggle = try #require(accessibilityNodes(host).first {
+                $0.accessibilityIdentifier?() == "work-view-toggle"
+            })
+            #expect(toggle.accessibilityPerformPress?() == true)
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            host.layoutSubtreeIfNeeded()
+            let nodes = accessibilityNodes(host)
+            #expect(!nodes.contains { $0.accessibilityIdentifier?() == "work-run-version-r1" })
+            let label = nodes.first { $0.accessibilityIdentifier?() == "work-run-version-r2" }
+            if secondVersion == 1 { #expect(label == nil) }
+            else { #expect(label.map(accessibilityText) == "v2") }
+        }
+    }
+
+    @Test func goingToConversationLeavesEventsAndDecisions() throws {
+        // The hosted view has no window. Its local service points at a nonexistent
+        // synthetic directory, and the shell's service task is disabled.
+        let keys = ["ANPAI_RENDER", "ANPAI_DATA_DIR", "ANPAI_API_PORT"]
+        let saved = Dictionary(uniqueKeysWithValues: keys.map { ($0, getenv($0).map { String(cString: $0) }) })
+        defer {
+            for key in keys {
+                if let value = saved[key] ?? nil { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        setenv("ANPAI_RENDER", "1", 1)
+        setenv("ANPAI_DATA_DIR", FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).path, 1)
+        setenv("ANPAI_API_PORT", "1", 1)
+        let suite = "Anpai.WorkNavigation.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ShellPreferences(defaults: defaults)
+        let store = ProjectStore(snapshot: .fixture)
+        let state = ShellState(preferences: preferences)
+        state.select(section: .conversation)
+        let ring = ShellRingState(numbers: false)
+        let root = ShellView(store: store, quota: SyntheticQuotaModel(), preferences: preferences, state: state,
+                             ringState: ring, ringActions: ShellRingActions(state: ring, preferences: preferences) {})
+        let box = try #require(Mirror(reflecting: root).children.first { $0.label == "_conversation" }?.value
+                               as? State<ConversationModel>)
+        box.wrappedValue.work.listPhase = .loaded
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let host = NSHostingView(rootView: root)
+        host.frame = NSRect(x: 0, y: 0, width: 1440, height: 900)
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            host.layoutSubtreeIfNeeded()
+        }
+        func press(_ identifier: String) throws {
+            settle()
+            let node = try #require(accessibilityNodes(host).first { $0.accessibilityIdentifier?() == identifier })
+            #expect(node.accessibilityPerformPress?() == true)
+            settle()
+        }
+        for page in ["event-section", "decisions"] {
+            try press(page)
+            let initial = accessibilityNodes(host)
+            if page == "event-section" { #expect(initial.contains { $0.accessibilityIdentifier?() == "event-title" }) }
+            else { #expect(initial.contains { accessibilityText($0) == "暂无决定" }) }
+            try press("work-section")
+            try press("work-open-conversation")
+            let result = accessibilityNodes(host)
+            #expect(!state.showsWork)
+            #expect(state.route.section == .conversation)
+            #expect(!result.contains { $0.accessibilityIdentifier?() == "event-title" })
+            #expect(!result.contains { accessibilityText($0) == "暂无决定" })
+        }
+    }
+
     @Test func aLiveTaskDoesNotLeaveTheFirstListReadUnfinished() async throws {
         let transport = FlakyTransport()
         await transport.breakTasks(true)
@@ -206,12 +394,15 @@ import Testing
         #expect(model.runs.map(\.id) == ["live"])
     }
 
-    private func model(transport: some APITransport) throws -> (WorkModel, URL) {
+    private func model(transport: some APITransport,
+                       listSleep: @escaping @Sendable (Duration) async throws -> Void = {
+                           try await Task.sleep(for: $0)
+                       }) throws -> (WorkModel, URL) {
         let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try Data(UUID().uuidString.utf8).write(to: token)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
         let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
-        return (WorkModel(client: client), token)
+        return (WorkModel(client: client, listSleep: listSleep), token)
     }
 }
 
@@ -293,5 +484,98 @@ private actor GatedProjectionTransport: APITransport {
         }
         return (try JSONSerialization.data(withJSONObject: value),
                 HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+/// Builds the SwiftUI accessibility tree in memory, without an NSWindow.
+@MainActor private func workNodes(_ model: WorkModel) -> [(id: String, label: String, value: String)] {
+    NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+    let host = NSHostingView(rootView: WorkView(model: model))
+    host.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+    host.layoutSubtreeIfNeeded()
+    var nodes: [(id: String, label: String, value: String)] = []
+    func walk(_ element: Any, _ depth: Int) {
+        guard depth < 60 else { return }
+        let object = element as AnyObject
+        let value: String
+        if let item = element as? NSObject, item.responds(to: NSSelectorFromString("accessibilityValue")) {
+            value = item.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String ?? ""
+        } else { value = "" }
+        nodes.append((object.accessibilityIdentifier?() ?? "", object.accessibilityLabel?() ?? "", value))
+        for child in (object.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+    }
+    walk(host, 0)
+    return nodes
+}
+
+@MainActor private func accessibilityNodes(_ root: Any) -> [AnyObject] {
+    var result: [AnyObject] = []
+    func walk(_ element: Any, _ depth: Int) {
+        guard depth < 60 else { return }
+        let node = element as AnyObject
+        result.append(node)
+        for child in (node.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+    }
+    walk(root, 0)
+    return result
+}
+
+@MainActor private func accessibilityText(_ node: AnyObject) -> String? {
+    guard let item = node as? NSObject, item.responds(to: NSSelectorFromString("accessibilityValue")) else { return nil }
+    return item.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String
+}
+
+/// The first task is standalone; a second task keeps the list read suspended.
+private actor ListMergeTransport: APITransport {
+    let entered = TestLatch()
+    private let gate: AsyncStream<Void>
+    private let release: AsyncStream<Void>.Continuation
+    private let revision: Int
+    init(revision: Int = 1) {
+        self.revision = revision
+        (gate, release) = AsyncStream<Void>.makeStream()
+    }
+    func releaseProjection() { release.finish() }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let value: Any
+        switch request.url!.path {
+        case "/v1/tasks":
+            let common: [String: Any] = ["title": "合成活", "owner_bot": "b1", "change": true,
+                "line_id": NSNull(), "evidence": [], "external_ref": NSNull(), "created_by": "owner"]
+            let first = common.merging(["id": "t1", "graph_ref": NSNull(), "state": "new", "revision": revision]) { _, new in new }
+            let second = common.merging(["id": "t2", "graph_ref": ["project": "p", "node": "n"],
+                                         "state": "new", "revision": 1]) { _, new in new }
+            value = ["items": [first, second], "next_after": NSNull()]
+        case "/v1/tasks/t2/projection":
+            entered.open()
+            for await _ in gate {}
+            value = ["source_state": "running", "applied": true, "blocked_reason": NSNull()]
+        default: throw URLError(.badServerResponse)
+        }
+        return (try JSONSerialization.data(withJSONObject: value),
+                HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+/// A controllable monotonic timer for the 300 ms list-progress delay.
+private actor WorkListClock {
+    let entered = TestLatch()
+    private let gate: AsyncStream<Void>
+    private let release: AsyncStream<Void>.Continuation
+    private(set) var requested: Duration?
+    private var time: Duration = .zero
+    private var deadline: Duration = .zero
+    init() { (gate, release) = AsyncStream<Void>.makeStream() }
+    func sleep(_ duration: Duration) async throws {
+        requested = duration
+        deadline = time + duration
+        entered.open()
+        for await _ in gate {}
+        try Task.checkCancellation()
+    }
+    func advance(_ duration: Duration) {
+        time += duration
+        if time >= deadline { release.finish() }
     }
 }

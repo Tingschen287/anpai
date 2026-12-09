@@ -4,6 +4,7 @@ import Observation
 @MainActor @Observable
 final class WorkModel {
     let client: APIClient
+    private let listSleep: @Sendable (Duration) async throws -> Void
     var bots: [AnpaiAPI.Bot] = []
     var tasks: [AnpaiAPI.Task] = []
     var selectedID: String?
@@ -39,6 +40,7 @@ final class WorkModel {
 
     private var generation = 0
     private var loading = false
+    private var liveUpdatesDuringListRead: [String: AnpaiAPI.Task] = [:]
     private var listSlowTask: Task<Void, Never>?
     private var detailSlowTask: Task<Void, Never>?
     private static let progressDelay: Duration = .milliseconds(300)
@@ -61,7 +63,12 @@ final class WorkModel {
         let created_at: String
     }
 
-    init(client: APIClient) { self.client = client }
+    init(client: APIClient, listSleep: @escaping @Sendable (Duration) async throws -> Void = {
+        try await Task.sleep(for: $0)
+    }) {
+        self.client = client
+        self.listSleep = listSleep
+    }
     var selected: AnpaiAPI.Task? { tasks.first { $0.id == selectedID } }
     func name(_ id: String) -> String { bots.first { $0.id == id }?.name ?? id }
     func reason(_ id: String) -> String {
@@ -168,6 +175,9 @@ final class WorkModel {
     }
 
     func update(_ task: AnpaiAPI.Task) {
+        if loading, task.revision >= (liveUpdatesDuringListRead[task.id]?.revision ?? 0) {
+            liveUpdatesDuringListRead[task.id] = task
+        }
         if let i = tasks.firstIndex(where: { $0.id == task.id }) { tasks[i] = task } else { tasks.append(task) }
     }
     func update(_ run: AnpaiAPI.Run) {
@@ -204,8 +214,9 @@ final class WorkModel {
     private func beginListLoad() {
         listPhase = .loading; listShowsProgress = false
         listSlowTask?.cancel()
+        let sleep = listSleep
         listSlowTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.progressDelay)
+            do { try await sleep(Self.progressDelay) } catch { return }
             guard !Task.isCancelled else { return }
             self?.listShowsProgress = true
         }
@@ -229,8 +240,12 @@ final class WorkModel {
     }
     func refresh() async {
         guard !loading else { return }
-        loading = true; defer { loading = false }
-        if listPhase == .none || listPhase == .failed { beginListLoad() }
+        loading = true
+        let tasksBeforeRead = tasks
+        liveUpdatesDuringListRead.removeAll()
+        defer { loading = false; liveUpdatesDuringListRead.removeAll() }
+        if listPhase == .none || listPhase == .failed ||
+            (!tasks.isEmpty && !tasks.contains(where: isPlaceable)) { beginListLoad() }
         do {
             var after = 0, items: [AnpaiAPI.Task] = [], failures = 0
             while true {
@@ -257,7 +272,7 @@ final class WorkModel {
             }
             // A live update that arrived while the projections were read must win over
             // the older list snapshot; a task created in that window stays too.
-            tasks = mergeReadTasks(items)
+            tasks = mergeReadTasks(items, beforeRead: tasksBeforeRead)
             projections = projected
             projectionFailures = failedProjections
             await loadBoardBlocks()
@@ -277,16 +292,31 @@ final class WorkModel {
         }
     }
 
-    /// Applies a list snapshot without dropping tasks that a live update made newer
-    /// while the snapshot was being read.
-    private func mergeReadTasks(_ snapshot: [AnpaiAPI.Task]) -> [AnpaiAPI.Task] {
+    /// A higher revision always wins. At the same revision, an event received
+    /// after this read began wins over the snapshot; an earlier event does not.
+    private func mergeReadTasks(_ snapshot: [AnpaiAPI.Task], beforeRead: [AnpaiAPI.Task]) -> [AnpaiAPI.Task] {
         var merged = snapshot
         for index in merged.indices {
-            if let live = tasks.first(where: { $0.id == merged[index].id }), live.revision > merged[index].revision {
+            if let previous = beforeRead.first(where: { $0.id == merged[index].id }),
+               previous.revision > merged[index].revision {
+                merged[index] = previous
+            }
+            if let current = tasks.first(where: { $0.id == merged[index].id }),
+               current.revision > merged[index].revision {
+                merged[index] = current
+            }
+            if let live = liveUpdatesDuringListRead[merged[index].id], live.revision >= merged[index].revision {
                 merged[index] = live
             }
         }
-        for live in tasks where !snapshot.contains(where: { $0.id == live.id }) {
+        for current in tasks where !snapshot.contains(where: { $0.id == current.id }) {
+            if let live = liveUpdatesDuringListRead[current.id], live.revision >= current.revision {
+                merged.append(live)
+            } else {
+                merged.append(current)
+            }
+        }
+        for live in liveUpdatesDuringListRead.values where !merged.contains(where: { $0.id == live.id }) {
             merged.append(live)
         }
         return merged

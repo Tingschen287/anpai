@@ -177,10 +177,34 @@ def board_state(ui, tasks):
     return True
 
 
+def check_work_run_versions(ui, history):
+    # Check the individual run's label as well as its text. Other rows can
+    # contain the same v-number, so a global text match alone is insufficient.
+    for index, run in enumerate(history):
+        identifier = f"work-run-version-{run['id']}"
+        if index and history[index - 1]['bot_version'] != run['bot_version']:
+            wait_for(lambda: ui.element(identifier) and ui.contains(f"v{run['bot_version']}", exact=True),
+                     '版本变化后详情显示版本号')
+        else:
+            require(not ui.element(identifier), '两次执行版本相同时详情不显示版本号')
+
+
+def prepare_work_version_fixture(service, crew):
+    # The failed worker remains at v1; its replacement gets v2 before dispatch.
+    replacement = crew['change']
+    definition = {key: value for key, value in replacement.items() if key not in ('id', 'version')}
+    status, updated = service.request('PUT', f"/v1/bots/{replacement['id']}", definition,
+                                      {'If-Match': f"\"{replacement['version']}\""})
+    require(status == 200 and updated['id'] == replacement['id']
+            and updated['version'] == replacement['version'] + 1, '准备版本变化的执行者夹具')
+    crew['change'] = updated
+
+
 def m2_work(ui, bot):
     service = ui.service
     ui.ready(bot)
     crew = service.seed_crew(bot)
+    prepare_work_version_fixture(service, crew)
 
     def tasks():
         matches = {task['title']: task for task in service.get('/v1/tasks')['items'] if task['title'] in TITLES.values()}
@@ -238,6 +262,7 @@ def m2_work(ui, bot):
     require([(r['executor'], r['status']) for r in change_runs] ==
             [(crew['quota']['id'], 'failed'), (crew['change']['id'], 'done')]
             and check_runs[0]['executor'] == crew['read']['id'], '额度故障后的换人、只查活执行人')
+    require(change_runs[0]['bot_version'] != change_runs[1]['bot_version'], '夹具的两次执行版本不同')
     require((service.workspace / 'change' / ARTIFACT).read_text().strip() == HANDOFFS[True]
             and not (service.workspace / 'read' / ARTIFACT).exists(), '改动执行留下产物，只查执行未写该产物')
 
@@ -260,13 +285,7 @@ def m2_work(ui, bot):
         ui.wait_text(executor['name'], label='详情显示 HTTP 对应的执行者')
         ui.wait_text(run['model'], label='详情显示 HTTP 对应的模型')
         ui.wait_text(EFFORT_LABELS[run['effort']], label='详情显示 HTTP 对应的思考程度')
-        # The bot version is only shown when it differs from the previous run's.
-        # Both runs of the change task use the same bot version, so none is shown.
-        versions = {r['bot_version'] for r in runs(task) if 'bot_version' in r}
-        require(len(versions) <= 1 and (not versions or run['bot_version'] in versions),
-                '夹具里这件活的各次执行版本相同')
-        require(not ui.contains(f"v{run['bot_version']}"),
-                '两次执行版本相同时详情不显示版本号')
+        check_work_run_versions(ui, runs(task))
         ui.wait_text('已结束', label='详情显示已结束的执行')
         ui.wait_text('还没有验收记录', label='详情显示还没有验收记录')
         if task['change']:

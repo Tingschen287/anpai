@@ -1155,13 +1155,34 @@ class M2StaffTests(unittest.TestCase):
 
 class M2WorkNavigationTests(unittest.TestCase):
     def test_m2_work_returns_to_board_before_each_card_without_window(self):
+        self._exercise_m2_work(first_version=1)
+
+    def test_m2_work_checks_a_changed_version_without_window(self):
+        self._exercise_m2_work(first_version=1)
+
+    def test_m2_work_rejects_a_missing_changed_version(self):
+        with patch.object(milestones, 'wait_for', probe_now):
+            with self.assertRaisesRegex(runtime.CheckFailed, '版本变化后详情显示版本号'):
+                self._exercise_m2_work(first_version=1, hide_version=True)
+
+    def test_m2_work_rejects_a_visible_unchanged_version(self):
+        history = [{'id': 'r1', 'bot_version': 1}, {'id': 'r2', 'bot_version': 1}]
+        ui = Mock()
+        ui.element.side_effect = lambda identifier: identifier == 'work-run-version-r2'
+        with self.assertRaisesRegex(runtime.CheckFailed, '两次执行版本相同'):
+            milestones.check_work_run_versions(ui, history)
+        ui.element.side_effect = lambda identifier: False
+        milestones.check_work_run_versions(ui, history)
+
+    def _exercise_m2_work(self, first_version, hide_version=False):
         with tempfile.TemporaryDirectory(prefix='aui-m2-navigation-', dir='/private/tmp') as tmp:
             root = Path(tmp)
             workspace = root / 'workspace'
             (workspace / 'change').mkdir(parents=True)
             (workspace / 'change' / ARTIFACT).write_text(HANDOFFS[True])
             lead = {'id': 'lead'}
-            crew = {role: {'id': role, 'name': role} for role in ('quota', 'change', 'read', 'reviewer')}
+            crew = {role: {'id': role, 'name': role, 'version': 1}
+                    for role in ('quota', 'change', 'read', 'reviewer')}
             refs = {change: {'sha256': ('a' if change else 'b') * 64, 'text': HANDOFFS[change]}
                     for change in (True, False)}
             tasks = {change: {'id': 'change' if change else 'read', 'title': TITLES[change],
@@ -1170,7 +1191,7 @@ class M2WorkNavigationTests(unittest.TestCase):
                      for change in (True, False)}
             runs = {change: {'id': 'run-' + task['id'], 'session_id': 'session-' + task['id'],
                              'executor': crew[task['id']]['id'], 'status': 'done', 'model': 'fixture',
-                             'effort': 'low', 'bot_version': 1}
+                             'effort': 'low', 'bot_version': 2 if change else 1}
                     for change, task in tasks.items()}
             history = {task['id']: [] for task in tasks.values()}
 
@@ -1180,6 +1201,12 @@ class M2WorkNavigationTests(unittest.TestCase):
 
                 def seed_crew(self, bot):
                     return crew
+
+                def request(self, method, path, body, extra_headers):
+                    self_outer.assertEqual((method, path, extra_headers),
+                                           ('PUT', '/v1/bots/change', {'If-Match': '\"1\"'}))
+                    self_outer.assertEqual(body, {'name': 'change'})
+                    return 200, {**body, 'id': 'change', 'version': 2}
 
                 def stage_handoff(self, run):
                     self_outer.assertEqual(run['id'], runs[True]['id'])
@@ -1191,7 +1218,8 @@ class M2WorkNavigationTests(unittest.TestCase):
                     for change, task in tasks.items():
                         if path == f"/v1/tasks/{task['id']}/runs":
                             active = {**runs[change], 'status': 'done' if (root / 'release').exists() else 'running'}
-                            previous = [{'executor': crew['quota']['id'], 'status': 'failed'}] if change else []
+                            previous = [{'id': 'previous-change', 'executor': crew['quota']['id'],
+                                         'status': 'failed', 'bot_version': first_version}] if change else []
                             return {'items': previous + [active]}
                         if path == f"/v1/tasks/{task['id']}/reviews":
                             return {'items': history[task['id']]}
@@ -1229,13 +1257,17 @@ class M2WorkNavigationTests(unittest.TestCase):
                         self_outer.assertEqual(text, 'UI派活')
 
                 def contains(self, text, *, exact=False):
-                    if (text, exact) == ('看板', True):
-                        return self.in_work and self.board
-                    # The no-window simulation has no detail text tree; the window
-                    # run is where the detail's version label is checked.
-                    return False
+                    if (text, exact) == ('v2', True):
+                        return self.in_work and not self.board and first_version != 2 and not hide_version
+                    self_outer.assertEqual((text, exact), ('看板', True))
+                    return self.in_work and self.board
 
                 def element(self, identifier):
+                    if identifier.startswith('work-run-version-'):
+                        self_outer.assertIn(identifier, ('work-run-version-previous-change',
+                                                         'work-run-version-run-change', 'work-run-version-run-read'))
+                        return (identifier == 'work-run-version-run-change' and
+                                first_version != 2 and not hide_version)
                     if identifier.startswith('work-task-'):
                         return self.in_work
                     if identifier.startswith('work-card-'):
@@ -1296,6 +1328,8 @@ class M2WorkNavigationTests(unittest.TestCase):
             milestones.m2_work(ui, lead)
             self.assertEqual(ui.cards, ['change', 'read', 'change', 'change', 'read'])
             self.assertEqual(ui.notes, [('change', 'rework'), ('change', 'pass'), ('read', 'pass')])
+            with self.assertRaises(AssertionError):
+                ui.contains('未预期的查询')
 
 
 class E1Tests(unittest.TestCase):
@@ -1459,6 +1493,7 @@ class E1Tests(unittest.TestCase):
                     service.start()
                     lead = service.seed()
                     crew = service.seed_crew(lead)
+                    milestones.prepare_work_version_fixture(service, crew)
 
                     def open_session(bot):
                         code, session = service.request('POST', '/v1/sessions',
@@ -1510,6 +1545,7 @@ class E1Tests(unittest.TestCase):
 
                     run.wait_for(lambda: len(runs(changed)) == 2 and runs(changed)[-1]['status'] == 'running'
                                  and runs(checked)[-1]['status'] == 'running', '额度耗尽后两位执行者并行', 15)
+                    self.assertEqual([r['bot_version'] for r in runs(changed)], [1, 2])
                     (service.root / 'release').touch()
                     run.wait_for(lambda: all(runs(t)[-1]['status'] == 'done' for t in tasks), '两次 fake 交回', 15)
                     self.assertIn(HANDOFFS[True], (service.workspace / 'change' / ARTIFACT).read_text())

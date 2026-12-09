@@ -285,36 +285,34 @@ struct WorkView: View {
     /// Only a complete read may say there is nothing; a failure offers a read again.
     @ViewBuilder private var boardEmpty: some View {
         VStack(spacing: Space.s) {
-            if !model.tasks.isEmpty {
-                // Tasks exist but their project state is still unread, so no card may
-                // enter a column yet. Never call this board empty.
-                ProgressView()
-                Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
-            } else {
-                switch model.listPhase {
-                case .none, .loading:
+            switch model.listPhase {
+            case .none, .loading:
+                if model.listShowsProgress {
+                    ProgressView()
+                    Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                }
+            case .failed:
+                Text("读不到活的列表").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Button("重新读取") { Task { await model.refresh() } }
+                    .accessibilityIdentifier("work-board-retry")
+            case .loaded:
+                if !model.tasks.isEmpty {
+                    // Project state for a newly received task is not ready yet.
                     if model.listShowsProgress {
                         ProgressView()
                         Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
                     }
-                case .failed:
-                    Text("读不到活的列表").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                } else if model.unreadableTasks > 0 {
+                    Text("有 \(model.unreadableTasks) 件活读不到").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     Button("重新读取") { Task { await model.refresh() } }
                         .accessibilityIdentifier("work-board-retry")
-                case .loaded:
-                    // A partial read cannot call the board empty.
-                    if model.unreadableTasks > 0 {
-                        Text("有 \(model.unreadableTasks) 件活读不到").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                        Button("重新读取") { Task { await model.refresh() } }
-                            .accessibilityIdentifier("work-board-retry")
+                } else {
+                    Text("还没有活").font(.system(size: 15, weight: .semibold))
+                    if let onOpenConversation {
+                        Button("去对话", action: onOpenConversation)
+                            .accessibilityIdentifier("work-open-conversation")
                     } else {
-                        Text("还没有活").font(.system(size: 15, weight: .semibold))
-                        if let onOpenConversation {
-                            Button("去对话", action: onOpenConversation)
-                                .accessibilityIdentifier("work-open-conversation")
-                        } else {
-                            Text("去对话").foregroundStyle(ShellPalette.soft(scheme == .dark))
-                        }
+                        Text("去对话").foregroundStyle(ShellPalette.soft(scheme == .dark))
                     }
                 }
             }
