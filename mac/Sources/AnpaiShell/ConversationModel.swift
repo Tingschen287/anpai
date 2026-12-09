@@ -800,8 +800,13 @@ final class ConversationModel {
         } catch { await reconcileUnknownStart(pending) }
     }
     private func completeStart(_ pending: PendingStart, session: AnpaiAPI.Session) {
-        guard pendingStarts[pending.conversationKey]?.key == pending.key, session.bot_id == pending.body.bot_id,
-              session.workdir == pending.body.workdir else { return }
+        guard pendingStarts[pending.conversationKey]?.key == pending.key else { return }
+        guard session.bot_id == pending.body.bot_id, session.workdir == pending.body.workdir else {
+            // A reply that is not the conversation asked for confirms nothing; the same request stays.
+            setNotice("还没确认对话已打开", category: .start, for: pending.conversationKey)
+            if let mid = pending.openingMID { setEchoPhase(mid, .startUnconfirmed) }
+            return
+        }
         pendingStarts.removeValue(forKey: pending.conversationKey)
         if let mid = pending.openingMID, let i = echoes.firstIndex(where: { $0.id == mid }) {
             echoes[i].sessionID = session.id
