@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import AnpaiShell
@@ -69,5 +70,48 @@ struct LocalServiceTests {
         #expect(message.contains(config.python.path))
         #expect(!FileManager.default.fileExists(atPath: config.dataDirectory.path))
         launcher.stop()
+    }
+
+    /// W4: the failed page shows a sentence plus a retry, and keeps the raw error
+    /// for「详细」. The raw line in `state` is unchanged for the log.
+    @Test @MainActor func failedStartupOffersARetryAndKeepsTheDetail() async {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let config = LocalServiceConfiguration(environment: ["ANPAI_API_PORT": "59937"], home: home, resources: home)
+        let launcher = LocalServiceLauncher(configuration: config)
+        await launcher.start()
+        #expect(launcher.startAttempts == 1)
+        let failure = launcher.failure
+        #expect(failure?.reason == "本机服务没起来。")
+        #expect(failure?.detail.contains("Python 3.12") == true)
+        #expect((failure?.detail ?? "").contains(config.python.path))
+
+        await launcher.retry()
+        #expect(launcher.startAttempts == 2)
+        #expect(launcher.failure != nil)
+        launcher.stop()
+    }
+
+    /// A busy loopback port is the one start failure with a known next step.
+    @Test func occupiedPortIsRecognized() {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #expect(fd >= 0)
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, size) }
+        }
+        #expect(bound == 0)
+        withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &size) }
+        }
+        let port = Int(UInt16(bigEndian: address.sin_port))
+        #expect(port > 0)
+        #expect(LocalServiceLauncher.portIsInUse(port))
+        close(fd)
+        #expect(!LocalServiceLauncher.portIsInUse(port))
     }
 }

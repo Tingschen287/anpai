@@ -6,13 +6,76 @@ import Darwin
 
 @MainActor private enum AppRuntime {
     static let packaged = Bundle.main.bundleURL.pathExtension == "app"
+    /// The milestone harness starts this build and quits it from its own process.
+    /// A prompt it cannot press would only hang the run, so it is skipped there.
+    static let drivenByTestHarness = ProcessInfo.processInfo.environment["ANPAI_PACKAGE_TEST_MODE"] == "1"
     static let service = LocalServiceLauncher(configuration: LocalServiceConfiguration(
         resources: Bundle.main.resourceURL ?? Bundle.main.bundleURL,
         pythonPath: Bundle.main.object(forInfoDictionaryKey: "AnpaiPythonPath") as? String ?? "~/.local/bin/python3.12"))
 }
 
+/// The one reminder shown before quitting. Every line is a fixed sentence.
+struct QuitWarning: Equatable {
+    enum Kind: Equatable { case work, settings }
+    let kind: Kind
+    let title: String
+    let body: String
+    let canSave: Bool
+}
+
+enum QuitChoice { case cancel, quit, discard, save }
+
+enum QuitPrompt {
+    static func present(_ warning: QuitWarning) -> QuitChoice {
+        let alert = NSAlert()
+        alert.messageText = warning.title
+        alert.informativeText = warning.body
+        alert.alertStyle = .warning
+        switch warning.kind {
+        case .work:
+            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: "仍然退出")
+        case .settings where warning.canSave:
+            alert.addButton(withTitle: "保存")
+            alert.addButton(withTitle: "不保存")
+            alert.addButton(withTitle: "取消")
+        case .settings:
+            alert.addButton(withTitle: "不保存")
+            alert.addButton(withTitle: "取消")
+        }
+        // Wait for the person: Return takes the default, which never quits by accident.
+        alert.buttons.first?.keyEquivalent = "\r"
+        let response = alert.runModal()
+        switch warning.kind {
+        case .work:
+            return response == .alertFirstButtonReturn ? .cancel : .quit
+        case .settings where warning.canSave:
+            switch response {
+            case .alertFirstButtonReturn: return .save
+            case .alertSecondButtonReturn: return .discard
+            default: return .cancel
+            }
+        case .settings:
+            return response == .alertFirstButtonReturn ? .discard : .cancel
+        }
+    }
+}
+
 @MainActor final class AppLifecycle: NSObject, NSApplicationDelegate {
     private var terminateSignal: (any DispatchSourceProtocol)?
+    /// Set by the SIGTERM handler. Logout and shutdown arrive the same way and
+    /// must quit without asking; `tests/ui` closes the App this way too.
+    private(set) var systemAskedToQuit = false
+    private var quitConfirmed = false
+    var activity = TerminationActivity.shared
+    /// Replaced in tests; the real one is a modal alert.
+    var askBeforeQuitting: @MainActor (QuitWarning) -> QuitChoice = QuitPrompt.present
+
+    enum TerminationDecision: Equatable {
+        case now
+        case ask(QuitWarning)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Shell-driven launches should have the same cleanup as the normal Quit command.
         signal(SIGTERM, SIG_IGN)
@@ -23,10 +86,57 @@ import Darwin
 
     // The source must deliver events on the main queue.
     func installTerminationSource(_ source: any DispatchSourceProtocol, terminate: @escaping @MainActor () -> Void) {
-        source.setEventHandler { MainActor.assumeIsolated { terminate() } }
+        source.setEventHandler { MainActor.assumeIsolated {
+            self.systemAskedToQuit = true
+            terminate()
+        } }
         source.resume()
         terminateSignal = source
     }
+
+    /// Ask only when work would be lost, and never for a system quit.
+    func terminationDecision() -> TerminationDecision {
+        guard !quitConfirmed, !systemAskedToQuit, !AppRuntime.drivenByTestHarness else { return .now }
+        if let title = activity.unsavedSettingsTitle {
+            return .ask(QuitWarning(kind: .settings, title: title,
+                                    body: "不保存的话，这些改动会丢掉。",
+                                    canSave: activity.saveUnsavedSettings != nil))
+        }
+        guard activity.hasWorkInFlight else { return .now }
+        return .ask(QuitWarning(kind: .work, title: Self.workTitle(activity.busyWorkers),
+                                body: "停下的那一轮不会自己接着做。", canSave: false))
+    }
+
+    nonisolated static func workTitle(_ names: [String]) -> String {
+        guard let name = names.first else { return "还有员工在干活，退出会把它们停下" }
+        return names.count == 1 ? "\(name)还在干活，退出会把它停下" : "还有 \(names.count) 个员工在干活，退出会把它们停下"
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        shouldTerminate() ? .terminateNow : .terminateCancel
+    }
+
+    /// Returns true when the App may quit now. Split from the AppKit reply so the
+    /// decision can be exercised without starting AppKit.
+    func shouldTerminate() -> Bool {
+        switch terminationDecision() {
+        case .now:
+            return true
+        case .ask(let warning):
+            switch askBeforeQuitting(warning) {
+            case .cancel:
+                return false
+            case .quit, .discard:
+                quitConfirmed = true
+                return true
+            case .save:
+                guard activity.saveUnsavedSettings?() == true else { return false }
+                quitConfirmed = true
+                return true
+            }
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) { AppRuntime.service.stop() }
 }
 
@@ -99,7 +209,7 @@ struct AnpaiApp: App {
                 } else {
                     switch service.state {
                     case .starting: ProgressView("正在启动本机服务…")
-                    case .failed(let message): Text(message).textSelection(.enabled).padding()
+                    case .failed: ServiceFailureView(service: service)
                     case .ready: EmptyView()
                     }
                 }
@@ -110,6 +220,31 @@ struct AnpaiApp: App {
             }
         }
         .defaultSize(width: 1440, height: 900)
+    }
+}
+
+/// W4: a failed start is not a dead end. The person retries or quits, and the
+/// raw error stays behind「详细」.
+private struct ServiceFailureView: View {
+    let service: LocalServiceLauncher
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            Text(service.failure?.reason ?? "本机服务没起来。")
+                .font(.headline)
+            if let detail = service.failure?.detail {
+                DisclosureGroup("详细") {
+                    Text(detail).font(.caption).textSelection(.enabled)
+                }
+            }
+            HStack(spacing: Space.xs) {
+                Button("再试一次") { Task { await service.retry() } }
+                Button("退出") { NSApplication.shared.terminate(nil) }
+            }
+            .padding(.top, Space.xs)
+        }
+        .padding()
+        .frame(maxWidth: 560, alignment: .leading)
     }
 }
 

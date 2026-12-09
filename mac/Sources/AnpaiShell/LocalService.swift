@@ -2,6 +2,29 @@ import Darwin
 import Foundation
 import Observation
 
+/// What the window still has in flight. The shell fills this in; the quit guard
+/// only reads the snapshot, so quitting never waits on the network.
+@MainActor
+public final class TerminationActivity {
+    /// The one the running App reads. Views update it; quitting only reads it.
+    public static let shared = TerminationActivity()
+
+    /// Names of the staff answering right now.
+    public var busyWorkers: [String] = []
+    /// A send or an answer whose receipt never came back.
+    public var hasUnconfirmedReply = false
+    /// The board still shows work in progress.
+    public var hasRunningWork = false
+    /// The title of the settings reminder; nil when nothing is unsaved.
+    public var unsavedSettingsTitle: String?
+    /// Saves those drafts. Without it the reminder cannot offer「保存」.
+    public var saveUnsavedSettings: (@MainActor () -> Bool)?
+
+    public init() {}
+
+    public var hasWorkInFlight: Bool { !busyWorkers.isEmpty || hasUnconfirmedReply || hasRunningWork }
+}
+
 /// The window and its service must use the same data directory and port.
 public struct LocalServiceConfiguration {
     public let dataDirectory: URL
@@ -39,11 +62,27 @@ public struct LocalServiceConfiguration {
     }
 }
 
+/// What the window can tell the person when the service does not come up.
+/// `State.failed` keeps the raw line for logs; the window shows this instead.
+public struct LocalServiceFailure: Equatable {
+    public let reason: String
+    public let detail: String
+
+    public init(reason: String, detail: String) {
+        self.reason = reason
+        self.detail = detail
+    }
+}
+
 /// Owns only the process it starts. A pre-existing service is never terminated here.
 @MainActor @Observable
 public final class LocalServiceLauncher {
     public enum State: Equatable { case starting, ready, failed(String) }
     public private(set) var state: State = .starting
+    /// The window's wording for a failed start, with the raw error kept for「详细」.
+    public private(set) var failure: LocalServiceFailure?
+    /// How many times a start was attempted; a retry is one more attempt.
+    public private(set) var startAttempts = 0
     private let configuration: LocalServiceConfiguration
     private var child: Process?
     private var started = false
@@ -70,14 +109,49 @@ public final class LocalServiceLauncher {
         FileHandle.standardError.write(Data("Anpai service ready: \(ownership)\n".utf8))
     }
 
-    private func reportFailure(_ message: String) {
+    private func reportFailure(_ message: String, detail: String? = nil) {
+        let busy = detail == nil && Self.portIsInUse(configuration.port)
+        failure = LocalServiceFailure(
+            reason: busy
+                ? "端口 \(configuration.port) 被占用。关掉占用它的程序，再点「再试一次」。"
+                : "本机服务没起来。",
+            detail: detail ?? message)
         state = .failed(message)
         FileHandle.standardError.write(Data("Anpai service error: \(message)\n".utf8))
+    }
+
+    /// True when something already listens on the loopback port, which is the one
+    /// failure with an obvious next step.
+    nonisolated static func portIsInUse(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(UInt16(port).bigEndian)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, size) }
+        }
+        return bound != 0 && errno == EADDRINUSE
+    }
+
+    /// The failed page's「再试一次」: forget the last attempt and start over.
+    public func retry() async {
+        guard case .failed = state else { return }
+        child = nil
+        started = false
+        stopping = false
+        failure = nil
+        state = .starting
+        await start()
     }
 
     public func start() async {
         guard !started else { return }
         started = true
+        startAttempts += 1
         let fm = FileManager.default
         if await ready() { reportReady("existing"); return }
         guard fm.isExecutableFile(atPath: configuration.python.path) else {

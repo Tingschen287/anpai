@@ -398,6 +398,17 @@ func dismiss(_ tree: Tree, confirmation: Confirmation?) -> [String: Any] {
 
 func error(_ code: String) -> [String: Any] { ["ok": false, "error": code] }
 
+/// The window may ask before quitting while work is in flight. A test that
+/// quits the App has no one to answer, so it answers「仍然退出」. This does not
+/// change `dismiss`: the alert's own buttons are the only way past it.
+func confirmQuit(_ tree: Tree) -> [String: Any] {
+    guard let modal = tree.modals.last else { return ["ok": true, "state": "clear"] }
+    let local = Tree(modal, scope: tree.scope)
+    guard let button = local.select(["title": "仍然退出"], action: "press", buttonOnly: true) else {
+        return error("MODAL_UNCLOSABLE")
+    }
+    return actionReply(tree.scope.press(button), success: "closed")
+}
 func actionReply(_ result: AXError, success: String = "pressed") -> [String: Any] {
     result == .success ? ["ok": true, "state": success] : error("AX_\(result.rawValue)")
 }
@@ -478,6 +489,8 @@ struct Driver {
         switch command {
         case "dismiss":
             return dismiss(tree, confirmation: confirmation)
+        case "confirm-quit":
+            return confirmQuit(tree)
         case "arm_confirmation":
             confirmation = Confirmation(trigger: request["trigger"] as? String ?? "", prior: tree.modals)
             return confirmation == nil ? error("INVALID_REQUEST") : ["ok": true]
