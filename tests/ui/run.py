@@ -79,7 +79,7 @@ def scenarios(ui, bot):
         ui.stop_turn(turn)
         wait_for(lambda: ui.turn_state(turn) in ('interrupted', 'failed'),
                  '旧轮打断后以非成功结清')
-        wait_for(lambda: ui.contains('已打断') or ui.contains('失败'), '界面显示已打断或失败')
+        wait_for(lambda: ui.contains('已打断') or ui.contains('出错了'), '界面显示已打断或失败')
         ui.send('UI下一轮')
         ui.wait_text('UI-OK')
         def history():
@@ -128,7 +128,7 @@ def scenarios(ui, bot):
         ui.restart_running_turn(turn)
         wait_for(lambda: any(s['state'] == 'unknown' and s['id'] == turn.session_id
                              for s in ui.bot_sessions(bot)), '重启后状态未知')
-        ui.wait_text('状态未知', 40)
+        ui.wait_text('状态不明', 40)
         ui.open_session(bot, 'conversation-resume', resume_from=turn.session_id)
         resumed = ui.send('UI续接：最初的标记？')
         ui.wait_text(RESUMED_MARKER, label='续接后的标记')
@@ -142,8 +142,8 @@ def scenarios(ui, bot):
         ui.restart_running_turn(turn)
         wait_for(lambda: any(s['id'] == turn.session_id and s['state'] == 'unknown' for s in ui.bot_sessions(bot)),
                  '新建前旧会话在服务重启后状态未知')
-        ui.wait_text('状态未知', 40)
-        ui.open_session(bot, 'conversation-start')
+        ui.wait_text('状态不明', 40)
+        ui.open_session(bot, 'conversation-new')
         return '从状态未知的新建会话按钮建立新会话。'
 
     suite.run('m1-2', default_bot)

@@ -205,7 +205,7 @@ class UI:
         self.lead(bot)
 
         def input_state():
-            if self.element('conversation-start', action='press'):
+            if self.element('conversation-new', action='press'):
                 return 'start'
             current = self.latest(bot)
             if current is not None and current['id'] in self.sessions and self.element('conversation-input', action='set'):
@@ -221,7 +221,7 @@ class UI:
                 self.stop_turn(turn)
             state = wait_for(input_state, '会话可写或可新建', 15)
         if state == 'start':
-            self.open_session(bot, 'conversation-start')
+            self.open_session(bot, 'conversation-new')
             wait_for(lambda: self.element('conversation-input', action='set'), '新会话可写', 35)
         current = self.latest(bot)
         require(current is not None and current['id'] in self.sessions, '就绪会话不属于本轮')

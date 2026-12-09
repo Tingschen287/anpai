@@ -2,7 +2,7 @@
   "identifier_patterns": [
     "section-(?:conversation|staff)|rail-logo|decisions|main-title|lead-(?:main|[a-f0-9]{32})",
     "decision-(?:confirm|d-[a-f0-9]{32}-(?:option-[0-9]+|submit))",
-    "conversation-(?:start|input|send|stop|resume|confirm-resume|stop-[a-f0-9]{32}-[a-f0-9]{32})",
+    "conversation-(?:new|input|send|stop|resume|confirm-resume|stop-[a-f0-9]{32}-[a-f0-9]{32})",
     "bot-(?:add|edit|search|name|role(?:-lead|-worker|-reviewer)?|studio|brief|cancel|save|executor-add|executor-[0-9]+-(?:cli|model|effort|up|down|remove))",
     "work-(?:section|refresh|view-toggle|content-close|(?:task|card)-[a-f0-9]{32}|handoff-[a-f0-9]{32}-[a-f0-9]{64}|review-[a-f0-9]{32}-notes|evidence-[a-f0-9]{64})"
   ],

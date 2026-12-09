@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 
@@ -157,10 +158,20 @@ struct ConversationList: View {
     }
 }
 
+enum ComposerKeys {
+    /// How long a newly shown stop control ignores clicks, so a double click on Send cannot stop the turn.
+    static let stopGuard = Duration.milliseconds(500)
+    /// An input method that is still choosing characters owns the Return key.
+    @MainActor static func composing() -> Bool {
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
+    }
+}
+
 struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
     @State private var editing = false
+    @State private var armedStop: String?
     @Environment(\.colorScheme) private var scheme
     private func status(_ state: String) -> String {
         switch state {
@@ -175,6 +186,71 @@ struct ConversationView: View {
         case "ended": "已结束"
         default: "状态不明"
         }
+    }
+    private func echoRetries(_ phase: ConversationModel.Echo.Phase) -> Bool {
+        model.currentEchoes.contains { $0.phase == phase }
+    }
+    private func bubble(_ row: ConversationModel.History, width: CGFloat) -> some View {
+        HStack {
+            if row.outgoing { Spacer(minLength: 60) }
+            Group {
+                if row.failedBody != nil {
+                    HStack {
+                        Text("读取失败")
+                        Button("重试") { Task { await model.retryHistoryBody(row.id) } }
+                            .accessibilityIdentifier("conversation-retry-body-\(row.id)")
+                    }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                } else {
+                    PlainExternalText(value: row.text)
+                }
+            }.padding(Space.s).frame(maxWidth: width * 0.78, alignment: .leading)
+                .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            if !row.outgoing { Spacer(minLength: 60) }
+        }
+    }
+    /// Your own text, faint until the service confirms it, with where it is underneath.
+    private func echoBubble(_ echo: ConversationModel.Echo, width: CGFloat) -> some View {
+        VStack(alignment: .trailing, spacing: Space.xxs) {
+            bubble(.init(id: echo.id, text: echo.text, outgoing: true), width: width)
+                .opacity(echo.phase == .sent ? 1 : 0.55)
+            if let line = echo.line {
+                HStack(spacing: Space.xs) {
+                    Text(line)
+                    switch echo.phase {
+                    case .failed: Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSubmit)
+                    case .sendUnconfirmed: Button("再试一次") { Task { await model.retrySend() } }.disabled(model.busy)
+                    case .startUnconfirmed: Button("再试一次") { Task { await model.startSession() } }.disabled(model.busy)
+                    default: EmptyView()
+                    }
+                }.font(.system(size: 11))
+                    .foregroundStyle([.failed, .sendUnconfirmed, .startUnconfirmed].contains(echo.phase)
+                                     ? ShellPalette.blockedText(scheme == .dark) : ShellPalette.soft(scheme == .dark))
+            }
+        }.frame(maxWidth: .infinity, alignment: .trailing).accessibilityIdentifier("conversation-echo-\(echo.id)")
+    }
+    /// Send and stop share one fixed place; stop ignores clicks for its first half second.
+    @ViewBuilder private var sendOrStop: some View {
+        Group {
+            if let turn = model.activeTurn, turn.state == "running" {
+                let key = turn.sessionID + "-" + turn.id
+                Button { Task { await model.interrupt() } } label: { Image(systemName: "stop.circle.fill").font(.system(size: 24)) }
+                    .buttonStyle(.plain).help("打断")
+                    .disabled(model.busy || model.retryInterruptAvailable || armedStop != key)
+                    .keyboardShortcut(".", modifiers: .command)
+                    .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
+                    .task(id: key) {
+                        armedStop = nil
+                        try? await Task.sleep(for: ComposerKeys.stopGuard)
+                        if !Task.isCancelled { armedStop = key }
+                    }
+            } else {
+                let empty = model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
+                    .buttonStyle(.plain).help(empty ? "发送" : model.sendBlockedReason ?? "发送")
+                    .disabled(!model.canSubmit || empty)
+                    .accessibilityIdentifier("conversation-send")
+            }
+        }.frame(width: 28, height: 28)
     }
     var body: some View {
         @Bindable var model = model
@@ -199,16 +275,18 @@ struct ConversationView: View {
                         }
                     }.labelsHidden().frame(maxWidth: 210)
                 }
-                if model.selectedSession?.state == "unknown" {
+            }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
+            if model.selectedSession?.state == "unknown" {
+                HStack {
+                    Text("上次的对话中断了，最后一轮不知道做完没有")
+                    Spacer()
                     Button("接着聊") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
                         .accessibilityIdentifier("conversation-resume")
-                }
-                if model.canStartNewSession && !model.retryStartAvailable {
-                    Button(model.selectedSession == nil ? "启动会话" : "新建会话") { Task { await model.startSession() } }
-                        .disabled(model.busy || model.connection != .connected)
-                        .accessibilityIdentifier("conversation-start")
-                }
-            }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
+                    Button("新对话") { Task { await model.startSession() } }
+                        .disabled(model.busy || model.connection != .connected || model.retryStartAvailable)
+                        .accessibilityIdentifier("conversation-new")
+                }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
+            }
             if let status = model.leaseStatus {
                 HStack { Text(status); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
                     .font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
@@ -243,31 +321,18 @@ struct ConversationView: View {
               ScrollViewReader { proxy in
                ScrollView {
                 VStack(alignment: .leading, spacing: Space.m) {
+                    let drawnByTurns = model.repliesDrawnByTurns
+                    let drawn = Set(drawnByTurns.values.joined().map(\.id))
                     ForEach(model.timeline) { item in
                       switch item {
                       case .message(let row):
-                        HStack {
-                            if row.outgoing { Spacer(minLength: 60) }
-                            Group {
-                                if row.failedBody != nil {
-                                    HStack {
-                                        Text("读取失败")
-                                        Button("重试") { Task { await model.retryHistoryBody(row.id) } }
-                                            .accessibilityIdentifier("conversation-retry-body-\(row.id)")
-                                    }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                } else {
-                                    PlainExternalText(value: row.text)
-                                }
-                            }.padding(Space.s).frame(maxWidth: geometry.size.width * 0.78, alignment: .leading)
-                                .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                            if !row.outgoing { Spacer(minLength: 60) }
-                        }
+                        if !drawn.contains(row.id) { bubble(row, width: geometry.size.width) }
+                      case .echo(let echo):
+                        echoBubble(echo, width: geometry.size.width)
                       case .gap(let gap):
                         Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
                             .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
                       case .turn(let turn):
-                        let persisted = model.outputIsInHistory(turn)
-                        if !turn.text.isEmpty && !persisted { PlainExternalText(value: turn.text).padding(Space.s) }
                         ForEach(turn.tools) { tool in
                             DisclosureGroup {
                                 if !tool.call.isEmpty { PlainExternalText(value: tool.call) }
@@ -282,6 +347,12 @@ struct ConversationView: View {
                                     }
                                 }
                             }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                        }
+                        // The reply is drawn where its stored record will be, owned by the turn.
+                        if let replies = drawnByTurns[turn.id] {
+                            ForEach(replies) { bubble($0, width: geometry.size.width) }
+                        } else if !turn.text.isEmpty && !model.outputIsInHistory(turn) {
+                            bubble(.init(id: "reply-" + turn.id, text: turn.text, outgoing: false, turnID: turn.id), width: geometry.size.width)
                         }
                         if turn.state != "succeeded" && turn.state != "history" {
                             VStack(alignment: .leading, spacing: Space.xs) {
@@ -299,35 +370,46 @@ struct ConversationView: View {
                }
                .onChange(of: model.currentTurns) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
                .onChange(of: model.history.map(\.id)) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
+               .onChange(of: model.currentEchoes.map(\.id)) { _, _ in proxy.scrollTo("conversation-bottom", anchor: .bottom) }
               }
             }
             if model.unreadableMessages > 0 {
                 Text("消息读取失败：\(model.unreadableMessages)").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     .accessibilityIdentifier("conversation-history-failures")
             }
-            if let message = model.conversationMessage {
+            if let message = model.footerMessage {
                 HStack {
                     Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     Spacer()
-                    if model.retrySendAvailable { Button("再试一次") { Task { await model.retrySend() } } }
+                    if model.retrySendAvailable && !echoRetries(.sendUnconfirmed) { Button("再试一次") { Task { await model.retrySend() } } }
                     if model.retryResumeAvailable { Button("再试一次") { Task { await model.retryResume() } } }
-                    if model.retryStartAvailable { Button("再试一次") { Task { await model.startSession() } } }
+                    if model.retryStartAvailable && !echoRetries(.startUnconfirmed) { Button("再试一次") { Task { await model.startSession() } } }
                     if model.retryInterruptAvailable { Button("再试一次") { Task { await model.retryInterrupt() } } }
                 }.font(.system(size: 12)).padding(.horizontal, Space.m)
             }
-            HStack(alignment: .bottom, spacing: Space.xs) {
-                TextEditor(text: $model.draft).font(.system(size: 14)).frame(minHeight: 60, maxHeight: 120)
-                    .disabled(!model.canSend)
-                    .accessibilityIdentifier("conversation-input")
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
-                if let turn = model.activeTurn, turn.state == "running" {
-                    Button { Task { await model.interrupt() } } label: { Image(systemName: "stop.fill") }
-                        .help("打断").disabled(model.busy || model.retryInterruptAvailable)
-                        .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
-                } else {
-                    Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
-                        .help("发送").disabled(!model.canSend || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityIdentifier("conversation-send")
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(alignment: .bottom, spacing: Space.xs) {
+                    TextEditor(text: $model.draft).font(.system(size: 14)).frame(minHeight: 60, maxHeight: 120)
+                        .disabled(!model.canType)
+                        .accessibilityIdentifier("conversation-input")
+                        .overlay(alignment: .topLeading) {
+                            if model.draft.isEmpty, let placeholder = model.inputPlaceholder {
+                                Text(placeholder).font(.system(size: 14)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                                    .padding(.horizontal, 5).allowsHitTesting(false)
+                            }
+                        }
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
+                        .onKeyPress(.return, phases: .down) { press in
+                            // ⇧↩ is a new line; ↩ while an input method is composing belongs to it.
+                            if press.modifiers.contains(.shift) || ComposerKeys.composing() { return .ignored }
+                            if model.canSubmit { Task { await model.send() } }
+                            return .handled
+                        }
+                    sendOrStop
+                }
+                if let reason = model.sendBlockedReason {
+                    Text(reason).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                        .accessibilityIdentifier("conversation-send-reason")
                 }
             }.padding(Space.m)
         }

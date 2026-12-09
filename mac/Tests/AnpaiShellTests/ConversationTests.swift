@@ -154,6 +154,11 @@ private actor ConversationTransport: APITransport {
     private let messageParked = TestLatch()
     var dropInterrupt = false
     var failInterruptChecks = false
+    var rejectMessage = false
+    var echoSent = false
+    var sentRows: [[String: Any]] = []
+    func rejectNextMessage() { rejectMessage = true }
+    func storeSentMessages() { echoSent = true }
     private enum Arrival: Hashable { case turnQuery, snapshot, heldCalibration, heldHistory, backoff, inboxResume, answer, streamEvents }
     private struct ArrivalWaiter {
         let after: Int
@@ -529,6 +534,8 @@ private actor ConversationTransport: APITransport {
         case ("/v1/sessions/s1/messages", true), ("/v1/sessions/s2/messages", true):
             let input = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
             var result = input; result["from"] = "human"; result["trust"] = "owner"; result["hop"] = 0
+            if rejectMessage { rejectMessage = false; throw APIClientError.remote(status: 409, code: "CONFLICT") }
+            if echoSent { sentRows.append(["seq": 3 + sentRows.count, "session_id": "s1", "created_at": "2026-11-09T00:00:02Z", "turn_id": "t1", "message": result]) }
             let receipt: [String: Any] = ["message": result, "turn": ["id": "t1", "session_id": path.contains("/s2/") ? "s2" : "s1", "state": "running", "started_at": "2026-11-09T00:00:00Z"]]
             if dropMessageResponse { dropMessageResponse = false; throw URLError(.networkConnectionLost) }
             if holdMessageResponse {
@@ -560,7 +567,7 @@ private actor ConversationTransport: APITransport {
             ]
             let after = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "after" }?.value
             let firstPage = paginateHistory && after == "0"
-            let items = malformedMessage && firstPage ? [[:]] : paginateHistory ? [rows[firstPage ? 0 : 1]] : rows
+            let items = malformedMessage && firstPage ? [[:]] : paginateHistory ? [rows[firstPage ? 0 : 1]] : rows + sentRows
             object = ["items": items, "next_after": firstPage ? 1 as Any : NSNull()]
         case ("/v1/sessions/s2/messages", false):
             object = ["items": newHistory ? [["seq": 3, "session_id": "s2", "created_at": "2026-11-09T00:00:02Z", "message": msg("m3", from: "human", to: "bot", body: "a")]] : [], "next_after": NSNull()] as [String: Any]
@@ -886,6 +893,141 @@ private enum BackoffIssueScope {
         #expect(send.value(forHTTPHeaderField: "Idempotency-Key") != nil)
         #expect(model.history.map(\.text) == ["中文🙂\n第一轮", "回复🙂"])
         #expect(model.history.map(\.outgoing) == [true, false])
+    }
+    // 链2：一条消息一个身份；回执一到就放开 busy。
+    @Test func busyEndsAtTheReceiptWhileTheHistoryReadContinues() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.draft = "回执一到就能打断"
+        await transport.pauseHistory()
+        let sending = Task { await model.send() }
+        try await transport.waitForHeldHistory()
+        #expect(!model.busy && model.activeTurn?.id == "t1" && model.activeTurn?.state == "running")
+        await transport.finishHistory()
+        try await BoundedWait.until("the send to finish") { await sending.value }
+        #expect(model.history.map(\.text) == ["中文🙂\n第一轮", "回复🙂"])
+    }
+    @Test func sendShowsAnEchoAtOnceThatTheStoredMessageReplacesByMid() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.storeSentMessages()
+        model.draft = "立即回显"
+        await transport.pauseMessageResponse()
+        let sending = Task { await model.send() }
+        try await transport.waitForMessageHold()
+        let echo = try #require(model.currentEchoes.first)
+        #expect(model.draft.isEmpty && echo.text == "立即回显" && echo.line == "发送中")
+        #expect(model.timeline.map(\.id) == ["echo-" + echo.id])
+        await transport.pauseHistory()
+        await transport.finishMessageResponse()
+        try await transport.waitForHeldHistory()
+        #expect(model.currentEchoes.first?.phase == .sent && model.currentEchoes.first?.line == nil)
+        #expect(model.timeline.map(\.id) == ["echo-" + echo.id, "turn-t1"])
+        await transport.finishHistory()
+        try await BoundedWait.until("the send to finish") { await sending.value }
+        let posted = try #require(await transport.requests.first { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" })
+        let body = try #require(JSONSerialization.jsonObject(with: posted.httpBody!) as? [String: Any])
+        #expect(body["mid"] as? String == echo.id)
+        #expect(model.echoes.isEmpty)
+        #expect(model.timeline.map(\.id) == ["message-m1", "message-m2", "message-" + echo.id, "turn-t1"])
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
+    }
+    @Test func aRefusedSendStaysInPlaceAndTriesAgainAsANewRequest() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.rejectNextMessage()
+        model.draft = "没送到的这句"
+        await model.send()
+        let failed = try #require(model.currentEchoes.first)
+        #expect(failed.phase == .failed && failed.line == "没送到" && failed.text == "没送到的这句")
+        #expect(model.message == "没送到" && model.footerMessage == nil && !model.retrySendAvailable && model.draft.isEmpty)
+        await model.retryEcho(failed.id)
+        let writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
+        try #require(writes.count == 2)
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") != writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(!model.currentEchoes.contains { $0.id == failed.id } && model.message == nil)
+    }
+    @Test func anUnconfirmedSendIsShownOnItsEchoAndRetriedWithTheSameRequest() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.loseMessageResponse()
+        model.draft = "不确定送到没有"
+        await model.send()
+        #expect(model.currentEchoes.first?.line == "还没确认消息送到" && model.footerMessage == nil && model.retrySendAvailable)
+        await model.retrySend()
+        #expect(model.currentEchoes.first?.phase == .sent && !model.retrySendAvailable)
+    }
+    @Test func withoutAConversationSendingOpensOneAndSendsOnceItIsIdle() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions = []; model.selectedSessionID = nil
+        await transport.includeSessionInList(state: "idle")
+        #expect(model.canType && !model.canSend && model.opensConversationOnSend && model.inputPlaceholder == nil)
+        model.draft = "开场就说"
+        await model.send()
+        #expect(model.selectedSessionID == "s2" && model.draft.isEmpty)
+        #expect(model.currentEchoes.first?.line == "正在打开对话…" && model.sendBlockedReason == nil)
+        try await BoundedWait.until("the opened conversation to take the message") { await model.waitForOpenings() }
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions" && $0.httpMethod == "POST" }.count == 1)
+        let writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s2/messages" && $0.httpMethod == "POST" }
+        try #require(writes.count == 1)
+        let body = try #require(JSONSerialization.jsonObject(with: writes[0].httpBody!) as? [String: Any])
+        #expect(body["mid"] as? String == model.currentEchoes.first?.id && body["to"] as? String == "bot")
+        #expect(model.currentEchoes.first?.phase == .sent)
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
+    }
+    @Test func anEndedConversationSaysSendingOpensANewOne() async throws {
+        let (model, transport, _, token) = try setup("ended"); defer { try? FileManager.default.removeItem(at: token) }
+        #expect(model.inputPlaceholder == "发消息会开一段新对话" && model.canSubmit)
+        await transport.includeSessionInList(state: "ended")
+        model.draft = "接着上次说"
+        await model.send()
+        #expect(model.selectedSessionID == "s2" && model.currentEchoes.first?.line == "正在开新对话…")
+        model.selectSession("s1", load: false)
+        #expect(model.currentEchoes.isEmpty)
+        try await BoundedWait.until("the opening watch to finish") { await model.waitForOpenings() }
+        #expect(model.echoes.first?.sessionID == "s2" && model.echoes.first?.phase == .failed)
+    }
+    @Test func anUnconfirmedOpeningRetriesTheSameStartAndKeepsTheText() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions = []; model.selectedSessionID = nil
+        await transport.loseStart()
+        model.draft = "别丢了这句"
+        await model.send()
+        #expect(model.currentEchoes.first?.line == "还没确认对话已打开" && model.retryStartAvailable)
+        #expect(model.footerMessage == nil && !model.opensConversationOnSend)
+        await transport.includeSessionInList(state: "idle")
+        await model.startSession()
+        try await BoundedWait.until("the opened conversation to take the message") { await model.waitForOpenings() }
+        let starts = await transport.requests.filter { $0.url?.path == "/v1/sessions" && $0.httpMethod == "POST" }
+        try #require(starts.count == 2)
+        #expect(starts[0].value(forHTTPHeaderField: "Idempotency-Key") == starts[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s2/messages" && $0.httpMethod == "POST" }.count == 1)
+        #expect(model.currentEchoes.first?.text == "别丢了这句" && model.currentEchoes.first?.phase == .sent)
+        try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
+    }
+    @Test func theInputStaysWritableWhileItAnswersAndSaysWhySendWaits() async throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        #expect(model.canType && !model.canSubmit && model.inputPlaceholder == "它还在答，可以先写下一句")
+        model.draft = "下一句"
+        #expect(model.sendBlockedReason == "等它答完再发")
+        await model.send()
+        #expect(model.draft == "下一句" && model.currentEchoes.isEmpty)
+        model.connection = .unavailable
+        #expect(model.sendBlockedReason == "连上本机服务后再发")
+        model.draft = ""
+        #expect(model.inputPlaceholder == "连不上本机服务，可以先写着")
+        let (unknown, _, _, other) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: other) }
+        unknown.draft = "先写着"
+        #expect(unknown.canType && unknown.sendBlockedReason == "它的状态不明，暂时发不了")
+        #expect(ComposerKeys.stopGuard == .milliseconds(500))
+    }
+    @Test func aStreamedReplyIsDrawnByItsTurnAndStaysThereOnceStored() throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        var turn = ConversationModel.Turn(id: "t1", sessionID: "s1")
+        turn.chunks[0] = "回复🙂"; turn.state = "succeeded"; turn.inputMID = "m1"
+        model.turns = [turn]
+        model.history = [.init(id: "m1", text: "问", outgoing: true)]
+        #expect(model.repliesDrawnByTurns.isEmpty && !model.outputIsInHistory(turn))
+        model.history.append(.init(id: "r1", text: "回复🙂", outgoing: false))
+        #expect(model.timeline.map(\.id) == ["message-m1", "turn-t1", "message-r1"])
+        #expect(model.repliesDrawnByTurns["t1"]?.map(\.id) == ["r1"])
     }
     @Test func draftsBelongToTheirBotAndSession() async throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
