@@ -135,6 +135,7 @@ class GrokConnector(ProcessLifecycle):
                     raise ConnectorError("SESSION_START_UNCONFIRMED")
                 confirm_native(session, session.native_id)
             turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
+            turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             try:
@@ -145,6 +146,8 @@ class GrokConnector(ProcessLifecycle):
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
+            if turn._rerun_input_guard is not None:
+                turn._rerun_input_guard.expect(len(prompt.data))
             # Grok emits its native id only in the final end record, which may
             # never arrive after an interrupt. Choose it before the first launch.
             if session.native_id is None:

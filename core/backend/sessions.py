@@ -3,9 +3,11 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from core.api.events import APIError
@@ -329,13 +331,26 @@ class Turn:
                 extra = {'_a19_usage': sample}
             self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload, extra=extra)
 
-    def finish(self, state, payload=None):
+    def finish(self, state, payload=None, *, precollect_unknown_artifacts=False):
         """succeeded only for a final non-error result; failed; unknown if it cannot be known."""
         if state not in ('succeeded', 'failed', 'unknown'):
             raise ValueError(state)
         hold(self.backend)
         finished = False
         with self.lock, self.backend.store._lock:
+            collected = None
+            if precollect_unknown_artifacts and state == 'unknown':
+                evidence = None
+                if self.scorecard_snapshot is not None:
+                    from .scorecard import capture
+                    evidence = capture(self.backend, self.scorecard_snapshot)
+                artifacts = ''
+                if self.artifact_callback is not None:
+                    try:
+                        artifacts = self.artifact_callback()
+                    except Exception:
+                        pass
+                collected = (evidence, artifacts)
             with atomic(self.backend.store):
                 self._flush()
                 current = self.backend.store.get_turn(self.id)['state']
@@ -346,7 +361,10 @@ class Turn:
                 self._event('done' if state == 'succeeded' else 'error', payload or {},
                             extra={'_a19_artifacts': artifact_evidence} if artifact_evidence else None)
                 if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
-                    self._close(state)
+                    if collected is None:
+                        self._close(state)
+                    else:
+                        self._close(state, collected)
                     finished = True
             if finished:
                 self._inbox_committed()
@@ -417,18 +435,26 @@ class Turn:
         if not late and self.include_tool_results and kind == 'tool_result' and isinstance(payload.get('content'), str):
             self.reply.append(payload['content'])
 
-    def _close(self, state):
+    def _close(self, state, collected=None):
         store, sid = self.backend.store, self.session['id']
-        if state == 'unknown' and self.scorecard_snapshot is not None:
-            from .scorecard import capture
-            if evidence := capture(self.backend, self.scorecard_snapshot):
+        if collected is None:
+            if state == 'unknown' and self.scorecard_snapshot is not None:
+                from .scorecard import capture
+                if evidence := capture(self.backend, self.scorecard_snapshot):
+                    self.backend.run_resolution.observe(
+                        self.id, 'artifacts', scrub(evidence, secrets=self.backend.intake.files.secrets))
+            if self.artifact_callback is not None:
+                try:
+                    artifacts = self.artifact_callback()
+                except Exception:
+                    artifacts = ''
+                if artifacts:
+                    self.reply.append(artifacts)
+        else:
+            evidence, artifacts = collected
+            if evidence:
                 self.backend.run_resolution.observe(
                     self.id, 'artifacts', scrub(evidence, secrets=self.backend.intake.files.secrets))
-        if self.artifact_callback is not None:
-            try:
-                artifacts = self.artifact_callback()
-            except Exception:
-                artifacts = ''
             if artifacts:
                 self.reply.append(artifacts)
         ref = None
@@ -468,6 +494,93 @@ class InterruptContext:
         return getattr(self.turn, name)
 
 
+def _rerun_not_sent(turn, payload, *, stop=False):
+    """Record a proven unsent rerun together with its action receipt."""
+    turn._rerun_send_outcome = 'not_sent'
+    if not stop or not turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False}):
+        turn.finish('failed', {**payload, 'started': False})
+    if (record := getattr(turn, '_rerun_not_sent', None)) is not None:
+        record()
+
+
+class _RerunInputGuard:
+    """Fence every asynchronous prompt write against grant revocation."""
+    def __init__(self, turn):
+        self.turn = turn
+        self.written = 0
+        self.expected = None
+        self.identity_unverified = False
+        self.done = threading.Event()
+
+    def expect(self, count):
+        self.expected = count
+
+    @contextmanager
+    def hold(self):
+        # This is the same lock order as dispatch and Turn.finish.
+        turn, store = self.turn, self.turn.backend.store
+        denied = False
+        uncertain = False
+        with turn.lock, store._lock:
+            with atomic(store):
+                try:
+                    if self.identity_unverified or store.get_turn(turn.id)['state'] != 'running':
+                        uncertain = True
+                        raise ValueError('process identity unavailable')
+                    turn._rerun_authorize()
+                except Exception:
+                    denied = True
+                    if not self.written and not uncertain:
+                        # A native process already exists. Record the action
+                        # evidence now, but let its pump finish the Turn only
+                        # after the process has been drained and inspected.
+                        turn._rerun_send_outcome = 'not_sent'
+                        if (record := getattr(turn, '_rerun_not_sent', None)) is not None:
+                            record()
+                if not denied:
+                    yield
+                    if self.expected is not None and self.written == self.expected:
+                        if (record := getattr(turn, '_rerun_confirm_sent', None)) is not None:
+                            record()
+            # Notify only after the authorizing transaction commits. A partial
+            # write is never proof that the complete input was delivered.
+            if denied or (self.expected is not None and self.written == self.expected):
+                if not denied:
+                    turn._rerun_send_outcome = 'sent'
+                self.done.set()
+        if denied:
+            # Raise only after any not-sent receipt commits.
+            from core.connectors.claude import ConnectorError as DriverError
+            raise DriverError('GRAPH_RERUN_UNCONFIRMED' if self.written or uncertain else 'GRAPH_RERUN_NOT_SENT')
+
+    def wrote(self, count):
+        self.written += count
+
+
+def rerun_input_guard(turn):
+    if getattr(turn, '_rerun_authorize', None) is None:
+        return None
+    turn._rerun_input_guard = _RerunInputGuard(turn)
+    return turn._rerun_input_guard
+
+
+def _enable_late_rerun_confirmation(turn):
+    candidate = getattr(turn, '_rerun_confirm_candidate', None)
+    if candidate is None:
+        return
+    with turn.lock:
+        sent = getattr(turn, '_rerun_send_outcome', None)
+        if sent == 'sent':
+            try:
+                with atomic(turn.backend.store):
+                    candidate()
+            except Exception:
+                turn._rerun_send_outcome = 'pending'
+                raise
+        elif sent in ('pending', 'attempting'):
+            turn._rerun_confirm_sent = candidate
+
+
 def dispatch(backend, turn, method, *args):
     """Hand a committed turn to its connector; a crashing connector leaves the turn unknown."""
     if method == 'send' and turn.session.get('origin') == 'event':
@@ -477,10 +590,14 @@ def dispatch(backend, turn, method, *args):
             return
     probe = getattr(backend, 'probe', None)
     if probe is not None and probe.defer(dispatch, backend, turn, method, *args):
+        if method == 'send':
+            _enable_late_rerun_confirmation(turn)
         return  # test mode: held until the pausing fault is cleared; the request still answers
     try:
         if method == 'send':
-            # Recheck after any delay, under the same lock as lease mutation and connector spawn.
+            # Preserve the process-local lease locks, but never hold a SQLite
+            # writer transaction across connector probing, spawn or send.
+            rerun_authorize = getattr(turn, '_rerun_authorize', None)
             with turn.lock, backend.store._lock:
                 # After close() began nothing would observe the CLI: the turn ends like one
                 # whose connector never started.
@@ -498,14 +615,54 @@ def dispatch(backend, turn, method, *args):
                                 raise StoreError('FORBIDDEN', '无法验证会话原岗位。')
                             backend.supervisor_gate.require_session(bot, {'cli': cli}, locked_definition=locked)
                         except StoreError as exc:
-                            turn.finish('failed', {'code': exc.code, 'reason': str(exc)})
+                            payload = {'code': exc.code, 'reason': str(exc)}
+                            if rerun_authorize is not None:
+                                _rerun_not_sent(turn, payload)
+                            else:
+                                turn.finish('failed', payload)
                             return
                     reason = connector_unavailable(driver, cli)
-                    if reason and driver is not UNCONFIGURED:
-                        turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': cli, 'reason': reason})
-                    else:
-                        driver.send(turn, *args)
+                    if reason and (driver is not UNCONFIGURED or rerun_authorize is not None):
+                        payload = {'code': 'CONNECTOR_NOT_CONFIGURED', 'cli': cli, 'reason': reason}
+                        if rerun_authorize is not None:
+                            _rerun_not_sent(turn, payload)
+                        else:
+                            turn.finish('failed', payload)
+                        return
+                    if rerun_authorize is not None:
+                        # The durable handoff and final grant check are atomic.
+                        # A subsequent revocation cannot recall a synchronous send.
+                        denied = False
+                        with atomic(backend.store):
+                            try:
+                                rerun_authorize()
+                                if not turn.writable():
+                                    raise ValueError('rerun turn or input lease is no longer writable')
+                            except Exception:
+                                turn._rerun_send_outcome = 'not_sent'
+                                if (record := getattr(turn, '_rerun_not_sent', None)) is not None:
+                                    record()
+                                denied = True
+                            if not denied:
+                                turn._rerun_handoff()
+                                turn._rerun_send_outcome = 'attempting'
+                        if denied:
+                            _rerun_not_sent(turn, {'code': 'GRAPH_RERUN_NOT_SENT'})
+                            return
+                    driver.send(turn, *args)
+                    if rerun_authorize is not None:
+                        turn._rerun_send_outcome = (
+                            'pending' if getattr(turn, '_rerun_async_input', False) else 'sent')
+                    if not getattr(turn, '_rerun_async_input', False):
+                        return
+                elif rerun_authorize is not None:
+                    _rerun_not_sent(turn, {'code': 'NOT_STARTED'}, stop=True)
                     return
+            if starting:
+                # The writer needs these locks to finish; never wait while holding them.
+                if not turn._rerun_input_guard.done.wait(2):
+                    _enable_late_rerun_confirmation(turn)
+                return
             if not turn.stopped('execution_stopped', {'code': 'NOT_STARTED', 'started': False}):
                 turn.finish('failed', {'code': 'NOT_STARTED'})
             return
@@ -895,7 +1052,7 @@ def record_process(backend, turn_id, process):
     """Persist the child identity before its outcome can be lost with this service process."""
     try:
         identity = observe_process(getattr(process, 'pid', None))
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
     if identity is None:
         return False
