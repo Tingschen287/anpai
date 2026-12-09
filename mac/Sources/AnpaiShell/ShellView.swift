@@ -30,19 +30,6 @@ public struct ShellView: View {
     @State private var eventsShown = false
     @State private var settingsPresentation = SettingsPresentation()
 
-    /// What the quit guard needs; worked out in `QuitWork` from the window's models.
-    private var quitWork: QuitWork { QuitWork(conversation: conversation, unsavedSettings: unsavedSettings) }
-
-    /// The settings reminder's title (14.2); only for edits that are not saved.
-    private var unsavedSettings: String? {
-        let dirty = pluginSettings.plugins.filter { pluginSettings.isDirty($0.id) }
-        if dirty.count == 1, let name = dirty.first?.displayName { return "\(name)的改动还没保存" }
-        if dirty.count > 1 { return "\(dirty.count) 个插件的改动还没保存" }
-        return pluginSettings.planDraft == nil ? nil : "定时计划还没保存"
-    }
-
-    private func publishQuitWork() { quitWork.publish(to: TerminationActivity.shared) }
-
     public var body: some View {
         GeometryReader { geometry in
             let dark = preferences.appearance.isDark
@@ -153,9 +140,7 @@ public struct ShellView: View {
         .preferredColorScheme(preferences.appearance.colorScheme)
         .onChange(of: state.route.section) { _, _ in decisionsShown = false; eventsShown = false }
         .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false; eventsShown = false } }
-        .onChange(of: quitWork) { _, _ in publishQuitWork() }
         .task {
-            publishQuitWork()
             let env = ProcessInfo.processInfo.environment
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
                 _ = await workspaceWizard.presentIfNeeded()
