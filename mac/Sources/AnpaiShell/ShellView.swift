@@ -139,18 +139,13 @@ public struct ShellView: View {
                     .alert(settingsPresentation.unsavedCloseTitle(pluginSettings),
                            isPresented: Binding(get: { settingsPresentation.showsUnsavedCloseAlert },
                                                 set: { if !$0 { settingsPresentation.cancelClose() } })) {
-                        Button("保存") {
-                            Task { await settingsPresentation.saveAndClose(state: state, model: pluginSettings) }
-                        }
-                        .disabled(settingsPresentation.closeSaveInFlight)
-                        .keyboardShortcut(.defaultAction)
-                        Button("不保存", role: .destructive) {
+                        Button("不保存，关掉", role: .destructive) {
                             settingsPresentation.discardAndClose(state: state, model: pluginSettings)
                         }
-                        .disabled(settingsPresentation.closeSaveInFlight)
-                        Button("取消", role: .cancel) { settingsPresentation.cancelClose() }
+                        Button("回到设置", role: .cancel) { settingsPresentation.cancelClose() }
+                            .keyboardShortcut(.defaultAction)
                     } message: {
-                        Text("不保存的话，这些改动会丢掉。")
+                        Text("现在关掉，设置里没存上的都会丢掉。")
                     }
             }
             .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {

@@ -11,7 +11,6 @@ public enum SettingsSection: String, Sendable, Equatable, Hashable {
 final class SettingsPresentation {
     var section: SettingsSection?
     private(set) var showsUnsavedCloseAlert = false
-    private(set) var closeSaveInFlight = false
 
     func open(_ target: SettingsSection, state: ShellState) {
         section = target
@@ -33,7 +32,6 @@ final class SettingsPresentation {
     }
 
     func requestClose(state: ShellState, model: PluginSettingsModel) {
-        guard !closeSaveInFlight else { return }
         if model.hasUnsavedChanges {
             showsUnsavedCloseAlert = true
         } else {
@@ -49,18 +47,6 @@ final class SettingsPresentation {
         guard model.discardUnsavedChanges() else { return }
         showsUnsavedCloseAlert = false
         setPresented(false, state: state)
-    }
-
-    func saveAndClose(state: ShellState, model: PluginSettingsModel) async {
-        guard !closeSaveInFlight else { return }
-        closeSaveInFlight = true
-        defer {
-            closeSaveInFlight = false
-            showsUnsavedCloseAlert = false
-        }
-        if await model.saveUnsavedChanges() {
-            setPresented(false, state: state)
-        }
     }
 }
 

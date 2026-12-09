@@ -934,8 +934,8 @@ struct M4PluginSettingsTests {
         let model = PluginSettingsModel(client: client)
         await model.reload()
         let displays = model.plans.map(\.displayScheduleAndTimezone)
-        #expect(displays.contains("每天 09:00 · Asia/Taipei"))
-        #expect(displays.contains("每天 09:00 · Europe/London"))
+        #expect(displays.contains("每天 09:00（Asia/Taipei）"))
+        #expect(displays.contains("每天 09:00（Europe/London）"))
         model.beginPlanReschedule("london")
         #expect(model.planDraft?.displayTimezone == "Europe/London")
     }
@@ -988,19 +988,25 @@ struct M4PluginSettingsTests {
 
     @MainActor @Test func confirmationWatermarkIsLabelledAsNominalSlot() async throws {
         let transport = SettingsTransport()
-        var plan = planJSON(id: "catch-up")
-        plan["last_confirmed_nominal_utc"] = "2026-12-09T10:15:00Z"
+        var catchUp = planJSON(id: "catch-up")
+        catchUp["last_confirmed_nominal_utc"] = "2026-12-09T10:15:00Z"
+        var london = planJSON(id: "london", timezone: "Europe/London")
+        london["last_confirmed_nominal_utc"] = "2026-12-09T10:15:00Z"
+        let unconfirmed = planJSON(id: "unconfirmed")
         await transport.queue("GET", "/v1/plugins", [try reply(page([try pluginJSON("schedule")]))])
-        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([plan]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([catchUp, london, unconfirmed]))])
         let (client, directory) = try makeSettingsClient(transport)
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PluginSettingsModel(client: client)
         await model.reload()
-        #expect(model.plans.first?.displayConfirmedLabel.hasPrefix("计划时段：") == true)
-        #expect(model.plans.first?.displayConfirmedLabel.hasPrefix("上次运行：") == false)
+        #expect(model.plans.first { $0.id == "catch-up" }?.displayConfirmedLabel
+                == "12月9日 18:15 到点的那一次已经跑了")
+        #expect(model.plans.first { $0.id == "london" }?.displayConfirmedLabel
+                == "12月9日 10:15 到点的那一次已经跑了")
+        #expect(model.plans.first { $0.id == "unconfirmed" }?.displayConfirmedLabel == "还没确认跑过")
     }
 
-    @MainActor @Test func unsavedCloseCanCancelDiscardOrSave() async throws {
+    @MainActor @Test func unsavedCloseCanCancelOrDiscardWithoutWrites() async throws {
         let transport = SettingsTransport()
         let graph = try pluginJSON("graph", enabled: true)
         await transport.queue("GET", "/v1/plugins", [try reply(page([graph]))])
@@ -1024,6 +1030,7 @@ struct M4PluginSettingsTests {
         #expect(!presentation.showsUnsavedCloseAlert)
         #expect(state.showsSettings)
         #expect(model.isDirty("graph"))
+        #expect(await transport.writes().isEmpty)
 
         presentation.requestClose(state: state, model: model)
         presentation.discardAndClose(state: state, model: model)
@@ -1036,11 +1043,14 @@ struct M4PluginSettingsTests {
         await transport.queue("PATCH", "/v1/plugins/graph", [
             try reply(try pluginJSON("graph", enabled: false, revision: 2)),
         ])
+        await transport.loseNextResponse("PATCH", "/v1/plugins/graph")
+        await model.save("graph")
+        model.setEnabled("graph", true)
+        #expect(await transport.writes().count == 1)
         presentation.requestClose(state: state, model: model)
-        await presentation.saveAndClose(state: state, model: model)
+        presentation.discardAndClose(state: state, model: model)
         #expect(!state.showsSettings)
-        #expect(!presentation.showsUnsavedCloseAlert)
-        #expect(!model.isDirty("graph"))
+        #expect(!model.hasUnsavedChanges)
         #expect(await transport.writes().count == 1)
 
         state.showsSettings = true
@@ -1050,6 +1060,8 @@ struct M4PluginSettingsTests {
         presentation.discardAndClose(state: state, model: model)
         #expect(!state.showsSettings)
         #expect(model.planDraft == nil)
+        #expect(model.plans.isEmpty)
+        #expect(await transport.writes().count == 1)
     }
 
     @MainActor @Test func latePlanReplayDoesNotReplaceNewerRevision() async throws {

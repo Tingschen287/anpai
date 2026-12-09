@@ -210,7 +210,7 @@ struct PluginSettingsView: View {
                     .foregroundStyle(ShellPalette.soft(dark))
             }
             if draft.mode == .reschedule {
-                Text("时区：" + draft.displayTimezone).font(.system(size: 11))
+                Text("按 " + draft.displayTimezone + " 时间").font(.system(size: 11))
                     .foregroundStyle(ShellPalette.soft(dark))
             }
             if draft.mode == .edit {

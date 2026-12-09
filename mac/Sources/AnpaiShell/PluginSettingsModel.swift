@@ -215,16 +215,21 @@ struct SchedulePlanEntry: Codable, Equatable, Identifiable, Sendable {
     var displayKind: String { SchedulePlanPresentation.kind(kind) }
     var displaySchedule: String { SchedulePlanPresentation.schedule(schedule) }
     var displayTimezone: String { PanelDisplayText.display(timezone) }
-    var displayScheduleAndTimezone: String { displaySchedule + " · " + displayTimezone }
-    var displayConfirmedLabel: String { "计划时段：" + (displayConfirmed ?? "—") }
+    var displayScheduleAndTimezone: String { displaySchedule + "（" + displayTimezone + "）" }
+    var displayConfirmedLabel: String {
+        guard let displayConfirmed else { return "还没确认跑过" }
+        return displayConfirmed + " 到点的那一次已经跑了"
+    }
     var displayConfirmed: String? {
         guard let raw = last_confirmed_nominal_utc else { return nil }
         guard let date = ISO8601DateFormatter().date(from: raw) else { return PanelDisplayText.display(raw) }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
-        formatter.timeZone = .current
+        let planZone = TimeZone(identifier: timezone)
+        formatter.timeZone = planZone ?? .current
         formatter.dateFormat = "M月d日 HH:mm"
-        return formatter.string(from: date)
+        let text = formatter.string(from: date)
+        return planZone == nil ? text + "（本机时间）" : text
     }
 }
 
@@ -434,18 +439,6 @@ final class PluginSettingsModel {
         for id in dirtyPluginIDs { discard(id) }
         cancelPlanDraft()
         return !hasUnsavedChanges
-    }
-
-    func saveUnsavedChanges() async -> Bool {
-        for id in dirtyPluginIDs {
-            await save(id)
-            if isDirty(id) { return false }
-        }
-        if hasUnsavedPlanChanges {
-            await savePlan()
-            if hasUnsavedPlanChanges { return false }
-        }
-        return true
     }
 
     /// Re-read installed plugins and plans. Called on open and after a service
