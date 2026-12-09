@@ -144,9 +144,13 @@ final class ConversationModel {
     private let now: () -> Date
     /// Waits out a failed calibration's backoff. Tests substitute a pause they release themselves.
     private let pause: @Sendable (Duration) async throws -> Void
+    /// Waits out the empty slot a newly opened conversation keeps before it writes 「正在读取…」.
+    private let slotDelay: @Sendable (Duration) async throws -> Void
     private let calibrations = InFlightLoads()
     private let polls = InFlightLoads()
     private let interruptRetries = InFlightLoads()
+    private let historyRereads = InFlightLoads()
+    private let snapshotRereads = InFlightLoads()
     private(set) var echoes: [Echo] = []
     private var leaseChecking = false
     private var leaseReadFailures: [String: Int] = [:]
@@ -182,6 +186,21 @@ final class ConversationModel {
     private var streamDecisionCursors: [String: AnpaiAPI.Cursor] = [:]
     var unreadableSnapshotRows = 0
     var unreadableMessages = 0
+    /// Whether an automatic re-read of the messages that did not come out is still running.
+    var unreadableMessagesRereading: Bool { historyRereads.count > 0 }
+    /// Whether an automatic re-read of the snapshot rows that did not come out is still running.
+    var snapshotRereading: Bool { snapshotRereads.count > 0 }
+    /// One automatic re-read per conversation: the first read that leaves messages out tries once more.
+    private var unreadableRereadUsed = false
+    /// Only the first snapshot read of a launch re-reads itself; later ones leave the entry to the reader.
+    private var sawFirstSnapshot = false
+    /// 换对象后的读取槽：300ms 内不写字，超过才写「正在读取…」；读完就收起。
+    enum TimelineReading: Equatable { case none, slot, reading }
+    private(set) var timelineReading: TimelineReading = .none
+    private var slotToken = 0
+    private var slotTask: Task<Void, Never>?
+    /// How long a newly opened conversation keeps an empty slot before it says it is reading.
+    static let readSlotWindow = Duration.milliseconds(300)
     private var streamGaps: [StreamGap] = []
     private var streamSessionCursors: [String: AnpaiAPI.Cursor] = [:]
     private var retryingBodies: Set<String> = []
@@ -350,8 +369,9 @@ final class ConversationModel {
         }
     }
     init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init,
-         pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
-        self.client = client; self.proof = proof; self.now = now; self.pause = pause
+         pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         slotDelay: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.client = client; self.proof = proof; self.now = now; self.pause = pause; self.slotDelay = slotDelay
         self.work = WorkModel(client: client)
         self.events = EventModel(client: client)
     }
@@ -467,6 +487,13 @@ final class ConversationModel {
             work.bots = bots
             mergeConversationSnapshot(snapshot, cursor: cursor)
             events.replace(snapshot.objects.events ?? [])
+            // 首读有行没读出来时自己补读一次；之后的快照留给「重新读取」（X4）。
+            let firstRead = !sawFirstSnapshot
+            sawFirstSnapshot = true
+            if firstRead, snapshot.unreadableRows > 0, !snapshotRereading, calibrationTask == nil,
+               calibrationPending.isEmpty, decisionCalibrationPending == nil {
+                snapshotRereads.track { [self] in await performSnapshotReread() }
+            }
             if streamNotice?.category == .stream { streamNotice = nil }
             if !bots.contains(where: { $0.id == selectedBotID }) {
                 selectBot(bots.first?.id)
@@ -734,7 +761,30 @@ final class ConversationModel {
         guard selectedSessionID != id else { return }
         historyGeneration += 1
         selectedSessionID = id; history = []; unreadableMessages = 0; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
-        if let id, load { Task { await loadHistory(id); await checkLease(id); await refreshInboxRecovery() } }
+        unreadableRereadUsed = false
+        endReadingSlot()
+        if let id, load {
+            beginReadingSlot()
+            Task { await loadHistory(id); await checkLease(id); await refreshInboxRecovery() }
+        }
+    }
+    /// 换了对象：先留一个空槽，300ms 内不写字；超过才写「正在读取…」。
+    private func beginReadingSlot() {
+        slotToken += 1
+        let token = slotToken
+        timelineReading = .slot
+        slotTask?.cancel()
+        slotTask = Task { [weak self] in
+            try? await self?.slotDelay(Self.readSlotWindow)
+            guard !Task.isCancelled, let self, self.slotToken == token else { return }
+            self.timelineReading = .reading
+        }
+    }
+    /// The read for the newly opened conversation has settled, or the object changed again.
+    private func endReadingSlot() {
+        slotToken += 1
+        slotTask?.cancel(); slotTask = nil
+        timelineReading = .none
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
         if history.contains(where: { !$0.outgoing && $0.turnID == turn.id }) { return true }
@@ -866,11 +916,39 @@ final class ConversationModel {
                 setNotice("对话历史读取失败", category: .history, for: draftKey(for: id))
             }
         }
-        if !Task.isCancelled, selectedSessionID == id, generation == historyGeneration, let cursor = replayCursor {
-            await restoreTools(id, cursor: cursor)
+        if !Task.isCancelled, selectedSessionID == id, generation == historyGeneration {
+            endReadingSlot()
+            if let cursor = replayCursor { await restoreTools(id, cursor: cursor) }
+        }
+        // 消息没读全时先自己补读一次；补上了这一行就没有了，补不上才留给「重新读取」。
+        if loaded, unreadableMessages > 0, !unreadableRereadUsed, !Task.isCancelled, selectedSessionID == id {
+            unreadableRereadUsed = true
+            historyRereads.track { _ = await self.loadHistory(id) }
         }
         return loaded
     }
+    /// 「重新读取」: reads the messages that did not come out once more, as a fresh read.
+    func rereadUnreadableMessages() async {
+        guard let id = selectedSessionID, unreadableMessages > 0 else { return }
+        _ = await loadHistory(id)
+    }
+    /// 「重新读取」: reads the snapshot again. Rows that come out now replace what was missing.
+    func rereadSnapshot() async {
+        guard unreadableSnapshotRows > 0, !snapshotRereading else { return }
+        snapshotRereads.track { [self] in await performSnapshotReread() }
+    }
+    private func performSnapshotReread() async {
+        do {
+            let snapshot = try await client.streamSnapshot()
+            try Task.checkCancellation()
+            let cursor = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
+            let applied = [replayCursor, sessionSnapshotCursor, decisionSnapshotCursor].compactMap { $0 }
+            guard applied.allSatisfy({ Self.covers(cursor, $0) }) else { return }
+            mergeConversationSnapshot(snapshot, cursor: cursor)
+        } catch { /* 补不上：计数留着，壳层给「重新读取」。 */ }
+    }
+    func waitForHistoryRereads() async { await historyRereads.wait() }
+    func waitForSnapshotRereads() async { await snapshotRereads.wait() }
     private func readHistoryBody(_ ref: AnpaiAPI.Ref) async throws -> String {
         let content = try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self)
         guard content.body_ref == ref, content.media_type == "text/plain" else { throw APIClientError.invalidResponse }
