@@ -257,8 +257,10 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(len(decisions), 1)
         decision = decisions[0]
         self.assertEqual((decision['state'], decision['id']), ('open', refused.details['decision_id']))
-        self.assertIn('自动叫醒已到上限', decision['context'])
+        self.assertIn('互相叫醒太多次', decision['context'])
         self.assertIn('没有投递', decision['context'])
+        self.assertEqual(decision['context'].splitlines(), [
+            'lead和worker互相叫醒太多次，这次先拦下了', '60 秒内 2 次，这条消息没有投递'])
         self.assertEqual(decision['recommend'], decision['options'][0])
         events = [e for e in self.store.stream_events(after=0, limit=100)['items']
                   if e['type'] == 'decision.created']
@@ -275,6 +277,14 @@ class ChannelTests(unittest.TestCase):
                                             session_id=self.s_worker, auto_wake=True)
         self.assertTrue(after_window['fresh'])
         self.assertEqual([m['mid'] for m in self.messages(self.s_worker)], ['w1', 'w4'])
+
+    def test_wake_decision_without_known_bots_names_two_employees(self):
+        """顾问 §21.1：两方都查不到名字时，第一行整个换成「两个员工」。"""
+        refusal = {'pair': pair_id('ghost-a', 'ghost-b'), 'window_start': '2026-11-10T09:00:00Z', 'used': 2}
+        envelope = {'from': 'ghost-a', 'to': 'ghost-b', 'mid': 'w9', 'kind': 'dispatch'}
+        decision_id = self.channel._wake_decision(refusal, envelope)
+        self.assertEqual(self.store.get_decision(decision_id)['context'].splitlines()[0],
+                         '两个员工互相叫醒太多次，这次先拦下了')
 
     def test_pair_windows_advance_after_reopen_on_same_boot(self):
         limit = WakeLimit(maximum=1, window_seconds=600)

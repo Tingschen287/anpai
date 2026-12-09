@@ -352,6 +352,48 @@ class BatchTests(unittest.TestCase):
         (knowledge / 'memory').mkdir()
         self.assertEqual(source_snapshot(self.source), self.original)
 
+    def test_decision_bodies_say_what_will_be_written_without_action_names(self):
+        from core.backend.memory_actions import MEMORY_PREVIEW
+        self.backend.action_gate.set_outcome(MEMORY_PREVIEW, 'decision')
+        status, preview_action = self.action('memory_preview', {'path': str(self.source)}, 'body-preview')
+        self.assertEqual(status, 201)
+        preview_context = self.store.get_decision(preview_action['decision_id'])['context']
+        self.assertEqual(preview_context.splitlines(), [
+            f'要读取 {self.source.name}，整理出要记住的内容', str(self.source),
+            '批准后只生成预览。写进记忆还要你再批一次'])
+        self.assertNotIn('memory_preview', preview_context)
+        self.backend.action_gate.set_outcome(MEMORY_PREVIEW, 'allow')
+
+        document = self.preview('body')
+        action, items = self.propose(document, ('preference',), 'body-propose')
+        context = self.store.get_decision(action['decision_id'])['context']
+        self.assertEqual(context.splitlines(), ['要把 1 条内容写进共享记忆', items[0]['path']])
+        self.assertNotIn('memory_propose', context)
+
+    def test_two_long_paths_that_share_a_prefix_stay_told_apart(self):
+        """评审：两个长路径只在末尾不同，卡上要能分清批准的是哪个目录。"""
+        from core.backend.memory_actions import MEMORY_PREVIEW
+        base = self.root / ('p' * 70)
+        paths = [base / 'one', base / 'two']
+        for path in paths:
+            cache(path)
+        self.backend.action_gate.set_outcome(MEMORY_PREVIEW, 'decision')
+        contexts = []
+        for index, path in enumerate(paths):
+            status, action = self.action('memory_preview', {'path': str(path)}, f'long-{index}')
+            self.assertEqual(status, 201)
+            contexts.append(self.store.get_decision(action['decision_id'])['context'])
+        self.assertNotEqual(contexts[0], contexts[1])
+        for path, context in zip(paths, contexts):
+            self.assertIn(str(path), context)
+
+    def test_more_than_three_paths_list_three_and_count_the_rest(self):
+        from core.memory.batch_actions import _propose_context
+        rows = [{'path': f'03.knowledge/memory/{index}.md'} for index in range(4)]
+        self.assertEqual(_propose_context(rows).splitlines(), [
+            '要把 4 条内容写进共享记忆', '03.knowledge/memory/0.md', '03.knowledge/memory/1.md',
+            '03.knowledge/memory/2.md', '还有 1 个'])
+
     def test_rule_decisions_bind_a_decision_and_other_rules_never_write(self):
         document = self.preview('rules')
         items = [row['id'] for row in document['items']][:1]

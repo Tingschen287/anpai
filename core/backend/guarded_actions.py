@@ -3,7 +3,9 @@ import json
 import uuid
 
 from core.api import APIError
+from core.gate.guards import _MESSAGE_RULE
 from core.gate.policy import classify, policy, verdict
+from core.store import StoreError
 from .decisions import create_decision
 from .gate import current_policy, install_policy, trusted_user_message
 from .m3_routes import _action_view
@@ -17,6 +19,19 @@ _PARAMETERS = {
                      'claimed_prefix': 'string', 'reply': 'string', 'requested_english': 'boolean',
                      'level': 'string', 'ask': 'boolean'},
     'set_gate_policy': {'stage': 'string', 'deny_small': 'boolean'},
+}
+# 顾问 §21.1：四档的叫法按 classify 实际放进来的东西起。
+_STAGE_NAMES = {'shadow': '只出草稿', 'answer': '可以发消息', 'read': '可以查看', 'small': '可以小改动'}
+_LEVEL_FIRST = {'shadow': '要出一份草稿', 'answer': '要发一条消息', 'read': '要查看内容', 'small': '要做一处小改动'}
+_POLICY_SECOND = {
+    ('shadow', False): '发消息、查看、小改动都要先问你',
+    ('shadow', True): '发消息、查看要先问你；小改动一律不做',
+    ('answer', False): '发消息不用先问你；查看、小改动要先问你',
+    ('answer', True): '发消息不用先问你；查看要先问你；小改动一律不做',
+    ('read', False): '发消息、查看不用先问你；小改动要先问你',
+    ('read', True): '回复、读取不用先问你；小改动一律不做',
+    ('small', False): '发消息、查看、小改动都不用先问你',
+    ('small', True): '回复、读取不用先问你；小改动一律不做',
 }
 
 
@@ -35,8 +50,59 @@ def _view(backend, saved):
     return action_history(_action_view(backend, saved), backend.redaction_values())
 
 
+def _abbrev(text):
+    """规则 A3：短写超过 40 个字，留开头 20 个字、结尾 19 个字，中间放「…」。"""
+    return text if len(text) <= 40 else text[:20] + '…' + text[-19:]
+
+
+def _command_short(command):
+    """规则 A2：命令短写只取第一个不为空的行。"""
+    return _abbrev(next((line for line in command.splitlines() if line.strip()), ''))
+
+
+def _raw(text):
+    """规则 B2、B3：原文照原样；超过 2000 个字留头尾各 1000 个字，中间单独一行。"""
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + f'\n…中间省略 {len(text) - 2000} 个字…\n' + text[-1000:]
+
+
+def _who(store, who):
+    """The initiating employee's name, or nothing when the caller is the window."""
+    if not who.get('bot_id'):
+        return ''
+    try:
+        return store.get_bot(who['bot_id'])['name']
+    except StoreError:
+        return ''
+
+
+def _context(store, request, who):
+    """决定正文（顾问 §21.1）：守卫动作五种样子各有第一行；放行规则写档名和谁要先问你。"""
+    arguments = request['arguments']
+    if request['action'] == 'set_gate_policy':
+        stage, deny = arguments['stage'], bool(arguments.get('deny_small', False))
+        return f'要把放行规则改成「{_STAGE_NAMES[stage]}」\n{_POLICY_SECOND[(stage, deny)]}'
+    name = _who(store, who)
+    rule = arguments.get('rule')
+    if rule in ('gitlab_governance', 'windows_host'):
+        short = _command_short(arguments['command'])
+        lines = [f'{name}要运行：{short}']
+        if arguments['command'] != short:  # 规则 B4
+            lines.append(_raw(arguments['command']))
+        return '\n'.join(lines)
+    if rule == _MESSAGE_RULE:
+        # 顾问 §21.0 规则 B：要批的原文单独成行、照原样写。命令里嵌了正文也照样保留正文那一行：
+        # 命令超过 2000 字时会省略中段，两份只差一个字的正文拼进命令后命令行一样。
+        # 第一行用 §21.1 里不带渠道名的写法：这条守卫动作的请求里没有插件编号，core 拿不到渠道显示名。
+        return '\n'.join([f'{name}要发一条消息', _raw(arguments['text']), _raw(arguments['command'])])
+    if rule == 'reply_language':
+        return f'{name}要发一段回复\n' + _raw(arguments['reply'])
+    return f'{name}{_LEVEL_FIRST[arguments["level"]]}\n没说具体要做什么'
+
+
 def _decision(backend, request, who):
-    return create_decision(backend, '确认动作 ' + request['action'], ['批准', '拒绝'], '拒绝',
+    return create_decision(backend, _context(backend.store, request, who), ['批准', '拒绝'], '拒绝',
                            action=request, action_approve_option='批准', caller=who)['id']
 
 

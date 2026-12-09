@@ -33,6 +33,7 @@ _HTTP = {
     'memory_write_routes': ('post_memory',),
 }
 _WORKSPACE_ACTIONS = frozenset({'initialize', 'mount', 'check'})
+_WORKSPACE_TITLES = {'initialize': '新建工作空间', 'mount': '接入工作空间', 'check': '检查工作空间'}
 _CORE_ACTIONS = {
     'rebuild_views': 'views_routes',
     'start_connector': 'distribution_routes',
@@ -77,6 +78,22 @@ def _workspace_view(backend, saved):
     return action_history(_action_view(backend, saved), backend.redaction_values())
 
 
+def _raw(text):
+    """规则 B2、B3：原文照原样；超过 2000 个字留头尾各 1000 个字，中间单独一行。"""
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + f'\n…中间省略 {len(text) - 2000} 个字…\n' + text[-1000:]
+
+
+def _workspace_context(action, arguments):
+    """决定正文两行：第一行说要做什么，第二行是完整路径（顾问 §21.1）。
+
+    发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
+    """
+    path = arguments.get('path') or ''
+    return f'要{_WORKSPACE_TITLES[action]}' + ('\n' + _raw(path) if path else '')
+
+
 def _record_workspace(backend, action, body, headers):
     from .decisions import create_decision
     from .m3_routes import _descriptor
@@ -92,7 +109,7 @@ def _record_workspace(backend, action, body, headers):
         verdict = gate.evaluate(request, path=path, declared_effect=effect)
         decision_id = None
         if verdict['outcome'] == 'decision':
-            decision = create_decision(backend, '确认动作 ' + action,
+            decision = create_decision(backend, _workspace_context(action, request['arguments']),
                 ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准',
                 caller={'principal': principal})
             decision_id = decision['id']

@@ -28,6 +28,7 @@ public struct ShellView: View {
     @State private var workspaceWizard = WorkspaceWizardModel.local()
     @State private var decisionsShown = false
     @State private var eventsShown = false
+    @State private var settingsPresentation = SettingsPresentation()
 
     public var body: some View {
         GeometryReader { geometry in
@@ -60,9 +61,12 @@ public struct ShellView: View {
                             }
                         }.frame(width: layout.list)
                         if state.showsWork {
-                            WorkView(model: conversation.work).frame(width: layout.main)
+                            WorkView(model: conversation.work,
+                                     onOpenConversation: { state.showsWork = false; eventsShown = false; decisionsShown = false; state.select(section: .conversation) })
+                                .frame(width: layout.main)
                         } else if eventsShown && state.route.section == .conversation {
-                            EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots) { id in
+                            EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
+                                            openSettings: { settingsPresentation.open($0, state: state) }) { id in
                                 conversation.focusedDecisionID = id
                                 eventsShown = false; decisionsShown = true
                             }.frame(width: layout.main)
@@ -122,8 +126,11 @@ public struct ShellView: View {
                     }
                 }
             }
-            .sheet(isPresented: Binding(get: { state.showsSettings }, set: { state.showsSettings = $0 })) {
-                SettingsView(preferences: preferences, pluginSettings: pluginSettings)
+            .sheet(isPresented: Binding(get: { state.showsSettings }, set: {
+                settingsPresentation.setPresented($0, state: state)
+            })) {
+                SettingsView(preferences: preferences, pluginSettings: pluginSettings,
+                             initialSection: settingsPresentation.section)
             }
             .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {
                 WorkspaceWizardView(model: workspaceWizard)

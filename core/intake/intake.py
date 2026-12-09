@@ -41,6 +41,21 @@ def _object(pairs):
     return result
 
 
+def _clip(text, width=60):
+    """One line for a decision body: fold whitespace, then cut with 「…」."""
+    text = ' '.join(str(text).split())
+    return text if len(text) <= width else text[:width] + '…'
+
+
+def escalation_context(event):
+    """决定正文两行：第一行给摘要，第二行说明来源没核实过。
+
+    保留「外部」二字标明来源不可信；来源事件编号留在句尾，验收要求决定能追回来源。
+    """
+    return (f"外部消息：{_clip(event['triage']['summary'])}\n"
+            f"来自外部，内容没有核实过（来源 {event['id']}）")
+
+
 class Intake:
     """Use one instance on the service event loop; receive() is also thread-safe.
 
@@ -227,7 +242,7 @@ class Intake:
 
     def _escalate(self, event):
         def commit():
-            context = '[外部数据] ' + json.dumps(external_summary(event), ensure_ascii=False)
+            context = escalation_context(event)
             decision = self._create_escalation_decision(context)
             self.store.route_event(event['id'], 'escalate', links=[{'decision_id': decision['id']}],
                                    processing={'stage': 'routed', 'status': 'recovered'})
