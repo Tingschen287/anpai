@@ -207,13 +207,22 @@ struct LeftColumnTests {
         #expect(ConversationList.rememberedLead(routeLeadID: "gone", botIDs: [], selectedBotID: nil) == nil)
     }
 
-    @Test func rememberedLeadRestoresOnceThenKeepsTheHiredPerson() {
-        var restore = ConversationList.RememberedLeadRestore()
-        #expect(restore.lead(routeLeadID: "b", botIDs: [], selectedBotID: nil) == nil)
-        #expect(!restore.applied)
-        #expect(restore.lead(routeLeadID: "b", botIDs: ["a", "b"], selectedBotID: "a") == "b")
-        #expect(restore.lead(routeLeadID: "b", botIDs: ["a", "b", "new"], selectedBotID: "new") == nil)
-        #expect(restore.applied)
+    @Test func hiredPersonStaysWhenTheListIsRebuilt() throws {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:9")!, tokenFile: token)
+        let model = ConversationModel(client: client, proof: LeftColumnProof())
+        #expect(model.leadToRestore(routeLeadID: "b", botIDs: []) == nil)
+        #expect(!model.rememberedLeadApplied)
+        model.selectBot("a")
+        #expect(model.leadToRestore(routeLeadID: "b", botIDs: ["a", "b"]) == "b")
+        model.selectBot("b")
+        model.selectBot("c")
+        #expect(model.leadToRestore(routeLeadID: "b", botIDs: ["a", "b", "c"]) == nil)
+        #expect(model.selectedBotID == "c")
+        #expect(model.rememberedLeadApplied)
     }
 
     @Test func searchStaysHiddenBelowSevenLeads() {
@@ -259,6 +268,11 @@ struct LeftColumnTests {
         #expect(restarted.route.section == .staff)
         #expect(restarted.route.nodeID == nil)
     }
+}
+
+private struct LeftColumnProof: HumanProofProviding {
+    func answer(decisionID: String, answer: String) async throws -> String { "" }
+    func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String { "" }
 }
 
 @MainActor
