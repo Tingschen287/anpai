@@ -530,4 +530,109 @@ struct GraphPanelPolishTests {
         await stub.release(); await store.waitForIdle()
         #expect(store.projects.map(\.id) == ["alpha", "beta", "gamma"])
     }
+
+    // Review 2, item 1: the saved revoke closes the panel even while an older access read is under way.
+    @MainActor @Test func savedRevokeDoesNotWaitForAnOlderPermissionRead() async throws {
+        let stub = GraphStub()
+        let (client, directory) = try makeClient(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = GraphPanelStore(client: client)
+        let settings = PluginSettingsModel(client: client)
+        await settings.reload()
+        await open(store); await openEvidence(store)
+        #expect(store.detail?.verified == true)
+        let watch = Task { await store.observeSettings(settings) }
+        defer { watch.cancel() }
+        await Task.yield()
+        await stub.set(revision: 2)
+        await stub.hold("/v1/plugins/graph")
+        await settings.reload()
+        await stub.waitHeld()
+
+        settings.toggleGrant("graph", "panels.update")
+        await settings.save("graph")
+        let closed = GraphFailure(error: .forbidden, place: .access(fixable: true))
+        #expect(await eventually { !store.authorized && store.detail == nil && store.failure == closed })
+        await stub.release(); await store.waitForIdle()
+        #expect(!store.authorized && store.detail == nil && store.failure == closed)
+    }
+
+    // Review 2, item 1: one failed access check after a revoke keeps 去设置.
+    @MainActor @Test func fixableRevokeSurvivesOneFailedCheck() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        await stub.set(revision: 2, grants: [])
+        await store.checkAccess()
+        let closed = GraphFailure(error: .forbidden, place: .access(fixable: true))
+        #expect(store.failure == closed)
+
+        await stub.fail("/v1/plugins/graph", status: 503, code: "GRAPH_SOURCE_UNAVAILABLE")
+        await store.checkAccess()
+        #expect(store.failure == closed && store.closedForSettings && !store.authorized)
+        await stub.set(grants: ["panels.update"])
+        await store.checkAccess(); await store.waitForIdle()
+        #expect(store.authorized && store.failure == nil)
+    }
+
+    // Review 2, item 2: a round that never handed anything in is empty, whatever its node says now.
+    @MainActor @Test(arguments: [("running", 2, 2), ("failed", 2, 2), ("blocked", 2, 2), ("running", 2, 3)])
+    func roundWithNothingHandedInShowsEmpty(_ state: String, _ attempt: Int, _ latest: Int) async throws {
+        let stub = GraphStub()
+        await stub.set(nodes: [StubNode(id: "build", short: "Build", status: state, attempt: latest)], for: "alpha")
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        let list = "/v1/plugins/graph/projects/alpha/nodes/build/attempts/\(attempt)/evidence"
+        if attempt == latest { await stub.fail(list, status: 404, code: "EVIDENCE_NOT_FOUND") }
+        store.selectNode("build"); await store.waitForIdle()
+        if attempt != latest {
+            await stub.fail(list, status: 404, code: "EVIDENCE_NOT_FOUND")
+            store.selectAttempt(attempt); await store.waitForIdle()
+        }
+        #expect(store.attempt == attempt && store.evidence.isEmpty && store.failure == nil && store.reading == nil)
+    }
+
+    // Review 2, item 2: a round seen with its evidence that loses it later is an error, and its list stays.
+    @MainActor @Test func rereadPreservesMissingSubmissionFailureForResumedRound() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store); await openEvidence(store)
+        await stub.set(nodes: [StubNode(id: "build", short: "Build", status: "ready", attempt: 2)], for: "alpha")
+        store.panelUpdated(); await store.waitForIdle()
+        await stub.fail("/v1/plugins/graph/projects/alpha/nodes/build/attempts/2/evidence",
+                        status: 404, code: "EVIDENCE_NOT_FOUND")
+
+        store.reread(); await store.waitForIdle()
+        #expect(store.failure == GraphFailure(error: .evidenceNotFound, place: .read(.evidence)))
+        #expect(store.evidence.map(\.id) == ["e1"])
+    }
+
+    // Review 2, item 3: a node read that fails during 重新读取 keeps its line after the evidence checks out.
+    @MainActor @Test func rereadPreservesTheFailedNodeRead() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store); await openEvidence(store)
+        await stub.fail("/v1/plugins/graph/projects/alpha/nodes", status: 503, code: "GRAPH_SOURCE_UNAVAILABLE")
+        await stub.hold("/v1/plugins/graph/projects/alpha/nodes/build/attempts/2/evidence")
+
+        store.reread()
+        let failed = GraphFailure(error: .sourceUnavailable, place: .read(.nodes))
+        await stub.waitHeld()
+        #expect(await eventually { store.failure == failed })
+        await stub.release(); await store.waitForIdle()
+        #expect(store.failure == failed && store.detail?.verified == true)
+    }
+
+    // Review 2, item 4: evidence that left the round is told in the final wording (consult §22.1).
+    @Test func evidenceThatLeftTheRoundUsesTheFinalWording() throws {
+        let view = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/GraphPanelView.swift")
+        let source = try String(contentsOf: view, encoding: .utf8)
+        #expect(source.contains("if graph.evidenceGone { Text(\"这一轮里已经没有刚才打开的那份证据\")"))
+        #expect(!source.contains("这条证据已不在当前轮"))
+    }
 }
