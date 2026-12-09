@@ -213,8 +213,9 @@ final class GraphPanelStore {
     private var runTicket = 0
     /// The access check a settings grant asked for. A later receipt replaces it.
     private var settingsCheck: Task<Void, Never>?
-    /// Rounds seen with their evidence. A round handed in once stays handed in,
-    /// so its list going missing later is an error, never 这一轮还没有证据.
+    /// Rounds seen with their evidence while access lasts. A round handed in
+    /// once stays handed in, so its list going missing later is an error,
+    /// never 这一轮还没有证据.
     private var handedInRounds: Set<GraphRound> = []
     /// The first directory read picks a project at most once per store (G6).
     /// A reload, a new grant or a service restart never picks one again.
@@ -271,7 +272,7 @@ final class GraphPanelStore {
         accessGeneration += 1
         invalidate()
         authorized = false; accessRevision = nil; suspended = false
-        projects = []; clearSelection()
+        projects = []; clearSelection(); handedInRounds = []
         // Why access is closed, and the way back, stay until access is checked again.
         if case .access? = failure?.place {} else { failure = nil }
     }
@@ -349,7 +350,7 @@ final class GraphPanelStore {
                 panelUpdated()
             }
         } catch {
-            guard ticket == accessGeneration, !(error is CancellationError) else { return }
+            guard ticket == accessGeneration, !Task.isCancelled, !(error is CancellationError) else { return }
             // A check that read nothing learns nothing new: access that settings
             // closed stays closed, with 去设置.
             let closed = closedForSettings

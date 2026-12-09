@@ -627,6 +627,25 @@ struct GraphPanelPolishTests {
         #expect(store.failure == failed && store.detail?.verified == true)
     }
 
+    // Review 2, item 3: a failed check of the open evidence does not replace the failed node read either.
+    @MainActor @Test func rereadKeepsTheFailedNodeReadOverAFailedCheck() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store); await openEvidence(store)
+        let list = "/v1/plugins/graph/projects/alpha/nodes/build/attempts/2/evidence"
+        await stub.fail("/v1/plugins/graph/projects/alpha/nodes", status: 503, code: "GRAPH_SOURCE_UNAVAILABLE")
+        await stub.fail(list + "/e1", status: 409, code: "EVIDENCE_CHANGED")
+        await stub.hold(list)
+
+        store.reread()
+        let failed = GraphFailure(error: .sourceUnavailable, place: .read(.nodes))
+        await stub.waitHeld()
+        #expect(await eventually { store.failure == failed })
+        await stub.release(); await store.waitForIdle()
+        #expect(store.failure == failed && store.detail == nil && store.evidenceID == "e1")
+    }
+
     // Review 2, item 4: evidence that left the round is told in the final wording (consult §22.1).
     @Test func evidenceThatLeftTheRoundUsesTheFinalWording() throws {
         let view = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
