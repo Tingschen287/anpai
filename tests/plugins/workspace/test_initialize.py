@@ -9,6 +9,11 @@ import unittest
 from unittest.mock import patch
 
 
+from core.api.events import APIError
+from core.backend import Backend, ledger
+from core.store.workspace_checks import selected_path
+
+
 PLUGIN = Path(__file__).resolve().parents[3] / "plugins" / "workspace"
 SPEC = spec_from_file_location("_workspace_initialize_under_test", PLUGIN / "initialize.py")
 MODULE = module_from_spec(SPEC)
@@ -210,6 +215,69 @@ class InitializeTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.initialize(target, **overrides)
                 self.assertEqual(snapshot(self.root), {})
+
+    def test_dotdot_path_segments_are_rejected_before_writing(self):
+        root = self.root.resolve()
+        (root / "x").mkdir()
+        for suffix in ("x/../plain", "x/../\u0301y", "terminal/x/.."):
+            with self.subTest(suffix=suffix):
+                before = snapshot(self.root)
+                with self.assertRaisesRegex(ValueError, r"workspace path may not include '\.\.'"):
+                    self.initialize(f"{root}/{suffix}")
+                self.assertEqual(snapshot(self.root), before)
+
+    def test_dotdot_is_allowed_in_ordinary_directory_names(self):
+        target = self.root / "..foo" / "foo.." / "\u0301y"
+        self.initialize(target)
+        self.assert_shape(target, True)
+
+    def test_initialize_inside_system_tmp(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            target = Path(directory) / "selected"
+            self.initialize(target)
+            self.assert_shape(target, True)
+
+    def test_dotdot_after_symlink_conflicts_without_writes_or_selection_change(self):
+        workspace = self.root / "workspaces"
+        (workspace / "real" / "deep").mkdir(parents=True)
+        (workspace / "real" / "target").mkdir()
+        (workspace / "target").mkdir()
+        (workspace / "link").symlink_to("real/deep")
+        selected = str(workspace / "selected")
+        rejected = f"{workspace}/link/../target"
+
+        data = self.root / "data"
+        store = ledger(data)
+        self.addCleanup(store.close)
+        store.register_principal("local", "human", "mac_signed")
+        store.register_owner("local")
+        backend = Backend(store, data)
+        self.addCleanup(backend.close)
+        backend.start()
+
+        def request(path, key):
+            return backend.handle(
+                "post_plugins_id_actions_action", {"id": "workspace", "action": "initialize"}, {},
+                {"target": {"kind": "plugin", "plugin_id": "workspace"}, "action": "initialize",
+                 "arguments": {"path": path, "studio": STUDIO, "brief": BRIEF, "enabled": True}},
+                {"Idempotency-Key": key},
+            )
+
+        status, action = request(selected, "select-workspace")
+        self.assertEqual((status, action["status"]), (201, "succeeded"))
+        self.assertEqual(selected_path(store), selected)
+        before = snapshot(workspace)
+        with self.assertRaises(APIError) as error:
+            request(rejected, "reject-dotdot")
+        self.assertEqual((error.exception.status, error.exception.code), (409, "CONFLICT"))
+        self.assertEqual(snapshot(workspace), before)
+        self.assertEqual(selected_path(store), selected)
+        self.assertIsNone(store.m5.workspace_project(rejected))
+        self.assertIsNone(store.m5.workspace_project(str(workspace / "target")))
+        self.assertIsNone(store.m5.workspace_project(str(workspace / "real" / "target")))
+        [attempt] = [row for row in store.list_action_invocations()["items"]
+                     if row["arguments"]["path"] == rejected]
+        self.assertEqual((attempt["status"], attempt["output_ref"]), ("unknown", None))
 
 
 if __name__ == "__main__":

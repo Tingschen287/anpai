@@ -116,6 +116,8 @@ def _prepare(root):
 def initialize(path, studio, brief, enabled):
     if not isinstance(path, str) or not path or "\0" in path or not os.path.isabs(path):
         raise ValueError("workspace path must be absolute")
+    if ".." in path.split("/"):
+        raise ValueError("workspace path may not include '..'")
     if not isinstance(enabled, bool):
         raise ValueError("enabled must be boolean")
     root = Path(os.path.abspath(path))
