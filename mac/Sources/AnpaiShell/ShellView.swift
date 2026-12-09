@@ -130,11 +130,27 @@ public struct ShellView: View {
                     }
                 }
             }
-            .sheet(isPresented: Binding(get: { state.showsSettings }, set: {
-                settingsPresentation.setPresented($0, state: state)
+            .sheet(isPresented: Binding(get: { state.showsSettings }, set: { presented in
+                if presented {
+                    settingsPresentation.setPresented(true, state: state)
+                } else {
+                    settingsPresentation.requestClose(state: state, model: pluginSettings)
+                }
             })) {
                 SettingsView(preferences: preferences, pluginSettings: pluginSettings,
-                             initialSection: settingsPresentation.section)
+                             initialSection: settingsPresentation.section,
+                             onRequestClose: { settingsPresentation.requestClose(state: state, model: pluginSettings) })
+                    .alert(settingsPresentation.unsavedCloseTitle(pluginSettings),
+                           isPresented: Binding(get: { settingsPresentation.showsUnsavedCloseAlert },
+                                                set: { if !$0 { settingsPresentation.cancelClose() } })) {
+                        Button("不保存，关掉", role: .destructive) {
+                            settingsPresentation.discardAndClose(state: state, model: pluginSettings)
+                        }
+                        Button("回到设置", role: .cancel) { settingsPresentation.cancelClose() }
+                            .keyboardShortcut(.defaultAction)
+                    } message: {
+                        Text("现在关掉，设置里没存上的都会丢掉。")
+                    }
             }
             .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {
                 WorkspaceWizardView(model: workspaceWizard)
