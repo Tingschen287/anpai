@@ -188,6 +188,9 @@ final class GraphPanelStore {
     private var operation: Task<Void, Never>?
     private var directoryUpdate: Task<Void, Never>?
     private var nodeReadRevision = 0
+    /// Bumped when a background refresh lands its project list, so a slower
+    /// first read that started earlier cannot put an older list back.
+    private var projectReadRevision = 0
     private var runTicket = 0
     /// The first directory read picks a project at most once per store (G6).
     /// A reload, a new grant or a service restart never picks one again.
@@ -211,6 +214,9 @@ final class GraphPanelStore {
 
     var error: GraphPanelError? { failure?.error }
     var loading: Bool { reading != nil }
+    /// Access is closed in a way settings can open again. The service then
+    /// hides the panel itself, so the right column shows this line without it.
+    var closedForSettings: Bool { failure?.place == .access(fixable: true) }
 
     init(client: APIClient) { self.client = client }
 
@@ -237,7 +243,51 @@ final class GraphPanelStore {
         accessGeneration += 1
         invalidate()
         authorized = false; accessRevision = nil; suspended = false
-        projects = []; clearSelection(); failure = nil
+        projects = []; clearSelection()
+        // Why access is closed, and the way back, stay until access is checked again.
+        if case .access? = failure?.place {} else { failure = nil }
+    }
+
+    /// Settings can open the panel again when the plugin is off or lacks the
+    /// `panels.update` grant it asks for. The service hides the panel in both
+    /// cases, so the panel list cannot tell.
+    private static func fixable(id: String, enabled: Bool, permissions: [String], grants: [String]) -> Bool {
+        id == "graph" && permissions.contains("panels.update") && (!enabled || !grants.contains("panels.update"))
+    }
+
+    private func closeAccess(fixable: Bool) {
+        clearAccess()
+        failure = GraphFailure(error: .forbidden, place: .access(fixable: fixable))
+    }
+
+    /// A saved settings change reaches the panel before the panel list is read
+    /// again. Losing access clears what was open at once; a grant is checked
+    /// with the service, which decides whether the panel is there.
+    func settingsChanged(_ entry: PluginSettingsEntry) async {
+        guard entry.id == "graph", entry.revision >= (accessRevision ?? 0) else { return }
+        if entry.enabled && entry.grants.contains("panels.update") {
+            if !authorized || accessRevision != entry.revision { await checkAccess() }
+        } else {
+            closeAccess(fixable: Self.fixable(id: entry.id, enabled: entry.enabled,
+                                              permissions: entry.permissions, grants: entry.grants))
+        }
+    }
+
+    /// Follows the settings for as long as the shell lives, including the
+    /// write receipt of every save.
+    func observeSettings(_ settings: PluginSettingsModel) async {
+        let (changes, continuation) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        defer { continuation.finish() }
+        func observeNextChange() {
+            withObservationTracking { _ = settings.plugins } onChange: { continuation.yield(()) }
+        }
+        observeNextChange()
+        if let entry = settings.entry("graph") { await settingsChanged(entry) }
+        for await _ in changes {
+            guard !Task.isCancelled else { return }
+            observeNextChange()
+            if let entry = settings.entry("graph") { await settingsChanged(entry) }
+        }
     }
 
     /// Plugin settings currently have no change event. Recheck while the panel
@@ -253,8 +303,8 @@ final class GraphPanelStore {
                 && plugin.panels.contains { $0.id == "directory" && $0.kind == "list" && $0.slot == "right" }
             let allowed = declared && plugin.enabled && plugin.grants.contains("panels.update")
             guard allowed else {
-                clearAccess()
-                failure = GraphFailure(error: .forbidden, place: .access(fixable: declared))
+                closeAccess(fixable: Self.fixable(id: plugin.id, enabled: plugin.enabled,
+                                                  permissions: plugin.permissions, grants: plugin.grants))
                 return
             }
             suspended = false
@@ -316,10 +366,23 @@ final class GraphPanelStore {
             // A node list that never loaded is read in its own layer, so it says
             // 正在读取… and never 还没有节点 before the read settles.
             if layer == .nodes && nodes.isEmpty { selectProject(projectID); return }
-            if layer != .detail { failure = nil }
+            if layer == .projects || layer == .nodes { failure = nil }
         }
         panelUpdated()
-        if let attempt, evidenceVersion == nil, reading != .evidence { selectAttempt(attempt) }
+        refreshEvidence()
+    }
+
+    /// Reads the open round's evidence again while its last list stays on
+    /// screen. The open evidence is checked again against the new list and is
+    /// not shown as matching until then; a failed read keeps the list.
+    private func refreshEvidence() {
+        guard authorized, let projectID, let nodeID, let attempt else { return }
+        let open = evidenceID.flatMap { id in evidence.first { $0.id == id } }
+        let token = invalidate()
+        detail = nil
+        if case .read(let layer)? = failure?.place, layer == .evidence || layer == .detail { failure = nil }
+        reading = open == nil ? .evidence : .detail
+        operation = loads.track { await self.loadEvidence(projectID, nodeID, attempt, token, reverify: open) }
     }
 
     func selectProject(_ id: String) {
@@ -422,13 +485,16 @@ final class GraphPanelStore {
     }
 
     private func loadProjects(_ token: Int) async {
+        let revision = projectReadRevision
         do {
             let (_, values): (String, [GraphProject]) = try await retry {
                 try await pages(["v1", "plugins", "graph", "projects"])
             }
             guard token == generation, authorized else { return }
-            projects = values; reading = nil
-            chooseFirstProject(values)
+            reading = nil
+            // A background refresh that started later and finished first wins.
+            if revision == projectReadRevision { projects = values }
+            chooseFirstProject(projects)
         } catch { failed(error, token, at: .projects) }
     }
 
@@ -478,6 +544,7 @@ final class GraphPanelStore {
             }
             try Task.checkCancellation()
             guard authorized else { return }
+            projectReadRevision += 1
             projects = values
             if failure?.place == .read(.projects) { failure = nil }
             guard let projectID else { return }
@@ -504,6 +571,10 @@ final class GraphPanelStore {
                     if case .read(let layer)? = failure?.place, layer == .evidence || layer == .detail { failure = nil }
                 }
             }
+            // A round that had nothing handed in is read again, so its first evidence shows up.
+            if attempt != nil, evidence.isEmpty, evidenceVersion == nil, reading == nil, failure == nil {
+                refreshEvidence()
+            }
         } catch {
             guard !Task.isCancelled, authorized, selectedProject == nil || selectedProject == projectID else { return }
             let problem = GraphPanelError(error)
@@ -525,8 +596,21 @@ final class GraphPanelStore {
             guard token == generation, authorized, projectID == project, nodeID == node, self.attempt == attempt else { return }
             evidenceVersion = version; evidence = values; reading = nil
             // The evidence that was being verified is verified again once, against the new list.
-            if let reverify, values.contains(reverify) { selectEvidence(reverify.id, mayReread: false) }
+            if let reverify {
+                if values.contains(reverify) { selectEvidence(reverify.id, mayReread: false) } else { evidenceID = nil }
+            }
+        } catch APIClientError.remote(_, let code) where code == "EVIDENCE_NOT_FOUND" && !handedIn(node, attempt) {
+            // A round that has handed nothing in yet simply has no evidence.
+            guard token == generation, authorized, projectID == project, nodeID == node, self.attempt == attempt else { return }
+            evidence = []; evidenceVersion = nil; evidenceID = nil; reading = nil
         } catch { failed(error, token, at: .evidence) }
+    }
+
+    /// Whether this round handed its evidence in. Only then is a missing list
+    /// an error; earlier rounds are the ones a rerun replaced after review.
+    private func handedIn(_ node: String, _ attempt: Int) -> Bool {
+        guard let row = nodes.first(where: { $0.id == node }), let latest = row.latest_attempt else { return true }
+        return attempt < latest || ["submitted", "accepted", "rework"].contains(row.status)
     }
 
     private func loadDetail(_ project: String, _ node: String, _ attempt: Int, _ version: String,
@@ -546,7 +630,8 @@ final class GraphPanelStore {
             guard token == generation else { return }
             // The old list version is no longer a valid basis for verification.
             // The list is read again by itself; nobody is asked to refresh (G5).
-            clearEvidence(); failure = nil; reading = .evidence
+            // The last list stays on screen if that read fails.
+            detail = nil; failure = nil; reading = .detail
             operation = loads.track { await self.loadEvidence(project, node, attempt, token, reverify: item) }
         } catch { failed(error, token, at: .detail) }
     }

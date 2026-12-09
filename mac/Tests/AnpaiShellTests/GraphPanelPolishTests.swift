@@ -16,6 +16,7 @@ private struct StubNode: Sendable {
 
 private actor GraphStub: APITransport {
     var revision = 1
+    var enabled = true
     var grants = ["panels.update"]
     var projects = ["alpha"]
     var nodes: [String: [StubNode]] = [
@@ -28,7 +29,29 @@ private actor GraphStub: APITransport {
     /// Error codes to answer, once each, for a path.
     private var failures: [String: [(Int, String)]] = [:]
     private(set) var reads: [String: Int] = [:]
+    /// One read on this path waits, already answered with the data of the
+    /// moment it arrived, until `release()`.
+    private var held: String?
+    private var holding = false
+    private var heldWaiter: CheckedContinuation<Void, Never>?
+    private var heldArrived: CheckedContinuation<Void, Never>?
     static let hash = String(repeating: "a", count: 64)
+
+    func hold(_ path: String) { held = path }
+    func waitHeld() async {
+        if holding { return }
+        await withCheckedContinuation { heldArrived = $0 }
+    }
+    func release() { heldWaiter?.resume(); heldWaiter = nil }
+
+    /// Like the service, the panel is only listed while the plugin is on and granted.
+    private var plugin: [String: Any] {
+        let open = enabled && grants.contains("panels.update")
+        return ["id": "graph", "name": "Graph", "version": "1", "manifest_hash": Self.hash,
+                "enabled": enabled, "revision": revision, "activation": [], "events": [],
+                "panels": open ? [["id": "directory", "title": "Projects", "slot": "right", "kind": "list"]] : [],
+                "actions": [], "permissions": ["panels.update"], "grants": grants, "subscriptions": []]
+    }
 
     func set(revision: Int? = nil, grants: [String]? = nil, projects: [String]? = nil) {
         if let revision { self.revision = revision }
@@ -48,7 +71,8 @@ private actor GraphStub: APITransport {
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         guard let url = request.url else { throw APIClientError.invalidResponse }
         let path = url.path
-        reads[path, default: 0] += 1
+        let method = request.httpMethod ?? "GET"
+        if method == "GET" { reads[path, default: 0] += 1 }
         var status = 200
         let body: [String: Any]
         let parts = path.split(separator: "/").map(String.init)
@@ -57,11 +81,16 @@ private actor GraphStub: APITransport {
             failures[path] = queued
             status = code
             body = ["error": ["code": name, "message": "fixture"]]
+        } else if path == "/v1/plugins/graph", method == "PATCH" {
+            let sent = request.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+            if let value = sent["enabled"] as? Bool { enabled = value }
+            if let value = sent["grants"] as? [String] { grants = value }
+            revision += 1
+            body = plugin
         } else if path == "/v1/plugins/graph" {
-            body = ["id": "graph", "name": "Graph", "version": "1", "manifest_hash": Self.hash,
-                    "enabled": true, "revision": revision, "activation": [], "events": [],
-                    "panels": [["id": "directory", "title": "Projects", "slot": "right", "kind": "list"]],
-                    "actions": [], "permissions": ["panels.update"], "grants": grants, "subscriptions": []]
+            body = plugin
+        } else if path == "/v1/plugins" {
+            body = ["items": [plugin], "next_after": NSNull()]
         } else if path == "/v1/plugins/graph/projects" {
             body = page(projects.map { ["id": $0, "short_name": $0.capitalized] })
         } else if parts.count == 6, parts[5] == "nodes" {
@@ -77,6 +106,12 @@ private actor GraphStub: APITransport {
             body = ["error": ["code": "NOT_FOUND", "message": "fixture"]]
         }
         let data = try JSONSerialization.data(withJSONObject: body)
+        if held == path {
+            held = nil; holding = true
+            heldArrived?.resume(); heldArrived = nil
+            await withCheckedContinuation { heldWaiter = $0 }
+            holding = false
+        }
         guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
                                              headerFields: ["Content-Type": "application/json"]) else {
             throw APIClientError.invalidResponse
@@ -344,5 +379,130 @@ struct GraphPanelPolishTests {
                                   actions: shared.actions, panels: shared) {}
         #expect(column.panels === shared && again.panels === shared)
         #expect(column.panels.graph === again.panels.graph && column.panels.actions === shared.actions)
+    }
+
+    // Review 1: a revoke the service answers by hiding the panel still says so and offers settings.
+    @MainActor @Test func aRevokeThatHidesThePanelStillOffersSettings() async throws {
+        let stub = GraphStub()
+        let (client, directory) = try makeClient(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sidebar = SidebarPanelStore(client: client)
+        let store = sidebar.graph
+        await open(store); await openEvidence(store)
+        #expect(store.detail?.verified == true)
+
+        await stub.set(grants: [])
+        await store.checkAccess()
+        #expect(store.projects.isEmpty && store.detail == nil && !store.authorized)
+        #expect(store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)))
+        await sidebar.refresh()
+        #expect(!sidebar.entries.contains { $0.id == GraphPanelStore.panelKey })
+        #expect(store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)))
+        #expect(ContextColumn.showsGraphAccess(sidebar)) // after-fix only
+
+        await stub.set(grants: ["panels.update"])
+        await store.checkAccess(); await store.waitForIdle()
+        #expect(store.authorized && store.failure == nil && store.projects.map(\.id) == ["alpha"])
+        #expect(!ContextColumn.showsGraphAccess(sidebar)) // after-fix only
+    }
+
+    // Review 1: the write receipt of a settings save closes the panel without waiting for a poll.
+    @MainActor @Test func aSavedRevokeClosesThePanelAtOnce() async throws {
+        let stub = GraphStub()
+        let (client, directory) = try makeClient(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let sidebar = SidebarPanelStore(client: client)
+        let store = sidebar.graph
+        let settings = PluginSettingsModel(client: client)
+        await settings.reload()
+        await open(store); await openEvidence(store)
+        #expect(store.detail?.verified == true)
+        var watches = [Task { await sidebar.observeSettings(settings) }]
+        watches.append(Task { await store.observeSettings(settings) }) // after-fix only
+        defer { watches.forEach { $0.cancel() } }
+        await store.waitForIdle()
+        let checks = await stub.readCount("/v1/plugins/graph")
+
+        settings.toggleGrant("graph", "panels.update")
+        await settings.save("graph")
+        #expect(await eventually { store.detail == nil && store.projects.isEmpty && !store.authorized })
+        #expect(await eventually { store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)) })
+        #expect(await stub.readCount("/v1/plugins/graph") == checks)
+        await sidebar.refresh()
+        #expect(store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)))
+    }
+
+    // Review 2: 重新读取 checks the open evidence again instead of keeping the old match.
+    @MainActor @Test func rereadChecksTheOpenEvidenceAgain() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store); await openEvidence(store)
+        #expect(store.detail?.verified == true)
+        let check = "/v1/plugins/graph/projects/alpha/nodes/build/attempts/2/evidence/e1"
+        await stub.fail(check, status: 409, code: "EVIDENCE_CHANGED")
+
+        store.reread(); await store.waitForIdle()
+        #expect(store.detail == nil && store.evidenceID == "e1" && store.evidence.map(\.id) == ["e1"])
+        #expect(store.failure == GraphFailure(error: .evidenceChanged, place: .read(.detail)))
+        store.reread(); await store.waitForIdle()
+        #expect(store.detail?.verified == true && store.failure == nil)
+    }
+
+    // Review 2: a moved snapshot reads the list again, and a failed read keeps the last list.
+    @MainActor @Test func aFailedReadAfterAMovedSnapshotKeepsTheLastList() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        store.selectNode("build"); await store.waitForIdle()
+        let list = "/v1/plugins/graph/projects/alpha/nodes/build/attempts/2/evidence"
+        await stub.fail(list + "/e1", status: 409, code: "GRAPH_SNAPSHOT_CHANGED")
+        await stub.fail(list, status: 503, code: "GRAPH_SOURCE_UNAVAILABLE")
+
+        store.selectEvidence("e1"); await store.waitForIdle()
+        #expect(store.evidence.map(\.id) == ["e1"] && store.evidenceID == "e1" && store.detail == nil)
+        #expect(store.failure == GraphFailure(error: .sourceUnavailable, place: .read(.evidence)))
+        store.reread(); await store.waitForIdle()
+        #expect(store.detail?.verified == true && store.failure == nil)
+    }
+
+    // Review 3: a round that has handed nothing in has no evidence yet; one that lost it is an error.
+    @MainActor @Test func aRoundWithNothingHandedInHasNoEvidenceYet() async throws {
+        let stub = GraphStub()
+        await stub.set(nodes: [StubNode(id: "build", short: "Build", status: "running", attempt: 3)], for: "alpha")
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store)
+        let list = "/v1/plugins/graph/projects/alpha/nodes/build/attempts/3/evidence"
+        await stub.fail(list, status: 404, code: "EVIDENCE_NOT_FOUND")
+
+        store.selectNode("build"); await store.waitForIdle()
+        #expect(store.attempt == 3 && store.evidence.isEmpty && store.failure == nil && store.reading == nil)
+
+        await stub.set(nodes: [StubNode(id: "build", short: "Build", status: "submitted", attempt: 3)], for: "alpha")
+        await stub.fail(list, status: 404, code: "EVIDENCE_NOT_FOUND")
+        store.panelUpdated(); await store.waitForIdle()
+        #expect(store.failure == GraphFailure(error: .evidenceNotFound, place: .read(.evidence)))
+        store.reread(); await store.waitForIdle()
+        #expect(store.failure == nil && store.evidence.map(\.id) == ["e1"])
+    }
+
+    // Review suggestion: a slow first read never puts back an older project list.
+    @MainActor @Test func aSlowFirstReadDoesNotPutBackAnOlderProjectList() async throws {
+        let stub = GraphStub()
+        await stub.set(projects: ["alpha", "beta"])
+        await stub.hold("/v1/plugins/graph/projects")
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let first = Task { await store.checkAccess() }
+        await stub.waitHeld()
+        await first.value
+        await stub.set(projects: ["alpha", "beta", "gamma"])
+
+        store.panelUpdated()
+        #expect(await eventually { store.projects.count == 3 })
+        await stub.release(); await store.waitForIdle()
+        #expect(store.projects.map(\.id) == ["alpha", "beta", "gamma"])
     }
 }

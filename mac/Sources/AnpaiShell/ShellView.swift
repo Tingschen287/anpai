@@ -165,6 +165,13 @@ public struct ShellView: View {
                 await panels.observeSettings(pluginSettings)
             }
         }
+        // A settings save closes the project panel at once, before the panel list is read again.
+        .task {
+            let env = ProcessInfo.processInfo.environment
+            if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
+                await panels.graph.observeSettings(pluginSettings)
+            }
+        }
     }
 
     /// The project panel remembers the project chosen last, for the next launch (G6).

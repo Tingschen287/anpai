@@ -71,13 +71,8 @@ struct GraphPanelView: View {
     @ViewBuilder private var failureLine: some View {
         if let failure = graph.failure {
             switch failure.place {
-            case .access(let fixable):
-                HStack(spacing: Space.xs) {
-                    Text(verbatim: failure.error.shownMessage).foregroundStyle(soft)
-                    if fixable, failure.error == .forbidden, let openSettings {
-                        Button("去设置") { openSettings(.plugins) }.buttonStyle(.plain)
-                    }
-                }
+            case .access:
+                GraphAccessLine(graph: graph, openSettings: openSettings)
             case .read(let layer) where layer != .detail:
                 HStack(spacing: Space.xs) {
                     Text(verbatim: failure.error.shownMessage).foregroundStyle(soft)
@@ -272,6 +267,25 @@ struct GraphPanelView: View {
                 if !failure.isDefiniteNotStarted {
                     Button(failure.isRerunUnconfirmed ? "核对本轮" : "再试一次", action: retry)
                         .buttonStyle(.plain).font(.system(size: 11))
+                }
+            }
+        }
+    }
+}
+
+/// 项目访问已关闭, with 去设置 when settings can open it again. The panel shows
+/// it; so does the right column alone once the service has hidden the panel.
+struct GraphAccessLine: View {
+    let graph: GraphPanelStore
+    var openSettings: ((SettingsSection) -> Void)? = nil
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        if let failure = graph.failure, case .access(let fixable) = failure.place {
+            HStack(spacing: Space.xs) {
+                Text(verbatim: failure.error.shownMessage).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                if fixable, failure.error == .forbidden, let openSettings {
+                    Button("去设置") { openSettings(.plugins) }.buttonStyle(.plain)
                 }
             }
         }

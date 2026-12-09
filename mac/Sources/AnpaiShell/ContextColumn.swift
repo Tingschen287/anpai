@@ -48,9 +48,10 @@ public struct ContextColumn: View {
             .frame(height: Metrics.header)
             .overlay(alignment: .bottom) { Hairline() }
 
-            if panels.loading && panels.entries.isEmpty {
+            let graphClosed = Self.showsGraphAccess(panels)
+            if panels.loading && panels.entries.isEmpty && !graphClosed {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if panels.entries.isEmpty {
+            } else if panels.entries.isEmpty && !graphClosed {
                 Text(panels.hasError ? "面板读取失败" : "暂无面板")
                     .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -59,6 +60,11 @@ public struct ContextColumn: View {
                     VStack(alignment: .leading, spacing: Space.m) {
                         if panels.hasError {
                             Text("面板读取失败").font(.caption).foregroundStyle(ShellPalette.soft(dark))
+                        }
+                        if graphClosed {
+                            GraphAccessLine(graph: panels.graph, openSettings: openSettings)
+                                .font(.system(size: 12))
+                                .task { await panels.graph.run() }
                         }
                         ForEach(panels.entries) { entry in
                             switch entry {
@@ -96,5 +102,14 @@ public struct ContextColumn: View {
         .task {
             if ownsPanels, let pluginSettings { await panels.observeSettings(pluginSettings) }
         }
+        .task {
+            if ownsPanels, let pluginSettings { await panels.graph.observeSettings(pluginSettings) }
+        }
+    }
+
+    /// When settings closed project access the service hides the project panel
+    /// itself; the column still says so and offers the way back.
+    static func showsGraphAccess(_ panels: SidebarPanelStore) -> Bool {
+        panels.graph.closedForSettings && !panels.entries.contains { $0.id == GraphPanelStore.panelKey }
     }
 }
