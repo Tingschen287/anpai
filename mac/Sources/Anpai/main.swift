@@ -103,13 +103,16 @@ enum QuitPrompt {
                                     canSave: activity.saveUnsavedSettings != nil))
         }
         guard activity.hasWorkInFlight else { return .now }
-        return .ask(QuitWarning(kind: .work, title: Self.workTitle(activity.busyWorkers),
+        return .ask(QuitWarning(kind: .work,
+                                title: Self.workTitle(activity.busyWorkers, count: activity.runningCount),
                                 body: "停下的那一轮不会自己接着做。", canSave: false))
     }
 
-    nonisolated static func workTitle(_ names: [String]) -> String {
-        guard let name = names.first else { return "还有员工在干活，退出会把它们停下" }
-        return names.count == 1 ? "\(name)还在干活，退出会把它停下" : "还有 \(names.count) 个员工在干活，退出会把它们停下"
+    /// The final words only had a named form and a counted form; when no name is
+    /// known the counted form is used with the number that is in flight.
+    nonisolated static func workTitle(_ names: [String], count: Int) -> String {
+        if names.count == 1 { return "\(names[0])还在干活，退出会把它停下" }
+        return "还有 \(max(names.count, count, 1)) 个员工在干活，退出会把它们停下"
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

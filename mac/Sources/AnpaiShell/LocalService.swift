@@ -23,6 +23,13 @@ public final class TerminationActivity {
     public init() {}
 
     public var hasWorkInFlight: Bool { !busyWorkers.isEmpty || hasUnconfirmedReply || hasRunningWork }
+
+    /// How many are in flight when no name is known: the fallback title counts
+    /// people, so it needs a number even for work that has none.
+    public var runningCount: Int {
+        if !busyWorkers.isEmpty { return busyWorkers.count }
+        return (hasUnconfirmedReply || hasRunningWork) ? 1 : 0
+    }
 }
 
 /// The window and its service must use the same data directory and port.

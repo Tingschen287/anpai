@@ -67,8 +67,50 @@ struct QuitGuardTests {
     }
 
     @Test func workTitleNamesOneOrCountsMany() {
-        #expect(AppLifecycle.workTitle(["主管"]) == "主管还在干活，退出会把它停下")
-        #expect(AppLifecycle.workTitle(["主管", "写手"]) == "还有 2 个员工在干活，退出会把它们停下")
+        #expect(AppLifecycle.workTitle(["主管"], count: 1) == "主管还在干活，退出会把它停下")
+        #expect(AppLifecycle.workTitle(["主管", "写手"], count: 2) == "还有 2 个员工在干活，退出会把它们停下")
+        // No name known: the counted sentence with the number in flight.
+        #expect(AppLifecycle.workTitle([], count: 1) == "还有 1 个员工在干活，退出会把它们停下")
+        #expect(AppLifecycle.workTitle([], count: 2) == "还有 2 个员工在干活，退出会把它们停下")
+    }
+
+    /// The shell writes the shared snapshot; the guard reads it. This is the path
+    /// a real quit takes, so it is checked here rather than through a view.
+    @Test @MainActor func sharedActivityAsksBeforeQuitting() {
+        let activity = TerminationActivity.shared
+        defer {
+            activity.busyWorkers = []
+            activity.hasUnconfirmedReply = false
+            activity.hasRunningWork = false
+            activity.unsavedSettingsTitle = nil
+        }
+        var asked: QuitWarning?
+        let lifecycle = AppLifecycle()
+        lifecycle.activity = activity
+        lifecycle.askBeforeQuitting = { asked = $0; return .cancel }
+
+        activity.busyWorkers = ["主管"]
+        #expect(!lifecycle.shouldTerminate())
+        #expect(asked?.title == "主管还在干活，退出会把它停下")
+        #expect(asked?.body == "停下的那一轮不会自己接着做。")
+
+        // Nothing in flight: no prompt.
+        activity.busyWorkers = []
+        asked = nil
+        #expect(lifecycle.shouldTerminate())
+        #expect(asked == nil)
+
+        // A receipt that never came back also counts, without a name to show.
+        activity.hasUnconfirmedReply = true
+        do {
+            var titled: String?
+            lifecycle.askBeforeQuitting = { warning in
+                titled = warning.title
+                return .cancel
+            }
+            #expect(!lifecycle.shouldTerminate())
+            #expect(titled == "还有 1 个员工在干活，退出会把它们停下")
+        }
     }
 
     @Test @MainActor func unsavedSettingsRemindBeforeWorkAndCanSave() {

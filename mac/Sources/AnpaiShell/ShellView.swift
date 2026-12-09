@@ -30,6 +30,43 @@ public struct ShellView: View {
     @State private var eventsShown = false
     @State private var settingsPresentation = SettingsPresentation()
 
+    /// What the quit guard needs: who is answering, what has no receipt yet,
+    /// work still running on the board, and drafts the settings sheet holds.
+    private struct QuitWork: Equatable {
+        var workers: [String] = []
+        var unconfirmed = false
+        var running = false
+        var unsavedSettings: String?
+    }
+
+    private var quitWork: QuitWork {
+        var work = QuitWork()
+        if conversation.busy || conversation.activeTurn != nil, let bot = conversation.selectedBot {
+            work.workers = [String(DisplayText.clean(bot.name).prefix(60))]
+        }
+        work.unconfirmed = conversation.retrySendAvailable || conversation.retryAnswerAvailable
+        work.running = conversation.work.tasks.contains { conversation.work.state($0) == "running" }
+        work.unsavedSettings = unsavedSettings
+        return work
+    }
+
+    /// The settings reminder's title (14.2); only for edits that are not saved.
+    private var unsavedSettings: String? {
+        let dirty = pluginSettings.plugins.filter { pluginSettings.isDirty($0.id) }
+        if dirty.count == 1, let name = dirty.first?.displayName { return "\(name)的改动还没保存" }
+        if dirty.count > 1 { return "\(dirty.count) 个插件的改动还没保存" }
+        return pluginSettings.planDraft == nil ? nil : "定时计划还没保存"
+    }
+
+    private func publishQuitWork() {
+        let work = quitWork
+        let activity = TerminationActivity.shared
+        activity.busyWorkers = work.workers
+        activity.hasUnconfirmedReply = work.unconfirmed
+        activity.hasRunningWork = work.running
+        activity.unsavedSettingsTitle = work.unsavedSettings
+    }
+
     public var body: some View {
         GeometryReader { geometry in
             let dark = preferences.appearance.isDark
@@ -140,7 +177,9 @@ public struct ShellView: View {
         .preferredColorScheme(preferences.appearance.colorScheme)
         .onChange(of: state.route.section) { _, _ in decisionsShown = false; eventsShown = false }
         .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false; eventsShown = false } }
+        .onChange(of: quitWork) { _, _ in publishQuitWork() }
         .task {
+            publishQuitWork()
             let env = ProcessInfo.processInfo.environment
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
                 _ = await workspaceWizard.presentIfNeeded()
