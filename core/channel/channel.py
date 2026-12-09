@@ -378,13 +378,18 @@ class Channel:
                   'at': at, 'window_seconds': self.wake_limit.window_seconds}
         self._internal(_WAKE_PATH + pair, f'{window}|{number}', lambda: (201, record))
 
+    def _bot_name(self, bot_id):
+        try:
+            return self.store.get_bot(bot_id)['name']
+        except StoreError:
+            return '一个员工'
+
     def _wake_decision(self, refusal, envelope):
         pair, window = refusal['pair'], refusal['window_start']
         first, second = envelope['from'], envelope['to']
-        context = (f'两个 bot 之间自动叫醒已到上限：{first} 和 {second} 在 {window} 起的 '
-                   f'{self.wake_limit.window_seconds} 秒内已互相叫醒 {refusal["used"]}/'
-                   f'{refusal["maximum"]} 次。消息 {envelope["mid"]}（{envelope["kind"]}）'
-                   f'已被拦下，没有投递。要不要继续这对 bot 的自动唤醒？')
+        # 决定正文两行：第一行说谁和谁，第二行写次数。不出现 id 和 UTC 时间。
+        context = (f'{self._bot_name(first)}和{self._bot_name(second)}互相叫醒太多次，这次先拦下了\n'
+                   f'{self.wake_limit.window_seconds} 秒内 {refusal["used"]} 次，这条消息没有投递')
         options = ['停止这对 bot 的自动唤醒', '恢复这对 bot 的自动唤醒']
 
         def create():

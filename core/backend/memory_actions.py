@@ -30,6 +30,21 @@ PARAMETERS = {'type': 'object', 'properties': {'path': {'type': 'string'}},
 REGISTRATION = {'effect': 'local', 'outcome': 'allow', 'parameters': copy.deepcopy(PARAMETERS)}
 
 
+def _clip(text, width=60):
+    """One line for a decision body: fold whitespace, then cut with 「…」."""
+    text = ' '.join(str(text).split())
+    return text if len(text) <= width else text[:width] + '…'
+
+
+def _preview_context(path):
+    """决定正文两行：第一行说要做什么，第二行写影响。
+
+    发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
+    """
+    return (f'要读取 {_clip(path)}，整理出要记住的内容\n'
+            '批准后只生成预览。写进记忆还要你再批一次')
+
+
 def startup(backend):
     """Advertise the preview in the trusted catalog from the first start; an operator rule stays."""
     _advertise_preview(backend)
@@ -67,7 +82,8 @@ def memory_preview(backend, params, query, body, headers):
             decision_id = None
             if verdict['outcome'] == 'decision':
                 from .decisions import create_decision
-                decision_id = create_decision(backend, '确认动作 memory_preview', ['批准', '拒绝'], '拒绝',
+                decision_id = create_decision(backend, _preview_context(request['arguments']['path']),
+                                              ['批准', '拒绝'], '拒绝',
                                               action=request, action_approve_option='批准',
                                               caller={'principal': principal})['id']
             if verdict['outcome'] == 'allow':

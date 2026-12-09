@@ -309,6 +309,53 @@ def _action_view(backend, value):
     return result
 
 
+def _clip(text, width=60):
+    """One line for a decision body: fold whitespace, then cut with 「…」."""
+    text = ' '.join(str(text).split())
+    return text if len(text) <= width else text[:width] + '…'
+
+
+def _action_title(backend, request):
+    """The plugin action's manifest title; None when the target is not a plugin action."""
+    target = request['target']
+    if target.get('kind') != 'plugin':
+        return None
+    info = _plugin(backend, target['plugin_id'])
+    return next((item.get('title') for item in info['actions'] if item['id'] == request['action']), None)
+
+
+def _key_params(arguments):
+    """关键参数：只列文字型的值，最多 3 个；跳过 id、引用和哈希这类技术串。"""
+    parts = []
+    for key in sorted(arguments):
+        if key == 'id' or key.endswith(('_id', '_ref', '_hash')) or key == 'sha256':
+            continue
+        value = arguments[key]
+        if isinstance(value, str) and value:
+            parts.append(f'{key}：{_clip(value)}')
+        if len(parts) == 3:
+            break
+    return '、'.join(parts)
+
+
+def _plugin_context(backend, request):
+    """决定正文两行：第一行说要用哪个插件做什么，第二行写关键参数。
+
+    发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
+    """
+    target = request['target']
+    title = _action_title(backend, request)
+    name = _plugin(backend, target['plugin_id']).get('name') if target.get('kind') == 'plugin' else None
+    if name and title:
+        first = f'要用{name}{title}'
+    elif name:
+        first = f'要用{name}执行一个动作'
+    else:
+        first = '要执行一个动作'
+    second = _key_params(request['arguments'])
+    return first + ('\n' + second if second else '')
+
+
 def _descriptor(backend, request, path):
     target = request['target']
     if path is not None and (target != {'kind': 'plugin', 'plugin_id': path[0]}
@@ -356,7 +403,7 @@ def action(backend, params, query, body, headers):
                 verdict = gate.evaluate(request, path=path, declared_effect=effect)
                 decision_id = None
                 if verdict['outcome'] == 'decision':
-                    decision = create_decision(backend, '确认动作 ' + request['action'],
+                    decision = create_decision(backend, _plugin_context(backend, request),
                         ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准',
                         caller={'principal': principal})
                     decision_id = decision['id']

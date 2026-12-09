@@ -31,6 +31,23 @@ REGISTRATIONS = {
 }
 
 
+def _clip(text, width=60):
+    """One line for a decision body: fold whitespace, then cut with 「…」."""
+    text = ' '.join(str(text).split())
+    return text if len(text) <= width else text[:width] + '…'
+
+
+def _propose_context(targets):
+    """决定正文两行：第一行说要写什么，第二行列出路径（最多 3 个，多了加「等」）。
+
+    发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
+    """
+    paths = [_clip(row['path']) for row in targets[:3]]
+    if len(targets) > 3:
+        paths.append('等')
+    return f'要把 {len(targets)} 条内容写进共享记忆\n' + '、'.join(paths)
+
+
 def start_batches(backend):
     """Register the batch actions and start recovery before the HTTP listener accepts requests."""
     for key, registration in REGISTRATIONS.items():
@@ -61,11 +78,11 @@ def memory_propose(backend, params, query, body, headers):
             if verdict['outcome'] == 'allow':
                 raise APIError(403, 'FORBIDDEN')  # a shared write binds to a Decision
             origin = capture(workspace(backend))
-            _targets(backend, _selection(backend, request['arguments'], origin=origin), require(origin))
+            targets = _targets(backend, _selection(backend, request['arguments'], origin=origin), require(origin))
             decision_id = None
             if verdict['outcome'] == 'decision':
                 from core.backend.decisions import create_decision
-                decision_id = create_decision(backend, '确认动作 memory_propose', ['批准', '拒绝'], '拒绝',
+                decision_id = create_decision(backend, _propose_context(targets), ['批准', '拒绝'], '拒绝',
                                               action=request, action_approve_option='批准',
                                               caller={'principal': principal})['id']
                 MemoryBatches(store).bind_origin('decision', decision_id, origin)

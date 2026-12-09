@@ -257,8 +257,10 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(len(decisions), 1)
         decision = decisions[0]
         self.assertEqual((decision['state'], decision['id']), ('open', refused.details['decision_id']))
-        self.assertIn('自动叫醒已到上限', decision['context'])
+        self.assertIn('互相叫醒太多次', decision['context'])
         self.assertIn('没有投递', decision['context'])
+        self.assertEqual(decision['context'].splitlines(), [
+            'lead和worker互相叫醒太多次，这次先拦下了', '60 秒内 2 次，这条消息没有投递'])
         self.assertEqual(decision['recommend'], decision['options'][0])
         events = [e for e in self.store.stream_events(after=0, limit=100)['items']
                   if e['type'] == 'decision.created']

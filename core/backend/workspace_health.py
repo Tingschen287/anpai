@@ -49,6 +49,43 @@ def _inspect(runtime, path):
     return gate._filter(result)
 
 
+def _clip(text, width=60):
+    """One line for a decision body: fold whitespace, then cut with 「…」."""
+    text = ' '.join(str(text).split())
+    return text if len(text) <= width else text[:width] + '…'
+
+
+def _issue_text(issue):
+    """One problem in a sentence, from the six known codes; anything else gets the fallback."""
+    code, path = issue.get('code'), _clip(issue.get('path') or '')
+    if code == 'root_extra':
+        return f'根目录多了「{path}」'
+    if code == 'frontmatter_invalid':
+        return f'「{path}」开头的信息格式不对'
+    if code == 'number_conflict':
+        return f'「{path}」的编号和别的重复了'
+    if code == 'chain_hash':
+        return f'「{path}」的账本对不上'
+    if code == 'symlink_broken':
+        return f'「{path}」这个链接指向的东西不在了'
+    if code == 'symlink_escape':
+        return f'「{path}」这个链接指到了工作空间外面'
+    if path in ('', '.'):
+        return '工作空间有个问题，没认出来是哪一种'
+    return f'「{path}」有个问题，没认出来是哪一种'
+
+
+def _check_context(issues, check_id):
+    """决定正文两行：第一行说发现几个问题，第二行给前 3 条。
+
+    检查编号留在句尾：设置页要凭它把这条决定和这次检查对上。
+    """
+    items = [_issue_text(issue) for issue in issues[:3]]
+    if len(issues) > 3:
+        items.append('等')
+    return f'工作空间检查发现 {len(issues)} 个问题\n' + '、'.join(items) + f'（检查 {check_id}）'
+
+
 def consume_schedule(runtime, event, payload):
     """Only called from the built-in schedule's verified delivery receipt."""
     if payload['kind'] != 'health' or not _available(runtime):
@@ -76,9 +113,8 @@ def consume_schedule(runtime, event, payload):
                 'issues': [f"{issue['code']}:{issue['path']}" for issue in report['issues']],
             })
             options = ['已处理', '稍后处理']
-            decision = create_decision(backend,
-                f"工作空间日检发现 {len(report['issues'])} 项问题（检查 {check_id}）。",
-                options, options[1], project=project)
+            decision = create_decision(backend, _check_context(report['issues'], check_id),
+                                       options, options[1], project=project)
             decision_id = decision['id']
         store.m5.record_workspace_check(check_id, path, report['passed'], report['issues'],
                                         event_key=key, decision_id=decision_id)

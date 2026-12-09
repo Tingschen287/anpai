@@ -227,7 +227,9 @@ class IntakeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.store.list_decisions()), 1)
         decision = self.store.list_decisions()[0]
         self.assertIsNone(decision['action'])
-        self.assertIn('[外部数据]', decision['context'])
+        self.assertIn('外部消息：', decision['context'])
+        self.assertIn('来自外部，内容没有核实过', decision['context'])
+        self.assertIn(event['id'], decision['context'])
         self.assertNotIn('raw marker', decision['context'])
         self.assertTrue(self.store.get_event(event['id'])['links'][-1]['decision_id'])
 

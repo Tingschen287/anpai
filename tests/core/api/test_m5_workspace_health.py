@@ -89,6 +89,9 @@ class WorkspaceHealthTests(unittest.TestCase):
         decision, = self.decisions()
         self.assertEqual((decision['id'], decision['state']), (failed['decision_id'], 'open'))
         self.assertIn(failed['id'], decision['context'])
+        self.assertEqual(decision['context'].splitlines(), [
+            '工作空间检查发现 1 个问题',
+            f'根目录多了「extra.tmp」（检查 {failed["id"]}）'])
         stream = self.store.stream_events(limit=100)['items']
         self.assertEqual([e['data']['id'] for e in stream if e['type'] == 'check.failed'], [failed['id']])
         self.assertEqual([e['data']['id'] for e in stream if e['type'] == 'decision.created'], [decision['id']])

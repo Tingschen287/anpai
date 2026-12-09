@@ -4,6 +4,7 @@ import uuid
 
 from core.api import APIError
 from core.gate.policy import classify, policy, verdict
+from core.store import StoreError
 from .decisions import create_decision
 from .gate import current_policy, install_policy, trusted_user_message
 from .m3_routes import _action_view
@@ -35,8 +36,33 @@ def _view(backend, saved):
     return action_history(_action_view(backend, saved), backend.redaction_values())
 
 
+def _clip(text, width=60):
+    """One line for a decision body: fold whitespace, then cut with 「…」."""
+    text = ' '.join(str(text).split())
+    return text if len(text) <= width else text[:width] + '…'
+
+
+def _who(store, who):
+    """The initiating employee's name, or nothing when the caller is the window."""
+    if not who.get('bot_id'):
+        return ''
+    try:
+        return store.get_bot(who['bot_id'])['name']
+    except StoreError:
+        return ''
+
+
+def _context(store, request, who):
+    """决定正文：第一行说谁要做什么。运行目录查不到，本批不写第二行。"""
+    arguments = request['arguments']
+    if request['action'] == 'set_gate_policy':
+        return f"{_who(store, who)}要改「{_clip(arguments.get('stage', ''))}」这一步的放行规则"
+    command = arguments.get('command')
+    return f'{_who(store, who)}要运行：{_clip(command)}' if command else f'{_who(store, who)}要运行一条命令'
+
+
 def _decision(backend, request, who):
-    return create_decision(backend, '确认动作 ' + request['action'], ['批准', '拒绝'], '拒绝',
+    return create_decision(backend, _context(backend.store, request, who), ['批准', '拒绝'], '拒绝',
                            action=request, action_approve_option='批准', caller=who)['id']
 
 

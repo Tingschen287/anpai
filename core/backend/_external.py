@@ -449,14 +449,18 @@ class ExternalWork:
                 result = structured(''.join(json.loads(item['payload'])['chunk'] for item in output))
                 action = result['action']
                 from .decisions import create_decision
-                from .m3_routes import _descriptor
+                from .m3_routes import _action_title, _clip, _descriptor
                 target = action['target']
                 path = (target['plugin_id'], action['action']) if target.get('kind') == 'plugin' else None
                 effect = _descriptor(self.backend, action, path)
 
                 def pending_decision(request):
                     def make_decision():
-                        return 201, create_decision(self.backend, '确认外部事件草稿',
+                        title = _action_title(self.backend, request)
+                        # 草稿是模型给的外部文字：先过清洗出口，再折成一行截短。
+                        summary = _clip(gate._filter(result['draft']))
+                        context = ('外部消息有一份处理草稿：' + title if title else '外部消息有一份处理草稿') + '\n' + summary
+                        return 201, create_decision(self.backend, context,
                             ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准')
                     return store.execute_idempotent('@anpai-external', 'INTERNAL',
                         '/event/draft-decision', turn_id, request, make_decision,

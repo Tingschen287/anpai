@@ -352,6 +352,25 @@ class BatchTests(unittest.TestCase):
         (knowledge / 'memory').mkdir()
         self.assertEqual(source_snapshot(self.source), self.original)
 
+    def test_decision_bodies_say_what_will_be_written_without_action_names(self):
+        from core.backend.memory_actions import MEMORY_PREVIEW
+        self.backend.action_gate.set_outcome(MEMORY_PREVIEW, 'decision')
+        status, preview_action = self.action('memory_preview', {'path': str(self.source)}, 'body-preview')
+        self.assertEqual(status, 201)
+        preview_context = self.store.get_decision(preview_action['decision_id'])['context']
+        first, second = preview_context.splitlines()
+        self.assertTrue(first.startswith('要读取 ') and first.endswith('，整理出要记住的内容'), first)
+        self.assertEqual(second, '批准后只生成预览。写进记忆还要你再批一次')
+        self.assertNotIn('memory_preview', preview_context)
+        self.backend.action_gate.set_outcome(MEMORY_PREVIEW, 'allow')
+
+        document = self.preview('body')
+        action, items = self.propose(document, ('preference',), 'body-propose')
+        context = self.store.get_decision(action['decision_id'])['context']
+        self.assertEqual(context.splitlines(), [
+            '要把 1 条内容写进共享记忆', items[0]['path']])
+        self.assertNotIn('memory_propose', context)
+
     def test_rule_decisions_bind_a_decision_and_other_rules_never_write(self):
         document = self.preview('rules')
         items = [row['id'] for row in document['items']][:1]
