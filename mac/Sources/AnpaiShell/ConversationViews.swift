@@ -151,6 +151,13 @@ enum DecisionRow {
         candidate(decision)?.title ?? firstLine(decision.context)?.text
     }
 
+    /// The card's bold title, the rest of its text set below in a secondary colour. A bound
+    /// candidate diff that is not recognised gets none: it keeps the verbatim `context` rendering.
+    static func cardTitle(_ decision: AnpaiAPI.Decision) -> String? {
+        guard decision.action?.arguments["_anpai_bound_candidate_diff"] != .bool(true) else { return nil }
+        return firstLine(decision.context)?.text
+    }
+
     /// The lines after the title line, for the card's secondary text.
     static func body(_ decision: AnpaiAPI.Decision) -> String {
         guard let index = firstLine(decision.context)?.index else { return decision.context }
@@ -735,7 +742,7 @@ struct DecisionsView: View {
                 Text(candidate.header).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(dark))
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }.font(.system(size: 12))
-        } else if let title = DecisionRow.title(decision) {
+        } else if let title = DecisionRow.cardTitle(decision) {
             Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
                 .textSelection(.enabled)
             let rest = DecisionRow.body(decision)

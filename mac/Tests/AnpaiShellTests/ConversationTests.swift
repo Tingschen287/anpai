@@ -1528,6 +1528,11 @@ private enum BackoffIssueScope {
         #expect(DecisionRow.candidate(try candidateCard(trust: "someone")) == nil)
         #expect(DecisionRow.candidate(try candidateCard(path: "03.knowledge/other/c.md")) == nil)
         #expect(DecisionRow.candidate(try card("周复盘候选 x\n来源 SHA-256 a b · owner\n\n+++ b/03.knowledge/memory/d.md")) == nil)
+        // A bound diff it does not recognise keeps the verbatim rendering, markers and all.
+        let odd = try candidateCard(path: "03.knowledge/other/c.md",
+                                    diff: "--- /dev/null\n+++ b/03.knowledge/other/c.md\n+key [REDACTED]\n")
+        #expect(DecisionRow.cardTitle(odd) == nil && String(DecisionRow.context(odd).characters) == odd.context)
+        #expect(DecisionRow.cardTitle(try card("# 标题\n正文")) == "标题")
     }
 
     @Test func optionsShowTheirDisplayNamesAndTheButtonNamesThePick() throws {
