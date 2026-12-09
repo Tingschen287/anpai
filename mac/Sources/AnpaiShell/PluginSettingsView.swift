@@ -103,7 +103,7 @@ struct PluginSettingsView: View {
             }
             if model.isDirty(entry.id) {
                 HStack(spacing: Space.s) {
-                    Button("保存") { Task { await model.save(entry.id) } }
+                    Button(model.saveTitle(for: entry.id)) { Task { await model.save(entry.id) } }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
                         .disabled(model.busy.contains(entry.id))
@@ -161,10 +161,10 @@ struct PluginSettingsView: View {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(plan.displayKind).font(.system(size: 12, weight: .medium))
-                        Text(plan.displaySchedule)
+                        Text(plan.displayScheduleAndTimezone)
                             .font(.system(size: 11))
                             .foregroundStyle(ShellPalette.soft(dark))
-                        Text("上次运行：" + (plan.displayConfirmed ?? "—"))
+                        Text(plan.displayConfirmedLabel)
                             .font(.system(size: 11))
                             .foregroundStyle(ShellPalette.soft(dark))
                     }
@@ -209,6 +209,10 @@ struct PluginSettingsView: View {
                 Text(detail).font(.system(size: 11))
                     .foregroundStyle(ShellPalette.soft(dark))
             }
+            if draft.mode == .reschedule {
+                Text("时区：" + draft.displayTimezone).font(.system(size: 11))
+                    .foregroundStyle(ShellPalette.soft(dark))
+            }
             if draft.mode == .edit {
                 ScheduleTextField("要写五段，例如 0 8 * * *", identifier: "schedule-expression",
                                   text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
@@ -250,8 +254,8 @@ struct PluginSettingsView: View {
                     }
                 }
                 DisclosureGroup("更多", isExpanded: Binding(
-                    get: { draft.form.frequency == .custom },
-                    set: { model.updatePlanSchedule(frequency: $0 ? .custom : .daily) })) {
+                    get: { model.planMoreExpanded },
+                    set: { model.setPlanMoreExpanded($0) })) {
                     ScheduleTextField("要写五段，例如 0 8 * * *", identifier: "schedule-expression",
                                       text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
                                                     set: { model.updateCustomPlanSchedule($0) }))
@@ -269,7 +273,7 @@ struct PluginSettingsView: View {
                     .accessibilityIdentifier(issue == .timezone ? "schedule-timezone-error" : "schedule-validation-error")
             }
             HStack(spacing: Space.s) {
-                Button("保存计划") { Task { await model.savePlan() } }
+                Button(model.planSaveTitle) { Task { await model.savePlan() } }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(draft.mode == .edit || model.scheduleSaving)

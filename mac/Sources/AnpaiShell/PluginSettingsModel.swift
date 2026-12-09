@@ -215,6 +215,8 @@ struct SchedulePlanEntry: Codable, Equatable, Identifiable, Sendable {
     var displayKind: String { SchedulePlanPresentation.kind(kind) }
     var displaySchedule: String { SchedulePlanPresentation.schedule(schedule) }
     var displayTimezone: String { PanelDisplayText.display(timezone) }
+    var displayScheduleAndTimezone: String { displaySchedule + " · " + displayTimezone }
+    var displayConfirmedLabel: String { "计划时段：" + (displayConfirmed ?? "—") }
     var displayConfirmed: String? {
         guard let raw = last_confirmed_nominal_utc else { return nil }
         guard let date = ISO8601DateFormatter().date(from: raw) else { return PanelDisplayText.display(raw) }
@@ -252,6 +254,7 @@ struct SchedulePlanDraft: Equatable, Sendable {
     }
 
     var displayID: String { mode == .create ? id : PanelDisplayText.display(id) }
+    var displayTimezone: String { PanelDisplayText.display(timezone) }
 
     static let kinds = ["daily", "weekly", "health", "pull"]
 
@@ -348,6 +351,7 @@ final class PluginSettingsModel {
     private(set) var loading = false
     private(set) var loadFailure: String?
     private(set) var planDraft: SchedulePlanDraft?
+    private(set) var planMoreExpanded = false
     private(set) var planMessage: String?
     private(set) var planValidationIssue: SchedulePlanValidationField?
     private(set) var planConflict = false
@@ -412,6 +416,37 @@ final class PluginSettingsModel {
     }
 
     func conflict(_ id: String) -> String? { conflicts[id] }
+    func saveTitle(for id: String) -> String { pendingPlugins[id] == nil ? "保存" : "再试一次" }
+    var planSaveTitle: String { pendingPlan == nil ? "保存计划" : "再试一次" }
+
+    var dirtyPluginIDs: [String] { plugins.map(\.id).filter { isDirty($0) } }
+    var hasUnsavedPlanChanges: Bool {
+        if pendingPlan != nil { return true }
+        guard let draft = planDraft, draft.mode != .edit else { return false }
+        if draft.mode == .create { return true }
+        guard let saved = plans.first(where: { $0.id == draft.id }) else { return true }
+        return draft.kind != saved.kind || draft.schedule != saved.schedule || draft.timezone != saved.timezone
+    }
+    var hasUnsavedChanges: Bool { !dirtyPluginIDs.isEmpty || hasUnsavedPlanChanges }
+
+    func discardUnsavedChanges() -> Bool {
+        guard busy.isEmpty, !scheduleSaving else { return false }
+        for id in dirtyPluginIDs { discard(id) }
+        cancelPlanDraft()
+        return !hasUnsavedChanges
+    }
+
+    func saveUnsavedChanges() async -> Bool {
+        for id in dirtyPluginIDs {
+            await save(id)
+            if isDirty(id) { return false }
+        }
+        if hasUnsavedPlanChanges {
+            await savePlan()
+            if hasUnsavedPlanChanges { return false }
+        }
+        return true
+    }
 
     /// Re-read installed plugins and plans. Called on open and after a service
     /// restart or reconnect; unsaved drafts and their original revisions stay.
@@ -562,6 +597,7 @@ final class PluginSettingsModel {
                                       id: "plan-" + UUID().uuidString.prefix(8).lowercased(),
                                       kind: "daily", schedule: "5 0 * * *",
                                       timezone: TimeZone.current.identifier, baseRevision: nil)
+        planMoreExpanded = false
         planMessage = nil
         planValidationIssue = nil
         planConflict = false
@@ -576,6 +612,7 @@ final class PluginSettingsModel {
                                       schedule: PanelDisplayText.display(plan.schedule),
                                       timezone: PanelDisplayText.display(plan.timezone),
                                       baseRevision: plan.revision)
+        planMoreExpanded = planDraft?.form.frequency == .custom
         planMessage = nil
         planValidationIssue = nil
         planConflict = false
@@ -589,6 +626,7 @@ final class PluginSettingsModel {
                                       schedule: PanelDisplayText.display(plan.schedule),
                                       timezone: PanelDisplayText.display(plan.timezone),
                                       baseRevision: plan.revision)
+        planMoreExpanded = planDraft?.form.frequency == .custom
         planMessage = nil
         planValidationIssue = nil
         planConflict = false
@@ -598,6 +636,7 @@ final class PluginSettingsModel {
     func cancelPlanDraft() {
         guard !scheduleSaving else { return }
         planDraft = nil
+        planMoreExpanded = false
         pendingPlan = nil
         planMessage = nil
         planValidationIssue = nil
@@ -622,9 +661,16 @@ final class PluginSettingsModel {
         planConflict = false
     }
 
+    func setPlanMoreExpanded(_ expanded: Bool) {
+        planMoreExpanded = expanded
+    }
+
     func updatePlanSchedule(frequency: SchedulePlanFrequency? = nil, weekday: Int? = nil, time: Date? = nil) {
         guard !scheduleSaving, var draft = planDraft else { return }
-        if let frequency { draft.form.frequency = frequency }
+        if let frequency {
+            draft.form.frequency = frequency
+            planMoreExpanded = frequency == .custom
+        }
         if let weekday, (0...6).contains(weekday) { draft.form.weekday = weekday }
         if let time {
             let components = Calendar.current.dateComponents([.hour, .minute], from: time)
@@ -641,11 +687,13 @@ final class PluginSettingsModel {
     }
 
     func updateCustomPlanSchedule(_ schedule: String) {
-        guard !scheduleSaving, var draft = planDraft, draft.form.frequency == .custom else { return }
+        guard !scheduleSaving, var draft = planDraft else { return }
         let parsed = SchedulePlanForm.parse(schedule)
         draft.schedule = schedule
+        draft.form.frequency = .custom
         draft.form.hour = parsed.hour
         draft.form.minute = parsed.minute
+        planMoreExpanded = true
         planDraft = draft
         if pendingPlan == nil {
             planMessage = nil
@@ -697,8 +745,11 @@ final class PluginSettingsModel {
                                                body: body, key: pending.key,
                                                version: pending.draft.baseRevision, as: SchedulePlanEntry.self)
             }
-            plans.removeAll { $0.id == saved.id }
-            plans.append(saved)
+            if let index = plans.firstIndex(where: { $0.id == saved.id }) {
+                if plans[index].revision <= saved.revision { plans[index] = saved }
+            } else {
+                plans.append(saved)
+            }
             plans.sort { $0.id < $1.id }
             snapshotGeneration += 1
             pendingPlan = nil

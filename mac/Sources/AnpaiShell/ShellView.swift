@@ -126,11 +126,32 @@ public struct ShellView: View {
                     }
                 }
             }
-            .sheet(isPresented: Binding(get: { state.showsSettings }, set: {
-                settingsPresentation.setPresented($0, state: state)
+            .sheet(isPresented: Binding(get: { state.showsSettings }, set: { presented in
+                if presented {
+                    settingsPresentation.setPresented(true, state: state)
+                } else {
+                    settingsPresentation.requestClose(state: state, model: pluginSettings)
+                }
             })) {
                 SettingsView(preferences: preferences, pluginSettings: pluginSettings,
-                             initialSection: settingsPresentation.section)
+                             initialSection: settingsPresentation.section,
+                             onRequestClose: { settingsPresentation.requestClose(state: state, model: pluginSettings) })
+                    .alert(settingsPresentation.unsavedCloseTitle(pluginSettings),
+                           isPresented: Binding(get: { settingsPresentation.showsUnsavedCloseAlert },
+                                                set: { if !$0 { settingsPresentation.cancelClose() } })) {
+                        Button("保存") {
+                            Task { await settingsPresentation.saveAndClose(state: state, model: pluginSettings) }
+                        }
+                        .disabled(settingsPresentation.closeSaveInFlight)
+                        .keyboardShortcut(.defaultAction)
+                        Button("不保存", role: .destructive) {
+                            settingsPresentation.discardAndClose(state: state, model: pluginSettings)
+                        }
+                        .disabled(settingsPresentation.closeSaveInFlight)
+                        Button("取消", role: .cancel) { settingsPresentation.cancelClose() }
+                    } message: {
+                        Text("不保存的话，这些改动会丢掉。")
+                    }
             }
             .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {
                 WorkspaceWizardView(model: workspaceWizard)
