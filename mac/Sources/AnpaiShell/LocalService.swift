@@ -39,11 +39,27 @@ public struct LocalServiceConfiguration {
     }
 }
 
+/// What the window can tell the person when the service does not come up.
+/// `State.failed` keeps the raw line for logs; the window shows this instead.
+public struct LocalServiceFailure: Equatable {
+    public let reason: String
+    public let detail: String
+
+    public init(reason: String, detail: String) {
+        self.reason = reason
+        self.detail = detail
+    }
+}
+
 /// Owns only the process it starts. A pre-existing service is never terminated here.
 @MainActor @Observable
 public final class LocalServiceLauncher {
     public enum State: Equatable { case starting, ready, failed(String) }
     public private(set) var state: State = .starting
+    /// The window's wording for a failed start, with the raw error kept for「详细」.
+    public private(set) var failure: LocalServiceFailure?
+    /// How many times a start was attempted; a retry is one more attempt.
+    public private(set) var startAttempts = 0
     private let configuration: LocalServiceConfiguration
     private var child: Process?
     private var started = false
@@ -70,14 +86,52 @@ public final class LocalServiceLauncher {
         FileHandle.standardError.write(Data("Anpai service ready: \(ownership)\n".utf8))
     }
 
-    private func reportFailure(_ message: String) {
+    private func reportFailure(_ message: String, detail: String? = nil) {
+        let busy = detail == nil && Self.portIsInUse(configuration.port)
+        failure = LocalServiceFailure(
+            reason: busy
+                ? "端口 \(configuration.port) 被占用。关掉占用它的程序，再点「再试一次」。"
+                : "本机服务没起来。",
+            detail: detail ?? message)
         state = .failed(message)
         FileHandle.standardError.write(Data("Anpai service error: \(message)\n".utf8))
+    }
+
+    /// True only when the port cannot actually be bound. `SO_REUSEADDR` is set so
+    /// a closed service's TIME_WAIT sockets do not look like an occupied port; the
+    /// service binds with the same option.
+    nonisolated static func portIsInUse(_ port: Int) -> Bool {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = in_port_t(UInt16(port).bigEndian)
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, size) }
+        }
+        return bound != 0 && errno == EADDRINUSE
+    }
+
+    /// The failed page's「再试一次」: forget the last attempt and start over.
+    public func retry() async {
+        guard case .failed = state else { return }
+        child = nil
+        started = false
+        stopping = false
+        failure = nil
+        state = .starting
+        await start()
     }
 
     public func start() async {
         guard !started else { return }
         started = true
+        startAttempts += 1
         let fm = FileManager.default
         if await ready() { reportReady("existing"); return }
         guard fm.isExecutableFile(atPath: configuration.python.path) else {
