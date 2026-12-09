@@ -187,6 +187,79 @@ private actor TriageRetryTransport: APITransport {
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
 }
 
+private actor ScriptedRetryTransport: APITransport {
+    enum Outcome: Sendable {
+        case networkError
+        case remoteError(Int, String)
+        case success(Data)
+    }
+    private var outcomes: [Outcome]
+    private(set) var requests: [URLRequest] = []
+    init(_ outcomes: [Outcome]) { self.outcomes = outcomes }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let next = outcomes.removeFirst()
+        switch next {
+        case .networkError:
+            throw URLError(.networkConnectionLost)
+        case .remoteError(let status, let code):
+            let payload = try json(["error": ["code": code, "message": code, "request_id": "req-1"]])
+            return (payload, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        case .success(let data):
+            return (data, HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+        }
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+}
+
+private actor ParkedRefreshTransport: APITransport {
+    private var parkActions = false
+    private var actionList: [[String: Any]] = [action("a1", draft: true)]
+    private var parked: CheckedContinuation<Void, Never>?
+    private var waiter: CheckedContinuation<Void, Never>?
+
+    func armPark(nextActions: [[String: Any]]) {
+        parkActions = true
+        actionList = nextActions
+    }
+    func waitUntilParked() async throws {
+        try await BoundedWait.until("refresh action request to be parked") { await self.parkedWait() }
+    }
+    private func parkedWait() async {
+        if parked != nil { return }
+        await withCheckedContinuation { continuation in waiter = continuation }
+    }
+    func releaseParked() {
+        parkActions = false
+        parked?.resume()
+        parked = nil
+    }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = request.url!
+        let value: Any
+        switch url.path {
+        case "/v1/action-invocations":
+            if parkActions {
+                await withCheckedContinuation { continuation in
+                    parked = continuation
+                    waiter?.resume()
+                    waiter = nil
+                }
+            }
+            value = ["items": actionList, "next_after": NSNull()]
+        case "/v1/content/\(rawHash)":
+            value = ["body_ref": ["path": "fixture/raw", "sha256": rawHash], "media_type": "text/plain", "text": "raw-v1"]
+        case "/v1/content/\(draftHash)":
+            value = ["body_ref": ["path": "fixture/draft", "sha256": draftHash], "media_type": "text/plain", "text": "draft-v1"]
+        default:
+            let hash = url.lastPathComponent
+            value = ["body_ref": ["path": "fixture/other", "sha256": hash], "media_type": "text/plain", "text": "other-raw"]
+        }
+        return (try json(value), HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+}
+
 struct M3EventTests {
     @Test func eventDetailsWireManualTriageRetry() throws {
         let source = root.appendingPathComponent("mac/Sources/AnpaiShell/EventViews.swift")
@@ -456,6 +529,250 @@ struct M3EventTests {
         #expect(DisplayText.attributed(safe).runs.compactMap(\.link).map(\.absoluteString) == ["https://example.invalid/plain"])
         for url in ["javascript:alert(1)", "data:text/html,x", "file:///x", "//example.invalid/a"] {
             #expect(!DisplayText.safeLink(URL(string: url)!))
+        }
+    }
+
+    @Test @MainActor func triageNotConfiguredRedirectsToSettingsAndCannotRetry() async throws {
+        let fixtureToken = try token()
+        defer { try? FileManager.default.removeItem(at: fixtureToken) }
+        var unconfigured = event("e-unconfigured", status: "failed", links: [["bot_id": "bot"]])
+        unconfigured["triage"] = NSNull()
+        unconfigured["processing"] = ["stage": "received", "status": "failed", "reason": "TRIAGE_NOT_CONFIGURED"]
+        let decoded = try decode(AnpaiAPI.Event.self, unconfigured)
+        let transport = try TriageRetryTransport(queued: json(unconfigured))
+        let model = try EventModel(client: APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!,
+                                                   tokenFile: fixtureToken, transport: transport))
+        model.replace([decoded])
+        #expect(!model.canRetry(decoded))
+        #expect(model.needsSettings(decoded))
+        await model.retry(decoded.id)
+        #expect(await transport.requests.isEmpty)
+
+        for reason in ["PROCESSING_FAILED", "PROCESSING_INTERRUPTED", "RECOVERY_REQUIRED"] {
+            var retryable = unconfigured
+            retryable["id"] = "e-\(reason)"
+            retryable["processing"] = ["stage": "received", "status": "failed", "reason": reason]
+            let item = try decode(AnpaiAPI.Event.self, retryable)
+            #expect(model.canRetry(item))
+            #expect(!model.needsSettings(item))
+        }
+
+        let source = root.appendingPathComponent("mac/Sources/AnpaiShell/EventViews.swift")
+        let view = try String(contentsOf: source, encoding: .utf8)
+        #expect(view.contains("model.needsSettings(event)"))
+        #expect(view.contains("\"去设置\""))
+        #expect(view.contains("\"再试一次\""))
+        #expect(!view.contains("\"重试\""))
+        #expect(!view.contains("\"重试中\""))
+    }
+
+    @Test @MainActor func processingReasonsAndErrorFallbackUseHumanCopyAndTruncateRawCodes() throws {
+        let expectedReasons: [(String, String)] = [
+            ("TRIAGE_NOT_CONFIGURED", "还没设置怎么处理这类消息"),
+            ("PROCESSING_FAILED", "处理出错了"),
+            ("PROCESSING_INTERRUPTED", "处理到一半被打断了"),
+            ("RECOVERY_REQUIRED", "服务重启后没处理完"),
+            ("WAKE_LIMIT", "叫醒次数到上限了"),
+            ("RATE_LIMITED", "太频繁，稍后自动再处理"),
+        ]
+        for (code, text) in expectedReasons {
+            let mapped = try #require(EventModel.processingReason(code))
+            #expect(mapped.text == text)
+            #expect(mapped.rawCode == code)
+        }
+        let longCode = String(repeating: "X", count: 80)
+        let unknown = try #require(EventModel.processingReason(longCode))
+        #expect(unknown.text == "原因没认出来")
+        #expect(unknown.rawCode.count == 64)
+        #expect(unknown.rawCode.hasSuffix("…"))
+
+        let errorCases: [(any Error, String, String?)] = [
+            (APIClientError.remote(status: 400, code: "INVALID_REQUEST"), "提交的内容不对", "INVALID_REQUEST · 400"),
+            (APIClientError.remote(status: 422, code: "BAD_DATA"), "提交的内容不对", "BAD_DATA · 422"),
+            (APIClientError.remote(status: 403, code: "FORBIDDEN"), "没被允许", "FORBIDDEN · 403"),
+            (APIClientError.remote(status: 404, code: "NOT_FOUND"), "找不到了，可能已经被删掉", "NOT_FOUND · 404"),
+            (APIClientError.remote(status: 405, code: "METHOD"), "这件事现在还做不了", "METHOD · 405"),
+            (APIClientError.remote(status: 500, code: "NOT_IMPLEMENTED"), "这件事现在还做不了", "NOT_IMPLEMENTED · 500"),
+            (APIClientError.remote(status: 409, code: "CONFLICT"), "和现在的状态对不上", "CONFLICT · 409"),
+            (APIClientError.remote(status: 429, code: "RATE_LIMITED"), "太频繁了，过一会儿再试", "RATE_LIMITED · 429"),
+            (APIClientError.remote(status: 503, code: "DOWN"), "本机服务出错了", "DOWN · 503"),
+            (APIClientError.remote(status: 418, code: "TEAPOT"), "原因没认出来", "TEAPOT · 418"),
+            (APIClientError.invalidEndpoint, "连不上本机服务", nil),
+            (APIClientError.insecureToken, "连不上本机服务", nil),
+            (URLError(.cannotConnectToHost), "连不上本机服务", nil),
+            (APIClientError.invalidResponse, "本机服务回的内容看不懂", nil),
+            (APIClientError.invalidRequest, "这次请求没发出去", nil),
+        ]
+        for (err, expectedReason, expectedDetail) in errorCases {
+            let detail = EventModel.errorDetail(err)
+            #expect(detail.reason == expectedReason)
+            #expect(detail.detail == expectedDetail)
+        }
+
+        let source = root.appendingPathComponent("mac/Sources/AnpaiShell/EventViews.swift")
+        let view = try String(contentsOf: source, encoding: .utf8)
+        #expect(view.contains("\"去要你定\""))
+        #expect(view.contains("DisclosureGroup(\"详细\""))
+        #expect(view.contains("field(\"员工\""))
+        #expect(view.contains("\"还没有事件\""))
+        #expect(view.contains("\"选一个事件\""))
+        #expect(view.contains("\"还没有摘要\""))
+        #expect(!view.contains("\"暂无事件\""))
+        #expect(!view.contains("\"暂无摘要\""))
+        #expect(!view.contains("field(\"bot\""))
+        #expect(!view.contains("\"状态未知\""))
+    }
+
+    @Test @MainActor func routeAndStatusLabelsFollowPolishTerminology() throws {
+        let bot = try decode(AnpaiAPI.Bot.self, [
+            "id": "b-lead", "version": 1, "name": "小安", "avatar": "A", "type": "lead", "mode": "interactive",
+            "executors": [], "studio": "studio", "brief": "studio/brief.md",
+            "listen": ["version": 1, "rules": []], "trust": "owner"
+        ])
+        let link = try decode(AnpaiAPI.Event.Link.self, ["bot_id": "b-lead"])
+        #expect(EventModel.route("ignore") == "不用管")
+        #expect(EventModel.route("list") == "记下了")
+        #expect(EventModel.route("wake", bots: [bot], links: [link]) == "叫醒了小安")
+        #expect(EventModel.route("wake") == "叫醒了员工")
+        #expect(EventModel.route("escalate") == "交给你定")
+        #expect(EventModel.route(nil) == "还没分")
+
+        var unrouted = event("e-unrouted", route: nil)
+        unrouted.removeValue(forKey: "processing")
+        #expect(EventModel.status(try decode(AnpaiAPI.Event.self, unrouted), bots: [bot]).0 == "还没分")
+
+        var routedWake = event("e-wake", route: "wake", links: [["bot_id": "b-lead"]])
+        routedWake.removeValue(forKey: "processing")
+        #expect(EventModel.status(try decode(AnpaiAPI.Event.self, routedWake), bots: [bot]).0 == "叫醒了小安")
+
+        var routedList = event("e-list", route: "list")
+        routedList.removeValue(forKey: "processing")
+        #expect(EventModel.status(try decode(AnpaiAPI.Event.self, routedList), bots: [bot]).0 == "记下了")
+
+        var routedEscalate = event("e-escalate", route: "escalate")
+        routedEscalate.removeValue(forKey: "processing")
+        #expect(EventModel.status(try decode(AnpaiAPI.Event.self, routedEscalate), bots: [bot]).0 == "交给你定")
+    }
+
+    @Test @MainActor func sameEventRefreshKeepsDetailVisibleAndUpdatesInPlace() async throws {
+        let fixtureToken = try token()
+        defer { try? FileManager.default.removeItem(at: fixtureToken) }
+        let transport = ParkedRefreshTransport()
+        defer { Task { await transport.releaseParked() } }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: fixtureToken, transport: transport)
+        let model = EventModel(client: client, loadingIndicatorDelay: .milliseconds(10))
+
+        let e1 = try decode(AnpaiAPI.Event.self, event("e1", status: "processing", route: "list"))
+        var e2Dict = event("e2", status: "pending", route: nil)
+        e2Dict["raw_ref"] = ["path": "fixture/other", "sha256": String(repeating: "d", count: 64)]
+        let e2 = try decode(AnpaiAPI.Event.self, e2Dict)
+
+        #expect(!model.hasLoadedList)
+        model.replace([e1, e2])
+        #expect(model.hasLoadedList)
+        model.select("e1")
+        try await BoundedWait.until("initial e1 detail load") { await model.waitForIdle() }
+        #expect(model.raw == "raw-v1")
+        #expect(model.actions.map(\.id) == ["a1"])
+        #expect(model.drafts["a1"] == "draft-v1")
+        #expect(model.hasLoadedDetail && !model.loading && !model.showsLoadingIndicator)
+
+        // Update same event: detail must NOT collapse while refresh is in flight.
+        await transport.armPark(nextActions: [action("a1", draft: true), action("a2", eventID: "e1", draft: false)])
+        let e1Updated = try decode(AnpaiAPI.Event.self, event("e1", status: "recovered", route: "list"))
+        model.update(e1Updated)
+        try await transport.waitUntilParked()
+        #expect(model.raw == "raw-v1")
+        #expect(model.actions.map(\.id) == ["a1"])
+        #expect(model.drafts["a1"] == "draft-v1")
+        #expect(!model.loading && !model.showsLoadingIndicator)
+        await transport.releaseParked()
+        try await BoundedWait.until("refresh e1 detail load") { await model.waitForIdle() }
+        #expect(model.actions.map(\.id) == ["a1", "a2"])
+        #expect(model.drafts["a1"] == "draft-v1")
+
+        // Snapshot replace containing same event must also preserve detail while refreshing.
+        await transport.armPark(nextActions: [action("a1", draft: true), action("a2", eventID: "e1", draft: false)])
+        model.replace([e1Updated, e2])
+        try await transport.waitUntilParked()
+        #expect(model.raw == "raw-v1" && model.actions.map(\.id) == ["a1", "a2"] && model.drafts["a1"] == "draft-v1")
+        #expect(!model.loading && !model.showsLoadingIndicator)
+        await transport.releaseParked()
+        try await BoundedWait.until("snapshot refresh e1 detail load") { await model.waitForIdle() }
+
+        // Decision update linked to same event must also preserve detail while refreshing.
+        let decision = try decode(AnpaiAPI.Decision.self, [
+            "id": "d-1", "context": "fixture", "options": ["批准", "拒绝"], "recommend": "拒绝",
+            "action": NSNull(), "state": "open", "answer": NSNull(), "answered_by": NSNull(),
+            "answered_via": NSNull(), "action_approve_option": NSNull(), "event_id": "e1",
+        ])
+        await transport.armPark(nextActions: [action("a1", draft: true), action("a2", eventID: "e1", draft: false)])
+        model.decisionChanged(decision)
+        try await transport.waitUntilParked()
+        #expect(model.raw == "raw-v1" && model.actions.map(\.id) == ["a1", "a2"] && model.drafts["a1"] == "draft-v1")
+        #expect(!model.loading && !model.showsLoadingIndicator)
+        await transport.releaseParked()
+        try await BoundedWait.until("decisionChanged refresh e1 detail load") { await model.waitForIdle() }
+
+        // Switching to a different event clears the previous event's detail immediately.
+        await transport.armPark(nextActions: [])
+        model.select("e2")
+        #expect(model.selectedID == "e2")
+        #expect(model.raw == nil && model.actions.isEmpty && model.drafts.isEmpty)
+        #expect(model.loading && !model.hasLoadedDetail && !model.showsLoadingIndicator)
+        try await transport.waitUntilParked()
+        try await BoundedWait.until("delayed loading indicator to appear", limit: .seconds(2)) {
+            while await !MainActor.run(body: { model.showsLoadingIndicator }) {
+                try? await Task.sleep(for: .milliseconds(5))
+            }
+        }
+        #expect(model.showsLoadingIndicator)
+        await transport.releaseParked()
+        try await BoundedWait.until("e2 detail load") { await model.waitForIdle() }
+        #expect(model.raw == "other-raw" && !model.loading && !model.showsLoadingIndicator && model.hasLoadedDetail)
+    }
+
+    @Test @MainActor func retryClearsKeyOnClientRefusalAndProvidesHumanFeedback() async throws {
+        let fixtureToken = try token()
+        defer { try? FileManager.default.removeItem(at: fixtureToken) }
+        var failed = event("e1", status: "failed", links: [["bot_id": "bot"]])
+        failed["triage"] = NSNull()
+        failed["processing"] = ["stage": "received", "status": "failed", "reason": "PROCESSING_FAILED"]
+        var queued = failed
+        queued["processing"] = ["stage": "received", "status": "pending", "reason": "TRIAGE_RETRY_REQUESTED"]
+
+        let transport = ScriptedRetryTransport([
+            .remoteError(403, "FORBIDDEN"),
+            .networkError,
+            .success(try json(queued)),
+        ])
+        let model = try EventModel(client: APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!,
+                                                   tokenFile: fixtureToken, transport: transport))
+        model.replace([try decode(AnpaiAPI.Event.self, failed)])
+
+        // 4xx refusal: human feedback + technical detail, idempotency key discarded.
+        await model.retry("e1")
+        let refusal = try #require(model.retryFeedback(for: "e1"))
+        #expect(refusal.message == "没成功：没被允许")
+        #expect(refusal.detail == "FORBIDDEN · 403")
+        #expect(model.retryFailures == ["e1"])
+
+        // Network error: new key generated (since 403 cleared the first one), then retained for next retry.
+        await model.retry("e1")
+        let unconfirmed = try #require(model.retryFeedback(for: "e1"))
+        #expect(unconfirmed.message == "没成功：连不上本机服务")
+        #expect(unconfirmed.detail == nil)
+
+        // Retry succeeds reusing the network-error key and clears all retry state.
+        await model.retry("e1")
+        #expect(model.retryFailures.isEmpty)
+        #expect(model.retryFeedback(for: "e1") == nil)
+
+        let keys = await transport.requests.compactMap { $0.value(forHTTPHeaderField: "Idempotency-Key") }
+        #expect(keys.count == 3)
+        if keys.count == 3 {
+            #expect(keys[0] != keys[1])
+            #expect(keys[1] == keys[2])
         }
     }
 }

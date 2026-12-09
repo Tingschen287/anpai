@@ -26,57 +26,127 @@ enum EventText {
 
 @MainActor @Observable
 final class EventModel {
+    struct ErrorDetail: Equatable {
+        let reason: String
+        let detail: String?
+    }
+
+    enum RetryPhase: Equatable {
+        case submitting(key: String, superseded: Bool)
+        case unconfirmed(key: String, error: ErrorDetail)
+        case failed(error: ErrorDetail)
+    }
+
     let client: APIClient
+    private let loadingIndicatorDelay: Duration
     var items: [AnpaiAPI.Event] = []
+    private(set) var hasLoadedList = false
     var selectedID: String?
     var raw: String?
     var rawError = false
+    private(set) var rawErrorDetail: ErrorDetail?
     var actions: [AnpaiAPI.Action] = []
     var drafts: [String: String] = [:]
     var draftFailures: Set<String> = []
+    private(set) var draftErrorDetails: [String: ErrorDetail] = [:]
     var actionsError = false
+    private(set) var actionsErrorDetail: ErrorDetail?
     var unreadableActions = 0
     var loading = false
-    private(set) var retrying: Set<String> = []
-    private(set) var retryFailures: Set<String> = []
-    private var retryKeys: [String: String] = [:]
-    private var retrySuperseded: Set<String> = []
+    private(set) var hasLoadedDetail = false
+    private(set) var showsLoadingIndicator = false
+    private var retryStates: [String: RetryPhase] = [:]
+    private var loadedRawRef: AnpaiAPI.Ref?
+    private var loadedDraftRefs: [String: AnpaiAPI.Ref] = [:]
     private var generation = 0
+    private var loadingDelayTask: Task<Void, Never>?
     private let loads = InFlightLoads()
 
-    init(client: APIClient) { self.client = client }
+    init(client: APIClient, loadingIndicatorDelay: Duration = .milliseconds(300)) {
+        self.client = client
+        self.loadingIndicatorDelay = loadingIndicatorDelay
+    }
+
+    var retrying: Set<String> {
+        Set(retryStates.compactMap { id, phase in
+            if case .submitting = phase { return id }
+            return nil
+        })
+    }
+
+    var retryFailures: Set<String> {
+        Set(retryStates.compactMap { id, phase in
+            switch phase {
+            case .unconfirmed, .failed: return id
+            case .submitting: return nil
+            }
+        })
+    }
+
+    func retryFeedback(for id: String) -> (message: String, detail: String?)? {
+        switch retryStates[id] {
+        case .unconfirmed(_, let error), .failed(let error):
+            return ("没成功：\(error.reason)", error.detail)
+        case .submitting, .none:
+            return nil
+        }
+    }
+
+    var rawErrorMessage: String {
+        "原文没读出来：\(rawErrorDetail?.reason ?? "原因没认出来")"
+    }
+
+    var actionsErrorMessage: String {
+        "动作记录没读出来：\(actionsErrorDetail?.reason ?? "原因没认出来")"
+    }
+
+    func draftErrorMessage(for actionID: String) -> String {
+        "草稿没读出来：\(draftErrorDetails[actionID]?.reason ?? "原因没认出来")"
+    }
+
     var selected: AnpaiAPI.Event? { items.first { $0.id == selectedID } }
     var ordered: [AnpaiAPI.Event] {
         items.sorted { $0.received_at == $1.received_at ? $0.id < $1.id : $0.received_at > $1.received_at }
     }
     func replace(_ events: [AnpaiAPI.Event]) {
+        hasLoadedList = true
         // A snapshot is the complete authorized set at its high watermark.
         var byID: [String: AnpaiAPI.Event] = [:]
         for event in events { byID[event.id] = event }
-        for id in retrying where byID[id] != items.first(where: { $0.id == id }) {
-            retrySuperseded.insert(id)
-        }
         let eligible = Set(byID.values.filter(canRetry).map(\.id))
-        retryKeys = retryKeys.filter { eligible.contains($0.key) }
-        retryFailures.formIntersection(eligible)
+        var nextRetryStates: [String: RetryPhase] = [:]
+        for (id, phase) in retryStates {
+            switch phase {
+            case .submitting(let key, let superseded):
+                let changed = byID[id] != items.first(where: { $0.id == id })
+                nextRetryStates[id] = .submitting(key: key, superseded: superseded || changed || !eligible.contains(id))
+            case .unconfirmed, .failed:
+                if eligible.contains(id) { nextRetryStates[id] = phase }
+            }
+        }
+        retryStates = nextRetryStates
         items = Array(byID.values)
         if let id = selectedID {
-            if byID[id] != nil { select(id) } else { clear() }
+            if let currentEvent = byID[id] { refresh(currentEvent) } else { clear() }
         }
     }
     func update(_ event: AnpaiAPI.Event) {
-        if retrying.contains(event.id) { retrySuperseded.insert(event.id) }
-        if !canRetry(event) {
-            retryKeys[event.id] = nil
-            retryFailures.remove(event.id)
+        hasLoadedList = true
+        if case .submitting(let key, _) = retryStates[event.id] {
+            retryStates[event.id] = .submitting(key: key, superseded: true)
+        } else if !canRetry(event) {
+            retryStates[event.id] = nil
         }
         if let index = items.firstIndex(where: { $0.id == event.id }) {
             items[index] = event
         } else { items.append(event) }
-        if selectedID == event.id { select(event.id) }
+        if selectedID == event.id { refresh(event) }
+    }
+    func needsSettings(_ event: AnpaiAPI.Event) -> Bool {
+        event.processing?.status == "failed" && event.processing?.reason == "TRIAGE_NOT_CONFIGURED"
     }
     func canRetry(_ event: AnpaiAPI.Event) -> Bool {
-        let reasons: Set = ["PROCESSING_FAILED", "PROCESSING_INTERRUPTED", "RECOVERY_REQUIRED", "TRIAGE_NOT_CONFIGURED"]
+        let reasons: Set = ["PROCESSING_FAILED", "PROCESSING_INTERRUPTED", "RECOVERY_REQUIRED"]
         guard event.triage == nil, event.route == nil, event.processing?.stage == "received",
               event.processing?.status == "failed", let reason = event.processing?.reason,
               reasons.contains(reason), let links = event.links, let botID = links.first?.bot_id else { return false }
@@ -89,40 +159,95 @@ final class EventModel {
     private struct RetryBody: Encodable, Sendable {}
 
     func retry(_ id: String) async {
-        guard let event = items.first(where: { $0.id == id }), canRetry(event),
-              retrying.insert(id).inserted else { return }
-        defer {
-            retrying.remove(id)
-            retrySuperseded.remove(id)
+        guard let event = items.first(where: { $0.id == id }), canRetry(event) else { return }
+        let key: String
+        switch retryStates[id] {
+        case .submitting:
+            return
+        case .unconfirmed(let existingKey, _):
+            key = existingKey
+        case .failed, .none:
+            key = UUID().uuidString
         }
-        retryFailures.remove(id)
-        let key = retryKeys[id] ?? UUID().uuidString
-        retryKeys[id] = key
+        retryStates[id] = .submitting(key: key, superseded: false)
         do {
             let queued = try await client.write(["v1", "events", id, "retry"], body: RetryBody(), key: key,
                                                 as: AnpaiAPI.Event.self)
             guard queued.id == id, queued.processing?.reason == "TRIAGE_RETRY_REQUESTED" else {
                 throw APIClientError.invalidResponse
             }
-            retryKeys[id] = nil
+            let superseded: Bool = if case .submitting(_, let flag) = retryStates[id] { flag } else { true }
+            retryStates[id] = nil
             // The stream can publish processing and the final state before the HTTP receipt arrives.
-            if !retrySuperseded.contains(id) { update(queued) }
+            if !superseded { update(queued) }
         } catch {
-            if !retrySuperseded.contains(id) { retryFailures.insert(id) }
-            if case APIClientError.remote(let status, _) = error, status < 500 { retryKeys[id] = nil }
+            let superseded: Bool = if case .submitting(_, let flag) = retryStates[id] { flag } else { true }
+            let stillEligible = items.first(where: { $0.id == id }).map(canRetry) ?? false
+            guard !superseded && stillEligible else {
+                retryStates[id] = nil
+                return
+            }
+            let detail = Self.errorDetail(error)
+            if case APIClientError.remote(let status, _) = error, status < 500 {
+                retryStates[id] = .failed(error: detail)
+            } else {
+                retryStates[id] = .unconfirmed(key: key, error: detail)
+            }
         }
     }
 
     func clear() {
-        generation += 1; selectedID = nil; raw = nil; actions = []; drafts = [:]
-        rawError = false; actionsError = false; unreadableActions = 0; draftFailures = []; loading = false
+        loadingDelayTask?.cancel()
+        loadingDelayTask = nil
+        generation += 1; selectedID = nil
+        raw = nil; rawError = false; rawErrorDetail = nil; loadedRawRef = nil
+        actions = []; drafts = [:]; draftFailures = []; draftErrorDetails = [:]; loadedDraftRefs = [:]
+        actionsError = false; actionsErrorDetail = nil; unreadableActions = 0
+        loading = false; hasLoadedDetail = false; showsLoadingIndicator = false
     }
     func select(_ id: String) {
         guard let event = items.first(where: { $0.id == id }) else { return }
+        if selectedID == id {
+            refresh(event)
+            return
+        }
+        loadingDelayTask?.cancel()
+        loadingDelayTask = nil
         generation += 1; let current = generation
-        selectedID = id; raw = nil; actions = []; drafts = [:]
-        rawError = false; actionsError = false; unreadableActions = 0; draftFailures = []; loading = true
-        loads.track { await self.load(event, generation: current) }
+        selectedID = id
+        raw = nil; rawError = false; rawErrorDetail = nil; loadedRawRef = nil
+        actions = []; drafts = [:]; draftFailures = []; draftErrorDetails = [:]; loadedDraftRefs = [:]
+        actionsError = false; actionsErrorDetail = nil; unreadableActions = 0
+        loading = true; hasLoadedDetail = false; showsLoadingIndicator = false
+        scheduleLoadingIndicator(for: current)
+        loads.track { await self.load(event, generation: current, preserveExisting: false) }
+    }
+    func reloadSelected() {
+        guard let event = selected else { return }
+        refresh(event)
+    }
+    private func refresh(_ event: AnpaiAPI.Event) {
+        generation += 1; let current = generation
+        let preserve = hasLoadedDetail
+        if !preserve {
+            loading = true
+            if !showsLoadingIndicator {
+                loadingDelayTask?.cancel()
+                scheduleLoadingIndicator(for: current)
+            }
+        }
+        loads.track { await self.load(event, generation: current, preserveExisting: preserve) }
+    }
+    private func scheduleLoadingIndicator(for current: Int) {
+        let delay = loadingIndicatorDelay
+        loadingDelayTask = Task { @MainActor [weak self] in
+            if delay > .zero {
+                try? await Task.sleep(for: delay)
+            }
+            guard !Task.isCancelled, let self, self.generation == current,
+                  self.loading, !self.hasLoadedDetail else { return }
+            self.showsLoadingIndicator = true
+        }
     }
     /// Resumes once every detail load has finished, including one that a newer selection superseded.
     func waitForIdle() async { await loads.wait() }
@@ -163,26 +288,77 @@ final class EventModel {
         let actions = byID.values.sorted { $0.created_at == $1.created_at ? $0.id < $1.id : $0.created_at < $1.created_at }
         return (actions, failures)
     }
-    private func load(_ event: AnpaiAPI.Event, generation current: Int) async {
+    private func load(_ event: AnpaiAPI.Event, generation current: Int, preserveExisting: Bool) async {
+        let existingRaw = preserveExisting && loadedRawRef == event.raw_ref ? raw : nil
         async let rawResult = Result(catching: { try await content(event.raw_ref) })
         async let actionResult = Result(catching: { try await history(event) })
         let (body, actionHistory) = await (rawResult, actionResult)
         guard generation == current, selectedID == event.id else { return }
-        switch body { case .success(let value): raw = value; case .failure: rawError = true }
-        switch actionHistory {
-        case .failure: actionsError = true
-        case .success(let result):
-            actions = result.actions
-            unreadableActions = result.failures
-            for action in actions where action.effect == "external" && action.shadow && !action.executed {
+
+        var nextDrafts: [String: String] = [:]
+        var nextDraftRefs: [String: AnpaiAPI.Ref] = [:]
+        var nextDraftFailures: Set<String> = []
+        var nextDraftErrorDetails: [String: ErrorDetail] = [:]
+        if case .success(let result) = actionHistory {
+            for action in result.actions where action.effect == "external" && action.shadow && !action.executed {
                 guard let ref = action.output_ref else { continue }
-                let value = try? await content(ref)
+                let draftResult: Result<String, any Error>
+                do {
+                    draftResult = .success(try await content(ref))
+                } catch {
+                    draftResult = .failure(error)
+                }
                 guard generation == current, selectedID == event.id else { return }
-                if let value { drafts[action.id] = value } else { draftFailures.insert(action.id) }
+                switch draftResult {
+                case .success(let value):
+                    nextDrafts[action.id] = value
+                    nextDraftRefs[action.id] = ref
+                case .failure(let error):
+                    if preserveExisting, loadedDraftRefs[action.id] == ref, let cached = drafts[action.id] {
+                        nextDrafts[action.id] = cached
+                        nextDraftRefs[action.id] = ref
+                    } else {
+                        nextDraftFailures.insert(action.id)
+                        nextDraftErrorDetails[action.id] = Self.errorDetail(error)
+                    }
+                }
             }
         }
-        guard generation == current else { return }
+        guard generation == current, selectedID == event.id else { return }
+
+        switch body {
+        case .success(let value):
+            if raw != value { raw = value }
+            loadedRawRef = event.raw_ref
+            rawError = false
+            rawErrorDetail = nil
+        case .failure(let error):
+            if existingRaw == nil {
+                rawError = true
+                rawErrorDetail = Self.errorDetail(error)
+            }
+        }
+
+        switch actionHistory {
+        case .failure(let error):
+            actionsError = true
+            actionsErrorDetail = Self.errorDetail(error)
+        case .success(let result):
+            actionsError = false
+            actionsErrorDetail = nil
+            if actions != result.actions { actions = result.actions }
+            if unreadableActions != result.failures { unreadableActions = result.failures }
+            if drafts != nextDrafts { drafts = nextDrafts }
+            loadedDraftRefs = nextDraftRefs
+            if draftFailures != nextDraftFailures { draftFailures = nextDraftFailures }
+            if draftErrorDetails != nextDraftErrorDetails { draftErrorDetails = nextDraftErrorDetails }
+        }
+
+        loadingDelayTask?.cancel()
+        loadingDelayTask = nil
         loading = false
+        showsLoadingIndicator = false
+        hasLoadedDetail = true
     }
     func decisionIDs(_ decisions: [AnpaiAPI.Decision]) -> [String] {
         guard let event = selected else { return [] }
@@ -192,10 +368,71 @@ final class EventModel {
         return ids.filter { seen.insert($0).inserted }
     }
     func decisionChanged(_ decision: AnpaiAPI.Decision) {
-        guard let id = selectedID else { return }
-        if decision.event_id == id || decisionIDs([]).contains(decision.id) { select(id) }
+        guard let event = selected else { return }
+        if decision.event_id == event.id || decisionIDs([]).contains(decision.id) { refresh(event) }
     }
-    static func status(_ event: AnpaiAPI.Event) -> (String, String) {
+    static func cleanCode(_ raw: String, limit: Int = 64) -> String {
+        let cleaned = EventText.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count > limit else { return cleaned }
+        guard limit > 1 else { return String(cleaned.prefix(limit)) }
+        return String(cleaned.prefix(limit - 1)) + "…"
+    }
+    static func errorDetail(_ error: any Error) -> ErrorDetail {
+        if let apiError = error as? APIClientError {
+            switch apiError {
+            case .remote(let status, let code):
+                let cleaned = cleanCode(code)
+                let detail = cleaned.isEmpty ? "\(status)" : "\(cleaned) · \(status)"
+                if code == "NOT_IMPLEMENTED" || status == 405 {
+                    return ErrorDetail(reason: "这件事现在还做不了", detail: detail)
+                }
+                switch status {
+                case 400, 422: return ErrorDetail(reason: "提交的内容不对", detail: detail)
+                case 401, 403: return ErrorDetail(reason: "没被允许", detail: detail)
+                case 404: return ErrorDetail(reason: "找不到了，可能已经被删掉", detail: detail)
+                case 409: return ErrorDetail(reason: "和现在的状态对不上", detail: detail)
+                case 429: return ErrorDetail(reason: "太频繁了，过一会儿再试", detail: detail)
+                case 500...: return ErrorDetail(reason: "本机服务出错了", detail: detail)
+                default: return ErrorDetail(reason: "原因没认出来", detail: detail)
+                }
+            case .invalidEndpoint, .insecureToken:
+                return ErrorDetail(reason: "连不上本机服务", detail: nil)
+            case .invalidResponse:
+                return ErrorDetail(reason: "本机服务回的内容看不懂", detail: nil)
+            case .invalidRequest:
+                return ErrorDetail(reason: "这次请求没发出去", detail: nil)
+            case .streamAlreadyRunning, .unverifiedStreamStart:
+                return ErrorDetail(reason: "原因没认出来", detail: nil)
+            }
+        }
+        if error is URLError {
+            return ErrorDetail(reason: "连不上本机服务", detail: nil)
+        }
+        if error is DecodingError {
+            return ErrorDetail(reason: "本机服务回的内容看不懂", detail: nil)
+        }
+        return ErrorDetail(reason: "原因没认出来", detail: nil)
+    }
+    static func processingReason(_ code: String?) -> (text: String, rawCode: String)? {
+        guard let code else { return nil }
+        let cleaned = cleanCode(code)
+        guard !cleaned.isEmpty else { return nil }
+        switch code {
+        case "TRIAGE_NOT_CONFIGURED": return ("还没设置怎么处理这类消息", cleaned)
+        case "PROCESSING_FAILED": return ("处理出错了", cleaned)
+        case "PROCESSING_INTERRUPTED": return ("处理到一半被打断了", cleaned)
+        case "RECOVERY_REQUIRED": return ("服务重启后没处理完", cleaned)
+        case "WAKE_LIMIT": return ("叫醒次数到上限了", cleaned)
+        case "RATE_LIMITED": return ("太频繁，稍后自动再处理", cleaned)
+        default: return ("原因没认出来", cleaned)
+        }
+    }
+    static func botName(for id: String, bots: [AnpaiAPI.Bot]) -> String? {
+        guard let name = bots.first(where: { $0.id == id })?.name else { return nil }
+        let cleaned = EventText.clean(name).trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? nil : cleaned
+    }
+    static func status(_ event: AnpaiAPI.Event, bots: [AnpaiAPI.Bot] = []) -> (String, String) {
         switch event.processing?.status {
         case "failed": return ("失败", "xmark.circle.fill")
         case "limited": return ("受限", "hand.raised.fill")
@@ -206,12 +443,33 @@ final class EventModel {
         case "pending": return ("待处理", "clock")
         case "processing": return ("处理中", "arrow.triangle.2.circlepath")
         case "recovered": return ("已恢复", "checkmark.circle")
-        default: return event.route == nil ? ("未分诊", "circle") : ("已路由", "arrow.branch")
+        default:
+            if let routeValue = event.route {
+                return (route(routeValue, bots: bots, links: event.links), "arrow.branch")
+            }
+            return ("还没分", "circle")
         }
     }
     // 待 owner 确认：来源上下文与 thread 的映射；这里只显示契约中的 route 和显式 links。
-    static func route(_ value: String?) -> String {
-        switch value { case "ignore": "忽略"; case "list": "列表"; case "wake": "唤醒"; case "escalate": "升级"; default: "未路由" }
+    static func route(_ value: String?, bots: [AnpaiAPI.Bot] = [], links: [AnpaiAPI.Event.Link]? = nil) -> String {
+        switch value {
+        case "ignore": return "不用管"
+        case "list": return "记下了"
+        case "wake":
+            let names = botNames(for: links, bots: bots)
+            return names.isEmpty ? "叫醒了员工" : "叫醒了\(names.joined(separator: "、"))"
+        case "escalate": return "交给你定"
+        default: return "还没分"
+        }
+    }
+    private static func botNames(for links: [AnpaiAPI.Event.Link]?, bots: [AnpaiAPI.Bot]) -> [String] {
+        var seen: Set<String> = []
+        var names: [String] = []
+        for id in (links ?? []).compactMap(\.bot_id) {
+            guard seen.insert(id).inserted, let name = botName(for: id, bots: bots) else { continue }
+            names.append(name)
+        }
+        return names
     }
 }
 
