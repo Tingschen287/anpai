@@ -249,6 +249,15 @@ class ExternalWakeTests(unittest.TestCase):
                             and link.get('action_id') == actions[0]['id']
                             for link in self.store.get_event(event)['links']))
 
+    def test_core_notify_draft_decision_says_it_sends_a_notice(self):
+        """评审：核心通知草稿需要批准时，标题要交代具体动作。"""
+        self.backend.action_gate.set_outcome(('core', None, 'notify'), 'decision')
+        event = self.event('notify-draft-body')
+        actions = self.wait_for(lambda: self.store.list_action_invocations(event_id=event)['items'])
+        decision = self.store.get_decision(actions[0]['decision_id'])
+        self.assertEqual(decision['context'].splitlines()[0], '外部消息有一份处理草稿：发一条通知')
+        self.assertNotIn('外部消息有一份处理草稿\n', decision['context'])
+
     def test_all_m3_decision_creators_register_expiry_and_reject_late_answers(self):
         from core.backend.decisions import expire_due
 

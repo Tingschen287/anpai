@@ -176,6 +176,31 @@ class GuardedActionsTests(unittest.TestCase):
         self.assertEqual(self.answer(pending)[0], 201)
         self.assertEqual(self.store.get_action_invocation(pending['id'])['checks'][-1]['outcome'], 'deny')
 
+    def test_decision_bodies_name_the_guarded_action_that_is_being_approved(self):
+        """评审：守卫动作五种样子各有第一行；放行规则写档名，不露内部值。"""
+        from core.backend.guarded_actions import _context
+        window = {'bot_id': None}
+        self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
+            'rule': 'gitlab_governance', 'command': 'glab mr view 7\n第二行'}}, window),
+            '要运行：glab mr view 7\nglab mr view 7\n第二行')
+        self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
+            'rule': 'dingtalk_prefix', 'command': "dws chat message send --text '合成正文'", 'text': '合成正文'}},
+            window), "要发一条钉钉消息\ndws chat message send --text '合成正文'")
+        self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
+            'rule': 'dingtalk_prefix', 'command': 'dws chat message send', 'text': '合成正文'}}, window),
+            '要发一条钉钉消息\n合成正文\ndws chat message send')
+        self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
+            'rule': 'reply_language', 'reply': 'Hello there'}}, window), '要发一段回复\nHello there')
+        for level, first in (('shadow', '要出一份草稿'), ('answer', '要发一条消息'),
+                             ('read', '要查看内容'), ('small', '要做一处小改动')):
+            self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {'level': level, 'ask': True}},
+                                      window), f'{first}\n没说具体要做什么')
+        self.assertEqual(_context(None, {'action': 'set_gate_policy',
+                                         'arguments': {'stage': 'shadow', 'deny_small': True}}, window),
+                         '要把放行规则改成「只出草稿」\n发消息、查看要先问你；小改动一律不做')
+        self.assertEqual(_context(None, {'action': 'set_gate_policy', 'arguments': {'stage': 'small'}}, window),
+                         '要把放行规则改成「可以小改动」\n发消息、查看、小改动都不用先问你')
+
     def test_plugin_identity_and_permission_are_rechecked(self):
         from core.plugin_host.host import Connection
         gate = self.backend.action_gate

@@ -379,16 +379,19 @@ class Channel:
         self._internal(_WAKE_PATH + pair, f'{window}|{number}', lambda: (201, record))
 
     def _bot_name(self, bot_id):
+        """顾问 §21.1：查不到名字的一方写「一个员工」；两方都查不到时第一行整个换掉。"""
         try:
             return self.store.get_bot(bot_id)['name']
         except StoreError:
-            return '一个员工'
+            return None
 
     def _wake_decision(self, refusal, envelope):
         pair, window = refusal['pair'], refusal['window_start']
-        first, second = envelope['from'], envelope['to']
+        first, second = self._bot_name(envelope['from']), self._bot_name(envelope['to'])
         # 决定正文两行：第一行说谁和谁，第二行写次数。不出现 id 和 UTC 时间。
-        context = (f'{self._bot_name(first)}和{self._bot_name(second)}互相叫醒太多次，这次先拦下了\n'
+        head = ('两个员工互相叫醒太多次，这次先拦下了' if first is None and second is None
+                else f'{first or "一个员工"}和{second or "一个员工"}互相叫醒太多次，这次先拦下了')
+        context = (f'{head}\n'
                    f'{self.wake_limit.window_seconds} 秒内 {refusal["used"]} 次，这条消息没有投递')
         options = ['停止这对 bot 的自动唤醒', '恢复这对 bot 的自动唤醒']
 

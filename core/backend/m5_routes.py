@@ -78,18 +78,20 @@ def _workspace_view(backend, saved):
     return action_history(_action_view(backend, saved), backend.redaction_values())
 
 
-def _clip(text, width=60):
-    """One line for a decision body: fold whitespace, then cut with 「…」."""
-    text = ' '.join(str(text).split())
-    return text if len(text) <= width else text[:width] + '…'
+def _raw(text):
+    """规则 B2、B3：原文照原样；超过 2000 个字留头尾各 1000 个字，中间单独一行。"""
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + f'\n…中间省略 {len(text) - 2000} 个字…\n' + text[-1000:]
 
 
 def _workspace_context(action, arguments):
-    """决定正文两行：第一行说要做什么，第二行写路径。
+    """决定正文两行：第一行说要做什么，第二行是完整路径（顾问 §21.1）。
 
     发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
     """
-    return f"要{_WORKSPACE_TITLES.get(action, '处理工作空间')}\n{_clip(arguments.get('path', ''))}"
+    path = arguments.get('path') or ''
+    return f'要{_WORKSPACE_TITLES[action]}' + ('\n' + _raw(path) if path else '')
 
 
 def _record_workspace(backend, action, body, headers):

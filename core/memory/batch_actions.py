@@ -31,21 +31,23 @@ REGISTRATIONS = {
 }
 
 
-def _clip(text, width=60):
-    """One line for a decision body: fold whitespace, then cut with 「…」."""
-    text = ' '.join(str(text).split())
-    return text if len(text) <= width else text[:width] + '…'
+def _raw(text):
+    """规则 B2、B3：原文照原样；超过 2000 个字留头尾各 1000 个字，中间单独一行。"""
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + f'\n…中间省略 {len(text) - 2000} 个字…\n' + text[-1000:]
 
 
 def _propose_context(targets):
-    """决定正文两行：第一行说要写什么，第二行列出路径（最多 3 个，多了加「等」）。
+    """决定正文：第一行说要写什么，之后每个路径单独一行（顾问 §21.1）。
 
     发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
     """
-    paths = [_clip(row['path']) for row in targets[:3]]
+    lines = [f'要把 {len(targets)} 条内容写进共享记忆']
+    lines += [_raw(row['path']) for row in targets[:3]]
     if len(targets) > 3:
-        paths.append('等')
-    return f'要把 {len(targets)} 条内容写进共享记忆\n' + '、'.join(paths)
+        lines.append(f'还有 {len(targets) - 3} 个')
+    return '\n'.join(lines)
 
 
 def start_batches(backend):

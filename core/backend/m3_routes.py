@@ -309,10 +309,11 @@ def _action_view(backend, value):
     return result
 
 
-def _clip(text, width=60):
-    """One line for a decision body: fold whitespace, then cut with 「…」."""
-    text = ' '.join(str(text).split())
-    return text if len(text) <= width else text[:width] + '…'
+def _raw(text):
+    """规则 B2、B3：原文照原样；超过 2000 个字留头尾各 1000 个字，中间单独一行。"""
+    if len(text) <= 2000:
+        return text
+    return text[:1000] + f'\n…中间省略 {len(text) - 2000} 个字…\n' + text[-1000:]
 
 
 def _action_title(backend, request):
@@ -324,36 +325,51 @@ def _action_title(backend, request):
     return next((item.get('title') for item in info['actions'] if item['id'] == request['action']), None)
 
 
-def _key_params(arguments):
-    """关键参数：只列文字型的值，最多 3 个；跳过 id、引用和哈希这类技术串。"""
-    parts = []
-    for key in sorted(arguments):
-        if key == 'id' or key.endswith(('_id', '_ref', '_hash')) or key == 'sha256':
-            continue
-        value = arguments[key]
-        if isinstance(value, str) and value:
-            parts.append(f'{key}：{_clip(value)}')
-        if len(parts) == 3:
-            break
-    return '、'.join(parts)
+def _declared(backend, request):
+    """The action descriptor's parameter declarations, in declaration order."""
+    target = request['target']
+    if target.get('kind') != 'plugin':
+        return {}
+    info = _plugin(backend, target['plugin_id'])
+    item = next((entry for entry in info['actions'] if entry['id'] == request['action']), {})
+    return (item.get('parameters') or {}).get('properties') or {}
 
 
-def _plugin_context(backend, request):
-    """决定正文两行：第一行说要用哪个插件做什么，第二行写关键参数。
+def _param_name(gate, key, declared):
+    """参数名：优先用插件写的 description 的第一行，没有就照写参数原名。"""
+    description = declared.get('description') if isinstance(declared, dict) else None
+    if isinstance(description, str) and description.strip():
+        first = (gate._filter(description).splitlines() or [''])[0]
+        return first if len(first) <= 20 else first[:19] + '…'
+    return gate._filter(key)
+
+
+def _param_value(value):
+    """参数值：文字照原样，空文字写「（空）」，开关写「是」「否」，数字照写。"""
+    if isinstance(value, str):
+        return _raw(value) if value else '（空）'
+    if isinstance(value, bool):
+        return '是' if value else '否'
+    return str(value)
+
+
+def _plugin_context(backend, gate, request):
+    """决定正文：插件动作第一行说要用哪个插件做什么，之后每个参数一行（顾问 §21.1）。
 
     发起方只有本机窗口（caller 拒绝会话头），查不到员工名，所以不写「{谁}」。
+    核心动作没有插件名和动作标题，不写第一行，只列参数。
     """
     target = request['target']
-    title = _action_title(backend, request)
-    name = _plugin(backend, target['plugin_id']).get('name') if target.get('kind') == 'plugin' else None
-    if name and title:
-        first = f'要用{name}{title}'
-    elif name:
-        first = f'要用{name}执行一个动作'
-    else:
-        first = '要执行一个动作'
-    second = _key_params(request['arguments'])
-    return first + ('\n' + second if second else '')
+    lines = []
+    if target.get('kind') == 'plugin':
+        name, title = _plugin(backend, target['plugin_id']).get('name'), _action_title(backend, request)
+        if name and title:
+            lines.append(f'要用{name}{title}')
+    declared = _declared(backend, request)
+    arguments = request['arguments']
+    order = [key for key in declared if key in arguments] + sorted(set(arguments) - set(declared))
+    lines += [f'{_param_name(gate, key, declared.get(key))}：{_param_value(arguments[key])}' for key in order]
+    return '\n'.join(lines)
 
 
 def _descriptor(backend, request, path):
@@ -403,7 +419,7 @@ def action(backend, params, query, body, headers):
                 verdict = gate.evaluate(request, path=path, declared_effect=effect)
                 decision_id = None
                 if verdict['outcome'] == 'decision':
-                    decision = create_decision(backend, _plugin_context(backend, request),
+                    decision = create_decision(backend, _plugin_context(backend, gate, request),
                         ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准',
                         caller={'principal': principal})
                     decision_id = decision['id']

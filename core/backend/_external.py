@@ -449,17 +449,20 @@ class ExternalWork:
                 result = structured(''.join(json.loads(item['payload'])['chunk'] for item in output))
                 action = result['action']
                 from .decisions import create_decision
-                from .m3_routes import _action_title, _clip, _descriptor
+                from .m3_routes import _action_title, _descriptor, _raw
                 target = action['target']
                 path = (target['plugin_id'], action['action']) if target.get('kind') == 'plugin' else None
                 effect = _descriptor(self.backend, action, path)
 
                 def pending_decision(request):
                     def make_decision():
-                        title = _action_title(self.backend, request)
-                        # 草稿是模型给的外部文字：先过清洗出口，再折成一行截短。
-                        summary = _clip(gate._filter(result['draft']))
-                        context = ('外部消息有一份处理草稿：' + title if title else '外部消息有一份处理草稿') + '\n' + summary
+                        # 顾问 §21.1：核心通知草稿是常走的路，签答用例就走这里。
+                        if request['target'].get('kind') == 'plugin':
+                            tail = _action_title(self.backend, request) or '没写明要做什么'
+                        else:
+                            tail = '发一条通知' if request['action'] == 'notify' else '没写明要做什么'
+                        # 草稿是模型给的外部文字：先过清洗出口，再按规则 B 照原样写。
+                        context = f'外部消息有一份处理草稿：{tail}\n' + _raw(gate._filter(result['draft']))
                         return 201, create_decision(self.backend, context,
                             ['批准', '拒绝'], '拒绝', action=request, action_approve_option='批准')
                     return store.execute_idempotent('@anpai-external', 'INTERNAL',
