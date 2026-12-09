@@ -187,6 +187,7 @@ struct GraphPanelView: View {
                     ForEach(graph.evidence) { item in evidenceRow(item) }
                 }
             }
+            if graph.evidenceGone { Text("这条证据已不在当前轮").foregroundStyle(soft) }
         }
     }
 

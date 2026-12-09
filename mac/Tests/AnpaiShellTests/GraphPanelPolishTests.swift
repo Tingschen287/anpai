@@ -59,6 +59,10 @@ private actor GraphStub: APITransport {
         if let projects { self.projects = projects }
     }
     func set(nodes value: [StubNode], for project: String) { nodes[project] = value }
+    func set(evidence ids: [String]) {
+        evidence = ids.map { ["id": $0, "path": "2.code/\($0).txt", "kind": "artifact", "type": "file",
+                              "submitted_sha256": GraphStub.hash] }
+    }
     func fail(_ path: String, status: Int, code: String) { failures[path, default: []].append((status, code)) }
     func readCount(_ path: String) -> Int { reads[path, default: 0] }
 
@@ -424,12 +428,33 @@ struct GraphPanelPolishTests {
         let checks = await stub.readCount("/v1/plugins/graph")
 
         settings.toggleGrant("graph", "panels.update")
+        await stub.hold("/v1/plugins")
         await settings.save("graph")
+        await stub.waitHeld()
+        // The panel list is still being read: the write receipt alone closed the panel.
         #expect(await eventually { store.detail == nil && store.projects.isEmpty && !store.authorized })
-        #expect(await eventually { store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)) })
+        #expect(store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)))
         #expect(await stub.readCount("/v1/plugins/graph") == checks)
+        await stub.release()
+        #expect(await eventually { !sidebar.loading })
         await sidebar.refresh()
         #expect(store.failure == GraphFailure(error: .forbidden, place: .access(fixable: true)))
+    }
+
+    // G1: evidence that left the round when it was read again says so, until the next read or choice.
+    @MainActor @Test func evidenceThatLeftTheRoundSaysSo() async throws {
+        let stub = GraphStub()
+        let (store, directory) = try makeStore(stub)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        await open(store); await openEvidence(store)
+        #expect(store.detail?.verified == true)
+        await stub.set(evidence: ["e2"])
+
+        store.reread(); await store.waitForIdle()
+        #expect(store.evidenceID == nil && store.detail == nil && store.evidence.map(\.id) == ["e2"])
+        #expect(store.evidenceGone) // after-fix only
+        store.selectEvidence("e2"); await store.waitForIdle()
+        #expect(!store.evidenceGone && store.detail?.verified == true) // after-fix only
     }
 
     // Review 2: 重新读取 checks the open evidence again instead of keeping the old match.

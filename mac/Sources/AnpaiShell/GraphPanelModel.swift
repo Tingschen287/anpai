@@ -210,6 +210,9 @@ final class GraphPanelStore {
     /// The panel left the window while access was granted. What was open is
     /// kept, but none of it is shown again until the next access check passes.
     private(set) var suspended = false
+    /// The evidence that was open left the round when it was read again (G1).
+    /// Any new read or selection takes the note away.
+    private(set) var evidenceGone = false
     var projectMemory: GraphProjectMemory?
 
     var error: GraphPanelError? { failure?.error }
@@ -225,6 +228,7 @@ final class GraphPanelStore {
         operation?.cancel()
         operation = nil
         reading = nil
+        evidenceGone = false
         return generation
     }
 
@@ -375,13 +379,15 @@ final class GraphPanelStore {
     /// Reads the open round's evidence again while its last list stays on
     /// screen. The open evidence is checked again against the new list and is
     /// not shown as matching until then; a failed read keeps the list.
-    private func refreshEvidence() {
+    /// A background check of a round with nothing in it reads quietly, so
+    /// 这一轮还没有证据 stays put until something arrives.
+    private func refreshEvidence(quietly: Bool = false) {
         guard authorized, let projectID, let nodeID, let attempt else { return }
         let open = evidenceID.flatMap { id in evidence.first { $0.id == id } }
         let token = invalidate()
         detail = nil
         if case .read(let layer)? = failure?.place, layer == .evidence || layer == .detail { failure = nil }
-        reading = open == nil ? .evidence : .detail
+        if !quietly { reading = open == nil ? .evidence : .detail }
         operation = loads.track { await self.loadEvidence(projectID, nodeID, attempt, token, reverify: open) }
     }
 
@@ -573,7 +579,7 @@ final class GraphPanelStore {
             }
             // A round that had nothing handed in is read again, so its first evidence shows up.
             if attempt != nil, evidence.isEmpty, evidenceVersion == nil, reading == nil, failure == nil {
-                refreshEvidence()
+                refreshEvidence(quietly: true)
             }
         } catch {
             guard !Task.isCancelled, authorized, selectedProject == nil || selectedProject == projectID else { return }
@@ -597,7 +603,11 @@ final class GraphPanelStore {
             evidenceVersion = version; evidence = values; reading = nil
             // The evidence that was being verified is verified again once, against the new list.
             if let reverify {
-                if values.contains(reverify) { selectEvidence(reverify.id, mayReread: false) } else { evidenceID = nil }
+                if values.contains(reverify) {
+                    selectEvidence(reverify.id, mayReread: false)
+                } else {
+                    evidenceID = nil; evidenceGone = true
+                }
             }
         } catch APIClientError.remote(_, let code) where code == "EVIDENCE_NOT_FOUND" && !handedIn(node, attempt) {
             // A round that has handed nothing in yet simply has no evidence.
@@ -606,11 +616,12 @@ final class GraphPanelStore {
         } catch { failed(error, token, at: .evidence) }
     }
 
-    /// Whether this round handed its evidence in. Only then is a missing list
-    /// an error; earlier rounds are the ones a rerun replaced after review.
+    /// Whether this round may have handed its evidence in. Only the newest
+    /// round of a node still at work certainly has not; for any other round a
+    /// missing list is an error.
     private func handedIn(_ node: String, _ attempt: Int) -> Bool {
         guard let row = nodes.first(where: { $0.id == node }), let latest = row.latest_attempt else { return true }
-        return attempt < latest || ["submitted", "accepted", "rework"].contains(row.status)
+        return attempt < latest || !["planned", "ready", "running"].contains(row.status)
     }
 
     private func loadDetail(_ project: String, _ node: String, _ attempt: Int, _ version: String,
