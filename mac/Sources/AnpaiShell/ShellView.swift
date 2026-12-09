@@ -100,10 +100,15 @@ public struct ShellView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if conversation.unreadableSnapshotRows > 0 {
-                    Text("快照读取失败：\(conversation.unreadableSnapshotRows)").font(.caption)
-                        .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
-                        .accessibilityIdentifier("shell-snapshot-failures")
+                // 自动补读一次还补不上才写这一行；补读期间不闪。
+                if conversation.unreadableSnapshotRows > 0, !conversation.snapshotRereading {
+                    HStack(spacing: Space.xs) {
+                        Text("有 \(conversation.unreadableSnapshotRows) 项没读出来").font(.caption)
+                        Button("重新读取") { Task { await conversation.rereadSnapshot() } }
+                            .accessibilityIdentifier("shell-snapshot-reread")
+                    }
+                    .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
+                    .accessibilityIdentifier("shell-snapshot-failures")
                 }
             }
             .background(ShellPalette.background(dark))
