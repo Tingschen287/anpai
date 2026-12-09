@@ -635,11 +635,11 @@ class RuntimeReadinessTests(unittest.TestCase):
 
         def call_ax(command, *, id, **args):
             if command == 'press':
-                if id == 'conversation-new':
+                if id == 'conversation-start':
                     service.get.return_value['items'].append(new)
                 return {'ok': True}
             if command == 'wait':
-                if id == 'conversation-new':
+                if id == 'conversation-start':
                     return {'ok': True, 'node': {'id': id, 'enabled': True}}
                 if id == 'conversation-input':
                     return {'ok': True, 'node': {'id': id, 'role': 'AXTextArea'}}
@@ -653,7 +653,7 @@ class RuntimeReadinessTests(unittest.TestCase):
         self.assertEqual(ui.sessions, {new['id']})
         self.assertEqual([(item.args[0], item.kwargs['id']) for item in ax.call.call_args_list], [
             ('press', 'section-conversation'), ('press', 'lead-bot'),
-            ('wait', 'conversation-new'), ('press', 'conversation-new'), ('wait', 'conversation-input'),
+            ('wait', 'conversation-start'), ('press', 'conversation-start'), ('wait', 'conversation-input'),
         ])
 
     def test_ready_reuses_only_the_writable_session_owned_by_this_run(self):

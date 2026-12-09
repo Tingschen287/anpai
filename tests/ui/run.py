@@ -143,7 +143,7 @@ def scenarios(ui, bot):
         wait_for(lambda: any(s['id'] == turn.session_id and s['state'] == 'unknown' for s in ui.bot_sessions(bot)),
                  '新建前旧会话在服务重启后状态未知')
         ui.wait_text('状态不明', 40)
-        ui.open_session(bot, 'conversation-new')
+        ui.open_session(bot, 'conversation-start')
         return '从状态未知的新建会话按钮建立新会话。'
 
     suite.run('m1-2', default_bot)

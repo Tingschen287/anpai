@@ -80,7 +80,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 |---|---|
 | `lead-main`、`lead-<id>`、`decisions` | 主管／bot 列表和要你定 |
 | `shell-snapshot-failures` | 快照条目读取失败数 |
-| `conversation-resume`、`conversation-confirm-resume`、`conversation-new` | 状态不明时接着聊、确认接着聊和新对话 |
+| `conversation-resume`、`conversation-confirm-resume`、`conversation-start` | 续接、确认续接和启动会话 |
 | `conversation-input`、`conversation-stop-<session id>-<turn id>`、`conversation-send` | 输入、打断和发送 |
 | `conversation-retry-body-<id>`、`conversation-stream-gap-<seq>` | 重试单条正文、实时更新缺失标记（`<seq>` 为事件序号） |
 | `conversation-history-failures` | 消息元数据读取失败数 |

@@ -217,13 +217,12 @@ struct ConversationView: View {
                 HStack(spacing: Space.xs) {
                     Text(line)
                     switch echo.phase {
-                    case .failed: Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSubmit)
+                    case .failed: Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
                     case .sendUnconfirmed: Button("再试一次") { Task { await model.retrySend() } }.disabled(model.busy)
-                    case .startUnconfirmed: Button("再试一次") { Task { await model.startSession() } }.disabled(model.busy)
                     default: EmptyView()
                     }
                 }.font(.system(size: 11))
-                    .foregroundStyle([.failed, .sendUnconfirmed, .startUnconfirmed].contains(echo.phase)
+                    .foregroundStyle([.failed, .sendUnconfirmed].contains(echo.phase)
                                      ? ShellPalette.blockedText(scheme == .dark) : ShellPalette.soft(scheme == .dark))
             }
         }.frame(maxWidth: .infinity, alignment: .trailing).accessibilityIdentifier("conversation-echo-\(echo.id)")
@@ -247,7 +246,7 @@ struct ConversationView: View {
                 let empty = model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
                     .buttonStyle(.plain).help(empty ? "发送" : model.sendBlockedReason ?? "发送")
-                    .disabled(!model.canSubmit || empty)
+                    .disabled(!model.canSend || empty)
                     .accessibilityIdentifier("conversation-send")
             }
         }.frame(width: 28, height: 28)
@@ -275,6 +274,11 @@ struct ConversationView: View {
                         }
                     }.labelsHidden().frame(maxWidth: 210)
                 }
+                if model.canStartNewSession && !model.retryStartAvailable {
+                    Button(model.selectedSession == nil ? "启动会话" : "新建会话") { Task { await model.startSession() } }
+                        .disabled(model.busy || model.connection != .connected)
+                        .accessibilityIdentifier("conversation-start")
+                }
             }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
             if model.selectedSession?.state == "unknown" {
                 HStack {
@@ -282,9 +286,6 @@ struct ConversationView: View {
                     Spacer()
                     Button("接着聊") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
                         .accessibilityIdentifier("conversation-resume")
-                    Button("新对话") { Task { await model.startSession() } }
-                        .disabled(model.busy || model.connection != .connected || model.retryStartAvailable)
-                        .accessibilityIdentifier("conversation-new")
                 }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
             }
             if let status = model.leaseStatus {
@@ -383,7 +384,7 @@ struct ConversationView: View {
                     Spacer()
                     if model.retrySendAvailable && !echoRetries(.sendUnconfirmed) { Button("再试一次") { Task { await model.retrySend() } } }
                     if model.retryResumeAvailable { Button("再试一次") { Task { await model.retryResume() } } }
-                    if model.retryStartAvailable && !echoRetries(.startUnconfirmed) { Button("再试一次") { Task { await model.startSession() } } }
+                    if model.retryStartAvailable { Button("再试一次") { Task { await model.startSession() } } }
                     if model.retryInterruptAvailable { Button("再试一次") { Task { await model.retryInterrupt() } } }
                 }.font(.system(size: 12)).padding(.horizontal, Space.m)
             }
@@ -402,7 +403,7 @@ struct ConversationView: View {
                         .onKeyPress(.return, phases: .down) { press in
                             // ⇧↩ is a new line; ↩ while an input method is composing belongs to it.
                             if press.modifiers.contains(.shift) || ComposerKeys.composing() { return .ignored }
-                            if model.canSubmit { Task { await model.send() } }
+                            if model.canSend { Task { await model.send() } }
                             return .handled
                         }
                     sendOrStop
