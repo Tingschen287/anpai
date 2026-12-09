@@ -96,7 +96,7 @@ struct WorkspaceWizardView: View {
     private func message(for code: String) -> String {
         switch code {
         case "permission_denied": "这里无法用作工作空间"
-        case "path_conflict": model.mode == .mount ? "这里无法用作工作空间" : "没做成：这个目录里已经有东西，没有动它。可以改为接入，也可以另选一个目录。"
+        case "path_conflict": "同名文件已存在，或目录已有内容。请另选位置，或挂载已有目录。"
         case "path_not_found": "没做成：这个目录找不到了，可能被挪走或删掉了。"
         default: "没做成：原因没认出来"
         }
