@@ -41,7 +41,8 @@ public struct ShellView: View {
             ZStack(alignment: .bottomLeading) {
                 HStack(spacing: 0) {
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
-                             preferences: preferences, state: state)
+                             preferences: preferences, state: state,
+                             pendingDecisions: (conversation.pendingDecisionCount ?? 0) > 0)
                         .frame(width: layout.rail)
                     if state.showsBoard {
                         // The board takes the columns' place; its own back button (and Esc)
