@@ -20,10 +20,9 @@ struct QuitWarning: Equatable {
     let kind: Kind
     let title: String
     let body: String
-    let canSave: Bool
 }
 
-enum QuitChoice { case cancel, quit, discard, save }
+enum QuitChoice: Equatable { case cancel, quit, discard }
 
 enum QuitPrompt {
     static func present(_ warning: QuitWarning) -> QuitChoice {
@@ -35,28 +34,28 @@ enum QuitPrompt {
         case .work:
             alert.addButton(withTitle: "取消")
             alert.addButton(withTitle: "仍然退出")
-        case .settings where warning.canSave:
-            alert.addButton(withTitle: "保存")
-            alert.addButton(withTitle: "不保存")
-            alert.addButton(withTitle: "取消")
+            alert.buttons.first?.keyEquivalent = "\r"
         case .settings:
-            alert.addButton(withTitle: "不保存")
-            alert.addButton(withTitle: "取消")
+            // §22.3: the reminder never saves, and the default never discards.
+            alert.addButton(withTitle: "不保存，关掉")
+            alert.addButton(withTitle: "回到设置")
+            alert.buttons.first?.hasDestructiveAction = true
+            alert.buttons.last?.keyEquivalent = "\r"
         }
-        // Wait for the person: Return takes the default, which never quits by accident.
-        alert.buttons.first?.keyEquivalent = "\r"
-        let response = alert.runModal()
-        switch warning.kind {
+        return choice(for: warning.kind, response: alert.runModal().rawValue)
+    }
+
+    /// Esc and any unknown answer take the safe side; split out so the mapping is
+    /// checked without opening a window.
+    nonisolated static func choice(for kind: QuitWarning.Kind, response: Int) -> QuitChoice {
+        let first = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        let second = NSApplication.ModalResponse.alertSecondButtonReturn.rawValue
+        switch kind {
         case .work:
-            return response == .alertFirstButtonReturn ? .cancel : .quit
-        case .settings where warning.canSave:
-            switch response {
-            case .alertFirstButtonReturn: return .save
-            case .alertSecondButtonReturn: return .discard
-            default: return .cancel
-            }
+            return response == second ? .quit : .cancel
         case .settings:
-            return response == .alertFirstButtonReturn ? .discard : .cancel
+            if response == first { return .discard }
+            return .cancel
         }
     }
 }
@@ -96,16 +95,28 @@ enum QuitPrompt {
 
     /// Ask only when work would be lost, and never for a system quit.
     func terminationDecision() -> TerminationDecision {
-        guard !quitConfirmed, !systemAskedToQuit, !AppRuntime.drivenByTestHarness else { return .now }
+        guard !quitConfirmed, !systemAskedToQuit, !AppRuntime.drivenByTestHarness, !systemQuitRequested else { return .now }
         if let title = activity.unsavedSettingsTitle {
             return .ask(QuitWarning(kind: .settings, title: title,
-                                    body: "不保存的话，这些改动会丢掉。",
-                                    canSave: activity.saveUnsavedSettings != nil))
+                                    body: "现在关掉，设置里没存上的都会丢掉。"))
         }
         guard activity.hasWorkInFlight else { return .now }
         return .ask(QuitWarning(kind: .work,
                                 title: Self.workTitle(activity.busyWorkers, count: activity.runningCount),
-                                body: "停下的那一轮不会自己接着做。", canSave: false))
+                                body: "停下的那一轮不会自己接着做。"))
+    }
+
+    /// Logout, shutdown and restart quit the App with a quit reason. Those must
+    /// go through: cancelling them leaves the system waiting on this window.
+    nonisolated static func isSystemQuit(eventClass: AEEventClass?, eventID: AEEventID?, quitReason: OSType?) -> Bool {
+        guard eventClass == AEEventClass(kCoreEventClass), eventID == AEEventID(kAEQuitApplication) else { return false }
+        return quitReason != nil
+    }
+
+    private var systemQuitRequested: Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
+        return Self.isSystemQuit(eventClass: event.eventClass, eventID: event.eventID,
+                                 quitReason: event.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.typeCodeValue)
     }
 
     /// The final words only had a named form and a counted form; when no name is
@@ -130,10 +141,6 @@ enum QuitPrompt {
             case .cancel:
                 return false
             case .quit, .discard:
-                quitConfirmed = true
-                return true
-            case .save:
-                guard activity.saveUnsavedSettings?() == true else { return false }
                 quitConfirmed = true
                 return true
             }

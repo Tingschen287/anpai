@@ -9,26 +9,50 @@ public final class TerminationActivity {
     /// The one the running App reads. Views update it; quitting only reads it.
     public static let shared = TerminationActivity()
 
-    /// Names of the staff answering right now.
+    /// Distinct staff answering right now, across every conversation.
     public var busyWorkers: [String] = []
+    /// Turns in flight whose staff name is not known yet.
+    public var unnamedTurns = 0
     /// A send or an answer whose receipt never came back.
     public var hasUnconfirmedReply = false
     /// The board still shows work in progress.
     public var hasRunningWork = false
     /// The title of the settings reminder; nil when nothing is unsaved.
     public var unsavedSettingsTitle: String?
-    /// Saves those drafts. Without it the reminder cannot offer「保存」.
-    public var saveUnsavedSettings: (@MainActor () -> Bool)?
 
     public init() {}
 
-    public var hasWorkInFlight: Bool { !busyWorkers.isEmpty || hasUnconfirmedReply || hasRunningWork }
-
-    /// How many are in flight when no name is known: the fallback title counts
-    /// people, so it needs a number even for work that has none.
+    /// The number the title uses: it counts people, so unnamed turns are added one
+    /// by one and a nameless board task or receipt still counts as one.
     public var runningCount: Int {
-        if !busyWorkers.isEmpty { return busyWorkers.count }
-        return (hasUnconfirmedReply || hasRunningWork) ? 1 : 0
+        let people = busyWorkers.count + unnamedTurns
+        return (hasUnconfirmedReply || hasRunningWork) ? max(people, 1) : people
+    }
+
+    public var hasWorkInFlight: Bool { runningCount > 0 }
+}
+
+/// Turns that count as work in flight, and the staff they belong to.
+enum QuitActivity {
+    struct Running: Equatable {
+        var names: [String] = []
+        var unnamed = 0
+        var count: Int { names.count + unnamed }
+    }
+
+    /// Only a turn that is running or being interrupted counts. A leftover
+    /// `unknown` record from the last run is not work in flight.
+    static func running(turns: [(sessionID: String, state: String)],
+                        name: (String) -> String?) -> Running {
+        var result = Running()
+        for turn in turns where turn.state == "running" || turn.state == "cancel_pending" {
+            if let name = name(turn.sessionID) {
+                if !result.names.contains(name) { result.names.append(name) }
+            } else {
+                result.unnamed += 1
+            }
+        }
+        return result
     }
 }
 
@@ -127,12 +151,15 @@ public final class LocalServiceLauncher {
         FileHandle.standardError.write(Data("Anpai service error: \(message)\n".utf8))
     }
 
-    /// True when something already listens on the loopback port, which is the one
-    /// failure with an obvious next step.
+    /// True only when the port cannot actually be bound. `SO_REUSEADDR` is set so
+    /// a closed service's TIME_WAIT sockets do not look like an occupied port; the
+    /// service binds with the same option.
     nonisolated static func portIsInUse(_ port: Int) -> Bool {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
         defer { close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = in_port_t(UInt16(port).bigEndian)

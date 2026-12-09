@@ -114,4 +114,46 @@ struct LocalServiceTests {
         close(fd)
         #expect(!LocalServiceLauncher.portIsInUse(port))
     }
+
+    /// A closed service leaves TIME_WAIT sockets on its port. The service rebinds
+    /// with `SO_REUSEADDR`, so the failed page must not call that port occupied.
+    @Test func timeWaitConnectionsDoNotLookLikeAnOccupiedPort() {
+        let listener = socket(AF_INET, SOCK_STREAM, 0)
+        #expect(listener >= 0)
+        var address = sockaddr_in()
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = 0
+        address.sin_addr.s_addr = inet_addr("127.0.0.1")
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(listener, $0, size) }
+        }
+        #expect(bound == 0)
+        #expect(listen(listener, 1) == 0)
+        withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(listener, $0, &size) }
+        }
+        let port = Int(UInt16(bigEndian: address.sin_port))
+
+        let client = socket(AF_INET, SOCK_STREAM, 0)
+        withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(client, $0, size) }
+        }
+        let accepted = accept(listener, nil, nil)
+        #expect(accepted >= 0)
+        // The server side closes first, so the connection stays in TIME_WAIT.
+        close(accepted)
+        close(client)
+        close(listener)
+
+        // Without SO_REUSEADDR the port cannot be bound again...
+        let plain = socket(AF_INET, SOCK_STREAM, 0)
+        defer { close(plain) }
+        let blocked = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(plain, $0, size) }
+        }
+        #expect(blocked != 0)
+        // ...but the service reuses it, so it is not an occupied port.
+        #expect(!LocalServiceLauncher.portIsInUse(port))
+    }
 }

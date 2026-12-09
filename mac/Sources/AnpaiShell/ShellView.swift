@@ -34,6 +34,7 @@ public struct ShellView: View {
     /// work still running on the board, and drafts the settings sheet holds.
     private struct QuitWork: Equatable {
         var workers: [String] = []
+        var unnamedTurns = 0
         var unconfirmed = false
         var running = false
         var unsavedSettings: String?
@@ -41,13 +42,26 @@ public struct ShellView: View {
 
     private var quitWork: QuitWork {
         var work = QuitWork()
-        if conversation.busy || conversation.activeTurn != nil, let bot = conversation.selectedBot {
-            work.workers = [String(DisplayText.clean(bot.name).prefix(60))]
+        // Every conversation, including background turns, not just the selected one.
+        let turns: [(sessionID: String, state: String)] = conversation.turns.map { turn in
+            (sessionID: turn.sessionID, state: turn.state)
         }
-        work.unconfirmed = conversation.retrySendAvailable || conversation.retryAnswerAvailable
+        let running = QuitActivity.running(turns: turns) { session in
+            Self.staffName(for: session, sessions: conversation.sessions, bots: conversation.bots)
+        }
+        work.workers = running.names
+        work.unnamedTurns = running.unnamed
+        work.unconfirmed = conversation.hasUnconfirmedSends || conversation.retryAnswerAvailable
         work.running = conversation.work.tasks.contains { conversation.work.state($0) == "running" }
         work.unsavedSettings = unsavedSettings
         return work
+    }
+
+    private static func staffName(for session: String, sessions: [AnpaiAPI.Session],
+                                  bots: [AnpaiAPI.Bot]) -> String? {
+        guard let botID = sessions.first(where: { $0.id == session })?.bot_id,
+              let name = bots.first(where: { $0.id == botID })?.name else { return nil }
+        return String(DisplayText.clean(name).prefix(60))
     }
 
     /// The settings reminder's title (14.2); only for edits that are not saved.
@@ -62,6 +76,7 @@ public struct ShellView: View {
         let work = quitWork
         let activity = TerminationActivity.shared
         activity.busyWorkers = work.workers
+        activity.unnamedTurns = work.unnamedTurns
         activity.hasUnconfirmedReply = work.unconfirmed
         activity.hasRunningWork = work.running
         activity.unsavedSettingsTitle = work.unsavedSettings
