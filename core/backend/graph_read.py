@@ -10,9 +10,12 @@ import subprocess
 import sys
 
 from core.api import APIError
+from core.store import StoreError
 from core.store.graph_read import (
     GraphReadError, load_manifest, open_project_root, verify_directory, verify_file, verify_head,
 )
+from .events import atomic, rows
+from .graph_rerun_lookup import find_unstarted
 from .registry import caller
 from .tasks import header
 
@@ -228,6 +231,24 @@ def project_list(backend, params, query, body, headers):
     return 200, {'version': version, **page(items, query, ['projects'], version)}
 
 
+def _rerun_visible(backend, project, item):
+    # Use exactly the action and binding authorization used by POST.
+    from core.gate import gate_for
+    from .m3_routes import _require_rerun_access, _rerun_binding
+    ref = {'project': project, 'node': item['id']}
+    request = {'target': {'kind': 'plugin', 'plugin_id': 'graph'}, 'action': 'rerun_node',
+               'arguments': {**ref, 'expected_status': 'rework', 'expected_attempt': item['latest_attempt'] - 1}}
+    gate = getattr(backend, 'action_gate', None) or gate_for(backend.store)
+    try:
+        if gate.filter_request(request) != request:
+            return False
+        _require_rerun_access(backend, request, gate)
+        _rerun_binding(backend, ref, 'local')
+        return True
+    except (APIError, StoreError, ValueError, TypeError, KeyError):
+        return False
+
+
 def node_list(backend, params, query, body, headers):
     reader = Reader(backend, headers)
     project = params['project']
@@ -246,7 +267,56 @@ def node_list(backend, params, query, body, headers):
         items.sort(key=lambda item: item['id'])
     except (KeyError, ValueError, TypeError):
         denied('GRAPH_SOURCE_UNAVAILABLE')
-    version = digest(['nodes', project, snapshot(summary)])
+    # Only inspect nodes that have a potentially pending panel action. Controller
+    # reads happen outside the local writer transaction and must share the exact
+    # directory snapshot; the final recovery path repeats every check.
+    candidates = rows(backend.store, "SELECT json_extract(arguments,'$.node') AS node, "
+                      "json_extract(arguments,'$.expected_attempt') AS attempt FROM action_invocations "
+                      "WHERE principal='local' AND target_kind='plugin' AND plugin_id='graph' "
+                      "AND action='rerun_node' AND status IN ('unknown','failed') "
+                      "AND json_extract(arguments,'$.project')=?", project)
+    possible = {(item['node'], item['attempt']) for item in candidates
+                if isinstance(item['node'], str) and type(item['attempt']) is int}
+    observations = []
+    access = backend.m3.authorize('graph')
+    if access.enabled and 'actions.invoke' in access.grants:
+        for item in items:
+            attempt = item['latest_attempt']
+            if (item['status'] != 'running' or not isinstance(attempt, int) or attempt < 2
+                    or (item['id'], attempt - 1) not in possible or not _rerun_visible(backend, project, item)):
+                continue
+            try:
+                detail = reader.read(root, 'read-node', item['id'])
+                if snapshot(detail) != snapshot(summary):
+                    raise APIError(409, 'GRAPH_SNAPSHOT_CHANGED')
+                observations.append((item, detail['node']))
+            except APIError as exc:
+                if exc.code == 'GRAPH_SNAPSHOT_CHANGED':
+                    raise
+                # A missing proof is not permission to suggest a retry.
+                continue
+            except (KeyError, TypeError):
+                continue
+    if observations:
+        with atomic(backend.store):
+            access = backend.m3.authorize('graph')
+            if access.enabled and 'actions.invoke' in access.grants:
+                for item, detail in observations:
+                    ref = {'project': project, 'node': item['id']}
+                    if (_rerun_visible(backend, project, item)
+                            and find_unstarted(backend, ref, item['latest_attempt'] - 1, detail)):
+                        item['rerun_recoverable'] = True
+        reader.consistent(project, root, summary)
+        access = backend.m3.authorize('graph')
+        for item, _detail in observations:
+            if (not access.enabled or 'actions.invoke' not in access.grants
+                    or not _rerun_visible(backend, project, item)):
+                item.pop('rerun_recoverable', None)
+    recoverable = [item['id'] for item in items if item.get('rerun_recoverable')]
+    version_input = ['nodes', project, snapshot(summary)]
+    if recoverable:
+        version_input.append(recoverable)
+    version = digest(version_input)
     return 200, {'project': project, 'version': version,
                  **page(items, query, ['nodes', project], version)}
 

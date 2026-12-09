@@ -41,6 +41,19 @@ class StoreTests(unittest.TestCase):
             function(*args, **kwargs)
         self.assertEqual(caught.exception.code, code)
 
+    def test_transaction_state_tracks_commit_and_rollback(self):
+        self.assertFalse(self.store.in_transaction())
+        with self.store._write():
+            self.assertTrue(self.store.in_transaction())
+            with self.store._write():
+                self.assertTrue(self.store.in_transaction())
+        self.assertFalse(self.store.in_transaction())
+        with self.assertRaisesRegex(RuntimeError, "synthetic rollback"):
+            with self.store._write():
+                self.assertTrue(self.store.in_transaction())
+                raise RuntimeError("synthetic rollback")
+        self.assertFalse(self.store.in_transaction())
+
     def test_message_turn_links_and_shadow_gate_entry(self):
         self.store.append_message("s", self.message("m1"), turn_id="t1")
         self.store.append_message("s", self.message("m2"))

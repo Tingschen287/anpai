@@ -94,6 +94,7 @@ class ACPConnector(ClaudeConnector):
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
             turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
+            turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             try:
@@ -172,7 +173,12 @@ class ACPConnector(ClaudeConnector):
         return (json.dumps(dict(jsonrpc="2.0", **message), ensure_ascii=False) + "\n").encode()
 
     def _queue(self, turn, message, *, handle=None):
-        turn.outgoing.append([bytearray(self._frame(message)), handle, message.get("method") == "session/prompt"])
+        data = bytearray(self._frame(message))
+        is_prompt = message.get("method") == "session/prompt"
+        guard = getattr(turn, '_rerun_input_guard', None)
+        if is_prompt and guard is not None:
+            guard.expect(len(data))
+        turn.outgoing.append([data, handle, is_prompt])
 
     def _request(self, turn, ident, method, params):
         turn.expected = (ident, method)

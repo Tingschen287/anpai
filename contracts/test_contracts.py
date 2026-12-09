@@ -196,6 +196,29 @@ class SchemaTests(unittest.TestCase):
         for name in ('ws.schema.json', 'message.schema.json', 'plugin-rpc.schema.json', 'plugin-manifest.schema.json'):
             self.assertEqual(read(name)['components'], {'schemas': API['components']['schemas']}, name)
 
+    def test_graph_rerun_recoverable_optional(self):
+        schema = {'$ref': '#/components/schemas/GraphNodePage'}
+        node = {'id': 'build', 'short_name': None, 'status': 'running', 'latest_attempt': 2}
+        page = {'project': 'fixture', 'version': 'a' * 64, 'items': [node], 'next_cursor': None}
+        validate(schema, page)
+        validate(schema, page | {'items': [node | {'rerun_recoverable': True}]})
+        with self.assertRaises(ValidationError):
+            validate(schema, page | {'items': [node | {'rerun_recoverable': 'yes'}]})
+
+    def test_graph_rerun_not_started_error(self):
+        schema = {'$ref': '#/components/schemas/Error'}
+        value = {'error': {'code': 'GRAPH_RERUN_NOT_STARTED', 'message': '未开工', 'request_id': 'fixture'}}
+        validate(schema, value)
+        with self.assertRaises(ValidationError):
+            validate(schema, {'error': {**value['error'], 'code': 'GRAPH_RERUN_NOT_PROVEN'}})
+
+    def test_graph_rerun_unconfirmed_error(self):
+        schema = {'$ref': '#/components/schemas/Error'}
+        value = {'error': {'code': 'GRAPH_RERUN_UNCONFIRMED', 'message': '待核对', 'request_id': 'fixture'}}
+        validate(schema, value)
+        with self.assertRaises(ValidationError):
+            validate(schema, {'error': {**value['error'], 'code': 'GRAPH_RERUN_GUESSED'}})
+
     def test_graph_read_shapes_and_error_codes(self):
         route = '/v1/plugins/graph/projects/{project}/nodes/{node}/attempts/{attempt}/evidence/{evidence}'
         op = API['paths'][route]['get']

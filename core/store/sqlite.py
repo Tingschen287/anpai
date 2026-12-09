@@ -165,6 +165,11 @@ class Store:
     def __exit__(self, exc_type, exc, tb):
         self.close()
 
+    def in_transaction(self):
+        """Report whether the caller is already inside a ledger transaction."""
+        with self._lock:
+            return self._conn.in_transaction
+
     @contextmanager
     def _write(self):
         with self._lock:

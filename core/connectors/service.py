@@ -15,7 +15,7 @@ from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
-from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, session_view
+from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, rerun_input_guard, session_view
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
@@ -262,6 +262,10 @@ class ClaudeCode(Connector):
                             return turn.backend.inbox.renew_released_window_lease(turn)
 
                 options['refresh_input_lease'] = refresh_input_lease
+            guard = rerun_input_guard(turn)
+            if guard is not None:
+                session._rerun_input_guard = guard
+                turn._rerun_async_input = True
             try:
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal, **options)
@@ -273,7 +277,15 @@ class ClaudeCode(Connector):
                 if reason:
                     payload['reason'] = reason
                 return turn.finish('failed', payload)
-        record_process(turn.backend, turn.id, handle.process)
+            finally:
+                if guard is not None:
+                    del session._rerun_input_guard
+        recorded = record_process(turn.backend, turn.id, handle.process)
+        if guard is not None and not recorded:
+            # The process may already exist; never mistake missing identity for
+            # proof of either delivery or a safe retry.
+            guard.identity_unverified = True
+            turn.finish('unknown', {'code': 'PROCESS_IDENTITY_UNAVAILABLE'}, precollect_unknown_artifacts=True)
         start_pump(turn, handle, self._pump)
 
     def interrupt(self, turn):

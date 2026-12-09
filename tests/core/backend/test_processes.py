@@ -1,3 +1,4 @@
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,11 @@ IDENTITY = {'pid': 123, 'pgid': 123, 'started_at': 'Tue Nov 10 15:19:38 2026'}
 
 
 class ProcessIdentityTests(unittest.TestCase):
+    @patch('core.backend.processes.subprocess.run', side_effect=subprocess.TimeoutExpired('ps', 2))
+    def test_ps_timeout_has_bound_and_is_unknown(self, run):
+        self.assertIsNone(running(IDENTITY))
+        self.assertEqual(run.call_args.kwargs['timeout'], 2)
+
     @patch('core.backend.processes.observe', return_value=IDENTITY)
     def test_same_process_group_and_birth_is_alive(self, observe):
         self.assertTrue(running(IDENTITY))
