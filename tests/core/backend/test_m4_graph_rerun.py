@@ -280,6 +280,55 @@ class GraphRerunActionTests(unittest.TestCase):
             self.assertTrue(waiting.result(timeout=20)['turn'])
         self.assertEqual(observed_transaction, [False])
 
+    def test_identity_timeout_collects_artifacts_outside_the_writer(self):
+        import sqlite3
+        import subprocess
+        from core.api import APIError
+        from core.backend import scorecard, sessions
+
+        reader = sqlite3.connect(self.fixture.root / 'data' / 'ledger.sqlite3', timeout=0,
+                                 isolation_level=None)
+        self.addCleanup(reader.close)
+        capture, artifact_text = scorecard.capture, dispatching._artifact_text
+        activate = dispatching._activate
+        observed = []
+
+        def can_write():
+            try:
+                reader.execute('BEGIN IMMEDIATE')
+                reader.rollback()
+                return True
+            except sqlite3.OperationalError:
+                return False
+
+        def checked_capture(backend, initial):
+            observed.append(('scorecard', self.store.in_transaction(), can_write()))
+            return capture(backend, initial)
+
+        def checked_text(snapshot):
+            observed.append(('handoff', self.store.in_transaction(), can_write()))
+            return artifact_text(snapshot)
+
+        def with_artifact(backend, pending):
+            path = self.fixture.workspace / pending['turn'].session['workdir'] / 'synthetic-result.txt'
+            path.write_text('Synthetic result\n', encoding='utf-8')
+            return activate(backend, pending)
+
+        with patch.object(dispatching, '_activate', side_effect=with_artifact), \
+                patch.object(sessions, 'observe_process', side_effect=subprocess.TimeoutExpired('ps', 2)), \
+                patch.object(scorecard, 'capture', side_effect=checked_capture), \
+                patch.object(dispatching, '_artifact_text', side_effect=checked_text):
+            with self.assertRaises(APIError) as error:
+                self.action('legal', 'identity-timeout-artifacts')
+        self.assertEqual(error.exception.code, 'GRAPH_RERUN_UNCONFIRMED')
+        self.assertEqual({item[0] for item in observed}, {'scorecard', 'handoff'})
+        self.assertTrue(all(not in_transaction and other_can_write
+                            for _, in_transaction, other_can_write in observed), observed)
+        run = self.fixture._runs()[0]
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        evidence = self.backend.run_resolution.evidence(run['id'])['artifacts']
+        self.assertTrue(any(item['path'].endswith('/synthetic-result.txt') for item in evidence['artifacts']))
+
     def test_identity_timeout_keeps_receipt_unknown_and_never_writes_or_replays(self):
         import subprocess
         from core.api import APIError

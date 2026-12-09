@@ -141,6 +141,84 @@ class RerunRevocationTests(unittest.TestCase):
             self.assertEqual(error.exception.status, 403)
             self.assertEqual(len(delivered), 1)
 
+    def _released_lease_during_connector_probe(self, *, native):
+        from core.backend import ledger, m3_routes, sessions
+
+        key = 'released-before-native-send' if native else 'released-before-sync-send'
+        _, original = self._timeout_after_start(key)
+        other = ledger(self.fixture.root / 'data')
+        self.addCleanup(other.close)
+        activate = dispatching._activate
+        available = sessions.connector_unavailable
+        released = []
+        driver = self.backend.connectors['fake']
+
+        def at_activate(backend, pending):
+            turn = pending['turn']
+            def at_probe(connector, cli):
+                result = available(connector, cli)
+                resource = other.lease_status(turn.session['id'])['resource_id']
+                other.release_lease(resource, *turn.handle)
+                released.append(not turn.writable())
+                return result
+            with patch.object(sessions, 'connector_unavailable', side_effect=at_probe):
+                return activate(backend, pending)
+
+        implementation = driver.send if native else lambda turn, text: None
+        with patch.object(dispatching, '_activate', side_effect=at_activate), \
+                patch.object(driver, 'send', wraps=implementation) as send:
+            status, action = self.action('legal', key)
+        self.assertEqual(released, [True])
+        self.assertEqual((status, action['id'], action['status']), (201, original['id'], 'failed'))
+        self.assertEqual(send.call_count, 0)
+        self.assertEqual(self.fixture._launches(), [])
+        run = self.fixture._runs()[0]
+        self.assertEqual(m3_routes._rerun_receipt(self.backend, action['id'], 'not-sent'),
+                         {'action_id': action['id'], 'run_id': run['id']})
+        self.assertIsNone(m3_routes._rerun_receipt(self.backend, action['id'], 'sending'))
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'failed')
+
+    def test_final_handoff_rejects_released_lease_for_sync_connector(self):
+        self._released_lease_during_connector_probe(native=False)
+
+    def test_final_handoff_rejects_released_lease_for_native_connector(self):
+        self._released_lease_during_connector_probe(native=True)
+
+    def test_final_handoff_rejects_a_turn_no_longer_running(self):
+        from core.backend import ledger, m3_routes, sessions
+
+        key = 'turn-closed-before-final-handoff'
+        _, original = self._timeout_after_start(key)
+        other = ledger(self.fixture.root / 'data')
+        self.addCleanup(other.close)
+        activate = dispatching._activate
+        available = sessions.connector_unavailable
+        closed = []
+
+        def at_activate(backend, pending):
+            turn = pending['turn']
+            def at_probe(connector, cli):
+                result = available(connector, cli)
+                other.transition_turn(turn.id, 'unknown')
+                closed.append(not turn.writable())
+                return result
+            with patch.object(sessions, 'connector_unavailable', side_effect=at_probe):
+                return activate(backend, pending)
+
+        driver = self.backend.connectors['fake']
+        with patch.object(dispatching, '_activate', side_effect=at_activate), \
+                patch.object(driver, 'send', wraps=driver.send) as send:
+            status, action = self.action('legal', key)
+        self.assertEqual(closed, [True])
+        self.assertEqual((status, action['id'], action['status']), (201, original['id'], 'failed'))
+        self.assertEqual(send.call_count, 0)
+        self.assertEqual(self.fixture._launches(), [])
+        run = self.fixture._runs()[0]
+        self.assertEqual(m3_routes._rerun_receipt(self.backend, action['id'], 'not-sent'),
+                         {'action_id': action['id'], 'run_id': run['id']})
+        self.assertIsNone(m3_routes._rerun_receipt(self.backend, action['id'], 'sending'))
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+
     def test_deferred_input_rechecks_revocation_when_it_actually_sends(self):
         self._timeout_after_start('deferred-revocation')
         captured = []

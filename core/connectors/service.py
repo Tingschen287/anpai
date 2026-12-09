@@ -285,7 +285,7 @@ class ClaudeCode(Connector):
             # The process may already exist; never mistake missing identity for
             # proof of either delivery or a safe retry.
             guard.identity_unverified = True
-            turn.finish('unknown', {'code': 'PROCESS_IDENTITY_UNAVAILABLE'})
+            turn.finish('unknown', {'code': 'PROCESS_IDENTITY_UNAVAILABLE'}, precollect_unknown_artifacts=True)
         start_pump(turn, handle, self._pump)
 
     def interrupt(self, turn):

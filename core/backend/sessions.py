@@ -331,13 +331,26 @@ class Turn:
                 extra = {'_a19_usage': sample}
             self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload, extra=extra)
 
-    def finish(self, state, payload=None):
+    def finish(self, state, payload=None, *, precollect_unknown_artifacts=False):
         """succeeded only for a final non-error result; failed; unknown if it cannot be known."""
         if state not in ('succeeded', 'failed', 'unknown'):
             raise ValueError(state)
         hold(self.backend)
         finished = False
         with self.lock, self.backend.store._lock:
+            collected = None
+            if precollect_unknown_artifacts and state == 'unknown':
+                evidence = None
+                if self.scorecard_snapshot is not None:
+                    from .scorecard import capture
+                    evidence = capture(self.backend, self.scorecard_snapshot)
+                artifacts = ''
+                if self.artifact_callback is not None:
+                    try:
+                        artifacts = self.artifact_callback()
+                    except Exception:
+                        pass
+                collected = (evidence, artifacts)
             with atomic(self.backend.store):
                 self._flush()
                 current = self.backend.store.get_turn(self.id)['state']
@@ -348,7 +361,10 @@ class Turn:
                 self._event('done' if state == 'succeeded' else 'error', payload or {},
                             extra={'_a19_artifacts': artifact_evidence} if artifact_evidence else None)
                 if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
-                    self._close(state)
+                    if collected is None:
+                        self._close(state)
+                    else:
+                        self._close(state, collected)
                     finished = True
             if finished:
                 self._inbox_committed()
@@ -419,18 +435,26 @@ class Turn:
         if not late and self.include_tool_results and kind == 'tool_result' and isinstance(payload.get('content'), str):
             self.reply.append(payload['content'])
 
-    def _close(self, state):
+    def _close(self, state, collected=None):
         store, sid = self.backend.store, self.session['id']
-        if state == 'unknown' and self.scorecard_snapshot is not None:
-            from .scorecard import capture
-            if evidence := capture(self.backend, self.scorecard_snapshot):
+        if collected is None:
+            if state == 'unknown' and self.scorecard_snapshot is not None:
+                from .scorecard import capture
+                if evidence := capture(self.backend, self.scorecard_snapshot):
+                    self.backend.run_resolution.observe(
+                        self.id, 'artifacts', scrub(evidence, secrets=self.backend.intake.files.secrets))
+            if self.artifact_callback is not None:
+                try:
+                    artifacts = self.artifact_callback()
+                except Exception:
+                    artifacts = ''
+                if artifacts:
+                    self.reply.append(artifacts)
+        else:
+            evidence, artifacts = collected
+            if evidence:
                 self.backend.run_resolution.observe(
                     self.id, 'artifacts', scrub(evidence, secrets=self.backend.intake.files.secrets))
-        if self.artifact_callback is not None:
-            try:
-                artifacts = self.artifact_callback()
-            except Exception:
-                artifacts = ''
             if artifacts:
                 self.reply.append(artifacts)
         ref = None
@@ -612,6 +636,8 @@ def dispatch(backend, turn, method, *args):
                         with atomic(backend.store):
                             try:
                                 rerun_authorize()
+                                if not turn.writable():
+                                    raise ValueError('rerun turn or input lease is no longer writable')
                             except Exception:
                                 turn._rerun_send_outcome = 'not_sent'
                                 if (record := getattr(turn, '_rerun_not_sent', None)) is not None:
