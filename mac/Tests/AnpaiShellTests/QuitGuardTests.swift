@@ -237,16 +237,29 @@ struct QuitGuardTests {
         conversation.work.bots = conversation.bots
         conversation.work.tasks = [try Self.task("t1", owner: "b2", state: "running", graph: true)]
         #expect(conversation.work.projections.isEmpty)
-        #expect(Self.decision(conversation) == "写手还在干活，退出会把它停下")
+        #expect(Self.decision(conversation) == "还有 1 个员工在干活，退出会把它们停下")
 
         // A state this build does not know is not taken as idle either.
         conversation.work.tasks = [try Self.task("t1", owner: "b2", state: "paused", graph: true)]
-        #expect(Self.decision(conversation) == "写手还在干活，退出会把它停下")
+        #expect(Self.decision(conversation) == "还有 1 个员工在干活，退出会把它们停下")
 
-        // Two running tasks of two staff are two people.
+        // Two running tasks are at least two people.
         conversation.work.tasks = [try Self.task("t1", owner: "b2", state: "running", graph: true),
                                    try Self.task("t2", owner: "b1", state: "running", graph: false)]
         #expect(Self.decision(conversation) == "还有 2 个员工在干活，退出会把它们停下")
+    }
+
+    /// Item 4 with the board: the task is owned by one staff and run by another,
+    /// whose turn is in flight. That is one person, not two.
+    @Test @MainActor func boardTaskRunByAnotherStaffIsOnePerson() throws {
+        let (conversation, token) = try Self.conversation()
+        defer { try? FileManager.default.removeItem(at: token) }
+        conversation.bots = [try Self.bot("b1", "主管"), try Self.bot("b2", "写手")]
+        conversation.work.bots = conversation.bots
+        conversation.sessions = [try Self.session("s1", bot: "b1")]
+        conversation.turns = [.init(id: "run-1", sessionID: "s1")]
+        conversation.work.tasks = [try Self.task("t1", owner: "b2", state: "running", graph: true)]
+        #expect(Self.decision(conversation) == "主管还在干活，退出会把它停下")
     }
 
     /// The other side of item 3: a project task whose last known state is settled

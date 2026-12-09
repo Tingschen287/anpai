@@ -11,12 +11,15 @@ public final class TerminationActivity {
 
     /// Distinct staff answering right now, across every conversation.
     public var busyWorkers: [String] = []
-    /// Staff in flight whose name is not known: turns, and board owners.
+    /// Turns in flight whose staff name is not known yet.
     public var unnamedTurns = 0
     /// A send or an answer whose receipt never came back.
     public var hasUnconfirmedReply = false
     /// The board still shows work in progress.
     public var hasRunningWork = false
+    /// How many board tasks may be running. Each is run by someone, who may also
+    /// be one of the turns, so this is a floor for the count, not more people.
+    public var runningTasks = 0
     /// The title of the settings reminder; nil when nothing is unsaved.
     public var unsavedSettingsTitle: String?
 
@@ -25,7 +28,7 @@ public final class TerminationActivity {
     /// The number the title uses: it counts people, so unnamed turns are added one
     /// by one and a nameless board task or receipt still counts as one.
     public var runningCount: Int {
-        let people = busyWorkers.count + unnamedTurns
+        let people = max(busyWorkers.count + unnamedTurns, runningTasks)
         return (hasUnconfirmedReply || hasRunningWork) ? max(people, 1) : people
     }
 
@@ -64,6 +67,7 @@ struct QuitWork: Equatable {
     var unnamedTurns = 0
     var unconfirmed = false
     var running = false
+    var runningTasks = 0
     var unsavedSettings: String?
 
     @MainActor init(conversation: ConversationModel, unsavedSettings: String?) {
@@ -79,19 +83,10 @@ struct QuitWork: Equatable {
         // Only the selected conversation's unconfirmed send can be read from outside
         // the model; answers are known for every decision.
         unconfirmed = conversation.retrySendAvailable || conversation.retryAnswerAvailable
-        // Board work counts its owner as one more person, named when the name is known.
-        let bots = conversation.bots + conversation.work.bots
-        var unnamedOwners: [String] = []
-        for task in conversation.work.tasks where Self.mayBeRunning(task, in: conversation.work) {
-            self.running = true
-            if let name = bots.first(where: { $0.id == task.owner_bot })?.name {
-                let shown = String(DisplayText.clean(name).prefix(60))
-                if !workers.contains(shown) { workers.append(shown) }
-            } else if !unnamedOwners.contains(task.owner_bot) {
-                unnamedOwners.append(task.owner_bot)
-            }
-        }
-        unnamedTurns += unnamedOwners.count
+        // A board task is run by an executor that may not be its owner, and that run
+        // is also a turn above; so tasks only raise the count, they add no names.
+        runningTasks = conversation.work.tasks.filter { Self.mayBeRunning($0, in: conversation.work) }.count
+        self.running = runningTasks > 0
         self.unsavedSettings = unsavedSettings
     }
 
@@ -110,6 +105,7 @@ struct QuitWork: Equatable {
         activity.unnamedTurns = unnamedTurns
         activity.hasUnconfirmedReply = unconfirmed
         activity.hasRunningWork = running
+        activity.runningTasks = runningTasks
         activity.unsavedSettingsTitle = unsavedSettings
     }
 }
