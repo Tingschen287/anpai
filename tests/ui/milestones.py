@@ -7,9 +7,16 @@ EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
 BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'waiting': '等待中', 'done': '已完成',
                 'unknown': '状态不明', 'dropped': '已取消'}
 EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高', 'xhigh': '更高', 'max': '最高'}
-BOT_FORM_VALIDATION = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
+# Hints under each box (shown only after 保存 is pressed with that box missing or wrong).
+BOT_FORM_HINTS = ('起个名字', '写几句这位员工负责什么', '选一个工作目录', '工作目录要在工作空间里面',
+                  '至少加一个执行者', '选一个执行者', '填一个模型', '选一档思考程度')
 MISSING_STAFF = '界面没有这个入口：员工页新建及编辑 bot'
 MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
+
+
+def choose_effort(ui, index, level):
+    """Press one of the five thinking-level steps; the box reads back its Chinese name."""
+    ui.press(f'bot-executor-{index}-effort-{level}')
 
 
 def named_bot(service, name):
@@ -24,7 +31,7 @@ def created_bot(ui, name):
         return saved
 
     sheet_by_node, saves, validation_errors = [], set(), set()
-    for index, row in enumerate(ui.nodes((BOT_FORM_VALIDATION,))):
+    for index, row in enumerate(ui.nodes(BOT_FORM_HINTS)):
         parent = row.get('parent')
         sheet = sheet_by_node[parent] if type(parent) is int and 0 <= parent < index else None
         if row.get('role') == 'AXSheet':
@@ -34,9 +41,9 @@ def created_bot(ui, name):
             continue
         if row.get('id') == 'bot-save':
             saves.add(sheet)
-        if row.get('role') == 'AXStaticText' and row.get('matches') == [True]:
+        if row.get('role') == 'AXStaticText' and any(row.get('matches') or ()):
             validation_errors.add(sheet)
-    require(not saves & validation_errors, '新建 bot 表单校验拒绝保存：' + BOT_FORM_VALIDATION)
+    require(not saves & validation_errors, '新建员工表单校验拒绝保存：框下出现了提示')
     return None
 
 
@@ -49,7 +56,7 @@ def m2_staff(ui):
     for role, label in (('supervisor', '主管'), ('worker', '执行'), ('reviewer', '验收')):
         ui.press('bot-add')
         # Form headings lack identifiers; field actions use their identifiers.
-        ui.wait_text('新建 bot', label='新建 bot 表单')
+        ui.wait_text('招人', label='招人表单')
         if role != 'supervisor':
             ui.press('bot-role')
             ui.press(f'bot-role-{role}', title=label)
@@ -59,12 +66,12 @@ def m2_staff(ui):
         ui.set('bot-studio', 'ui')
         ui.set('bot-executor-0-cli', 'fake')
         ui.set('bot-executor-0-model', 'fixture')
-        ui.set('bot-executor-0-effort', 'low')
+        choose_effort(ui, 0, 'low')
         if role == 'worker':
             ui.press('bot-executor-add')
             ui.set('bot-executor-1-cli', 'fake')
             ui.set('bot-executor-1-model', 'fixture-fallback')
-            ui.set('bot-executor-1-effort', 'low')
+            choose_effort(ui, 1, 'low')
         ui.press('bot-save')
         attempt = '新建' + label + '第二次保存：'
         try:
@@ -106,7 +113,7 @@ def m2_staff(ui):
     ui.press('bot-edit')
     ui.wait_text('修改 bot', label='修改 bot 表单')
     ui.set('bot-name', 'UI改名执行')
-    ui.set('bot-executor-0-effort', 'medium')
+    choose_effort(ui, 0, 'medium')
     ui.press('bot-save')
     edited = wait_for(lambda: named_bot(service, 'UI改名执行'), 'HTTP 读回改名后的 bot')
     expected = {**original, 'name': 'UI改名执行', 'version': original['version'] + 1,
@@ -131,7 +138,8 @@ def m2_staff(ui):
         require(ui.value_is(field, *values), '重启后字段读回一致：' + field)
     for index, executor in enumerate(edited['executors']):
         for field in EDITABLE_EXECUTOR_FIELDS:
-            require(ui.value_is(f'bot-executor-{index}-{field}', executor[field]), '重启后执行者各字段及顺序一致')
+            shown = EFFORT_LABELS.get(executor[field], executor[field]) if field == 'effort' else executor[field]
+            require(ui.value_is(f'bot-executor-{index}-{field}', shown), '重启后执行者各字段及顺序一致')
 
     # Syntactically valid CLI name with no configured connector. Never launch it.
     invalid = 'anpai-ui-unavailable'

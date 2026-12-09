@@ -1093,9 +1093,9 @@ class BundleSigningTests(unittest.TestCase):
 
 class M2StaffTests(unittest.TestCase):
     def test_m2_staff_reports_sheet_validation_after_accepted_save(self):
-        # m2-19: accepted clicks leave an enabled save button and a 28-character
+        # m2-19: accepted clicks leave an enabled save button and a hint
         # static text in the form. The live helper returns only exact-match bits.
-        validation = '请填写名称、说明、工作目录和执行者；目录须在服务工作区内'
+        validation = '起个名字'
         rows = [
             {'role': 'AXApplication', 'parent': None},
             {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
@@ -1105,7 +1105,7 @@ class M2StaffTests(unittest.TestCase):
             {'id': 'bot-role-lead', 'role': 'AXPopUpButton', 'parent': 3, 'value_length': 2, 'enabled': True},
             {'id': 'bot-studio', 'role': 'AXTextField', 'parent': 3, 'value_length': 2, 'enabled': True},
             {'id': 'bot-brief', 'role': 'AXTextField', 'parent': 3, 'value_length': 11, 'enabled': True},
-            {'role': 'AXStaticText', 'parent': 3, 'value_length': 28, 'enabled': True},
+            {'role': 'AXStaticText', 'parent': 3, 'value_length': 4, 'enabled': True},
             {'id': 'bot-save', 'role': 'AXButton', 'parent': 3, 'description_length': 2, 'enabled': True},
         ]
         for error_parent in (3, 1):
