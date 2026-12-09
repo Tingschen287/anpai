@@ -30,15 +30,24 @@ struct PluginSettingsView: View {
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: Space.s) {
-                    ForEach(model.plugins) { entry in
+                    ForEach(model.settingsPlugins) { entry in
                         pluginRow(entry, dark: dark)
-                        if entry.id != model.plugins.last?.id {
+                        if entry.id != model.settingsPlugins.last?.id {
                             Divider().overlay(ShellPalette.line(dark))
                         }
                     }
-                    if model.plugins.isEmpty && model.loadFailure == nil && !model.loading {
-                        Text("没有已安装插件").font(.system(size: 12))
+                    if model.settingsPlugins.isEmpty && model.loadFailure == nil && !model.loading {
+                        Text("还没有已安装插件").font(.system(size: 12))
                             .foregroundStyle(ShellPalette.soft(dark))
+                    }
+                    if !model.diagnosticPlugins.isEmpty {
+                        DisclosureGroup("诊断") {
+                            ForEach(model.diagnosticPlugins) { entry in
+                                pluginRow(entry, dark: dark)
+                            }
+                        }
+                        .font(.system(size: 11))
+                        .foregroundStyle(ShellPalette.soft(dark))
                     }
                 }
             }
@@ -57,6 +66,12 @@ struct PluginSettingsView: View {
         VStack(alignment: .leading, spacing: Space.xs) {
             HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
                 Text(entry.displayName).font(.system(size: 13, weight: .medium))
+                if model.isDirty(entry.id) {
+                    Circle().fill(ShellPalette.blockedText(dark)).frame(width: 5, height: 5)
+                    Text("未保存").font(.system(size: 10))
+                        .foregroundStyle(ShellPalette.blockedText(dark))
+                        .accessibilityIdentifier("plugin-dirty-\(entry.id)")
+                }
                 if entry.bundled {
                     Text("内置").font(.system(size: 10))
                         .foregroundStyle(ShellPalette.soft(dark))
@@ -64,7 +79,7 @@ struct PluginSettingsView: View {
                         .overlay(RoundedRectangle(cornerRadius: 3).stroke(ShellPalette.line(dark)))
                 }
                 Spacer()
-                Text(entry.displayRuntime).font(.system(size: 11))
+                Text(model.busy.contains(entry.id) ? "正在保存…" : entry.displayRuntime).font(.system(size: 11))
                     .foregroundStyle(ShellPalette.soft(dark))
                 Toggle("启用", isOn: Binding(get: { enabled },
                                             set: { model.setEnabled(entry.id, $0) }))
@@ -78,7 +93,7 @@ struct PluginSettingsView: View {
             if !entry.permissions.isEmpty {
                 HStack(spacing: Space.xxs) {
                     ForEach(entry.permissions, id: \.self) { permission in
-                        grantChip(PanelDisplayText.display(permission),
+                        grantChip(permission,
                                   granted: model.grantIsEnabled(entry.id, permission), dark: dark) {
                             model.toggleGrant(entry.id, permission)
                         }
@@ -93,7 +108,7 @@ struct PluginSettingsView: View {
                         .controlSize(.small)
                         .disabled(model.busy.contains(entry.id))
                         .accessibilityIdentifier("plugin-save-\(entry.id)")
-                    Button("取消") { model.discard(entry.id) }
+                    Button("还原") { model.discard(entry.id) }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         .disabled(model.busy.contains(entry.id))
@@ -112,10 +127,10 @@ struct PluginSettingsView: View {
         .padding(.vertical, Space.xxs)
     }
 
-    private func grantChip(_ label: String, granted: Bool, dark: Bool,
+    private func grantChip(_ permission: String, granted: Bool, dark: Bool,
                            action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(label)
+            Text(PluginPermissionDisplay.name(permission))
                 .font(.system(size: 10))
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
@@ -126,7 +141,7 @@ struct PluginSettingsView: View {
                 .foregroundStyle(granted ? ShellPalette.text(dark) : ShellPalette.soft(dark))
         }
         .buttonStyle(.plain)
-        .help(granted ? "撤销该项授权" : "授予该项权限")
+        .help(PluginPermissionDisplay.toggleHelp(permission, granted: granted))
     }
 
     @ViewBuilder
@@ -146,7 +161,10 @@ struct PluginSettingsView: View {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(plan.displayKind).font(.system(size: 12, weight: .medium))
-                        Text(plan.displaySchedule + " · " + plan.displayTimezone)
+                        Text(plan.displaySchedule)
+                            .font(.system(size: 11))
+                            .foregroundStyle(ShellPalette.soft(dark))
+                        Text("上次运行：" + (plan.displayConfirmed ?? "—"))
                             .font(.system(size: 11))
                             .foregroundStyle(ShellPalette.soft(dark))
                     }
@@ -157,21 +175,16 @@ struct PluginSettingsView: View {
                         .foregroundStyle(ShellPalette.soft(dark))
                         .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                         .accessibilityIdentifier("schedule-change-\(plan.id)")
-                    Button("查看") { model.beginPlanEdit(plan.id) }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundStyle(ShellPalette.soft(dark))
-                        .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                 }
             }
             if model.plans.isEmpty {
-                Text("没有定时计划").font(.system(size: 11))
+                Text("还没有定时计划").font(.system(size: 11))
                     .foregroundStyle(ShellPalette.soft(dark))
             }
             if let draft = model.planDraft {
                 planForm(draft, dark: dark)
             }
-            if let message = model.planMessage, message != model.planDraft?.timezoneValidationMessage {
+            if let message = model.planMessage, model.planValidationIssue == nil {
                 Text(message).font(.system(size: 11))
                     .foregroundStyle(model.planConflict ? ShellPalette.blockedText(dark) : ShellPalette.soft(dark))
                     .accessibilityIdentifier("schedule-message")
@@ -182,34 +195,78 @@ struct PluginSettingsView: View {
     @ViewBuilder
     private func planForm(_ draft: SchedulePlanDraft, dark: Bool) -> some View {
         VStack(alignment: .leading, spacing: Space.xs) {
-            HStack(spacing: Space.xs) {
-                ScheduleTextField("ID", identifier: "schedule-id",
-                                  text: Binding(get: { model.planDraft?.displayID ?? draft.displayID },
-                                                set: { model.updatePlanDraft(id: $0) }))
-                    .frame(width: 140)
-                    .disabled(draft.mode != .create)
-                Picker("", selection: Binding(get: { model.planDraft?.kind ?? draft.kind },
-                                              set: { model.updatePlanDraft(kind: $0) })) {
-                    ForEach(SchedulePlanDraft.kinds, id: \.self) { Text($0).tag($0) }
+            Picker("", selection: Binding(get: { model.planDraft?.kind ?? draft.kind },
+                                          set: { model.updatePlanDraft(kind: $0) })) {
+                ForEach(SchedulePlanDraft.kinds, id: \.self) {
+                    Text(SchedulePlanPresentation.kind($0)).tag($0)
                 }
-                .labelsHidden()
-                .frame(width: 100)
-                .disabled(draft.mode != .create)
             }
-            ScheduleTextField("五段定时，例如 5 0 * * *", identifier: "schedule-expression",
-                              text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
-                                            set: { model.updatePlanDraft(schedule: $0) }))
-                .frame(maxWidth: .infinity)
-                .disabled(draft.mode == .edit)
-            ScheduleTextField("时区，例如 Asia/Taipei", identifier: "schedule-timezone",
-                              text: Binding(get: { model.planDraft?.timezone ?? draft.timezone },
-                                            set: { model.updatePlanDraft(timezone: $0) }))
-                .frame(maxWidth: .infinity)
-                .disabled(draft.mode == .edit)
-            if let message = model.planMessage, message == draft.timezoneValidationMessage {
+            .labelsHidden()
+            .frame(width: 160)
+            .disabled(draft.mode != .create)
+            .accessibilityIdentifier("schedule-kind")
+            if let detail = SchedulePlanPresentation.detail(draft.kind) {
+                Text(detail).font(.system(size: 11))
+                    .foregroundStyle(ShellPalette.soft(dark))
+            }
+            if draft.mode == .edit {
+                ScheduleTextField("要写五段，例如 0 8 * * *", identifier: "schedule-expression",
+                                  text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
+                                                set: { model.updatePlanDraft(schedule: $0) }))
+                    .frame(maxWidth: .infinity)
+                    .disabled(true)
+            } else {
+                if draft.form.frequency != .custom {
+                    HStack(spacing: Space.xs) {
+                        Picker("", selection: Binding(
+                            get: { draft.form.frequency == .weekly ? "weekly" : "daily" },
+                            set: { model.updatePlanSchedule(frequency: $0 == "weekly" ? .weekly : .daily) })) {
+                            Text("每天").tag("daily")
+                            Text("每周").tag("weekly")
+                        }
+                        .labelsHidden()
+                        .frame(width: 80)
+                        .accessibilityIdentifier("schedule-frequency")
+                        if draft.form.frequency == .weekly {
+                            Picker("", selection: Binding(get: { draft.form.weekday },
+                                                          set: { model.updatePlanSchedule(weekday: $0) })) {
+                                ForEach(0..<7, id: \.self) { weekday in
+                                    Text("周\(["日", "一", "二", "三", "四", "五", "六"][weekday])").tag(weekday)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(width: 80)
+                            .accessibilityIdentifier("schedule-weekday")
+                        }
+                        DatePicker("", selection: Binding(
+                            get: {
+                                Calendar.current.date(from: DateComponents(hour: draft.form.hour,
+                                                                          minute: draft.form.minute))
+                                    ?? Date(timeIntervalSince1970: 0)
+                            },
+                            set: { model.updatePlanSchedule(time: $0) }), displayedComponents: .hourAndMinute)
+                            .labelsHidden()
+                            .accessibilityIdentifier("schedule-time")
+                    }
+                }
+                DisclosureGroup("更多", isExpanded: Binding(
+                    get: { draft.form.frequency == .custom },
+                    set: { model.updatePlanSchedule(frequency: $0 ? .custom : .daily) })) {
+                    ScheduleTextField("要写五段，例如 0 8 * * *", identifier: "schedule-expression",
+                                      text: Binding(get: { model.planDraft?.schedule ?? draft.schedule },
+                                                    set: { model.updateCustomPlanSchedule($0) }))
+                        .frame(maxWidth: .infinity)
+                }
+                .font(.system(size: 11))
+                if let warning = model.planWarning(for: draft) {
+                    Text(warning).font(.system(size: 11))
+                        .foregroundStyle(ShellPalette.blockedText(dark))
+                }
+            }
+            if let message = model.planMessage, let issue = model.planValidationIssue {
                 Text(message).font(.system(size: 11))
                     .foregroundStyle(ShellPalette.blockedText(dark))
-                    .accessibilityIdentifier("schedule-timezone-error")
+                    .accessibilityIdentifier(issue == .timezone ? "schedule-timezone-error" : "schedule-validation-error")
             }
             HStack(spacing: Space.s) {
                 Button("保存计划") { Task { await model.savePlan() } }

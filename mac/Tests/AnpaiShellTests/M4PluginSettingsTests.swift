@@ -836,6 +836,47 @@ struct M4PluginSettingsTests {
         writes = await transport.writes()
         #expect(writes.count == 1)
     }
+
+    @MainActor @Test func pluginPresentationAndPlanWarnings() async throws {
+        let transport = SettingsTransport()
+        let dingtalk = try pluginJSON("dingtalk", name: "DingTalk Synthetic Source")
+        let graph = try pluginJSON("graph", name: "Graph")
+        let workspace = try pluginJSON("workspace", name: "工作空间规约", enabled: false,
+                                       permissions: ["actions.invoke"])
+        let schedule = try pluginJSON("schedule", name: "Schedule", enabled: true,
+                                      grants: ["events.emit"], permissions: ["events.emit"])
+        await transport.queue("GET", "/v1/plugins", [try reply(page([dingtalk, graph, workspace, schedule]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+
+        #expect(model.settingsPlugins.map(\.id) == ["graph", "workspace", "schedule"])
+        #expect(model.diagnosticPlugins.map(\.id) == ["dingtalk"])
+        #expect(model.diagnosticPlugins.first?.displayName == "钉钉测试来源（合成数据）")
+        #expect(model.entry("graph")?.displayName == "项目")
+        #expect(model.entry("schedule")?.displayName == "定时")
+        #expect(model.entry("workspace")?.displayName == "工作空间")
+        #expect(model.entry("workspace")?.bundled == true)
+        #expect(model.entry("workspace")?.canUninstall == false)
+        #expect(model.entry("workspace")?.displayPermissions == ["执行动作"])
+        #expect(model.entry("schedule")?.displayPermissions == ["发事件"])
+
+        model.startNewPlan()
+        let daily = try #require(model.planDraft)
+        #expect(model.planWarning(for: daily) == nil)
+        model.updatePlanDraft(kind: "health")
+        let health = try #require(model.planDraft)
+        #expect(model.planWarning(for: health) == "工作空间插件还没开，到点不会检查")
+        model.setEnabled("schedule", false)
+        await transport.queue("PATCH", "/v1/plugins/schedule", [
+            try reply(try pluginJSON("schedule", name: "Schedule", enabled: false,
+                                     grants: ["events.emit"], permissions: ["events.emit"], revision: 2)),
+        ])
+        await model.save("schedule")
+        #expect(model.planWarning(for: daily) == "定时插件还没开，计划到点不会跑")
+    }
 }
 
 /// Real service, real Graph and schedule plugins, real settings API. The
