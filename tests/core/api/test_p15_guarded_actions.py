@@ -185,7 +185,7 @@ class GuardedActionsTests(unittest.TestCase):
             '要运行：glab mr view 7\nglab mr view 7\n第二行')
         self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
             'rule': 'dingtalk_prefix', 'command': "dws chat message send --text '合成正文'", 'text': '合成正文'}},
-            window), "要发一条钉钉消息\ndws chat message send --text '合成正文'")
+            window), "要发一条钉钉消息\n合成正文\ndws chat message send --text '合成正文'")
         self.assertEqual(_context(None, {'action': 'guarded_tool', 'arguments': {
             'rule': 'dingtalk_prefix', 'command': 'dws chat message send', 'text': '合成正文'}}, window),
             '要发一条钉钉消息\n合成正文\ndws chat message send')
@@ -200,6 +200,23 @@ class GuardedActionsTests(unittest.TestCase):
                          '要把放行规则改成「只出草稿」\n发消息、查看要先问你；小改动一律不做')
         self.assertEqual(_context(None, {'action': 'set_gate_policy', 'arguments': {'stage': 'small'}}, window),
                          '要把放行规则改成「可以小改动」\n发消息、查看、小改动都不用先问你')
+
+    def test_two_long_message_bodies_that_differ_by_one_character_stay_told_apart(self):
+        """复核点名：两份各 1990 字、只差一个字的正文拼进 2021 字的命令，卡上仍要分得清。"""
+        from core.backend.guarded_actions import _context
+        prefix = "dws chat message send --text '"
+        bodies = []
+        for mark in ('x', 'y'):
+            text = 'a' * 980 + mark + 'a' * 1009
+            command = prefix + text + "'"
+            self.assertEqual((len(text), len(command)), (1990, 2021))
+            bodies.append(_context(None, {'action': 'guarded_tool', 'arguments': {
+                'rule': 'dingtalk_prefix', 'command': command, 'text': text}}, {'bot_id': None}))
+        self.assertNotEqual(bodies[0], bodies[1])
+        # 命令超过 2000 字被省略中段，两张卡的命令行一样；分得清靠的是单独成行的完整正文。
+        self.assertEqual(bodies[0].splitlines()[-1], bodies[1].splitlines()[-1])
+        for mark, body in zip(('x', 'y'), bodies):
+            self.assertIn('a' * 980 + mark + 'a' * 1009, body.splitlines())
 
     def test_plugin_identity_and_permission_are_rechecked(self):
         from core.plugin_host.host import Connection

@@ -92,12 +92,9 @@ def _context(store, request, who):
             lines.append(_raw(arguments['command']))
         return '\n'.join(lines)
     if rule == _MESSAGE_RULE:
-        command, text = arguments['command'], arguments['text']
-        lines = [f'{name}要发一条钉钉消息']
-        if text not in command:  # 正文已经在命令里时只留命令，免得出现两遍
-            lines.append(_raw(text))
-        lines.append(_raw(command))
-        return '\n'.join(lines)
+        # 顾问 §21.0 规则 B：要批的原文单独成行、照原样写。命令里嵌了正文也照样保留正文那一行：
+        # 命令超过 2000 字时会省略中段，两份只差一个字的正文拼进命令后命令行一样。
+        return '\n'.join([f'{name}要发一条钉钉消息', _raw(arguments['text']), _raw(arguments['command'])])
     if rule == 'reply_language':
         return f'{name}要发一段回复\n' + _raw(arguments['reply'])
     return f'{name}{_LEVEL_FIRST[arguments["level"]]}\n没说具体要做什么'
