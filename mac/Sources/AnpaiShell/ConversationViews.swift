@@ -100,6 +100,7 @@ struct ConversationList: View {
     @Binding var eventsShown: Bool
     @State private var adding = false
     @State private var search = ""
+    @State private var leadRestore = RememberedLeadRestore()
     @Environment(\.colorScheme) private var scheme
 
     static func showsBotSearch(count: Int) -> Bool { count >= 7 }
@@ -108,6 +109,19 @@ struct ConversationList: View {
     static func rememberedLead(routeLeadID: String, botIDs: [String], selectedBotID: String?) -> String? {
         guard botIDs.contains(routeLeadID), selectedBotID != routeLeadID else { return nil }
         return routeLeadID
+    }
+
+    /// Restores the saved lead once, on the first non-empty list. Later list
+    /// changes, such as hiring, keep the selection `savedBot` just made.
+    struct RememberedLeadRestore {
+        private(set) var applied = false
+
+        mutating func lead(routeLeadID: String, botIDs: [String], selectedBotID: String?) -> String? {
+            guard !botIDs.isEmpty else { return nil }
+            defer { applied = true }
+            guard !applied else { return nil }
+            return ConversationList.rememberedLead(routeLeadID: routeLeadID, botIDs: botIDs, selectedBotID: selectedBotID)
+        }
     }
 
     private var listedBots: [AnpaiAPI.Bot] {
@@ -179,10 +193,10 @@ struct ConversationList: View {
         .overlay(alignment: .trailing) { Hairline(vertical: true) }
         .sheet(isPresented: $adding) { BotEditor(client: model.client, bot: nil) { model.savedBot($0); decisionsShown = false } }
         .task(id: model.bots.map(\.id).joined(separator: "\n")) {
-            let ids = model.bots.map(\.id)
-            if let id = Self.rememberedLead(routeLeadID: state.route.leadID, botIDs: ids, selectedBotID: model.selectedBotID) {
-                model.selectBot(id)
-            }
+            var restore = leadRestore
+            let picked = restore.lead(routeLeadID: state.route.leadID, botIDs: model.bots.map(\.id), selectedBotID: model.selectedBotID)
+            leadRestore = restore
+            if let picked { model.selectBot(picked) }
         }
     }
 }

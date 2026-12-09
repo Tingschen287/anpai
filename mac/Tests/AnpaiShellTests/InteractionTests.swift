@@ -207,6 +207,15 @@ struct LeftColumnTests {
         #expect(ConversationList.rememberedLead(routeLeadID: "gone", botIDs: [], selectedBotID: nil) == nil)
     }
 
+    @Test func rememberedLeadRestoresOnceThenKeepsTheHiredPerson() {
+        var restore = ConversationList.RememberedLeadRestore()
+        #expect(restore.lead(routeLeadID: "b", botIDs: [], selectedBotID: nil) == nil)
+        #expect(!restore.applied)
+        #expect(restore.lead(routeLeadID: "b", botIDs: ["a", "b"], selectedBotID: "a") == "b")
+        #expect(restore.lead(routeLeadID: "b", botIDs: ["a", "b", "new"], selectedBotID: "new") == nil)
+        #expect(restore.applied)
+    }
+
     @Test func searchStaysHiddenBelowSevenLeads() {
         #expect(!ConversationList.showsBotSearch(count: 0))
         #expect(!ConversationList.showsBotSearch(count: 6))
