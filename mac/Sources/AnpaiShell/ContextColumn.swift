@@ -7,30 +7,39 @@ public struct ContextColumn: View {
     /// column is collapsed and rebuilt.
     let actions: PanelActionStore
     let pluginSettings: PluginSettingsModel?
+    let openSettings: ((SettingsSection) -> Void)?
     let close: () -> Void
+    /// The shell passes its own store, so the column can close and reopen, or
+    /// step aside for the events page or the board, and keep what is open (H2).
+    /// The shell then also runs its stream; a column without one runs its own.
     @State var panels: SidebarPanelStore
+    private let ownsPanels: Bool
     @Environment(\.colorScheme) private var scheme
 
     init(store: ProjectStore, state: ShellState, actions: PanelActionStore,
+         panels: SidebarPanelStore? = nil,
          pluginSettings: PluginSettingsModel? = nil,
+         openSettings: ((SettingsSection) -> Void)? = nil,
          close: @escaping () -> Void) {
         self.store = store
         self.state = state
         self.actions = actions
         self.pluginSettings = pluginSettings
+        self.openSettings = openSettings
         self.close = close
-        _panels = State(initialValue: SidebarPanelStore.local(actions: actions))
+        ownsPanels = panels == nil
+        _panels = State(initialValue: panels ?? SidebarPanelStore.local(actions: actions))
     }
 
     public var body: some View {
         let dark = scheme == .dark
         VStack(spacing: 0) {
             HStack(spacing: Space.xxs) {
-                Text("面板").font(.system(size: 15, weight: .semibold))
+                Text("项目").font(.system(size: 15, weight: .semibold))
                     .accessibilityIdentifier("context-title")
                 Spacer()
-                SmallIconButton("arrow.clockwise", help: "刷新") {
-                    panels.graph.reload()
+                SmallIconButton("arrow.clockwise", help: "重新读取") {
+                    panels.graph.reread()
                     Task { await panels.refresh() }
                 }
                 SmallIconButton("xmark", help: "收起", action: close)
@@ -39,9 +48,10 @@ public struct ContextColumn: View {
             .frame(height: Metrics.header)
             .overlay(alignment: .bottom) { Hairline() }
 
-            if panels.loading && panels.entries.isEmpty {
+            let graphClosed = Self.showsGraphAccess(panels)
+            if panels.loading && panels.entries.isEmpty && !graphClosed {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if panels.entries.isEmpty {
+            } else if panels.entries.isEmpty && !graphClosed {
                 Text(panels.hasError ? "面板读取失败" : "暂无面板")
                     .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -51,11 +61,17 @@ public struct ContextColumn: View {
                         if panels.hasError {
                             Text("面板读取失败").font(.caption).foregroundStyle(ShellPalette.soft(dark))
                         }
+                        if graphClosed {
+                            GraphAccessLine(graph: panels.graph, openSettings: openSettings)
+                                .font(.system(size: 12))
+                                .task { await panels.graph.run() }
+                        }
                         ForEach(panels.entries) { entry in
                             switch entry {
                             case .panel(let panel):
                                 if panel.id == GraphPanelStore.panelKey {
-                                    GraphPanelView(panel: panel, graph: panels.graph, actions: actions)
+                                    GraphPanelView(panel: panel, graph: panels.graph, actions: actions,
+                                                   openSettings: openSettings)
                                 } else {
                                     PluginPanelView(panel: panel, actions: actions)
                                 }
@@ -79,12 +95,21 @@ public struct ContextColumn: View {
         .overlay(alignment: .leading) { Hairline(vertical: true) }
         .task {
             let env = ProcessInfo.processInfo.environment
-            if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
+            if ownsPanels && env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
                 await panels.run()
             }
         }
         .task {
-            if let pluginSettings { await panels.observeSettings(pluginSettings) }
+            if ownsPanels, let pluginSettings { await panels.observeSettings(pluginSettings) }
         }
+        .task {
+            if ownsPanels, let pluginSettings { await panels.graph.observeSettings(pluginSettings) }
+        }
+    }
+
+    /// When settings closed project access the service hides the project panel
+    /// itself; the column still says so and offers the way back.
+    static func showsGraphAccess(_ panels: SidebarPanelStore) -> Bool {
+        panels.graph.closedForSettings && !panels.entries.contains { $0.id == GraphPanelStore.panelKey }
     }
 }
