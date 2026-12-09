@@ -9,7 +9,29 @@ public struct MainColumn: View {
     let toggleContext: () -> Void
     let conversation: ConversationModel
     let decisionsShown: Bool
+    @State private var showsProjectErrorDetail = false
     @Environment(\.colorScheme) private var scheme
+
+    static func nodeStatusWord(_ status: String) -> String {
+        switch status {
+        case "planned": "未开始"
+        case "ready": "可以开工"
+        case "running": "进行中"
+        case "submitted": "待验收"
+        case "accepted": "已通过"
+        case "rework": "要返工"
+        case "blocked": "卡住了"
+        case "failed": "失败"
+        case "superseded": "已被取代"
+        default: "状态不明"
+        }
+    }
+
+    static func projectErrorDetail(_ code: String) -> String {
+        let cleaned = DisplayText.clean(code).trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.count <= 64 { return cleaned }
+        return String(cleaned.prefix(64))
+    }
 
     public init(store: ProjectStore, state: ShellState, showsContext: Bool,
                 accent: Color = .clear, ink: Color = .clear,
@@ -57,7 +79,7 @@ public struct MainColumn: View {
                 }
                 Spacer(minLength: Space.xs)
                 if state.route.section == .conversation {
-                    SmallIconButton("sidebar.right", help: "项目与节点", selected: showsContext, action: toggleContext)
+                    SmallIconButton("sidebar.right", help: "项目", selected: showsContext, action: toggleContext)
                 }
             }
             .padding(.leading, Space.m).padding(.trailing, Space.xs)
@@ -74,7 +96,15 @@ public struct MainColumn: View {
             } else if let error = store.errorCode {
                 VStack(spacing: Space.s) {
                     Image(systemName: "exclamationmark.circle").font(.system(size: 24, weight: .light))
-                    Text("读取服务不可用 · \(error)").font(.system(size: 13))
+                    Text("连不上项目数据").font(.system(size: 13))
+                    DisclosureGroup("详细", isExpanded: $showsProjectErrorDetail) {
+                        Text(Self.projectErrorDetail(error))
+                            .font(.system(size: 12))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .font(.system(size: 12))
+                    .frame(maxWidth: 320)
                 }
                 .foregroundStyle(ShellPalette.soft(dark))
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -85,7 +115,7 @@ public struct MainColumn: View {
                         Text(node.displayName).font(.system(size: 20, weight: .semibold))
                     }
                     HStack(spacing: Space.l) {
-                        Text(node.status)
+                        Text(Self.nodeStatusWord(node.status))
                         if let attempt = node.attempt { Text("第 \(attempt) 轮") }
                         if let actor = node.actor { Text(actor).lineLimit(1) }
                     }

@@ -85,7 +85,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | `conversation-retry-body-<id>`、`conversation-stream-gap-<seq>` | 重试单条正文、实时更新缺失标记（`<seq>` 为事件序号） |
 | `conversation-history-failures` | 消息元数据读取失败数 |
 | `decision-<id>-option-<n>`、`decision-<id>-submit`、`decision-confirm` | 选项、提交和确认答复 |
-| `bot-search`、`bot-add`、`bot-edit` | 搜索、新建和修改 bot |
+| `bot-search`、`bot-add`、`bot-edit` | 搜索、招人、修改 bot |
 | `bot-name`、`bot-role`、`bot-studio`、`bot-brief` | bot 名称、类型、工作目录和说明 |
 | `bot-role-lead`、`bot-role-worker`、`bot-role-reviewer`、`bot-role-<type>` | 类型选项；最后一项用于其他已有类型 |
 | `bot-executor-<n>-cli`、`bot-executor-<n>-model`、`bot-executor-<n>-effort` | 执行者的 CLI、模型和思考程度 |

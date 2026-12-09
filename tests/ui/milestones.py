@@ -112,9 +112,7 @@ def check_effort_steps(ui, executors):
 
 def m2_staff(ui):
     service = ui.service
-    ui.press('section-staff')
-    ui.wait_text('员工', label='员工页标题')
-    ui.press('section-conversation')
+    require(ui.element('section-staff') is None, '员工入口未显示')
     created = {}
     for role, label in (('supervisor', '主管'), ('worker', '执行'), ('reviewer', '验收')):
         ui.press('bot-add')
@@ -174,7 +172,7 @@ def m2_staff(ui):
 
     old_binding()
     ui.press('bot-edit')
-    ui.wait_text('修改 bot', label='修改 bot 表单')
+    ui.wait_text('修改' + original['name'], label='修改表单')
     ui.set('bot-name', 'UI改名执行')
     choose_effort(ui, 0, 'medium')
     ui.press('bot-save')

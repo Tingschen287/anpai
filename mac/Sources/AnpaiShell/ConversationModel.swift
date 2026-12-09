@@ -824,6 +824,16 @@ final class ConversationModel {
         history[index].text = text
         history[index].failedBody = nil
     }
+    /// Set after the first non-empty list. Kept on the model so a rebuilt
+    /// list, such as returning from 活与看板, does not restore the saved lead again.
+    private(set) var rememberedLeadApplied = false
+
+    func leadToRestore(routeLeadID: String, botIDs: [String]) -> String? {
+        guard !botIDs.isEmpty else { return nil }
+        defer { rememberedLeadApplied = true }
+        guard !rememberedLeadApplied else { return nil }
+        return ConversationList.rememberedLead(routeLeadID: routeLeadID, botIDs: botIDs, selectedBotID: selectedBotID)
+    }
     func savedBot(_ bot: AnpaiAPI.Bot) {
         botChanged(bot)
         selectBot(bot.id)

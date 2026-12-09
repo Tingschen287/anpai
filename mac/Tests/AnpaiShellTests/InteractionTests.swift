@@ -23,7 +23,7 @@ struct InteractionTests {
         let harness = try ShellHarness()
         defer { harness.close() }
         var frames: [String: NSRect] = [:]
-        for id in ["section-conversation", "section-staff", "ring-claude", "ring-opencode-go", "ring-company", "open-settings"] {
+        for id in ["section-conversation", "ring-claude", "ring-opencode-go", "ring-company", "open-settings"] {
             guard let frame = harness.host.axFrame(id) else {
                 Issue.record("no \(id) in \(harness.host.axIdentifiers())")
                 continue
@@ -55,8 +55,8 @@ struct InteractionTests {
         // The empty list header still reserves the same 48 points.
         let lead = try #require(harness.host.axFrame("lead-main"))
         #expect(abs(lead.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
-        #expect(!harness.host.axLabels().contains("搜索"))
-        #expect(!harness.host.axLabels().contains("添加 bot"))
+        #expect(harness.host.axFrame("bot-search") == nil)
+        #expect(!harness.host.axLabels().contains("招人"))
     }
 
     /// O3: the lead row and「要你定」start on one left edge with one height.
@@ -150,23 +150,6 @@ struct InteractionTests {
         #expect(store.selectedNode?.displayName == label)
     }
 
-    @Test(.windowTest) func clickingStaffClearsTheNodeAndRestartStaysThere() async throws {
-        let harness = try ShellHarness()
-        defer { harness.close() }
-        harness.host.click(identifier: "node-n079_gui_shell", fallback: harness.host.topNodeRow())
-        await harness.settle()
-        harness.host.click(identifier: "section-staff", fallback: NSPoint(x: Metrics.rail / 2, y: 900 - 104))
-        await harness.settle()
-        if harness.state.route.section != .staff { Issue.record("staff click hit \(harness.host.lastHit) ids \(harness.host.axIdentifiers())") }
-        #expect(harness.state.route.section == .staff)
-        #expect(harness.state.route.nodeID == nil)
-        #expect(harness.store.selectedNode == nil)
-
-        let restarted = ShellPreferences(defaults: harness.defaults)
-        #expect(restarted.route.section == .staff)
-        #expect(restarted.route.nodeID == nil)
-    }
-
     @Test(.windowTest) func clickingUploadImportsALogo() async throws {
         try WindowTestGate.require()
         let suite = "AnpaiTests.\(UUID().uuidString)"
@@ -212,6 +195,84 @@ struct InteractionTests {
         let restarted = ShellPreferences(defaults: harness.defaults)
         #expect(restarted.quotaNumbers)
     }
+}
+
+@Suite
+@MainActor
+struct LeftColumnTests {
+    @Test func rememberedLeadWinsWhenItIsStillListed() {
+        #expect(ConversationList.rememberedLead(routeLeadID: "b", botIDs: ["a", "b"], selectedBotID: "a") == "b")
+        #expect(ConversationList.rememberedLead(routeLeadID: "b", botIDs: ["a", "b"], selectedBotID: "b") == nil)
+        #expect(ConversationList.rememberedLead(routeLeadID: "gone", botIDs: ["a"], selectedBotID: "a") == nil)
+        #expect(ConversationList.rememberedLead(routeLeadID: "gone", botIDs: [], selectedBotID: nil) == nil)
+    }
+
+    @Test func hiredPersonStaysWhenTheListIsRebuilt() throws {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:9")!, tokenFile: token)
+        let model = ConversationModel(client: client, proof: LeftColumnProof())
+        #expect(model.leadToRestore(routeLeadID: "b", botIDs: []) == nil)
+        #expect(!model.rememberedLeadApplied)
+        model.selectBot("a")
+        #expect(model.leadToRestore(routeLeadID: "b", botIDs: ["a", "b"]) == "b")
+        model.selectBot("b")
+        model.selectBot("c")
+        #expect(model.leadToRestore(routeLeadID: "b", botIDs: ["a", "b", "c"]) == nil)
+        #expect(model.selectedBotID == "c")
+        #expect(model.rememberedLeadApplied)
+    }
+
+    @Test func searchStaysHiddenBelowSevenLeads() {
+        #expect(!ConversationList.showsBotSearch(count: 0))
+        #expect(!ConversationList.showsBotSearch(count: 6))
+        #expect(ConversationList.showsBotSearch(count: 7))
+    }
+
+    @Test func nodeStatusUsesTheHumanWords() {
+        #expect(MainColumn.nodeStatusWord("planned") == "未开始")
+        #expect(MainColumn.nodeStatusWord("ready") == "可以开工")
+        #expect(MainColumn.nodeStatusWord("running") == "进行中")
+        #expect(MainColumn.nodeStatusWord("submitted") == "待验收")
+        #expect(MainColumn.nodeStatusWord("accepted") == "已通过")
+        #expect(MainColumn.nodeStatusWord("rework") == "要返工")
+        #expect(MainColumn.nodeStatusWord("blocked") == "卡住了")
+        #expect(MainColumn.nodeStatusWord("failed") == "失败")
+        #expect(MainColumn.nodeStatusWord("superseded") == "已被取代")
+        #expect(MainColumn.nodeStatusWord("other") == "状态不明")
+    }
+
+    @Test func projectErrorDetailIsCleanedAndClipped() {
+        #expect(MainColumn.projectErrorDetail("service_unavailable") == "service_unavailable")
+        #expect(MainColumn.projectErrorDetail(String(repeating: "a", count: 80)).count == 64)
+    }
+
+    @Test func staffSectionStillClearsTheSelectedNode() {
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ShellPreferences(defaults: defaults)
+        let store = ProjectStore(snapshot: .fixture)
+        let node = store.snapshot?.nodes.first
+        store.selectedNode = node
+        let state = ShellState(preferences: preferences) { store.selectedNode = nil }
+        state.select(nodeID: node?.id)
+        #expect(state.route.nodeID == node?.id)
+        state.select(section: .staff)
+        #expect(state.route.section == .staff)
+        #expect(state.route.nodeID == nil)
+        #expect(store.selectedNode == nil)
+        let restarted = ShellPreferences(defaults: defaults)
+        #expect(restarted.route.section == .staff)
+        #expect(restarted.route.nodeID == nil)
+    }
+}
+
+private struct LeftColumnProof: HumanProofProviding {
+    func answer(decisionID: String, answer: String) async throws -> String { "" }
+    func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String { "" }
 }
 
 @MainActor
