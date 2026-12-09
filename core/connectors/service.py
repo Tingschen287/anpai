@@ -280,7 +280,12 @@ class ClaudeCode(Connector):
             finally:
                 if guard is not None:
                     del session._rerun_input_guard
-        record_process(turn.backend, turn.id, handle.process)
+        recorded = record_process(turn.backend, turn.id, handle.process)
+        if guard is not None and not recorded:
+            # The process may already exist; never mistake missing identity for
+            # proof of either delivery or a safe retry.
+            guard.identity_unverified = True
+            turn.finish('unknown', {'code': 'PROCESS_IDENTITY_UNAVAILABLE'})
         start_pump(turn, handle, self._pump)
 
     def interrupt(self, turn):

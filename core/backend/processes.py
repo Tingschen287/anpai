@@ -9,7 +9,7 @@ def observe(pid):
         raise ValueError('invalid pid')
     result = subprocess.run(
         ['ps', '-p', str(pid), '-o', 'pgid=', '-o', 'lstart=', '-o', 'stat='],
-        capture_output=True, text=True, check=False, env={**os.environ, 'LC_ALL': 'C'},
+        capture_output=True, text=True, check=False, timeout=2, env={**os.environ, 'LC_ALL': 'C'},
     )
     if result.returncode:
         return None
@@ -28,7 +28,7 @@ def running(identity):
         return None
     try:
         current = observe(identity['pid'])
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return None
     if current is None:
         return False

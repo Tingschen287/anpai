@@ -147,6 +147,189 @@ class GraphRerunActionTests(unittest.TestCase):
             {'id': case['body']['target']['plugin_id'], 'action': case['body']['action']}, {},
             case['body'], {'Idempotency-Key': key})
 
+    def test_process_observation_does_not_block_other_service_send(self):
+        from core.backend import sessions
+
+        root = self.fixture.root
+        other_store = ledger(root / 'data')
+        self.addCleanup(other_store.close)
+        mode = TestMode(load(root / 'test.json'))
+        other = Backend(other_store, root / 'data', mode.connectors(other_store, root / 'workspace', root / 'data'))
+        self.addCleanup(other.close)
+        mode.attach(other)
+        bots = self.backend.handle('get_bots', {}, {}, None, {})[1]['items']
+        worker = next(bot for bot in bots if bot['studio'] == 'rerun-worker')
+
+        def call(operation, body, key, headers=None, **params):
+            return other.handle(operation, params, {}, body, {'Idempotency-Key': key, **(headers or {})})[1]
+
+        session = call('post_sessions', {'bot_id': worker['id'], 'workdir': 'rerun-worker'}, 'ps-other-session')
+        lease = call('post_session_lease_acquire', {'holder': 'window'}, 'ps-other-lease', id=session['id'])
+        ref = call('post_v1_content', {'text': 'Synthetic question', 'media_type': 'text/plain'}, 'ps-other-body')
+        message = {'mid': 'ps-other-message', 'thread': session['id'], 'to': worker['id'],
+                   'kind': 'question', 'body_ref': ref}
+        fence = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        entered, release, handed_off = (threading.Event() for _ in range(3))
+        observed_transaction = []
+        original_observe = sessions.observe_process
+        original_send = other.connectors['fake'].send
+        local = threading.local()
+
+        def observe(pid):
+            if getattr(local, 'rerun', False):
+                observed_transaction.append(self.store.in_transaction())
+                entered.set()
+                if not release.wait(15):
+                    raise RuntimeError('synthetic observation barrier timed out')
+            return original_observe(pid)
+
+        def rerun():
+            local.rerun = True
+            try:
+                return self.action('legal', 'ps-unblocked-rerun')
+            finally:
+                local.rerun = False
+
+        def send(turn, text):
+            handed_off.set()
+            return original_send(turn, text)
+
+        def ordinary():
+            return call('post_sessions_id_messages', message, 'ps-other-send', fence, id=session['id'])
+
+        with patch.object(sessions, 'observe_process', side_effect=observe), \
+                patch.object(other.connectors['fake'], 'send', side_effect=send), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(rerun)
+            try:
+                self.assertTrue(entered.wait(20), 'process observation was not reached')
+                waiting = pool.submit(ordinary)
+                self.assertTrue(handed_off.wait(3), 'other service was blocked by process observation')
+            finally:
+                release.set()
+            status, action = running.result(timeout=30)
+            self.assertEqual(status, 201)
+            self.assertIn(action['status'], ('succeeded', 'unknown'))
+            self.assertTrue(waiting.result(timeout=20)['turn'])
+        self.assertEqual(observed_transaction, [False])
+
+    def test_process_spawn_does_not_block_other_service_send(self):
+        import subprocess
+
+        root = self.fixture.root
+        other_store = ledger(root / 'data')
+        self.addCleanup(other_store.close)
+        mode = TestMode(load(root / 'test.json'))
+        other = Backend(other_store, root / 'data', mode.connectors(other_store, root / 'workspace', root / 'data'))
+        self.addCleanup(other.close)
+        mode.attach(other)
+        bots = self.backend.handle('get_bots', {}, {}, None, {})[1]['items']
+        worker = next(bot for bot in bots if bot['studio'] == 'rerun-worker')
+
+        def call(operation, body, key, headers=None, **params):
+            return other.handle(operation, params, {}, body, {'Idempotency-Key': key, **(headers or {})})[1]
+
+        session = call('post_sessions', {'bot_id': worker['id'], 'workdir': 'rerun-worker'}, 'ps-other-session')
+        lease = call('post_session_lease_acquire', {'holder': 'window'}, 'ps-other-lease', id=session['id'])
+        ref = call('post_v1_content', {'text': 'Synthetic question', 'media_type': 'text/plain'}, 'ps-other-body')
+        message = {'mid': 'ps-other-message', 'thread': session['id'], 'to': worker['id'],
+                   'kind': 'question', 'body_ref': ref}
+        fence = {'X-Anpai-Lease': lease['lease_id'], 'X-Anpai-Fence': str(lease['generation'])}
+        entered, release, handed_off = (threading.Event() for _ in range(3))
+        observed_transaction = []
+        original_spawn = subprocess.Popen
+        original_send = other.connectors['fake'].send
+        local = threading.local()
+
+        def spawn(argv, *args, **kwargs):
+            if (getattr(local, 'rerun', False) and isinstance(argv, (tuple, list))
+                    and '--anpai-test-turn-id' in argv):
+                observed_transaction.append(self.store.in_transaction())
+                entered.set()
+                if not release.wait(15):
+                    raise RuntimeError('synthetic spawn barrier timed out')
+            return original_spawn(argv, *args, **kwargs)
+
+        def rerun():
+            local.rerun = True
+            try:
+                return self.action('legal', 'spawn-unblocked-rerun')
+            finally:
+                local.rerun = False
+
+        def send(turn, text):
+            handed_off.set()
+            return original_send(turn, text)
+
+        def ordinary():
+            return call('post_sessions_id_messages', message, 'ps-other-send', fence, id=session['id'])
+
+        with patch.object(subprocess, 'Popen', side_effect=spawn), \
+                patch.object(other.connectors['fake'], 'send', side_effect=send), \
+                ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(rerun)
+            try:
+                self.assertTrue(entered.wait(20), 'process spawn was not reached')
+                waiting = pool.submit(ordinary)
+                self.assertTrue(handed_off.wait(3), 'other service was blocked by process spawn')
+            finally:
+                release.set()
+            status, action = running.result(timeout=30)
+            self.assertEqual(status, 201)
+            self.assertIn(action['status'], ('succeeded', 'unknown'))
+            self.assertTrue(waiting.result(timeout=20)['turn'])
+        self.assertEqual(observed_transaction, [False])
+
+    def test_identity_timeout_keeps_receipt_unknown_and_never_writes_or_replays(self):
+        import subprocess
+        from core.api import APIError
+        from core.backend import m3_routes, sessions
+        from core.connectors import LeaseGate
+
+        original_write = LeaseGate.write
+        prompt_writes = []
+
+        def write(gate, turn, fd, data, **kwargs):
+            count = original_write(gate, turn, fd, data, **kwargs)
+            if kwargs.get('check_running'):
+                prompt_writes.append(count)
+            return count
+
+        with patch.object(sessions, 'observe_process', side_effect=subprocess.TimeoutExpired('ps', 2)), \
+                patch.object(LeaseGate, 'write', write):
+            with self.assertRaises(APIError) as error:
+                self.action('legal', 'identity-timeout-no-replay')
+        self.assertEqual(error.exception.code, 'GRAPH_RERUN_UNCONFIRMED')
+        action = self.store.list_action_invocations()['items'][0]
+        run = self.fixture._runs()[0]
+        self.assertEqual(self.store.get_turn(run['id'])['state'], 'unknown')
+        self.assertEqual(prompt_writes, [])
+        self.assertIsNone(m3_routes._rerun_receipt(self.backend, action['id'], 'confirmed'))
+        self.assertEqual(m3_routes._rerun_receipt(self.backend, action['id'], 'sending'),
+                         {'action_id': action['id'], 'run_id': run['id'], 'attempt': run['graph']['attempt']})
+        status, retry = self.action('legal', 'identity-timeout-no-replay')
+        self.assertEqual((status, retry['id'], retry['status']), (201, action['id'], 'unknown'))
+        self.assertEqual(len(self.fixture._runs()), 1)
+        self.assertLessEqual(len(self.fixture._launches()), 1)
+
+    def test_timed_out_process_identity_never_confirms_rerun(self):
+        import subprocess
+        from core.api import APIError
+        from core.backend import sessions
+
+        with patch.object(sessions, 'observe_process', side_effect=subprocess.TimeoutExpired('ps', 2)):
+            try:
+                _status, action = self.action('legal', 'ps-identity-timeout')
+            except APIError as error:
+                self.assertEqual(error.code, 'GRAPH_RERUN_UNCONFIRMED')
+                action = self.store.list_action_invocations()['items'][0]
+        self.assertNotEqual(action['status'], 'succeeded')
+        original = self.store.list_action_invocations()['items'][0]
+        self.assertNotEqual(original['status'], 'succeeded')
+        runs = self.fixture._runs()
+        self.assertEqual(len(runs), 1)
+        self.assertLessEqual(len(self.fixture._launches()), 1)
+
     def test_third_attempt_with_unchanged_loop_reports_the_controller_rejection(self):
         case = self.cases['legal']
         root = self.fixture.project(case)

@@ -94,6 +94,53 @@ class RerunRevocationTests(unittest.TestCase):
         self.fixture.wait(lambda: len(self.fixture._launches()) == 1)
         self.assertNotIn('actions.invoke', other.get_plugin_access('graph')['grants'])
 
+    def test_sync_handoff_allows_revocation_after_final_check(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from core.backend import ledger
+
+        self._timeout_after_start('revocation-after-final-check')
+        other = ledger(self.fixture.root / 'data')
+        self.addCleanup(other.close)
+        revision = other.get_plugin_access('graph')['revision']
+        entered, release, revoked = (threading.Event() for _ in range(3))
+        delivered = []
+
+        def send(turn, text):
+            entered.set()
+            if not release.wait(15):
+                raise RuntimeError('synthetic send barrier timed out')
+            delivered.append(turn.id)
+
+        def revoke():
+            other.update_plugin_access('graph', expected_revision=revision,
+                                       enabled=True, grants=['events.emit'])
+            revoked.set()
+
+        driver = self.backend.connectors['fake']
+        with patch.object(driver, 'send', side_effect=send), ThreadPoolExecutor(max_workers=2) as pool:
+            running = pool.submit(self.action, 'legal', 'revocation-after-final-check')
+            try:
+                self.assertTrue(entered.wait(20), 'final authorization check was not reached')
+                updating = pool.submit(revoke)
+                completed_before_send = revoked.wait(3)
+            finally:
+                release.set()
+            status, action = running.result(timeout=20)
+            updating.result(timeout=20)
+            self.assertTrue(completed_before_send, 'synchronous send held the ledger writer')
+            self.assertEqual((status, action['status']), (201, 'succeeded'))
+            self.assertEqual(len(delivered), 1)
+            self.assertEqual(len(self.fixture._runs()), 1)
+            from core.backend import m3_routes
+            run = self.fixture._runs()[0]
+            self.assertEqual(m3_routes._rerun_receipt(self.backend, action['id'], 'sending'),
+                             {'action_id': action['id'], 'run_id': run['id'], 'attempt': run['graph']['attempt']})
+            with self.assertRaises(APIError) as error:
+                self.action('legal', 'another-rerun-after-revocation')
+            self.assertEqual(error.exception.status, 403)
+            self.assertEqual(len(delivered), 1)
+
     def test_deferred_input_rechecks_revocation_when_it_actually_sends(self):
         self._timeout_after_start('deferred-revocation')
         captured = []
@@ -193,6 +240,22 @@ class RerunRevocationTests(unittest.TestCase):
         self.addCleanup(os.close, write_fd)
         os.set_blocking(read_fd, False)
         return action, outer, LeaseGate(self.store.lease_status), native, read_fd, write_fd
+
+    def test_unverified_process_identity_denies_input_without_claiming_unsent(self):
+        import os
+        from core.backend import m3_routes
+        from core.connectors import ConnectorError
+
+        action, outer, gate, native, read_fd, write_fd = self._guarded_pipe('identity-unverified')
+        native._rerun_input_guard.identity_unverified = True
+        with self.assertRaises(ConnectorError) as error:
+            gate.write(native, write_fd, b'synthetic prompt', check_running=True)
+        self.assertEqual(error.exception.code, 'GRAPH_RERUN_UNCONFIRMED')
+        with self.assertRaises(BlockingIOError):
+            os.read(read_fd, 100)
+        self.assertIsNone(m3_routes._rerun_receipt(self.backend, action['id'], 'not-sent'))
+        self.assertIsNone(m3_routes._rerun_receipt(self.backend, action['id'], 'confirmed'))
+        self.assertEqual(self.store.get_turn(outer.id)['state'], 'running')
 
     def test_actual_write_refusal_commits_not_sent_receipt(self):
         import os

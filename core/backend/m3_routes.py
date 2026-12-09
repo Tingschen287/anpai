@@ -612,6 +612,15 @@ def graph_rerun(backend, body, headers, gate):
                     store.renew_lease(resource, *pending['lease'],
                                       now(LEASE_SECONDS + graph_dispatch.CONTROLLER_TOTAL_BUDGET_SECONDS))
                     receipt = backend.dispatch_ledger.graph_run(run['id'])
+
+                    def record_handoff():
+                        if (backend.dispatch_ledger.graph_run(run['id']) != receipt
+                                or _rerun_receipt(backend, action_id, 'run') != evidence):
+                            raise ValueError('rerun handoff binding changed')
+                        _record_rerun_receipt(backend, action_id, 'sending',
+                                              {**evidence, 'attempt': receipt['attempt']})
+
+                    pending['turn']._rerun_handoff = record_handoff
                     node = graph_dispatch._controller(root, 'read-node', ref['node'])['node']
                     next_nodes = graph_dispatch._controller(root, 'next')
                     events = graph_dispatch._controller(root, 'read-events', '--limit', '500')['events']

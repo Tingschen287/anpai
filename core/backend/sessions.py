@@ -3,10 +3,11 @@ import hashlib
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import uuid
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 from core.api.events import APIError
@@ -484,6 +485,7 @@ class _RerunInputGuard:
         self.turn = turn
         self.written = 0
         self.expected = None
+        self.identity_unverified = False
         self.done = threading.Event()
 
     def expect(self, count):
@@ -494,13 +496,17 @@ class _RerunInputGuard:
         # This is the same lock order as dispatch and Turn.finish.
         turn, store = self.turn, self.turn.backend.store
         denied = False
+        uncertain = False
         with turn.lock, store._lock:
             with atomic(store):
                 try:
+                    if self.identity_unverified or store.get_turn(turn.id)['state'] != 'running':
+                        uncertain = True
+                        raise ValueError('process identity unavailable')
                     turn._rerun_authorize()
                 except Exception:
                     denied = True
-                    if not self.written:
+                    if not self.written and not uncertain:
                         # A native process already exists. Record the action
                         # evidence now, but let its pump finish the Turn only
                         # after the process has been drained and inspected.
@@ -521,7 +527,7 @@ class _RerunInputGuard:
         if denied:
             # Raise only after any not-sent receipt commits.
             from core.connectors.claude import ConnectorError as DriverError
-            raise DriverError('GRAPH_RERUN_UNCONFIRMED' if self.written else 'GRAPH_RERUN_NOT_SENT')
+            raise DriverError('GRAPH_RERUN_UNCONFIRMED' if self.written or uncertain else 'GRAPH_RERUN_NOT_SENT')
 
     def wrote(self, count):
         self.written += count
@@ -565,27 +571,16 @@ def dispatch(backend, turn, method, *args):
         return  # test mode: held until the pausing fault is cleared; the request still answers
     try:
         if method == 'send':
-            # Recheck after any delay, under the same lock as lease mutation and connector spawn.
-            # A Graph panel rerun also takes the SQLite writer lock, so a grant
-            # revocation from another service cannot commit between the recheck
-            # and the actual connector handoff.
+            # Preserve the process-local lease locks, but never hold a SQLite
+            # writer transaction across connector probing, spawn or send.
             rerun_authorize = getattr(turn, '_rerun_authorize', None)
-            transaction = atomic(backend.store) if rerun_authorize is not None else nullcontext()
-            with turn.lock, backend.store._lock, transaction:
+            with turn.lock, backend.store._lock:
                 # After close() began nothing would observe the CLI: the turn ends like one
                 # whose connector never started.
                 starting = not backend.closing.is_set() and (
                     turn.writable() or (getattr(turn, 'inbox_item_id', None)
                                         and backend.inbox.renew_released_window_lease(turn)))
                 if starting:
-                    if rerun_authorize is not None:
-                        try:
-                            rerun_authorize()
-                        except Exception:
-                            # No input reached the connector, even if the grant
-                            # lookup itself failed. Do not expose its diagnostics.
-                            _rerun_not_sent(turn, {'code': 'GRAPH_RERUN_NOT_SENT'})
-                            return
                     cli = turn.session['cli']
                     driver = connector(backend, cli)
                     if backend.supervisor_gate.applies(turn.session):
@@ -611,7 +606,23 @@ def dispatch(backend, turn, method, *args):
                             turn.finish('failed', payload)
                         return
                     if rerun_authorize is not None:
-                        turn._rerun_send_outcome = 'attempting'
+                        # The durable handoff and final grant check are atomic.
+                        # A subsequent revocation cannot recall a synchronous send.
+                        denied = False
+                        with atomic(backend.store):
+                            try:
+                                rerun_authorize()
+                            except Exception:
+                                turn._rerun_send_outcome = 'not_sent'
+                                if (record := getattr(turn, '_rerun_not_sent', None)) is not None:
+                                    record()
+                                denied = True
+                            if not denied:
+                                turn._rerun_handoff()
+                                turn._rerun_send_outcome = 'attempting'
+                        if denied:
+                            _rerun_not_sent(turn, {'code': 'GRAPH_RERUN_NOT_SENT'})
+                            return
                     driver.send(turn, *args)
                     if rerun_authorize is not None:
                         turn._rerun_send_outcome = (
@@ -1015,7 +1026,7 @@ def record_process(backend, turn_id, process):
     """Persist the child identity before its outcome can be lost with this service process."""
     try:
         identity = observe_process(getattr(process, 'pid', None))
-    except (OSError, ValueError):
+    except (OSError, ValueError, subprocess.TimeoutExpired):
         return False
     if identity is None:
         return False
