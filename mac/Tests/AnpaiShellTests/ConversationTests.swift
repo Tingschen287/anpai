@@ -134,6 +134,7 @@ private actor ConversationTransport: APITransport {
     var inboxDeliveries = 0
     var inboxKeys: Set<String> = []
     var dropInboxResponse = false
+    var dropUnconfirmedInboxResponse = false
     var rejectInboxResume = false
     var failInboxRead = false
     var omitInboxRecovery = false
@@ -360,6 +361,7 @@ private actor ConversationTransport: APITransport {
     func loseResume() { dropResume = true }
     func prepareInboxRecovery() { hasInboxRecovery = true; pendingInboxRecovery = true }
     func loseInboxResponse() { dropInboxResponse = true }
+    func loseUnconfirmedInboxResponse() { dropUnconfirmedInboxResponse = true }
     func denyInboxResume() { rejectInboxResume = true }
     func failInboxStatus(_ fail: Bool) { failInboxRead = fail }
     func omitInboxStatus(_ omit: Bool) { omitInboxRecovery = omit }
@@ -450,6 +452,9 @@ private actor ConversationTransport: APITransport {
             guard body["recovery_id"] as? String == "recovery-1", body["confirm"] as? Bool == true,
                   body["proof"] as? String == String(repeating: "i", count: 64),
                   let key = request.value(forHTTPHeaderField: "Idempotency-Key") else { throw APIClientError.invalidRequest }
+            if dropUnconfirmedInboxResponse {
+                dropUnconfirmedInboxResponse = false; throw URLError(.networkConnectionLost)
+            }
             if !inboxKeys.contains(key) {
                 guard pendingInboxRecovery else { throw APIClientError.remote(status: 409, code: "CONFLICT") }
                 inboxKeys.insert(key); pendingInboxRecovery = false; inboxDeliveries += 1
@@ -702,7 +707,7 @@ private enum BackoffIssueScope {
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareInboxRecovery()
         await model.resume()
-        await transport.loseInboxResponse()
+        await transport.loseUnconfirmedInboxResponse()
         await model.resumeInbox()
         #expect(model.retryInboxResumeAvailable && model.inboxFeedback == "没确认继续送")
         await model.resumeInbox()
@@ -740,8 +745,10 @@ private enum BackoffIssueScope {
         let (model, transport, _, token) = try setup("unknown")
         defer { try? FileManager.default.removeItem(at: token) }
         await transport.prepareInboxRecovery(); await model.resume()
-        await transport.loseInboxResponse(); await model.resumeInbox()
-        await transport.failInboxStatus(true); await model.refreshInboxRecovery()
+        await transport.loseInboxResponse()
+        await transport.failInboxStatus(true)
+        await model.resumeInbox()
+        await model.refreshInboxRecovery()
         #expect(model.inboxReadFailed && model.retryInboxResumeAvailable)
         await transport.failInboxStatus(false); await model.refreshInboxRecovery()
         #expect(!model.inboxReadFailed && !model.retryInboxResumeAvailable)
