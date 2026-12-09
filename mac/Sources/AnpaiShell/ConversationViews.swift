@@ -388,7 +388,13 @@ struct DecisionsView: View {
                             HStack {
                                 Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                                 if model.retryAnswerAvailable(for: decision.id) {
-                                    Button("再试一次") { Task { await model.retryAnswer(decision.id) } }
+                                    Button("再试一次") {
+                                        if model.answerRequiresConfirmation(for: decision.id) {
+                                            confirmation = decision
+                                        } else {
+                                            Task { await model.retryAnswer(decision.id) }
+                                        }
+                                    }
                                 }
                             }.font(.system(size: 12))
                         }

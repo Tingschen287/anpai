@@ -128,6 +128,7 @@ private actor ConversationTransport: APITransport {
     var holdAnswerResponse = false
     var answerResponse: CheckedContinuation<Void, Never>?
     var dropResume = false
+    var sessionItems: [[String: Any]] = []
     var hasInboxRecovery = false
     var pendingInboxRecovery = false
     var inboxDeliveries = 0
@@ -139,6 +140,7 @@ private actor ConversationTransport: APITransport {
     var inboxStateOverride: String?
     var holdInboxResponse = false
     var inboxResponse: CheckedContinuation<Void, Never>?
+    private let inboxParked = TestLatch()
     var rejectResume = false
     var dropStart = false
     var dropMessageResponse = false
@@ -364,7 +366,9 @@ private actor ConversationTransport: APITransport {
     func overrideInboxState(_ state: String?) { inboxStateOverride = state }
     func pauseInboxResponse() { holdInboxResponse = true }
     func finishInboxResponse() { inboxResponse?.resume(); inboxResponse = nil }
+    func waitForInboxHold() async throws { try await inboxParked.wait() }
     func denyResume() { rejectResume = true }
+    func includeSessionInList() { sessionItems = [session("s2", state: "starting")] }
     func loseStart() { dropStart = true }
     func loseMessageResponse() { dropMessageResponse = true }
     func pauseMessageResponse() { holdMessageResponse = true }
@@ -450,11 +454,12 @@ private actor ConversationTransport: APITransport {
                 guard pendingInboxRecovery else { throw APIClientError.remote(status: 409, code: "CONFLICT") }
                 inboxKeys.insert(key); pendingInboxRecovery = false; inboxDeliveries += 1
             }
-            if dropInboxResponse { dropInboxResponse = false; throw URLError(.networkConnectionLost) }
             if holdInboxResponse {
                 holdInboxResponse = false
+                inboxParked.open()
                 await withCheckedContinuation { inboxResponse = $0 }
             }
+            if dropInboxResponse { dropInboxResponse = false; throw URLError(.networkConnectionLost) }
             object = ["id": "recovery-1", "recipient_bot_id": "bot", "service_generation": "generation-1", "state": "confirmed"]
         case ("/v1/status", false):
             object = ["service": "anpai", "contract_version": "1", "connectors": [], "plugins": [], "tripped": false]
@@ -489,6 +494,8 @@ private actor ConversationTransport: APITransport {
             let event: [String: Any] = ["version": 1, "epoch": "e", "seq": seq, "type": "session.turn_event", "data": data]
             object = ["items": interruptFailurePublished && after < 2 ? [event] : [],
                       "next_after": interruptFailurePublished && first ? 1 as Any : NSNull()]
+        case ("/v1/sessions", false):
+            object = ["items": sessionItems, "next_after": NSNull()]
         case ("/v1/sessions", true):
             if dropStart { dropStart = false; throw URLError(.networkConnectionLost) }
             object = session("s2", state: "starting")
@@ -551,9 +558,8 @@ private actor ConversationTransport: APITransport {
             }
             if queueInterruptFailure && !interruptFailurePublished { interruptFailurePublished = true; snapshotWatermark = 2 }
             object = session(path.contains("/s2/") ? "s2" : "s1", state: "busy")
-        case ("/v1/decisions/d1", false):
-            guard answerPersisted else { throw URLError(.badServerResponse) }
-            object = decision(state: "answered")
+        case ("/v1/decisions", false):
+            object = ["items": answerPersisted ? [decision(state: "answered")] : [], "next_after": NSNull()]
         case ("/v1/decisions/d1/answer", true):
             if dropAnswer { dropAnswer = false; throw URLError(.networkConnectionLost) }
             if holdAnswerResponse {
@@ -930,7 +936,7 @@ private enum BackoffIssueScope {
         #expect(model.decisions[0].state == "answered")
         #expect(!model.retryAnswerAvailable(for: "d1") && model.answerMessage("d1") == nil)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1/answer" }.count == 1)
-        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1" && $0.httpMethod == "GET" }.count == 1)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions" && $0.httpMethod == "GET" }.count == 1)
     }
 
     @Test func anUnknownAnswerOnlyLocksItsOwnDecision() async throws {
@@ -943,6 +949,69 @@ private enum BackoffIssueScope {
         #expect(!model.retryAnswerAvailable(for: "d2") && model.answerMessage("d2") == nil)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1/answer" }.count == 1)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d2/answer" }.count == 1)
+    }
+
+    @Test func expiredAnswerRetryWaitsForConfirmationOfCurrentOption() async throws {
+        let (model, transport, proof, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.refuseAnswer(status: 403, code: "HUMAN_PROOF_REQUIRED", message: "HUMAN_PROOF_REQUIRED")
+        await model.answer(model.decisions[0], option: "是")
+        await model.retryAnswer("d1")
+        #expect(await proof.calls == ["answer:d1:是"])
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/decisions/d1/answer" }.count == 1)
+        await model.answer(model.decisions[0], option: "否")
+        #expect(await proof.calls == ["answer:d1:是", "answer:d1:否"])
+    }
+
+    @Test func unknownStartDoesNotAdoptAMatchingSessionFromTheList() async throws {
+        let (model, transport, _, token) = try setup("ended"); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.includeSessionInList()
+        await transport.loseStart()
+        await model.startSession()
+        #expect(model.selectedSessionID == "s1" && model.retryStartAvailable)
+        #expect(model.message == "还没确认对话已打开")
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions" && $0.httpMethod == "POST" }.count == 1)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions" && $0.httpMethod == "GET" }.count == 1)
+    }
+
+    @Test func unknownResumeReadsThePaginatedSessionList() async throws {
+        let (model, transport, _, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.includeSessionInList()
+        await transport.loseResume()
+        await model.resume()
+        #expect(model.selectedSessionID == "s2" && !model.retryResumeAvailable)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions" && $0.httpMethod == "GET" }.count == 1)
+        #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/resume" }.count == 1)
+    }
+
+    @Test func lostInboxResponseChecksTheOriginalRecoveryAfterSwitchingBots() async throws {
+        let (model, transport, _, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await model.resume()
+        var other = bot(); other["id"] = "other"
+        model.bots.append(try decoded(AnpaiAPI.Bot.self, other))
+        await transport.pauseInboxResponse()
+        await transport.loseInboxResponse()
+        let continuing = Task { await model.resumeInbox() }
+        try await transport.waitForInboxHold()
+        model.selectBot("other")
+        await transport.finishInboxResponse()
+        try await BoundedWait.until("inbox recovery to finish") { await continuing.value }
+        #expect(await transport.requests.contains { $0.url?.path == "/v1/inbox/other/items" } == false)
+        #expect(await transport.inboxDeliveries == 1)
+        model.selectBot("bot")
+        #expect(!model.retryInboxResumeAvailable && !model.canResumeInbox)
+    }
+
+    @Test func unknownStartRetryStaysWithItsOriginalSession() async throws {
+        let (model, transport, _, token) = try setup("ended"); defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2", state: "ended")))
+        await transport.loseStart()
+        await model.startSession()
+        #expect(model.selectedSessionID == "s1" && model.retryStartAvailable)
+        model.selectSession("s2", load: false)
+        #expect(model.canStartNewSession && !model.retryStartAvailable && model.conversationMessage == nil)
+        model.selectSession("s1", load: false)
+        #expect(model.retryStartAvailable && model.conversationMessage == "还没确认对话已打开")
     }
 
     @Test func unreadableBodyKeepsHistoryOrder() async throws {
