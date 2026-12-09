@@ -1159,32 +1159,43 @@ class M2StaffTests(unittest.TestCase):
         self.assertIsNone(milestones.created_bot(self._form('起个名字', 'bot-brief'), '名字'))
         self.assertIsNone(milestones.created_bot(self._form('写几句这位员工负责什么', 'bot-name'), '名字'))
 
-    def test_effort_is_read_from_the_rows_read_only_group(self):
-        labels = tuple(milestones.EFFORT_LABELS.values())
-        def ui(rows):
-            ax = Mock()
-            ax.call.side_effect = lambda command, **kw: {'ok': True, 'nodes': [
-                {**row, 'matches': [label == row.get('shown') for label in kw['labels']]} for row in rows]}
-            return runtime.UI(ax, Mock(), Mock())
-        rows = [{'id': 'bot-executor-0-effort', 'shown': '更高'}, {'id': 'bot-executor-1-effort', 'shown': '低'}]
-        self.assertTrue(ui(rows).shows_only('bot-executor-0-effort', '更高', labels))
-        self.assertTrue(ui(rows).shows_only('bot-executor-1-effort', '低', labels))
-        self.assertFalse(ui(rows).shows_only('bot-executor-1-effort', '更高', labels))
-        self.assertFalse(ui(rows).shows_only('bot-executor-2-effort', '低', labels))
-        self.assertFalse(ui([{'id': 'bot-executor-0-effort', 'shown': 'low'}]).shows_only('bot-executor-0-effort', '低', labels))
+    @staticmethod
+    def _effort_ui(shown_by_row):
+        """Snapshot with one read-only step group per row; only the shown name matches (exact)."""
+        ui = Mock(notes=[])
+        ui.nodes.side_effect = lambda labels: [
+            {'id': f'bot-executor-{i}-effort', 'role': 'AXGroup', 'matches': [label == shown for label in labels]}
+            for i, shown in enumerate(shown_by_row)]
+        return ui
 
-    def test_row_hint_must_sit_under_a_row_that_has_that_box(self):
-        def form(boxes, hint):
-            rows = [{'role': 'AXApplication', 'parent': None}, {'role': 'AXWindow', 'parent': 0}, {'role': 'AXSheet', 'parent': 1},
-                    *({'id': box, 'role': 'AXTextField', 'parent': 2} for box in boxes),
-                    {'role': 'AXStaticText', 'parent': 2}, {'id': 'bot-save', 'role': 'AXButton', 'parent': 2}]
-            return self._created_bot_with_rows(rows, hint)
-        own = ['bot-name', 'bot-executor-0-cli', 'bot-executor-0-model']
+    def test_effort_steps_are_read_from_the_rows_group_and_a_wrong_name_fails(self):
+        executors = [{'effort': 'xhigh'}, {'effort': 'low'}]
+        milestones.check_effort_steps(self._effort_ui(['更高', '低']), executors)
+        for wrong in (['更高', '中'], ['高', '低'], ['xhigh', 'low'], ['更高']):
+            with self.subTest(shown=wrong):
+                with self.assertRaisesRegex(runtime.CheckFailed, '档位一致'):
+                    milestones.check_effort_steps(self._effort_ui(wrong), executors)
+
+    def test_row_hint_is_accepted_only_inside_its_own_row_group(self):
+        def form(rows, hint):
+            head = [{'role': 'AXApplication', 'parent': None}, {'role': 'AXWindow', 'parent': 0}, {'role': 'AXSheet', 'parent': 1}]
+            return self._created_bot_with_rows(head + rows + [{'id': 'bot-save', 'role': 'AXButton', 'parent': 2}], hint)
+        group = lambda parent: {'role': 'AXGroup', 'parent': parent}
+        text = lambda parent: {'role': 'AXStaticText', 'parent': parent}
+        box = lambda kind, n, parent: {'id': f'bot-executor-{n}-{kind}', 'role': 'AXTextField', 'parent': parent}
+        # Row 0 is group 3 and holds its model box and the hint.
+        inside = [group(2), box('cli', 0, 3), box('model', 0, 3), text(3)]
         with self.assertRaisesRegex(runtime.CheckFailed, '表单校验拒绝保存'):
-            milestones.created_bot(form(own, '填一个模型'), '名字')
-        # Row 1 has no model box; row 0's box must not vouch for it.
-        self.assertIsNone(milestones.created_bot(form(own + ['bot-executor-1-cli'], '填一个模型'), '名字'))
-        self.assertIsNone(milestones.created_bot(form(['bot-name', 'bot-brief'], '填一个模型'), '名字'))
+            milestones.created_bot(form(inside, '填一个模型'), '名字')
+        # Review scenario: row 0 has its model box; the hint is in another group that holds no box.
+        elsewhere = [group(2), box('cli', 0, 3), box('model', 0, 3), group(2), text(6)]
+        self.assertIsNone(milestones.created_bot(form(elsewhere, '填一个模型'), '名字'))
+        # The hint is in row 1's group, which has no model box; row 0's box must not vouch for it.
+        other_row = [group(2), box('cli', 0, 3), box('model', 0, 3), group(2), box('cli', 1, 6), text(6)]
+        self.assertIsNone(milestones.created_bot(form(other_row, '填一个模型'), '名字'))
+        # Hint sitting straight in the sheet next to the boxes.
+        flat = [group(2), box('cli', 0, 3), box('model', 0, 3), text(2)]
+        self.assertIsNone(milestones.created_bot(form(flat, '填一个模型'), '名字'))
 
     def test_m2_staff_reads_back_supervisor_type_before_and_after_restart(self):
         executor = {'cli': 'fake', 'model': 'fixture', 'effort': 'low'}
@@ -1207,6 +1218,10 @@ class M2StaffTests(unittest.TestCase):
         responses = {'/v1/bots': {'items': [supervisor, worker, reviewer, edited]},
                      '/v1/bots/supervisor': supervisor, '/v1/bots/worker': edited, '/v1/bots/reviewer': reviewer}
         ui.service.get.side_effect = responses.__getitem__
+        # Each row's step group shows its real name (edited: 中, 低); a wrong name fails the check.
+        ui.nodes.side_effect = lambda labels: [
+            {'id': f'bot-executor-{i}-effort', 'role': 'AXGroup', 'matches': [label == shown for label in labels]}
+            for i, shown in enumerate(('中', '低'))]
 
         milestones.m2_staff(ui)
 

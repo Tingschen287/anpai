@@ -36,7 +36,8 @@ def created_bot(ui, name):
         return saved
 
     sheet_by_node, saves, validation_errors, fields = [], set(), set(), {}
-    for index, row in enumerate(ui.nodes(BOT_FORM_LABELS)):
+    nodes = ui.nodes(BOT_FORM_LABELS)
+    for index, row in enumerate(nodes):
         parent = row.get('parent')
         sheet = sheet_by_node[parent] if type(parent) is int and 0 <= parent < index else None
         if row.get('role') == 'AXSheet':
@@ -51,22 +52,62 @@ def created_bot(ui, name):
             fields.setdefault(sheet, []).append((identifier, parent))
         if row.get('role') == 'AXStaticText':
             for label, hit in zip(BOT_FORM_LABELS, row.get('matches') or ()):
-                if hit and hint_belongs(label, row, fields.get(sheet, [])):
+                if hit and hint_belongs(label, row, fields.get(sheet, []), nodes, index, sheet):
                     validation_errors.add(sheet)
     require(not saves & validation_errors, '新建员工表单校验拒绝保存：框下出现了提示')
     return None
 
 
-def hint_belongs(label, row, fields):
+def ancestors(nodes, index):
+    """Indexes from the node itself up to the root."""
+    chain = []
+    while type(index) is int and 0 <= index < len(nodes) and index not in chain:
+        chain.append(index)
+        index = nodes[index].get('parent')
+    return chain
+
+
+def row_hint_belongs(nodes, hint, kind, sheet):
+    """True when the hint sits in the same row group as that row's own `kind` box, and nowhere wider.
+
+    The smallest group holding both must be inside the sheet and hold boxes of one executor row only."""
+    hint_chain = ancestors(nodes, hint)
+    for field, node in enumerate(nodes):
+        found = re.fullmatch(rf'bot-executor-(\d+)-{kind}', node.get('id') or '')
+        if not found:
+            continue
+        common = [i for i in ancestors(nodes, field)[1:] if i in hint_chain]
+        if not common or common[0] == sheet or nodes[common[0]].get('role') == 'AXSheet':
+            continue
+        rows = {re.fullmatch(r'bot-executor-(\d+)-.*', other.get('id') or '')
+                for j, other in enumerate(nodes) if common[0] in ancestors(nodes, j)[1:]}
+        if {m.group(1) for m in rows if m} == {found.group(1)}:
+            return True
+    return False
+
+
+def hint_belongs(label, row, fields, nodes, index, sheet):
     """A hint counts only under its own box: the nearest earlier box is the one it is written for."""
     if label == BOT_FORM_VALIDATION:
         return True
     if label in FIELD_HINTS:
         return bool(fields) and fields[-1] == (FIELD_HINTS[label], row.get('parent'))
-    # A row hint is written after its row's boxes: the last box before it names the row, and that
-    # same row must have the box the hint is about.
-    last = re.fullmatch(r'bot-executor-(\d+)-(?:cli|model|effort)', fields[-1][0]) if fields else None
-    return bool(last) and any(identifier == f'bot-executor-{last.group(1)}-{ROW_HINTS[label]}' for identifier, _ in fields)
+    return row_hint_belongs(nodes, index, ROW_HINTS[label], sheet)
+
+
+def chosen_effort(ui, index):
+    """Chinese name shown for the row's step group; read with the existing snapshot, exact match."""
+    labels = tuple(EFFORT_LABELS.values())
+    for row in ui.nodes(labels):
+        if row.get('id') == f'bot-executor-{index}-effort':
+            shown = [label for label, hit in zip(labels, row.get('matches') or ()) if hit]
+            return shown[0] if len(shown) == 1 else None
+    return None
+
+
+def check_effort_steps(ui, executors):
+    for index, executor in enumerate(executors):
+        require(chosen_effort(ui, index) == EFFORT_LABELS.get(executor['effort']), '重启后执行者思考程度档位一致')
 
 
 def m2_staff(ui):
@@ -160,11 +201,9 @@ def m2_staff(ui):
         require(ui.value_is(field, *values), '重启后字段读回一致：' + field)
     for index, executor in enumerate(edited['executors']):
         for field in EDITABLE_EXECUTOR_FIELDS:
-            if field == 'effort':
-                require(ui.shows_only(f'bot-executor-{index}-effort', EFFORT_LABELS.get(executor[field]), tuple(EFFORT_LABELS.values())),
-                        '重启后执行者思考程度档位一致')
-            else:
+            if field != 'effort':
                 require(ui.value_is(f'bot-executor-{index}-{field}', executor[field]), '重启后执行者各字段及顺序一致')
+    check_effort_steps(ui, edited['executors'])
 
     # Syntactically valid CLI name with no configured connector. Never launch it.
     invalid = 'anpai-ui-unavailable'

@@ -78,14 +78,6 @@ class UI:
     def value_is(self, identifier, *values):
         return any(self.matches(*values, identifier=identifier))
 
-    def shows_only(self, identifier, expected, labels):
-        """True when the read-only element `identifier` shows exactly `expected` among `labels`."""
-        for row in self.nodes(labels):
-            if row.get('id') == identifier:
-                shown = [label for label, hit in zip(labels, row.get('matches') or ()) if hit]
-                return shown == [expected]
-        return False
-
     def wait_text(self, text, timeout=30, label='界面文本出现'):
         return wait_for(lambda: self.contains(text), label, timeout)
 
