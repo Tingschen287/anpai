@@ -101,24 +101,56 @@ struct ConversationList: View {
     @State private var adding = false
     @State private var search = ""
     @Environment(\.colorScheme) private var scheme
+
+    static func showsBotSearch(count: Int) -> Bool { count >= 7 }
+
+    /// The saved lead, when that person is still listed and not already selected.
+    static func rememberedLead(routeLeadID: String, botIDs: [String], selectedBotID: String?) -> String? {
+        guard botIDs.contains(routeLeadID), selectedBotID != routeLeadID else { return nil }
+        return routeLeadID
+    }
+
+    private var listedBots: [AnpaiAPI.Bot] {
+        let bots = model.bots
+        guard Self.showsBotSearch(count: bots.count), !search.isEmpty else { return bots }
+        return bots.filter { $0.name.localizedCaseInsensitiveContains(search) }
+    }
+
     var body: some View {
         let dark = scheme == .dark
         let colors = preferences.accent.colors(dark: dark)
         VStack(alignment: .leading, spacing: 0) {
             HStack {
-                TextField("搜索 bot", text: $search).textFieldStyle(.plain).accessibilityIdentifier("bot-search")
-                SmallIconButton("plus", help: "添加 bot") { adding = true }
+                if Self.showsBotSearch(count: model.bots.count) {
+                    TextField("搜索", text: $search).textFieldStyle(.plain).accessibilityIdentifier("bot-search")
+                }
+                SmallIconButton("plus", help: "招人") { adding = true }
                     .accessibilityIdentifier("bot-add")
             }.frame(height: Metrics.header).padding(.horizontal, Space.xs)
+            Button { decisionsShown = true; eventsShown = false; model.focusedDecisionID = nil } label: {
+                ListRow(title: "要你定", selected: decisionsShown) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
+                        Image(systemName: "tray").font(.system(size: Metrics.headerSymbol, weight: .medium)).foregroundStyle(colors.ink)
+                    }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                }
+            }.buttonStyle(.plain).accessibilityIdentifier("decisions")
             ScrollView { VStack(spacing: Space.xxs) {
-                if model.bots.isEmpty {
+                if model.connection == .unavailable && model.bots.isEmpty {
+                    Text("连不上本机服务")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(ShellPalette.soft(dark))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, Space.xs)
+                        .frame(height: Metrics.row)
+                } else if model.bots.isEmpty {
                     Button { decisionsShown = false; eventsShown = false; state.select(leadID: "main") } label: {
                         ListRow(title: store.snapshot?.project.displayName ?? "安排", selected: !decisionsShown && !eventsShown) {
                             BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
                         }
                     }.buttonStyle(.plain).accessibilityIdentifier("lead-main")
                 } else {
-                    ForEach(model.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }, id: \.id) { bot in
+                    ForEach(listedBots, id: \.id) { bot in
                         Button {
                             decisionsShown = false; eventsShown = false; state.select(leadID: bot.id); model.selectBot(bot.id)
                         } label: {
@@ -128,22 +160,14 @@ struct ConversationList: View {
                         }.buttonStyle(.plain).accessibilityIdentifier("lead-\(bot.id)")
                     }
                 }
-                Button { decisionsShown = true; eventsShown = false; model.focusedDecisionID = nil } label: {
-                    ListRow(title: "要你定", selected: decisionsShown) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
-                            Image(systemName: "tray").font(.system(size: Metrics.headerSymbol, weight: .medium)).foregroundStyle(colors.ink)
-                        }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
-                    }
-                }.buttonStyle(.plain).accessibilityIdentifier("decisions")
                 Button {
                     state.select(section: .conversation); decisionsShown = false; eventsShown = true
                 } label: {
                     ListRow(title: "事件", selected: eventsShown) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
-                            Image(systemName: "tray.full").font(.system(size: Metrics.headerSymbol, weight: .medium)).foregroundStyle(colors.ink)
-                        }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                        Image(systemName: "tray.full")
+                            .font(.system(size: Metrics.headerSymbol, weight: .medium))
+                            .foregroundStyle(ShellPalette.muted(dark))
+                            .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                     }
                 }.buttonStyle(.plain).accessibilityIdentifier("event-section")
             }}
@@ -154,6 +178,12 @@ struct ConversationList: View {
         .background(ShellPalette.sidebar(dark))
         .overlay(alignment: .trailing) { Hairline(vertical: true) }
         .sheet(isPresented: $adding) { BotEditor(client: model.client, bot: nil) { model.savedBot($0); decisionsShown = false } }
+        .task(id: model.bots.map(\.id).joined(separator: "\n")) {
+            let ids = model.bots.map(\.id)
+            if let id = Self.rememberedLead(routeLeadID: state.route.leadID, botIDs: ids, selectedBotID: model.selectedBotID) {
+                model.selectBot(id)
+            }
+        }
     }
 }
 

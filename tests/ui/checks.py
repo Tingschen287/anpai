@@ -619,10 +619,10 @@ class RuntimeReadinessTests(unittest.TestCase):
         ax.stdout = io.StringIO('{"request":1,"matches":[true]}\n{"request":2,"matches":[true]}\n')
         ui = runtime.UI(ax, None, {})
         with patch.object(harness.select, 'select', return_value=([ax.stdout], [], [])):
-            self.assertTrue(ui.wait_text('员工'))
+            self.assertTrue(ui.wait_text('员工入口未显示'))
             self.assertTrue(ui.value_is('bot-name', '主管'))
         self.assertEqual([json.loads(line) for line in ax.stdin.getvalue().splitlines()], [
-            {'command': 'match', 'request': 1, 'texts': ['员工'], 'exact': False},
+            {'command': 'match', 'request': 1, 'texts': ['员工入口未显示'], 'exact': False},
             {'command': 'match', 'request': 2, 'texts': ['主管'], 'exact': False, 'id': 'bot-name'},
         ])
 
@@ -942,6 +942,7 @@ class ResultTests(unittest.TestCase):
                     selectors.add(selector + '*' if selector.endswith('-') else selector)
         selectors.remove('conversation-stop')  # AXDriver uses the literal as a prefix.
         selectors.add('conversation-stop-*-*')
+        selectors.discard('section-staff')
         for selector in sorted(selectors):
             actual = re.sub(r'(?<=-)\d+(?=-|$)', '*', selector)
             if actual == 'bot-executor-*-*':
@@ -949,6 +950,35 @@ class ResultTests(unittest.TestCase):
                     self.assertIn('bot-executor-*-' + field, product)
             else:
                 self.assertIn(actual, product, selector)
+
+    def test_left_column_hides_staff_and_uses_the_approved_words(self):
+        root = harness.ROOT
+        rail = (root / 'mac/Sources/AnpaiShell/RailView.swift').read_text()
+        self.assertNotIn('section-staff', rail)
+        self.assertNotIn('我的头像', rail)
+        views = (root / 'mac/Sources/AnpaiShell/ConversationViews.swift').read_text()
+        listing = views[views.index('struct ConversationList'):views.index('struct ConversationView')]
+        self.assertLess(listing.index('要你定'), listing.index('ForEach'))
+        self.assertIn('连不上本机服务', listing)
+        self.assertIn('help: "招人"', listing)
+        self.assertIn('TextField("搜索"', listing)
+        self.assertNotIn('搜索 bot', listing)
+        self.assertNotIn('添加 bot', listing)
+        event = listing[listing.index('title: "事件"'):]
+        self.assertNotIn('colors.accent', event)
+        self.assertIn('ShellPalette.muted', event)
+        main = (root / 'mac/Sources/AnpaiShell/MainColumn.swift').read_text()
+        self.assertIn('help: "项目"', main)
+        self.assertNotIn('项目与节点', main)
+        self.assertIn('连不上项目数据', main)
+        self.assertNotIn('读取服务不可用', main)
+        self.assertIn('state.route.section == .staff', main)
+        self.assertIn('state.route.section == .staff',
+                      (root / 'mac/Sources/AnpaiShell/ListColumn.swift').read_text())
+        miles = (harness.HERE / 'milestones.py').read_text()
+        self.assertIn('员工入口未显示', miles)
+        self.assertNotIn("press('section-staff')", miles)
+        self.assertIn("wait_text('修改' + original['name']", miles)
 
     def test_no_window_tree_stops_without_recovery_or_later_steps(self):
         replies = ({'ok': True, 'nodes': [{'role': 'AXApplication', 'parent': None}]},
@@ -1113,6 +1143,7 @@ class M2StaffTests(unittest.TestCase):
                 ui = Mock(notes=[])
                 ui.service.get.return_value = {'items': []}
                 ui.press_once.return_value = {'ok': True}
+                ui.element.return_value = None
                 rows[8]['parent'] = error_parent
                 ui.nodes.side_effect = lambda labels: [
                     {**row, 'matches': [label == validation and i == 8 for label in labels]}
@@ -1142,7 +1173,7 @@ class M2StaffTests(unittest.TestCase):
         ui.send.return_value.session_id = 'old'
         ui.bot_sessions.return_value = [{'id': 'old', 'bot_version': 1, 'cli': 'fake'}]
         ui.turn_state.return_value = 'succeeded'
-        ui.element.side_effect = [False, True] * 3 + [False, True, True]
+        ui.element.side_effect = [None] + [False, True] * 3 + [False, True, True]
         responses = {'/v1/bots': {'items': [supervisor, worker, reviewer, edited]},
                      '/v1/bots/supervisor': supervisor, '/v1/bots/worker': edited, '/v1/bots/reviewer': reviewer}
         ui.service.get.side_effect = responses.__getitem__

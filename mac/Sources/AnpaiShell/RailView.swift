@@ -1,8 +1,8 @@
 import LiangUI
 import SwiftUI
 
-/// The rail: the logo in the header row, the two sections, then at the foot
-/// the rings, the company ring, settings, appearance and the avatar — every
+/// The rail: the logo in the header row, the sections, then at the foot
+/// the rings, the company ring, settings and appearance — every
 /// control a 32-point square 4 points from the next, groups split by one rule.
 public struct RailView: View {
     let quota: any QuotaDataSource
@@ -37,12 +37,6 @@ public struct RailView: View {
                     state.showsWork = false
                 }
                 .accessibilityIdentifier("section-conversation")
-                RailIconButton("person.2", help: "员工", selected: state.route.section == .staff && !state.showsBoard && !state.showsWork) {
-                    state.select(section: .staff)
-                    state.showsBoard = false
-                    state.showsWork = false
-                }
-                .accessibilityIdentifier("section-staff")
                 RailIconButton("checklist", help: "活与看板", selected: state.showsWork && !state.showsBoard) {
                     state.showsWork = true
                     state.showsBoard = false
@@ -58,13 +52,6 @@ public struct RailView: View {
                 RailIconButton(dark ? "sun.max" : "moon", help: dark ? "浅色" : "深色") {
                     preferences.appearance = dark ? .light : .dark
                 }
-                Text("我")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(ShellPalette.soft(dark))
-                    .frame(width: Metrics.avatar, height: Metrics.avatar)
-                    .background(Circle().fill(ShellPalette.selected(dark)))
-                    .frame(width: Metrics.control, height: Metrics.control)
-                    .accessibilityLabel("我的头像")
             }
             .foregroundStyle(LiangUI.Theme.text)
         }
