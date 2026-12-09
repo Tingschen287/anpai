@@ -24,8 +24,10 @@ struct QuitWarning: Equatable {
 
 enum QuitChoice: Equatable { case cancel, quit, discard }
 
-enum QuitPrompt {
-    static func present(_ warning: QuitWarning) -> QuitChoice {
+@MainActor enum QuitPrompt {
+    /// The alert as shown, built apart from `runModal` so its buttons and keys can
+    /// be checked without opening a window.
+    static func alert(for warning: QuitWarning) -> NSAlert {
         let alert = NSAlert()
         alert.messageText = warning.title
         alert.informativeText = warning.body
@@ -36,26 +38,45 @@ enum QuitPrompt {
             alert.addButton(withTitle: "仍然退出")
             alert.buttons.first?.keyEquivalent = "\r"
         case .settings:
-            // §22.3: the reminder never saves, and the default never discards.
-            alert.addButton(withTitle: "不保存，关掉")
+            // §22.3: going back is first and takes Return; no key reaches「不保存，关掉」.
             alert.addButton(withTitle: "回到设置")
-            alert.buttons.first?.hasDestructiveAction = true
-            alert.buttons.last?.keyEquivalent = "\r"
+            alert.addButton(withTitle: "不保存，关掉")
+            alert.buttons.first?.keyEquivalent = "\r"
+            alert.buttons.last?.keyEquivalent = ""
+            alert.buttons.last?.hasDestructiveAction = true
         }
+        return alert
+    }
+
+    /// The button a key press must reach that AppKit would not route by itself.
+    /// AppKit gives Esc only to a button titled "Cancel", so in the settings
+    /// reminder Esc is caught and pressed on「回到设置」, like Return.
+    static func button(for event: NSEvent, in alert: NSAlert, kind: QuitWarning.Kind) -> NSButton? {
+        guard kind == .settings, event.type == .keyDown, event.keyCode == 53 else { return nil }
+        return alert.buttons.first
+    }
+
+    static func present(_ warning: QuitWarning) -> QuitChoice {
+        let alert = alert(for: warning)
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            guard event.window === alert.window,
+                  let button = button(for: event, in: alert, kind: warning.kind) else { return event }
+            button.performClick(nil)
+            return nil
+        }
+        defer { if let monitor { NSEvent.removeMonitor(monitor) } }
         return choice(for: warning.kind, response: alert.runModal().rawValue)
     }
 
     /// Esc and any unknown answer take the safe side; split out so the mapping is
     /// checked without opening a window.
     nonisolated static func choice(for kind: QuitWarning.Kind, response: Int) -> QuitChoice {
-        let first = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         let second = NSApplication.ModalResponse.alertSecondButtonReturn.rawValue
         switch kind {
         case .work:
             return response == second ? .quit : .cancel
         case .settings:
-            if response == first { return .discard }
-            return .cancel
+            return response == second ? .discard : .cancel
         }
     }
 }
@@ -106,24 +127,28 @@ enum QuitPrompt {
                                 body: "停下的那一轮不会自己接着做。"))
     }
 
+    /// Where the quit Apple event is read from; replaced in tests.
+    var currentQuitEvent: @MainActor () -> NSAppleEventDescriptor? = { NSAppleEventManager.shared().currentAppleEvent }
+
     /// Logout, shutdown and restart quit the App with a quit reason. Those must
     /// go through: cancelling them leaves the system waiting on this window.
-    nonisolated static func isSystemQuit(eventClass: AEEventClass?, eventID: AEEventID?, quitReason: OSType?) -> Bool {
-        guard eventClass == AEEventClass(kCoreEventClass), eventID == AEEventID(kAEQuitApplication) else { return false }
-        return quitReason != nil
+    nonisolated static func isSystemQuit(_ event: NSAppleEventDescriptor?) -> Bool {
+        guard let event, event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEQuitApplication) else { return false }
+        // The reason is an attribute of the event (`kAEQuitReason`); the parameter
+        // is read too in case a sender puts it there.
+        let why = AEKeyword(kAEQuitReason)
+        return (event.attributeDescriptor(forKeyword: why) ?? event.paramDescriptor(forKeyword: why)) != nil
     }
 
-    private var systemQuitRequested: Bool {
-        guard let event = NSAppleEventManager.shared().currentAppleEvent else { return false }
-        return Self.isSystemQuit(eventClass: event.eventClass, eventID: event.eventID,
-                                 quitReason: event.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))?.typeCodeValue)
-    }
+    private var systemQuitRequested: Bool { Self.isSystemQuit(currentQuitEvent()) }
 
-    /// The final words only had a named form and a counted form; when no name is
-    /// known the counted form is used with the number that is in flight.
+    /// The final words only had a named form and a counted form. The named form
+    /// fits one person only; otherwise the counted form carries the real number.
     nonisolated static func workTitle(_ names: [String], count: Int) -> String {
-        if names.count == 1 { return "\(names[0])还在干活，退出会把它停下" }
-        return "还有 \(max(names.count, count, 1)) 个员工在干活，退出会把它们停下"
+        let people = max(names.count, count, 1)
+        if names.count == 1 && people == 1 { return "\(names[0])还在干活，退出会把它停下" }
+        return "还有 \(people) 个员工在干活，退出会把它们停下"
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

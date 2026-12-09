@@ -241,8 +241,6 @@ final class ConversationModel {
     var leaseHolder: String?
     var isReadOnly = false
     var retrySendAvailable: Bool { selectedSessionID.flatMap { pendingSends[$0] } != nil }
-    /// A send anywhere in the window whose receipt never came back. Quitting drops it.
-    var hasUnconfirmedSends: Bool { !pendingSends.isEmpty }
     var retryAnswerAvailable: Bool { !pendingAnswers.isEmpty || !answerIntents.isEmpty }
     func retryAnswerAvailable(for decisionID: String) -> Bool {
         pendingAnswers[decisionID] != nil || answerIntents[decisionID] != nil

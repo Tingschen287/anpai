@@ -124,9 +124,8 @@ struct QuitGuardTests {
         #expect(QuitActivity.running(turns: [(sessionID: "s1", state: "unknown")]) { _ in "主管" } == .init())
     }
 
-    /// §22.3: the settings reminder says what is lost, never offers to save, and
-    /// both Return and Esc go back to the settings.
-    @Test @MainActor func settingsDraftReminderGoesBackByDefaultAndOnEscape() {
+    /// §22.3: the settings reminder says what is lost and never offers to save.
+    @Test @MainActor func settingsDraftReminderSaysWhatIsLost() {
         let lifecycle = AppLifecycle()
         lifecycle.activity = TerminationActivity()
         lifecycle.activity.unsavedSettingsTitle = "「日志」的改动还没保存"
@@ -137,32 +136,179 @@ struct QuitGuardTests {
         #expect(warning.kind == .settings)
         #expect(warning.title == "「日志」的改动还没保存")
         #expect(warning.body == "现在关掉，设置里没存上的都会丢掉。")
+    }
+
+    /// Item 1, probed on the real alert: Return and Esc both land on「回到设置」,
+    /// and no key reaches「不保存，关掉」.
+    @Test @MainActor func settingsReminderKeysGoBackToSettings() throws {
+        let alert = QuitPrompt.alert(for: QuitWarning(kind: .settings, title: "「日志」的改动还没保存",
+                                                      body: "现在关掉，设置里没存上的都会丢掉。"))
+        #expect(alert.buttons.map(\.title) == ["回到设置", "不保存，关掉"])
+        #expect(alert.buttons.filter { $0.keyEquivalent == "\r" }.map(\.title) == ["回到设置"])
+        #expect(alert.buttons.last?.keyEquivalent == "")
+        #expect(alert.buttons.last?.hasDestructiveAction == true)
+
+        let escape = try #require(Self.key("\u{1b}", code: 53))
+        #expect(QuitPrompt.button(for: escape, in: alert, kind: .settings)?.title == "回到设置")
+        // Return is left to AppKit, which only finds it on「回到设置」.
+        let enter = try #require(Self.key("\r", code: 36))
+        #expect(QuitPrompt.button(for: enter, in: alert, kind: .settings) == nil)
 
         let first = NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
         let second = NSApplication.ModalResponse.alertSecondButtonReturn.rawValue
-        let escape = NSApplication.ModalResponse.abort.rawValue
-        // Return lands on the default, which is「回到设置」; Esc is the safe side too.
-        #expect(QuitPrompt.choice(for: .settings, response: second) == .cancel)
-        #expect(QuitPrompt.choice(for: .settings, response: escape) == .cancel)
-        #expect(QuitPrompt.choice(for: .settings, response: first) == .discard)
-        // The work reminder is unchanged: only「仍然退出」quits.
-        #expect(QuitPrompt.choice(for: .work, response: second) == .quit)
-        #expect(QuitPrompt.choice(for: .work, response: escape) == .cancel)
-
-        lifecycle.askBeforeQuitting = { _ in QuitPrompt.choice(for: .settings, response: second) }
-        #expect(!lifecycle.shouldTerminate())
+        #expect(QuitPrompt.choice(for: .settings, response: first) == .cancel)
+        #expect(QuitPrompt.choice(for: .settings, response: second) == .discard)
+        #expect(QuitPrompt.choice(for: .settings, response: NSApplication.ModalResponse.abort.rawValue) == .cancel)
     }
 
-    /// Logout, shutdown and restart arrive as a quit Apple event carrying a reason.
-    @Test func logoutAndShutdownQuitWithoutAsking() {
-        let quit = AEEventID(kAEQuitApplication)
-        let core = AEEventClass(kCoreEventClass)
-        #expect(AppLifecycle.isSystemQuit(eventClass: core, eventID: quit, quitReason: OSType(kAELogOut)))
-        #expect(AppLifecycle.isSystemQuit(eventClass: core, eventID: quit, quitReason: OSType(kAEShutDown)))
-        // ⌘Q carries no reason, so it still asks.
-        #expect(!AppLifecycle.isSystemQuit(eventClass: core, eventID: quit, quitReason: nil))
-        // Anything that is not a quit event is not a system quit.
-        #expect(!AppLifecycle.isSystemQuit(eventClass: AEEventClass(kAECoreSuite), eventID: quit,
-                                           quitReason: OSType(kAELogOut)))
+    /// The work reminder keeps its buttons and keys.
+    @Test @MainActor func workReminderIsUnchanged() throws {
+        let alert = QuitPrompt.alert(for: QuitWarning(kind: .work, title: "主管还在干活，退出会把它停下",
+                                                      body: "停下的那一轮不会自己接着做。"))
+        #expect(alert.buttons.map(\.title) == ["取消", "仍然退出"])
+        #expect(alert.buttons.filter { $0.keyEquivalent == "\r" }.map(\.title) == ["取消"])
+        let escape = try #require(Self.key("\u{1b}", code: 53))
+        #expect(QuitPrompt.button(for: escape, in: alert, kind: .work) == nil)
+        #expect(QuitPrompt.choice(for: .work, response: NSApplication.ModalResponse.alertFirstButtonReturn.rawValue) == .cancel)
+        #expect(QuitPrompt.choice(for: .work, response: NSApplication.ModalResponse.alertSecondButtonReturn.rawValue) == .quit)
+    }
+
+    private static func key(_ characters: String, code: UInt16) -> NSEvent? {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                         context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                         isARepeat: false, keyCode: code)
+    }
+
+    /// Item 2: logout, shutdown and restart arrive as a quit Apple event whose
+    /// reason is an attribute. Those go through; a quit without a reason and ⌘Q
+    /// (no Apple event at all) still ask.
+    @Test @MainActor func logoutAndShutdownQuitWithoutAsking() {
+        func quitEvent(_ reason: OSType?) -> NSAppleEventDescriptor {
+            let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
+                                               eventID: AEEventID(kAEQuitApplication), targetDescriptor: nil,
+                                               returnID: AEReturnID(kAutoGenerateReturnID),
+                                               transactionID: AETransactionID(kAnyTransactionID))
+            if let reason {
+                event.setAttribute(NSAppleEventDescriptor(typeCode: reason), forKeyword: AEKeyword(kAEQuitReason))
+            }
+            return event
+        }
+        let lifecycle = AppLifecycle()
+        lifecycle.activity = TerminationActivity()
+        lifecycle.activity.busyWorkers = ["主管"]
+        var asked = 0
+        lifecycle.askBeforeQuitting = { _ in asked += 1; return .cancel }
+        for reason in [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAEShowShutdownDialog, kAERestart, kAEShutDown] {
+            lifecycle.currentQuitEvent = { quitEvent(reason) }
+            #expect(lifecycle.shouldTerminate())
+        }
+        #expect(asked == 0)
+
+        lifecycle.currentQuitEvent = { quitEvent(nil) }
+        #expect(!lifecycle.shouldTerminate())
+        lifecycle.currentQuitEvent = { nil }
+        #expect(!lifecycle.shouldTerminate())
+        #expect(asked == 2)
+    }
+
+    /// Item 4: the named sentence only fits one person. When the count is larger
+    /// than the names, the counted sentence carries the real number.
+    @Test func titleCountsPeopleWhenNamesFallShort() {
+        #expect(AppLifecycle.workTitle(["主管"], count: 2) == "还有 2 个员工在干活，退出会把它们停下")
+        #expect(AppLifecycle.workTitle(["主管"], count: 1) == "主管还在干活，退出会把它停下")
+    }
+
+    /// Item 4 through the models: two turns in flight, only one staff name known.
+    @Test @MainActor func twoTurnsWithOneKnownNameAreCountedAsTwo() throws {
+        let (conversation, token) = try Self.conversation()
+        defer { try? FileManager.default.removeItem(at: token) }
+        conversation.bots = [try Self.bot("b1", "主管")]
+        conversation.sessions = [try Self.session("s1", bot: "b1"), try Self.session("s2", bot: "gone")]
+        conversation.turns = [.init(id: "t1", sessionID: "s1"), .init(id: "t2", sessionID: "s2")]
+        #expect(Self.decision(conversation) == "还有 2 个员工在干活，退出会把它们停下")
+    }
+
+    /// Item 3: the board has not been opened this launch, so no project state was
+    /// read. A project task that is running still keeps the App from quitting.
+    @Test @MainActor func runningProjectTaskAsksBeforeTheBoardIsOpened() throws {
+        let (conversation, token) = try Self.conversation()
+        defer { try? FileManager.default.removeItem(at: token) }
+        conversation.bots = [try Self.bot("b1", "主管"), try Self.bot("b2", "写手")]
+        conversation.work.bots = conversation.bots
+        conversation.work.tasks = [try Self.task("t1", owner: "b2", state: "running", graph: true)]
+        #expect(conversation.work.projections.isEmpty)
+        #expect(Self.decision(conversation) == "写手还在干活，退出会把它停下")
+
+        // A state this build does not know is not taken as idle either.
+        conversation.work.tasks = [try Self.task("t1", owner: "b2", state: "paused", graph: true)]
+        #expect(Self.decision(conversation) == "写手还在干活，退出会把它停下")
+
+        // Two running tasks of two staff are two people.
+        conversation.work.tasks = [try Self.task("t1", owner: "b2", state: "running", graph: true),
+                                   try Self.task("t2", owner: "b1", state: "running", graph: false)]
+        #expect(Self.decision(conversation) == "还有 2 个员工在干活，退出会把它们停下")
+    }
+
+    /// The other side of item 3: a project task whose last known state is settled
+    /// does not make every quit ask.
+    @Test @MainActor func settledProjectTasksDoNotAsk() throws {
+        let (conversation, token) = try Self.conversation()
+        defer { try? FileManager.default.removeItem(at: token) }
+        conversation.bots = [try Self.bot("b2", "写手")]
+        conversation.work.tasks = try ["new", "waiting", "done", "dropped"].enumerated().map { index, state in
+            try Self.task("t\(index)", owner: "b2", state: state, graph: true)
+        }
+        #expect(Self.decision(conversation) == nil)
+    }
+
+    /// The title the quit guard would show for these models, or nil when it lets go.
+    @MainActor private static func decision(_ conversation: ConversationModel) -> String? {
+        let activity = TerminationActivity()
+        QuitWork(conversation: conversation, unsavedSettings: nil).publish(to: activity)
+        let lifecycle = AppLifecycle()
+        lifecycle.activity = activity
+        lifecycle.currentQuitEvent = { nil }
+        guard case .ask(let warning) = lifecycle.terminationDecision() else { return nil }
+        return warning.title
+    }
+
+    private struct Proof: HumanProofProviding {
+        func answer(decisionID: String, answer: String) async throws -> String { "" }
+        func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String { "" }
+    }
+
+    @MainActor private static func conversation() throws -> (ConversationModel, URL) {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data(UUID().uuidString.utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token)
+        return (ConversationModel(client: client, proof: Proof()), token)
+    }
+
+    private static func decode<T: Decodable>(_ type: T.Type, _ object: [String: Any]) throws -> T {
+        try JSONDecoder().decode(type, from: JSONSerialization.data(withJSONObject: object))
+    }
+
+    private static func bot(_ id: String, _ name: String) throws -> AnpaiAPI.Bot {
+        try decode(AnpaiAPI.Bot.self, [
+            "id": id, "name": name, "avatar": "circle", "type": "lead", "mode": "resident",
+            "executors": [["cli": "fake", "model": "fake", "effort": "high"]], "studio": "fixture",
+            "brief": "fixture", "listen": ["version": 1, "rules": []], "trust": "owner", "version": 1,
+        ])
+    }
+
+    private static func session(_ id: String, bot: String) throws -> AnpaiAPI.Session {
+        try decode(AnpaiAPI.Session.self, [
+            "id": id, "bot_id": bot, "bot_version": 1, "cli": "fake", "cli_session_id": NSNull(),
+            "state": "busy", "origin": "owner", "workdir": "/tmp", "started_at": "2026-12-10T00:00:00Z",
+        ])
+    }
+
+    private static func task(_ id: String, owner: String, state: String, graph: Bool) throws -> AnpaiAPI.Task {
+        try decode(AnpaiAPI.Task.self, [
+            "id": id, "title": "一件活", "owner_bot": owner, "change": true, "line_id": NSNull(),
+            "graph_ref": graph ? ["project": "p", "node": id] : NSNull(), "state": state,
+            "evidence": [], "external_ref": NSNull(), "created_by": "owner", "revision": 1,
+        ])
     }
 }

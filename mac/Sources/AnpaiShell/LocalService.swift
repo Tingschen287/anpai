@@ -11,7 +11,7 @@ public final class TerminationActivity {
 
     /// Distinct staff answering right now, across every conversation.
     public var busyWorkers: [String] = []
-    /// Turns in flight whose staff name is not known yet.
+    /// Staff in flight whose name is not known: turns, and board owners.
     public var unnamedTurns = 0
     /// A send or an answer whose receipt never came back.
     public var hasUnconfirmedReply = false
@@ -53,6 +53,64 @@ enum QuitActivity {
             }
         }
         return result
+    }
+}
+
+/// What the quit guard reads, worked out from the window's models. The shell only
+/// calls this, so the path from model state to the quit decision is checked
+/// without a view.
+struct QuitWork: Equatable {
+    var workers: [String] = []
+    var unnamedTurns = 0
+    var unconfirmed = false
+    var running = false
+    var unsavedSettings: String?
+
+    @MainActor init(conversation: ConversationModel, unsavedSettings: String?) {
+        // Every conversation, including background turns, not just the selected one.
+        let turns = conversation.turns.map { (sessionID: $0.sessionID, state: $0.state) }
+        let running = QuitActivity.running(turns: turns) { session in
+            guard let bot = conversation.sessions.first(where: { $0.id == session })?.bot_id,
+                  let name = conversation.bots.first(where: { $0.id == bot })?.name else { return nil }
+            return String(DisplayText.clean(name).prefix(60))
+        }
+        workers = running.names
+        unnamedTurns = running.unnamed
+        // Only the selected conversation's unconfirmed send can be read from outside
+        // the model; answers are known for every decision.
+        unconfirmed = conversation.retrySendAvailable || conversation.retryAnswerAvailable
+        // Board work counts its owner as one more person, named when the name is known.
+        let bots = conversation.bots + conversation.work.bots
+        var unnamedOwners: [String] = []
+        for task in conversation.work.tasks where Self.mayBeRunning(task, in: conversation.work) {
+            self.running = true
+            if let name = bots.first(where: { $0.id == task.owner_bot })?.name {
+                let shown = String(DisplayText.clean(name).prefix(60))
+                if !workers.contains(shown) { workers.append(shown) }
+            } else if !unnamedOwners.contains(task.owner_bot) {
+                unnamedOwners.append(task.owner_bot)
+            }
+        }
+        unnamedTurns += unnamedOwners.count
+        self.unsavedSettings = unsavedSettings
+    }
+
+    /// A board task counts while it may still be running. A project task whose
+    /// state has not been read here (the board not opened yet, or the read failed)
+    /// is not taken as idle: its own state is what the project last reported, since
+    /// only project updates write it. Only a settled state lets it go.
+    @MainActor static func mayBeRunning(_ task: AnpaiAPI.Task, in work: WorkModel) -> Bool {
+        if work.state(task) == "running" || task.state == "running" { return true }
+        guard task.graph_ref != nil, work.projections[task.id] == nil else { return false }
+        return !["new", "waiting", "done", "dropped"].contains(task.state)
+    }
+
+    @MainActor func publish(to activity: TerminationActivity) {
+        activity.busyWorkers = workers
+        activity.unnamedTurns = unnamedTurns
+        activity.hasUnconfirmedReply = unconfirmed
+        activity.hasRunningWork = running
+        activity.unsavedSettingsTitle = unsavedSettings
     }
 }
 
