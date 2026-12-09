@@ -281,7 +281,9 @@ class UI:
 
     def answer(self, decision, index):
         self.press('decisions')
-        self.wait_text(decision['context'], label='当前决定题目')
+        # The card shows the context's first line as its title and the rest below it.
+        title = next((line.strip() for line in decision['context'].splitlines() if line.strip()), '')
+        self.wait_text(title[:40], label='当前决定标题')
         self.press(f"decision-{decision['id']}-option-{index}")
 
         def signed_answer():
@@ -290,8 +292,16 @@ class UI:
                         and saved['answer'] == decision['options'][index]
                         and saved.get('answered_via') == 'mac_signed' and saved.get('answered_by'))
 
-        self.confirm('decision', f"decision-{decision['id']}-submit", signed_answer)
-        self.wait_text('已验证', label='界面显示已验证')
+        # The card's button submits the pick directly. It is pressed once: the native action
+        # can take effect even if AX reports an error, and then only the service can tell.
+        def submitted():
+            reply = self.press_once(f"decision-{decision['id']}-submit")
+            return reply if reply.get('ok') is True or reply.get('error', '').startswith('AX_') else None
+
+        reply = wait_for(submitted, '提交键按不下', 12)
+        wait_for(signed_answer, '提交后服务未确认结果' if reply.get('ok') is True else '提交点击回执异常，服务未确认结果')
+        self.press('decisions-tab-settled')
+        self.wait_text('在 Mac 上确认', label='界面显示在 Mac 上确认')
 
 
 class Suite:

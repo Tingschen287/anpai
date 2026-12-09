@@ -67,18 +67,258 @@ enum DecisionRow {
 
     static func showsOptions(_ decision: AnpaiAPI.Decision) -> Bool { decision.state == "open" }
 
-    /// The secondary state line; nil once the verified answer record says it all.
-    /// An expired decision reads 已过期, also under an answer it keeps.
+    static let known: Set<String> = ["open", "answered", "executed", "expired"]
+
+    /// The state line under a card that no longer takes an answer; nil while it is open and
+    /// once the verified answer record says it all. An expired card that kept its answer
+    /// reads 已过期: it was answered, so neither expiry sentence is true of it.
     static func status(_ decision: AnpaiAPI.Decision) -> String? {
-        guard decision.state == "expired" || decision.answered_by == nil || decision.answered_via == nil else { return nil }
-        return decision.state == "expired" ? "已过期" : decision.state
+        switch decision.state {
+        case "open": return nil
+        case "answered": return decision.answered_by == nil || decision.answered_via == nil ? "已答" : nil
+        case "executed": return "已执行"
+        case "expired":
+            if decision.answer != nil { return "已过期" }
+            return decision.action == nil ? "过期了，没有答复" : "过期了，没有执行"
+        default: return "已结束"
+        }
     }
 
-    /// The confirmation sheet belongs to a decision that is still open in the model:
-    /// an expiry delivered while the sheet is up closes it.
-    static func isConfirming(_ confirmation: AnpaiAPI.Decision?, in decisions: [AnpaiAPI.Decision]) -> Bool {
-        guard let confirmation else { return false }
-        return decisions.contains { $0.id == confirmation.id && showsOptions($0) }
+    /// One option and no action: a notice. Its one button says 知道了 and submits that option.
+    static func isNotice(_ decision: AnpaiAPI.Decision) -> Bool { decision.action == nil && decision.options.count == 1 }
+
+    /// What an option is called on screen. The answer sent is always the option itself.
+    static func displayName(_ option: String, in decision: AnpaiAPI.Decision) -> String {
+        if isNotice(decision), decision.options.contains(option) { return "知道了" }
+        if decision.action == nil, decision.options == ["已处理", "稍后处理"] {
+            if option == "已处理" { return "我改好了" }
+            if option == "稍后处理" { return "先不管" }
+        }
+        return DisplayText.clean(option)
+    }
+
+    /// The card's main button: grey 按这个办 until an option is picked, then the pick by name
+    /// unless the name is too long to read on a button.
+    static func submitTitle(_ decision: AnpaiAPI.Decision, choice: String?) -> String {
+        if isNotice(decision) { return "知道了" }
+        guard let choice else { return "按这个办" }
+        let name = displayName(choice, in: decision)
+        return name.count > 12 || name.contains(where: \.isNewline) ? "按这个办" : "按「\(name)」办"
+    }
+
+    /// A card without an action outlines its recommended option. A card with an action
+    /// does not: its recommendation is a safe default, not advice.
+    static func outlinesRecommend(_ option: String, in decision: AnpaiAPI.Decision) -> Bool {
+        decision.action == nil && !isNotice(decision) && option == decision.recommend
+    }
+
+    /// The answer record: what was answered, and where it was confirmed.
+    static func answerLine(_ decision: AnpaiAPI.Decision) -> String? {
+        guard let answer = decision.answer else { return nil }
+        let line = "你答：\(displayName(answer, in: decision))"
+        switch decision.answered_via {
+        case "mac_signed": return line + " · 在 Mac 上确认"
+        case "web_passkey": return line + " · 在网页上确认"
+        default: return line
+        }
+    }
+
+    /// What stays in a pending card's place once it leaves the pending tab.
+    static func departedLine(_ decision: AnpaiAPI.Decision) -> String {
+        if let answer = decision.answer { return "已答：\(displayName(answer, in: decision))" }
+        return status(decision) ?? "已答"
+    }
+
+    /// The first line that says something, as a title: cleaned, leading heading, quote, list and
+    /// numbering marks dropped, white space folded. A line with no letter, digit or Han
+    /// character counts as empty. Returns the line and its index among the context's lines.
+    static func firstLine(_ text: String) -> (text: String, index: Int)? {
+        for (index, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+            var line = DisplayText.clean(String(raw))
+                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+                .trimmingCharacters(in: .whitespaces)
+            line = line.replacingOccurrences(of: "^(?:(?:#{1,6}(?=\\s|$)|>|[-*+](?=\\s|$)|[0-9]{1,9}[.)](?=\\s|$))\\s*)+",
+                                             with: "", options: .regularExpression)
+            if line.unicodeScalars.contains(where: { $0.properties.isAlphabetic || $0.properties.numericType != nil }) {
+                return (line, index)
+            }
+        }
+        return nil
+    }
+
+    /// The card's title: a weekly-review candidate's derived title, else the first line.
+    static func title(_ decision: AnpaiAPI.Decision) -> String? {
+        candidate(decision)?.title ?? firstLine(decision.context)?.text
+    }
+
+    /// The lines after the title line, for the card's secondary text.
+    static func body(_ decision: AnpaiAPI.Decision) -> String {
+        guard let index = firstLine(decision.context)?.index else { return decision.context }
+        let rest = decision.context.split(separator: "\n", omittingEmptySubsequences: false).dropFirst(index + 1)
+        return rest.joined(separator: "\n").trimmingCharacters(in: .newlines)
+    }
+
+    /// The pinned row's second line for one decision: its title cut to 40 characters.
+    static func pinnedTitle(_ decision: AnpaiAPI.Decision) -> String {
+        guard let title = title(decision) else { return "有一件事等你定" }
+        return title.count > 40 ? String(title.prefix(40)) + "…" : title
+    }
+
+    /// The pinned row's hover text: the whole title, up to 200 characters.
+    static func pinnedHelp(_ decision: AnpaiAPI.Decision) -> String? {
+        guard let title = title(decision) else { return nil }
+        return title.count > 200 ? String(title.prefix(200)) + "…" : title
+    }
+
+    /// The pinned row's second line. Until the decisions are read whole it keeps the last
+    /// title it showed, or stays blank for 300 ms and then says it is reading.
+    static func pinnedSubtitle(state: ConversationModel.DecisionsReadState, first: AnpaiAPI.Decision?,
+                               last: String?, waited: Bool) -> String? {
+        guard state == .complete else { return last ?? (waited ? "正在读取…" : nil) }
+        return first.map(pinnedTitle) ?? "都定完了"
+    }
+
+    enum Tab { case open, settled }
+
+    /// The line a tab shows in place of an empty list; nil keeps it blank. A partial read
+    /// says so in its own banner, and an unreachable service in the connection line.
+    static func emptyLine(_ tab: Tab, state: ConversationModel.DecisionsReadState, reachable: Bool, waited: Bool) -> String? {
+        switch state {
+        case .complete: return tab == .open ? "都定完了" : "还没有定过的事"
+        case .partial: return nil
+        case .reading: return reachable && waited ? "正在读取…" : nil
+        }
+    }
+
+    /// A row of the pending tab: a card still open, or the line a card leaves behind.
+    enum PendingRow: Identifiable, Equatable {
+        case card(AnpaiAPI.Decision), departed(AnpaiAPI.Decision)
+        var id: String {
+            switch self { case .card(let decision), .departed(let decision): decision.id }
+        }
+    }
+
+    /// The pending tab keeps the cards it opened with in place: one answered or expired
+    /// since leaves its line behind, so nothing under the reader moves. New ones join below.
+    static func pendingRows(_ decisions: [AnpaiAPI.Decision], kept: [String]) -> [PendingRow] {
+        var rows: [PendingRow] = [], seen = Set<String>()
+        for id in kept where seen.insert(id).inserted {
+            guard let decision = decisions.first(where: { $0.id == id }) else { continue }
+            rows.append(decision.state == "open" ? .card(decision) : .departed(decision))
+        }
+        for decision in decisions where decision.state == "open" && !seen.contains(decision.id) {
+            rows.append(.card(decision))
+        }
+        return rows
+    }
+
+    /// A weekly-review candidate shown apart: a title from the diff's target, who it came
+    /// from, the diff itself. The two header lines the hash binding needs go into 详细.
+    struct Candidate: Equatable {
+        let title: String
+        let source: String
+        let header: String
+        let diff: String
+    }
+
+    /// Only for a card the service marks as a bound candidate diff, in the shape it writes;
+    /// anything else shows as a plain card.
+    static func candidate(_ decision: AnpaiAPI.Decision) -> Candidate? {
+        guard decision.action?.arguments["_anpai_bound_candidate_diff"] == .bool(true) else { return nil }
+        let parts = decision.context.split(separator: "\n", maxSplits: 3, omittingEmptySubsequences: false)
+        guard parts.count == 4, parts[0].hasPrefix("周复盘候选 "), parts[1].hasPrefix("来源 SHA-256 "), parts[2].isEmpty
+        else { return nil }
+        let who: String
+        switch parts[1].components(separatedBy: " · ").last {
+        case "owner": who = "你"
+        case "colleague": who = "同事"
+        case "external": who = "外部"
+        default: return nil
+        }
+        let diff = String(parts[3])
+        guard let path = targetPath(diff) else { return nil }
+        let segments = path.split(separator: "/")
+        guard segments.count >= 2, let name = segments.last else { return nil }
+        let category: String
+        switch segments[segments.count - 2] {
+        case "memory": category = "记忆"
+        case "lessons": category = "经验"
+        case "runbooks": category = "操作手册"
+        case "rules": category = "规则"
+        default: return nil
+        }
+        return Candidate(title: "新\(category)：\(DisplayText.clean(String(name)))", source: "来源：\(who)",
+                         header: DisplayText.clean(parts[0] + "\n" + parts[1]), diff: diff)
+    }
+
+    private static func targetPath(_ diff: String) -> String? {
+        for line in diff.split(separator: "\n") {
+            if line.hasPrefix("+++ b/") { return String(line.dropFirst(6)) }
+            if line.hasPrefix("diff --git a/"), let b = line.range(of: " b/", options: .backwards) {
+                return String(line[b.upperBound...])
+            }
+        }
+        return nil
+    }
+
+    /// The diff verbatim, added lines green and removed lines red.
+    static func diffText(_ diff: String) -> AttributedString {
+        var result = AttributedString()
+        let lines = diff.split(separator: "\n", omittingEmptySubsequences: false)
+        for (index, line) in lines.enumerated() {
+            var part = DisplayText.attributedVerbatim(String(line) + (index < lines.count - 1 ? "\n" : ""))
+            if line.hasPrefix("+") && !line.hasPrefix("+++") { part.foregroundColor = ShellPalette.running }
+            if line.hasPrefix("-") && !line.hasPrefix("---") { part.foregroundColor = ShellPalette.blocked }
+            result += part
+        }
+        return result
+    }
+}
+
+extension DecisionRow {
+    /// The list's pinned 要你定 row: the open count at the end of its first line, the first
+    /// open decision's title on the second. Its height stays the list's row height, so a new
+    /// decision never moves the rows below it.
+    struct Pinned<Icon: View>: View {
+        let title: String
+        let model: ConversationModel
+        let selected: Bool
+        @ViewBuilder let icon: Icon
+        @State private var lastTitle: String?
+        @State private var waited = false
+        @Environment(\.colorScheme) private var scheme
+
+        var body: some View {
+            let dark = scheme == .dark
+            let state = model.decisionsReadState
+            let first = model.openDecisions.first
+            let current = state == .complete ? first.map(DecisionRow.pinnedTitle) : nil
+            HStack(spacing: Space.xs) {
+                icon
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: Space.xxs) {
+                        Text(title).foregroundStyle(ShellPalette.text(dark))
+                        Spacer(minLength: Space.xxs)
+                        if let count = model.pendingDecisionCount, count > 0 {
+                            Text(String(count)).monospacedDigit().foregroundStyle(ShellPalette.text(dark))
+                        }
+                    }.font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    if let line = DecisionRow.pinnedSubtitle(state: state, first: first, last: lastTitle, waited: waited) {
+                        Text(line).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(dark))
+                            .lineLimit(1).truncationMode(.tail)
+                    }
+                }
+            }
+            .padding(.horizontal, Space.xs)
+            .frame(height: Metrics.row)
+            .background(RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous)
+                .fill(selected ? ShellPalette.selected(dark) : .clear))
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .combine)
+            .help(state == .complete ? first.flatMap(DecisionRow.pinnedHelp) ?? "" : "")
+            .onChange(of: current, initial: true) { _, value in if state == .complete { lastTitle = value } }
+            .task { try? await Task.sleep(for: .milliseconds(300)); waited = true }
+        }
     }
 }
 
@@ -128,7 +368,7 @@ struct ConversationList: View {
                     .accessibilityIdentifier("bot-add")
             }.frame(height: Metrics.header).padding(.horizontal, Space.xs)
             Button { decisionsShown = true; eventsShown = false; model.focusedDecisionID = nil } label: {
-                ListRow(title: "要你定", selected: decisionsShown) {
+                DecisionRow.Pinned(title: "要你定", model: model, selected: decisionsShown) {
                     ZStack {
                         RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
                         Image(systemName: "tray").font(.system(size: Metrics.headerSymbol, weight: .medium)).foregroundStyle(colors.ink)
@@ -375,77 +615,203 @@ struct ConversationView: View {
 
 struct DecisionsView: View {
     let model: ConversationModel
-    @State private var chosen: [String: String] = [:]
-    @State private var confirmation: AnpaiAPI.Decision?
+    @State private var tab = DecisionRow.Tab.open
+    /// The pending cards this visit opened with, in order; see `DecisionRow.pendingRows`.
+    @State private var kept: [String] = []
+    @State private var waited = false
     @Environment(\.colorScheme) private var scheme
+
     var body: some View {
-        ScrollViewReader { proxy in
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: Space.m) {
-                if let connection = model.connection.displayText { Text(connection).foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
-                if model.decisions.isEmpty { Text("暂无决定").foregroundStyle(ShellPalette.soft(scheme == .dark)) }
-                ForEach(model.decisions, id: \.id) { decision in
-                    VStack(alignment: .leading, spacing: Space.s) {
-                        Text(DecisionRow.context(decision)).textSelection(.enabled)
-                            .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
-                            .font(.system(size: 15, weight: .medium))
-                        if DecisionRow.showsOptions(decision) {
-                            ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
-                                Button { chosen[decision.id] = option } label: {
-                                    HStack {
-                                        Image(systemName: chosen[decision.id] == option ? "largecircle.fill.circle" : "circle")
-                                        PlainExternalText(value: option)
-                                        if option == decision.recommend { Text("推荐").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)) }
-                                        Spacer()
-                                    }.contentShape(Rectangle())
-                                }.buttonStyle(.plain).accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
-                            }
-                            Button("按这个办") { confirmation = decision }
-                                .disabled(chosen[decision.id] == nil || model.answerIsBusy(decision.id) || model.retryAnswerAvailable(for: decision.id))
-                                .accessibilityIdentifier("decision-\(decision.id)-submit")
-                        } else {
-                            if let answer = decision.answer { HStack { Text("你答："); PlainExternalText(value: answer) } }
-                            if let owner = decision.answered_by, let via = decision.answered_via {
-                                HStack { Image(systemName: "checkmark.seal"); Text("已验证"); PlainExternalText(value: owner); PlainExternalText(value: via) }
-                                    .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                            }
-                            if let status = DecisionRow.status(decision) {
-                                PlainExternalText(value: status).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                            }
+        let dark = scheme == .dark
+        VStack(spacing: 0) {
+            HStack(spacing: Space.m) {
+                tabButton("待定", .open, id: "decisions-tab-open")
+                tabButton("已定", .settled, id: "decisions-tab-settled")
+                Spacer()
+            }
+            .padding(.horizontal, Space.m).padding(.top, Space.s)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: Space.m) {
+                        if let connection = model.connection.displayText {
+                            Text(connection).foregroundStyle(ShellPalette.blockedText(dark))
                         }
-                        if let message = model.answerMessage(decision.id) {
-                            HStack {
-                                Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                                if model.retryAnswerAvailable(for: decision.id) {
-                                    Button("再试一次") {
-                                        if model.answerRequiresConfirmation(for: decision.id) {
-                                            confirmation = decision
-                                        } else {
-                                            Task { await model.retryAnswer(decision.id) }
-                                        }
-                                    }
+                        if model.decisionsReadState == .partial {
+                            Text("有决定没读出来，正在重新读取").foregroundStyle(ShellPalette.soft(dark))
+                        }
+                        if tab == .open {
+                            ForEach(DecisionRow.pendingRows(model.decisions, kept: kept)) { row in
+                                switch row {
+                                case .card(let decision): card(decision)
+                                case .departed(let decision): departed(decision)
                                 }
-                            }.font(.system(size: 12))
+                            }
+                            if model.openDecisions.isEmpty, let line = emptyLine(.open) {
+                                Text(line).foregroundStyle(ShellPalette.soft(dark))
+                            }
+                        } else {
+                            ForEach(model.settledDecisions, id: \.id) { decision in card(decision) }
+                            if model.settledDecisions.isEmpty, let line = emptyLine(.settled) {
+                                Text(line).foregroundStyle(ShellPalette.soft(dark))
+                            }
                         }
-                    }.padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
-                        .id(decision.id)
+                    }.padding(Space.m)
                 }
-            }.padding(Space.m)
-        }
-        .onAppear { if let id = model.focusedDecisionID { proxy.scrollTo(id, anchor: .top) } }
-        .onChange(of: model.decisions) { _, _ in
-            if !DecisionRow.isConfirming(confirmation, in: model.decisions) { confirmation = nil }
-            if let id = model.focusedDecisionID { proxy.scrollTo(id, anchor: .top) }
-        }
-        .confirmationDialog("确认提交所选答复？", isPresented: Binding(
-            get: { DecisionRow.isConfirming(confirmation, in: model.decisions) },
-            set: { if !$0 { confirmation = nil } })) {
-            if let decision = confirmation, let option = chosen[decision.id] {
-                Button("确认答复") { Task { await model.answer(decision, option: option) }; confirmation = nil }
-                    .accessibilityIdentifier("decision-confirm")
+                .onAppear { kept = model.openDecisions.map(\.id); focus(proxy) }
+                .onChange(of: model.focusedDecisionID) { _, _ in focus(proxy) }
+                .onChange(of: model.decisions) { _, decisions in
+                    kept += decisions.filter { $0.state == "open" && !kept.contains($0.id) }.map(\.id)
+                    focus(proxy)
+                }
             }
         }
+        .task { try? await Task.sleep(for: .milliseconds(300)); waited = true }
+    }
+
+    private func emptyLine(_ tab: DecisionRow.Tab) -> String? {
+        DecisionRow.emptyLine(tab, state: model.decisionsReadState, reachable: model.connection != .unavailable, waited: waited)
+    }
+
+    private func tabButton(_ title: String, _ value: DecisionRow.Tab, id: String) -> some View {
+        let dark = scheme == .dark
+        return Button { select(value) } label: {
+            Text(title)
+                .font(.system(size: 13, weight: tab == value ? .semibold : .regular))
+                .foregroundStyle(tab == value ? ShellPalette.text(dark) : ShellPalette.muted(dark))
+                .padding(.vertical, Space.xxs)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(id)
+        .accessibilityAddTraits(tab == value ? .isSelected : [])
+    }
+
+    /// Opening a tab starts it afresh: the pending tab drops the lines answered cards left.
+    private func select(_ value: DecisionRow.Tab) {
+        tab = value
+        kept = model.openDecisions.map(\.id)
+    }
+
+    /// An event jump opens the tab its decision is on and scrolls to it, once.
+    private func focus(_ proxy: ScrollViewProxy) {
+        guard let id = model.focusedDecisionID, let decision = model.decisions.first(where: { $0.id == id }) else { return }
+        model.focusedDecisionID = nil
+        let target: DecisionRow.Tab = decision.state == "open" ? .open : .settled
+        if tab != target { select(target) }
+        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .top) }
+    }
+
+    private func card(_ decision: AnpaiAPI.Decision) -> some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            content(decision)
+            if DecisionRow.showsOptions(decision) { options(decision) } else { record(decision) }
+            if let message = model.answerMessage(decision.id) {
+                HStack {
+                    Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                    // A delivery nobody confirmed goes again under the same key. A lapsed
+                    // confirmation has no button of its own: the card's button signs again.
+                    if model.answerUnconfirmed(decision.id) {
+                        Button("再试一次") { Task { await model.retryAnswer(decision.id) } }
+                            .disabled(model.answerIsBusy(decision.id))
+                    }
+                }.font(.system(size: 12))
+            }
+        }
+        .padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
+        .id(decision.id)
+    }
+
+    @ViewBuilder private func content(_ decision: AnpaiAPI.Decision) -> some View {
+        let dark = scheme == .dark
+        let links = OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded }
+        if let candidate = DecisionRow.candidate(decision) {
+            Text(candidate.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
+                .textSelection(.enabled)
+            Text(candidate.source).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
+            Text(DecisionRow.diffText(candidate.diff)).font(.system(size: 12, design: .monospaced))
+                .textSelection(.enabled).environment(\.openURL, links)
+            DisclosureGroup("详细") {
+                Text(candidate.header).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(dark))
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.font(.system(size: 12))
+        } else if let title = DecisionRow.title(decision) {
+            Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
+                .textSelection(.enabled)
+            let rest = DecisionRow.body(decision)
+            if !rest.isEmpty {
+                Text(DisplayText.attributed(rest)).font(.system(size: 13)).foregroundStyle(ShellPalette.soft(dark))
+                    .textSelection(.enabled).environment(\.openURL, links)
+            }
+        } else {
+            Text(DecisionRow.context(decision)).font(.system(size: 15, weight: .medium))
+                .textSelection(.enabled).environment(\.openURL, links)
+        }
+    }
+
+    /// Picking only selects; the card's button names the pick and submits it, no dialog.
+    /// Nothing can be picked or sent while an answer is in flight or its delivery unconfirmed.
+    @ViewBuilder private func options(_ decision: AnpaiAPI.Decision) -> some View {
+        let locked = model.answerIsBusy(decision.id) || model.answerUnconfirmed(decision.id)
+        if DecisionRow.isNotice(decision), let only = decision.options.first {
+            Button("知道了") { Task { await model.answer(decision, option: only) } }
+                .disabled(locked)
+                .accessibilityIdentifier("decision-\(decision.id)-submit")
+        } else {
+            let choice = model.choice(for: decision.id)
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
+                    optionRow(decision, option, chosen: choice == option)
+                        .disabled(locked)
+                        .accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
+                }
+            }
+            Button(DecisionRow.submitTitle(decision, choice: choice)) {
+                if let choice { Task { await model.answer(decision, option: choice) } }
+            }
+            .disabled(choice == nil || locked)
+            .accessibilityIdentifier("decision-\(decision.id)-submit")
+        }
+    }
+
+    private func optionRow(_ decision: AnpaiAPI.Decision, _ option: String, chosen: Bool) -> some View {
+        Button { model.choose(option, for: decision.id) } label: {
+            HStack(spacing: Space.xs) {
+                Image(systemName: chosen ? "largecircle.fill.circle" : "circle")
+                Text(DecisionRow.displayName(option, in: decision)).fontWeight(chosen ? .semibold : .regular)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, Space.xs).padding(.vertical, Space.xxs)
+            .overlay {
+                if DecisionRow.outlinesRecommend(option, in: decision) {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.accentColor, lineWidth: 1)
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder private func record(_ decision: AnpaiAPI.Decision) -> some View {
+        let dark = scheme == .dark
+        if let line = DecisionRow.answerLine(decision) {
+            Text(line).font(.system(size: 13)).foregroundStyle(ShellPalette.text(dark))
+        }
+        if let status = DecisionRow.status(decision) {
+            Text(status).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
+        }
+        if !DecisionRow.known.contains(decision.state) {
+            DisclosureGroup("详细") {
+                Text(DisplayText.clean(decision.state)).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(dark))
+                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            }.font(.system(size: 12))
+        }
+    }
+
+    private func departed(_ decision: AnpaiAPI.Decision) -> some View {
+        Text(DecisionRow.departedLine(decision)).font(.system(size: 13)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+            .padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .id(decision.id)
     }
 }

@@ -200,6 +200,10 @@ final class ConversationModel {
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
     var focusedDecisionID: String?
+    /// The option picked on each open card. Picking only selects; the card's own button submits it.
+    private var decisionChoices: [String: String] = [:]
+    /// A decision snapshot has been applied at least once, whole or not.
+    private var decisionsRead = false
     var selectedBotID: String?
     var selectedSessionID: String?
     var history: [History] = []
@@ -247,6 +251,51 @@ final class ConversationModel {
     }
     func answerIsBusy(_ decisionID: String) -> Bool { answerBusy.contains(decisionID) }
     func answerMessage(_ decisionID: String) -> String? { answerNotices[decisionID] }
+    /// An answer was sent and its result is not confirmed: the card keeps its option until it is.
+    func answerUnconfirmed(_ decisionID: String) -> Bool { pendingAnswers[decisionID] != nil }
+    enum DecisionsReadState: Equatable { case reading, partial, complete }
+    /// Counts and「都定完了」need the whole list: a complete snapshot and no stream gap left to read again.
+    var decisionsReadState: DecisionsReadState {
+        if decisionSnapshotCursor != nil && decisionCalibrationPending == nil { return .complete }
+        return decisionsRead ? .partial : .reading
+    }
+    var openDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state == "open" } }
+    var settledDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state != "open" } }
+    /// How many decisions wait for an answer; nil until the list has been read whole.
+    var pendingDecisionCount: Int? { decisionsReadState == .complete ? openDecisions.count : nil }
+    func choice(for decisionID: String) -> String? {
+        guard let option = decisionChoices[decisionID],
+              decisions.contains(where: { $0.id == decisionID && $0.state == "open" && $0.options.contains(option) })
+        else { return nil }
+        return option
+    }
+    /// Picking sends nothing. While an answer is being signed or its result is unconfirmed the pick stays.
+    /// Picking another option drops a lapsed confirmation of the old one.
+    func choose(_ option: String, for decisionID: String) {
+        guard decisions.contains(where: { $0.id == decisionID && $0.state == "open" && $0.options.contains(option) }),
+              !answerBusy.contains(decisionID), pendingAnswers[decisionID] == nil else { return }
+        decisionChoices[decisionID] = option
+        if let intent = answerIntents[decisionID], intent != option {
+            answerIntents.removeValue(forKey: decisionID)
+            setAnswerNotice(nil, for: decisionID)
+        }
+    }
+    /// A card that no longer takes an answer loses its pick, and nothing waits on it any more:
+    /// an unconfirmed answer the record now carries is done; any other can no longer land.
+    private func pruneDecisionState() {
+        let open = Set(decisions.lazy.filter { $0.state == "open" }.map(\.id))
+        decisionChoices = decisionChoices.filter { open.contains($0.key) }
+        for decision in decisions where decision.state != "open" {
+            if let pending = pendingAnswers.removeValue(forKey: decision.id) {
+                answerIntents.removeValue(forKey: decision.id)
+                setAnswerNotice(decision.answer == pending.body.answer ? nil
+                                : decision.state == "expired" ? "答复没成功：决定已过期" : "答复没成功：和现在的状态对不上",
+                                for: decision.id)
+            } else if answerIntents.removeValue(forKey: decision.id) != nil {
+                setAnswerNotice(nil, for: decision.id)
+            }
+        }
+    }
     private func setAnswerNotice(_ text: String?, for decisionID: String) {
         if let text { answerNotices[decisionID] = text; lastAnswerNoticeID = decisionID }
         else {
@@ -553,10 +602,20 @@ final class ConversationModel {
         }
     }
     private func mergeConversationSnapshot(_ snapshot: AnpaiAPI.Snapshot, cursor: AnpaiAPI.Cursor) {
+        let freshDecisions = decisionSnapshotCursor.map { Self.covers(cursor, $0) } ?? true
         Self.mergeRows(snapshot.objects.sessions, into: &sessions, id: \.id, complete: snapshot.unreadableSessions == 0,
                        at: cursor, watermark: &sessionSnapshotCursor, rows: &streamSessionCursors)
         Self.mergeRows(snapshot.objects.decisions, into: &decisions, id: \.id, complete: snapshot.unreadableDecisions == 0,
                        at: cursor, watermark: &decisionSnapshotCursor, rows: &streamDecisionCursors)
+        if freshDecisions {
+            decisionsRead = true
+            // Decisions the service could not read are read again by the calibration loop;
+            // until a whole list arrives the count stays hidden.
+            if snapshot.unreadableDecisions > 0, !Self.covers(decisionCalibrationPending, cursor) {
+                decisionCalibrationPending = cursor
+            }
+        }
+        pruneDecisionState()
         unreadableSnapshotRows = snapshot.unreadableRows
     }
     private static func mergeRows<Row>(_ incoming: [Row], into values: inout [Row], id: KeyPath<Row, String>,
@@ -649,6 +708,7 @@ final class ConversationModel {
     }
     private func upsert(_ decision: AnpaiAPI.Decision) {
         if let i = decisions.firstIndex(where: { $0.id == decision.id }) { decisions[i] = decision } else { decisions.append(decision) }
+        pruneDecisionState()
     }
     /// The service's answer receipt. It can land after the stream already carried the expiry:
     /// the record then keeps state expired and takes only what the receipt adds.
@@ -1512,6 +1572,7 @@ final class ConversationModel {
                 setAnswerNotice("答复没成功：和现在的状态对不上", for: pending.decisionID); return
             }
         }
-        setAnswerNotice("没确认答复送到", for: pending.decisionID)
+        // The card may have left the pending tab meanwhile, which settled this answer already.
+        if pendingAnswers[pending.decisionID]?.body == pending.body { setAnswerNotice("没确认答复送到", for: pending.decisionID) }
     }
 }

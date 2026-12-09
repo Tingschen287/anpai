@@ -16,6 +16,23 @@ private func decision(_ id: String = "d1", state: String = "open") -> [String: A
      "answer": state == "open" ? NSNull() : "是", "answered_by": state == "open" ? NSNull() : "owner",
      "answered_via": state == "open" ? NSNull() : "signed_app"] as [String: Any]
 }
+private func card(_ context: String, options: [String] = ["是", "否"], recommend: String? = nil,
+                  action: Any = NSNull(), state: String = "open", answer: Any = NSNull(), via: Any = NSNull()) throws -> AnpaiAPI.Decision {
+    var object = decision(state: state)
+    object["context"] = context; object["options"] = options; object["recommend"] = recommend ?? options[0]
+    object["action"] = action; object["answer"] = answer; object["answered_via"] = via
+    object["answered_by"] = via is NSNull ? NSNull() : "owner"
+    return try decoded(AnpaiAPI.Decision.self, object)
+}
+/// A weekly-review candidate in the shape `core/lines_knowledge/review_proposals.py` writes it.
+private func candidateCard(trust: String = "owner", path: String = "03.knowledge/memory/deploy.md",
+                           diff: String? = nil, bound: Bool = true) throws -> AnpaiAPI.Decision {
+    let body = diff ?? "--- /dev/null\n+++ b/\(path)\n@@ -0,0 +1,2 @@\n+第一行\n-旧的\n"
+    let context = "周复盘候选 cand-1\n来源 SHA-256 \(String(repeating: "a", count: 32)) \(String(repeating: "b", count: 32)) · \(trust)\n\n" + body
+    let action: [String: Any] = ["target": ["kind": "core"], "action": "accept_candidate",
+                                 "arguments": ["_anpai_bound_candidate_diff": bound]]
+    return try card(context, options: ["批准", "拒绝"], recommend: "拒绝", action: action)
+}
 private func bot() -> [String: Any] {
     ["id": "bot", "name": "主管", "avatar": "circle", "type": "lead", "mode": "resident",
      "executors": [["cli": "fake", "model": "fake", "effort": "high"]], "studio": "fixture", "brief": "fixture",
@@ -1453,16 +1470,17 @@ private enum BackoffIssueScope {
         #expect(model.bots.first { $0.id == "bot-2" }?.version == 4)
         #expect(model.work.bots.first { $0.id == "bot-2" }?.name == "新回执")
     }
-    @Test func anExpiredDecisionCollapsesKeepsItsAnswerAndClosesTheConfirmation() async throws {
+    @Test func anExpiredDecisionCollapsesKeepsItsAnswerAndDropsItsPick() async throws {
         let (model, transport, proof, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         let open = try decoded(AnpaiAPI.Decision.self, decision())
-        #expect(DecisionRow.showsOptions(open) && DecisionRow.isConfirming(open, in: model.decisions))
+        model.choose("否", for: "d1"); model.choose("否", for: "d2")
+        #expect(DecisionRow.showsOptions(open) && model.choice(for: "d1") == "否")
         var expired = decision(); expired["state"] = "expired"
         model.apply(try streamEvent(1, "decision.expired", expired))
         #expect(model.decisions[0] == (try decoded(AnpaiAPI.Decision.self, expired)))
-        #expect(!DecisionRow.showsOptions(model.decisions[0]) && DecisionRow.status(model.decisions[0]) == "已过期")
-        #expect(!DecisionRow.isConfirming(open, in: model.decisions))  // its open sheet closes
-        #expect(DecisionRow.isConfirming(model.decisions[1], in: model.decisions))  // the other one stays
+        #expect(!DecisionRow.showsOptions(model.decisions[0]) && DecisionRow.status(model.decisions[0]) == "过期了，没有答复")
+        #expect(model.choice(for: "d1") == nil)  // its pick goes, and with the options its submit button
+        #expect(DecisionRow.showsOptions(model.decisions[1]) && model.choice(for: "d2") == "否")  // the other one stays
         // A stale open copy can no longer start an answer.
         await model.answer(open, option: "是")
         let calls = await proof.calls, requests = await transport.requests
@@ -1477,6 +1495,180 @@ private enum BackoffIssueScope {
         #expect(model.decisions[1].answer == "是" && model.decisions[1].answered_by == "owner" && model.decisions[1].answered_via == "signed_app")
         #expect(DecisionRow.status(model.decisions[1]) == "已过期")
     }
+    @Test func theTitleIsTheFirstLineThatSaysSomething() throws {
+        let long = String(repeating: "一二三四五六七八九十", count: 4) + "多"
+        let cases: [(AnpaiAPI.Decision, String)] = [
+            (try candidateCard(), "新记忆：deploy.md"),
+            (try card("# 要把 3 条内容写进共享记忆\n/a/b"), "要把 3 条内容写进共享记忆"),
+            (try card(""), "有一件事等你定"),
+            (try card("---\n***\n> -"), "有一件事等你定"),
+            (try card(long), String(long.prefix(40)) + "…"),
+            (try card("\n  \n  - 第二行\t才是  标题\n正文"), "第二行 才是 标题"),
+        ]
+        for (decision, title) in cases { #expect(DecisionRow.pinnedTitle(decision) == title) }
+        #expect(DecisionRow.pinnedHelp(try card(long)) == long)
+        #expect(DecisionRow.firstLine("1. 第一步")?.text == "第一步" && DecisionRow.firstLine("1.5 倍")?.text == "1.5 倍")
+        #expect(DecisionRow.firstLine("> 引用 [已打码]")?.text == "引用 ［已打码］")
+        #expect(DecisionRow.title(try card("标题\n\n第二段\n\t原样")) == "标题")
+        #expect(DecisionRow.body(try card("标题\n\n第二段\n\t原样")) == "第二段\n\t原样")
+        #expect(DecisionRow.body(try card("只有标题")) == "")
+    }
+
+    @Test func aWeeklyReviewCandidateSplitsOnlyInTheShapeTheServiceWrites() throws {
+        let shown = try #require(DecisionRow.candidate(try candidateCard()))
+        #expect(shown.title == "新记忆：deploy.md" && shown.source == "来源：你")
+        #expect(shown.header.hasPrefix("周复盘候选 cand-1\n来源 SHA-256 ") && shown.diff.hasPrefix("--- /dev/null\n+++ b/"))
+        #expect(String(DecisionRow.diffText(shown.diff).characters) == shown.diff)  // verbatim, only coloured
+        #expect(DecisionRow.candidate(try candidateCard(trust: "colleague", path: "03.knowledge/lessons/a.md"))?.title == "新经验：a.md")
+        #expect(DecisionRow.candidate(try candidateCard(trust: "external", path: "03.knowledge/runbooks/b.md"))?.source == "来源：外部")
+        let empty = try candidateCard(diff: "diff --git a/03.knowledge/memory/e.md b/03.knowledge/memory/e.md\nnew file mode 100644\n")
+        #expect(DecisionRow.candidate(empty)?.title == "新记忆：e.md")
+        // Anything else stays a plain card.
+        #expect(DecisionRow.candidate(try candidateCard(bound: false)) == nil)
+        #expect(DecisionRow.candidate(try candidateCard(trust: "someone")) == nil)
+        #expect(DecisionRow.candidate(try candidateCard(path: "03.knowledge/other/c.md")) == nil)
+        #expect(DecisionRow.candidate(try card("周复盘候选 x\n来源 SHA-256 a b · owner\n\n+++ b/03.knowledge/memory/d.md")) == nil)
+    }
+
+    @Test func optionsShowTheirDisplayNamesAndTheButtonNamesThePick() throws {
+        let plain = try card("要不要继续")
+        #expect(DecisionRow.submitTitle(plain, choice: nil) == "按这个办")
+        #expect(DecisionRow.submitTitle(plain, choice: "否") == "按「否」办")
+        let twelve = String(repeating: "长", count: 12), thirteen = twelve + "长"
+        let long = try card("选一个", options: [twelve, thirteen])
+        #expect(DecisionRow.submitTitle(long, choice: twelve) == "按「\(twelve)」办")
+        #expect(DecisionRow.submitTitle(long, choice: thirteen) == "按这个办")
+        // A notice: one option, no action. One button, 知道了; the answer stays the option itself.
+        let notice = try card("外部消息：有人找你", options: ["稍后处理"])
+        #expect(DecisionRow.isNotice(notice) && DecisionRow.submitTitle(notice, choice: nil) == "知道了")
+        #expect(DecisionRow.displayName("稍后处理", in: notice) == "知道了")
+        // The workspace check's two options.
+        let check = try card("工作空间检查发现 1 个问题", options: ["已处理", "稍后处理"], recommend: "稍后处理")
+        #expect(DecisionRow.displayName("已处理", in: check) == "我改好了" && DecisionRow.displayName("稍后处理", in: check) == "先不管")
+        #expect(DecisionRow.submitTitle(check, choice: "已处理") == "按「我改好了」办")
+        // The recommendation is an outline on cards without an action, and nothing on cards with one.
+        #expect(DecisionRow.outlinesRecommend("稍后处理", in: check) && !DecisionRow.outlinesRecommend("已处理", in: check))
+        let gated = try candidateCard()
+        #expect(!DecisionRow.outlinesRecommend("拒绝", in: gated) && DecisionRow.displayName("拒绝", in: gated) == "拒绝")
+        #expect(!DecisionRow.outlinesRecommend("稍后处理", in: notice))
+    }
+
+    @Test func aSettledCardSaysHowItEnded() throws {
+        let mac = try card("x", state: "answered", answer: "是", via: "mac_signed")
+        #expect(DecisionRow.answerLine(mac) == "你答：是 · 在 Mac 上确认" && DecisionRow.status(mac) == nil)
+        #expect(DecisionRow.answerLine(try card("x", state: "answered", answer: "否", via: "web_passkey")) == "你答：否 · 在网页上确认")
+        #expect(DecisionRow.answerLine(try card("x", state: "answered", answer: "是", via: "signed_app")) == "你答：是")
+        #expect(DecisionRow.status(try card("x", state: "answered", answer: "是")) == "已答")
+        #expect(DecisionRow.status(try card("x", state: "executed", answer: "是", via: "mac_signed")) == "已执行")
+        #expect(DecisionRow.status(try card("x", state: "expired")) == "过期了，没有答复")
+        let acting = try card("x", action: ["target": ["kind": "core"], "action": "notify", "arguments": [String: Any]()], state: "expired")
+        #expect(DecisionRow.status(acting) == "过期了，没有执行")
+        #expect(DecisionRow.status(try card("x", state: "archived")) == "已结束" && !DecisionRow.known.contains("archived"))
+        let check = try card("x", options: ["已处理", "稍后处理"], state: "answered", answer: "已处理", via: "mac_signed")
+        #expect(DecisionRow.answerLine(check) == "你答：我改好了 · 在 Mac 上确认" && DecisionRow.departedLine(check) == "已答：我改好了")
+        #expect(DecisionRow.departedLine(try card("x", state: "expired")) == "过期了，没有答复")
+    }
+
+    @Test func thePendingTabKeepsItsPlacesAndNamesTheEmptyStates() throws {
+        let a = try card("a"), c = try card("c")
+        var b = try card("b"); b.id = "b"
+        var answered = b; answered.state = "answered"; answered.answer = "是"
+        var late = c; late.id = "late"
+        let rows = DecisionRow.pendingRows([a, answered, late], kept: ["d1", "b", "gone"])
+        #expect(rows == [.card(a), .departed(answered), .card(late)])
+        #expect(DecisionRow.emptyLine(.open, state: .complete, reachable: true, waited: false) == "都定完了")
+        #expect(DecisionRow.emptyLine(.settled, state: .complete, reachable: true, waited: false) == "还没有定过的事")
+        #expect(DecisionRow.emptyLine(.open, state: .partial, reachable: true, waited: true) == nil)
+        #expect(DecisionRow.emptyLine(.open, state: .reading, reachable: true, waited: false) == nil)
+        #expect(DecisionRow.emptyLine(.settled, state: .reading, reachable: true, waited: true) == "正在读取…")
+        #expect(DecisionRow.emptyLine(.open, state: .reading, reachable: false, waited: true) == nil)
+        #expect(DecisionRow.pinnedSubtitle(state: .complete, first: nil, last: "旧", waited: true) == "都定完了")
+        #expect(DecisionRow.pinnedSubtitle(state: .complete, first: a, last: nil, waited: false) == "a")
+        #expect(DecisionRow.pinnedSubtitle(state: .partial, first: a, last: "旧", waited: true) == "旧")
+        #expect(DecisionRow.pinnedSubtitle(state: .reading, first: nil, last: nil, waited: false) == nil)
+        #expect(DecisionRow.pinnedSubtitle(state: .partial, first: a, last: nil, waited: true) == "正在读取…")
+    }
+
+    @Test func theCountWaitsForAWholeReadAndAPartialReadIsReadAgain() async throws {
+        let (model, transport, _, token) = try setup(gatedBackoff: true); defer { try? FileManager.default.removeItem(at: token) }
+        model.selectSession(nil, load: false)
+        #expect(model.decisionsReadState == .reading && model.pendingDecisionCount == nil)
+        var partial = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 3,
+            "objects": ["bots": [bot()], "sessions": [session()], "tasks": [], "decisions": [decision(), decision("d2")]]])
+        partial.unreadableDecisions = 1
+        model.apply(.snapshot(partial))
+        #expect(model.decisionsReadState == .partial && model.pendingDecisionCount == nil)
+        try await transport.waitForBackoff(after: 0)  // the calibration loop read again and waits to retry
+        #expect(await transport.snapshotCount() == 1)
+        await transport.includeDecisions()
+        await transport.releaseBackoff()
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
+        #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 1)
+        #expect(model.openDecisions.map(\.id) == ["d2"] && model.settledDecisions.map(\.id) == ["d1"])
+        // A stream gap hides the count again until the calibration reads past it.
+        model.selectSession(nil, load: false)
+        await transport.setSnapshotWatermark(5)
+        model.apply(.skipped(.init(epoch: "e", seq: 5), sessionID: nil, turnID: nil))
+        #expect(model.decisionsReadState == .partial && model.pendingDecisionCount == nil)
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
+        #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 1)
+    }
+
+    @Test func aRefusedOrLapsedAnswerKeepsTheCardPendingWithItsPick() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        // A refusal keeps the card pending with its pick; nothing shows it as settled.
+        await transport.refuseAnswer(status: 409, code: "CONFLICT", message: "决定已过期")
+        model.choose("否", for: "d1")
+        await model.answer(model.decisions[0], option: "否")
+        #expect(model.decisions[0].state == "open" && model.choice(for: "d1") == "否" && !model.answerUnconfirmed("d1"))
+        #expect(DecisionRow.pendingRows(model.decisions, kept: ["d1", "d2"]) == [.card(model.decisions[0]), .card(model.decisions[1])])
+        // A lapsed confirmation: picking another option drops the old intent and its notice.
+        await transport.refuseAnswer(status: 403, code: "HUMAN_PROOF_REQUIRED", message: "HUMAN_PROOF_REQUIRED")
+        await model.answer(model.decisions[0], option: "否")
+        #expect(model.retryAnswerAvailable(for: "d1") && model.answerMessage("d1") != nil && !model.answerUnconfirmed("d1"))
+        model.choose("是", for: "d1")
+        #expect(!model.retryAnswerAvailable(for: "d1") && model.answerMessage("d1") == nil && model.choice(for: "d1") == "是")
+        // Picking an option that is not on the card, or on a card that is gone, does nothing.
+        model.choose("也许", for: "d1"); model.choose("是", for: "missing")
+        #expect(model.choice(for: "d1") == "是" && model.choice(for: "missing") == nil)
+    }
+
+    @Test func anUnconfirmedDeliveryLocksThePickUntilItsResultIsKnown() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        await transport.loseAnswer()
+        model.choose("是", for: "d1")
+        await model.answer(model.decisions[0], option: "是")
+        #expect(model.answerUnconfirmed("d1") && model.decisions[0].state == "open" && model.answerMessage("d1") == "没确认答复送到")
+        model.choose("否", for: "d1")
+        #expect(model.choice(for: "d1") == "是")
+        #expect(DecisionRow.pendingRows(model.decisions, kept: ["d1", "d2"]).first == .card(model.decisions[0]))
+        await model.retryAnswer("d1")  // the same request again; this time it lands
+        #expect(model.decisions[0].state == "answered" && !model.answerUnconfirmed("d1") && model.choice(for: "d1") == nil)
+    }
+
+    @Test func anUnconfirmedAnswerSettlesWhenItsCardLeavesThePendingTab() async throws {
+        var expired = decision(); expired["state"] = "expired"
+        let cases: [([String: Any], String?)] = [(decision(state: "answered"), nil), (expired, "答复没成功：决定已过期")]
+        for (event, notice) in cases {
+            let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+            await transport.loseAnswer()
+            await model.answer(model.decisions[0], option: "是")
+            #expect(model.answerUnconfirmed("d1") && model.answerMessage("d1") == "没确认答复送到")
+            model.apply(try streamEvent(1, event["state"] as? String == "expired" ? "decision.expired" : "decision.answered", event))
+            #expect(!model.answerUnconfirmed("d1") && !model.retryAnswerAvailable(for: "d1") && model.answerMessage("d1") == notice)
+        }
+    }
+
+    @Test func aConfirmedAnswerLeavesItsLineInPlace() async throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.choose("是", for: "d1")
+        await model.answer(model.decisions[0], option: "是")
+        #expect(model.decisions[0].state == "answered" && model.choice(for: "d1") == nil)
+        let rows = DecisionRow.pendingRows(model.decisions, kept: ["d1", "d2"])
+        #expect(rows == [.departed(model.decisions[0]), .card(model.decisions[1])])
+        #expect(DecisionRow.departedLine(model.decisions[0]) == "已答：是")
+    }
+
     @Test func aRefusedAnswerShowsTheServicesReasonAndTheEventStillLands() async throws {
         let (model, transport, proof, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         await transport.refuseAnswer(status: 409, code: "CONFLICT", message: "\u{1B}[31m决定已过期")
