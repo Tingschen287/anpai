@@ -971,15 +971,15 @@ private enum BackoffIssueScope {
         #expect(model.currentEchoes.first?.phase == .sent && !model.retrySendAvailable)
         try await BoundedWait.until("turn polls to finish") { await model.waitForPolls() }
     }
-    @Test func withoutAUsableConversationTheBoxTakesTextAndSendWaitsForAStart() async throws {
+    @Test func withoutAUsableConversationSendWaitsForAStart() async throws {
         let (model, transport, _, token) = try setup("ended"); defer { try? FileManager.default.removeItem(at: token) }
         model.draft = "先写着"
         #expect(model.canType && !model.canSend && model.canStartNewSession && model.sendBlockedReason == nil)
         await model.send()
         #expect(model.draft == "先写着" && model.currentEchoes.isEmpty)
-        model.selectSession(nil, load: false)
-        #expect(model.canType && !model.canSend && model.canStartNewSession && model.inputPlaceholder == "现在发不了，可以先写着")
         #expect(await transport.requests.filter { $0.httpMethod == "POST" }.isEmpty)
+        model.selectSession(nil, load: false)
+        #expect(!model.canType && !model.canSend && model.canStartNewSession && model.inputPlaceholder == nil)
     }
     @Test func theInputStaysWritableWhileItAnswersAndSaysWhySendWaits() async throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }

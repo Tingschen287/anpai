@@ -324,8 +324,9 @@ final class ConversationModel {
         let read = Set(history.map(\.id))
         return echoes.filter { $0.botID == selectedBotID && $0.sessionID == selectedSessionID && !read.contains($0.id) }
     }
-    /// The box takes text whenever a bot is open and the input is not held elsewhere; sending waits for canSend.
-    var canType: Bool { selectedBot != nil && !isReadOnly }
+    /// The box takes text once a conversation is open and the input is not held elsewhere; sending waits
+    /// for canSend. With no conversation there is nothing to keep the text, and starting one would leave it behind.
+    var canType: Bool { selectedBot != nil && selectedSession != nil && !isReadOnly }
     private var answering: Bool { activeTurn != nil || selectedSession?.state == "busy" }
     /// Shown in the empty input box.
     var inputPlaceholder: String? {
