@@ -154,18 +154,16 @@ struct WorkView: View {
                                 if let sentence = note.sentence {
                                     Text(sentence).foregroundStyle(ShellPalette.warningText(scheme == .dark))
                                 }
-                            }.transition(Motion.appear)
+                            }
                         } else if model.projectionUnavailable {
                             Text("项目状态暂不可用").foregroundStyle(ShellPalette.warningText(scheme == .dark))
-                                .transition(Motion.appear)
                         }
                         if model.dispatchBlocksUnavailable {
                             Text("读不到派工记录").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                                 .accessibilityIdentifier("work-dispatch-blocks-unavailable")
-                                .transition(Motion.appear)
                         }
                         if !model.dispatchBlocks.isEmpty {
-                            Text("派工受阻记录").font(.headline).transition(Motion.appear)
+                            Text("派工受阻记录").font(.headline)
                             ForEach(model.dispatchBlocks.reversed()) { block in
                                 VStack(alignment: .leading, spacing: Space.xs) {
                                     Text("\(dispatchRole(block.role)) · v\(block.task_revision) · \(SessionDate.label(block.created_at))")
@@ -175,7 +173,6 @@ struct WorkView: View {
                                     }
                                 }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                                     .accessibilityIdentifier("work-dispatch-block-\(block.id)")
-                                    .transition(Motion.appear)
                             }
                         }
                         Text("执行").font(.headline)
@@ -185,13 +182,11 @@ struct WorkView: View {
                                     Text("读不到执行记录").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                                     Button("重新读取") { Task { await model.refreshDetail() } }
                                         .accessibilityIdentifier("work-detail-retry")
-                                }.transition(Motion.appear)
+                                }
                             } else if model.detailPhase == .loading, model.detailShowsProgress {
                                 Text("正在读取执行记录…").foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                    .transition(Motion.appear)
                             } else if model.detailPhase == .loaded {
                                 Text("还没有执行记录").foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                    .transition(Motion.appear)
                             }
                         }
                         ForEach(Array(model.runs.enumerated()), id: \.element.id) { index, run in
@@ -223,19 +218,15 @@ struct WorkView: View {
                                         .accessibilityIdentifier("work-handoff-\(run.id)-\(ref.sha256)")
                                 }
                             }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                                .transition(Motion.appear)
                         }
                         Text("验收").font(.headline)
                         if model.reviews.isEmpty {
                             if model.detailPhase == .loading, model.detailShowsProgress {
                                 Text("正在读取验收记录…").foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                    .transition(Motion.appear)
                             } else if model.detailPhase == .failed {
                                 Text("读不到验收记录").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                                    .transition(Motion.appear)
                             } else if model.detailPhase == .loaded {
                                 Text("还没有验收记录").foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                    .transition(Motion.appear)
                             }
                         }
                         ForEach(model.reviews, id: \.id) { review in
@@ -246,20 +237,14 @@ struct WorkView: View {
                                 Spacer(); reference("查看", review.notes_ref)
                                     .accessibilityIdentifier("work-review-\(review.id)-notes")
                             }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-                                .transition(Motion.appear)
                         }
                         if !task.evidence.isEmpty {
-                            Text("证据").font(.headline).transition(Motion.appear)
+                            Text("证据").font(.headline)
                             ForEach(task.evidence, id: \.sha256) { ref in
                                 reference(ref.path, ref).accessibilityIdentifier("work-evidence-\(ref.sha256)")
-                                    .transition(Motion.appear)
                             }
                         }
                     }.font(.system(size: 13)).frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
-                        // What a read brings fades in (D5). Another task is another view, so
-                        // nothing of the last one lingers.
-                        .animation(Motion.animation(.micro), value: model.detailPhase)
-                        .id(task.id)
                 }
             } else { Text("选择一件活").foregroundStyle(ShellPalette.soft(scheme == .dark)).frame(maxWidth: .infinity, maxHeight: .infinity) }
         }

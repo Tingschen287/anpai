@@ -24,6 +24,20 @@ import Testing
         #expect(code.contains(".contentTransition(Motion.content(.number(Double(model.unreadableTasks))))"), "F3")
     }
 
+    /// What a read brings lands at once (§3.1–3.2). An animation on the detail would slide what is
+    /// already there, the evidence links included, and the micro curve stays on under 「减少动态效果」. A
+    /// windowless host runs no animation, so the source is checked: these are all the values one hangs on.
+    @Test func noAnimationHangsOnTheDetailsRead() throws {
+        let code = try workViews()
+        let calls = try NSRegularExpression(pattern: #"(?<!Motion)\.animation\s*\("#)
+        let known = try NSRegularExpression(pattern: #"(?<!Motion)\.animation\(Motion\.animation\(\.\w+\), value: ([\w.]+)\)"#)
+        let all = NSRange(code.startIndex..., in: code)
+        let values = known.matches(in: code, range: all).compactMap { Range($0.range(at: 1), in: code).map { String(code[$0]) } }
+        #expect(values.count == calls.numberOfMatches(in: code, range: all), "有一处动画没按这个写法，认不出它挂在哪")
+        // The toggle's icon, the failure count, the board's columns, a sheet body's own opacity.
+        #expect(values.sorted() == ["board", "model.unreadableTasks", "placement", "shown"])
+    }
+
     /// A card keeps one test id while it changes column: whatever held it leaves at once (§3.2). A
     /// windowless host removes at once anyway, so the source is checked for a transition that fades out.
     @Test func nothingThatHoldsACardFadesOut() throws {
@@ -105,7 +119,7 @@ import Testing
         #expect(view.placement != first)
     }
 
-    /// D5: what a read brings fades in, and is readable right after the change.
+    /// D5: no empty state before the read is done; what it brings is there right after.
     @Test func aDetailThatFinishesReadingIsReadableAtOnce() throws {
         let (model, token) = try model()
         defer { try? FileManager.default.removeItem(at: token) }
