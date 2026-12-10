@@ -300,17 +300,17 @@ struct WorkView: View {
                         }
                         Spacer()
                     }.frame(width: 180, alignment: .topLeading)
-                        // Only "状态不明" and "已取消" ever come and go. A column that goes fades
-                        // out with what it held.
-                        .transition(Motion.insert(.standard))
+                        // Only "状态不明" and "已取消" ever come and go. A column leaves at once: fading
+                        // out, it would keep the card that just moved, test id and all.
+                        .transition(Motion.appear)
                 }
             }.padding(Space.m)
                 .animation(Motion.animation(.structure), value: placement)
         }
     }
 
-    /// A card travels to its new column. The one it leaves behind in a column that stays goes at once,
-    /// so its test id isn't there twice.
+    /// A card travels to its new column. The one it leaves behind goes at once, so its test id is
+    /// never there twice.
     private func card(_ task: AnpaiAPI.Task) -> some View {
         let note = model.note(task)
         return Button { board = false; model.beginSelecting(task.id); Task { await model.refreshDetail() } } label: {

@@ -24,25 +24,28 @@ import Testing
         #expect(code.contains(".contentTransition(Motion.content(.number(Double(model.unreadableTasks))))"), "F3")
     }
 
-    /// A card keeps one test id while it changes column: it leaves at once (§3.2).
-    @Test func aCardThatChangesColumnIsReadableOnceInItsNewColumn() throws {
-        for reduced in [false, true] {
-            let shared = MotionSwitch.shared
-            let before = shared.override
-            shared.override = reduced
-            defer { shared.override = before }
-            let (model, token) = try model()
-            defer { try? FileManager.default.removeItem(at: token) }
-            model.listPhase = .loaded
-            model.tasks = [try task(state: "new")]
-            let host = host(WorkView(model: model))
-            #expect(count(host, id: "work-card-t1") == 1)
-            #expect(!texts(host).contains("已取消"))
-            model.tasks = [try task(state: "dropped")]
-            settle(host)
-            #expect(count(host, id: "work-card-t1") == 1)
-            #expect(texts(host).contains("已取消"))
-        }
+    /// A card keeps one test id while it changes column: whatever held it leaves at once (§3.2). A
+    /// windowless host removes at once anyway, so the source is checked for a transition that fades out.
+    @Test func nothingThatHoldsACardFadesOut() throws {
+        #expect(!(try workViews()).contains("Motion.insert("))
+    }
+
+    @Test func aCardThatChangesColumnIsReadableOnceAsColumnsComeAndGo() throws {
+        let (model, token) = try model()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.listPhase = .loaded
+        model.tasks = [try task(state: "new")]
+        let host = host(WorkView(model: model))
+        #expect(count(host, id: "work-card-t1") == 1)
+        #expect(!texts(host).contains("已取消"))
+        model.tasks = [try task(state: "dropped")]
+        settle(host)
+        #expect(count(host, id: "work-card-t1") == 1)
+        #expect(texts(host).contains("已取消"))
+        model.tasks = [try task(state: "running")]
+        settle(host)
+        #expect(count(host, id: "work-card-t1") == 1)
+        #expect(!texts(host).contains("已取消"))
     }
 
     /// H1: the words come from a flag the model already held back, so they are there on the first pass;
