@@ -31,7 +31,48 @@ private struct RailButtonBody: View {
             .background(RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous).fill(fill))
             .contentShape(RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
             .onHover { tracking = $0 }
-            .animation(.easeOut(duration: 0.12), value: lit)
+            .animation(Motion.animation(.micro), value: lit)
+    }
+}
+
+/// A row you can press: the hover fill under the mouse, fading in on the micro curve; the selection fill
+/// at once while pressed or when chosen. Only the fill changes, never the row's size or padding.
+/// `ListRow` draws its own selection, so a `ListRow` label needs only the default here.
+struct RowButtonStyle: ButtonStyle {
+    var selected = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        FillButtonBody(configuration: configuration, selected: selected, radius: Metrics.radius, bleed: 0)
+    }
+}
+
+/// A text button: the same fills, reaching a little past the words, so the layout does not move.
+struct TextButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        FillButtonBody(configuration: configuration, selected: false, radius: Space.xxs, bleed: Space.xxs)
+    }
+}
+
+private struct FillButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let selected: Bool
+    let radius: CGFloat
+    /// How far the fill reaches past the label on each side, without taking layout space.
+    let bleed: CGFloat
+    @State private var tracking = false
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        let dark = scheme == .dark
+        let fill: Color = selected || configuration.isPressed ? ShellPalette.selected(dark)
+            : tracking && enabled ? ShellPalette.hover(dark) : .clear
+        configuration.label
+            .opacity(enabled ? 1 : 0.5)
+            .background(RoundedRectangle(cornerRadius: radius, style: .continuous).fill(fill).padding(-bleed))
+            .contentShape(Rectangle())
+            .onHover { tracking = $0 }
+            .animation(Motion.animation(.micro), value: tracking)
     }
 }
 
