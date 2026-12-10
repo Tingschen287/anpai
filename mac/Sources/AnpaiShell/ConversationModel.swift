@@ -185,11 +185,18 @@ final class ConversationModel {
     private var decisionSnapshotCursor: AnpaiAPI.Cursor?
     private var streamDecisionCursors: [String: AnpaiAPI.Cursor] = [:]
     var unreadableSnapshotRows = 0
+    /// Decision rows the latest snapshot could not read. Only a fresh read of the snapshot brings them back.
+    private(set) var unreadableDecisions = 0
     var unreadableMessages = 0
     /// Whether an automatic re-read of the messages that did not come out is still running.
     var unreadableMessagesRereading: Bool { historyRereads.count > 0 }
-    /// Whether an automatic re-read of the snapshot rows that did not come out is still running.
-    var snapshotRereading: Bool { snapshotRereads.count > 0 }
+    /// 快照补读（首读那一次和「重新读取」）：300ms 内是空槽，超过才算在读给人看；读完收起。
+    enum SnapshotReread: Equatable { case none, slot, reading }
+    private(set) var snapshotReread: SnapshotReread = .none
+    private var snapshotRereadToken = 0
+    private var snapshotRereadSlot: Task<Void, Never>?
+    /// Whether a re-read of the snapshot rows that did not come out is still running.
+    var snapshotRereading: Bool { snapshotReread != .none }
     /// One automatic re-read per conversation: the first read that leaves messages out tries once more.
     private var unreadableRereadUsed = false
     /// Only the first snapshot read of a launch re-reads itself; later ones leave the entry to the reader.
@@ -295,9 +302,12 @@ final class ConversationModel {
     func answerMessage(_ decisionID: String) -> String? { answerNotices[decisionID] }
     /// An answer was sent and its result is not confirmed: the card keeps its option until it is.
     func answerUnconfirmed(_ decisionID: String) -> Bool { pendingAnswers[decisionID] != nil }
-    enum DecisionsReadState: Equatable { case reading, partial, complete }
+    /// `partial`: being read again (a snapshot re-read, or a stream gap). `unreadable`: the latest snapshot
+    /// left that many decisions out and nothing re-reads it; 「重新读取」 does.
+    enum DecisionsReadState: Equatable { case reading, partial, unreadable(Int), complete }
     /// Counts and「都定完了」need the whole list: a complete snapshot and no stream gap left to read again.
     var decisionsReadState: DecisionsReadState {
+        if unreadableDecisions > 0 { return snapshotRereading ? .partial : .unreadable(unreadableDecisions) }
         if decisionSnapshotCursor != nil && decisionCalibrationPending == nil { return .complete }
         return decisionsRead ? .partial : .reading
     }
@@ -305,6 +315,15 @@ final class ConversationModel {
     var settledDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state != "open" } }
     /// How many decisions wait for an answer; nil until the list has been read whole.
     var pendingDecisionCount: Int? { decisionsReadState == .complete ? openDecisions.count : nil }
+    /// The rail's dot on 对话: some decision waits, counted on a whole list.
+    var showsPendingDecisionDot: Bool { (pendingDecisionCount ?? 0) > 0 }
+    /// The shell's bottom line: what the snapshot left out once the automatic re-read did not bring it back.
+    /// While the 要你定 page is drawn and already says decisions did not come out, it says it alone (§24.3).
+    func snapshotFooterCount(decisionsPageShown: Bool) -> Int? {
+        guard unreadableSnapshotRows > 0, !snapshotRereading else { return nil }
+        if decisionsPageShown, case .unreadable = decisionsReadState { return nil }
+        return unreadableSnapshotRows
+    }
     func choice(for decisionID: String) -> String? {
         guard let option = decisionChoices[decisionID],
               decisions.contains(where: { $0.id == decisionID && $0.state == "open" && $0.options.contains(option) })
@@ -541,7 +560,7 @@ final class ConversationModel {
             sawFirstSnapshot = true
             if firstRead, snapshot.unreadableRows > 0, !snapshotRereading, calibrationTask == nil,
                calibrationPending.isEmpty, decisionCalibrationPending == nil {
-                snapshotRereads.track { [self] in await performSnapshotReread() }
+                startSnapshotReread()
             }
             if streamNotice?.category == .stream { streamNotice = nil }
             if !bots.contains(where: { $0.id == selectedBotID }) {
@@ -645,8 +664,9 @@ final class ConversationModel {
                 for decision in decisions where !previousDecisions.contains(decision) {
                     events.decisionChanged(decision)
                 }
-                let damagedDecisions = decisionCovered && snapshot.unreadableDecisions > 0
-                if decisionCovered && !damagedDecisions { decisionCalibrationPending = nil }
+                // The gap is read past. Decisions this read left out are not read again for it (X4):
+                // the page says how many, and 「重新读取」 reads them.
+                if decisionCovered { decisionCalibrationPending = nil }
                 let damagedSessions = !covered.isEmpty && snapshot.unreadableSessions > 0
                 if !covered.isEmpty && !damagedSessions {
                     let all = covered.keys.contains(nil)
@@ -672,7 +692,7 @@ final class ConversationModel {
                         calibrationPending.removeValue(forKey: id)
                     }
                 }
-                if damagedDecisions || damagedSessions { throw APIClientError.invalidResponse }
+                if damagedSessions { throw APIClientError.invalidResponse }
                 delay = .seconds(4)
             } catch {
                 guard !Task.isCancelled else { return }
@@ -689,11 +709,9 @@ final class ConversationModel {
                        at: cursor, watermark: &decisionSnapshotCursor, rows: &streamDecisionCursors)
         if freshDecisions {
             decisionsRead = true
-            // Decisions the service could not read are read again by the calibration loop;
-            // until a whole list arrives the count stays hidden.
-            if snapshot.unreadableDecisions > 0, !Self.covers(decisionCalibrationPending, cursor) {
-                decisionCalibrationPending = cursor
-            }
+            // Until a snapshot reads every decision the count stays hidden. Whichever read brings
+            // them back clears this at once: the first read's re-read, 「重新读取」, a reconnect, a gap.
+            unreadableDecisions = snapshot.unreadableDecisions
         }
         pruneDecisionState()
         unreadableSnapshotRows = snapshot.unreadableRows
@@ -995,7 +1013,26 @@ final class ConversationModel {
     /// 「重新读取」: reads the snapshot again. Rows that come out now replace what was missing.
     func rereadSnapshot() async {
         guard unreadableSnapshotRows > 0, !snapshotRereading else { return }
-        snapshotRereads.track { [self] in await performSnapshotReread() }
+        startSnapshotReread()
+    }
+    /// One read of the snapshot: the first read's own re-read, or 「重新读取」. It keeps an empty slot
+    /// for 300ms before it counts as reading, the way a newly opened conversation does.
+    private func startSnapshotReread() {
+        snapshotRereadToken += 1
+        let token = snapshotRereadToken
+        snapshotReread = .slot
+        snapshotRereadSlot?.cancel()
+        snapshotRereadSlot = Task { [weak self] in
+            try? await self?.slotDelay(Self.readSlotWindow)
+            guard !Task.isCancelled, let self, self.snapshotRereadToken == token, self.snapshotReread == .slot else { return }
+            self.snapshotReread = .reading
+        }
+        snapshotRereads.track { [self] in
+            await performSnapshotReread()
+            guard snapshotRereadToken == token else { return }
+            snapshotRereadSlot?.cancel(); snapshotRereadSlot = nil
+            snapshotReread = .none
+        }
     }
     private func performSnapshotReread() async {
         do {

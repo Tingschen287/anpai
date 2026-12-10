@@ -323,8 +323,11 @@ private actor ConversationTransport: APITransport {
     var holdCalibration = false
     var badBot = false
     var badCollections = false
+    /// Only the next snapshot has a decision row that cannot be read; its sessions read whole.
+    var badDecisions = false
     func breakBot() { badBot = true }
     func breakCollections() { badCollections = true }
+    func breakDecisions() { badDecisions = true }
     var calibrationResponse: CheckedContinuation<Void, Never>?
     var malformedMessage = false
     /// Only the next history read gets a row that cannot be read; a re-read after it comes out whole.
@@ -514,8 +517,8 @@ private actor ConversationTransport: APITransport {
             object = ["epoch": "e", "high_watermark": snapshotWatermark,
                       "objects": ["bots": badBot ? [[:], bot()] : [],
                                   "sessions": badCollections ? [[:]] : sessions, "tasks": [],
-                                  "decisions": badCollections ? [[:], decision("d2")] : decisions]]
-            badCollections = false
+                                  "decisions": badCollections || badDecisions ? [[:], decision("d2")] : decisions]]
+            badCollections = false; badDecisions = false
             if holdCalibration {
                 holdCalibration = false
                 await withCheckedContinuation { continuation in
@@ -634,17 +637,21 @@ private actor ConversationTransport: APITransport {
     }
 }
 @MainActor private func setup(_ state: String = "idle", proof: ProofStub = ProofStub(), clock: LeaseClock? = nil,
-                             gatedBackoff: Bool = false) throws -> (ConversationModel, ConversationTransport, ProofStub, URL) {
+                             gatedBackoff: Bool = false, slot: TestLatch? = nil) throws -> (ConversationModel, ConversationTransport, ProofStub, URL) {
     let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try Data("fixture-only".utf8).write(to: token)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
     let transport = ConversationTransport()
     let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+    // A given latch stands in for the 300ms reading slots: they end when the test opens it.
+    let slotDelay: @Sendable (Duration) async throws -> Void = { duration in
+        if let slot { try await slot.wait(limit: .seconds(5)) } else { try await Task.sleep(for: duration) }
+    }
     // A gated model parks each backoff window in the transport until the test releases it.
     let model = gatedBackoff
         ? ConversationModel(client: client, proof: proof, now: { clock?.date ?? Date() },
-                            pause: { try await transport.pauseBackoff($0) })
-        : ConversationModel(client: client, proof: proof, now: { clock?.date ?? Date() })
+                            pause: { try await transport.pauseBackoff($0) }, slotDelay: slotDelay)
+        : ConversationModel(client: client, proof: proof, now: { clock?.date ?? Date() }, slotDelay: slotDelay)
     model.bots = [try decoded(AnpaiAPI.Bot.self, bot())]
     model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: state))]
     model.decisions = [try decoded(AnpaiAPI.Decision.self, decision()), try decoded(AnpaiAPI.Decision.self, decision("d2"))]
@@ -1719,23 +1726,73 @@ private enum BackoffIssueScope {
         #expect(DecisionRow.pinnedSubtitle(state: .partial, first: a, last: "旧", waited: true) == "旧")
         #expect(DecisionRow.pinnedSubtitle(state: .reading, first: nil, last: nil, waited: false) == nil)
         #expect(DecisionRow.pinnedSubtitle(state: .partial, first: a, last: nil, waited: true) == "正在读取…")
+        // §24.2：补不上、不在读了：有上一次的标题照旧，没有就说没读出来；页签空着也不写「都定完了」。
+        #expect(DecisionRow.pinnedSubtitle(state: .unreadable(2), first: a, last: "旧", waited: true) == "旧")
+        #expect(DecisionRow.pinnedSubtitle(state: .unreadable(2), first: a, last: nil, waited: false) == "有决定没读出来")
+        #expect(DecisionRow.emptyLine(.open, state: .unreadable(2), reachable: true, waited: true) == nil)
+        #expect(DecisionRow.emptyLine(.settled, state: .unreadable(2), reachable: true, waited: true) == nil)
     }
 
+    // §24.1、§24.2、§24.5：页里那一行。在读没过 300ms 不写，过了写在读；补不上写几个；只有流断档照第 23.1 节。
+    @Test func theDecisionsPageSaysWhatDidNotComeOut() {
+        let cases: [(ConversationModel.DecisionsReadState, ConversationModel.SnapshotReread, DecisionRow.ReadLine?)] = [
+            (.partial, .slot, nil),
+            (.partial, .reading, .rereading),
+            (.unreadable(2), .none, .unreadable(2)),
+            (.partial, .none, .rereading),
+            (.complete, .reading, nil),
+            (.reading, .none, nil),
+        ]
+        for (state, reread, line) in cases {
+            #expect(DecisionRow.readLine(state, reread: reread) == line, "\(state) \(reread)")
+        }
+    }
+
+    // X4 + §24：启动首读有决定读不出，照 X4 自动补读一次；补读又读到坏行就停下写几个，不再循环；
+    // 点「重新读取」读全了，计数和小点马上就有。首读按服务发来的样子解码：坏一行决定，两个数都算上。
     @Test func theCountWaitsForAWholeReadAndAPartialReadIsReadAgain() async throws {
-        let (model, transport, _, token) = try setup(gatedBackoff: true); defer { try? FileManager.default.removeItem(at: token) }
+        let slot = TestLatch()
+        let (model, transport, _, token) = try setup(gatedBackoff: true, slot: slot)
+        defer { try? FileManager.default.removeItem(at: token) }
         model.selectSession(nil, load: false)
         #expect(model.decisionsReadState == .reading && model.pendingDecisionCount == nil)
-        var partial = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 3,
-            "objects": ["bots": [bot()], "sessions": [session()], "tasks": [], "decisions": [decision(), decision("d2")]]])
-        partial.unreadableDecisions = 1
-        model.apply(.snapshot(partial))
-        #expect(model.decisionsReadState == .partial && model.pendingDecisionCount == nil)
-        try await transport.waitForBackoff(after: 0)  // the calibration loop read again and waits to retry
-        #expect(await transport.snapshotCount() == 1)
         await transport.includeDecisions()
-        await transport.releaseBackoff()
+        await transport.breakCollections()
+        let first = try await model.client.streamSnapshot()
+        #expect(first.unreadableRows == 2 && first.unreadableDecisions == 1 && first.unreadableSessions == 1)
+        await transport.breakCollections()  // the automatic re-read finds the same rows broken
+        await transport.pauseCalibration()  // and is held until the test lets it answer
+        model.apply(.snapshot(first))
+        try await transport.waitForHeldCalibration(after: 0)
+        // While it reads: nothing in the first 300ms, then the reading line; never the bottom line.
+        #expect(model.snapshotReread == .slot && model.decisionsReadState == .partial && model.pendingDecisionCount == nil)
+        #expect(DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) == nil)
+        #expect(model.snapshotFooterCount(decisionsPageShown: false) == nil)
+        #expect(model.snapshotFooterCount(decisionsPageShown: true) == nil)
+        slot.open()
+        try await BoundedWait.until("the re-read to say it is reading", limit: .seconds(5)) {
+            while await model.snapshotReread != .reading { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        #expect(DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) == .rereading)
+        #expect(model.snapshotFooterCount(decisionsPageShown: false) == nil)
+        await transport.finishCalibration()
+        try await BoundedWait.until("the automatic re-read to end") { await model.waitForSnapshotRereads() }
+        // Read once and stopped: no calibration loop, no backoff. The page says how many; it alone while drawn.
         try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
-        #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 1)
+        #expect(await transport.snapshotCount() == 2)
+        #expect(await transport.backoffDelays.isEmpty)
+        #expect(model.snapshotReread == .none && model.decisionsReadState == .unreadable(1))
+        #expect(model.pendingDecisionCount == nil && !model.showsPendingDecisionDot)
+        #expect(DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) == .unreadable(1))
+        #expect(model.snapshotFooterCount(decisionsPageShown: false) == 2)
+        #expect(model.snapshotFooterCount(decisionsPageShown: true) == nil)
+        // 「重新读取」 reads it whole: the count and the dot are there as soon as it ends.
+        await model.rereadSnapshot()
+        try await BoundedWait.until("the re-read to end") { await model.waitForSnapshotRereads() }
+        #expect(await transport.snapshotCount() == 3)
+        #expect(await transport.backoffDelays.isEmpty)
+        #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 1 && model.showsPendingDecisionDot)
+        #expect(model.snapshotFooterCount(decisionsPageShown: true) == nil && model.unreadableSnapshotRows == 0)
         #expect(model.openDecisions.map(\.id) == ["d2"] && model.settledDecisions.map(\.id) == ["d1"])
         // A stream gap hides the count again until the calibration reads past it.
         model.selectSession(nil, load: false)
@@ -1744,6 +1801,46 @@ private enum BackoffIssueScope {
         #expect(model.decisionsReadState == .partial && model.pendingDecisionCount == nil)
         try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 1)
+    }
+
+    // §24.2：断档补读读到有决定读不出的快照，这个断档算补上了；不再为决定一直重读，留给「重新读取」。
+    @Test func aGapReadThatLeavesDecisionsOutIsNotReadAgainForThem() async throws {
+        let (model, transport, _, token) = try setup(gatedBackoff: true); defer { try? FileManager.default.removeItem(at: token) }
+        model.selectSession(nil, load: false)
+        await transport.includeDecisions()
+        await transport.breakDecisions()
+        model.apply(.skipped(.init(epoch: "e", seq: 2), sessionID: nil, turnID: nil))
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
+        #expect(await transport.snapshotCount() == 1)
+        #expect(await transport.backoffDelays.isEmpty)
+        #expect(model.decisionsReadState == .unreadable(1) && model.unreadableSnapshotRows == 1)
+        #expect(model.snapshotFooterCount(decisionsPageShown: true) == nil)
+        #expect(model.snapshotFooterCount(decisionsPageShown: false) == 1)
+        await model.rereadSnapshot()
+        try await BoundedWait.until("the re-read to end") { await model.waitForSnapshotRereads() }
+        #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 1 && model.showsPendingDecisionDot)
+        #expect(await transport.snapshotCount() == 2)
+        #expect(await transport.backoffDelays.isEmpty)
+    }
+
+    // X4：重连后的快照里有决定读不出，不自动补读，直接写几个；之前读全过也不再当成读全。
+    @Test func aLaterSnapshotWithUnreadableDecisionsIsNotReadAgainByItself() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.selectSession(nil, load: false)
+        let whole = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 3,
+            "objects": ["bots": [bot()], "sessions": [session()], "tasks": [], "decisions": [decision(), decision("d2")]]])
+        model.apply(.snapshot(whole))
+        #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 2 && model.showsPendingDecisionDot)
+        await transport.setSnapshotWatermark(4)
+        await transport.includeDecisions()
+        await transport.breakDecisions()
+        let later = try await model.client.streamSnapshot()
+        #expect(later.unreadableRows == 1 && later.unreadableDecisions == 1)
+        model.apply(.snapshot(later))
+        #expect(!model.snapshotRereading && model.decisionsReadState == .unreadable(1))
+        #expect(model.pendingDecisionCount == nil && !model.showsPendingDecisionDot)
+        try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
+        #expect(await transport.snapshotCount() == 1)
     }
 
     @Test func aRefusedOrLapsedAnswerKeepsTheCardPendingWithItsPick() async throws {

@@ -45,7 +45,7 @@ public struct ShellView: View {
                 HStack(spacing: 0) {
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
                              preferences: preferences, state: state,
-                             pendingDecisions: (conversation.pendingDecisionCount ?? 0) > 0)
+                             pendingDecisions: conversation.showsPendingDecisionDot)
                         .frame(width: layout.rail)
                     if state.showsBoard {
                         // The board takes the columns' place; its own back button (and Esc)
@@ -105,10 +105,12 @@ public struct ShellView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                // 自动补读一次还补不上才写这一行；补读期间不闪。
-                if conversation.unreadableSnapshotRows > 0, !conversation.snapshotRereading {
+                // 自动补读一次还补不上才写这一行；补读期间不闪。「要你定」页真画着、页里已说决定没读出来时只留页里那句。
+                let decisionsPageShown = !state.showsBoard && !state.showsWork && !eventsShown
+                    && state.route.section == .conversation && decisionsShown
+                if let count = conversation.snapshotFooterCount(decisionsPageShown: decisionsPageShown) {
                     HStack(spacing: Space.xs) {
-                        Text("有 \(conversation.unreadableSnapshotRows) 项没读出来").font(.caption)
+                        Text("有 \(count) 项没读出来").font(.caption)
                         Button("重新读取") { Task { await conversation.rereadSnapshot() } }
                             .accessibilityIdentifier("shell-snapshot-reread")
                     }

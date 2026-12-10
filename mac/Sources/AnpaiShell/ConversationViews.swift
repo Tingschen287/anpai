@@ -179,11 +179,29 @@ enum DecisionRow {
     }
 
     /// The pinned row's second line. Until the decisions are read whole it keeps the last
-    /// title it showed, or stays blank for 300 ms and then says it is reading.
+    /// title it showed, or stays blank for 300 ms and then says it is reading. Once a read
+    /// has left decisions out and nothing reads again, it says so instead (§24.2).
     static func pinnedSubtitle(state: ConversationModel.DecisionsReadState, first: AnpaiAPI.Decision?,
                                last: String?, waited: Bool) -> String? {
-        guard state == .complete else { return last ?? (waited ? "正在读取…" : nil) }
-        return first.map(pinnedTitle) ?? "都定完了"
+        switch state {
+        case .complete: return first.map(pinnedTitle) ?? "都定完了"
+        case .unreadable: return last ?? "有决定没读出来"
+        case .reading, .partial: return last ?? (waited ? "正在读取…" : nil)
+        }
+    }
+
+    /// The page's line above the cards while decisions are missing (§24.1, §24.2).
+    enum ReadLine: Equatable { case rereading, unreadable(Int) }
+
+    /// A snapshot re-read says it is reading only after its 300 ms slot; one that left decisions out
+    /// and stopped says how many. A stream gap alone keeps the reading line (§23.1).
+    static func readLine(_ state: ConversationModel.DecisionsReadState,
+                         reread: ConversationModel.SnapshotReread) -> ReadLine? {
+        switch state {
+        case .unreadable(let count): return .unreadable(count)
+        case .partial: return reread == .slot ? nil : .rereading
+        case .reading, .complete: return nil
+        }
     }
 
     enum Tab { case open, settled }
@@ -193,7 +211,7 @@ enum DecisionRow {
     static func emptyLine(_ tab: Tab, state: ConversationModel.DecisionsReadState, reachable: Bool, waited: Bool) -> String? {
         switch state {
         case .complete: return tab == .open ? "都定完了" : "还没有定过的事"
-        case .partial: return nil
+        case .partial, .unreadable: return nil
         case .reading: return reachable && waited ? "正在读取…" : nil
         }
     }
@@ -785,8 +803,19 @@ struct DecisionsView: View {
                         if let connection = model.connection.displayText {
                             Text(connection).foregroundStyle(ShellPalette.blockedText(dark))
                         }
-                        if model.decisionsReadState == .partial {
-                            Text("有决定没读出来，正在重新读取").foregroundStyle(ShellPalette.soft(dark))
+                        if let line = DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) {
+                            switch line {
+                            case .rereading:
+                                Text("有决定没读出来，正在重新读取").foregroundStyle(ShellPalette.soft(dark))
+                            case .unreadable(let count):
+                                HStack(spacing: Space.xs) {
+                                    Text("有 \(count) 个决定没读出来")
+                                    Button("重新读取") { Task { await model.rereadSnapshot() } }
+                                        .accessibilityIdentifier("decisions-snapshot-reread")
+                                }
+                                .foregroundStyle(ShellPalette.blockedText(dark))
+                                .accessibilityIdentifier("decisions-snapshot-failures")
+                            }
                         }
                         if tab == .open {
                             ForEach(DecisionRow.pendingRows(model.decisions, kept: kept)) { row in
