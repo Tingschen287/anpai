@@ -38,7 +38,7 @@ public struct ListColumn: View {
                             BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
                         }
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RowButtonStyle())
                     .accessibilityIdentifier("lead-main")
                     ListRow(title: "要你定", selected: false) {
                         ZStack {
@@ -61,7 +61,8 @@ public struct ListColumn: View {
     }
 }
 
-/// One list row: an icon, a title, the selection fill when chosen.
+/// One list row: an icon, a title, the selection fill when chosen. Inside a `RowButtonStyle` button the
+/// style adds hover and press under it; the row keeps its size and padding either way.
 struct ListRow<Icon: View>: View {
     let title: String
     let selected: Bool

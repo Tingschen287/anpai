@@ -483,5 +483,6 @@ class Service:
     def app_env(self):
         env = clean_env()
         env.update(ANPAI_TEST_MODE='1', ANPAI_PACKAGE_TEST_MODE='1', ANPAI_DATA_DIR=str(self.data),
-                   ANPAI_API_PORT=str(self.port), ANPAI_WORKSPACE=str(self.workspace), PYTHONDONTWRITEBYTECODE='1')
+                   ANPAI_API_PORT=str(self.port), ANPAI_WORKSPACE=str(self.workspace), PYTHONDONTWRITEBYTECODE='1',
+                   ANPAI_FRAME_LOG=str(HERE / 'results' / 'LAST-FRAMES.jsonl'))
         return env
