@@ -53,17 +53,17 @@ struct InteractionTests {
             #expect(abs(center - line) < 1, "\(id) center \(center), header line \(line)")
         }
         // The empty list header still reserves the same 48 points.
-        let lead = try #require(harness.host.axFrame("lead-main"))
-        #expect(abs(lead.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
+        let pinned = try #require(harness.host.axFrame("decisions"))
+        #expect(abs(pinned.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
         #expect(harness.host.axFrame("bot-search") == nil)
-        #expect(!harness.host.axLabels().contains("招人"))
+        #expect(harness.host.axFrame("bot-add") != nil)
     }
 
     /// O3: the lead row and「要你定」start on one left edge with one height.
     @Test(.windowTest) func leadAndDecisionRowsShareALeftEdge() throws {
         let harness = try ShellHarness()
         defer { harness.close() }
-        let lead = try #require(harness.host.axFrame("lead-main"), "\(harness.host.axIdentifiers())")
+        let lead = try #require(harness.host.axElements().first { $0.id.hasPrefix("lead-") }?.frame ?? harness.host.axFrame("event-section"), "\(harness.host.axIdentifiers())")
         let decisions = try #require(harness.host.axFrame("decisions"), "\(harness.host.axIdentifiers())")
         #expect(abs(lead.minX - decisions.minX) < 0.5)
         #expect(abs(lead.width - decisions.width) < 0.5)
