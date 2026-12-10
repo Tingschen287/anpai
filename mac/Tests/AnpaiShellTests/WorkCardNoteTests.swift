@@ -361,14 +361,14 @@ import Testing
             try press(page)
             let initial = accessibilityNodes(host)
             if page == "event-section" { #expect(initial.contains { $0.accessibilityIdentifier?() == "event-title" }) }
-            else { #expect(initial.contains { accessibilityText($0) == "暂无决定" }) }
+            else { #expect(initial.contains { $0.accessibilityIdentifier?() == "decisions-tab-open" }) }
             try press("work-section")
             try press("work-open-conversation")
             let result = accessibilityNodes(host)
             #expect(!state.showsWork)
             #expect(state.route.section == .conversation)
             #expect(!result.contains { $0.accessibilityIdentifier?() == "event-title" })
-            #expect(!result.contains { accessibilityText($0) == "暂无决定" })
+            #expect(!result.contains { $0.accessibilityIdentifier?() == "decisions-tab-open" })
         }
     }
 

@@ -521,14 +521,8 @@ def probe_now(action, label, timeout=30):
 
 class ConfirmationReceiptTests(unittest.TestCase):
     def test_signed_confirmation_uses_matching_receipt_after_ax_error(self):
-        # m1-4/m1-7: the standard window has answer rows and no remaining modal.
-        after = {'nodes': [
-            {'role': 'AXApplication', 'parent': None},
-            {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
-            {'role': 'AXScrollArea', 'parent': 1},
-            *({'role': 'AXStaticText', 'parent': 2, 'value_length': n, 'enabled': True}
-              for n in (3, 1, 3, 5, 10)),
-        ]}
+        # m1-4/m1-7: the card's own button submits the pick, no dialog. An AX error on that
+        # press may still have taken effect, so it is pressed once and the receipt decides.
         decision = {'id': 'fixture-decision', 'context': 'UI问题', 'options': ['A', 'B'], 'state': 'open'}
         signed = {**decision, 'state': 'answered', 'answer': 'B', 'answered_via': 'mac_signed', 'answered_by': 'fixture'}
         for changes in ({}, {'id': 'other'}, {'answer': 'A'}, {'answered_via': None}, {'answered_by': None}):
@@ -537,19 +531,13 @@ class ConfirmationReceiptTests(unittest.TestCase):
                 service.get.side_effect = [{'items': [decision]}, {'items': [decision]},
                                            *[{'items': [{**signed, **changes}]}] * 3]
                 ui = runtime.UI(ax, service, {})
-                nodes = [{'role': 'AXSheet', 'parent': 1}]
-                clicks = []
+                presses = []
 
                 def command(cmd, **args):
-                    if cmd in ('arm_confirmation', 'press', 'match'):
-                        return {'ok': True, 'matches': [True]}
-                    if any(node['role'] == 'AXSheet' for node in nodes):
-                        if cmd == 'confirm':
-                            clicks.append(cmd)
-                            nodes[:] = after['nodes']
-                            return {'ok': False, 'error': 'AX_-25204'}
-                        return {'ok': True}
-                    return {'ok': False, 'error': 'MODAL_NOT_FOUND'}
+                    if cmd == 'press' and args.get('id') == 'decision-fixture-decision-submit':
+                        presses.append(args['id'])
+                        return {'ok': False, 'error': 'AX_-25204'}
+                    return {'ok': True, 'matches': [True]}
 
                 ax.call.side_effect = command
                 with patch.object(runtime, 'wait_for', probe_now):
@@ -558,8 +546,8 @@ class ConfirmationReceiptTests(unittest.TestCase):
                             ui.answer(decision, 1)
                     else:
                         ui.answer(decision, 1)
-                self.assertEqual(clicks, ['confirm'])
-                self.assertEqual(ax.call.call_args_list.count(call('confirm')), 1)
+                self.assertEqual(presses, ['decision-fixture-decision-submit'])
+                self.assertNotIn('confirm', [entry.args[0] for entry in ax.call.call_args_list])
 
     def test_resumed_session_is_registered_before_later_ready_calls(self):
         # m1-8/new-session/m2-20: picker for multiple sessions, no start
