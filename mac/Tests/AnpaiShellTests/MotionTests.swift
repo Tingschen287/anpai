@@ -169,7 +169,7 @@ import Testing
         #expect(written == 0)
     }
 
-    /// A segment lasts while SwiftUI runs a curve: from its first animated frame to `quiet` after its last.
+    /// A segment lasts while SwiftUI runs a curve: from its first animated frame to its last.
     @Test func anAnimationSegmentLastsWhileSwiftUIRunsTheCurve() {
         var lines: [[String: Any]] = []
         let meter = FrameMeter(origin: 0) { data in
@@ -184,7 +184,53 @@ import Testing
         #expect(lines.count == 1)
         #expect(lines.first?["start_s"] as? Double == 0.5)
         let end = lines.first?["end_s"] as? Double ?? 0
-        #expect(end >= 0.7833 && end <= 0.8, "the last animated frame is 0.7333s")
+        #expect(end == 0.7333, "the last animated frame is 0.7333s")
+    }
+
+    /// The second review's replay at 60 Hz: the last animated frame is 1.200s, then plain frames at 1.2167s
+    /// and 1.2667s. The segment ends at 1.200s; the 50ms plain gap after it is not counted.
+    @Test func anAnimationSegmentEndsAtItsLastAnimatedFrame() {
+        var lines: [[String: Any]] = []
+        let meter = FrameMeter(origin: 0) { data in
+            if let line = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { lines.append(line) }
+        }
+        let refresh = 1.0 / 60
+        for step in 60...72 {
+            let time = Double(step) * refresh
+            meter.pulse.beat(at: time)
+            meter.frame(at: time, refresh: refresh)
+        }
+        meter.frame(at: 1.2167, refresh: refresh)
+        meter.frame(at: 1.2667, refresh: refresh)
+        #expect(lines.count == 1)
+        #expect(lines.first?["end_s"] as? Double == 1.2)
+        #expect(lines.first?["over_2x"] as? Int == 0)
+        #expect(lines.first?["ok"] as? Bool == true)
+        #expect(lines.first?["frames"] as? Int == 12)
+    }
+
+    /// A long plain frame between two animated ones is inside the animation, so it counts.
+    @Test func aLongFrameBetweenAnimatedFramesStillCounts() {
+        var lines: [[String: Any]] = []
+        let meter = FrameMeter(origin: 0) { data in
+            if let line = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { lines.append(line) }
+        }
+        let refresh = 1.0 / 60
+        for step in 60...66 {
+            let time = Double(step) * refresh
+            meter.pulse.beat(at: time)
+            meter.frame(at: time, refresh: refresh)
+        }
+        meter.frame(at: 1.15, refresh: refresh)
+        for time in [1.1667, 1.1833] {
+            meter.pulse.beat(at: time)
+            meter.frame(at: time, refresh: refresh)
+        }
+        for time in [1.2, 1.2167, 1.2333, 1.25, 1.2667] { meter.frame(at: time, refresh: refresh) }
+        #expect(lines.count == 1)
+        #expect(lines.first?["end_s"] as? Double == 1.1833)
+        #expect(lines.first?["over_2x"] as? Int == 1)
+        #expect(lines.first?["ok"] as? Bool == false)
     }
 
     /// With the meter on, `Motion` hands out curves wrapped for it; with it off, the curves themselves.
@@ -419,6 +465,8 @@ import Testing
             Motion.withoutAnimation { history = rows }
             LoadingSlot(reading: graph.reading == .projects) { Text("x") }
             LoadingSlot(waited: model.listShowsProgress) { Text("x") }
+            .animation(Motion.animation /* 注释 */ (.micro), value: lit)
+            withAnimation(Motion.animation /* 注释 */ (.standard)) { open = true }
             // withAnimation(.spring) in a comment is only a word.
             Text("withAnimation(.spring) in a string")
             """
@@ -625,7 +673,7 @@ enum MotionSourceGuard {
                 let call = snippet(range).filter { !$0.isWhitespace }
                 let arguments = argumentList(text, from: range.location + range.length)
                 let first = arguments.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !first.hasPrefix("Motion.") {
+                if first.range(of: #"^Motion\s*\."#, options: .regularExpression) == nil {
                     found.append("\(call)\(first) — takes no curve or transition from Motion")
                 } else if !isOneLookup(first) {
                     found.append("\(call)\(first) — changes what Motion gave")
@@ -644,10 +692,11 @@ enum MotionSourceGuard {
         return found
     }
 
-    /// `Motion.name` or `Motion.name(…)` and nothing after it: no fallback, no added transition.
+    /// `Motion.name` or `Motion.name(…)` and nothing after it: no fallback, no added transition. Spaces,
+    /// and comments (already spaces here), may sit around the dot and before the parenthesis.
     static func isOneLookup(_ argument: String) -> Bool {
-        guard let head = argument.range(of: #"^Motion\.[A-Za-z_]\w*"#, options: .regularExpression) else { return false }
-        let rest = Array(argument[head.upperBound...])
+        guard let head = argument.range(of: #"^Motion\s*\.\s*[A-Za-z_]\w*"#, options: .regularExpression) else { return false }
+        let rest = Array(argument[head.upperBound...].drop(while: \.isWhitespace))
         if rest.isEmpty { return true }
         guard rest.first == "(" else { return false }
         var depth = 0

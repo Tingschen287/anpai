@@ -9,9 +9,10 @@ import SwiftUI
 /// It has no interface and no accessibility element.
 ///
 /// Frames are taken from the window's display link and grouped into segments. An animation segment
-/// lasts while SwiftUI actually runs a curve `Motion` handed out: each frame it runs one is a beat, and
-/// the segment ends `quiet` after the last beat. Looking a curve up, a redraw, or words waiting hidden
-/// are not beats. A stream segment lasts while the conversation says a turn is streaming. Each segment
+/// lasts while SwiftUI actually runs a curve `Motion` handed out: a frame it runs one in is an animated
+/// frame. The segment runs from its first animated frame to its last; a plain frame between two animated
+/// ones counts, plain frames after the last don't. It is written once `quietFrames` plain frames and
+/// `quiet` seconds have passed. Looking a curve up, a redraw, or words waiting hidden animate nothing. A stream segment lasts while the conversation says a turn is streaming. Each segment
 /// is appended as one JSON line when it ends, so a crash keeps the segments before it. Launch empties
 /// the file.
 /// The pass lines are audit-2 §1.7's: no frame longer than two refresh intervals in an animation,
@@ -58,8 +59,10 @@ import SwiftUI
         shared?.stream(active, at: CACurrentMediaTime())
     }
 
-    /// How long after its last beat an animation segment ends.
+    /// How long an animation segment waits after its last animated frame before it is written.
     static let quiet = 0.05
+    /// How many plain frames an animation segment waits for before it is written.
+    static let quietFrames = 2
 
     /// Beats from frames SwiftUI animated, taken by each `frame(at:refresh:)`.
     let pulse = FramePulse()
@@ -70,6 +73,11 @@ import SwiftUI
         var refresh = 0.0
         var intervals: [Double] = []
         var duringStream = false
+        /// Animation only: plain frames since the last animated one, counted if another animated frame comes.
+        var pending: [Double] = []
+        var pendingDuringStream = false
+        var lastAnimated = 0.0
+        var plainFrames = 0
     }
 
     private let origin: Double
@@ -82,17 +90,6 @@ import SwiftUI
         self.write = write
     }
 
-    /// SwiftUI animated frames from `start` to `last`.
-    func markAnimation(from start: Double, to last: Double) {
-        let end = last + Self.quiet
-        if var segment = open[.animation] {
-            segment.end = max(segment.end ?? end, end)
-            open[.animation] = segment
-        } else {
-            open[.animation] = Segment(start: start, end: end)
-        }
-    }
-
     func stream(_ active: Bool, at time: Double) {
         if active {
             if open[.stream] == nil { open[.stream] = Segment(start: time) } else { open[.stream]?.end = nil }
@@ -103,22 +100,45 @@ import SwiftUI
 
     /// A frame was shown at `time`, on a display that refreshes every `refresh` seconds.
     func frame(at time: Double, refresh: Double) {
-        if let beats = pulse.take() { markAnimation(from: beats.first, to: beats.last) }
+        let animated = pulse.take()
+        if let animated, open[.animation] == nil { open[.animation] = Segment(start: animated.first) }
         defer { last = time }
         let streaming = open[.stream] != nil
         for kind in Kind.allCases {
             guard var segment = open[kind] else { continue }
             if let last, time > segment.start {
-                segment.intervals.append(time - last)
+                if kind == .animation {
+                    segment.pending.append(time - last)
+                    if streaming { segment.pendingDuringStream = true }
+                } else {
+                    segment.intervals.append(time - last)
+                }
                 segment.refresh = refresh
-                if kind == .animation, streaming { segment.duringStream = true }
             }
-            if let end = segment.end, time >= end {
+            if kind == .animation {
+                if animated != nil {
+                    // An animated frame: the plain frames since the last one were inside the animation.
+                    segment.intervals += segment.pending
+                    segment.duringStream = segment.duringStream || segment.pendingDuringStream
+                    segment.pending = []
+                    segment.pendingDuringStream = false
+                    segment.lastAnimated = time
+                    segment.plainFrames = 0
+                } else {
+                    segment.plainFrames += 1
+                }
+                if segment.plainFrames >= Self.quietFrames, time - segment.lastAnimated >= Self.quiet {
+                    // Ends at its last animated frame; the plain frames after it are left out.
+                    open[kind] = nil
+                    record(kind, segment, at: segment.lastAnimated)
+                    continue
+                }
+            } else if let end = segment.end, time >= end {
                 open[kind] = nil
                 record(kind, segment, at: time)
-            } else {
-                open[kind] = segment
+                continue
             }
+            open[kind] = segment
         }
     }
 
