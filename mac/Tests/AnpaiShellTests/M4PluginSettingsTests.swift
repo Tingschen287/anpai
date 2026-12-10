@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import Observation
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -360,6 +362,22 @@ private func makeSettingsClient(_ transport: SettingsTransport) throws -> (APICl
 
 private func bodyObject(_ data: Data) throws -> [String: Any] {
     try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+}
+
+@MainActor
+private func reworkFields(in view: NSView) -> [NSTextField] {
+    var result = (view as? NSTextField).map { [$0] } ?? []
+    result.append(contentsOf: view.subviews.flatMap { reworkFields(in: $0) })
+    return result
+}
+
+@MainActor
+private func reworkHost(_ model: PluginSettingsModel) -> NSView {
+    _ = NSApplication.shared
+    let host = NSHostingView(rootView: PluginSettingsView(model: model))
+    host.frame = NSRect(x: 0, y: 0, width: 600, height: 600)
+    host.layoutSubtreeIfNeeded()
+    return host
 }
 
 // Observe model changes instead of guessing when a reload has finished.
@@ -835,6 +853,244 @@ struct M4PluginSettingsTests {
         #expect(model.plugins.contains { $0.id == "schedule" && $0.bundled })
         writes = await transport.writes()
         #expect(writes.count == 1)
+    }
+
+    @MainActor @Test func pluginPresentationAndPlanWarnings() async throws {
+        let transport = SettingsTransport()
+        let dingtalk = try pluginJSON("dingtalk", name: "DingTalk Synthetic Source")
+        let graph = try pluginJSON("graph", name: "Graph")
+        let workspace = try pluginJSON("workspace", name: "工作空间规约", enabled: false,
+                                       permissions: ["actions.invoke"])
+        let schedule = try pluginJSON("schedule", name: "Schedule", enabled: true,
+                                      grants: ["events.emit"], permissions: ["events.emit"])
+        await transport.queue("GET", "/v1/plugins", [try reply(page([dingtalk, graph, workspace, schedule]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+
+        #expect(model.settingsPlugins.map(\.id) == ["graph", "workspace", "schedule"])
+        #expect(model.diagnosticPlugins.map(\.id) == ["dingtalk"])
+        #expect(model.diagnosticPlugins.first?.displayName == "钉钉测试来源（合成数据）")
+        #expect(model.entry("graph")?.displayName == "项目")
+        #expect(model.entry("schedule")?.displayName == "定时")
+        #expect(model.entry("workspace")?.displayName == "工作空间")
+        #expect(model.entry("workspace")?.bundled == true)
+        #expect(model.entry("workspace")?.canUninstall == false)
+        #expect(model.entry("workspace")?.displayPermissions == ["执行动作"])
+        #expect(model.entry("schedule")?.displayPermissions == ["发事件"])
+
+        model.startNewPlan()
+        let daily = try #require(model.planDraft)
+        #expect(model.planWarning(for: daily) == nil)
+        model.updatePlanDraft(kind: "health")
+        let health = try #require(model.planDraft)
+        #expect(model.planWarning(for: health) == "工作空间插件还没开，到点不会检查")
+        model.setEnabled("schedule", false)
+        await transport.queue("PATCH", "/v1/plugins/schedule", [
+            try reply(try pluginJSON("schedule", name: "Schedule", enabled: false,
+                                     grants: ["events.emit"], permissions: ["events.emit"], revision: 2)),
+        ])
+        await model.save("schedule")
+        #expect(model.planWarning(for: daily) == "定时插件还没开，计划到点不会跑")
+    }
+
+    @MainActor @Test func collapsingMoreDoesNotChangeWeeklySchedule() async throws {
+        let transport = SettingsTransport()
+        await transport.queue("GET", "/v1/plugins", [try reply(page([try pluginJSON("schedule")]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [
+            try reply(page([planJSON(id: "weekly", schedule: "15 9 * * 1", timezone: "Europe/London")])),
+        ])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+        model.beginPlanReschedule("weekly")
+        model.setPlanMoreExpanded(true)
+        let host = reworkHost(model)
+        #expect(reworkFields(in: host).contains { $0.placeholderString == "要写五段，例如 0 8 * * *" })
+        model.setPlanMoreExpanded(false)
+        host.layoutSubtreeIfNeeded()
+        #expect(model.planDraft?.schedule == "15 9 * * 1")
+        #expect(model.planDraft?.form.frequency == .weekly)
+        model.setPlanMoreExpanded(true)
+        model.updateCustomPlanSchedule("15 9 * * 2")
+        model.setPlanMoreExpanded(false)
+        #expect(model.planDraft?.schedule == "15 9 * * 2")
+        #expect(model.planDraft?.form.frequency == .custom)
+        withExtendedLifetime(host) {}
+    }
+
+    @MainActor @Test func savedPlansAndRescheduleShowTheirTimezones() async throws {
+        let transport = SettingsTransport()
+        await transport.queue("GET", "/v1/plugins", [try reply(page([try pluginJSON("schedule")]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([
+            planJSON(id: "taipei", schedule: "0 9 * * *", timezone: "Asia/Taipei"),
+            planJSON(id: "london", schedule: "0 9 * * *", timezone: "Europe/London"),
+        ]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+        let displays = model.plans.map(\.displayScheduleAndTimezone)
+        #expect(displays.contains("每天 09:00（Asia/Taipei）"))
+        #expect(displays.contains("每天 09:00（Europe/London）"))
+        model.beginPlanReschedule("london")
+        #expect(model.planDraft?.displayTimezone == "Europe/London")
+    }
+
+    @MainActor @Test func unconfirmedSavesOfferRetryOfOriginalBodies() async throws {
+        let transport = SettingsTransport()
+        let graph = try pluginJSON("graph", enabled: true)
+        let schedule = try pluginJSON("schedule", enabled: true, grants: ["events.emit"], permissions: ["events.emit"])
+        await transport.queue("GET", "/v1/plugins", [try reply(page([graph, schedule]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+
+        model.setEnabled("graph", false)
+        await transport.queue("PATCH", "/v1/plugins/graph", [try reply(try pluginJSON("graph", enabled: false, revision: 2))])
+        await transport.loseNextResponse("PATCH", "/v1/plugins/graph")
+        await model.save("graph")
+        model.setEnabled("graph", true)
+        var host = reworkHost(model)
+        #expect(model.saveTitle(for: "graph") == "再试一次")
+        await model.save("graph")
+        var writes = await transport.writes().filter { $0.method == "PATCH" }
+        #expect(writes.count == 2)
+        if writes.count == 2 {
+            #expect(writes[0].key == writes[1].key)
+            #expect(writes[0].body == writes[1].body)
+        }
+
+        model.startNewPlan()
+        model.updatePlanDraft(id: "retry-plan", schedule: "15 9 * * 1")
+        await transport.queue("POST", "/v1/plugins/schedule/plans", [
+            try reply(planJSON(id: "retry-plan", schedule: "15 9 * * 1"), status: 201),
+        ])
+        await transport.loseNextResponse("POST", "/v1/plugins/schedule/plans")
+        await model.savePlan()
+        model.updatePlanDraft(schedule: "20 10 * * *")
+        host = reworkHost(model)
+        #expect(model.planSaveTitle == "再试一次")
+        await model.savePlan()
+        writes = await transport.writes().filter { $0.method == "POST" }
+        #expect(writes.count == 2)
+        if writes.count == 2 {
+            #expect(writes[0].key == writes[1].key)
+            #expect(writes[0].body == writes[1].body)
+        }
+        withExtendedLifetime(host) {}
+    }
+
+    @MainActor @Test func confirmationWatermarkIsLabelledAsNominalSlot() async throws {
+        let transport = SettingsTransport()
+        var catchUp = planJSON(id: "catch-up")
+        catchUp["last_confirmed_nominal_utc"] = "2026-12-09T10:15:00Z"
+        var london = planJSON(id: "london", timezone: "Europe/London")
+        london["last_confirmed_nominal_utc"] = "2026-12-09T10:15:00Z"
+        let unconfirmed = planJSON(id: "unconfirmed")
+        await transport.queue("GET", "/v1/plugins", [try reply(page([try pluginJSON("schedule")]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [try reply(page([catchUp, london, unconfirmed]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+        #expect(model.plans.first { $0.id == "catch-up" }?.displayConfirmedLabel
+                == "12月9日 18:15 到点的那一次已经跑了")
+        #expect(model.plans.first { $0.id == "london" }?.displayConfirmedLabel
+                == "12月9日 10:15 到点的那一次已经跑了")
+        #expect(model.plans.first { $0.id == "unconfirmed" }?.displayConfirmedLabel == "还没确认跑过")
+    }
+
+    @MainActor @Test func unsavedCloseCanCancelOrDiscardWithoutWrites() async throws {
+        let transport = SettingsTransport()
+        let graph = try pluginJSON("graph", enabled: true)
+        await transport.queue("GET", "/v1/plugins", [try reply(page([graph]))])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let state = ShellState(preferences: ShellPreferences(defaults: defaults))
+        state.showsSettings = true
+        let presentation = SettingsPresentation()
+
+        model.setEnabled("graph", false)
+        presentation.requestClose(state: state, model: model)
+        #expect(state.showsSettings)
+        #expect(presentation.showsUnsavedCloseAlert)
+        #expect(presentation.unsavedCloseTitle(model) == "项目的改动还没保存")
+        presentation.cancelClose()
+        #expect(!presentation.showsUnsavedCloseAlert)
+        #expect(state.showsSettings)
+        #expect(model.isDirty("graph"))
+        #expect(await transport.writes().isEmpty)
+
+        presentation.requestClose(state: state, model: model)
+        presentation.discardAndClose(state: state, model: model)
+        #expect(!state.showsSettings)
+        #expect(!model.isDirty("graph"))
+        #expect(await transport.writes().isEmpty)
+
+        state.showsSettings = true
+        model.setEnabled("graph", false)
+        await transport.queue("PATCH", "/v1/plugins/graph", [
+            try reply(try pluginJSON("graph", enabled: false, revision: 2)),
+        ])
+        await transport.loseNextResponse("PATCH", "/v1/plugins/graph")
+        await model.save("graph")
+        model.setEnabled("graph", true)
+        #expect(await transport.writes().count == 1)
+        presentation.requestClose(state: state, model: model)
+        presentation.discardAndClose(state: state, model: model)
+        #expect(!state.showsSettings)
+        #expect(!model.hasUnsavedChanges)
+        #expect(await transport.writes().count == 1)
+
+        state.showsSettings = true
+        model.startNewPlan()
+        presentation.requestClose(state: state, model: model)
+        #expect(presentation.unsavedCloseTitle(model) == "定时计划还没保存")
+        presentation.discardAndClose(state: state, model: model)
+        #expect(!state.showsSettings)
+        #expect(model.planDraft == nil)
+        #expect(model.plans.isEmpty)
+        #expect(await transport.writes().count == 1)
+    }
+
+    @MainActor @Test func latePlanReplayDoesNotReplaceNewerRevision() async throws {
+        let transport = SettingsTransport()
+        await transport.queue("GET", "/v1/plugins", [try reply(page([try pluginJSON("schedule")]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [
+            try reply(page([planJSON(id: "moving", schedule: "5 0 * * *", revision: 1)])),
+        ])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+        model.beginPlanReschedule("moving")
+        model.updatePlanDraft(schedule: "20 0 * * *")
+        await transport.queue("PATCH", "/v1/plugins/schedule/plans/moving", [
+            try reply(planJSON(id: "moving", schedule: "20 0 * * *", revision: 2)),
+        ])
+        await transport.loseNextResponse("PATCH", "/v1/plugins/schedule/plans/moving")
+        await model.savePlan()
+
+        await transport.queue("GET", "/v1/plugins", [try reply(page([try pluginJSON("schedule")]))])
+        await transport.queue("GET", "/v1/plugins/schedule/plans", [
+            try reply(page([planJSON(id: "moving", schedule: "30 0 * * *", revision: 3)])),
+        ])
+        await model.reload()
+        #expect(model.plans.first?.revision == 3)
+        await model.savePlan()
+        #expect(model.plans.first?.revision == 3)
+        #expect(model.plans.first?.schedule == "30 0 * * *")
     }
 }
 

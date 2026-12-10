@@ -47,15 +47,14 @@ private actor PlanFormTransport: APITransport {
 }
 
 @MainActor private func hostedPlanFields(_ model: PluginSettingsModel) throws -> (NSView, [NSTextField]) {
+    if model.planDraft?.mode != .edit { model.updatePlanSchedule(frequency: .custom) }
     _ = NSApplication.shared
     let host = NSHostingView(rootView: PluginSettingsView(model: model))
     host.frame = NSRect(x: 0, y: 0, width: 600, height: 600)
     host.layoutSubtreeIfNeeded()
     let all = textFields(in: host)
-    let id = try #require(all.first { $0.placeholderString == "ID" })
-    let schedule = try #require(all.first { $0.placeholderString == "五段定时，例如 5 0 * * *" })
-    let zone = try #require(all.first { $0.placeholderString == "时区，例如 Asia/Taipei" })
-    return (host, [id, schedule, zone])
+    let schedule = try #require(all.first { $0.placeholderString == "要写五段，例如 0 8 * * *" })
+    return (host, [schedule])
 }
 
 @MainActor private func requestBody(_ transport: PlanFormTransport) async throws -> [String: Any] {
@@ -79,11 +78,10 @@ private actor PlanFormTransport: APITransport {
     @MainActor @Test func accessibilityEditsReachSavedRequest() async throws {
         let (model, transport, directory) = try planFixture()
         defer { try? FileManager.default.removeItem(at: directory) }
+        model.updatePlanDraft(id: "trial-daily", timezone: "Europe/London")
         let (host, fields) = try hostedPlanFields(model)
         withExtendedLifetime(host) {
-            fields[0].accessibilitySetValue("trial-daily", forAttribute: .value)
-            fields[1].setAccessibilityValue("20 9 * * *")
-            fields[2].accessibilitySetValue("Europe/London", forAttribute: .value)
+            fields[0].setAccessibilityValue("20 9 * * *")
         }
         #expect(model.planDraft?.id == "trial-daily")
         #expect(model.planDraft?.schedule == "20 9 * * *")
@@ -98,10 +96,11 @@ private actor PlanFormTransport: APITransport {
     @MainActor @Test func textChangeNotificationsReachSavedRequest() async throws {
         let (model, transport, directory) = try planFixture()
         defer { try? FileManager.default.removeItem(at: directory) }
+        model.updatePlanDraft(id: "typed-daily", timezone: "America/New_York")
         let (host, fields) = try hostedPlanFields(model)
         withExtendedLifetime(host) {
-            for (field, value) in zip(fields, ["typed-daily", "15 6 * * *", "America/New_York"]) {
-                field.stringValue = value
+            for field in fields {
+                field.stringValue = "15 6 * * *"
                 field.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: field))
             }
         }
@@ -120,8 +119,7 @@ private actor PlanFormTransport: APITransport {
         defer { try? FileManager.default.removeItem(at: directory) }
         let (host, fields) = try hostedPlanFields(model)
         withExtendedLifetime(host) {
-            #expect(fields.map { $0.accessibilityIdentifier() }
-                    == ["schedule-id", "schedule-expression", "schedule-timezone"])
+            #expect(fields.map { $0.accessibilityIdentifier() } == ["schedule-expression"])
             #expect(fields.allSatisfy { $0.accessibilityIdentifier() != "plugin-settings" })
         }
     }
@@ -141,5 +139,64 @@ private actor PlanFormTransport: APITransport {
         #expect(model.planDraft == original)
         await model.savePlan()
         #expect(await transport.writes().count == 1)
+    }
+
+    @MainActor @Test func timeControlsGenerateExpressionsAndKeepRescheduleIdentity() async throws {
+        let (model, transport, directory) = try planFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.updatePlanDraft(id: "weekly-probe")
+        let time = try #require(Calendar.current.date(from: DateComponents(hour: 9, minute: 20)))
+        model.updatePlanSchedule(frequency: .weekly, weekday: 3, time: time)
+        #expect(model.planDraft?.schedule == "20 9 * * 3")
+        #expect(model.planDraft?.timezone == TimeZone.current.identifier)
+        await model.savePlan()
+        let body = try await requestBody(transport)
+        #expect(body["schedule"] as? String == "20 9 * * 3")
+
+        model.beginPlanReschedule("weekly-probe")
+        #expect(model.planDraft?.id == "weekly-probe")
+        #expect(model.planDraft?.kind == "daily")
+        #expect(model.planDraft?.baseRevision == 1)
+        model.updatePlanSchedule(frequency: .daily, time: time)
+        #expect(model.planDraft?.schedule == "20 9 * * *")
+        #expect(model.planDraft?.timezone == TimeZone.current.identifier)
+    }
+
+    @MainActor @Test func validationErrorsHaveTheirOwnField() async throws {
+        let (model, transport, directory) = try planFixture()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        model.updatePlanDraft(schedule: "not a schedule")
+        await model.savePlan()
+        #expect(model.planValidationIssue == .schedule)
+        #expect(model.planMessage == "要写五段，例如 0 8 * * *")
+        model.updatePlanDraft(schedule: "5 0 * * *", timezone: "Invalid/Timezone")
+        await model.savePlan()
+        #expect(model.planValidationIssue == .timezone)
+        model.updatePlanDraft(id: "bad id")
+        await model.savePlan()
+        #expect(model.planValidationIssue == .id)
+        #expect(model.planMessage == "计划 ID 只能包含字母、数字、点、下划线和连字符")
+        #expect(await transport.writes().isEmpty)
+    }
+
+    @Test func scheduleAndPermissionPresentationUsesFinalCopy() {
+        #expect(SchedulePlanPresentation.kind("daily") == "日常事件")
+        #expect(SchedulePlanPresentation.kind("weekly") == "复盘")
+        #expect(SchedulePlanPresentation.kind("health") == "检查工作空间")
+        #expect(SchedulePlanPresentation.kind("pull") == "补拉事件")
+        #expect(SchedulePlanPresentation.schedule("20 9 * * *") == "每天 09:20")
+        #expect(SchedulePlanPresentation.schedule("20 9 * * 3") == "每周三 09:20")
+        #expect(PluginPermissionDisplay.name("events.emit") == "发事件")
+        #expect(PluginPermissionDisplay.toggleHelp("panels.update", granted: false) == "允许它更新面板")
+        #expect(PluginPermissionDisplay.toggleHelp("panels.update", granted: true) == "不再允许它更新面板")
+    }
+
+    @Test func serviceErrorsKeepTechnicalDetailsAfterTheReason() {
+        #expect(PluginServiceErrorText.action(APIClientError.remote(status: 422, code: "INVALID_REQUEST"))
+                == "没成功：提交的内容不对（HTTP 422 · INVALID_REQUEST）")
+        #expect(PanelActionFailure(APIClientError.remote(status: 403, code: "FORBIDDEN")).message
+                == "没成功：没被允许（HTTP 403 · FORBIDDEN）")
+        #expect(PluginServiceErrorText.reason(status: 409, code: "OTHER") == "和现在的状态对不上")
+        #expect(PluginServiceErrorText.reason(status: 499, code: "OTHER") == "原因没认出来")
     }
 }

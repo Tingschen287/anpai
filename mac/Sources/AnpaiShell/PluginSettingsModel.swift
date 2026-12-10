@@ -4,8 +4,65 @@ import Observation
 /// Built-in plugins ship with the product and can be configured but never
 /// removed. The window has no uninstall path for them in any state.
 enum BundledPlugins {
-    static let identifiers: Set<String> = ["graph", "schedule"]
+    static let identifiers: Set<String> = ["graph", "schedule", "workspace"]
     static func contains(_ id: String) -> Bool { identifiers.contains(id) }
+}
+
+enum PluginPermissionDisplay {
+    static func name(_ permission: String) -> String {
+        switch permission {
+        case "events.emit": return "发事件"
+        case "tasks.project": return "同步活的状态"
+        case "panels.update": return "更新面板"
+        case "actions.invoke": return "执行动作"
+        case "lifecycle.read": return "接收变化通知"
+        default: return PanelDisplayText.display(permission)
+        }
+    }
+
+    static func toggleHelp(_ permission: String, granted: Bool) -> String {
+        granted ? "不再允许它\(name(permission))" : "允许它\(name(permission))"
+    }
+}
+
+enum PluginServiceErrorText {
+    static func code(_ raw: String) -> String {
+        let cleaned = PanelDisplayText.display(raw)
+        return cleaned == "内容无效或超出本机上限" ? cleaned : String(cleaned.prefix(64))
+    }
+
+    static func reason(status: Int, code: String) -> String {
+        if status == 405 || code == "NOT_IMPLEMENTED" { return "这件事现在还做不了" }
+        switch status {
+        case 400, 422: return "提交的内容不对"
+        case 401, 403: return "没被允许"
+        case 404: return "找不到了，可能已经被删掉"
+        case 409: return "和现在的状态对不上"
+        case 429: return "太频繁了，过一会儿再试"
+        case 500...: return "本机服务出错了"
+        default: return "原因没认出来"
+        }
+    }
+
+    static func reason(_ error: any Error) -> String {
+        switch error {
+        case APIClientError.remote(let status, let code): return reason(status: status, code: code)
+        case APIClientError.invalidResponse: return "本机服务回的内容看不懂"
+        case APIClientError.invalidRequest: return "这次请求没发出去"
+        case APIClientError.invalidEndpoint, APIClientError.insecureToken: return "连不上本机服务"
+        case is URLError: return "连不上本机服务"
+        default: return "原因没认出来"
+        }
+    }
+
+    static func action(_ error: any Error) -> String {
+        if case APIClientError.remote(let status, let rawCode) = error {
+            return "没成功：\(reason(status: status, code: rawCode))（HTTP \(status) · \(code(rawCode))）"
+        }
+        return "没成功：\(reason(error))"
+    }
+
+    static func read(_ error: any Error) -> String { "没读出来：\(reason(error))" }
 }
 
 /// One installed plugin as the service reports it. Every service-supplied
@@ -37,11 +94,20 @@ struct PluginSettingsEntry: Identifiable, Equatable, Sendable {
     var bundled: Bool { BundledPlugins.contains(id) }
     /// Only a plugin that did not ship with the product may be removed.
     var canUninstall: Bool { !bundled }
+    var isSyntheticSource: Bool { id == "dingtalk" }
 
-    var displayName: String { PanelDisplayText.display(name.isEmpty ? id : name) }
+    var displayName: String {
+        switch id {
+        case "graph": return "项目"
+        case "schedule": return "定时"
+        case "workspace": return "工作空间"
+        case "dingtalk": return "钉钉测试来源（合成数据）"
+        default: return PanelDisplayText.display(name.isEmpty ? id : name)
+        }
+    }
     var displayVersion: String { PanelDisplayText.display(version) }
-    var displayGrants: [String] { grants.map(PanelDisplayText.display) }
-    var displayPermissions: [String] { permissions.map(PanelDisplayText.display) }
+    var displayGrants: [String] { grants.map(PluginPermissionDisplay.name) }
+    var displayPermissions: [String] { permissions.map(PluginPermissionDisplay.name) }
 
     var displayRuntime: String {
         let label: String
@@ -68,6 +134,74 @@ struct PluginSettingsDraft: Equatable, Sendable {
     var grantsSorted: [String] { grants.sorted() }
 }
 
+enum SchedulePlanFrequency: String, Equatable, Sendable { case daily, weekly, custom }
+
+struct SchedulePlanForm: Equatable, Sendable {
+    var frequency: SchedulePlanFrequency
+    var weekday: Int
+    var hour: Int
+    var minute: Int
+
+    static func parse(_ schedule: String) -> SchedulePlanForm {
+        var form = SchedulePlanForm(frequency: .custom, weekday: 1, hour: 8, minute: 0)
+        let fields = schedule.split(whereSeparator: \.isWhitespace)
+        guard fields.count == 5, let minute = Int(fields[0]), let hour = Int(fields[1]),
+              (0...59).contains(minute), (0...23).contains(hour) else { return form }
+        form.minute = minute
+        form.hour = hour
+        guard fields[2] == "*", fields[3] == "*" else { return form }
+        if fields[4] == "*" {
+            form.frequency = .daily
+        } else if let weekday = Int(fields[4]), (0...7).contains(weekday) {
+            form.frequency = .weekly
+            form.weekday = weekday % 7
+        }
+        return form
+    }
+
+    var generatedSchedule: String {
+        switch frequency {
+        case .daily: return "\(minute) \(hour) * * *"
+        case .weekly: return "\(minute) \(hour) * * \(weekday)"
+        case .custom: return ""
+        }
+    }
+
+    var timeText: String { String(format: "%02d:%02d", hour, minute) }
+    var weekdayText: String { ["日", "一", "二", "三", "四", "五", "六"][weekday] }
+}
+
+enum SchedulePlanPresentation {
+    static func kind(_ raw: String) -> String {
+        switch raw {
+        case "daily": return "日常事件"
+        case "weekly": return "复盘"
+        case "health": return "检查工作空间"
+        case "pull": return "补拉事件"
+        default: return PanelDisplayText.display(raw)
+        }
+    }
+
+    static func detail(_ raw: String) -> String? {
+        switch raw {
+        case "daily": return "到点记一条事件。它的去向在「事件」页能看到。"
+        case "weekly": return "把攒下还没定的新知识整理成一张卡，放进「要你定」。"
+        case "health": return "到点检查一次，有问题才放一张卡进「要你定」。"
+        case "pull": return "和日常事件一样，只是事件上标的是「补拉」。"
+        default: return nil
+        }
+    }
+
+    static func schedule(_ raw: String) -> String {
+        let form = SchedulePlanForm.parse(raw)
+        switch form.frequency {
+        case .daily: return "每天 \(form.timeText)"
+        case .weekly: return "每周\(form.weekdayText) \(form.timeText)"
+        case .custom: return PanelDisplayText.display(raw)
+        }
+    }
+}
+
 /// A decoded schedule plan. The service owns the revision and confirmation
 /// watermark; the window never invents either.
 struct SchedulePlanEntry: Codable, Equatable, Identifiable, Sendable {
@@ -78,11 +212,28 @@ struct SchedulePlanEntry: Codable, Equatable, Identifiable, Sendable {
     let revision: Int
     let last_confirmed_nominal_utc: String?
 
-    var displayKind: String { PanelDisplayText.display(kind) }
-    var displaySchedule: String { PanelDisplayText.display(schedule) }
+    var displayKind: String { SchedulePlanPresentation.kind(kind) }
+    var displaySchedule: String { SchedulePlanPresentation.schedule(schedule) }
     var displayTimezone: String { PanelDisplayText.display(timezone) }
-    var displayConfirmed: String? { last_confirmed_nominal_utc.map(PanelDisplayText.display) }
+    var displayScheduleAndTimezone: String { displaySchedule + "（" + displayTimezone + "）" }
+    var displayConfirmedLabel: String {
+        guard let displayConfirmed else { return "还没确认跑过" }
+        return displayConfirmed + " 到点的那一次已经跑了"
+    }
+    var displayConfirmed: String? {
+        guard let raw = last_confirmed_nominal_utc else { return nil }
+        guard let date = ISO8601DateFormatter().date(from: raw) else { return PanelDisplayText.display(raw) }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        let planZone = TimeZone(identifier: timezone)
+        formatter.timeZone = planZone ?? .current
+        formatter.dateFormat = "M月d日 HH:mm"
+        let text = formatter.string(from: date)
+        return planZone == nil ? text + "（本机时间）" : text
+    }
 }
+
+enum SchedulePlanValidationField: Equatable, Sendable { case id, kind, schedule, timezone }
 
 /// A plan form. New plans are created through `POST /v1/plugins/schedule/plans`.
 /// `edit` loads a saved plan read-only; `reschedule` loads it so its time can be
@@ -95,21 +246,41 @@ struct SchedulePlanDraft: Equatable, Sendable {
     var schedule: String
     var timezone: String
     var baseRevision: Int?
+    var form: SchedulePlanForm
+
+    init(mode: Mode, id: String, kind: String, schedule: String, timezone: String, baseRevision: Int?) {
+        self.mode = mode
+        self.id = id
+        self.kind = kind
+        self.schedule = schedule
+        self.timezone = timezone
+        self.baseRevision = baseRevision
+        form = SchedulePlanForm.parse(schedule)
+    }
 
     var displayID: String { mode == .create ? id : PanelDisplayText.display(id) }
+    var displayTimezone: String { PanelDisplayText.display(timezone) }
 
     static let kinds = ["daily", "weekly", "health", "pull"]
+
+    var validationIssue: SchedulePlanValidationField? {
+        if !Self.validID(id) { return .id }
+        if !Self.kinds.contains(kind) { return .kind }
+        let fields = schedule.split(whereSeparator: \.isWhitespace)
+        if fields.count != 5 || fields.contains(where: { $0.isEmpty }) { return .schedule }
+        return timezoneValidationMessage == nil ? nil : .timezone
+    }
 
     /// The service validates the same fields; this only stops obvious bad
     /// writes before they leave the window.
     var validationMessage: String? {
-        if !Self.validID(id) { return "计划 ID 只能包含字母、数字、点、下划线和连字符" }
-        if !Self.kinds.contains(kind) { return "计划类别无效" }
-        let fields = schedule.split(whereSeparator: \.isWhitespace)
-        if fields.count != 5 || fields.contains(where: { $0.isEmpty }) {
-            return "定时表达式需要五段"
+        switch validationIssue {
+        case .id: return "计划 ID 只能包含字母、数字、点、下划线和连字符"
+        case .kind: return "计划类别无效"
+        case .schedule: return "要写五段，例如 0 8 * * *"
+        case .timezone: return timezoneValidationMessage
+        case nil: return nil
         }
-        return timezoneValidationMessage
     }
 
     /// Match the service's explicit IANA names, including aliases. Foundation
@@ -176,6 +347,8 @@ final class PluginSettingsModel {
     private var reloadAgain = false
     private var snapshotGeneration = 0
     private(set) var plugins: [PluginSettingsEntry] = []
+    var settingsPlugins: [PluginSettingsEntry] { plugins.filter { !$0.isSyntheticSource } }
+    var diagnosticPlugins: [PluginSettingsEntry] { plugins.filter(\.isSyntheticSource) }
     private(set) var plans: [SchedulePlanEntry] = []
     private(set) var drafts: [String: PluginSettingsDraft] = [:]
     private(set) var conflicts: [String: String] = [:]
@@ -183,7 +356,9 @@ final class PluginSettingsModel {
     private(set) var loading = false
     private(set) var loadFailure: String?
     private(set) var planDraft: SchedulePlanDraft?
+    private(set) var planMoreExpanded = false
     private(set) var planMessage: String?
+    private(set) var planValidationIssue: SchedulePlanValidationField?
     private(set) var planConflict = false
     private(set) var scheduleSaving = false
     var planAwaitingConfirmation: Bool { pendingPlan != nil }
@@ -246,6 +421,25 @@ final class PluginSettingsModel {
     }
 
     func conflict(_ id: String) -> String? { conflicts[id] }
+    func saveTitle(for id: String) -> String { pendingPlugins[id] == nil ? "保存" : "再试一次" }
+    var planSaveTitle: String { pendingPlan == nil ? "保存计划" : "再试一次" }
+
+    var dirtyPluginIDs: [String] { plugins.map(\.id).filter { isDirty($0) } }
+    var hasUnsavedPlanChanges: Bool {
+        if pendingPlan != nil { return true }
+        guard let draft = planDraft, draft.mode != .edit else { return false }
+        if draft.mode == .create { return true }
+        guard let saved = plans.first(where: { $0.id == draft.id }) else { return true }
+        return draft.kind != saved.kind || draft.schedule != saved.schedule || draft.timezone != saved.timezone
+    }
+    var hasUnsavedChanges: Bool { !dirtyPluginIDs.isEmpty || hasUnsavedPlanChanges }
+
+    func discardUnsavedChanges() -> Bool {
+        guard busy.isEmpty, !scheduleSaving else { return false }
+        for id in dirtyPluginIDs { discard(id) }
+        cancelPlanDraft()
+        return !hasUnsavedChanges
+    }
 
     /// Re-read installed plugins and plans. Called on open and after a service
     /// restart or reconnect; unsaved drafts and their original revisions stay.
@@ -274,7 +468,7 @@ final class PluginSettingsModel {
             } catch is CancellationError {
                 return
             } catch {
-                loadFailure = Self.message(error)
+                loadFailure = PluginServiceErrorText.read(error)
             }
         } while reloadAgain && !Task.isCancelled
     }
@@ -366,24 +560,39 @@ final class PluginSettingsModel {
             // read is explicit; a conflict never silently overwrites either side.
             pendingPlugins[id] = nil
             conflicts[id] = PanelDisplayText.display(
-                "服务端已更新（HTTP 409 · \(code)），你的改动已保留")
+                "设置在别处改过，你的改动还留着（HTTP 409 · \(PluginServiceErrorText.code(code))）")
         } catch APIClientError.remote(let status, let code) where (400..<500).contains(status) && status != 408 && status != 429 {
             pendingPlugins[id] = nil
             conflicts[id] = Self.message(APIClientError.remote(status: status, code: code))
         } catch {
-            conflicts[id] = "上次保存结果待确认，再次保存会先确认原改动"
+            conflicts[id] = "没确认保存"
         }
     }
 
     // MARK: - Schedule plans
+
+    func planWarning(for draft: SchedulePlanDraft) -> String? {
+        guard let schedule = entry("schedule"), schedule.enabled, schedule.grants.contains("events.emit") else {
+            return "定时插件还没开，计划到点不会跑"
+        }
+        if draft.kind == "health" {
+            guard let workspace = entry("workspace"), workspace.enabled,
+                  workspace.grants.contains("actions.invoke") else {
+                return "工作空间插件还没开，到点不会检查"
+            }
+        }
+        return nil
+    }
 
     func startNewPlan() {
         guard !scheduleSaving, pendingPlan == nil else { return }
         planDraft = SchedulePlanDraft(mode: .create,
                                       id: "plan-" + UUID().uuidString.prefix(8).lowercased(),
                                       kind: "daily", schedule: "5 0 * * *",
-                                      timezone: "Asia/Taipei", baseRevision: nil)
+                                      timezone: TimeZone.current.identifier, baseRevision: nil)
+        planMoreExpanded = false
         planMessage = nil
+        planValidationIssue = nil
         planConflict = false
     }
 
@@ -396,7 +605,9 @@ final class PluginSettingsModel {
                                       schedule: PanelDisplayText.display(plan.schedule),
                                       timezone: PanelDisplayText.display(plan.timezone),
                                       baseRevision: plan.revision)
+        planMoreExpanded = planDraft?.form.frequency == .custom
         planMessage = nil
+        planValidationIssue = nil
         planConflict = false
     }
 
@@ -408,7 +619,9 @@ final class PluginSettingsModel {
                                       schedule: PanelDisplayText.display(plan.schedule),
                                       timezone: PanelDisplayText.display(plan.timezone),
                                       baseRevision: plan.revision)
+        planMoreExpanded = planDraft?.form.frequency == .custom
         planMessage = nil
+        planValidationIssue = nil
         planConflict = false
     }
 
@@ -416,8 +629,10 @@ final class PluginSettingsModel {
     func cancelPlanDraft() {
         guard !scheduleSaving else { return }
         planDraft = nil
+        planMoreExpanded = false
         pendingPlan = nil
         planMessage = nil
+        planValidationIssue = nil
         planConflict = false
     }
 
@@ -426,10 +641,57 @@ final class PluginSettingsModel {
         guard !scheduleSaving, var draft = planDraft else { return }
         if let id { draft.id = id }
         if let kind { draft.kind = kind }
-        if let schedule { draft.schedule = schedule }
+        if let schedule {
+            draft.schedule = schedule
+            draft.form = SchedulePlanForm.parse(schedule)
+        }
         if let timezone { draft.timezone = timezone }
         planDraft = draft
-        if pendingPlan == nil { planMessage = nil }
+        if pendingPlan == nil {
+            planMessage = nil
+            planValidationIssue = nil
+        }
+        planConflict = false
+    }
+
+    func setPlanMoreExpanded(_ expanded: Bool) {
+        planMoreExpanded = expanded
+    }
+
+    func updatePlanSchedule(frequency: SchedulePlanFrequency? = nil, weekday: Int? = nil, time: Date? = nil) {
+        guard !scheduleSaving, var draft = planDraft else { return }
+        if let frequency {
+            draft.form.frequency = frequency
+            planMoreExpanded = frequency == .custom
+        }
+        if let weekday, (0...6).contains(weekday) { draft.form.weekday = weekday }
+        if let time {
+            let components = Calendar.current.dateComponents([.hour, .minute], from: time)
+            draft.form.hour = components.hour ?? draft.form.hour
+            draft.form.minute = components.minute ?? draft.form.minute
+        }
+        if draft.form.frequency != .custom { draft.schedule = draft.form.generatedSchedule }
+        planDraft = draft
+        if pendingPlan == nil {
+            planMessage = nil
+            planValidationIssue = nil
+        }
+        planConflict = false
+    }
+
+    func updateCustomPlanSchedule(_ schedule: String) {
+        guard !scheduleSaving, var draft = planDraft else { return }
+        let parsed = SchedulePlanForm.parse(schedule)
+        draft.schedule = schedule
+        draft.form.frequency = .custom
+        draft.form.hour = parsed.hour
+        draft.form.minute = parsed.minute
+        planMoreExpanded = true
+        planDraft = draft
+        if pendingPlan == nil {
+            planMessage = nil
+            planValidationIssue = nil
+        }
         planConflict = false
     }
 
@@ -443,6 +705,7 @@ final class PluginSettingsModel {
         } else {
             if let invalid = draft.validationMessage {
                 planMessage = PanelDisplayText.display(invalid)
+                planValidationIssue = draft.validationIssue
                 planConflict = false
                 return
             }
@@ -475,25 +738,33 @@ final class PluginSettingsModel {
                                                body: body, key: pending.key,
                                                version: pending.draft.baseRevision, as: SchedulePlanEntry.self)
             }
-            plans.removeAll { $0.id == saved.id }
-            plans.append(saved)
+            if let index = plans.firstIndex(where: { $0.id == saved.id }) {
+                if plans[index].revision <= saved.revision { plans[index] = saved }
+            } else {
+                plans.append(saved)
+            }
             plans.sort { $0.id < $1.id }
             snapshotGeneration += 1
             pendingPlan = nil
             if planDraft == pending.draft { planDraft = nil }
             planMessage = nil
+            planValidationIssue = nil
             planConflict = false
         } catch APIClientError.remote(let status, let code) where status == 409 {
             pendingPlan = nil
             planConflict = true
-            planMessage = PanelDisplayText.display("服务端冲突（HTTP 409 · \(code)），表单已保留")
+            planValidationIssue = nil
+            planMessage = PanelDisplayText.display(
+                "计划在别处改过，你填的还留着（HTTP 409 · \(PluginServiceErrorText.code(code))）")
         } catch APIClientError.remote(let status, let code) where (400..<500).contains(status) && status != 408 && status != 429 {
             pendingPlan = nil
             planConflict = false
+            planValidationIssue = nil
             planMessage = Self.message(APIClientError.remote(status: status, code: code))
         } catch {
             planConflict = false
-            planMessage = "上次保存结果待确认，再次保存会先确认原计划"
+            planValidationIssue = nil
+            planMessage = "没确认保存"
         }
     }
 
@@ -502,19 +773,6 @@ final class PluginSettingsModel {
     func run(_ module: UnavailableModule) -> Bool { false }
 
     private static func message(_ error: any Error) -> String {
-        let text: String
-        switch error {
-        case APIClientError.remote(let status, let code):
-            text = "服务拒绝 · HTTP \(status) · \(PanelDisplayText.display(code))"
-        case APIClientError.invalidResponse:
-            text = "服务响应无效"
-        case APIClientError.invalidRequest:
-            text = "设置请求无效"
-        case APIClientError.invalidEndpoint, APIClientError.insecureToken:
-            text = "本地服务不可用"
-        default:
-            text = "设置读取失败"
-        }
-        return PanelDisplayText.display(text)
+        PanelDisplayText.display(PluginServiceErrorText.action(error))
     }
 }

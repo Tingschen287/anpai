@@ -23,7 +23,10 @@ public struct ShellView: View {
     /// The open card's height, measured once it is laid out, so it can be centered on its ring.
     @State private var cardHeight: CGFloat = 0
     @State private var conversation = ConversationModel.local()
-    @State private var panelActions = PanelActionStore.local()
+    /// The right column's panels and their actions live as long as the shell.
+    /// Closing the column, or the events page or the board taking its place,
+    /// keeps a submit in flight and what is open in the project panel (H2).
+    @State private var panels = ShellView.sidePanels()
     @State private var pluginSettings = PluginSettingsModel.local()
     @State private var workspaceWizard = WorkspaceWizardModel.local()
     @State private var decisionsShown = false
@@ -80,8 +83,9 @@ public struct ShellView: View {
                         .frame(width: layout.main)
                         }
                         if showsContext {
-                            ContextColumn(store: store, state: state, actions: panelActions,
-                                          pluginSettings: pluginSettings) {
+                            ContextColumn(store: store, state: state, actions: panels.actions, panels: panels,
+                                          pluginSettings: pluginSettings,
+                                          openSettings: { section in settingsPresentation.open(section, state: state) }) {
                                 preferences.contextVisible = false
                             }
                             .frame(width: layout.context)
@@ -101,10 +105,15 @@ public struct ShellView: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                if conversation.unreadableSnapshotRows > 0 {
-                    Text("快照读取失败：\(conversation.unreadableSnapshotRows)").font(.caption)
-                        .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
-                        .accessibilityIdentifier("shell-snapshot-failures")
+                // 自动补读一次还补不上才写这一行；补读期间不闪。
+                if conversation.unreadableSnapshotRows > 0, !conversation.snapshotRereading {
+                    HStack(spacing: Space.xs) {
+                        Text("有 \(conversation.unreadableSnapshotRows) 项没读出来").font(.caption)
+                        Button("重新读取") { Task { await conversation.rereadSnapshot() } }
+                            .accessibilityIdentifier("shell-snapshot-reread")
+                    }
+                    .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
+                    .accessibilityIdentifier("shell-snapshot-failures")
                 }
             }
             .background(ShellPalette.background(dark))
@@ -127,11 +136,27 @@ public struct ShellView: View {
                     }
                 }
             }
-            .sheet(isPresented: Binding(get: { state.showsSettings }, set: {
-                settingsPresentation.setPresented($0, state: state)
+            .sheet(isPresented: Binding(get: { state.showsSettings }, set: { presented in
+                if presented {
+                    settingsPresentation.setPresented(true, state: state)
+                } else {
+                    settingsPresentation.requestClose(state: state, model: pluginSettings)
+                }
             })) {
                 SettingsView(preferences: preferences, pluginSettings: pluginSettings,
-                             initialSection: settingsPresentation.section)
+                             initialSection: settingsPresentation.section,
+                             onRequestClose: { settingsPresentation.requestClose(state: state, model: pluginSettings) })
+                    .alert(settingsPresentation.unsavedCloseTitle(pluginSettings),
+                           isPresented: Binding(get: { settingsPresentation.showsUnsavedCloseAlert },
+                                                set: { if !$0 { settingsPresentation.cancelClose() } })) {
+                        Button("不保存，关掉", role: .destructive) {
+                            settingsPresentation.discardAndClose(state: state, model: pluginSettings)
+                        }
+                        Button("回到设置", role: .cancel) { settingsPresentation.cancelClose() }
+                            .keyboardShortcut(.defaultAction)
+                    } message: {
+                        Text("现在关掉，设置里没存上的都会丢掉。")
+                    }
             }
             .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {
                 WorkspaceWizardView(model: workspaceWizard)
@@ -148,6 +173,34 @@ public struct ShellView: View {
                 await conversation.run()
             }
         }
+        // The shell keeps the panel stream and the settings watch for as long as
+        // it lives, so the right column never restarts them when it reappears.
+        .task {
+            let env = ProcessInfo.processInfo.environment
+            if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
+                await panels.run()
+            }
+        }
+        .task {
+            let env = ProcessInfo.processInfo.environment
+            if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
+                await panels.observeSettings(pluginSettings)
+            }
+        }
+        // A settings save closes the project panel at once, before the panel list is read again.
+        .task {
+            let env = ProcessInfo.processInfo.environment
+            if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
+                await panels.graph.observeSettings(pluginSettings)
+            }
+        }
+    }
+
+    /// The project panel remembers the project chosen last, for the next launch (G6).
+    private static func sidePanels() -> SidebarPanelStore {
+        let panels = SidebarPanelStore.local()
+        panels.graph.projectMemory = .defaults(.standard)
+        return panels
     }
 }
 

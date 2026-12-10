@@ -39,6 +39,22 @@ final class ConversationModel {
         var kind: Kind = .unknown
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
     }
+    /// One message from the moment Send is pressed: its mid is its identity until the history
+    /// read carries the same mid. The phase is the single record of where that message is.
+    struct Echo: Identifiable, Equatable {
+        enum Phase: Hashable { case sending, sent, failed, sendUnconfirmed }
+        let id: String, botID: String, sessionID: String
+        let text: String
+        var phase: Phase
+        var line: String? {
+            switch phase {
+            case .sending: "发送中"
+            case .sent: nil
+            case .failed: "没送到"
+            case .sendUnconfirmed: "还没确认消息送到"
+            }
+        }
+    }
     private struct DraftKey: Hashable {
         let botID: String, sessionID: String?
     }
@@ -48,7 +64,7 @@ final class ConversationModel {
     }
     private struct PendingSend {
         let sessionID: String, input: AnpaiAPI.MessageInput, key: String
-        let draftKey: DraftKey, draftVersion: Int
+        let draftKey: DraftKey
     }
     private struct PendingAnswer {
         let decisionID: String, body: AnpaiAPI.AnswerInput
@@ -128,9 +144,14 @@ final class ConversationModel {
     private let now: () -> Date
     /// Waits out a failed calibration's backoff. Tests substitute a pause they release themselves.
     private let pause: @Sendable (Duration) async throws -> Void
+    /// Waits out the empty slot a newly opened conversation keeps before it writes 「正在读取…」.
+    private let slotDelay: @Sendable (Duration) async throws -> Void
     private let calibrations = InFlightLoads()
     private let polls = InFlightLoads()
     private let interruptRetries = InFlightLoads()
+    private let historyRereads = InFlightLoads()
+    private let snapshotRereads = InFlightLoads()
+    private(set) var echoes: [Echo] = []
     private var leaseChecking = false
     private var leaseReadFailures: [String: Int] = [:]
     var leaseStatus: String?
@@ -165,6 +186,21 @@ final class ConversationModel {
     private var streamDecisionCursors: [String: AnpaiAPI.Cursor] = [:]
     var unreadableSnapshotRows = 0
     var unreadableMessages = 0
+    /// Whether an automatic re-read of the messages that did not come out is still running.
+    var unreadableMessagesRereading: Bool { historyRereads.count > 0 }
+    /// Whether an automatic re-read of the snapshot rows that did not come out is still running.
+    var snapshotRereading: Bool { snapshotRereads.count > 0 }
+    /// One automatic re-read per conversation: the first read that leaves messages out tries once more.
+    private var unreadableRereadUsed = false
+    /// Only the first snapshot read of a launch re-reads itself; later ones leave the entry to the reader.
+    private var sawFirstSnapshot = false
+    /// 换对象后的读取槽：300ms 内不写字，超过才写「正在读取…」；读完就收起。
+    enum TimelineReading: Equatable { case none, slot, reading }
+    private(set) var timelineReading: TimelineReading = .none
+    private var slotToken = 0
+    private var slotTask: Task<Void, Never>?
+    /// How long a newly opened conversation keeps an empty slot before it says it is reading.
+    static let readSlotWindow = Duration.milliseconds(300)
     private var streamGaps: [StreamGap] = []
     private var streamSessionCursors: [String: AnpaiAPI.Cursor] = [:]
     private var retryingBodies: Set<String> = []
@@ -223,6 +259,12 @@ final class ConversationModel {
     }
     var message: String? {
         conversationMessage ?? lastAnswerNoticeID.flatMap { answerNotices[$0] }
+    }
+    /// The notice under the timeline, unless the message's own echo already says it in place.
+    var footerMessage: String? {
+        guard let notice = selectedDraftKey.flatMap({ notices[$0] }) else { return streamNotice?.text }
+        let shownInPlace = notice.category == .send && currentEchoes.contains { $0.phase == .failed || $0.phase == .sendUnconfirmed }
+        return shownInPlace ? streamNotice?.text : notice.text
     }
     private enum InboxFeedbackCategory { case checking, recovered, readFailed, resumeRejected, resumeUnknown }
     private var inboxFeedbackCategory: InboxFeedbackCategory?
@@ -345,9 +387,40 @@ final class ConversationModel {
         connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil
             && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
     }
+    /// Echoes of the selected conversation that its history does not carry yet.
+    var currentEchoes: [Echo] {
+        let read = Set(history.map(\.id))
+        return echoes.filter { $0.botID == selectedBotID && $0.sessionID == selectedSessionID && !read.contains($0.id) }
+    }
+    /// The box takes text once a conversation is open and the input is not held elsewhere; sending waits
+    /// for canSend. With no conversation there is nothing to keep the text, and starting one would leave it behind.
+    var canType: Bool { selectedBot != nil && selectedSession != nil && !isReadOnly }
+    private var answering: Bool { activeTurn != nil || selectedSession?.state == "busy" }
+    /// Shown in the empty input box.
+    var inputPlaceholder: String? {
+        guard canType, !canSend else { return nil }
+        if connection != .connected { return "连不上本机服务，可以先写着" }
+        if answering { return "它还在答，可以先写下一句" }
+        return "现在发不了，可以先写着"
+    }
+    /// Why text that is in the box cannot be sent now; the first case that holds. With no conversation,
+    /// or an ended one, there is nothing to send to and the start button in the top bar is the way on.
+    var sendBlockedReason: String? {
+        guard canType, !canSend, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let state = selectedSession?.state, state != "ended" else { return nil }
+        if connection != .connected { return "连上本机服务后再发" }
+        if selectedSessionID.flatMap({ pendingSends[$0] }) != nil { return "上一条还在发，等一下" }
+        if answering { return "等它答完再发" }
+        switch state {
+        case "starting": return "它还在启动，好了再发"
+        case "unknown": return "它的状态不明，暂时发不了"
+        default: return busy ? "正在读取，等一下" : "现在发不了，等一下"
+        }
+    }
     init(client: APIClient, proof: any HumanProofProviding, now: @escaping () -> Date = Date.init,
-         pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
-        self.client = client; self.proof = proof; self.now = now; self.pause = pause
+         pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+         slotDelay: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
+        self.client = client; self.proof = proof; self.now = now; self.pause = pause; self.slotDelay = slotDelay
         self.work = WorkModel(client: client)
         self.events = EventModel(client: client)
     }
@@ -463,6 +536,13 @@ final class ConversationModel {
             work.bots = bots
             mergeConversationSnapshot(snapshot, cursor: cursor)
             events.replace(snapshot.objects.events ?? [])
+            // 首读有行没读出来时自己补读一次；之后的快照留给「重新读取」（X4）。
+            let firstRead = !sawFirstSnapshot
+            sawFirstSnapshot = true
+            if firstRead, snapshot.unreadableRows > 0, !snapshotRereading, calibrationTask == nil,
+               calibrationPending.isEmpty, decisionCalibrationPending == nil {
+                snapshotRereads.track { [self] in await performSnapshotReread() }
+            }
             if streamNotice?.category == .stream { streamNotice = nil }
             if !bots.contains(where: { $0.id == selectedBotID }) {
                 selectBot(bots.first?.id)
@@ -478,7 +558,7 @@ final class ConversationModel {
             if let id = sessionID ?? selectedSessionID {
                 let selection = selectedSessionID ?? ""
                 let anchor = id == selection || conversationSessions(selection).contains(where: { $0.id == id })
-                    ? conversationRows.last?.id : nil
+                    ? conversationRows.last(where: { if case .echo = $0 { false } else { true } })?.id : nil
                 streamGaps.append(.init(cursor: cursor, sessionID: id, turnID: turnID, anchor: anchor))
             }
             if !Self.covers(calibrationPending[sessionID], cursor) { calibrationPending[sessionID] = cursor }
@@ -741,7 +821,30 @@ final class ConversationModel {
         guard selectedSessionID != id else { return }
         historyGeneration += 1
         selectedSessionID = id; history = []; unreadableMessages = 0; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
-        if let id, load { Task { await loadHistory(id); await checkLease(id); await refreshInboxRecovery() } }
+        unreadableRereadUsed = false
+        endReadingSlot()
+        if let id, load {
+            beginReadingSlot()
+            Task { await loadHistory(id); await checkLease(id); await refreshInboxRecovery() }
+        }
+    }
+    /// 换了对象：先留一个空槽，300ms 内不写字；超过才写「正在读取…」。
+    private func beginReadingSlot() {
+        slotToken += 1
+        let token = slotToken
+        timelineReading = .slot
+        slotTask?.cancel()
+        slotTask = Task { [weak self] in
+            try? await self?.slotDelay(Self.readSlotWindow)
+            guard !Task.isCancelled, let self, self.slotToken == token else { return }
+            self.timelineReading = .reading
+        }
+    }
+    /// The read for the newly opened conversation has settled, or the object changed again.
+    private func endReadingSlot() {
+        slotToken += 1
+        slotTask?.cancel(); slotTask = nil
+        timelineReading = .none
     }
     func outputIsInHistory(_ turn: Turn) -> Bool {
         if history.contains(where: { !$0.outgoing && $0.turnID == turn.id }) { return true }
@@ -783,6 +886,14 @@ final class ConversationModel {
     private func reconcileUnknownStart(_ pending: PendingStart) async {
         _ = try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self)
         setNotice("还没确认对话已打开", category: .start, for: pending.conversationKey)
+    }
+    private func setEchoPhase(_ mid: String, _ phase: Echo.Phase) {
+        if let i = echoes.firstIndex(where: { $0.id == mid }) { echoes[i].phase = phase }
+    }
+    private func failEcho(_ mid: String) {
+        guard let echo = echoes.first(where: { $0.id == mid }) else { return }
+        setEchoPhase(mid, .failed)
+        setNotice("没送到", category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
     }
     private func readAllPages<Value: Decodable & Sendable>(_ path: [String], as: Value.Type) async throws -> [Value] {
         var values: [Value] = [], after = 0
@@ -855,6 +966,8 @@ final class ConversationModel {
                     }
                 }
                 history = rows
+                let read = Set(rows.map(\.id))
+                echoes.removeAll { read.contains($0.id) }
                 unreadableMessages = failures
                 loaded = true
             }
@@ -863,11 +976,39 @@ final class ConversationModel {
                 setNotice("对话历史读取失败", category: .history, for: draftKey(for: id))
             }
         }
-        if !Task.isCancelled, selectedSessionID == id, generation == historyGeneration, let cursor = replayCursor {
-            await restoreTools(id, cursor: cursor)
+        if !Task.isCancelled, selectedSessionID == id, generation == historyGeneration {
+            endReadingSlot()
+            if let cursor = replayCursor { await restoreTools(id, cursor: cursor) }
+        }
+        // 消息没读全时先自己补读一次；补上了这一行就没有了，补不上才留给「重新读取」。
+        if loaded, unreadableMessages > 0, !unreadableRereadUsed, !Task.isCancelled, selectedSessionID == id {
+            unreadableRereadUsed = true
+            historyRereads.track { _ = await self.loadHistory(id) }
         }
         return loaded
     }
+    /// 「重新读取」: reads the messages that did not come out once more, as a fresh read.
+    func rereadUnreadableMessages() async {
+        guard let id = selectedSessionID, unreadableMessages > 0 else { return }
+        _ = await loadHistory(id)
+    }
+    /// 「重新读取」: reads the snapshot again. Rows that come out now replace what was missing.
+    func rereadSnapshot() async {
+        guard unreadableSnapshotRows > 0, !snapshotRereading else { return }
+        snapshotRereads.track { [self] in await performSnapshotReread() }
+    }
+    private func performSnapshotReread() async {
+        do {
+            let snapshot = try await client.streamSnapshot()
+            try Task.checkCancellation()
+            let cursor = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
+            let applied = [replayCursor, sessionSnapshotCursor, decisionSnapshotCursor].compactMap { $0 }
+            guard applied.allSatisfy({ Self.covers(cursor, $0) }) else { return }
+            mergeConversationSnapshot(snapshot, cursor: cursor)
+        } catch { /* 补不上：计数留着，壳层给「重新读取」。 */ }
+    }
+    func waitForHistoryRereads() async { await historyRereads.wait() }
+    func waitForSnapshotRereads() async { await snapshotRereads.wait() }
     private func readHistoryBody(_ ref: AnpaiAPI.Ref) async throws -> String {
         let content = try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self)
         guard content.body_ref == ref, content.media_type == "text/plain" else { throw APIClientError.invalidResponse }
@@ -982,61 +1123,92 @@ final class ConversationModel {
             }
         }
     }
+    /// Send the draft: the echo appears at once and the box empties; the text stays in the echo.
     func send() async {
-        guard canSend, let session = selectedSession, let conversationKey = draftKey(for: session.id) else { return }
-        let captured = drafts[conversationKey] ?? DraftState()
+        guard canSend, let session = selectedSession, let key = selectedDraftKey else { return }
+        let captured = drafts[key] ?? DraftState()
         guard !captured.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        guard beginBusy(conversationKey) else { return }
-        defer { endBusy(conversationKey) }
+        drafts[key] = DraftState(text: "", version: captured.version + 1)
+        await submitNew(captured.text, to: session)
+    }
+    /// Sends a message that was not delivered again, as a new request with a new identity.
+    func retryEcho(_ mid: String) async {
+        guard let echo = currentEchoes.first(where: { $0.id == mid }), echo.phase == .failed,
+              canSend, let session = selectedSession else { return }
+        echoes.removeAll { $0.id == mid }
+        setNotice(nil, category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
+        await submitNew(echo.text, to: session)
+    }
+    private func submitNew(_ text: String, to session: AnpaiAPI.Session) async {
+        let mid = UUID().uuidString
+        echoes.append(Echo(id: mid, botID: session.bot_id, sessionID: session.id, text: text, phase: .sending))
+        await submit(text, mid: mid, sessionID: session.id, botID: session.bot_id)
+    }
+    /// Busy ends with the receipt; the history read that follows runs without it.
+    private func submit(_ text: String, mid: String, sessionID: String, botID: String) async {
+        let conversationKey = DraftKey(botID: botID, sessionID: sessionID)
+        guard beginBusy(conversationKey) else { failEcho(mid); return }
+        var delivered: String?
         do {
-            _ = try await acquire(session.id)
-            let ref = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: captured.text, media_type: "text/plain"), key: UUID().uuidString, as: AnpaiAPI.Ref.self)
-            let pending = PendingSend(sessionID: session.id,
-                                      input: .init(mid: UUID().uuidString, thread: session.id, to: session.bot_id, kind: "question", body_ref: ref),
-                                      key: UUID().uuidString, draftKey: conversationKey, draftVersion: captured.version)
-            pendingSends[session.id] = pending
-            await performSend(pending)
+            _ = try await acquire(sessionID)
+            let ref = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: text, media_type: "text/plain"), key: UUID().uuidString, as: AnpaiAPI.Ref.self)
+            let pending = PendingSend(sessionID: sessionID,
+                                      input: .init(mid: mid, thread: sessionID, to: botID, kind: "question", body_ref: ref),
+                                      key: UUID().uuidString, draftKey: conversationKey)
+            pendingSends[sessionID] = pending
+            delivered = await performSend(pending)
         } catch {
-            setNotice("没送到 · 草稿已保留", category: .send, for: conversationKey)
+            failEcho(mid)
         }
+        endBusy(conversationKey)
+        if let turn = delivered { await loadHistory(sessionID); poll(sessionID, turn) }
     }
     func retrySend() async {
         guard !busy, let id = selectedSessionID, let pending = pendingSends[id], beginBusy(pending.draftKey) else { return }
-        defer { endBusy(pending.draftKey) }
-        await performSend(pending)
+        setEchoPhase(pending.input.mid, .sending)
+        let delivered = await performSend(pending, retry: true)
+        endBusy(pending.draftKey)
+        if let turn = delivered { await loadHistory(pending.sessionID); poll(pending.sessionID, turn) }
     }
-    private func performSend(_ pending: PendingSend) async {
-        guard pendingSends[pending.sessionID]?.key == pending.key else { return }
+    /// The turn the message started once the service confirms it; nil otherwise.
+    private func performSend(_ pending: PendingSend, retry: Bool = false) async -> String? {
+        guard pendingSends[pending.sessionID]?.key == pending.key else { return nil }
         let handle: AnpaiAPI.LeaseHandle
         do { handle = try await acquire(pending.sessionID) }
         catch {
-            setNotice("没送到 · 草稿已保留", category: .send, for: pending.draftKey)
-            return
+            // An earlier attempt may have arrived: only the same request may follow it.
+            if retry { markSendUnconfirmed(pending); return nil }
+            pendingSends.removeValue(forKey: pending.sessionID)
+            failEcho(pending.input.mid)
+            return nil
         }
         do {
             let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: pending.input, key: pending.key, lease: handle, as: AnpaiAPI.SessionSendReceipt.self)
-            completeSend(pending, message: receipt.message, turn: receipt.turn)
-            await loadHistory(pending.sessionID); poll(pending.sessionID, receipt.turn.id)
+            if completeSend(pending, message: receipt.message, turn: receipt.turn) { return receipt.turn.id }
+            // A receipt for another message confirms nothing: check once, the same request stays.
+            return pendingSends[pending.sessionID]?.key == pending.key ? await reconcileUnknownSend(pending) : nil
         } catch let error as APIClientError {
             if rejected(error) {
                 pendingSends.removeValue(forKey: pending.sessionID)
                 await checkLease(pending.sessionID)
-                setNotice("没送到 · 草稿已保留", category: .send, for: pending.draftKey)
-            } else { await reconcileUnknownSend(pending) }
-        } catch { await reconcileUnknownSend(pending) }
+                failEcho(pending.input.mid)
+                return nil
+            }
+            return await reconcileUnknownSend(pending)
+        } catch { return await reconcileUnknownSend(pending) }
     }
-    private func completeSend(_ pending: PendingSend, message: AnpaiAPI.Message, turn: AnpaiAPI.SessionTurn) {
+    @discardableResult
+    private func completeSend(_ pending: PendingSend, message: AnpaiAPI.Message, turn: AnpaiAPI.SessionTurn) -> Bool {
         guard pendingSends[pending.sessionID]?.key == pending.key, message.mid == pending.input.mid,
-              turn.session_id == pending.sessionID else { return }
+              turn.session_id == pending.sessionID else { return false }
         pendingSends.removeValue(forKey: pending.sessionID)
-        if var captured = drafts[pending.draftKey], captured.version == pending.draftVersion {
-            captured.text = ""; captured.version += 1; drafts[pending.draftKey] = captured
-        }
         setNotice(nil, category: .send, for: pending.draftKey)
+        setEchoPhase(message.mid, .sent)
         let i = turnIndex(turn.id, sessionID: pending.sessionID)
         turns[i].state = turn.state; turns[i].inputMID = message.mid; turns[i].kind = .conversation
+        return true
     }
-    private func reconcileUnknownSend(_ pending: PendingSend) async {
+    private func reconcileUnknownSend(_ pending: PendingSend) async -> String? {
         do {
             var after = 0
             while true {
@@ -1049,14 +1221,17 @@ final class ConversationModel {
                 }), let turnID = record.turn_id {
                     let turn = try await client.get(["v1", "sessions", pending.sessionID, "turns", turnID], as: AnpaiAPI.SessionTurn.self)
                     guard turn.id == turnID, turn.session_id == pending.sessionID else { throw APIClientError.invalidResponse }
-                    completeSend(pending, message: record.message, turn: turn)
-                    await loadHistory(pending.sessionID); poll(pending.sessionID, turnID)
-                    return
+                    return completeSend(pending, message: record.message, turn: turn) ? turnID : nil
                 }
                 guard let next = page.next_after, next > after else { break }
                 after = next
             }
         } catch { /* The original request stays available for an explicit same-key retry. */ }
+        markSendUnconfirmed(pending)
+        return nil
+    }
+    private func markSendUnconfirmed(_ pending: PendingSend) {
+        setEchoPhase(pending.input.mid, .sendUnconfirmed)
         setNotice("还没确认消息送到", category: .send, for: pending.draftKey)
     }
     func interrupt() async {
