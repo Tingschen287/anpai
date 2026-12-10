@@ -85,41 +85,46 @@ struct GraphPanelView: View {
     }
 
     @ViewBuilder private var projectList: some View {
-        if graph.projects.isEmpty {
-            if graph.reading == .projects {
-                ReadingSlot("正在读取…")
-            } else if graph.failure == nil {
-                Text("还没有项目").foregroundStyle(soft)
-            }
-        } else {
-            LazyVStack(alignment: .leading, spacing: Space.xxs) {
-                ForEach(graph.projects) { project in
-                    Button { graph.selectProject(project.id) } label: {
-                        HStack {
-                            Text(verbatim: project.displayName)
-                            if project.short_name?.isEmpty == false {
-                                Text(verbatim: project.displayID).foregroundStyle(soft)
-                            }
-                            if graph.projectID == project.id { Image(systemName: "checkmark") }
-                        }
-                    }.buttonStyle(.plain)
-                }
+        LoadingSlot(reading: graph.projects.isEmpty && graph.reading == .projects) {
+            Text("正在读取…").foregroundStyle(soft)
+        } content: {
+            if graph.projects.isEmpty {
+                if graph.failure == nil { Text("还没有项目").foregroundStyle(soft) }
+            } else {
+                projectRows
             }
         }
     }
 
-    @ViewBuilder private func nodeList(_ projectID: String) -> some View {
-        if graph.nodes.isEmpty {
-            if graph.reading == .nodes {
-                ReadingSlot("正在读取…").padding(.leading, Space.s)
-            } else if graph.failure == nil {
-                Text("还没有节点").foregroundStyle(soft).padding(.leading, Space.s)
+    private var projectRows: some View {
+        LazyVStack(alignment: .leading, spacing: Space.xxs) {
+            ForEach(graph.projects) { project in
+                Button { graph.selectProject(project.id) } label: {
+                    HStack {
+                        Text(verbatim: project.displayName)
+                        if project.short_name?.isEmpty == false {
+                            Text(verbatim: project.displayID).foregroundStyle(soft)
+                        }
+                        if graph.projectID == project.id { Image(systemName: "checkmark") }
+                    }
+                }.buttonStyle(.plain)
             }
-        } else {
-            LazyVStack(alignment: .leading, spacing: Space.xxs) {
-                ForEach(graph.nodes) { node in nodeRow(node, projectID) }
-            }.padding(.leading, Space.s)
         }
+    }
+
+    private func nodeList(_ projectID: String) -> some View {
+        LoadingSlot(reading: graph.nodes.isEmpty && graph.reading == .nodes) {
+            Text("正在读取…").foregroundStyle(soft)
+        } content: {
+            if graph.nodes.isEmpty {
+                if graph.failure == nil { Text("还没有节点").foregroundStyle(soft) }
+            } else {
+                LazyVStack(alignment: .leading, spacing: Space.xxs) {
+                    ForEach(graph.nodes) { node in nodeRow(node, projectID) }
+                }
+            }
+        }
+        .padding(.leading, Space.s)
     }
 
     private func nodeRow(_ node: GraphNode, _ projectID: String) -> some View {
@@ -176,15 +181,15 @@ struct GraphPanelView: View {
             Stepper(value: Binding(get: { selected }, set: { graph.selectAttempt($0) }), in: 1...latest) {
                 Text("第 \(selected) 轮")
             }
-            if graph.evidence.isEmpty {
-                if graph.reading == .evidence {
-                    ReadingSlot("正在读取…")
-                } else if graph.failure == nil {
-                    Text("这一轮还没有证据").foregroundStyle(soft)
-                }
-            } else {
-                LazyVStack(alignment: .leading, spacing: Space.xxs) {
-                    ForEach(graph.evidence) { item in evidenceRow(item) }
+            LoadingSlot(reading: graph.evidence.isEmpty && graph.reading == .evidence) {
+                Text("正在读取…").foregroundStyle(soft)
+            } content: {
+                if graph.evidence.isEmpty {
+                    if graph.failure == nil { Text("这一轮还没有证据").foregroundStyle(soft) }
+                } else {
+                    LazyVStack(alignment: .leading, spacing: Space.xxs) {
+                        ForEach(graph.evidence) { item in evidenceRow(item) }
+                    }
                 }
             }
             if graph.evidenceGone { Text("这一轮里已经没有刚才打开的那份证据").foregroundStyle(soft) }
@@ -204,20 +209,22 @@ struct GraphPanelView: View {
     }
 
     /// Only the opened evidence says anything about its check (G4).
-    @ViewBuilder private func verification(_ item: GraphEvidence) -> some View {
-        if let detail = graph.detail, detail.id == item.id {
-            Text("和提交时一致").foregroundStyle(soft)
-            HStack(spacing: Space.xs) {
-                Text(verbatim: item.displayPath).textSelection(.enabled)
-                if item.isDirectory { Text("（目录）").foregroundStyle(soft) }
-                Button("拷贝路径") { copy(item.displayPath) }.buttonStyle(.plain)
+    private func verification(_ item: GraphEvidence) -> some View {
+        LoadingSlot(reading: graph.detail?.id != item.id && graph.reading == .detail) {
+            Text("正在核验…").foregroundStyle(soft)
+        } content: {
+            if let detail = graph.detail, detail.id == item.id {
+                Text("和提交时一致").foregroundStyle(soft)
+                HStack(spacing: Space.xs) {
+                    Text(verbatim: item.displayPath).textSelection(.enabled)
+                    if item.isDirectory { Text("（目录）").foregroundStyle(soft) }
+                    Button("拷贝路径") { copy(item.displayPath) }.buttonStyle(.plain)
+                }
+                hashDetail(item)
+            } else if let failure = graph.failure, failure.place == .read(.detail) {
+                Text(verbatim: failure.error.shownMessage).foregroundStyle(soft)
+                if failure.error == .evidenceChanged { hashDetail(item) }
             }
-            hashDetail(item)
-        } else if graph.reading == .detail {
-            ReadingSlot("正在核验…")
-        } else if let failure = graph.failure, failure.place == .read(.detail) {
-            Text(verbatim: failure.error.shownMessage).foregroundStyle(soft)
-            if failure.error == .evidenceChanged { hashDetail(item) }
         }
     }
 
@@ -290,24 +297,5 @@ struct GraphAccessLine: View {
                 }
             }
         }
-    }
-}
-
-/// A layer being read for the first time stays an empty slot for 300 ms and
-/// only then says so, so a quick read never flashes (audit 10.5).
-private struct ReadingSlot: View {
-    let text: String
-    @State private var shown = false
-    @Environment(\.colorScheme) private var scheme
-
-    init(_ text: String) { self.text = text }
-
-    var body: some View {
-        Text(verbatim: shown ? text : " ")
-            .foregroundStyle(ShellPalette.soft(scheme == .dark))
-            .task {
-                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-                shown = true
-            }
     }
 }
