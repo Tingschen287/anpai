@@ -279,8 +279,8 @@ struct GraphPanelView: View {
     }
 }
 
-/// What became of a rerun press: always one line high, so a new state never moves the rows below.
-/// The words fade from one state to the next; the retry button comes and goes at once. A sentence too
+/// What became of a rerun press: one line high in every state, so going from one to the next never moves
+/// the rows below (the line itself arriving does, once). The words fade from one state to the next; the retry button comes and goes at once. A sentence too
 /// long for the column is cut at its end and shown whole on hover.
 struct GraphActionStatus: View {
     let phase: PanelActionPhase

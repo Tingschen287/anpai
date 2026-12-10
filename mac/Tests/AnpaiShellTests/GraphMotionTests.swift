@@ -27,21 +27,16 @@ import Testing
 
     // MARK: H4 — 保存 while it saves
 
-    @Test func theSaveSpinnerStandsWhereTheWordsWereWithoutChangingTheWidth() async throws {
+    /// The timing is `LoadingSlotRule`'s, tested in `MotionTests`; this is what the button shows either way.
+    @Test func theSaveSpinnerStandsWhereTheWordsWereWithoutChangingTheWidth() {
         for title in ["保存", "再试一次"] {
-            #expect(size(BotSaveLabel(title: title, saving: false)) == size(Text(title)))
-            let host = NSHostingView(rootView: BotSaveLabel(title: title, saving: true).fixedSize())
-            host.frame = NSRect(x: 0, y: 0, width: 200, height: 40)
-            host.layoutSubtreeIfNeeded()
-            let before = host.fittingSize
-            #expect(!hasSpinner(host), "前 300ms 不转")
-            try await BoundedWait.until("the spinner to come up") { @MainActor in
-                while !hasSpinner(host) {
-                    try await Task.sleep(for: .milliseconds(20))
-                    host.layoutSubtreeIfNeeded()
-                }
-            }
-            #expect(host.fittingSize.width == before.width)
+            let words = size(Text(title))
+            #expect(size(BotSaveFace(title: title, spinning: false)) == words)
+            #expect(size(BotSaveFace(title: title, spinning: true)).width == words.width)
+            #expect(size(BotSaveLabel(title: title, saving: false)) == words)
+            #expect(hasSpinner(laidOut(BotSaveFace(title: title, spinning: true))))
+            #expect(!hasSpinner(laidOut(BotSaveFace(title: title, spinning: false))))
+            #expect(!hasSpinner(laidOut(BotSaveLabel(title: title, saving: true))), "前 300ms 不转")
         }
     }
 
@@ -112,6 +107,13 @@ import Testing
     // MARK: Helpers
 
     private func size<V: View>(_ view: V) -> NSSize { NSHostingView(rootView: view).fittingSize }
+
+    private func laidOut<V: View>(_ view: V) -> NSView {
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 200, height: 40)
+        host.layoutSubtreeIfNeeded()
+        return host
+    }
 
     private func hasSpinner(_ view: NSView) -> Bool {
         view is NSProgressIndicator || view.subviews.contains(where: hasSpinner)

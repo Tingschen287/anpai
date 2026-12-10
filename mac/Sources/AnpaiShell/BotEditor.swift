@@ -306,24 +306,33 @@ private struct EffortPicker: View {
     }
 }
 
-/// 保存's words, swapped for a small spinner while a save takes long (H4). The words keep their room, so
-/// the button never changes width. Same timing as every loading line: `LoadingSlotRule`.
+/// 保存's words, swapped for a small spinner while a save takes long (H4). Same timing as every loading
+/// line: `LoadingSlotRule`.
 struct BotSaveLabel: View {
     let title: String
     let saving: Bool
     @State private var rule = LoadingSlotRule(.reading, input: false, at: .now)
 
     var body: some View {
-        let spinning = rule.phase(saving, at: .now) == .shown
-        Text(title)
-            .opacity(spinning ? 0 : 1)
-            .overlay { if spinning { ProgressView().controlSize(.small) } }
+        BotSaveFace(title: title, spinning: rule.phase(saving, at: .now) == .shown)
             .task(id: saving) {
                 rule.note(saving, at: .now)
                 guard let wake = rule.wake(saving) else { return }
                 do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
                 rule.tick(saving, at: .now)
             }
+    }
+}
+
+/// The words keep their room while the spinner stands in for them, so the button never changes width.
+struct BotSaveFace: View {
+    let title: String
+    let spinning: Bool
+
+    var body: some View {
+        Text(title)
+            .opacity(spinning ? 0 : 1)
+            .overlay { if spinning { ProgressView().controlSize(.small) } }
     }
 }
 
