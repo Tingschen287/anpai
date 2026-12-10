@@ -1,4 +1,5 @@
 import AppKit
+import os
 import QuartzCore
 import SwiftUI
 
@@ -7,10 +8,12 @@ import SwiftUI
 /// `tests/ui/harness.py`'s `app_env()`. Otherwise no file is made and no display link runs.
 /// It has no interface and no accessibility element.
 ///
-/// Frames are taken from the window's display link and grouped into segments: an animation segment
-/// opens whenever `Motion` hands out a curve and lasts that curve's time (merged while they overlap);
-/// a stream segment lasts while the conversation says a turn is streaming. Each segment is appended
-/// as one JSON line when it ends, so a crash keeps the segments before it. Launch empties the file.
+/// Frames are taken from the window's display link and grouped into segments. An animation segment
+/// lasts while SwiftUI actually runs a curve `Motion` handed out: each frame it runs one is a beat, and
+/// the segment ends `quiet` after the last beat. Looking a curve up, a redraw, or words waiting hidden
+/// are not beats. A stream segment lasts while the conversation says a turn is streaming. Each segment
+/// is appended as one JSON line when it ends, so a crash keeps the segments before it. Launch empties
+/// the file.
 /// The pass lines are audit-2 §1.7's: no frame longer than two refresh intervals in an animation,
 /// a 95th percentile within 1.25 intervals in a stream.
 @MainActor public final class FrameMeter {
@@ -26,6 +29,11 @@ import SwiftUI
     /// The running meter: nil unless `start` succeeded.
     public private(set) static var shared: FrameMeter?
 
+    /// For unit tests: the meter `Motion` reports to, or none.
+    static func install(_ meter: FrameMeter?) {
+        shared = meter
+    }
+
     /// Empties the log and keeps the meter for `FrameMeterView`. Nil, and off, when the log can't be written.
     @discardableResult public static func start(writingTo url: URL) -> FrameMeter? {
         guard FileManager.default.createFile(atPath: url.path, contents: nil),
@@ -38,9 +46,11 @@ import SwiftUI
         return meter
     }
 
-    /// `Motion` handed out a curve that runs `seconds`.
-    static func noteAnimation(seconds: Double) {
-        shared?.markAnimation(at: CACurrentMediaTime(), seconds: seconds)
+    /// `animation` as SwiftUI should run it. Unchanged while the meter is off; otherwise wrapped so each
+    /// frame SwiftUI runs it beats the meter's pulse.
+    static func metered(_ animation: Animation) -> Animation {
+        guard let shared else { return animation }
+        return Animation(MeteredAnimation(base: animation, pulse: shared.pulse))
     }
 
     /// The conversation's turn started or stopped streaming.
@@ -48,8 +58,11 @@ import SwiftUI
         shared?.stream(active, at: CACurrentMediaTime())
     }
 
-    /// How long a spring keeps moving after its nominal duration, still counted as its animation.
-    static let settle = 0.2
+    /// How long after its last beat an animation segment ends.
+    static let quiet = 0.05
+
+    /// Beats from frames SwiftUI animated, taken by each `frame(at:refresh:)`.
+    let pulse = FramePulse()
 
     private struct Segment {
         var start: Double
@@ -69,13 +82,14 @@ import SwiftUI
         self.write = write
     }
 
-    func markAnimation(at time: Double, seconds: Double) {
-        let end = time + seconds + Self.settle
+    /// SwiftUI animated frames from `start` to `last`.
+    func markAnimation(from start: Double, to last: Double) {
+        let end = last + Self.quiet
         if var segment = open[.animation] {
             segment.end = max(segment.end ?? end, end)
             open[.animation] = segment
         } else {
-            open[.animation] = Segment(start: time, end: end)
+            open[.animation] = Segment(start: start, end: end)
         }
     }
 
@@ -89,6 +103,7 @@ import SwiftUI
 
     /// A frame was shown at `time`, on a display that refreshes every `refresh` seconds.
     func frame(at time: Double, refresh: Double) {
+        if let beats = pulse.take() { markAnimation(from: beats.first, to: beats.last) }
         defer { last = time }
         let streaming = open[.stream] != nil
         for kind in Kind.allCases {
@@ -130,6 +145,56 @@ import SwiftUI
         guard var data = try? JSONSerialization.data(withJSONObject: line, options: [.sortedKeys]) else { return }
         data.append(0x0A)
         write(data)
+    }
+}
+
+/// Frames SwiftUI animated. SwiftUI may run an animation off the main actor, so beats go through a lock;
+/// the meter takes them on the main actor, once a frame.
+final class FramePulse: Sendable {
+    struct Beats: Sendable {
+        var first: Double
+        var last: Double
+    }
+
+    private let beats = OSAllocatedUnfairLock<Beats?>(initialState: nil)
+
+    func beat(at time: Double) {
+        beats.withLock { $0 = Beats(first: $0?.first ?? time, last: time) }
+    }
+
+    func take() -> Beats? {
+        beats.withLock { beats in
+            defer { beats = nil }
+            return beats
+        }
+    }
+}
+
+/// A curve SwiftUI runs exactly as `base`, beating the pulse each time it does.
+private struct MeteredAnimation: CustomAnimation {
+    let base: Animation
+    let pulse: FramePulse
+
+    func animate<V: VectorArithmetic>(value: V, time: TimeInterval, context: inout AnimationContext<V>) -> V? {
+        pulse.beat(at: CACurrentMediaTime())
+        return base.animate(value: value, time: time, context: &context)
+    }
+
+    func velocity<V: VectorArithmetic>(value: V, time: TimeInterval, context: AnimationContext<V>) -> V? {
+        base.velocity(value: value, time: time, context: context)
+    }
+
+    func shouldMerge<V: VectorArithmetic>(previous: Animation, value: V, time: TimeInterval,
+                                          context: inout AnimationContext<V>) -> Bool {
+        base.shouldMerge(previous: previous, value: value, time: time, context: &context)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.base == rhs.base && lhs.pulse === rhs.pulse
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(ObjectIdentifier(pulse))
     }
 }
 

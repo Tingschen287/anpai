@@ -134,6 +134,11 @@ struct LoadingSlotRule: Equatable, Sendable {
     mutating func note(_ input: Bool, at now: Instant) {
         if input {
             if shownAt == nil, askedAt == nil { askedAt = now }
+            // A redraw past the delay draws the words before the timer fires: their hold starts now.
+            if mode == .reading, shownAt == nil, let askedAt, now >= askedAt + Self.delay {
+                shownAt = now
+                self.askedAt = nil
+            }
         } else {
             askedAt = nil
             if let shownAt, now >= shownAt + Self.hold { self.shownAt = nil }

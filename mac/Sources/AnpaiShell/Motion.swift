@@ -196,15 +196,15 @@ public enum Motion {
         return on
     }
 
+    /// Looking a curve up is not an animation: the frame meter hears only from frames SwiftUI runs it in.
     private static func animation(for use: Use) -> Animation? {
         guard case .curve(let curve) = describe(use, reduced: reduced), let curve else { return nil }
-        FrameMeter.noteAnimation(seconds: curve.delay + curve.duration)
-        return curve.animation
+        return FrameMeter.metered(curve.animation)
     }
 
     private static func transition(for use: Use) -> AnyTransition {
         guard case .passage(let passage) = describe(use, reduced: reduced) else { return .identity }
-        return passage.transition
+        return passage.transition { FrameMeter.metered($0.animation) }
     }
 }
 
@@ -219,14 +219,15 @@ extension Motion.Curve {
 }
 
 extension Motion.Passage {
-    var transition: AnyTransition {
+    /// `animation` gives what SwiftUI runs for a curve the transition carries itself.
+    func transition(_ animation: (Motion.Curve) -> Animation) -> AnyTransition {
         switch self {
         case .identity:
             .identity
         case .fade:
             .opacity
         case .fadeIn(let curve):
-            .asymmetric(insertion: AnyTransition.opacity.animation(curve.animation), removal: .opacity)
+            .asymmetric(insertion: AnyTransition.opacity.animation(animation(curve)), removal: .opacity)
         case .rise(let points):
             .asymmetric(insertion: AnyTransition.opacity.combined(with: .offset(x: 0, y: points)), removal: .opacity)
         case .appear:

@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import QuartzCore
 import SwiftUI
 import Testing
 @testable import AnpaiShell
@@ -132,16 +133,15 @@ import Testing
             if time > 101.2, time <= 101.2 + 2 * refresh { continue }
             times.append(time)
         }
-        // An animation; another with that long frame in it; a stream with an animation inside.
+        // Frames SwiftUI animated: an animation; another with that long frame in it; one inside a stream.
+        let animated: [ClosedRange<Double>] = [100.5...100.74, 101.05...101.29, 102.4...102.52]
         var marks: [(Double, () -> Void)] = [
-            (100.5, { meter.markAnimation(at: 100.5, seconds: 0.24) }),
-            (101.05, { meter.markAnimation(at: 101.05, seconds: 0.24) }),
             (102.0, { meter.stream(true, at: 102.0) }),
-            (102.4, { meter.markAnimation(at: 102.4, seconds: 0.12) }),
             (103.0, { meter.stream(false, at: 103.0) }),
         ]
         for time in times {
             while let (when, mark) = marks.first, when <= time { mark(); marks.removeFirst() }
+            if animated.contains(where: { $0.contains(time) }) { meter.pulse.beat(at: time) }
             meter.frame(at: time, refresh: refresh)
         }
 
@@ -166,6 +166,72 @@ import Testing
         var written = 0
         let meter = FrameMeter(origin: 0) { _ in written += 1 }
         for step in 0..<30 { meter.frame(at: Double(step) / 60, refresh: 1.0 / 60) }
+        #expect(written == 0)
+    }
+
+    /// A segment lasts while SwiftUI runs a curve: from its first animated frame to `quiet` after its last.
+    @Test func anAnimationSegmentLastsWhileSwiftUIRunsTheCurve() {
+        var lines: [[String: Any]] = []
+        let meter = FrameMeter(origin: 0) { data in
+            if let line = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { lines.append(line) }
+        }
+        let refresh = 1.0 / 60
+        for step in 0..<120 {
+            let time = Double(step) * refresh
+            if (30..<45).contains(step) { meter.pulse.beat(at: time) }
+            meter.frame(at: time, refresh: refresh)
+        }
+        #expect(lines.count == 1)
+        #expect(lines.first?["start_s"] as? Double == 0.5)
+        let end = lines.first?["end_s"] as? Double ?? 0
+        #expect(end >= 0.7833 && end <= 0.8, "the last animated frame is 0.7333s")
+    }
+
+    /// With the meter on, `Motion` hands out curves wrapped for it; with it off, the curves themselves.
+    @Test func curvesAreWrappedOnlyWhileTheMeterIsOn() {
+        let shared = MotionSwitch.shared
+        let before = shared.override
+        defer { shared.override = before }
+        shared.override = false
+        #expect(Motion.animation(.micro) == .easeOut(duration: 0.12))
+        FrameMeter.install(FrameMeter(origin: 0) { _ in })
+        defer { FrameMeter.install(nil) }
+        #expect(Motion.animation(.micro) != nil)
+        #expect(Motion.animation(.micro) != .easeOut(duration: 0.12))
+        shared.override = true
+        #expect(Motion.animation(.standard) == nil)
+    }
+
+    /// Every body looks its curves up; that is not an animation. With the meter on, lookups between
+    /// frames neither open an animation segment nor keep one open (first review, 动0).
+    @Test func lookingCurvesUpOpensNoAnimationSegment() {
+        var written = 0
+        let meter = FrameMeter(origin: 0) { _ in written += 1 }
+        FrameMeter.install(meter)
+        defer { FrameMeter.install(nil) }
+        let start = CACurrentMediaTime()
+        for step in 0..<90 {
+            _ = Motion.animation(.micro)
+            _ = Motion.animation(.standard, after: .micro)
+            _ = Motion.exit(.fade)
+            _ = Motion.scroll
+            _ = Motion.insert(.standard)
+            meter.frame(at: start + Double(step) / 60, refresh: 1.0 / 60)
+        }
+        #expect(written == 0)
+    }
+
+    /// Loading words waiting hidden are drawn, but nothing animates: no animation segment (first review).
+    @Test func hiddenLoadingWordsOpenNoAnimationSegment() {
+        var written = 0
+        let meter = FrameMeter(origin: 0) { _ in written += 1 }
+        FrameMeter.install(meter)
+        defer { FrameMeter.install(nil) }
+        // Laid out without turning the run loop, so no other test runs while this meter is installed.
+        let host = host(LoadingSlot(reading: true) { Text("正在读取…").accessibilityIdentifier("hidden-words") })
+        #expect(host.fittingSize.height > 0, "the words' place is drawn")
+        let start = CACurrentMediaTime()
+        for step in 0..<60 { meter.frame(at: start + Double(step) / 60, refresh: 1.0 / 60) }
         #expect(written == 0)
     }
 
@@ -210,6 +276,20 @@ import Testing
         rule.note(false, at: at(1_000))
         #expect(rule.phase(false, at: at(1_000)) == .content)
         #expect(rule.wake(false) == nil)
+    }
+
+    /// A redraw past the 300ms, before the timer fires, draws the words; then the read ends at once.
+    /// The words still stay 400ms from when they were drawn (first review, 动0).
+    @Test func wordsARedrawBringsUpStillStay400ms() {
+        var rule = Rule(.reading, input: true, at: at(0))
+        rule.note(true, at: at(310))
+        #expect(rule.phase(true, at: at(310)) == .shown)
+        rule.note(false, at: at(320))
+        #expect(rule.phase(false, at: at(320)) == .shown)
+        #expect(rule.phase(false, at: at(709)) == .shown)
+        #expect(rule.wake(false) == at(710))
+        rule.tick(false, at: at(710))
+        #expect(rule.phase(false, at: at(710)) == .content)
     }
 
     @Test func aWaitedFlagShowsAtOnceOnTheFirstPassAndHolds400ms() {
@@ -321,6 +401,12 @@ import Testing
             ".contentTransition(.opacity)",
             "LoadingSlot(reading: model.listShowsProgress) { Text(\"x\") }",
             "LoadingSlot(reading:\n    model.timelineReading == .reading) { Text(\"x\") }",
+            // Motion's value, then changed (first review): a fallback curve, an extra transition.
+            "withAnimation(Motion.animation(.standard) ?? .default) { open = true }",
+            ".animation(Motion.animation(.micro) ?? .default, value: lit)",
+            ".transition(Motion.appear.combined(with: .scale))",
+            ".transition(Motion.fade.animation(nil))",
+            ".contentTransition(Motion.content(.text) == .identity ? .opacity : .identity)",
         ]
         for sample in samples {
             #expect(try !MotionSourceGuard.violations(in: sample).isEmpty, "没拦住：\(sample)")
@@ -539,7 +625,11 @@ enum MotionSourceGuard {
                 let call = snippet(range).filter { !$0.isWhitespace }
                 let arguments = argumentList(text, from: range.location + range.length)
                 let first = arguments.first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if !first.hasPrefix("Motion.") { found.append("\(call)\(first) — takes no curve or transition from Motion") }
+                if !first.hasPrefix("Motion.") {
+                    found.append("\(call)\(first) — takes no curve or transition from Motion")
+                } else if !isOneLookup(first) {
+                    found.append("\(call)\(first) — changes what Motion gave")
+                }
                 if call == ".animation(", !arguments.dropFirst().contains(where: { $0.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("value:") }) {
                     found.append(".animation( without value: — animates every change")
                 }
@@ -552,6 +642,23 @@ enum MotionSourceGuard {
             }
         }
         return found
+    }
+
+    /// `Motion.name` or `Motion.name(…)` and nothing after it: no fallback, no added transition.
+    static func isOneLookup(_ argument: String) -> Bool {
+        guard let head = argument.range(of: #"^Motion\.[A-Za-z_]\w*"#, options: .regularExpression) else { return false }
+        let rest = Array(argument[head.upperBound...])
+        if rest.isEmpty { return true }
+        guard rest.first == "(" else { return false }
+        var depth = 0
+        for (offset, character) in rest.enumerated() {
+            if character == "(" { depth += 1 }
+            if character == ")" {
+                depth -= 1
+                if depth == 0 { return offset == rest.count - 1 }
+            }
+        }
+        return false
     }
 
     /// The comma-separated arguments of the call whose opening parenthesis ends just before `start`.
