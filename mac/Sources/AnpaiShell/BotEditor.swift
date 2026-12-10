@@ -324,15 +324,20 @@ struct BotSaveLabel: View {
     }
 }
 
-/// The words keep their room while the spinner stands in for them, so the button never changes width.
+/// Both titles keep their room, the one not said hidden, and the spinner stands in for the words: the
+/// button never changes width, though a save renames it to 再试一次 and a refusal renames it back.
 struct BotSaveFace: View {
+    static let save = "保存", retry = "再试一次"
     let title: String
     let spinning: Bool
 
     var body: some View {
-        Text(title)
-            .opacity(spinning ? 0 : 1)
-            .overlay { if spinning { ProgressView().controlSize(.small) } }
+        ZStack {
+            Text(Self.save).hidden()
+            Text(Self.retry).hidden()
+            Text(title).opacity(spinning ? 0 : 1)
+        }
+        .overlay { if spinning { ProgressView().controlSize(.small) } }
     }
 }
 
@@ -462,7 +467,7 @@ struct BotEditor: View {
                     Button("载入最新") { Task { await editor.loadLatest() } }.disabled(editor.busy)
                         .accessibilityIdentifier("bot-reload")
                 }
-                let saveTitle = editor.retryAvailable ? "再试一次" : "保存"
+                let saveTitle = editor.retryAvailable ? BotSaveFace.retry : BotSaveFace.save
                 Button {
                     Task { if let bot = await editor.save() { onSave(bot); dismiss() } }
                 } label: {

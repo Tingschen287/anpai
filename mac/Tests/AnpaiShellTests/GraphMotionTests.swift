@@ -30,13 +30,28 @@ import Testing
     /// The timing is `LoadingSlotRule`'s, tested in `MotionTests`; this is what the button shows either way.
     @Test func theSaveSpinnerStandsWhereTheWordsWereWithoutChangingTheWidth() {
         for title in ["保存", "再试一次"] {
-            let words = size(Text(title))
-            #expect(size(BotSaveFace(title: title, spinning: false)) == words)
-            #expect(size(BotSaveFace(title: title, spinning: true)).width == words.width)
-            #expect(size(BotSaveLabel(title: title, saving: false)) == words)
+            #expect(size(BotSaveFace(title: title, spinning: true)) == size(BotSaveFace(title: title, spinning: false)))
+            #expect(size(BotSaveLabel(title: title, saving: false)) == size(BotSaveFace(title: title, spinning: false)))
             #expect(hasSpinner(laidOut(BotSaveFace(title: title, spinning: true))))
             #expect(!hasSpinner(laidOut(BotSaveFace(title: title, spinning: false))))
             #expect(!hasSpinner(laidOut(BotSaveLabel(title: title, saving: true))), "前 300ms 不转")
+        }
+    }
+
+    /// A first press renames the button to 再试一次 until the answer is known, and a refusal names it
+    /// back while the spinner may still be up: one width through all of it.
+    @Test func theSaveButtonKeepsOneWidthWhenItsTitleChanges() {
+        // In the order a slow, refused save goes through them.
+        let steps = [("保存", false), ("再试一次", false), ("再试一次", true), ("保存", true), ("保存", false)]
+        let widths = steps.map { title, spinning in
+            size(Button {} label: { BotSaveFace(title: title, spinning: spinning) }).width
+        }
+        #expect(Set(widths).count == 1, "\(widths)")
+        // It is the longer title's width, so neither is cut.
+        #expect(widths[0] == size(Button {} label: { Text("再试一次") }).width)
+        // The view the button really holds is that wide under either title.
+        for title in ["保存", "再试一次"] {
+            #expect(size(Button {} label: { BotSaveLabel(title: title, saving: false) }).width == widths[0], "\(title)")
         }
     }
 
