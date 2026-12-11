@@ -601,7 +601,7 @@ import Testing
 }
 
 /// The rules every view source keeps (plan-part2 §2.2): curves, transitions, content transitions,
-/// geometry tricks, transaction changes and the reduced-motion setting are `Motion`'s alone.
+/// geometry tricks, transactions and the reduced-motion setting are `Motion`'s alone.
 enum MotionSourceGuard {
     struct Rule {
         let pattern: String
@@ -653,7 +653,6 @@ enum MotionSourceGuard {
 
     /// Read states only through the flags that have not waited already.
     private static let waitedFlags = #"\b(listShowsProgress|detailShowsProgress|showsLoadingIndicator|timelineReading)\b"#
-    private static let transactionProbe = #".transaction { ConversationMotion.testTransaction?(model.timeline.map(\.viewID), $0) }"#
 
     /// What `source` breaks, one `"text — why"` line each, comments and string literals left out.
     static func violations(in source: String) throws -> [String] {
@@ -667,13 +666,7 @@ enum MotionSourceGuard {
             Range(range, in: text).map { String(text[$0]) } ?? "?"
         }
         for rule in rules {
-            for range in try matches(rule.pattern) {
-                if rule.pattern == #"\.transaction\s*[({]"#, let span = Range(range, in: text) {
-                    let line = text[text.lineRange(for: span)].trimmingCharacters(in: .whitespacesAndNewlines)
-                    if line == transactionProbe { continue }
-                }
-                found.append("\(snippet(range)) — \(rule.why)")
-            }
+            for range in try matches(rule.pattern) { found.append("\(snippet(range)) — \(rule.why)") }
         }
         for pattern in calls {
             for range in try matches(pattern) {

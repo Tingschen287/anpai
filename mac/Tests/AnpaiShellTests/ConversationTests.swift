@@ -672,9 +672,11 @@ private enum BackoffIssueScope {
     @TaskLocal static var capture: BackoffIssueCapture?
 }
 
+#if DEBUG
 @MainActor private final class ConversationTimelineTransactions {
     var events: [(rows: [String], animation: Animation?)] = []
 }
+#endif
 
 @MainActor struct ConversationTests {
     @Test(.compactMapIssues { issue in
@@ -2774,15 +2776,23 @@ finally:
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
     }
 
+#if DEBUG
     @Test func switchingConversationsUsesNoAnimationWhileRowChangesWithinOneDo() throws {
+        let motion = MotionSwitch.shared
+        let reduced = motion.override
+        motion.override = false
+        defer { motion.override = reduced }
+        let standard = try #require(Motion.animation(.standard))
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
         model.history = [.init(id: "a-row", text: "A 的时间线标记", outgoing: false)]
         let log = ConversationTimelineTransactions()
-        ConversationMotion.testTransaction = { rows, transaction in
-            log.events.append((rows, transaction.animation))
+        ConversationMotion.testWrapper = { content in
+            AnyView(content.transaction { transaction in
+                log.events.append((model.timeline.map(\.viewID), transaction.animation))
+            })
         }
-        defer { ConversationMotion.testTransaction = nil }
+        defer { ConversationMotion.testWrapper = nil }
         let host = NSHostingView(rootView: ConversationView(model: model))
         host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
         func settle() {
@@ -2806,7 +2816,8 @@ finally:
         model.history.append(.init(id: "b-second", text: "B 的新行", outgoing: false))
         settle()
         #expect(log.events.contains {
-            $0.rows == ["msg-b-row", "msg-b-second"] && $0.animation == Motion.animation(.standard)
-        }, "同一会话增行仍用标准档")
+            $0.rows == ["msg-b-row", "msg-b-second"] && $0.animation != nil && $0.animation == standard
+        }, "同一会话增行仍用非 nil 的标准档")
     }
+#endif
 }

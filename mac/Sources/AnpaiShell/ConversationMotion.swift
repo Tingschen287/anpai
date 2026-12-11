@@ -4,11 +4,19 @@ import SwiftUI
 /// What the conversation timeline needs so that a change animates only when it should
 /// (plan-part2 动1a): one identity per drawn row, one identity for a turn's reply from its first
 /// streamed chunk to the stored record, and what makes a whole history arrive as one block.
-/// Only rules live here; curves and transitions come from `Motion`.
+/// Curves and transitions come from `Motion`; only the read-only wrapper is test support.
 enum ConversationMotion {
 #if DEBUG
-    @MainActor static var testTransaction: (@MainActor ([String], Transaction) -> Void)?
+    @MainActor static var testWrapper: (@MainActor (AnyView) -> AnyView)?
 #endif
+
+    @MainActor @ViewBuilder static func testProbe<Content: View>(_ content: Content) -> some View {
+#if DEBUG
+        if let testWrapper { testWrapper(AnyView(content)) } else { AnyView(content) }
+#else
+        content
+#endif
+    }
 
     /// A reply row as a turn draws it. The first stored reply keeps the identity the streamed text
     /// had, so nothing is removed and inserted again when the stored record arrives (B1).

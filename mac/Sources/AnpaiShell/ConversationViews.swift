@@ -717,14 +717,11 @@ struct ConversationView: View {
                     let drawn = Set(drawnByTurns.values.joined().map(\.id))
                     // 整块换身份：换对话、或它的读取刚落定，整批历史一次出现，不逐行入场；旧对话的内容即时消失。
                     // 行动画留在块身份内，只作用于同一块里的增减，不给换块那一次更新注入动画。
-                    VStack(alignment: .leading, spacing: Space.m) {
+                    ConversationMotion.testProbe(VStack(alignment: .leading, spacing: Space.m) {
                         ForEach(model.timeline, id: \.viewID) { item in
                             timelineRow(item, drawnByTurns: drawnByTurns, drawn: drawn, width: geometry.size.width)
                         }
-                    }
-#if DEBUG
-                    .transaction { ConversationMotion.testTransaction?(model.timeline.map(\.viewID), $0) }
-#endif
+                    })
                     .animation(Motion.animation(.standard), value: model.timeline.map(\.viewID))
                     .id(ConversationMotion.Block.of(sessionID: model.selectedSessionID, reading: model.timelineReading))
                     Color.clear.frame(height: 1).id("conversation-bottom")
