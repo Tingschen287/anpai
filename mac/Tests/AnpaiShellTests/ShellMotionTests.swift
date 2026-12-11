@@ -8,6 +8,21 @@ import Testing
 /// Motion on the shell and navigation (plan-part2 §2.2 动3). Everything here is windowless: what a
 /// fade looks like in a window can only be judged there (M-2), so the sources are checked for where
 /// each animation hangs, and the quota card's measured placement is checked through accessibility.
+@MainActor @Observable final class CardProbeState {
+    var id = "a"
+}
+
+@MainActor private struct CardProbe: View {
+    let state: CardProbeState
+
+    var body: some View {
+        MeasuredQuotaCard(midY: 100, railWidth: 56, windowHeight: 400) {
+            Text("卡").frame(width: 200, height: 100).accessibilityIdentifier("probe-card")
+        }
+        .id(state.id)
+    }
+}
+
 @MainActor struct ShellMotionTests {
     /// C1: the right column springs only from a button press. Nothing in the shell wraps a change in
     /// an animation, and no animation hangs on the width or on whether the column shows, so dragging
@@ -29,10 +44,11 @@ import Testing
     @Test func numberModeSequencesWidthAndNumbers() throws {
         let rings = try source("RailRings.swift")
         let shell = try source("ShellView.swift")
-        #expect(shell.contains(".animation(Motion.animation(.structure), value: preferences.quotaNumbers)"))
+        #expect(!shell.contains(".animation(Motion.animation(.structure), value: preferences.quotaNumbers)"), "隐式动画会盖掉按钮事务的先后")
         #expect(shell.contains("withAnimation(Motion.animation(.structure, after: .micro)) { ringActions.toggleNumbers() }"))
         #expect(rings.contains("withAnimation(Motion.animation(.micro, after: .structure)) { displayNumbers = true }"))
         #expect(rings.contains("withAnimation(Motion.animation(.micro)) { displayNumbers = false }"))
+        #expect(rings.contains("let layoutNumbers = Motion.reduced ? state.numbers : displayNumbers"), "减少动态时边距和宽度立即到位")
         #expect(rings.contains(".contentTransition(Motion.content(.number(left)))"), "F1")
         #expect(rings.contains(".contentTransition(Motion.content(.text))"), "F1 非百分比时只换字")
     }
@@ -54,10 +70,13 @@ import Testing
     /// the shell fades in over the fade curve, hung on the service being ready.
     @Test func firstReadsWaitThroughTheSharedSlot() throws {
         #expect(try source("ContextColumn.swift").contains("LoadingSlot(reading: panels.loading && panels.entries.isEmpty && !graphClosed)"))
+        #expect(try source("ContextColumn.swift").contains(".task(id: Self.graphWantsRun(panels))"), "图谱权限检查不该等读取槽停留结束")
         let launch = try String(contentsOf: appMain(), encoding: .utf8)
         #expect(launch.contains("LoadingSlot(reading: service.state == .starting)"))
         #expect(launch.contains(".transition(Motion.fade)"))
         #expect(launch.contains(".animation(Motion.animation(.fade), value: service.state == .ready)"))
+        #expect(!launch.contains("case .starting: LoadingSlot"), "启动槽不能随 starting 分支一起被拆掉")
+        #expect(launch.contains(".allowsHitTesting(false)"))
     }
 
     /// A1: the card is shown only once the height measured for that very ring is in, centered on
@@ -115,7 +134,40 @@ import Testing
         #expect(frames("quota-card").isEmpty)
     }
 
+    /// A1, the equal-height switch: the card is rebuilt per ring, so a card whose height is the
+    /// same as the previous ring's is still measured and shown, not left hidden waiting for a
+    /// height change that never comes.
+    @Test func aSwitchedCardOfTheSameHeightStillShows() throws {
+        let state = CardProbeState()
+        let host = host(CardProbe(state: state))
+        #expect(count(host, id: "probe-card") == 1)
+        state.id = "b"
+        settle(host)
+        #expect(count(host, id: "probe-card") == 1, "等高切换后浮卡被藏在辅助功能树外")
+        state.id = "a"
+        settle(host)
+        #expect(count(host, id: "probe-card") == 1)
+    }
+
     // MARK: Helpers
+
+    private func host(_ view: some View) -> NSView {
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        settle(host)
+        return host
+    }
+
+    private func settle(_ host: NSView) {
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+        host.layoutSubtreeIfNeeded()
+    }
+
+    private func count(_ host: NSView, id: String) -> Int {
+        nodes(host).filter { $0.accessibilityIdentifier?() == id }.count
+    }
 
     private func source(_ name: String) throws -> String {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()

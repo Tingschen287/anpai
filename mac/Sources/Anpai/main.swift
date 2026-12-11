@@ -102,18 +102,28 @@ struct AnpaiApp: App {
                         }
                 } else {
                     switch service.state {
-                    case .starting: LoadingSlot(reading: service.state == .starting) {
-                        HStack(spacing: Space.xs) {
-                            ProgressView().controlSize(.small)
-                            Text("正在启动本机服务…")
-                        }
-                    }
+                    case .starting: EmptyView()
                     case .failed: ServiceFailureView(service: service)
                     case .ready: EmptyView()
                     }
                 }
             }
             .animation(Motion.animation(.fade), value: service.state == .ready)
+            // The launch words live in an overlay that outlives `.starting`, so one that appeared
+            // keeps its minimum stay even when the service is ready sooner; the shell branch above
+            // still swaps in at once, so its tasks start on time. Once the hold ends the slot is
+            // empty and shows nothing.
+            .overlay {
+                if !screenshot && AppRuntime.packaged {
+                    LoadingSlot(reading: service.state == .starting) {
+                        HStack(spacing: Space.xs) {
+                            ProgressView().controlSize(.small)
+                            Text("正在启动本机服务…")
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+            }
             .frame(minWidth: 1100, minHeight: 700)
             .background {
                 if let frameMeter { FrameMeterView(meter: frameMeter).accessibilityHidden(true) }

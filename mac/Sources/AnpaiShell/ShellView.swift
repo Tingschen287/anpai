@@ -20,11 +20,7 @@ public struct ShellView: View {
         self.ringActions = ringActions
     }
 
-    /// The open card's height, measured once it is laid out, so it can be centered on its ring; it
-    /// counts only for the ring it was measured for, so a card opened or switched to is first
-    /// measured at its own height and shown there, never at the previous ring's height (A1).
-    @State private var cardHeight: CGFloat = 0
-    @State private var cardHeightID: String?
+    // The open card's height and readiness live inside `MeasuredQuotaCard`, rebuilt per ring below.
     @State private var conversation = ConversationModel.local()
     /// The right column's panels and their actions live as long as the shell.
     /// Closing the column, or the events page or the board taking its place,
@@ -109,7 +105,6 @@ public struct ShellView: View {
                     .offset(x: layout.rail + 24, y: -80)
                 }
             }
-            .animation(Motion.animation(.structure), value: preferences.quotaNumbers)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 // 自动补读一次还补不上才写这一行；补读期间不闪。「要你定」页真画着、页里已说决定没读出来时只留页里那句。
                 let decisionsPageShown = !state.showsBoard && !state.showsWork && !eventsShown
@@ -136,25 +131,16 @@ public struct ShellView: View {
                 GeometryReader { proxy in
                     if !state.showsBoard, let id = ringState.open, let anchor = frames[id] {
                         let rect = proxy[anchor]
-                        // Shown only once this ring's card has been measured, at that height, fading
-                        // in there; the placement itself never animates (A1).
-                        let measured = cardHeightID == id
-                        QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                            AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                        // A fresh card per ring: it measures itself, then fades in at that height (A1).
+                        MeasuredQuotaCard(midY: rect.midY, railWidth: layout.rail,
+                                          windowHeight: proxy.size.height) {
+                            QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
+                                AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("quota-card")
                         }
                         .id(id)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            cardHeight = height
-                            cardHeightID = id
-                        }
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("quota-card")
-                        .opacity(measured ? 1 : 0)
-                        .accessibilityHidden(!measured)
-                        .animation(Motion.animation(.fade), value: measured)
-                        .offset(x: layout.rail + Space.xs,
-                                y: PopoverPlacement.top(midY: rect.midY, height: measured ? cardHeight : 0,
-                                                        windowHeight: proxy.size.height))
                     }
                 }
             }
@@ -186,7 +172,6 @@ public struct ShellView: View {
         }
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
-        .onChange(of: ringState.open) { _, _ in cardHeightID = nil }
         .onChange(of: state.route.section) { _, _ in decisionsShown = false; eventsShown = false }
         .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false; eventsShown = false } }
         .task {
@@ -234,6 +219,32 @@ public struct ShellView: View {
         let panels = SidebarPanelStore.local()
         panels.graph.projectMemory = .defaults(.standard)
         return panels
+    }
+}
+
+/// The quota card beside its ring (A1): the caller rebuilds this per ring (`.id(id)`), so the
+/// measured height and the readiness are this card's own — a ring switched to is measured afresh,
+/// never shown at the previous ring's height or left waiting on a height that did not change.
+/// Shown only once measured, at that height, fading in there; the placement itself never animates.
+struct MeasuredQuotaCard<Content: View>: View {
+    let midY: CGFloat
+    let railWidth: CGFloat
+    let windowHeight: CGFloat
+    @State private var height: CGFloat = 0
+    @State private var ready = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                height = newHeight
+                ready = true
+            }
+            .opacity(ready ? 1 : 0)
+            .accessibilityHidden(!ready)
+            .animation(Motion.animation(.fade), value: ready)
+            .offset(x: railWidth + Space.xs,
+                    y: PopoverPlacement.top(midY: midY, height: height, windowHeight: windowHeight))
     }
 }
 

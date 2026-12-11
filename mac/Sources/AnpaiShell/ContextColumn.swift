@@ -109,6 +109,17 @@ public struct ContextColumn: View {
         .task {
             if ownsPanels, let pluginSettings { await panels.graph.observeSettings(pluginSettings) }
         }
+        // The access check starts the moment the panel (or its access line) is in, not when the
+        // loading slot's hold lets the content show: the hold only keeps the words on screen.
+        .task(id: Self.graphWantsRun(panels)) {
+            if Self.graphWantsRun(panels) { await panels.graph.run() }
+        }
+    }
+
+    /// Exactly when the graph panel or its access line is in the column — the two appearances that
+    /// used to start the access check from inside the content.
+    static func graphWantsRun(_ panels: SidebarPanelStore) -> Bool {
+        showsGraphAccess(panels) || panels.entries.contains { $0.id == GraphPanelStore.panelKey }
     }
 
     /// When settings closed project access the service hides the project panel

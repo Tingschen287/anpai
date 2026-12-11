@@ -72,7 +72,9 @@ private struct RailRingButton: View {
     @State private var displayNumbers = false
 
     var body: some View {
-        Button {
+        // With reduced motion the layout follows the flag at once; the numbers only fade (C2).
+        let layoutNumbers = Motion.reduced ? state.numbers : displayNumbers
+        return Button {
             actions.toggle(id)
         } label: {
             HStack(spacing: Space.xxs) {
@@ -101,9 +103,9 @@ private struct RailRingButton: View {
                     }
                 }
             }
-            .padding(.horizontal, displayNumbers ? Space.xxs : 0)
-            .frame(width: displayNumbers ? nil : Metrics.control, height: Metrics.control)
-            .frame(maxWidth: displayNumbers ? .infinity : nil)
+            .padding(.horizontal, layoutNumbers ? Space.xxs : 0)
+            .frame(width: layoutNumbers ? nil : Metrics.control, height: Metrics.control)
+            .frame(maxWidth: layoutNumbers ? .infinity : nil)
         }
         .buttonStyle(RailButtonStyle(selected: state.open == id, hovered: state.hover == id))
         .onAppear { if displayNumbers != state.numbers { displayNumbers = state.numbers } }
