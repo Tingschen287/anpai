@@ -178,18 +178,22 @@ struct ToolActivity: Identifiable, Equatable {
     var outcomeKind: Outcome?
     var outcome: String { outcomeKind?.displayText ?? "" }
 
-    static func record(_ event: AnpaiAPI.TurnEvent, in tools: inout [ToolActivity]) {
+    /// `fallbackID` names a call the event does not name itself. The model passes the event's own
+    /// sequence, so rebuilding the table gives the same call the same identity every time (A5);
+    /// a caller that has nothing to pass gets a fresh one, as before.
+    static func record(_ event: AnpaiAPI.TurnEvent, in tools: inout [ToolActivity],
+                       fallbackID: String = UUID().uuidString) {
         let p = event.payload
         let id = p["tool_use_id"]?.string ?? p["toolCallId"]?.string ?? p["item_id"]?.string ?? p["id"]?.string
         let json = (try? JSONEncoder().encode(p)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
         if event.kind == "tool_call" {
-            tools.append(ToolActivity(id: id ?? UUID().uuidString, title: ToolTitle.call(p), call: json))
+            tools.append(ToolActivity(id: id ?? fallbackID, title: ToolTitle.call(p), call: json))
         } else {
             let index = id.flatMap { key in tools.lastIndex { $0.id == key } }
                 ?? (id == nil ? tools.lastIndex { $0.result.isEmpty } : nil)
             let failed = p["is_error"]?.bool == true || ["failed", "error"].contains(p["status"]?.string ?? "")
             if let index { tools[index].result = json; tools[index].outcomeKind = failed ? .failed : .completed }
-            else { tools.append(ToolActivity(id: id ?? UUID().uuidString, title: "工具结果", result: json, outcomeKind: failed ? .failed : .completed)) }
+            else { tools.append(ToolActivity(id: id ?? fallbackID, title: "工具结果", result: json, outcomeKind: failed ? .failed : .completed)) }
         }
     }
 }
@@ -210,6 +214,17 @@ enum ConversationRow: Identifiable, Equatable {
         switch self {
         case .message(let value): "message-" + value.id
         case .echo(let value): "echo-" + value.id
+        case .turn(let value): "turn-" + value.id
+        case .gap(let value): "gap-" + value.id
+        }
+    }
+    /// What the timeline's `ForEach` takes as identity: an echo and the stored message it turns
+    /// into are one row, so that moment does not replay an entrance (B2). `id` stays as it is;
+    /// tests pin its `echo-` and `message-` spellings.
+    var viewID: String {
+        switch self {
+        case .message(let value): "msg-" + value.id
+        case .echo(let value): "msg-" + value.id
         case .turn(let value): "turn-" + value.id
         case .gap(let value): "gap-" + value.id
         }
