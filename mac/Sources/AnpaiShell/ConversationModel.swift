@@ -757,7 +757,9 @@ final class ConversationModel {
         turns[index].toolEvents[seq] = event
         var tools: [ToolActivity] = []
         for key in turns[index].toolEvents.keys.sorted() {
-            if let item = turns[index].toolEvents[key] { ToolActivity.record(item, in: &tools) }
+            if let item = turns[index].toolEvents[key] {
+                ToolActivity.record(item, in: &tools, fallbackID: "seq-" + String(key))
+            }
         }
         turns[index].tools = tools
     }

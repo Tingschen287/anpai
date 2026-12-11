@@ -497,7 +497,8 @@ struct ConversationView: View {
     private func arrived(_ proxy: ScrollViewProxy, ownMessage: Bool) {
         var next = follow
         guard next.contentArrived(ownMessage: ownMessage) else {
-            if next != follow { follow = next }
+            // 「↓ 新消息」淡入；别的都不动。
+            if next != follow { withAnimation(Motion.animation(.micro)) { follow = next } }
             return
         }
         if next != follow { follow = next }
@@ -513,20 +514,27 @@ struct ConversationView: View {
                         Button("重试") { Task { await model.retryHistoryBody(row.id) } }
                             .accessibilityIdentifier("conversation-retry-body-\(row.id)")
                     }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                        // 带测试 id 的控件：进时淡入，退场即时，辅助功能里不会留两份。
+                        .transition(Motion.appear)
                 } else {
                     PlainExternalText(value: row.text)
+                        .transition(Motion.fade)
                 }
             }.padding(Space.s).frame(maxWidth: width * 0.78, alignment: .leading)
+                // D12：重试成功后正文原位淡换。标准档在减少动态时为无，布局直接到位。
+                .animation(Motion.animation(.standard), value: row.failedBody != nil)
                 .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             if !row.outgoing { Spacer(minLength: 60) }
         }
     }
-    /// Your own text, faint until the service confirms it, with where it is underneath.
-    private func echoBubble(_ echo: ConversationModel.Echo, width: CGFloat) -> some View {
+    /// A stored message or the echo of one just sent: one row, one identity. Your own text is faint
+    /// until the service has taken it; turning into the stored message only lifts that (B2).
+    private func messageRow(_ row: ConversationMotion.Message, width: CGFloat) -> some View {
         VStack(alignment: .trailing, spacing: Space.xxs) {
-            bubble(.init(id: echo.id, text: echo.text, outgoing: true), width: width)
-                .opacity(echo.phase == .sent ? 1 : 0.55)
-            if let line = echo.line {
+            bubble(row.body, width: width)
+                .opacity(row.isFaint ? 0.55 : 1)
+                .animation(Motion.animation(.micro), value: row.isFaint)
+            if let echo = row.echo, let line = row.line {
                 HStack(spacing: Space.xs) {
                     Text(line)
                     switch echo.phase {
@@ -538,7 +546,70 @@ struct ConversationView: View {
                     .foregroundStyle([.failed, .sendUnconfirmed].contains(echo.phase)
                                      ? ShellPalette.blockedText(scheme == .dark) : ShellPalette.soft(scheme == .dark))
             }
-        }.frame(maxWidth: .infinity, alignment: .trailing).accessibilityIdentifier("conversation-echo-\(echo.id)")
+        }.frame(maxWidth: .infinity, alignment: .trailing)
+            .accessibilityIdentifier(row.echo == nil ? "" : "conversation-echo-\(row.id)")
+    }
+    /// One tool line. Its identity is stable, so a later event for the same tool keeps the line
+    /// open; a new line fades in, and the tick or cross fades in when the result arrives (A5、E3).
+    private func toolRow(_ tool: ToolActivity) -> some View {
+        DisclosureGroup {
+            if !tool.call.isEmpty { PlainExternalText(value: tool.call) }
+            if !tool.result.isEmpty { PlainExternalText(value: tool.result) }
+        } label: {
+            HStack {
+                Text(DisplayText.clean(tool.title)).lineLimit(1)
+                switch tool.outcomeKind {
+                case .completed: Image(systemName: "checkmark").transition(Motion.fade)
+                case .failed: Image(systemName: "xmark").transition(Motion.fade)
+                case nil: EmptyView()
+                }
+            }.animation(Motion.animation(.standard), value: tool.outcomeKind)
+        }
+        .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+        .transition(Motion.fade)
+    }
+    /// One row of the timeline. What arrives later fades in; the block it belongs to decides
+    /// whether an arrival is animated at all (see `ConversationMotion.Block`).
+    @ViewBuilder private func timelineRow(_ item: ConversationRow, drawnByTurns: [String: [ConversationModel.History]],
+                                          drawn: Set<String>, width: CGFloat) -> some View {
+        // 回声和它落库后的消息走同一个分支、同一个气泡视图：转正那一下只是由淡变实，不重建（B2）。
+        if let own = ConversationMotion.Message.own(of: item, drawn: drawn) {
+            // 这一行带测试 id（回声期间是 conversation-echo-<mid>）：进时淡入，退场即时。
+            messageRow(own, width: width).transition(Motion.appear)
+        } else {
+            switch item {
+            case .message(let row):
+                if !drawn.contains(row.id) {
+                    messageRow(.stored(row), width: width).transition(Motion.fade)
+                }
+            case .echo:
+                EmptyView()
+            case .gap(let gap):
+                Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
+                    .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
+                    .transition(Motion.appear)
+        case .turn(let turn):
+            ForEach(turn.tools) { tool in
+                toolRow(tool)
+            }.animation(Motion.animation(.standard), value: turn.tools.map(\.id))
+            // The reply is drawn where its stored record will be, owned by the turn: one row
+            // from the first streamed chunk to the stored record, so that moment changes nothing (B1).
+            ForEach(drawnByTurns[turn.id].map { ConversationMotion.storedReplies($0, of: turn) }
+                    ?? ConversationMotion.streamedReply(of: turn, inHistory: model.outputIsInHistory(turn))) { reply in
+                bubble(reply.message, width: width).transition(Motion.still)
+            }
+            if turn.state != "succeeded" && turn.state != "history" {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    Text(status(turn.state))
+                    if let reason = turn.displayedFailureReason {
+                        Text(verbatim: reason)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }.font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                    .transition(Motion.fade)
+            }
+            }
+        }
     }
     /// Send and stop share one fixed place; stop ignores clicks for its first half second.
     @ViewBuilder private var sendOrStop: some View {
@@ -635,61 +706,32 @@ struct ConversationView: View {
               ScrollViewReader { proxy in
                ScrollView {
                 VStack(alignment: .leading, spacing: Space.m) {
-                    // 换了对象：300ms 内留空槽，超过才写「正在读取…」。
-                    if model.timelineReading == .reading {
+                    // 换了对象：模型已等过 300ms，这里只管字样的停留，位置固定。
+                    LoadingSlot(waited: model.timelineReading == .reading) {
                         Text("正在读取…").font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                             .accessibilityIdentifier("conversation-reading")
                     }
+                    // 换对话就是换对象：槽随对话换身份，新对话从空槽开始，不沿用上一个对话的停留。
+                    .id(model.selectedSessionID)
                     let drawnByTurns = model.repliesDrawnByTurns
                     let drawn = Set(drawnByTurns.values.joined().map(\.id))
-                    ForEach(model.timeline) { item in
-                      switch item {
-                      case .message(let row):
-                        if !drawn.contains(row.id) { bubble(row, width: geometry.size.width) }
-                      case .echo(let echo):
-                        echoBubble(echo, width: geometry.size.width)
-                      case .gap(let gap):
-                        Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
-                            .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
-                      case .turn(let turn):
-                        ForEach(turn.tools) { tool in
-                            DisclosureGroup {
-                                if !tool.call.isEmpty { PlainExternalText(value: tool.call) }
-                                if !tool.result.isEmpty { PlainExternalText(value: tool.result) }
-                            } label: {
-                                HStack {
-                                    Text(DisplayText.clean(tool.title)).lineLimit(1)
-                                    switch tool.outcomeKind {
-                                    case .completed: Image(systemName: "checkmark")
-                                    case .failed: Image(systemName: "xmark")
-                                    case nil: EmptyView()
-                                    }
-                                }
-                            }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                    // 整块换身份：换对话、或它的读取刚落定，整批历史一次出现，不逐行入场；旧对话的内容即时消失。
+                    VStack(alignment: .leading, spacing: Space.m) {
+                        ForEach(model.timeline, id: \.viewID) { item in
+                            timelineRow(item, drawnByTurns: drawnByTurns, drawn: drawn, width: geometry.size.width)
                         }
-                        // The reply is drawn where its stored record will be, owned by the turn.
-                        if let replies = drawnByTurns[turn.id] {
-                            ForEach(replies) { bubble($0, width: geometry.size.width) }
-                        } else if !turn.text.isEmpty && !model.outputIsInHistory(turn) {
-                            bubble(.init(id: "reply-" + turn.id, text: turn.text, outgoing: false, turnID: turn.id), width: geometry.size.width)
-                        }
-                        if turn.state != "succeeded" && turn.state != "history" {
-                            VStack(alignment: .leading, spacing: Space.xs) {
-                                Text(status(turn.state))
-                                if let reason = turn.displayedFailureReason {
-                                    Text(verbatim: reason)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                            }.font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                        }
-                      }
                     }
+                    .id(ConversationMotion.Block.of(sessionID: model.selectedSessionID, reading: model.timelineReading))
+                    .animation(Motion.animation(.standard), value: model.timeline.map(\.viewID))
                     Color.clear.frame(height: 1).id("conversation-bottom")
                         .background(GeometryReader { marker in
                             Color.clear.preference(key: TimelineBottomKey.self, value: marker.frame(in: .named(Self.scrollSpace)).maxY - geometry.size.height)
                         })
                 }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
                }
+               // 回到对话时（视图是新建的）一开始就在最新处，不从上往下滚。
+               .defaultScrollAnchor(.bottom, for: .initialOffset)
+               .measuresStream(ConversationMotion.isStreaming(model.currentTurns))
                .coordinateSpace(name: Self.scrollSpace)
                .onPreferenceChange(TimelineBottomKey.self) { distance in
                    var next = follow
@@ -714,11 +756,15 @@ struct ConversationView: View {
                        Button {
                            var next = follow
                            next.landed()
-                           follow = next
-                           proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                           // 点它才带动画滚到底；减少动态时直接定位。
+                           withAnimation(Motion.scroll) {
+                               follow = next
+                               proxy.scrollTo("conversation-bottom", anchor: .bottom)
+                           }
                        } label: { Text("↓ 新消息") }
                            .accessibilityIdentifier("conversation-new-messages")
                            .padding(.bottom, Space.s)
+                           .transition(Motion.appear)
                    }
                }
               }
