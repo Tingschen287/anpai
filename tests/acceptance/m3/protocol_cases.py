@@ -37,7 +37,7 @@ class ProtocolCases:
                             [dict(id='good', extra_args=['$(id)', '`uname`', ';echo forbidden'],
                                   manifest={'activation': ['manual']})])
         self.assertEqual(len(found['rejected']), len(bad), '产品缺陷: 非法/重复清单未全部拒绝; core/plugin_host/schema.py:61')
-        self.assertEqual(found['ids'], ['dingtalk', 'good', 'graph', 'schedule'])
+        self.assertEqual(found['ids'], ['dingtalk', 'good', 'graph', 'schedule', 'workspace'])
         self.m3('f1', action='activate', activation='unmatched')
         self.assertIsNone(self.status('good')['pid'])
         self.enable('good')
