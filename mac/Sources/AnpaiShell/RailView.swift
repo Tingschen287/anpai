@@ -61,6 +61,8 @@ public struct RailView: View {
                 RailIconButton(dark ? "sun.max" : "moon", help: dark ? "浅色" : "深色") {
                     preferences.appearance = dark ? .light : .dark
                 }
+                .contentTransition(Motion.content(.symbol))
+                .animation(Motion.animation(.micro), value: dark)
             }
             .foregroundStyle(LiangUI.Theme.text)
         }

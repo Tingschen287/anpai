@@ -20,8 +20,7 @@ public struct ShellView: View {
         self.ringActions = ringActions
     }
 
-    /// The open card's height, measured once it is laid out, so it can be centered on its ring.
-    @State private var cardHeight: CGFloat = 0
+    // The open card's height and readiness live inside `MeasuredQuotaCard`, rebuilt per ring below.
     @State private var conversation = ConversationModel.local()
     /// The right column's panels and their actions live as long as the shell.
     /// Closing the column, or the events page or the board taking its place,
@@ -41,6 +40,8 @@ public struct ShellView: View {
             let layout = ColumnLayout.make(width: geometry.size.width,
                                            showsContext: showsContext && !state.showsBoard,
                                            quotaNumbers: preferences.quotaNumbers)
+            // The rail width springs with the numbers flag (C2), never with the window width: it
+            // hangs on the flag, so dragging across the auto-open width lands at once.
             ZStack(alignment: .bottomLeading) {
                 HStack(spacing: 0) {
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
@@ -98,7 +99,7 @@ public struct ShellView: View {
                 if !state.showsBoard, ringState.open != nil,
                    getenv("ANPAI_UITEST").map({ String(cString: $0) == "1" }) == true {
                     TestNumberButton(title: ringState.numbers ? "只显示圆环" : "显示数字") {
-                        ringActions.toggleNumbers()
+                        toggleNumbersAnimated()
                     }
                     .frame(width: 120, height: 28)
                     .offset(x: layout.rail + 24, y: -80)
@@ -111,11 +112,15 @@ public struct ShellView: View {
                 if let count = conversation.snapshotFooterCount(decisionsPageShown: decisionsPageShown) {
                     HStack(spacing: Space.xs) {
                         Text("有 \(count) 项没读出来").font(.caption)
+                            .contentTransition(Motion.content(.number(Double(count))))
+                            .animation(Motion.animation(.micro), value: count)
                         Button("重新读取") { Task { await conversation.rereadSnapshot() } }
                             .accessibilityIdentifier("shell-snapshot-reread")
                     }
                     .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
                     .accessibilityIdentifier("shell-snapshot-failures")
+                    .transition(Motion.banner)
+                    .animation(Motion.animation(.standard), value: count)
                 }
             }
             .background(ShellPalette.background(dark))
@@ -126,15 +131,16 @@ public struct ShellView: View {
                 GeometryReader { proxy in
                     if !state.showsBoard, let id = ringState.open, let anchor = frames[id] {
                         let rect = proxy[anchor]
-                        QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                            AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { ringActions.toggleNumbers() })
+                        // A fresh card per ring: it measures itself, then fades in at that height (A1).
+                        MeasuredQuotaCard(midY: rect.midY, railWidth: layout.rail,
+                                          windowHeight: proxy.size.height) {
+                            QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
+                                AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                            }
+                            .accessibilityElement(children: .contain)
+                            .accessibilityIdentifier("quota-card")
                         }
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
-                        .accessibilityElement(children: .contain)
-                        .accessibilityIdentifier("quota-card")
-                        .offset(x: layout.rail + Space.xs,
-                                y: PopoverPlacement.top(midY: rect.midY, height: cardHeight,
-                                                        windowHeight: proxy.size.height))
+                        .id(id)
                     }
                 }
             }
@@ -198,11 +204,47 @@ public struct ShellView: View {
         }
     }
 
+    /// Number mode from a button in the shell (C2): widening springs the rail at once and the
+    /// numbers follow; narrowing fades the numbers out first, then springs the rail.
+    private func toggleNumbersAnimated() {
+        if ringState.numbers {
+            withAnimation(Motion.animation(.structure, after: .micro)) { ringActions.toggleNumbers() }
+        } else {
+            withAnimation(Motion.animation(.structure)) { ringActions.toggleNumbers() }
+        }
+    }
+
     /// The project panel remembers the project chosen last, for the next launch (G6).
     private static func sidePanels() -> SidebarPanelStore {
         let panels = SidebarPanelStore.local()
         panels.graph.projectMemory = .defaults(.standard)
         return panels
+    }
+}
+
+/// The quota card beside its ring (A1): the caller rebuilds this per ring (`.id(id)`), so the
+/// measured height and the readiness are this card's own — a ring switched to is measured afresh,
+/// never shown at the previous ring's height or left waiting on a height that did not change.
+/// Shown only once measured, at that height, fading in there; the placement itself never animates.
+struct MeasuredQuotaCard<Content: View>: View {
+    let midY: CGFloat
+    let railWidth: CGFloat
+    let windowHeight: CGFloat
+    @State private var height: CGFloat = 0
+    @State private var ready = false
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { newHeight in
+                height = newHeight
+                ready = true
+            }
+            .opacity(ready ? 1 : 0)
+            .accessibilityHidden(!ready)
+            .animation(Motion.animation(.fade), value: ready)
+            .offset(x: railWidth + Space.xs,
+                    y: PopoverPlacement.top(midY: midY, height: height, windowHeight: windowHeight))
     }
 }
 
