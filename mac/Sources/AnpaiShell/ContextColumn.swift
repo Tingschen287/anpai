@@ -51,10 +51,13 @@ public struct ContextColumn: View {
             .overlay(alignment: .bottom) { Hairline() }
 
             let graphClosed = Self.showsGraphAccess(panels)
-            LoadingSlot(reading: panels.loading && panels.entries.isEmpty && !graphClosed) {
-                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } content: {
-            if panels.entries.isEmpty && !graphClosed {
+            // The content is mounted the moment it is in, so what it starts (the graph panel's access
+            // check) starts then, once. The loading slot lies over it and only covers it while its
+            // words keep their minimum stay.
+            Group {
+            if panels.loading && panels.entries.isEmpty && !graphClosed {
+                Color.clear
+            } else if panels.entries.isEmpty && !graphClosed {
                 Text(panels.hasError ? "面板读取失败" : "暂无面板")
                     .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -93,6 +96,13 @@ public struct ContextColumn: View {
                 }
             }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                LoadingSlot(reading: panels.loading && panels.entries.isEmpty && !graphClosed) {
+                    ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(ShellPalette.background(dark))
+                }
+            }
         }
         .frame(maxHeight: .infinity)
         .background(ShellPalette.background(dark))
@@ -109,17 +119,6 @@ public struct ContextColumn: View {
         .task {
             if ownsPanels, let pluginSettings { await panels.graph.observeSettings(pluginSettings) }
         }
-        // The access check starts the moment the panel (or its access line) is in, not when the
-        // loading slot's hold lets the content show: the hold only keeps the words on screen.
-        .task(id: Self.graphWantsRun(panels)) {
-            if Self.graphWantsRun(panels) { await panels.graph.run() }
-        }
-    }
-
-    /// Exactly when the graph panel or its access line is in the column — the two appearances that
-    /// used to start the access check from inside the content.
-    static func graphWantsRun(_ panels: SidebarPanelStore) -> Bool {
-        showsGraphAccess(panels) || panels.entries.contains { $0.id == GraphPanelStore.panelKey }
     }
 
     /// When settings closed project access the service hides the project panel

@@ -81,6 +81,10 @@ struct AnpaiApp: App {
         })
     }
 
+    private var startFailed: Bool {
+        if case .failed = service.state { true } else { false }
+    }
+
     var body: some Scene {
         WindowGroup("安排") {
             Group {
@@ -112,9 +116,10 @@ struct AnpaiApp: App {
             // The launch words live in an overlay that outlives `.starting`, so one that appeared
             // keeps its minimum stay even when the service is ready sooner; the shell branch above
             // still swaps in at once, so its tasks start on time. Once the hold ends the slot is
-            // empty and shows nothing.
+            // empty and shows nothing. A failed start takes the slot away, so 再试一次 gets a new,
+            // empty one that waits its own 300ms.
             .overlay {
-                if !screenshot && AppRuntime.packaged {
+                if !screenshot && AppRuntime.packaged && !startFailed {
                     LoadingSlot(reading: service.state == .starting) {
                         HStack(spacing: Space.xs) {
                             ProgressView().controlSize(.small)
