@@ -84,7 +84,8 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 | `conversation-input`、`conversation-stop-<session id>-<turn id>`、`conversation-send` | 输入、打断和发送 |
 | `conversation-retry-body-<id>`、`conversation-stream-gap-<seq>` | 重试单条正文、实时更新缺失标记（`<seq>` 为事件序号） |
 | `conversation-history-failures` | 消息元数据读取失败数 |
-| `decision-<id>-option-<n>`、`decision-<id>-submit`、`decision-confirm` | 选项、提交和确认答复 |
+| `decisions-tab-open`、`decisions-tab-settled` | 要你定的「待定」「已定」页签 |
+| `decision-<id>-option-<n>`、`decision-<id>-submit` | 选项；按所选提交（或「知道了」），不再弹确认框 |
 | `bot-search`、`bot-add`、`bot-edit` | 搜索、招人、修改 bot |
 | `bot-name`、`bot-role`、`bot-studio`、`bot-brief` | bot 名称、类型、工作目录和说明 |
 | `bot-role-lead`、`bot-role-worker`、`bot-role-reviewer`、`bot-role-<type>` | 类型选项；最后一项用于其他已有类型 |

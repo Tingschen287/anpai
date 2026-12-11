@@ -10,15 +10,18 @@ public struct RailView: View {
     let ringActions: ShellRingActions
     let preferences: ShellPreferences
     let state: ShellState
+    /// Something waits in 要你定: the conversation section carries a dot.
+    let pendingDecisions: Bool
     @Environment(\.colorScheme) private var scheme
 
     public init(quota: any QuotaDataSource, ringState: ShellRingState, ringActions: ShellRingActions,
-                preferences: ShellPreferences, state: ShellState) {
+                preferences: ShellPreferences, state: ShellState, pendingDecisions: Bool = false) {
         self.quota = quota
         self.ringState = ringState
         self.ringActions = ringActions
         self.preferences = preferences
         self.state = state
+        self.pendingDecisions = pendingDecisions
     }
 
     public var body: some View {
@@ -35,6 +38,12 @@ public struct RailView: View {
                     state.select(section: .conversation)
                     state.showsBoard = false
                     state.showsWork = false
+                }
+                .overlay(alignment: .topTrailing) {
+                    if pendingDecisions {
+                        Circle().fill(colors.accent).frame(width: 7, height: 7).offset(x: -3, y: 3)
+                            .allowsHitTesting(false).accessibilityHidden(true)
+                    }
                 }
                 .accessibilityIdentifier("section-conversation")
                 RailIconButton("checklist", help: "活与看板", selected: state.showsWork && !state.showsBoard) {

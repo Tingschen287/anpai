@@ -53,15 +53,21 @@ struct InteractionTests {
             #expect(abs(center - line) < 1, "\(id) center \(center), header line \(line)")
         }
         // The empty list header still reserves the same 48 points.
-        let lead = try #require(harness.host.axFrame("lead-main"))
-        #expect(abs(lead.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
+        let pinned = try #require(harness.host.axFrame("decisions"))
+        #expect(abs(pinned.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
         #expect(harness.host.axFrame("bot-search") == nil)
-        #expect(!harness.host.axLabels().contains("招人"))
+        #expect(!harness.host.axLabels().contains("添加 bot"))
+        #expect(harness.host.axFrame("bot-add") != nil)
     }
 
     /// O3: the lead row and「要你定」start on one left edge with one height.
     @Test(.windowTest) func leadAndDecisionRowsShareALeftEdge() throws {
-        let harness = try ShellHarness()
+        let supervisor: [String: Any] = [
+            "id": "main", "name": "主管", "avatar": "circle", "type": "supervisor", "mode": "resident", "version": 1,
+            "executors": [], "studio": "ai", "brief": "说明", "listen": ["version": 1, "rules": []], "trust": "owner",
+        ]
+        let bot = try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: supervisor))
+        let harness = try ShellHarness(bots: [bot])
         defer { harness.close() }
         let lead = try #require(harness.host.axFrame("lead-main"), "\(harness.host.axIdentifiers())")
         let decisions = try #require(harness.host.axFrame("decisions"), "\(harness.host.axIdentifiers())")
@@ -285,7 +291,7 @@ private struct ShellHarness {
     let host: ViewHost<ShellView>
     private let suite: String
 
-    init(size: CGSize = CGSize(width: 1440, height: 900)) throws {
+    init(size: CGSize = CGSize(width: 1440, height: 900), bots: [AnpaiAPI.Bot] = []) throws {
         try WindowTestGate.require()
         suite = "AnpaiTests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -300,9 +306,15 @@ private struct ShellHarness {
         self.store = store
         self.state = state
         self.ringState = ringState
-        host = try ViewHost(ShellView(store: store, quota: SyntheticQuotaModel(), preferences: preferences,
-                                      state: state, ringState: ringState, ringActions: actions),
-                            size: size)
+        let root = ShellView(store: store, quota: SyntheticQuotaModel(), preferences: preferences,
+                             state: state, ringState: ringState, ringActions: actions)
+        if !bots.isEmpty {
+            // The shell owns its model; synthetic people go in before the first layout.
+            let box = try #require(Mirror(reflecting: root).children.first { $0.label == "_conversation" }?.value
+                                   as? State<ConversationModel>)
+            box.wrappedValue.bots = bots
+        }
+        host = try ViewHost(root, size: size)
     }
 
     func settle() async {
