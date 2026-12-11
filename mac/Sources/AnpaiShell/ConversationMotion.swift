@@ -17,9 +17,12 @@ enum ConversationMotion {
         index == 0 ? "reply-" + turnID : "reply-" + turnID + "-" + String(index)
     }
 
-    /// The stored replies a turn row draws. The first one is the streamed text's row.
+    /// The stored replies a turn row draws. The first one is the streamed text's row; the others
+    /// are keyed by their own message, so a re-read that inserts an earlier reply does not move them.
     static func storedReplies(_ stored: [ConversationModel.History], of turn: ConversationModel.Turn) -> [Reply] {
-        stored.enumerated().map { Reply(id: replyID(turn.id, index: $0.offset), message: $0.element) }
+        stored.enumerated().map { index, message in
+            Reply(id: index == 0 ? replyID(turn.id) : "msg-" + message.id, message: message)
+        }
     }
 
     /// The reply a turn row draws while its text is still streaming; none once the stored record
@@ -42,6 +45,17 @@ enum ConversationMotion {
 
         static func echo(_ echo: ConversationModel.Echo) -> Message {
             Message(id: "msg-" + echo.id, body: .init(id: echo.id, text: echo.text, outgoing: true), echo: echo)
+        }
+
+        /// The row an own message is drawn by: its echo, or the stored message that replaced it.
+        /// One branch draws both, so the echo turning into the stored message does not rebuild the
+        /// bubble (B2). Nil for every other row.
+        static func own(of row: ConversationRow, drawn: Set<String>) -> Message? {
+            switch row {
+            case .echo(let echo): return .echo(echo)
+            case .message(let message) where message.outgoing && !drawn.contains(message.id): return .stored(message)
+            default: return nil
+            }
         }
 
         /// The echo is faint until the service has taken the message.

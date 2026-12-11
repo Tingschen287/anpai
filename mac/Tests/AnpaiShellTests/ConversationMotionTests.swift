@@ -46,10 +46,10 @@ import Testing
         #expect(streamed.first?.message.text == stored.first?.message.text)
         // Once the stored record carries it, nothing is drawn twice.
         #expect(ConversationMotion.streamedReply(of: turn, inHistory: true).isEmpty)
-        // A second stored reply gets a row of its own.
+        // A second stored reply gets a row of its own, keyed by its own message.
         #expect(ConversationMotion.storedReplies([.init(id: "m9", text: "一", outgoing: false),
                                                   .init(id: "m10", text: "二", outgoing: false)], of: turn).map(\.id)
-                == ["reply-t1", "reply-t1-1"])
+                == ["reply-t1", "msg-m10"])
     }
 
     // MARK: A5 — a tool line keeps its identity when the table is rebuilt
@@ -125,5 +125,82 @@ import Testing
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/AnpaiShell/ConversationModel.swift"), encoding: .utf8)
         #expect(model.contains("fallbackID: \"seq-\" + String(key)"))
+    }
+
+    // MARK: 首评返工：回声与落库消息同一个分支、读取槽随对话换身份、带测试 id 的控件即时退场
+
+    private func views() throws -> String {
+        try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/AnpaiShell/ConversationViews.swift"), encoding: .utf8)
+    }
+
+    /// An echo and the stored message it turns into are drawn by one branch, so that moment does
+    /// not rebuild the bubble (B2). Every other row is left to the other branch.
+    @Test func anEchoAndItsStoredMessageAreDrawnByOneBranch() {
+        let echo = ConversationModel.Echo(id: "m1", botID: "b1", sessionID: "s1", text: "你好", phase: .sending)
+        let message = ConversationModel.History(id: "m1", text: "你好", outgoing: true)
+        let asEcho = ConversationMotion.Message.own(of: .echo(echo), drawn: [])
+        let asMessage = ConversationMotion.Message.own(of: .message(message), drawn: [])
+        #expect(asEcho != nil && asMessage != nil)
+        #expect(asEcho?.id == asMessage?.id)
+        #expect(asEcho?.body.text == asMessage?.body.text)
+        #expect(asEcho?.isFaint == true && asMessage?.isFaint == false)
+        // Somebody else's message, a reply a turn draws, and a turn are not drawn by this branch.
+        #expect(ConversationMotion.Message.own(of: .message(.init(id: "m2", text: "答复", outgoing: false)), drawn: []) == nil)
+        #expect(ConversationMotion.Message.own(of: .message(message), drawn: ["m1"]) == nil)
+        #expect(ConversationMotion.Message.own(of: .turn(.init(id: "t1", sessionID: "s1")), drawn: []) == nil)
+    }
+
+    /// A re-read that inserts an earlier reply does not move the replies that were already there.
+    @Test func laterStoredRepliesKeepTheirRowsWhenAnEarlierReplyArrives() {
+        let turn = ConversationModel.Turn(id: "t1", sessionID: "s1")
+        let second = ConversationModel.History(id: "m9", text: "二", outgoing: false)
+        let before = ConversationMotion.storedReplies([.init(id: "m8", text: "一", outgoing: false), second], of: turn)
+        let after = ConversationMotion.storedReplies([.init(id: "m7", text: "零", outgoing: false),
+                                                      .init(id: "m8", text: "一", outgoing: false), second], of: turn)
+        #expect(before.map(\.id) == ["reply-t1", "msg-m9"])
+        #expect(after.map(\.id) == ["reply-t1", "msg-m8", "msg-m9"])
+        #expect(after.last?.id == before.last?.id)
+    }
+
+    /// The reading slot belongs to the conversation: switching to another one starts an empty slot
+    /// instead of going on with the previous conversation's 400ms stay.
+    @Test func theReadingSlotChangesIdentityWithTheConversation() throws {
+        let source = try views()
+        let slot = try #require(source.range(of: "LoadingSlot(waited: model.timelineReading == .reading)"))
+        let after = source[slot.upperBound...].prefix(400)
+        #expect(after.contains("conversation-reading"))
+        #expect(after.contains(".id(model.selectedSessionID)"))
+        // The slot only shows: the view waits on nothing it says.
+        #expect(!after.contains("Task.sleep"))
+    }
+
+    /// Every control with a test id leaves at once, so it is never there twice (plan §3.2).
+    @Test func controlsWithTestIdentifiersLeaveAtOnce() throws {
+        let source = try views()
+        #expect(source.contains("messageRow(own, width: width).transition(Motion.appear)"))
+        #expect(source.contains("conversation-stream-gap-\\(gap.cursor.seq)") && source.contains(".transition(Motion.appear)"))
+        #expect(source.contains("conversation-new-messages") && source.contains(".transition(Motion.appear)"))
+        // The retry button's row leaves at once; the text it gives way to may fade.
+        let retry = try #require(source.range(of: "conversation-retry-body-"))
+        let after = source[retry.upperBound...].prefix(400)
+        #expect(after.contains(".transition(Motion.appear)"))
+        // The one branch that draws an echo no longer exists.
+        #expect(!source.contains("messageRow(.echo(echo)"))
+        #expect(source.contains("ConversationMotion.Message.own(of: item, drawn: drawn)"))
+    }
+
+    /// With reduced motion a layout change lands at once: nothing that changes a row's size is
+    /// animated on a tier the reduced switch keeps.
+    @Test func reducedMotionLandsLayoutAtOnce() throws {
+        let source = try views()
+        #expect(source.contains(".animation(Motion.animation(.standard), value: row.failedBody != nil)"))
+        #expect(source.contains(".animation(Motion.animation(.standard), value: tool.outcomeKind)"))
+        #expect(!source.contains(".animation(Motion.animation(.micro), value: row.failedBody != nil)"))
+        #expect(!source.contains(".animation(Motion.animation(.micro), value: tool.outcomeKind)"))
+        // The echo's opacity keeps its own micro curve; the row's layout is not in that modifier.
+        #expect(source.contains(".opacity(row.isFaint ? 0.55 : 1)") && source.contains(".animation(Motion.animation(.micro), value: row.isFaint)"))
+        #expect(!source.contains("}.frame(maxWidth: .infinity, alignment: .trailing)\n            .animation("))
     }
 }

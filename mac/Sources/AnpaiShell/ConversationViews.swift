@@ -514,14 +514,15 @@ struct ConversationView: View {
                         Button("重试") { Task { await model.retryHistoryBody(row.id) } }
                             .accessibilityIdentifier("conversation-retry-body-\(row.id)")
                     }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                        .transition(Motion.fade)
+                        // 带测试 id 的控件：进时淡入，退场即时，辅助功能里不会留两份。
+                        .transition(Motion.appear)
                 } else {
                     PlainExternalText(value: row.text)
                         .transition(Motion.fade)
                 }
             }.padding(Space.s).frame(maxWidth: width * 0.78, alignment: .leading)
-                // D12：重试成功后正文原位淡换，不推着下面的行跳。
-                .animation(Motion.animation(.micro), value: row.failedBody != nil)
+                // D12：重试成功后正文原位淡换。标准档在减少动态时为无，布局直接到位。
+                .animation(Motion.animation(.standard), value: row.failedBody != nil)
                 .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
             if !row.outgoing { Spacer(minLength: 60) }
         }
@@ -532,6 +533,7 @@ struct ConversationView: View {
         VStack(alignment: .trailing, spacing: Space.xxs) {
             bubble(row.body, width: width)
                 .opacity(row.isFaint ? 0.55 : 1)
+                .animation(Motion.animation(.micro), value: row.isFaint)
             if let echo = row.echo, let line = row.line {
                 HStack(spacing: Space.xs) {
                     Text(line)
@@ -545,7 +547,6 @@ struct ConversationView: View {
                                      ? ShellPalette.blockedText(scheme == .dark) : ShellPalette.soft(scheme == .dark))
             }
         }.frame(maxWidth: .infinity, alignment: .trailing)
-            .animation(Motion.animation(.micro), value: row.isFaint)
             .accessibilityIdentifier(row.echo == nil ? "" : "conversation-echo-\(row.id)")
     }
     /// One tool line. Its identity is stable, so a later event for the same tool keeps the line
@@ -562,7 +563,7 @@ struct ConversationView: View {
                 case .failed: Image(systemName: "xmark").transition(Motion.fade)
                 case nil: EmptyView()
                 }
-            }.animation(Motion.animation(.micro), value: tool.outcomeKind)
+            }.animation(Motion.animation(.standard), value: tool.outcomeKind)
         }
         .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
         .transition(Motion.fade)
@@ -571,21 +572,22 @@ struct ConversationView: View {
     /// whether an arrival is animated at all (see `ConversationMotion.Block`).
     @ViewBuilder private func timelineRow(_ item: ConversationRow, drawnByTurns: [String: [ConversationModel.History]],
                                           drawn: Set<String>, width: CGFloat) -> some View {
-        switch item {
-        case .message(let row):
-            if !drawn.contains(row.id) {
-                if row.outgoing {
-                    messageRow(.stored(row), width: width).transition(Motion.insert(.standard))
-                } else {
+        // 回声和它落库后的消息走同一个分支、同一个气泡视图：转正那一下只是由淡变实，不重建（B2）。
+        if let own = ConversationMotion.Message.own(of: item, drawn: drawn) {
+            // 这一行带测试 id（回声期间是 conversation-echo-<mid>）：进时淡入，退场即时。
+            messageRow(own, width: width).transition(Motion.appear)
+        } else {
+            switch item {
+            case .message(let row):
+                if !drawn.contains(row.id) {
                     messageRow(.stored(row), width: width).transition(Motion.fade)
                 }
-            }
-        case .echo(let echo):
-            messageRow(.echo(echo), width: width).transition(Motion.insert(.standard))
-        case .gap(let gap):
-            Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
-                .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
-                .transition(Motion.fade)
+            case .echo:
+                EmptyView()
+            case .gap(let gap):
+                Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
+                    .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
+                    .transition(Motion.appear)
         case .turn(let turn):
             ForEach(turn.tools) { tool in
                 toolRow(tool)
@@ -605,6 +607,7 @@ struct ConversationView: View {
                     }
                 }.font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                     .transition(Motion.fade)
+            }
             }
         }
     }
@@ -708,6 +711,8 @@ struct ConversationView: View {
                         Text("正在读取…").font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                             .accessibilityIdentifier("conversation-reading")
                     }
+                    // 换对话就是换对象：槽随对话换身份，新对话从空槽开始，不沿用上一个对话的停留。
+                    .id(model.selectedSessionID)
                     let drawnByTurns = model.repliesDrawnByTurns
                     let drawn = Set(drawnByTurns.values.joined().map(\.id))
                     // 整块换身份：换对话、或它的读取刚落定，整批历史一次出现，不逐行入场；旧对话的内容即时消失。
@@ -759,7 +764,7 @@ struct ConversationView: View {
                        } label: { Text("↓ 新消息") }
                            .accessibilityIdentifier("conversation-new-messages")
                            .padding(.bottom, Space.s)
-                           .transition(Motion.fade)
+                           .transition(Motion.appear)
                    }
                }
               }
