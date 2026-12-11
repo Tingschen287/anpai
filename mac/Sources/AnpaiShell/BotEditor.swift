@@ -81,6 +81,8 @@ final class BotEditorModel {
     var error: String?
     var errorDetail: String?
     var busy = false
+    /// True only while 保存 is on its way; `busy` also covers 载入最新.
+    private(set) var saving = false
     /// The service says someone else changed this employee first.
     var conflict = false
     private(set) var connectors: [AnpaiAPI.Connector] = []
@@ -206,7 +208,8 @@ final class BotEditorModel {
             pending = Pending(input: input, key: UUID().uuidString, botID: original?.id, version: original?.version)
         }
         guard let request = pending else { return nil }
-        busy = true; defer { busy = false }
+        busy = true; saving = true
+        defer { busy = false; saving = false }
         do {
             let bot = try await client.write(request.botID.map { ["v1", "bots", $0] } ?? ["v1", "bots"],
                 method: request.botID == nil ? .post : .put, body: request.input, key: request.key,
@@ -290,7 +293,7 @@ private struct EffortPicker: View {
                         .background(level == selected ? Color.accentColor.opacity(0.28) : Color.clear)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(RowButtonStyle())
                 .accessibilityLabel(level.label)
                 .accessibilityAddTraits(level == selected ? .isSelected : [])
                 .accessibilityIdentifier("bot-executor-\(index)-effort-\(level.rawValue)")
@@ -300,6 +303,41 @@ private struct EffortPicker: View {
         .accessibilityElement(children: .contain)
         .accessibilityValue(selected?.label ?? "")
         .accessibilityIdentifier("bot-executor-\(index)-effort")
+    }
+}
+
+/// 保存's words, swapped for a small spinner while a save takes long (H4). Same timing as every loading
+/// line: `LoadingSlotRule`.
+struct BotSaveLabel: View {
+    let title: String
+    let saving: Bool
+    @State private var rule = LoadingSlotRule(.reading, input: false, at: .now)
+
+    var body: some View {
+        BotSaveFace(title: title, spinning: rule.phase(saving, at: .now) == .shown)
+            .task(id: saving) {
+                rule.note(saving, at: .now)
+                guard let wake = rule.wake(saving) else { return }
+                do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
+                rule.tick(saving, at: .now)
+            }
+    }
+}
+
+/// Both titles keep their room, the one not said hidden, and the spinner stands in for the words: the
+/// button never changes width, though a save renames it to 再试一次 and a refusal renames it back.
+struct BotSaveFace: View {
+    static let save = "保存", retry = "再试一次"
+    let title: String
+    let spinning: Bool
+
+    var body: some View {
+        ZStack {
+            Text(Self.save).hidden()
+            Text(Self.retry).hidden()
+            Text(title).opacity(spinning ? 0 : 1)
+        }
+        .overlay { if spinning { ProgressView().controlSize(.small) } }
     }
 }
 
@@ -385,11 +423,11 @@ struct BotEditor: View {
                                 }
                                 EffortPicker(index: index, value: $row.effort)
                                 if let i = editor.executors.firstIndex(where: { $0.id == row.id }) {
-                                    Button { editor.executors.swapAt(i, i - 1) } label: { Image(systemName: "arrow.up") }.disabled(i == 0)
+                                    Button { withAnimation(Motion.animation(.standard)) { editor.executors.swapAt(i, i - 1) } } label: { Image(systemName: "arrow.up") }.disabled(i == 0)
                                         .accessibilityIdentifier("bot-executor-\(i)-up")
-                                    Button { editor.executors.swapAt(i, i + 1) } label: { Image(systemName: "arrow.down") }.disabled(i == editor.executors.count - 1)
+                                    Button { withAnimation(Motion.animation(.standard)) { editor.executors.swapAt(i, i + 1) } } label: { Image(systemName: "arrow.down") }.disabled(i == editor.executors.count - 1)
                                         .accessibilityIdentifier("bot-executor-\(i)-down")
-                                    Button { editor.executors.remove(at: i) } label: { Image(systemName: "minus.circle") }.disabled(editor.executors.count == 1)
+                                    Button { withAnimation(Motion.animation(.standard)) { _ = editor.executors.remove(at: i) } } label: { Image(systemName: "minus.circle") }.disabled(editor.executors.count == 1)
                                         .accessibilityIdentifier("bot-executor-\(i)-remove")
                                 }
                             }
@@ -400,9 +438,11 @@ struct BotEditor: View {
                                 Text("现在是 \(stored)，选一档会换掉它").font(.caption).foregroundStyle(.secondary)
                             }
                         }
+                        // A removed row goes at once: the next one takes its test ids.
+                        .transition(Motion.appear)
                     }
                     hint(.executors, id: "bot-executors-error")
-                    Button { editor.executors.append(.init(cli: "", model: "", effort: "high")) } label: { Label("添加执行者", systemImage: "plus") }
+                    Button { withAnimation(Motion.animation(.standard)) { editor.executors.append(.init(cli: "", model: "", effort: "high")) } } label: { Label("添加执行者", systemImage: "plus") }
                         .accessibilityIdentifier("bot-executor-add")
                 }
             }.disabled(editor.busy || editor.retryAvailable)
@@ -427,9 +467,14 @@ struct BotEditor: View {
                     Button("载入最新") { Task { await editor.loadLatest() } }.disabled(editor.busy)
                         .accessibilityIdentifier("bot-reload")
                 }
-                Button(editor.retryAvailable ? "再试一次" : "保存") {
+                let saveTitle = editor.retryAvailable ? BotSaveFace.retry : BotSaveFace.save
+                Button {
                     Task { if let bot = await editor.save() { onSave(bot); dismiss() } }
+                } label: {
+                    BotSaveLabel(title: saveTitle, saving: editor.saving)
                 }.disabled(editor.busy).keyboardShortcut(.defaultAction)
+                    // Said even while the spinner stands where the words were.
+                    .accessibilityLabel(saveTitle)
                     .accessibilityIdentifier("bot-save")
             }
         }.padding(Space.l).frame(minWidth: 720, minHeight: 420)

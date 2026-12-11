@@ -76,7 +76,7 @@ struct GraphPanelView: View {
             case .read(let layer) where layer != .detail:
                 HStack(spacing: Space.xs) {
                     Text(verbatim: failure.error.shownMessage).foregroundStyle(soft)
-                    Button("重新读取") { graph.reread() }.buttonStyle(.plain)
+                    Button("重新读取") { graph.reread() }.buttonStyle(TextButtonStyle())
                 }
             default:
                 EmptyView()
@@ -101,13 +101,13 @@ struct GraphPanelView: View {
             ForEach(graph.projects) { project in
                 Button { graph.selectProject(project.id) } label: {
                     HStack {
-                        Text(verbatim: project.displayName)
+                        Text(verbatim: project.displayName).graphRefreshFade(project.displayName)
                         if project.short_name?.isEmpty == false {
                             Text(verbatim: project.displayID).foregroundStyle(soft)
                         }
                         if graph.projectID == project.id { Image(systemName: "checkmark") }
                     }
-                }.buttonStyle(.plain)
+                }.buttonStyle(RowButtonStyle())
             }
         }
     }
@@ -127,50 +127,69 @@ struct GraphPanelView: View {
         .padding(.leading, Space.s)
     }
 
+    /// The node and its rerun button, and under them what became of the last press, on a line of its own.
     private func nodeRow(_ node: GraphNode, _ projectID: String) -> some View {
-        HStack(spacing: Space.xs) {
-            Button { graph.selectNode(node.id) } label: {
-                HStack {
-                    Text(verbatim: node.displayName)
-                    if node.short_name?.isEmpty == false {
-                        Text(verbatim: node.displayID).foregroundStyle(soft)
+        let request = rerunRequest(node, projectID)
+        return VStack(alignment: .leading, spacing: Space.xxs) {
+            HStack(spacing: Space.xs) {
+                Button { graph.selectNode(node.id) } label: {
+                    HStack {
+                        Text(verbatim: node.displayName).graphRefreshFade(node.displayName)
+                        if node.short_name?.isEmpty == false {
+                            Text(verbatim: node.displayID).foregroundStyle(soft)
+                        }
+                        Text(verbatim: node.displayStatus).foregroundStyle(soft).graphRefreshFade(node.displayStatus)
+                        if let latest = node.latest_attempt {
+                            Text("第 \(latest) 轮").foregroundStyle(soft).graphRefreshFade(latest)
+                        }
+                        if graph.nodeID == node.id { Image(systemName: "checkmark") }
                     }
-                    Text(verbatim: node.displayStatus).foregroundStyle(soft)
-                    if let latest = node.latest_attempt { Text("第 \(latest) 轮").foregroundStyle(soft) }
-                    if graph.nodeID == node.id { Image(systemName: "checkmark") }
+                }.buttonStyle(RowButtonStyle())
+                rerunButton(node, projectID)
+            }
+            if let request {
+                GraphActionStatus(phase: actions.phase(for: request)) {
+                    actions.retry(request) { graph.refreshNodes(for: projectID) }
                 }
-            }.buttonStyle(.plain)
-            rerunControls(node, projectID)
+            }
         }
     }
 
-    @ViewBuilder private func rerunControls(_ node: GraphNode, _ projectID: String) -> some View {
-        if let request = actions.pendingRerun(projectID: projectID, nodeID: node.id,
+    /// The rerun this row speaks about: one still unsettled, else the one its button would send.
+    private func rerunRequest(_ node: GraphNode, _ projectID: String) -> PanelActionRequest? {
+        if let pending = actions.pendingRerun(projectID: projectID, nodeID: node.id,
                                               status: node.status,
                                               latestAttempt: node.latest_attempt) {
-            actionStatus(actions.phase(for: request)) {
-                actions.retry(request) { graph.refreshNodes(for: projectID) }
-            }
+            return pending
+        }
+        if let attempt = node.recoverableRerunAttempt {
+            return .rerun(projectID: projectID, nodeID: node.id, expectedAttempt: attempt)
+        }
+        if let latest = node.latest_attempt, node.status == "rework" {
+            return .rerun(projectID: projectID, nodeID: node.id, expectedAttempt: latest)
+        }
+        return nil
+    }
+
+    /// No button while a press is unsettled: the status line carries its retry.
+    @ViewBuilder private func rerunButton(_ node: GraphNode, _ projectID: String) -> some View {
+        if actions.pendingRerun(projectID: projectID, nodeID: node.id, status: node.status,
+                                latestAttempt: node.latest_attempt) != nil {
+            EmptyView()
         } else if let attempt = node.recoverableRerunAttempt {
             let request = PanelActionRequest.rerun(projectID: projectID, nodeID: node.id,
                                                    expectedAttempt: attempt)
             Button("核对本轮") {
                 actions.press(request) { graph.refreshNodes(for: projectID) }
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TextButtonStyle())
             .disabled(actions.isRunning(request.key))
-            actionStatus(actions.phase(for: request)) {
-                actions.retry(request) { graph.refreshNodes(for: projectID) }
-            }
         } else if let latest = node.latest_attempt, node.status == "rework" {
             let asked = GraphRerunQuestion(projectID: projectID, node: node, attempt: latest)
             // A rerun cannot be taken back: the button only asks; the dialog sends.
             Button("重新运行") { question = asked }
-                .buttonStyle(.plain)
+                .buttonStyle(TextButtonStyle())
                 .disabled(actions.isRunning(asked.request.key))
-            actionStatus(actions.phase(for: asked.request)) {
-                actions.retry(asked.request) { graph.refreshNodes(for: projectID) }
-            }
         }
     }
 
@@ -179,7 +198,11 @@ struct GraphPanelView: View {
            let latest = graph.nodes.first(where: { $0.id == nodeID })?.latest_attempt,
            let selected = graph.attempt, latest > 0 {
             Stepper(value: Binding(get: { selected }, set: { graph.selectAttempt($0) }), in: 1...latest) {
+                // The digits roll as the round steps; another node's number just takes the place.
                 Text("第 \(selected) 轮")
+                    .contentTransition(Motion.content(.number(Double(selected))))
+                    .animation(Motion.animation(.micro), value: selected)
+                    .id(nodeID)
             }
             LoadingSlot(reading: graph.evidence.isEmpty && graph.reading == .evidence) {
                 Text("正在读取…").foregroundStyle(soft)
@@ -200,10 +223,10 @@ struct GraphPanelView: View {
         VStack(alignment: .leading, spacing: Space.xxs) {
             Button { graph.selectEvidence(item.id) } label: {
                 HStack {
-                    Text(verbatim: item.displayName)
+                    Text(verbatim: item.displayName).graphRefreshFade(item.displayName)
                     if graph.evidenceID == item.id { Image(systemName: "checkmark") }
                 }
-            }.buttonStyle(.plain)
+            }.buttonStyle(RowButtonStyle())
             if graph.evidenceID == item.id { verification(item) }
         }
     }
@@ -218,7 +241,7 @@ struct GraphPanelView: View {
                 HStack(spacing: Space.xs) {
                     Text(verbatim: item.displayPath).textSelection(.enabled)
                     if item.isDirectory { Text("（目录）").foregroundStyle(soft) }
-                    Button("拷贝路径") { copy(item.displayPath) }.buttonStyle(.plain)
+                    Button("拷贝路径") { copy(item.displayPath) }.buttonStyle(TextButtonStyle())
                 }
                 hashDetail(item)
             } else if let failure = graph.failure, failure.place == .read(.detail) {
@@ -254,30 +277,57 @@ struct GraphPanelView: View {
         let projectID = asked.projectID
         actions.press(asked.request) { graph.refreshNodes(for: projectID) }
     }
+}
 
-    @ViewBuilder private func actionStatus(_ phase: PanelActionPhase,
-                                           retry: @escaping () -> Void) -> some View {
+/// What became of a rerun press: one line high in every state, so going from one to the next never moves
+/// the rows below (the line itself arriving does, once). The words fade from one state to the next; the retry button comes and goes at once. A sentence too
+/// long for the column is cut at its end and shown whole on hover.
+struct GraphActionStatus: View {
+    let phase: PanelActionPhase
+    let retry: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    private var message: String? {
         switch phase {
-        case .idle:
-            EmptyView()
-        case .running:
-            Text("提交中…").font(.system(size: 11)).foregroundStyle(soft)
-        case .succeeded(let result):
-            HStack(spacing: Space.xxs) {
-                Text(verbatim: result.message).font(.system(size: 11)).foregroundStyle(soft)
-                if result.status == "unknown" {
-                    Button("核对本轮", action: retry).buttonStyle(.plain).font(.system(size: 11))
-                }
-            }
-        case .failed(let failure):
-            HStack(spacing: Space.xxs) {
-                Text(verbatim: failure.message).font(.system(size: 11)).foregroundStyle(soft)
-                if !failure.isDefiniteNotStarted {
-                    Button(failure.isRerunUnconfirmed ? "核对本轮" : "再试一次", action: retry)
-                        .buttonStyle(.plain).font(.system(size: 11))
-                }
-            }
+        case .idle: nil
+        case .running: "提交中…"
+        case .succeeded(let result): result.message
+        case .failed(let failure): failure.message
         }
+    }
+
+    private var retryTitle: String? {
+        switch phase {
+        case .idle, .running: nil
+        case .succeeded(let result): result.status == "unknown" ? "核对本轮" : nil
+        case .failed(let failure):
+            failure.isDefiniteNotStarted ? nil : failure.isRerunUnconfirmed ? "核对本轮" : "再试一次"
+        }
+    }
+
+    var body: some View {
+        if let message {
+            HStack(spacing: Space.xxs) {
+                Text(verbatim: message)
+                    .foregroundStyle(ShellPalette.soft(scheme == .dark))
+                    .lineLimit(1)
+                    .help(message)
+                    .contentTransition(Motion.content(.text))
+                    .animation(Motion.animation(.micro), value: message)
+                if let retryTitle {
+                    Button(retryTitle, action: retry).buttonStyle(TextButtonStyle()).fixedSize()
+                }
+            }
+            .font(.system(size: 11))
+        }
+    }
+}
+
+private extension View {
+    /// A value a refresh may change in place (D6): the new words fade over the old ones. It hangs on the
+    /// words alone, so rows, ticks and another project's list never animate.
+    func graphRefreshFade<Value: Equatable>(_ value: Value) -> some View {
+        contentTransition(Motion.content(.text)).animation(Motion.animation(.micro), value: value)
     }
 }
 
@@ -293,7 +343,7 @@ struct GraphAccessLine: View {
             HStack(spacing: Space.xs) {
                 Text(verbatim: failure.error.shownMessage).foregroundStyle(ShellPalette.soft(scheme == .dark))
                 if fixable, failure.error == .forbidden, let openSettings {
-                    Button("去设置") { openSettings(.plugins) }.buttonStyle(.plain)
+                    Button("去设置") { openSettings(.plugins) }.buttonStyle(TextButtonStyle())
                 }
             }
         }

@@ -354,8 +354,6 @@ struct Confirmation {
 
     init?(trigger: String, prior: [AXUIElement]) {
         switch trigger {
-        case "decision":
-            (title, identifier, button) = ("确认提交所选答复？", "decision-confirm", "确认答复")
         case "resume":
             (title, identifier, button) = ("接着上次的对话聊？", "conversation-confirm-resume", "接着聊")
         default:
@@ -564,10 +562,10 @@ case "confirmation":
     let first = AXUIElementCreateApplication(1)
     let replacement = AXUIElementCreateApplication(2)
     let unrelated = AXUIElementCreateApplication(3)
-    let pending = Confirmation(trigger: "decision", prior: [first])!
+    let pending = Confirmation(trigger: "resume", prior: [first])!
     precondition(pending.matchingModal([unrelated]) { _ in false } == nil)
     precondition(pending.matchingModal([first]) { _ in true } == nil)
-    let fresh = Confirmation(trigger: "decision", prior: [])!
+    let fresh = Confirmation(trigger: "resume", prior: [])!
     precondition(fresh.matchingModal([first, unrelated]) { CFEqual($0, first) }.map { CFEqual($0, first) } == true)
     precondition(fresh.matchingModal([unrelated, replacement]) { CFEqual($0, replacement) }
         .map { CFEqual($0, replacement) } == true)
@@ -637,7 +635,7 @@ case "binding":
     child.waitUntilExit()
     precondition(!exit.isAlive() && !exit.isAlive())
     let target = Target(pid: child.processIdentifier, parent: getppid(), bundle: bundle, started: timeval())
-    var driver = Driver(binding: .bound(target, exit), confirmation: Confirmation(trigger: "decision", prior: []))
+    var driver = Driver(binding: .bound(target, exit), confirmation: Confirmation(trigger: "resume", prior: []))
     precondition(driver.response(["command": "trusted"])["error"] as? String == "INVALID_APP")
     if case .expired = driver.binding {} else { preconditionFailure("binding was not retired") }
     precondition(driver.confirmation == nil)

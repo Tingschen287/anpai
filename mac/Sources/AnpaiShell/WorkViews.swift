@@ -82,7 +82,7 @@ struct WorkList: View {
                             ListRow(title: DisplayText.clean(task.title), selected: task.id == model.selectedID) {
                                 Image(systemName: "checklist").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                             }
-                        }.buttonStyle(.plain).accessibilityIdentifier("work-task-\(task.id)")
+                        }.buttonStyle(RowButtonStyle()).accessibilityIdentifier("work-task-\(task.id)")
                     }
                 }.padding(.horizontal, Space.xs)
             }
@@ -97,6 +97,8 @@ struct WorkView: View {
     var onOpenConversation: (() -> Void)? = nil
     @State private var board = true
     @State private var showingContent = false
+    /// Ties a card's old place to its new one when it changes column (B5).
+    @Namespace private var cards
     @Environment(\.colorScheme) private var scheme
     /// The six state values the columns stand for. "状态不明" and "已取消" are
     /// only drawn when a card is actually in them; the other four stay.
@@ -107,52 +109,39 @@ struct WorkView: View {
         }
     }
     private var boardTasks: [AnpaiAPI.Task] { model.tasks.filter { model.isPlaceable($0) } }
+    /// Which card is in which column. The board animates only when this changes, so a poll that reads
+    /// the same states moves nothing.
+    var placement: [String] { boardTasks.map { "\($0.id)|\(model.state($0))" }.sorted() }
     var body: some View {
         VStack(spacing: 0) {
             HStack {
                 Text(board ? "看板" : (model.selected.map { DisplayText.clean($0.title) } ?? "活"))
                     .font(.system(size: 15, weight: .semibold)).lineLimit(1)
                 Spacer()
-                Button { board.toggle() } label: { Image(systemName: board ? "list.bullet" : "rectangle.split.3x1") }
+                Button { board.toggle() } label: {
+                    Image(systemName: board ? "list.bullet" : "rectangle.split.3x1")
+                        .contentTransition(Motion.content(.symbol))
+                        .animation(Motion.animation(.micro), value: board)
+                }
                     .help(board ? "查看详情" : "看板")
                     .accessibilityIdentifier("work-view-toggle")
             }.padding(.horizontal, Space.m).frame(height: Metrics.header).overlay(alignment: .bottom) { Hairline() }
             if model.unreadableTasks > 0 {
                 Text("有 \(model.unreadableTasks) 件活读不到").font(.caption).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                    .contentTransition(Motion.content(.number(Double(model.unreadableTasks))))
+                    .animation(Motion.animation(.micro), value: model.unreadableTasks)
                     .accessibilityIdentifier("work-task-failures")
             }
             if board {
-                if boardTasks.isEmpty {
-                    boardEmpty
-                } else {
-                    ScrollView(.horizontal) {
-                        HStack(alignment: .top, spacing: Space.s) {
-                            ForEach(visibleColumns, id: \.self) { status in
-                                VStack(alignment: .leading, spacing: Space.s) {
-                                    Text(taskStatus(status)).font(.system(size: 13, weight: .semibold))
-                                    ForEach(boardTasks.filter { model.state($0) == status }, id: \.id) { task in
-                                        let note = model.note(task)
-                                        Button { board = false; model.beginSelecting(task.id); Task { await model.refreshDetail() } } label: {
-                                            VStack(alignment: .leading, spacing: Space.xxs) {
-                                                Text(DisplayText.clean(task.title)).font(.system(size: 13, weight: .medium))
-                                                if let word = note.word {
-                                                    Text(word).font(.caption).foregroundStyle(noteColor(word))
-                                                }
-                                                if let sentence = note.sentence {
-                                                    Text(sentence).font(.caption2).lineLimit(1)
-                                                        .foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                                }
-                                                Text(DisplayText.clean(model.name(task.owner_bot))).font(.caption)
-                                                    .foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                            }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.s)
-                                                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
-                                        }.buttonStyle(.plain).accessibilityIdentifier("work-card-\(task.id)")
-                                    }
-                                    Spacer()
-                                }.frame(width: 180, alignment: .topLeading)
-                            }
-                        }.padding(Space.m)
-                    }
+                // One slot over both, so the words stay their 400ms when the cards arrive. Cards already
+                // on the board are never covered.
+                LoadingSlot(waited: model.listShowsProgress && boardTasks.isEmpty) {
+                    VStack(spacing: Space.s) {
+                        ProgressView()
+                        Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
+                } content: {
+                    if boardTasks.isEmpty { boardEmpty } else { boardColumns }
                 }
             } else if let task = model.selected {
                 let note = model.note(task)
@@ -265,12 +254,16 @@ struct WorkView: View {
         }
         .sheet(isPresented: $showingContent) {
             VStack(alignment: .leading, spacing: Space.m) {
-                if let content = model.content {
-                    Text(DisplayText.clean(content.body_ref.path)).font(.headline)
-                    Text(String(content.body_ref.sha256.prefix(12))).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                    ScrollView { PlainExternalText(value: content.text).frame(maxWidth: .infinity, alignment: .leading) }
-                } else if let error = model.contentError { Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
-                else { ProgressView() }
+                LoadingSlot(reading: model.content == nil && model.contentError == nil) {
+                    ProgressView()
+                } content: {
+                    if let content = model.content {
+                        Text(DisplayText.clean(content.body_ref.path)).font(.headline)
+                        Text(String(content.body_ref.sha256.prefix(12))).font(.caption).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                        ScrollView { PlainExternalText(value: content.text).frame(maxWidth: .infinity, alignment: .leading) }
+                            .modifier(FadesIn())
+                    } else if let error = model.contentError { Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark)) }
+                }
                 HStack {
                     Spacer()
                     Button("关闭") { showingContent = false }
@@ -281,16 +274,56 @@ struct WorkView: View {
         }
     }
 
-    /// An empty board is blank until the read is slow, then says it is reading.
+    private var boardColumns: some View {
+        ScrollView(.horizontal) {
+            HStack(alignment: .top, spacing: Space.s) {
+                ForEach(visibleColumns, id: \.self) { status in
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        Text(taskStatus(status)).font(.system(size: 13, weight: .semibold))
+                        ForEach(boardTasks.filter { model.state($0) == status }, id: \.id) { task in
+                            card(task)
+                        }
+                        Spacer()
+                    }.frame(width: 180, alignment: .topLeading)
+                        // Only "状态不明" and "已取消" ever come and go. A column leaves at once: fading
+                        // out, it would keep the card that just moved, test id and all.
+                        .transition(Motion.appear)
+                }
+            }.padding(Space.m)
+                .animation(Motion.animation(.structure), value: placement)
+        }
+    }
+
+    /// A card travels to its new column. The one it leaves behind goes at once, so its test id is
+    /// never there twice.
+    private func card(_ task: AnpaiAPI.Task) -> some View {
+        let note = model.note(task)
+        return Button { board = false; model.beginSelecting(task.id); Task { await model.refreshDetail() } } label: {
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                Text(DisplayText.clean(task.title)).font(.system(size: 13, weight: .medium))
+                if let word = note.word {
+                    Text(word).font(.caption).foregroundStyle(noteColor(word))
+                }
+                if let sentence = note.sentence {
+                    Text(sentence).font(.caption2).lineLimit(1)
+                        .foregroundStyle(ShellPalette.soft(scheme == .dark))
+                }
+                Text(DisplayText.clean(model.name(task.owner_bot))).font(.caption)
+                    .foregroundStyle(ShellPalette.soft(scheme == .dark))
+            }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.s)
+                .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(RowButtonStyle()).accessibilityIdentifier("work-card-\(task.id)")
+            .motionMatched(id: task.id, in: cards)
+            .transition(Motion.appear)
+    }
+
+    /// An empty board is blank until the read is slow; the slot above then says it is reading.
     /// Only a complete read may say there is nothing; a failure offers a read again.
     @ViewBuilder private var boardEmpty: some View {
         VStack(spacing: Space.s) {
             switch model.listPhase {
             case .none, .loading:
-                if model.listShowsProgress {
-                    ProgressView()
-                    Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
-                }
+                EmptyView()
             case .failed:
                 Text("读不到活的列表").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                 Button("重新读取") { Task { await model.refresh() } }
@@ -298,10 +331,7 @@ struct WorkView: View {
             case .loaded:
                 if !model.tasks.isEmpty {
                     // Project state for a newly received task is not ready yet.
-                    if model.listShowsProgress {
-                        ProgressView()
-                        Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
-                    }
+                    EmptyView()
                 } else if model.unreadableTasks > 0 {
                     Text("有 \(model.unreadableTasks) 件活读不到").foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                     Button("重新读取") { Task { await model.refresh() } }
@@ -330,6 +360,19 @@ struct WorkView: View {
     private func reference(_ label: String, _ ref: AnpaiAPI.Ref) -> some View {
         Button { showingContent = true; Task { await model.open(ref) } } label: {
             Label(DisplayText.clean(label), systemImage: "doc.text").lineLimit(1)
-        }.buttonStyle(.plain)
+        }.buttonStyle(TextButtonStyle())
+    }
+}
+
+/// A body that was just read fades in (H6). It does so itself, because the loading slot may hand it over
+/// after the change that brought it. Never fully clear, so accessibility has it from the start.
+private struct FadesIn: ViewModifier {
+    @State private var shown = false
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0.001)
+            .animation(Motion.animation(.micro), value: shown)
+            .onAppear { shown = true }
     }
 }
