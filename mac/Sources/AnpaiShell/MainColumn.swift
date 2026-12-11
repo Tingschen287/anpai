@@ -79,7 +79,9 @@ public struct MainColumn: View {
                 }
                 Spacer(minLength: Space.xs)
                 if state.route.section == .conversation {
-                    SmallIconButton("sidebar.right", help: "项目", selected: showsContext, action: toggleContext)
+                    SmallIconButton("sidebar.right", help: "项目", selected: showsContext) {
+                        withAnimation(Motion.animation(.structure)) { toggleContext() }
+                    }
                 }
             }
             .padding(.leading, Space.m).padding(.trailing, Space.xs)

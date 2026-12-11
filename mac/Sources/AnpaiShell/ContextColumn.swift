@@ -42,16 +42,19 @@ public struct ContextColumn: View {
                     panels.graph.reread()
                     Task { await panels.refresh() }
                 }
-                SmallIconButton("xmark", help: "收起", action: close)
+                SmallIconButton("xmark", help: "收起") {
+                    withAnimation(Motion.animation(.structure)) { close() }
+                }
             }
             .padding(.leading, Space.m).padding(.trailing, Space.xs)
             .frame(height: Metrics.header)
             .overlay(alignment: .bottom) { Hairline() }
 
             let graphClosed = Self.showsGraphAccess(panels)
-            if panels.loading && panels.entries.isEmpty && !graphClosed {
+            LoadingSlot(reading: panels.loading && panels.entries.isEmpty && !graphClosed) {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if panels.entries.isEmpty && !graphClosed {
+            } content: {
+            if panels.entries.isEmpty && !graphClosed {
                 Text(panels.hasError ? "面板读取失败" : "暂无面板")
                     .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -88,6 +91,7 @@ public struct ContextColumn: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(Space.m)
                 }
+            }
             }
         }
         .frame(maxHeight: .infinity)

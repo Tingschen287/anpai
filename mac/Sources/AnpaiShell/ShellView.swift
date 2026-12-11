@@ -20,8 +20,11 @@ public struct ShellView: View {
         self.ringActions = ringActions
     }
 
-    /// The open card's height, measured once it is laid out, so it can be centered on its ring.
+    /// The open card's height, measured once it is laid out, so it can be centered on its ring; it
+    /// counts only for the ring it was measured for, so a card opened or switched to is first
+    /// measured at its own height and shown there, never at the previous ring's height (A1).
     @State private var cardHeight: CGFloat = 0
+    @State private var cardHeightID: String?
     @State private var conversation = ConversationModel.local()
     /// The right column's panels and their actions live as long as the shell.
     /// Closing the column, or the events page or the board taking its place,
@@ -41,6 +44,8 @@ public struct ShellView: View {
             let layout = ColumnLayout.make(width: geometry.size.width,
                                            showsContext: showsContext && !state.showsBoard,
                                            quotaNumbers: preferences.quotaNumbers)
+            // The rail width springs with the numbers flag (C2), never with the window width: it
+            // hangs on the flag, so dragging across the auto-open width lands at once.
             ZStack(alignment: .bottomLeading) {
                 HStack(spacing: 0) {
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
@@ -98,12 +103,13 @@ public struct ShellView: View {
                 if !state.showsBoard, ringState.open != nil,
                    getenv("ANPAI_UITEST").map({ String(cString: $0) == "1" }) == true {
                     TestNumberButton(title: ringState.numbers ? "只显示圆环" : "显示数字") {
-                        ringActions.toggleNumbers()
+                        toggleNumbersAnimated()
                     }
                     .frame(width: 120, height: 28)
                     .offset(x: layout.rail + 24, y: -80)
                 }
             }
+            .animation(Motion.animation(.structure), value: preferences.quotaNumbers)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 // 自动补读一次还补不上才写这一行；补读期间不闪。「要你定」页真画着、页里已说决定没读出来时只留页里那句。
                 let decisionsPageShown = !state.showsBoard && !state.showsWork && !eventsShown
@@ -111,11 +117,15 @@ public struct ShellView: View {
                 if let count = conversation.snapshotFooterCount(decisionsPageShown: decisionsPageShown) {
                     HStack(spacing: Space.xs) {
                         Text("有 \(count) 项没读出来").font(.caption)
+                            .contentTransition(Motion.content(.number(Double(count))))
+                            .animation(Motion.animation(.micro), value: count)
                         Button("重新读取") { Task { await conversation.rereadSnapshot() } }
                             .accessibilityIdentifier("shell-snapshot-reread")
                     }
                     .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
                     .accessibilityIdentifier("shell-snapshot-failures")
+                    .transition(Motion.banner)
+                    .animation(Motion.animation(.standard), value: count)
                 }
             }
             .background(ShellPalette.background(dark))
@@ -126,14 +136,24 @@ public struct ShellView: View {
                 GeometryReader { proxy in
                     if !state.showsBoard, let id = ringState.open, let anchor = frames[id] {
                         let rect = proxy[anchor]
+                        // Shown only once this ring's card has been measured, at that height, fading
+                        // in there; the placement itself never animates (A1).
+                        let measured = cardHeightID == id
                         QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                            AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { ringActions.toggleNumbers() })
+                            AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
                         }
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { cardHeight = $0 }
+                        .id(id)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            cardHeight = height
+                            cardHeightID = id
+                        }
                         .accessibilityElement(children: .contain)
                         .accessibilityIdentifier("quota-card")
+                        .opacity(measured ? 1 : 0)
+                        .accessibilityHidden(!measured)
+                        .animation(Motion.animation(.fade), value: measured)
                         .offset(x: layout.rail + Space.xs,
-                                y: PopoverPlacement.top(midY: rect.midY, height: cardHeight,
+                                y: PopoverPlacement.top(midY: rect.midY, height: measured ? cardHeight : 0,
                                                         windowHeight: proxy.size.height))
                     }
                 }
@@ -166,6 +186,7 @@ public struct ShellView: View {
         }
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
+        .onChange(of: ringState.open) { _, _ in cardHeightID = nil }
         .onChange(of: state.route.section) { _, _ in decisionsShown = false; eventsShown = false }
         .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false; eventsShown = false } }
         .task {
@@ -195,6 +216,16 @@ public struct ShellView: View {
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
                 await panels.graph.observeSettings(pluginSettings)
             }
+        }
+    }
+
+    /// Number mode from a button in the shell (C2): widening springs the rail at once and the
+    /// numbers follow; narrowing fades the numbers out first, then springs the rail.
+    private func toggleNumbersAnimated() {
+        if ringState.numbers {
+            withAnimation(Motion.animation(.structure, after: .micro)) { ringActions.toggleNumbers() }
+        } else {
+            withAnimation(Motion.animation(.structure)) { ringActions.toggleNumbers() }
         }
     }
 

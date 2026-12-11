@@ -87,6 +87,7 @@ struct AnpaiApp: App {
                 if screenshot || !AppRuntime.packaged || service.state == .ready {
                     ShellView(store: store, quota: quota, preferences: preferences, state: state,
                               ringState: ringState, ringActions: ringActions)
+                        .transition(Motion.fade)
                         .task {
                             if screenshot {
                                 if await Renderer.runIfAsked(store: store, quota: quota, preferences: preferences,
@@ -101,12 +102,18 @@ struct AnpaiApp: App {
                         }
                 } else {
                     switch service.state {
-                    case .starting: ProgressView("正在启动本机服务…")
+                    case .starting: LoadingSlot(reading: service.state == .starting) {
+                        HStack(spacing: Space.xs) {
+                            ProgressView().controlSize(.small)
+                            Text("正在启动本机服务…")
+                        }
+                    }
                     case .failed: ServiceFailureView(service: service)
                     case .ready: EmptyView()
                     }
                 }
             }
+            .animation(Motion.animation(.fade), value: service.state == .ready)
             .frame(minWidth: 1100, minHeight: 700)
             .background {
                 if let frameMeter { FrameMeterView(meter: frameMeter).accessibilityHidden(true) }

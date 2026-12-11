@@ -66,6 +66,10 @@ private struct RailRingButton: View {
     let label: String
     let state: any QuotaRingState
     let actions: any QuotaRingActions
+    /// Whether the numbers are in the tree. Follows `state.numbers` through a change of its own, so
+    /// widening lets the rail spring first and the numbers fade in after it arrives, and narrowing
+    /// fades them out before the rail shrinks (C2). Each ring button keeps its own.
+    @State private var displayNumbers = false
 
     var body: some View {
         Button {
@@ -74,20 +78,42 @@ private struct RailRingButton: View {
             HStack(spacing: Space.xxs) {
                 QuotaRing(id: id, left: left, available: available, size: Metrics.ring, stale: stale,
                           lineWidth: Metrics.ringStroke)
-                if state.numbers {
+                if displayNumbers {
                     Spacer(minLength: 0)
-                    Text(value)
-                        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                        .foregroundStyle(valueColor)
-                        .lineLimit(1).minimumScaleFactor(0.75)
-                        .opacity(stale ? 0.6 : 1)
+                    if let left {
+                        Text(value)
+                            .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                            .foregroundStyle(valueColor)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .opacity(stale ? 0.6 : 1)
+                            .contentTransition(Motion.content(.number(left)))
+                            .animation(Motion.animation(.standard), value: left)
+                            .transition(Motion.fade)
+                    } else {
+                        Text(value)
+                            .font(.system(size: 12, weight: .semibold)).monospacedDigit()
+                            .foregroundStyle(valueColor)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                            .opacity(stale ? 0.6 : 1)
+                            .contentTransition(Motion.content(.text))
+                            .animation(Motion.animation(.standard), value: left)
+                            .transition(Motion.fade)
+                    }
                 }
             }
-            .padding(.horizontal, state.numbers ? Space.xxs : 0)
-            .frame(width: state.numbers ? nil : Metrics.control, height: Metrics.control)
-            .frame(maxWidth: state.numbers ? .infinity : nil)
+            .padding(.horizontal, displayNumbers ? Space.xxs : 0)
+            .frame(width: displayNumbers ? nil : Metrics.control, height: Metrics.control)
+            .frame(maxWidth: displayNumbers ? .infinity : nil)
         }
         .buttonStyle(RailButtonStyle(selected: state.open == id, hovered: state.hover == id))
+        .onAppear { if displayNumbers != state.numbers { displayNumbers = state.numbers } }
+        .onChange(of: state.numbers) { _, numbers in
+            if numbers {
+                withAnimation(Motion.animation(.micro, after: .structure)) { displayNumbers = true }
+            } else {
+                withAnimation(Motion.animation(.micro)) { displayNumbers = false }
+            }
+        }
         .onHover { actions.hover(id, $0) }
         .help(tooltip)
         .accessibilityLabel(label)
