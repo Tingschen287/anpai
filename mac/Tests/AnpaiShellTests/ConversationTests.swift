@@ -672,6 +672,10 @@ private enum BackoffIssueScope {
     @TaskLocal static var capture: BackoffIssueCapture?
 }
 
+@MainActor private final class ConversationTimelineTransactions {
+    var events: [(rows: [String], animation: Animation?)] = []
+}
+
 @MainActor struct ConversationTests {
     @Test(.compactMapIssues { issue in
         guard case .unconditional = issue.kind,
@@ -2770,54 +2774,39 @@ finally:
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
     }
 
-    @Test func switchingConversationsDrawsOnlyTheNewTimelineInTheFirstFrame() throws {
+    @Test func switchingConversationsUsesNoAnimationWhileRowChangesWithinOneDo() throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
         model.history = [.init(id: "a-row", text: "A 的时间线标记", outgoing: false)]
-        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let log = ConversationTimelineTransactions()
+        ConversationMotion.testTransaction = { rows, transaction in
+            log.events.append((rows, transaction.animation))
+        }
+        defer { ConversationMotion.testTransaction = nil }
         let host = NSHostingView(rootView: ConversationView(model: model))
         host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
-        host.wantsLayer = true
-
-        func strings(_ root: Any) -> [String] {
-            var found: [String] = []
-            func walk(_ element: Any, _ depth: Int) {
-                guard depth < 80 else { return }
-                let node = element as AnyObject
-                if let label = node.accessibilityLabel?(), !label.isEmpty { found.append(label) }
-                if let object = node as? NSObject, object.responds(to: NSSelectorFromString("accessibilityValue")),
-                   let value = object.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String,
-                   !value.isEmpty { found.append(value) }
-                for child in (node.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
-            }
-            walk(root, 0)
-            return found
-        }
-        func frame() throws -> Data {
+        func settle() {
             host.layoutSubtreeIfNeeded()
-            host.displayIfNeeded()
-            let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-            host.cacheDisplay(in: host.bounds, to: image)
-            return try #require(image.representation(using: .png, properties: [:]))
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            host.layoutSubtreeIfNeeded()
         }
-        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
-        let before = try frame()
-        #expect(strings(host).contains("A 的时间线标记"))
-        #expect(!before.isEmpty)
 
+        settle()
+        #expect(log.events.contains { $0.rows == ["msg-a-row"] })
+
+        log.events = []
         model.selectSession("s2", load: false)
         model.history = [.init(id: "b-row", text: "B 的时间线标记", outgoing: false)]
-        let first = try frame()
-        let visible = strings(host)
-        #expect(!visible.contains("A 的时间线标记"))
-        #expect(visible.contains("B 的时间线标记"))
-        #expect(!first.isEmpty && first != before)
+        settle()
+        #expect(log.events.contains { $0.rows == ["msg-b-row"] })
+        let switched = log.events.map { "\($0.rows): \(String(describing: $0.animation))" }
+        #expect(log.events.allSatisfy { $0.animation == nil }, "换会话的更新不能带动画：\(switched)")
 
-        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/AnpaiShell/ConversationViews.swift"), encoding: .utf8)
-        let identity = try #require(source.range(of: ".id(ConversationMotion.Block.of(sessionID: model.selectedSessionID"))
-        let animation = try #require(source.range(of: ".animation(Motion.animation(.standard), value: model.timeline.map(\\.viewID))"))
-        #expect(animation.lowerBound < identity.lowerBound, "行动画必须留在会话块内，不能把换会话变成旧块退场动画")
+        log.events = []
+        model.history.append(.init(id: "b-second", text: "B 的新行", outgoing: false))
+        settle()
+        #expect(log.events.contains {
+            $0.rows == ["msg-b-row", "msg-b-second"] && $0.animation == Motion.animation(.standard)
+        }, "同一会话增行仍用标准档")
     }
 }

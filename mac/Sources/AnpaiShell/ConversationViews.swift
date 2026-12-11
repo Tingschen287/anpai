@@ -722,6 +722,9 @@ struct ConversationView: View {
                             timelineRow(item, drawnByTurns: drawnByTurns, drawn: drawn, width: geometry.size.width)
                         }
                     }
+#if DEBUG
+                    .transaction { ConversationMotion.testTransaction?(model.timeline.map(\.viewID), $0) }
+#endif
                     .animation(Motion.animation(.standard), value: model.timeline.map(\.viewID))
                     .id(ConversationMotion.Block.of(sessionID: model.selectedSessionID, reading: model.timelineReading))
                     Color.clear.frame(height: 1).id("conversation-bottom")
