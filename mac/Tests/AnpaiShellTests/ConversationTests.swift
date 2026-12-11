@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import Darwin
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -669,6 +671,12 @@ private final class BackoffIssueCapture: @unchecked Sendable {
 private enum BackoffIssueScope {
     @TaskLocal static var capture: BackoffIssueCapture?
 }
+
+#if DEBUG
+@MainActor private final class ConversationTimelineTransactions {
+    var events: [(rows: [String], animation: Animation?)] = []
+}
+#endif
 
 @MainActor struct ConversationTests {
     @Test(.compactMapIssues { issue in
@@ -2767,4 +2775,49 @@ finally:
         #expect(model.unreadableSnapshotRows == 0)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
     }
+
+#if DEBUG
+    @Test func switchingConversationsUsesNoAnimationWhileRowChangesWithinOneDo() throws {
+        let motion = MotionSwitch.shared
+        let reduced = motion.override
+        motion.override = false
+        defer { motion.override = reduced }
+        let standard = try #require(Motion.animation(.standard))
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
+        model.history = [.init(id: "a-row", text: "A 的时间线标记", outgoing: false)]
+        let log = ConversationTimelineTransactions()
+        ConversationMotion.testWrapper = { content in
+            AnyView(content.transaction { transaction in
+                log.events.append((model.timeline.map(\.viewID), transaction.animation))
+            })
+        }
+        defer { ConversationMotion.testWrapper = nil }
+        let host = NSHostingView(rootView: ConversationView(model: model))
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        func settle() {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            host.layoutSubtreeIfNeeded()
+        }
+
+        settle()
+        #expect(log.events.contains { $0.rows == ["msg-a-row"] })
+
+        log.events = []
+        model.selectSession("s2", load: false)
+        model.history = [.init(id: "b-row", text: "B 的时间线标记", outgoing: false)]
+        settle()
+        #expect(log.events.contains { $0.rows == ["msg-b-row"] })
+        let switched = log.events.map { "\($0.rows): \(String(describing: $0.animation))" }
+        #expect(log.events.allSatisfy { $0.animation == nil }, "换会话的更新不能带动画：\(switched)")
+
+        log.events = []
+        model.history.append(.init(id: "b-second", text: "B 的新行", outgoing: false))
+        settle()
+        #expect(log.events.contains {
+            $0.rows == ["msg-b-row", "msg-b-second"] && $0.animation != nil && $0.animation == standard
+        }, "同一会话增行仍用非 nil 的标准档")
+    }
+#endif
 }
