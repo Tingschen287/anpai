@@ -92,7 +92,14 @@ class WakeCases:
             dict(id='spoof', title='spoof', effect='local', parameters=SCHEMA)]}}])
         self.enable('actions')
         self.install_probe()  # before the first POST action; selftest counts then clears
-        for name, expected in [('answer', 'allow'), ('lookup', 'allow'), ('small', 'decision'), ('risk', 'deny')]:
+        # P15 (2166759): synthetic actions have no registered level, so the
+        # service treats them as high risk and denies every one (see
+        # core/gate/policy.py registered_level/verdict and the comment in
+        # core/backend/gate.py install_policy). Catalog outcomes above stay
+        # as the base outcomes; the level overlay must still win with deny.
+        # The plugin entry has no registrable action (install_policy
+        # registers only core notify), so the plugin side tests deny only.
+        for name, expected in [('answer', 'deny'), ('lookup', 'deny'), ('small', 'deny'), ('risk', 'deny')]:
             for target, path in [({'kind': 'core'}, '/v1/actions'),
                     ({'kind': 'plugin', 'plugin_id': 'actions'}, '/v1/plugins/actions/actions/' + name)]:
                 with self.subTest(action=name, target=target):
@@ -111,6 +118,47 @@ class WakeCases:
         self.http('POST', '/v1/actions', {'target': {'kind': 'core'}, 'action': 'unknown', 'arguments': {}}, 400)
         self.http('POST', '/v1/plugins/actions/actions/spoof', {
             'target': {'kind': 'plugin', 'plugin_id': 'actions'}, 'action': 'spoof', 'arguments': {'text': 'x'}}, 400)
+        # Positive checks on registered actions (the only registered level
+        # is core notify -> shadow, core/backend/gate.py install_policy).
+        # These POSTs only record shadow invocations: neither the generic
+        # nor the guarded path has an executor, executed stays False, and
+        # the probe (subprocess/socket/plugin/connector boundaries) must
+        # not move, so nothing can reach a real external channel here.
+        # Changing the policy stage itself needs a signed owner answer
+        # (window trial); headless verifies verdict at the default stage.
+        def positive(body, expected):
+            with self.subTest(action=body['action'], outcome=expected, arguments=body['arguments']):
+                before = self.observe()['calls']
+                saved = self.http('POST', '/v1/actions', body, 201)
+                self.assertEqual(saved['outcome'], expected)
+                self.assertTrue(saved['shadow'])
+                self.assertFalse(saved['executed'])
+                self.assertEqual(bool(saved['decision_id']), expected == 'decision')
+                rows = self.sql("SELECT outcome FROM action_gate_checks WHERE invocation_id='" + saved['id'] + "';")
+                self.assertEqual(rows[-1]['outcome'], expected)
+                if expected == 'decision':
+                    decision = next((d for d in self.http('GET', '/v1/decisions')['items']
+                                     if d['id'] == saved['decision_id']), None)
+                    self.assertIsNotNone(decision)
+                    self.assertEqual(decision['state'], 'open')
+                    self.assertEqual(decision['action']['target'], body['target'])
+                    self.assertEqual(decision['action']['action'], body['action'])
+                    self.assertEqual(decision['action']['arguments'], body['arguments'])
+                self.assertEqual(self.observe()['calls'], before)
+
+        notify = dict(target={'kind': 'core'}, action='notify', arguments={'text': 'synthetic'})
+        positive(notify, 'allow')  # verdict(stage=shadow, level=shadow) is allow
+        def guarded(arguments):
+            return dict(target={'kind': 'core'}, action='guarded_tool', arguments=arguments)
+        positive(guarded({'level': 'shadow'}), 'allow')
+        positive(guarded({'level': 'shadow', 'ask': True}), 'decision')  # ask forces decision
+        positive(guarded({'level': 'answer'}), 'decision')  # level above stage is decision
+        # notify decision via its catalog policy outcome (the original
+        # test's lever): install_policy combines deny > decision > allow,
+        # so the shadow verdict (allow) leaves the catalog decision standing.
+        self.m3('wake', action='catalog', items=[dict(
+            key=['core', None, 'notify'], effect='external', outcome='decision', parameters=SCHEMA)])
+        positive(notify, 'decision')
         self.assert_no_effects()
 
     def test_12_draft_is_not_sent(self):
