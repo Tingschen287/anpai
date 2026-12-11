@@ -92,7 +92,12 @@ class WakeCases:
             dict(id='spoof', title='spoof', effect='local', parameters=SCHEMA)]}}])
         self.enable('actions')
         self.install_probe()  # before the first POST action; selftest counts then clears
-        for name, expected in [('answer', 'allow'), ('lookup', 'allow'), ('small', 'decision'), ('risk', 'deny')]:
+        # P15 (2166759): synthetic actions have no registered level, so the
+        # service treats them as high risk and denies every one (see
+        # core/gate/policy.py registered_level/verdict and the comment in
+        # core/backend/gate.py install_policy). Catalog outcomes above stay
+        # as the base outcomes; the level overlay must still win with deny.
+        for name, expected in [('answer', 'deny'), ('lookup', 'deny'), ('small', 'deny'), ('risk', 'deny')]:
             for target, path in [({'kind': 'core'}, '/v1/actions'),
                     ({'kind': 'plugin', 'plugin_id': 'actions'}, '/v1/plugins/actions/actions/' + name)]:
                 with self.subTest(action=name, target=target):
