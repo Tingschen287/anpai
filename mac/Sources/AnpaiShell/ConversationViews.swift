@@ -194,12 +194,12 @@ enum DecisionRow {
     enum ReadLine: Equatable { case rereading, unreadable(Int) }
 
     /// A snapshot re-read says it is reading only after its 300 ms slot; one that left decisions out
-    /// and stopped says how many. A stream gap alone keeps the reading line (§23.1).
+    /// and stopped says how many. A stream gap alone has no page line (§24.2).
     static func readLine(_ state: ConversationModel.DecisionsReadState,
                          reread: ConversationModel.SnapshotReread) -> ReadLine? {
         switch state {
         case .unreadable(let count): return .unreadable(count)
-        case .partial: return reread == .slot ? nil : .rereading
+        case .partial: return reread == .reading ? .rereading : nil
         case .reading, .complete: return nil
         }
     }

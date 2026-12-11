@@ -1733,13 +1733,13 @@ private enum BackoffIssueScope {
         #expect(DecisionRow.emptyLine(.settled, state: .unreadable(2), reachable: true, waited: true) == nil)
     }
 
-    // §24.1、§24.2、§24.5：页里那一行。在读没过 300ms 不写，过了写在读；补不上写几个；只有流断档照第 23.1 节。
+    // §24.1、§24.2、§24.5：页里那一行。在读没过 300ms 不写，过了写在读；补不上写几个；只有流断档不出。
     @Test func theDecisionsPageSaysWhatDidNotComeOut() {
         let cases: [(ConversationModel.DecisionsReadState, ConversationModel.SnapshotReread, DecisionRow.ReadLine?)] = [
             (.partial, .slot, nil),
             (.partial, .reading, .rereading),
             (.unreadable(2), .none, .unreadable(2)),
-            (.partial, .none, .rereading),
+            (.partial, .none, nil),
             (.complete, .reading, nil),
             (.reading, .none, nil),
         ]
@@ -1782,7 +1782,7 @@ private enum BackoffIssueScope {
         #expect(await transport.snapshotCount() == 2)
         #expect(await transport.backoffDelays.isEmpty)
         #expect(model.snapshotReread == .none && model.decisionsReadState == .unreadable(1))
-        #expect(model.pendingDecisionCount == nil && !model.showsPendingDecisionDot)
+        #expect(model.pendingDecisionCount == nil && model.showsPendingDecisionDot)
         #expect(DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) == .unreadable(1))
         #expect(model.snapshotFooterCount(decisionsPageShown: false) == 2)
         #expect(model.snapshotFooterCount(decisionsPageShown: true) == nil)
@@ -1799,6 +1799,7 @@ private enum BackoffIssueScope {
         await transport.setSnapshotWatermark(5)
         model.apply(.skipped(.init(epoch: "e", seq: 5), sessionID: nil, turnID: nil))
         #expect(model.decisionsReadState == .partial && model.pendingDecisionCount == nil)
+        #expect(DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) == nil)
         try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(model.decisionsReadState == .complete && model.pendingDecisionCount == 1)
     }
@@ -1838,9 +1839,25 @@ private enum BackoffIssueScope {
         #expect(later.unreadableRows == 1 && later.unreadableDecisions == 1)
         model.apply(.snapshot(later))
         #expect(!model.snapshotRereading && model.decisionsReadState == .unreadable(1))
-        #expect(model.pendingDecisionCount == nil && !model.showsPendingDecisionDot)
+        #expect(model.pendingDecisionCount == nil && model.showsPendingDecisionDot)
         try await BoundedWait.until("calibrations to finish") { await model.waitForCalibrations() }
         #expect(await transport.snapshotCount() == 1)
+    }
+
+    @Test func aReadableOpenDecisionLightsTheDotBeforeTheWholeListArrives() async throws {
+        let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.selectSession(nil, load: false)
+        let whole = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 3,
+            "objects": ["bots": [bot()], "sessions": [session()], "tasks": [], "decisions": [decision(), decision("d2")]]])
+        model.apply(.snapshot(whole))
+        await transport.includeDecisions()
+        await transport.breakDecisions()
+        let partial = try await model.client.streamSnapshot()
+        model.apply(.snapshot(partial))
+        #expect(model.decisionsReadState == .unreadable(1))
+        #expect(model.openDecisions.map(\.id).contains("d2"))
+        #expect(model.pendingDecisionCount == nil)
+        #expect(model.showsPendingDecisionDot)
     }
 
     @Test func aRefusedOrLapsedAnswerKeepsTheCardPendingWithItsPick() async throws {

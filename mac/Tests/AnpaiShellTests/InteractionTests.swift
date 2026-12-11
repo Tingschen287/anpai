@@ -56,15 +56,37 @@ struct InteractionTests {
         let pinned = try #require(harness.host.axFrame("decisions"))
         #expect(abs(pinned.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
         #expect(harness.host.axFrame("bot-search") == nil)
+        #expect(!harness.host.axLabels().contains("添加 bot"))
         #expect(harness.host.axFrame("bot-add") != nil)
     }
 
     /// O3: the lead row and「要你定」start on one left edge with one height.
     @Test(.windowTest) func leadAndDecisionRowsShareALeftEdge() throws {
-        let harness = try ShellHarness()
-        defer { harness.close() }
-        let lead = try #require(harness.host.axElements().first { $0.id.hasPrefix("lead-") }?.frame ?? harness.host.axFrame("event-section"), "\(harness.host.axIdentifiers())")
-        let decisions = try #require(harness.host.axFrame("decisions"), "\(harness.host.axIdentifiers())")
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:9")!, tokenFile: token)
+        let model = ConversationModel(client: client, proof: LeftColumnProof())
+        let supervisor: [String: Any] = [
+            "id": "main", "name": "主管", "avatar": "circle", "type": "supervisor", "mode": "resident", "version": 1,
+            "executors": [], "studio": "ai", "brief": "说明", "listen": ["version": 1, "rules": []], "trust": "owner",
+        ]
+        model.bots = [try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: supervisor))]
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ShellPreferences(defaults: defaults)
+        let store = ProjectStore(snapshot: .fixture)
+        let state = ShellState(preferences: preferences) { store.selectedNode = nil }
+        let host = try ViewHost(HStack(spacing: 0) {
+            Color.clear.frame(width: Metrics.rail)
+            ConversationList(store: store, preferences: preferences, state: state, model: model,
+                             decisionsShown: .constant(false), eventsShown: .constant(false)).frame(width: 320)
+        }, size: CGSize(width: 1440, height: 900))
+        defer { host.close() }
+        let lead = try #require(host.axFrame("lead-main"), "\(host.axIdentifiers())")
+        let decisions = try #require(host.axFrame("decisions"), "\(host.axIdentifiers())")
         #expect(abs(lead.minX - decisions.minX) < 0.5)
         #expect(abs(lead.width - decisions.width) < 0.5)
         #expect(abs(lead.height - Metrics.row) < 0.5 && abs(decisions.height - Metrics.row) < 0.5)

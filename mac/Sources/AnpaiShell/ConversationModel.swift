@@ -315,8 +315,8 @@ final class ConversationModel {
     var settledDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state != "open" } }
     /// How many decisions wait for an answer; nil until the list has been read whole.
     var pendingDecisionCount: Int? { decisionsReadState == .complete ? openDecisions.count : nil }
-    /// The rail's dot on 对话: some decision waits, counted on a whole list.
-    var showsPendingDecisionDot: Bool { (pendingDecisionCount ?? 0) > 0 }
+    /// The rail's dot on 对话: a readable decision waits, even before the whole list arrives.
+    var showsPendingDecisionDot: Bool { !openDecisions.isEmpty }
     /// The shell's bottom line: what the snapshot left out once the automatic re-read did not bring it back.
     /// While the 要你定 page is drawn and already says decisions did not come out, it says it alone (§24.3).
     func snapshotFooterCount(decisionsPageShown: Bool) -> Int? {
