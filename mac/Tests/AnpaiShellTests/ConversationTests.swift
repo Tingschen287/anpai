@@ -1,5 +1,7 @@
+import AppKit
 import Foundation
 import Darwin
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -2766,5 +2768,56 @@ finally:
         try await BoundedWait.until("the entry's re-read to end", limit: .seconds(5)) { await model.waitForSnapshotRereads() }
         #expect(model.unreadableSnapshotRows == 0)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/snapshot" }.count == 2)
+    }
+
+    @Test func switchingConversationsDrawsOnlyTheNewTimelineInTheFirstFrame() throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
+        model.history = [.init(id: "a-row", text: "A 的时间线标记", outgoing: false)]
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let host = NSHostingView(rootView: ConversationView(model: model))
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 600)
+        host.wantsLayer = true
+
+        func strings(_ root: Any) -> [String] {
+            var found: [String] = []
+            func walk(_ element: Any, _ depth: Int) {
+                guard depth < 80 else { return }
+                let node = element as AnyObject
+                if let label = node.accessibilityLabel?(), !label.isEmpty { found.append(label) }
+                if let object = node as? NSObject, object.responds(to: NSSelectorFromString("accessibilityValue")),
+                   let value = object.perform(NSSelectorFromString("accessibilityValue"))?.takeUnretainedValue() as? String,
+                   !value.isEmpty { found.append(value) }
+                for child in (node.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+            }
+            walk(root, 0)
+            return found
+        }
+        func frame() throws -> Data {
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            let image = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            return try #require(image.representation(using: .png, properties: [:]))
+        }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+        let before = try frame()
+        #expect(strings(host).contains("A 的时间线标记"))
+        #expect(!before.isEmpty)
+
+        model.selectSession("s2", load: false)
+        model.history = [.init(id: "b-row", text: "B 的时间线标记", outgoing: false)]
+        let first = try frame()
+        let visible = strings(host)
+        #expect(!visible.contains("A 的时间线标记"))
+        #expect(visible.contains("B 的时间线标记"))
+        #expect(!first.isEmpty && first != before)
+
+        let source = try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/AnpaiShell/ConversationViews.swift"), encoding: .utf8)
+        let identity = try #require(source.range(of: ".id(ConversationMotion.Block.of(sessionID: model.selectedSessionID"))
+        let animation = try #require(source.range(of: ".animation(Motion.animation(.standard), value: model.timeline.map(\\.viewID))"))
+        #expect(animation.lowerBound < identity.lowerBound, "行动画必须留在会话块内，不能把换会话变成旧块退场动画")
     }
 }
