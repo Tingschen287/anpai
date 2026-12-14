@@ -380,7 +380,7 @@ func dismiss(_ tree: Tree, confirmation: Confirmation?) -> [String: Any] {
     let scope = tree.scope
     for modal in tree.modals.reversed() {
         let local = Tree(modal, scope: scope)
-        for identifier in ["bot-cancel", "work-content-close"] {
+        for identifier in ["bot-cancel", "work-content-close", "workspace-cancel"] {
             if let button = local.select(["id": identifier], action: "press", buttonOnly: true) {
                 return actionReply(scope.press(button), success: "closed")
             }
