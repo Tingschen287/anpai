@@ -447,6 +447,7 @@ import Testing
             ".contentTransition(.opacity)",
             "LoadingSlot(reading: model.listShowsProgress) { Text(\"x\") }",
             "LoadingSlot(reading:\n    model.timelineReading == .reading) { Text(\"x\") }",
+            "LoadingSlot(owner: session.id, reading: model.listShowsProgress) { Text(\"x\") }",
             // Motion's value, then changed (first review): a fallback curve, an extra transition.
             "withAnimation(Motion.animation(.standard) ?? .default) { open = true }",
             ".animation(Motion.animation(.micro) ?? .default, value: lit)",
@@ -471,6 +472,12 @@ import Testing
             Text("withAnimation(.spring) in a string")
             """
         #expect(try MotionSourceGuard.violations(in: allowed).isEmpty)
+    }
+
+    @Test func theSourceGuardAllowsWhitespaceBeforeTheReadingColon() throws {
+        let source = "LoadingSlot(owner: session.id, reading : model.listShowsProgress) { Text(\"x\") }"
+        let count = try MotionSourceGuard.violations(in: source).count
+        #expect(count == 1)
     }
 
     // MARK: What a windowless host does (plan §2.2's probes; checked after one run-loop turn)
@@ -683,8 +690,13 @@ enum MotionSourceGuard {
                 }
             }
         }
-        for range in try matches(#"\bLoadingSlot\s*\(\s*reading\s*:"#) {
-            let argument = argumentList(text, from: range.location + range.length).first ?? ""
+        for range in try matches(#"\bLoadingSlot\s*\("#) {
+            let arguments = argumentList(text, from: range.location + range.length)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let reading = arguments.first(where: {
+                $0.range(of: #"^reading\s*:"#, options: .regularExpression) != nil
+            }), let colon = reading.firstIndex(of: ":") else { continue }
+            let argument = String(reading[reading.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if try NSRegularExpression(pattern: waitedFlags).firstMatch(in: argument, range: NSRange(argument.startIndex..., in: argument)) != nil {
                 found.append("LoadingSlot(reading:\(argument)) — waits 300ms again on a flag that already waited")
             }

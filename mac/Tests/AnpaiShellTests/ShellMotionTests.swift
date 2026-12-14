@@ -92,9 +92,9 @@ private actor AccessCountingService: APITransport {
     /// H1 (right column) and A3 (launch): both wait 300ms themselves through the shared slot, and
     /// the shell fades in over the fade curve, hung on the service being ready.
     @Test func firstReadsWaitThroughTheSharedSlot() throws {
-        #expect(try source("ContextColumn.swift").contains("LoadingSlot(reading: panels.loading && panels.entries.isEmpty && !graphClosed)"))
+        #expect(try source("ContextColumn.swift").contains("LoadingSlot(owner: ObjectIdentifier(panels), reading: panels.loading && panels.entries.isEmpty && !graphClosed)"))
         let launch = try String(contentsOf: appMain(), encoding: .utf8)
-        #expect(launch.contains("LoadingSlot(reading: service.state == .starting)"))
+        #expect(launch.contains("LoadingSlot(owner: LoadingSlotOwner.startup, reading: service.state == .starting)"))
         #expect(launch.contains(".transition(Motion.fade)"))
         #expect(launch.contains(".animation(Motion.animation(.fade), value: service.state == .ready)"))
         #expect(!launch.contains("case .starting: LoadingSlot"), "启动槽不能随 starting 分支一起被拆掉")

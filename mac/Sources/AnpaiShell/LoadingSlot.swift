@@ -1,19 +1,25 @@
 import SwiftUI
 
+public enum LoadingSlotOwner: String, Hashable, Sendable {
+    case startup
+}
+
 /// The one loading line (audit-2 H1, §1.5): nothing for the first 300ms of a read, then the words; once
 /// shown they stay at least 400ms; they always take the same place; then the content comes. It only
-/// shows. It never tells a model anything, and nothing it remembers outlives the view.
+/// shows. It never tells a model anything, and nothing it remembers outlives the view or crosses owners.
 ///
 /// Each read waits 300ms exactly once, so there are two ways in:
-/// - `LoadingSlot(waited:)` takes a flag its model already held back 300ms. True shows the words at once,
-///   fully drawn on the first pass, so a host laid out once reads them. They fade in only when the flag
-///   turns true while the slot is already there.
-/// - `LoadingSlot(reading:)` takes only "is it reading?" and waits the 300ms itself; meanwhile the words'
-///   place is kept, empty and hidden from accessibility.
+/// - `LoadingSlot(owner:waited:)` takes a flag its model already held back 300ms. True shows the words at
+///   once, fully drawn on the first pass, so a host laid out once reads them. They fade in only when the
+///   flag turns true while the slot is already there.
+/// - `LoadingSlot(owner:reading:)` takes only "is it reading?" and waits the 300ms itself; meanwhile the
+///   words' place is kept, empty and hidden from accessibility.
 ///
-/// The caller writes the words and their test id. Words and content each leave at once. The content is
-/// laid out by the caller's stack, as if the slot weren't there.
+/// The caller supplies the object's identity, writes the words and their test id. A new owner starts with
+/// an empty slot. Words and content each leave at once. The content is laid out by the caller's stack, as
+/// if the slot weren't there.
 public struct LoadingSlot<Label: View, Content: View>: View {
+    private let owner: AnyHashable
     private let input: Bool
     private let label: Label
     private let content: Content
@@ -23,68 +29,98 @@ public struct LoadingSlot<Label: View, Content: View>: View {
     @State private var redraw = 0
 
     /// For a flag the model already held back 300ms (`listShowsProgress`, `showsLoadingIndicator`, …).
-    public init(waited: Bool, @ViewBuilder label: () -> Label, @ViewBuilder content: () -> Content) {
-        self.init(.waited, waited, label(), content())
+    public init(owner: some Hashable, waited: Bool,
+                @ViewBuilder label: () -> Label, @ViewBuilder content: () -> Content) {
+        self.init(.waited, AnyHashable(owner), waited, label(), content())
     }
 
     /// For "is it reading?": the slot waits the 300ms itself.
-    public init(reading: Bool, @ViewBuilder label: () -> Label, @ViewBuilder content: () -> Content) {
-        self.init(.reading, reading, label(), content())
+    public init(owner: some Hashable, reading: Bool,
+                @ViewBuilder label: () -> Label, @ViewBuilder content: () -> Content) {
+        self.init(.reading, AnyHashable(owner), reading, label(), content())
     }
 
-    private init(_ mode: LoadingSlotRule.Mode, _ input: Bool, _ label: Label, _ content: Content) {
+    private init(_ mode: LoadingSlotRule.Mode, _ owner: AnyHashable,
+                 _ input: Bool, _ label: Label, _ content: Content) {
+        self.owner = owner
         self.input = input
         self.label = label
         self.content = content
-        _memory = State(initialValue: Memory(LoadingSlotRule(mode, input: input, at: .now)))
+        _memory = State(initialValue: Memory(owner: owner, rule: LoadingSlotRule(mode, input: input, at: .now)))
     }
 
     public var body: some View {
         let _ = redraw
-        let phase = memory.see(input, at: .now)
+        let phase = memory.see(owner, input: input, at: .now)
         if phase == .content {
             content.transition(Motion.appear)
         } else {
+            let wake = memory.rule.wake(input)
             label
                 .opacity(phase == .shown ? 1 : 0)
                 .accessibilityHidden(phase != .shown)
                 .animation(Motion.animation(.micro), value: phase == .shown)
                 .transition(Motion.appear)
                 .onAppear {
-                    if memory.rule.arrive(at: .now) { redraw += 1 }
+                    if memory.arrive(owner, at: .now) { redraw += 1 }
                 }
-                .task(id: memory.rule.wake(input)) {
-                    guard let wake = memory.rule.wake(input) else { return }
+                .task(id: TaskIdentity(owner: owner, wake: wake)) {
+                    if memory.arrive(owner, at: .now) {
+                        redraw += 1
+                        return
+                    }
+                    guard let wake else { return }
                     do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
-                    memory.rule.tick(input, at: .now)
+                    guard memory.tick(owner, input: input, at: .now) else { return }
                     redraw += 1
                 }
         }
     }
 
+    private struct TaskIdentity: Hashable {
+        let owner: AnyHashable
+        let wake: ContinuousClock.Instant?
+    }
+
     private final class Memory {
+        private var owner: AnyHashable
         var rule: LoadingSlotRule
 
-        init(_ rule: LoadingSlotRule) {
+        init(owner: AnyHashable, rule: LoadingSlotRule) {
+            self.owner = owner
             self.rule = rule
         }
 
-        func see(_ input: Bool, at now: ContinuousClock.Instant) -> LoadingSlotRule.Phase {
+        func see(_ owner: AnyHashable, input: Bool, at now: ContinuousClock.Instant) -> LoadingSlotRule.Phase {
+            if self.owner != owner {
+                self.owner = owner
+                rule = LoadingSlotRule(rule.mode, input: false, at: now)
+            }
             rule.note(input, at: now)
             return rule.phase(input, at: now)
+        }
+
+        func arrive(_ owner: AnyHashable, at now: ContinuousClock.Instant) -> Bool {
+            self.owner == owner && rule.arrive(at: now)
+        }
+
+        func tick(_ owner: AnyHashable, input: Bool, at now: ContinuousClock.Instant) -> Bool {
+            guard self.owner == owner else { return false }
+            rule.tick(input, at: now)
+            return true
         }
     }
 }
 
 extension LoadingSlot where Content == EmptyView {
     /// Words alone, for a slot whose content is drawn elsewhere.
-    public init(waited: Bool, @ViewBuilder label: () -> Label) {
-        self.init(waited: waited, label: label) { EmptyView() }
+    public init(owner: some Hashable, waited: Bool, @ViewBuilder label: () -> Label) {
+        self.init(owner: owner, waited: waited, label: label) { EmptyView() }
     }
 
     /// Words alone, waiting the 300ms itself.
-    public init(reading: Bool, @ViewBuilder label: () -> Label) {
-        self.init(reading: reading, label: label) { EmptyView() }
+    public init(owner: some Hashable, reading: Bool, @ViewBuilder label: () -> Label) {
+        self.init(owner: owner, reading: reading, label: label) { EmptyView() }
     }
 }
 
