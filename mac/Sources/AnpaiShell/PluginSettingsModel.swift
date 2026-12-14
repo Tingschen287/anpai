@@ -341,9 +341,15 @@ final class PluginSettingsModel {
         let key: String
     }
 
+    private enum PlanDestination {
+        case create
+        case saved(id: String, mode: SchedulePlanDraft.Mode)
+    }
+
     private let client: APIClient
     private var pendingPlugins: [String: PendingPluginWrite] = [:]
     private var pendingPlan: PendingPlanWrite?
+    private var pendingPlanSwitch: PlanDestination?
     private var reloadAgain = false
     private var snapshotGeneration = 0
     private(set) var plugins: [PluginSettingsEntry] = []
@@ -361,6 +367,7 @@ final class PluginSettingsModel {
     private(set) var planValidationIssue: SchedulePlanValidationField?
     private(set) var planConflict = false
     private(set) var scheduleSaving = false
+    var showsPlanSwitchAlert: Bool { pendingPlanSwitch != nil }
     var planAwaitingConfirmation: Bool { pendingPlan != nil }
 
     /// Distribution sync and health repair are not ready in M4. The window
@@ -585,40 +592,53 @@ final class PluginSettingsModel {
     }
 
     func startNewPlan() {
-        guard !scheduleSaving, pendingPlan == nil else { return }
-        planDraft = SchedulePlanDraft(mode: .create,
-                                      id: "plan-" + UUID().uuidString.prefix(8).lowercased(),
-                                      kind: "daily", schedule: "5 0 * * *",
-                                      timezone: TimeZone.current.identifier, baseRevision: nil)
-        planMoreExpanded = false
-        planMessage = nil
-        planValidationIssue = nil
-        planConflict = false
+        openPlan(.create)
     }
 
     /// Loading a saved plan into the form is local only: `edit` is the read-only
     /// view and saving it sends nothing. `beginPlanReschedule` is the form that
     /// changes a saved plan.
     func beginPlanEdit(_ id: String) {
-        guard !scheduleSaving, pendingPlan == nil, let plan = plans.first(where: { $0.id == id }) else { return }
-        planDraft = SchedulePlanDraft(mode: .edit, id: plan.id, kind: plan.kind,
-                                      schedule: PanelDisplayText.display(plan.schedule),
-                                      timezone: PanelDisplayText.display(plan.timezone),
-                                      baseRevision: plan.revision)
-        planMoreExpanded = planDraft?.form.frequency == .custom
-        planMessage = nil
-        planValidationIssue = nil
-        planConflict = false
+        openPlan(.saved(id: id, mode: .edit))
     }
 
     /// Load a saved plan so its time can be changed and saved under the
     /// revision it was loaded from. The id and kind stay as saved.
     func beginPlanReschedule(_ id: String) {
-        guard !scheduleSaving, pendingPlan == nil, let plan = plans.first(where: { $0.id == id }) else { return }
-        planDraft = SchedulePlanDraft(mode: .reschedule, id: plan.id, kind: plan.kind,
-                                      schedule: PanelDisplayText.display(plan.schedule),
-                                      timezone: PanelDisplayText.display(plan.timezone),
-                                      baseRevision: plan.revision)
+        openPlan(.saved(id: id, mode: .reschedule))
+    }
+
+    func cancelPlanSwitch() {
+        pendingPlanSwitch = nil
+    }
+
+    func discardAndSwitchPlan() {
+        guard let destination = pendingPlanSwitch else { return }
+        pendingPlanSwitch = nil
+        openPlan(destination, discardingChanges: true)
+    }
+
+    private func openPlan(_ destination: PlanDestination, discardingChanges: Bool = false) {
+        guard !scheduleSaving, pendingPlan == nil else { return }
+        if !discardingChanges && (hasUnsavedPlanChanges || planConflict) {
+            pendingPlanSwitch = destination
+            return
+        }
+
+        // Resolve the target again after confirmation in case a reload changed it.
+        switch destination {
+        case .create:
+            planDraft = SchedulePlanDraft(mode: .create,
+                                          id: "plan-" + UUID().uuidString.prefix(8).lowercased(),
+                                          kind: "daily", schedule: "5 0 * * *",
+                                          timezone: TimeZone.current.identifier, baseRevision: nil)
+        case let .saved(id, mode):
+            guard let plan = plans.first(where: { $0.id == id }) else { return }
+            planDraft = SchedulePlanDraft(mode: mode, id: plan.id, kind: plan.kind,
+                                          schedule: PanelDisplayText.display(plan.schedule),
+                                          timezone: PanelDisplayText.display(plan.timezone),
+                                          baseRevision: plan.revision)
+        }
         planMoreExpanded = planDraft?.form.frequency == .custom
         planMessage = nil
         planValidationIssue = nil
@@ -628,6 +648,7 @@ final class PluginSettingsModel {
     /// Cancel the plan form without a request.
     func cancelPlanDraft() {
         guard !scheduleSaving else { return }
+        pendingPlanSwitch = nil
         planDraft = nil
         planMoreExpanded = false
         pendingPlan = nil
