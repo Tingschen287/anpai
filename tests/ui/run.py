@@ -7,12 +7,13 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 from evidence import app_log_summary, safe_bind
 from fixture import MARKER, RESUMED_MARKER, SECOND_MARKER
 from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper, screen_lock_status
 from milestones import MISSING_STAFF, MISSING_WORK, m2_staff, m2_work
-from runtime import RESULTS, Suite, Turn, UI, require, wait_for
+from runtime import CheckFailed, RESULTS, Suite, Turn, UI, require, wait_for
 
 
 def scenarios(ui, bot):
@@ -161,6 +162,97 @@ def scenarios(ui, bot):
 
 LOCKED_MESSAGE = '屏幕已锁定，界面验收不开跑；解锁后重试'
 UNKNOWN_LOCK_MESSAGE = '无法判断屏幕锁定状态，界面验收不开跑；请检查 ioreg 后重试'
+WORKSPACE_WIZARD_CANCEL = 'workspace-cancel'
+WORKSPACE_WIZARD_CONFIRM = 'workspace-confirm'
+WORKSPACE_WIZARD_ROW = (
+    'startup-wizard',
+    '首次工作空间向导',
+    '已关闭',
+    '窗口就绪后检测到「选择工作空间」向导，按一次「暂不设置」并确认弹层消失。',
+    '无',
+    '无',
+)
+
+
+def _enclosing_sheet(nodes, index):
+    seen = set()
+    current = index
+    while type(current) is int and 0 <= current < len(nodes) and current not in seen:
+        seen.add(current)
+        if nodes[current].get('role') == 'AXSheet':
+            return current
+        current = nodes[current].get('parent')
+    return None
+
+
+def workspace_wizard_sheet(nodes):
+    """Return the AXSheet index of the workspace wizard, or None if absent."""
+    ids_by_sheet = {}
+    for index, row in enumerate(nodes):
+        sheet = _enclosing_sheet(nodes, index)
+        if sheet is not None and isinstance(row.get('id'), str):
+            ids_by_sheet.setdefault(sheet, set()).add(row['id'])
+    for sheet, ids in ids_by_sheet.items():
+        if WORKSPACE_WIZARD_CANCEL in ids and WORKSPACE_WIZARD_CONFIRM in ids:
+            return sheet
+    return None
+
+
+def dismiss_workspace_wizard(ui, *, shell_timeout=30, settle=2.0, close_timeout=10, poll=0.15):
+    """Dismiss the first-run workspace wizard once if it appears after window ready.
+
+    Returns True when the wizard appeared and was closed, False when it did not appear.
+    """
+    def shell_or_wizard():
+        nodes = ui.nodes()
+        if not nodes:
+            return None
+        if workspace_wizard_sheet(nodes) is not None:
+            return 'wizard'
+        if any(row.get('id') == 'section-conversation' for row in nodes):
+            return 'shell'
+        return None
+
+    state = wait_for(shell_or_wizard, '主界面或首次向导就绪', timeout=shell_timeout)
+    if state == 'shell' and settle > 0:
+        # ShellView calls presentIfNeeded() in .task right after mounting; wait briefly for the sheet.
+        deadline = time.monotonic() + settle
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(poll, remaining))
+            if workspace_wizard_sheet(ui.nodes()) is not None:
+                state = 'wizard'
+                break
+    if state != 'wizard':
+        return False
+
+    def pressed_once():
+        reply = ui.press_once(WORKSPACE_WIZARD_CANCEL)
+        error = reply.get('error', '')
+        if reply.get('ok') is True or error.startswith('AX_'):
+            return reply
+        if error == 'ELEMENT_UNAVAILABLE':
+            return None
+        raise CheckFailed('点击「暂不设置」失败')
+
+    reply = wait_for(pressed_once, '点击「暂不设置」关闭工作空间向导', timeout=close_timeout)
+
+    def wizard_gone():
+        nodes = ui.nodes()
+        if not nodes:
+            return False
+        return not any(
+            row.get('role') == 'AXSheet'
+            or row.get('id') in (WORKSPACE_WIZARD_CANCEL, WORKSPACE_WIZARD_CONFIRM)
+            for row in nodes
+        )
+
+    gone_label = ('「选择工作空间」向导弹层消失' if reply.get('ok') is True
+                  else '「暂不设置」点击回执异常，向导弹层未消失')
+    wait_for(wizard_gone, gone_label, timeout=close_timeout)
+    return True
 
 
 def require_screen_unlocked():
@@ -245,7 +337,10 @@ def main():
                     wait_for(bound, '辅助程序绑定本轮测试包与进程', 45)
                     ui = UI(ax, service, bot)
                     wait_for(lambda: ui.nodes(), '窗口就绪', timeout=45)
+                    wizard_closed = dismiss_workspace_wizard(ui)
                     suite = scenarios(ui, bot)
+                    if wizard_closed:
+                        suite.rows.insert(0, WORKSPACE_WIZARD_ROW)
                 except Exception as exc:
                     if started and suite is None:
                         if process is not None and not binding_verified:

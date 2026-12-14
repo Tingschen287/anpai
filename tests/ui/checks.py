@@ -392,7 +392,9 @@ class AXBoundaryTests(unittest.TestCase):
         self.check_swift('redaction')
         dynamic = f"decision-d-{'a' * 32}-option-1"
         self.assertEqual(evidence.safe_node({'id': dynamic, 'role': 'AXButton'}), {'id': dynamic, 'role': 'AXButton'})
-        for identifier in (dynamic + '\n', dynamic + '٣', 'private id'):
+        for allowed in ('workspace-cancel', 'workspace-confirm'):
+            self.assertEqual(evidence.safe_node({'id': allowed, 'role': 'AXButton'}), {'id': allowed, 'role': 'AXButton'})
+        for identifier in (dynamic + '\n', dynamic + '٣', 'private id', 'workspace-path', 'workspace-studio', 'workspace-brief'):
             self.assertEqual(evidence.safe_node({'id': identifier, 'role': 'AXPrivateRole', 'subrole': 'AXPrivateSubrole'}),
                              {'id': '[已隐去]', 'id_length': len(identifier), 'role': 'other', 'subrole': 'other'})
         self.assertEqual(evidence.safe_node({'id': '[已隐去]', 'id_length': 21}),
@@ -416,7 +418,7 @@ class AXBoundaryTests(unittest.TestCase):
     def test_recovery_does_not_press_when_there_is_no_known_cancel(self):
         source = (harness.HERE / 'AXDriver.swift').read_text()
         dismiss = source.split('func dismiss(', 1)[1].split('func error(', 1)[0]
-        self.assertIn('["bot-cancel", "work-content-close"]', dismiss)
+        self.assertIn('["bot-cancel", "work-content-close", "workspace-cancel"]', dismiss)
         self.assertIn('kAXCancelButtonAttribute', dismiss)
         self.assertNotIn('kAXCancelAction', source)
         self.assertNotIn('dropFirst()', dismiss)
@@ -895,6 +897,163 @@ class PreflightTests(unittest.TestCase):
         self.assertIsNotNone(re.search(pattern, '合成岗位说明\n\nUI派活'))
         self.assertIsNone(re.search(pattern, '合成岗位说明\n\n其他UI派活'))
 
+
+class StartupWorkspaceWizardTests(unittest.TestCase):
+    @staticmethod
+    def _loading_nodes():
+        return [
+            {'role': 'AXApplication', 'parent': None},
+            {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
+        ]
+
+    @staticmethod
+    def _shell_nodes():
+        return [
+            {'role': 'AXApplication', 'parent': None},
+            {'role': 'AXWindow', 'subrole': 'AXStandardWindow', 'parent': 0},
+            {'id': 'section-conversation', 'role': 'AXButton', 'parent': 1, 'enabled': True},
+        ]
+
+    @classmethod
+    def _wizard_nodes(cls):
+        return [
+            *cls._shell_nodes(),
+            {'role': 'AXSheet', 'parent': 1},
+            {'role': 'AXGroup', 'parent': 3},
+            {'id': 'workspace-cancel', 'role': 'AXButton', 'parent': 4, 'enabled': True},
+            {'id': 'workspace-confirm', 'role': 'AXButton', 'parent': 4, 'enabled': True},
+        ]
+
+    def _run_main_with_fake_ax(self, snapshots, *, press_reply=None, closes_on_press=True):
+        press_reply = {'ok': True} if press_reply is None else press_reply
+        with tempfile.TemporaryDirectory(dir='/private/tmp') as tmp:
+            results = Path(tmp)
+            service_root = results / 'svc'
+            service_root.mkdir()
+            (service_root / 'service.log').write_text('')
+            service = Mock(root=service_root)
+            service.seed.return_value = {'id': 'lead-bot'}
+            process = Mock(pid=81, returncode=0)
+            process.poll.side_effect = [None, 0, 0]
+            state = {'index': 0, 'closed': False, 'presses': [], 'scenarios_tree': None}
+
+            def current_nodes():
+                if state['closed']:
+                    return self._shell_nodes()
+                idx = min(state['index'], len(snapshots) - 1)
+                state['index'] += 1
+                return snapshots[idx]
+
+            def ax_call(command, **args):
+                if command == 'trusted':
+                    return {'ok': True, 'trusted': True}
+                if command == 'running':
+                    return {'ok': True, 'running': False}
+                if command == 'bind':
+                    return {'ok': True, 'bound_pid': 81}
+                if command in ('snapshot', 'tree'):
+                    return {'ok': True, 'nodes': current_nodes()}
+                if command == 'focus':
+                    return {'ok': False}
+                if command == 'press':
+                    state['presses'].append(args.get('id'))
+                    if closes_on_press and args.get('id') == 'workspace-cancel':
+                        state['closed'] = True
+                    return press_reply
+                if command == 'quit':
+                    return {'ok': True}
+                raise AssertionError(f'Unexpected AX command: {command} {args}')
+
+            ax = Mock()
+            ax.call.side_effect = ax_call
+
+            def fake_scenarios(ui, _bot):
+                state['scenarios_tree'] = ui.nodes()
+                suite = runtime.Suite(ui, service)
+                suite.rows.append(('m1-2', '默认主管', '通过', '假步骤通过', '无', '无'))
+                return suite
+
+            original_dismiss = run.dismiss_workspace_wizard
+
+            def fast_dismiss(ui):
+                return original_dismiss(ui, shell_timeout=1, settle=0.05, close_timeout=0.5, poll=0.01)
+
+            with patch.object(run, 'screen_lock_status', return_value=False), \
+                 patch.object(run, 'prepare_helper'), patch.object(run, 'AX', return_value=ax), \
+                 patch.object(run, 'Gate'), patch.object(run, 'Service', return_value=service), \
+                 patch.object(run, 'RESULTS', results), patch.object(runtime, 'RESULTS', results), \
+                 patch.object(run, 'scenarios', side_effect=fake_scenarios) as scenarios_mock, \
+                 patch.object(run, 'dismiss_workspace_wizard', side_effect=fast_dismiss), \
+                 patch.object(run.subprocess, 'run'), patch.object(run.subprocess, 'Popen', return_value=process), \
+                 patch.dict(os.environ, {'ANPAI_LIANG_PATH': '/fixture'}, clear=True), \
+                 patch.object(sys, 'argv', ['run.py', '--milestone']), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                try:
+                    code = run.main()
+                    exc = None
+                except runtime.CheckFailed as failure:
+                    code, exc = None, failure
+            report = (results / 'LAST-RUN.md').read_text(encoding='utf-8') if (results / 'LAST-RUN.md').exists() else ''
+            return code, exc, state, scenarios_mock, report, list(results.glob('*-setup-ax.json'))
+
+    def test_startup_wizard_is_dismissed_once_before_first_step_and_recorded(self):
+        # Covers immediate wizard, loading->shell->wizard transition, and AX error on close.
+        cases = (
+            ('immediate', [self._wizard_nodes()], {'ok': True}),
+            ('after_loading_and_shell',
+             [self._loading_nodes(), self._shell_nodes(), self._wizard_nodes()], {'ok': True}),
+            ('ax_error_still_closes', [self._wizard_nodes()], {'ok': False, 'error': 'AX_-25204'}),
+        )
+        for label, snapshots, reply in cases:
+            with self.subTest(case=label):
+                code, exc, state, scenarios_mock, report, _ = self._run_main_with_fake_ax(
+                    snapshots, press_reply=reply, closes_on_press=True)
+                self.assertIsNone(exc)
+                self.assertEqual(code, 0)
+                self.assertEqual(state['presses'], ['workspace-cancel'])
+                scenarios_mock.assert_called_once()
+                self.assertIsNone(run.workspace_wizard_sheet(state['scenarios_tree']))
+                self.assertFalse(any(row.get('role') == 'AXSheet' for row in state['scenarios_tree']))
+                self.assertIn('| startup-wizard | 首次工作空间向导 | 已关闭 |', report)
+                self.assertIn('暂不设置', report)
+                self.assertIn('| m1-2 | 默认主管 | 通过 |', report)
+                self.assertLess(report.index('| startup-wizard |'), report.index('| m1-2 |'))
+
+    def test_startup_skips_when_workspace_wizard_is_absent(self):
+        code, exc, state, scenarios_mock, report, _ = self._run_main_with_fake_ax(
+            [self._loading_nodes(), self._shell_nodes()])
+        self.assertIsNone(exc)
+        self.assertEqual(code, 0)
+        self.assertEqual(state['presses'], [])
+        scenarios_mock.assert_called_once()
+        self.assertNotIn('startup-wizard', report)
+        self.assertIn('| m1-2 | 默认主管 | 通过 |', report)
+
+    def test_startup_ignores_unknown_modal_without_pressing(self):
+        unknown_sheet = [
+            *self._shell_nodes(),
+            {'role': 'AXSheet', 'parent': 1},
+            {'id': '[已隐去]', 'role': 'AXButton', 'parent': 3, 'enabled': True},
+        ]
+        ui = Mock()
+        ui.nodes.return_value = unknown_sheet
+        self.assertFalse(run.dismiss_workspace_wizard(ui, shell_timeout=0.2, settle=0.02, close_timeout=0.2, poll=0.01))
+        ui.press_once.assert_not_called()
+
+    def test_startup_wizard_that_fails_to_close_stops_before_scenarios(self):
+        with patch.object(run, 'wait_for', probe_now):
+            code, exc, state, scenarios_mock, report, setup_trees = self._run_main_with_fake_ax(
+                [self._wizard_nodes()], closes_on_press=False)
+        self.assertIsNone(code)
+        self.assertIsInstance(exc, runtime.CheckFailed)
+        self.assertIn('向导弹层消失', str(exc))
+        self.assertEqual(state['presses'], ['workspace-cancel'])
+        scenarios_mock.assert_not_called()
+        self.assertEqual(len(setup_trees), 1)
+        self.assertIn('| setup |', report)
+        self.assertNotIn('startup-wizard', report)
+
+
 class ResultTests(unittest.TestCase):
     def test_step_table_covers_runner_in_order_and_only_depends_on_earlier_steps(self):
         tree = ast.parse(Path(run.__file__).read_text())
@@ -912,10 +1071,10 @@ class ResultTests(unittest.TestCase):
         swift = '\n'.join(path.read_text() for path in (harness.ROOT / 'mac/Sources').rglob('*.swift'))
         product = set(re.findall(r'\.accessibilityIdentifier\("([^"]+)"\)', swift))
         product = {re.sub(r'\\\([^)]*\)', '*', selector) for selector in product}
-        prefixes = ('bot-', 'conversation-', 'decision-', 'lead-', 'section-', 'work-')
+        prefixes = ('bot-', 'conversation-', 'decision-', 'lead-', 'section-', 'work-', 'workspace-')
         selectors = {'decisions'}
         helper = (harness.HERE / 'AXDriver.swift').read_text()
-        selectors.update(re.findall(r'"((?:bot|work|conversation|decision)-[a-z][a-z-]+)"', helper))
+        selectors.update(re.findall(r'"((?:bot|work|workspace|conversation|decision)-[a-z][a-z-]+)"', helper))
         for filename in ('runtime.py', 'milestones.py', 'run.py'):
             tree = ast.parse((harness.HERE / filename).read_text())
             parts = {piece for node in ast.walk(tree) if isinstance(node, ast.JoinedStr) for piece in node.values}
