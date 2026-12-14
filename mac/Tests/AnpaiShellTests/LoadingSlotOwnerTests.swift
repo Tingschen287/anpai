@@ -45,6 +45,18 @@ import Testing
         #expect(text(host, "owner-loading") == "正在读取…")
     }
 
+    @Test func waitedWordsAppearWhenTheOwnerChangesWithoutRebuildingTheView() async throws {
+        let state = LoadingSlotProbeState(input: true)
+        let host = host(LoadingSlotProbe(state: state, waited: true))
+        #expect(text(host, "owner-loading") == "正在读取…")
+        #expect(text(host, "owner-identity") == "A")
+
+        state.owner = "B"
+        await pump(host, until: { self.text(host, "owner-identity") == "B" })
+        #expect(text(host, "owner-loading") == "正在读取…")
+        #expect(text(host, "owner-identity") == "B")
+    }
+
     private func pump(_ host: NSView, until condition: () -> Bool) async {
         let deadline = ContinuousClock.now + .seconds(10)
         while !condition(), ContinuousClock.now < deadline {
@@ -105,12 +117,14 @@ private struct LoadingSlotProbe: View {
         if waited {
             LoadingSlot(owner: state.owner, waited: state.input) {
                 Text("正在读取…").accessibilityIdentifier("owner-loading")
+                Text(state.owner).accessibilityIdentifier("owner-identity")
             } content: {
                 Text("内容").accessibilityIdentifier("owner-content")
             }
         } else {
             LoadingSlot(owner: state.owner, reading: state.input) {
                 Text("正在读取…").accessibilityIdentifier("owner-loading")
+                Text(state.owner).accessibilityIdentifier("owner-identity")
             } content: {
                 Text("内容").accessibilityIdentifier("owner-content")
             }

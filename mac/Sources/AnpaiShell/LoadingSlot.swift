@@ -65,6 +65,10 @@ public struct LoadingSlot<Label: View, Content: View>: View {
                     if memory.arrive(owner, at: .now) { redraw += 1 }
                 }
                 .task(id: TaskIdentity(owner: owner, wake: wake)) {
+                    if memory.arrive(owner, at: .now) {
+                        redraw += 1
+                        return
+                    }
                     guard let wake else { return }
                     do { try await Task.sleep(until: wake, clock: .continuous) } catch { return }
                     guard memory.tick(owner, input: input, at: .now) else { return }

@@ -115,7 +115,7 @@ import Testing
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/AnpaiShell/ConversationViews.swift"), encoding: .utf8)
         #expect(views.contains("ForEach(model.timeline, id: \\.viewID)"))
-        #expect(views.contains("LoadingSlot(waited: model.timelineReading == .reading)"))
+        #expect(views.contains("LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading)"))
         #expect(views.contains(".transition(Motion.still)"))
         #expect(views.contains("withAnimation(Motion.scroll)"))
         #expect(views.contains(".defaultScrollAnchor(.bottom, for: .initialOffset)"))
@@ -168,7 +168,7 @@ import Testing
     /// instead of going on with the previous conversation's 400ms stay.
     @Test func theReadingSlotChangesIdentityWithTheConversation() throws {
         let source = try views()
-        let slot = try #require(source.range(of: "LoadingSlot(waited: model.timelineReading == .reading)"))
+        let slot = try #require(source.range(of: "LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading)"))
         let after = source[slot.upperBound...].prefix(400)
         #expect(after.contains("conversation-reading"))
         #expect(after.contains(".id(model.selectedSessionID)"))

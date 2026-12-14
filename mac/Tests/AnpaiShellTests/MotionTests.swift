@@ -447,6 +447,7 @@ import Testing
             ".contentTransition(.opacity)",
             "LoadingSlot(reading: model.listShowsProgress) { Text(\"x\") }",
             "LoadingSlot(reading:\n    model.timelineReading == .reading) { Text(\"x\") }",
+            "LoadingSlot(owner: session.id, reading: model.listShowsProgress) { Text(\"x\") }",
             // Motion's value, then changed (first review): a fallback curve, an extra transition.
             "withAnimation(Motion.animation(.standard) ?? .default) { open = true }",
             ".animation(Motion.animation(.micro) ?? .default, value: lit)",
@@ -683,8 +684,11 @@ enum MotionSourceGuard {
                 }
             }
         }
-        for range in try matches(#"\bLoadingSlot\s*\(\s*reading\s*:"#) {
-            let argument = argumentList(text, from: range.location + range.length).first ?? ""
+        for range in try matches(#"\bLoadingSlot\s*\("#) {
+            let arguments = argumentList(text, from: range.location + range.length)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            guard let reading = arguments.first(where: { $0.hasPrefix("reading:") }) else { continue }
+            let argument = String(reading.dropFirst("reading:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if try NSRegularExpression(pattern: waitedFlags).firstMatch(in: argument, range: NSRange(argument.startIndex..., in: argument)) != nil {
                 found.append("LoadingSlot(reading:\(argument)) — waits 300ms again on a flag that already waited")
             }
