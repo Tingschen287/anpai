@@ -97,6 +97,7 @@ struct WorkView: View {
     var onOpenConversation: (() -> Void)? = nil
     @State private var board = true
     @State private var showingContent = false
+    @State private var contentOwner: String?
     /// Ties a card's old place to its new one when it changes column (B5).
     @Namespace private var cards
     @Environment(\.colorScheme) private var scheme
@@ -135,7 +136,7 @@ struct WorkView: View {
             if board {
                 // One slot over both, so the words stay their 400ms when the cards arrive. Cards already
                 // on the board are never covered.
-                LoadingSlot(waited: model.listShowsProgress && boardTasks.isEmpty) {
+                LoadingSlot(owner: ObjectIdentifier(model), waited: model.listShowsProgress && boardTasks.isEmpty) {
                     VStack(spacing: Space.s) {
                         ProgressView()
                         Text("正在读取…").foregroundStyle(ShellPalette.soft(scheme == .dark))
@@ -254,7 +255,7 @@ struct WorkView: View {
         }
         .sheet(isPresented: $showingContent) {
             VStack(alignment: .leading, spacing: Space.m) {
-                LoadingSlot(reading: model.content == nil && model.contentError == nil) {
+                LoadingSlot(owner: contentOwner, reading: model.content == nil && model.contentError == nil) {
                     ProgressView()
                 } content: {
                     if let content = model.content {
@@ -358,7 +359,7 @@ struct WorkView: View {
     }
 
     private func reference(_ label: String, _ ref: AnpaiAPI.Ref) -> some View {
-        Button { showingContent = true; Task { await model.open(ref) } } label: {
+        Button { contentOwner = ref.sha256; showingContent = true; Task { await model.open(ref) } } label: {
             Label(DisplayText.clean(label), systemImage: "doc.text").lineLimit(1)
         }.buttonStyle(TextButtonStyle())
     }

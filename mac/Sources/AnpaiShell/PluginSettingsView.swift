@@ -55,6 +55,15 @@ struct PluginSettingsView: View {
 
             Divider().overlay(ShellPalette.line(dark))
             planSection(dark: dark)
+                .alert("定时计划还没保存",
+                       isPresented: Binding(get: { model.showsPlanSwitchAlert },
+                                            set: { if !$0 { model.cancelPlanSwitch() } })) {
+                    Button("放弃", role: .destructive) { model.discardAndSwitchPlan() }
+                    Button("留在当前计划", role: .cancel) { model.cancelPlanSwitch() }
+                        .keyboardShortcut(.defaultAction)
+                } message: {
+                    Text("切换后，当前计划的改动会丢掉。")
+                }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("plugin-settings")

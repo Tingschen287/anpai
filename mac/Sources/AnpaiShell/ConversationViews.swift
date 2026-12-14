@@ -707,7 +707,7 @@ struct ConversationView: View {
                ScrollView {
                 VStack(alignment: .leading, spacing: Space.m) {
                     // 换了对象：模型已等过 300ms，这里只管字样的停留，位置固定。
-                    LoadingSlot(waited: model.timelineReading == .reading) {
+                    LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading) {
                         Text("正在读取…").font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
                             .accessibilityIdentifier("conversation-reading")
                     }
