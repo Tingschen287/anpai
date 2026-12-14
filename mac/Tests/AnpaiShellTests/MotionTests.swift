@@ -474,6 +474,12 @@ import Testing
         #expect(try MotionSourceGuard.violations(in: allowed).isEmpty)
     }
 
+    @Test func theSourceGuardAllowsWhitespaceBeforeTheReadingColon() throws {
+        let source = "LoadingSlot(owner: session.id, reading : model.listShowsProgress) { Text(\"x\") }"
+        let count = try MotionSourceGuard.violations(in: source).count
+        #expect(count == 1)
+    }
+
     // MARK: What a windowless host does (plan §2.2's probes; checked after one run-loop turn)
 
     /// A view that leaves is out of the accessibility tree at once, whatever its transition or curve:
@@ -687,8 +693,10 @@ enum MotionSourceGuard {
         for range in try matches(#"\bLoadingSlot\s*\("#) {
             let arguments = argumentList(text, from: range.location + range.length)
                 .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            guard let reading = arguments.first(where: { $0.hasPrefix("reading:") }) else { continue }
-            let argument = String(reading.dropFirst("reading:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let reading = arguments.first(where: {
+                $0.range(of: #"^reading\s*:"#, options: .regularExpression) != nil
+            }), let colon = reading.firstIndex(of: ":") else { continue }
+            let argument = String(reading[reading.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             if try NSRegularExpression(pattern: waitedFlags).firstMatch(in: argument, range: NSRange(argument.startIndex..., in: argument)) != nil {
                 found.append("LoadingSlot(reading:\(argument)) — waits 300ms again on a flag that already waited")
             }
