@@ -30,6 +30,13 @@ struct GraphRerunQuestion: Identifiable, Equatable {
     }
 }
 
+private struct GraphEvidenceSlotOwner: Hashable {
+    let project: String?
+    let node: String?
+    let attempt: Int?
+    let evidence: String?
+}
+
 struct GraphPanelView: View {
     let panel: PluginPanel
     let graph: GraphPanelStore
@@ -85,7 +92,7 @@ struct GraphPanelView: View {
     }
 
     @ViewBuilder private var projectList: some View {
-        LoadingSlot(reading: graph.projects.isEmpty && graph.reading == .projects) {
+        LoadingSlot(owner: panel.id, reading: graph.projects.isEmpty && graph.reading == .projects) {
             Text("正在读取…").foregroundStyle(soft)
         } content: {
             if graph.projects.isEmpty {
@@ -113,7 +120,7 @@ struct GraphPanelView: View {
     }
 
     private func nodeList(_ projectID: String) -> some View {
-        LoadingSlot(reading: graph.nodes.isEmpty && graph.reading == .nodes) {
+        LoadingSlot(owner: projectID, reading: graph.nodes.isEmpty && graph.reading == .nodes) {
             Text("正在读取…").foregroundStyle(soft)
         } content: {
             if graph.nodes.isEmpty {
@@ -204,7 +211,9 @@ struct GraphPanelView: View {
                     .animation(Motion.animation(.micro), value: selected)
                     .id(nodeID)
             }
-            LoadingSlot(reading: graph.evidence.isEmpty && graph.reading == .evidence) {
+            LoadingSlot(owner: GraphEvidenceSlotOwner(project: graph.projectID, node: nodeID,
+                                                      attempt: selected, evidence: nil),
+                        reading: graph.evidence.isEmpty && graph.reading == .evidence) {
                 Text("正在读取…").foregroundStyle(soft)
             } content: {
                 if graph.evidence.isEmpty {
@@ -233,7 +242,9 @@ struct GraphPanelView: View {
 
     /// Only the opened evidence says anything about its check (G4).
     private func verification(_ item: GraphEvidence) -> some View {
-        LoadingSlot(reading: graph.detail?.id != item.id && graph.reading == .detail) {
+        LoadingSlot(owner: GraphEvidenceSlotOwner(project: graph.projectID, node: graph.nodeID,
+                                                  attempt: graph.attempt, evidence: item.id),
+                    reading: graph.detail?.id != item.id && graph.reading == .detail) {
             Text("正在核验…").foregroundStyle(soft)
         } content: {
             if let detail = graph.detail, detail.id == item.id {

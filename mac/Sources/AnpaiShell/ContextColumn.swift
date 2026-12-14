@@ -98,7 +98,7 @@ public struct ContextColumn: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
-                LoadingSlot(reading: panels.loading && panels.entries.isEmpty && !graphClosed) {
+                LoadingSlot(owner: ObjectIdentifier(panels), reading: panels.loading && panels.entries.isEmpty && !graphClosed) {
                     ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
                         .background(ShellPalette.background(dark))
                 }

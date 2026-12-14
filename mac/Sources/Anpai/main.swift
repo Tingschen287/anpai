@@ -110,7 +110,7 @@ struct AnpaiApp: App {
                 // empty and shows nothing. A failed start takes the slot away, so 再试一次 gets a new,
                 // empty one that waits its own 300ms.
                 if !screenshot && AppRuntime.packaged && !startFailed {
-                    LoadingSlot(reading: service.state == .starting) {
+                    LoadingSlot(owner: LoadingSlotOwner.startup, reading: service.state == .starting) {
                         HStack(spacing: Space.xs) {
                             ProgressView().controlSize(.small)
                             Text("正在启动本机服务…")
