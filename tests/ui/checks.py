@@ -432,6 +432,18 @@ class AXBoundaryTests(unittest.TestCase):
             ui.recover()
         ax.call.assert_called_once_with('dismiss')
 
+    def test_set_focuses_the_box_leaves_it_and_reads_the_value_back(self):
+        # The box is focused before the write and left afterwards, and the reply carries what the
+        # box shows once editing ended; runtime.UI.set only counts a write whose read-back holds.
+        source = (harness.HERE / 'AXDriver.swift').read_text()
+        self.assertIn('_ = scope.focus(node)', source)
+        self.assertIn('scope.leave(node, in: tree)', source)
+        self.assertIn('reply["read_back"] = scope.string(node, kAXValueAttribute) == value', source)
+        leave = source.split('func leave(', 1)[1].split('func describe(', 1)[0]
+        # The focus move stays in the box's own sheet or window, never the page behind a sheet.
+        self.assertIn('tree.container(box)', leave)
+        self.assertIn('tree.chain(index).contains(container)', leave)
+
     def test_stop_requires_the_current_owned_session_and_turn(self):
         self.check_swift('turn')
         bot = {'id': 'bot'}
@@ -673,6 +685,115 @@ class RuntimeReadinessTests(unittest.TestCase):
                             ui.ready(bot)
                 service.get.assert_any_call('/v1/sessions')
                 open_session.assert_not_called()
+
+
+class BoxWriteTests(unittest.TestCase):
+    """runtime.UI.set: the text only counts once the box still shows it after the edit ends."""
+
+    def test_set_writes_again_until_the_box_reads_back_after_leaving_it(self):
+        replies = [{'ok': True, 'state': 'set', 'read_back': False},
+                   {'ok': True, 'state': 'set', 'read_back': True}]
+        seen = []
+
+        def call(command, **kwargs):
+            seen.append((command, kwargs))
+            if command == 'set':
+                self.assertEqual(kwargs, {'id': 'bot-studio', 'value': 'ui'})
+                return replies.pop(0)
+            self.assertEqual((command, kwargs), ('match', {'texts': ['ui'], 'exact': False, 'id': 'bot-studio'}))
+            return {'ok': True, 'matches': [True]}
+
+        ui = runtime.UI(Mock(call=Mock(side_effect=call)), None, {})
+        ui.set('bot-studio', 'ui')
+        self.assertEqual(replies, [])
+        self.assertEqual([command for command, _ in seen], ['set', 'set', 'match'])
+
+    def test_set_does_not_count_a_reply_without_a_read_back(self):
+        for reply in ({'ok': True, 'state': 'set'},
+                      {'ok': True, 'state': 'set', 'read_back': False},
+                      {'ok': False, 'error': 'ELEMENT_UNAVAILABLE'}):
+            with self.subTest(reply=reply):
+                ax = Mock()
+                ax.call.return_value = reply
+                ui = runtime.UI(ax, None, {})
+                with patch.object(runtime, 'wait_for', probe_now):
+                    with self.assertRaises(runtime.CheckFailed) as caught:
+                        ui.set('bot-studio', 'ui')
+                # The label names the box, never the text typed into it.
+                self.assertEqual(str(caught.exception), 'bot-studio 可写、离开输入框后回读为本轮输入')
+
+
+class DecisionAnswerTests(unittest.TestCase):
+    """runtime.UI.answer: the settled tab is only read once this decision's submit button is gone."""
+
+    DECISION = {'id': 'd-' + 'a' * 32, 'context': 'UI签名问题：先做 A 还是 B', 'options': ['A', 'B']}
+
+    def answered(self):
+        return {**self.DECISION, 'state': 'answered', 'answer': 'B',
+                'answered_via': 'mac_signed', 'answered_by': 'human'}
+
+    def fake_ui(self, submit_visits):
+        events, left = [], {'submit': submit_visits}
+
+        def element(identifier=None, *, title=None, action=None):
+            events.append(('element', identifier))
+            if identifier.endswith('-submit'):
+                left['submit'] -= 1
+                node = {'id': identifier} if left['submit'] > 0 else None
+                events.append(('submit_visible', node is not None))
+                return node
+            return {'id': identifier}
+
+        ui = runtime.UI(Mock(), Mock(), {})
+        ui.decision = Mock(return_value=self.answered())
+        ui.press = Mock(side_effect=lambda identifier=None, title=None: events.append(('press', identifier)))
+        ui.press_once = Mock(return_value={'ok': True})
+        ui.element = Mock(side_effect=element)
+        ui.wait_text = Mock(side_effect=lambda text, timeout=30, label='界面文本出现': events.append(('text', text)))
+        return ui, events
+
+    def test_answer_reads_the_settled_tab_only_after_the_submit_button_leaves(self):
+        ui, events = self.fake_ui(submit_visits=3)
+        ui.answer(self.DECISION, 1)
+        settled = events.index(('press', 'decisions-tab-settled'))
+        gone = events.index(('submit_visible', False))
+        self.assertLess(gone, settled)
+        self.assertIn(('text', '你答：B'), events[settled:])
+        self.assertIn(('text', '在 Mac 上确认'), events[settled:])
+        self.assertLess(events.index(('text', '你答：B')), events.index(('text', '在 Mac 上确认')))
+
+    def test_answer_stops_before_the_settled_tab_when_the_submit_button_stays(self):
+        ui, events = self.fake_ui(submit_visits=10**6)
+        with patch.object(runtime, 'wait_for', probe_now):
+            with self.assertRaisesRegex(runtime.CheckFailed, '提交键仍留在窗口'):
+                ui.answer(self.DECISION, 1)
+        self.assertNotIn(('press', 'decisions-tab-settled'), events)
+
+
+class StaffFormFieldTests(unittest.TestCase):
+    """m2-19 fills the boxes in form order and names the one that lost its text."""
+
+    def test_field_names_carry_the_box_and_never_the_text(self):
+        self.assertEqual(milestones.staff_field_name('bot-name'), '名称')
+        self.assertEqual(milestones.staff_field_name('bot-studio'), '工作目录')
+        self.assertEqual(milestones.staff_field_name('bot-brief'), '说明')
+        self.assertEqual(milestones.staff_field_name('bot-executor-0-cli'), '执行者 1 的命令行')
+        self.assertEqual(milestones.staff_field_name('bot-executor-1-model'), '执行者 2 的模型')
+        self.assertEqual(milestones.staff_field_name('bot-unknown'), '未知字段')
+
+    def test_m2_staff_names_the_box_that_lost_its_text_and_does_not_save(self):
+        ui = Mock(notes=[])
+        ui.service.get.return_value = {'items': []}
+        ui.element.return_value = None
+        ui.value_is.side_effect = lambda identifier, *values: identifier != 'bot-studio'
+        with patch.object(milestones, 'wait_for', probe_now):
+            with self.assertRaises(runtime.CheckFailed) as caught:
+                milestones.m2_staff(ui)
+        self.assertEqual(str(caught.exception), '保存前员工表单字段与本轮输入不一致：工作目录')
+        self.assertNotIn('ui/brief.md', str(caught.exception))
+        self.assertEqual([item.args[0] for item in ui.set.mock_calls],
+                         ['bot-name', 'bot-studio', 'bot-brief', 'bot-executor-0-cli', 'bot-executor-0-model'])
+        self.assertNotIn(call('bot-save'), ui.press.mock_calls)
 
 
 class PreflightTests(unittest.TestCase):
