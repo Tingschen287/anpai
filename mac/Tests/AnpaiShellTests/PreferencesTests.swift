@@ -62,3 +62,29 @@ struct PreferencesTests {
         #expect(defaults.string(forKey: "accent") == "orange")
     }
 }
+
+extension PreferencesTests {
+    @Test func chatTemporaryPagesKeepTheRouteAndProjectChoiceIndependent() throws {
+        let (defaults, suite) = defaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ShellPreferences(defaults: defaults)
+        preferences.contextVisible = true
+        let state = ShellState(preferences: preferences)
+        state.select(leadID: "person")
+        state.select(nodeID: "chat-node")
+        let saved = state.route
+        let memory = GraphProjectMemory.defaults(defaults)
+        memory.save("alpha")
+        #expect(!ChatLayout.showsProject(width: 2000, preference: preferences.contextVisible, events: true))
+        state.showsWork = true
+        state.showsSettings = true
+        state.showsSettings = false
+        state.showsWork = false
+        #expect(ChatLayout.showsProject(width: 1100, preference: preferences.contextVisible, events: false))
+        #expect(state.route == saved && memory.load() == "alpha")
+        memory.save("beta")
+        let next = ShellPreferences(defaults: defaults)
+        #expect(next.route == saved && next.contextVisible == true)
+        #expect(GraphProjectMemory.defaults(defaults).load() == "beta")
+    }
+}

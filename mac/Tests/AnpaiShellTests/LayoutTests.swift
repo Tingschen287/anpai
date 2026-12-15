@@ -101,3 +101,100 @@ struct MetricsTests {
                 && Metrics.chatCaption == 12)
     }
 }
+
+extension LayoutTests {
+    @Test func chatReadingColumnAndInputShareTheSameInsets() {
+        let defaultOpen = ChatLayout.showsProject(width: 1440, preference: nil, events: false)
+        let normal = ColumnLayout.make(width: 1440, showsContext: defaultOpen)
+        #expect(normal == ColumnLayout(rail: 56, list: 288, main: 1096, context: 0))
+        #expect(ChatLayout.readingWidth(normal.main) == 768)
+        let project = ColumnLayout.make(width: 1440, showsContext: true)
+        #expect(project == ColumnLayout(rail: 56, list: 288, main: 736, context: 360))
+        #expect(ChatLayout.readingWidth(project.main) == 672)
+        let minimum = CGSize(width: 1100, height: 700)
+        let narrow = ColumnLayout.make(width: minimum.width, showsContext: true, quotaNumbers: true)
+        #expect(narrow == ColumnLayout(rail: 104, list: 250, main: 446, context: 300))
+        #expect(ChatLayout.readingWidth(narrow.main) == 406)
+        #expect(ChatLayout.readingWidth(690) == 650)
+        #expect(ChatLayout.readingWidth(691) == 627)
+    }
+
+    @Test(arguments: [1599, 1600, 2000, 4000])
+    func chatProjectPreferenceWinsOverWindowWidth(_ width: CGFloat) {
+        for preference: Bool? in [nil, true, false] {
+            let open = ChatLayout.showsProject(width: width, preference: preference, events: false)
+            #expect(open == (preference ?? (width >= 1600)))
+            let layout = ColumnLayout.make(width: width, showsContext: open)
+            #expect(layout.context == (open ? width / 4 : 0))
+            #expect(abs(layout.list - width / 5) < 0.001)
+            #expect(abs(layout.total - width) < 0.001)
+        }
+    }
+
+    @Test func chatLogoClearsWindowButtonsInBothRailModes() {
+        for rail in [Metrics.rail, Metrics.railNumbers] {
+            for edge: CGFloat in [0, 68, 91, 114] {
+                let buttons = CGRect(x: 0, y: 0, width: edge, height: 56)
+                let brand = ChatLayout.brandFrame(rail: rail, buttonsRight: edge)
+                #expect(!buttons.intersects(brand))
+                #expect(brand.minX >= rail + Space.xs)
+                #expect(brand.midY == 28 && Metrics.chatHeader / 2 == brand.midY)
+                #expect(brand.maxX + 44 + 2 * Metrics.chatAction <= rail + 250)
+            }
+        }
+    }
+
+    @MainActor @Test func chatRingNumbersDescribeOnlyAvailableCurrentValues() {
+        let rows = [
+            RailQuota(id: "one", number: 1, left: 67, available: false, stale: false),
+            RailQuota(id: "two", number: 2, left: 53, available: true, stale: true),
+            RailQuota(id: "three", number: 3, left: 39.5, available: true, stale: false),
+            RailQuota(id: "company", number: 4, left: nil, available: true, stale: false)
+        ]
+        #expect(rows.map(\.value) == ["—", "已过期", "40%", "—"])
+        let preferences = ShellPreferences(defaults: nil)
+        let state = ShellRingState()
+        var board = false
+        let actions = ShellRingActions(state: state, preferences: preferences) { board = true }
+        for (i, row) in rows.enumerated() {
+            #expect(row.number == i + 1)
+            row.open(actions)
+            #expect(state.open == row.id && !board)
+            #expect(!preferences.quotaNumbers && !state.numbers)
+            #expect(ColumnLayout.make(width: 1440, showsContext: false, quotaNumbers: preferences.quotaNumbers).rail == 56)
+        }
+        actions.toggleNumbers()
+        #expect(ColumnLayout.make(width: 1440, showsContext: false, quotaNumbers: preferences.quotaNumbers).rail == 104)
+        #expect(state.open == "company")
+    }
+
+    @Test func chatKeepsWindowCommandsAndExposesEntryPoints() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources")
+        func read(_ file: String) throws -> String {
+            try String(contentsOf: sources.appendingPathComponent(file + ".swift"), encoding: .utf8)
+        }
+        let app = try read("Anpai/main")
+        #expect(app.contains(".windowStyle(.hiddenTitleBar)") && !app.contains(".commandsRemoved()"))
+        let shell = try read("AnpaiShell/ShellView")
+        #expect(shell.contains("WindowDragGesture()") && shell.contains(".closeButton, .miniaturizeButton, .zoomButton"))
+        #expect(!shell.contains("styleMask =") && !shell.contains("button.isHidden ="))
+        let list = try read("AnpaiShell/ConversationViews")
+        let main = try read("AnpaiShell/MainColumn")
+        let context = try read("AnpaiShell/ContextColumn")
+        let rail = try read("AnpaiShell/RailView")
+        for id in ["rail-logo", "decisions", "event-section", "bot-search", "bot-add", "main-title", "bot-edit",
+                   "toggle-context", "context-title", "conversation-history", "conversation-start", "open-settings",
+                   "section-conversation", "work-section"] {
+            #expect((list + main + context + rail).contains("Identifier(\"\(id)\")"), "\(id)")
+        }
+        let decisions = try #require(list.range(of: "Identifier(\"decisions\")"))
+        let events = try #require(list.range(of: "Identifier(\"event-section\")"))
+        #expect(decisions.lowerBound < events.lowerBound)
+        #expect(main.contains("Menu {") && main.contains(".menuIndicator(.hidden)") && main.contains("if choices.count > 1"))
+        #expect(main.contains("员工设定") && main.contains("关联项目") && context.contains("关联项目"))
+        #expect(list.contains(".chatTitleBar()") && main.contains(".chatTitleBar()") && context.contains("Metrics.chatHeader"))
+        #expect(list.contains("frame(width: readingWidth, alignment: .leading)") &&
+                list.contains("frame(width: ChatLayout.readingWidth(width))"))
+    }
+}

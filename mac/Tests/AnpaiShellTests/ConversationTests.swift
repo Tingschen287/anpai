@@ -2821,3 +2821,323 @@ finally:
     }
 #endif
 }
+
+
+extension ConversationTests {
+    @Test func chatOfflineStartNeverWrites() async throws {
+        let (model, transport, _, file) = try setup("ended")
+        defer { try? FileManager.default.removeItem(at: file) }
+        model.connection = .unavailable
+        await model.startSession()
+        #expect(await transport.requests.isEmpty)
+        #expect(model.selectedSessionID == "s1")
+    }
+
+    @Test func chatManualHistorySelectionSurvivesLeavingAndReturning() throws {
+        let (model, _, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        var newer = session("newer")
+        newer["started_at"] = "2026-11-12T00:00:00Z"
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, newer))
+        model.selectSession("newer", load: false)
+        model.selectSession("s1")
+        model.selectBot(nil)
+        model.selectBot("bot")
+        #expect(model.selectedSessionID == "s1")
+        model.sessions.removeAll { $0.id == "s1" }
+        model.selectBot("bot")
+        #expect(model.selectedSessionID == "newer")
+    }
+}
+
+extension ConversationTests {
+    @Test func chatRosterSearchKeepsEntriesOutsideTheNameFilter() throws {
+        var lead = try decoded(AnpaiAPI.Bot.self, bot())
+        lead.name = "主管"
+        var staff = lead
+        staff.type = "worker"
+        staff.id = "a"
+        staff.name = "开发甲"
+        staff.brief = "搜索职责"
+        var reviewer = staff
+        reviewer.id = "b"
+        reviewer.name = "开发乙"
+        reviewer.type = "reviewer"
+        let bots = [staff, lead, reviewer]
+        #expect(!ConversationList.showsBotSearch(count: 6))
+        #expect(ConversationList.showsBotSearch(count: 7))
+        #expect(ChatRoster(bots, query: "").ids == ["bot", "a", "b"])
+        var search = RosterSearch()
+        search.open = true
+        search.query = "开发"
+        let ids = ChatRoster(bots, query: search.query).ids
+        #expect(search.current(ids) == "a")
+        search.move(1, in: ids)
+        #expect(search.current(ids) == "b")
+        search.move(-1, in: ids)
+        #expect(search.current(ids) == "a")
+        search.query = "乙"
+        #expect(search.current(ChatRoster(bots, query: search.query).ids) == "b")
+        search.query = "职责"
+        let none = ChatRoster(bots, query: search.query)
+        #expect(none.noMatch == "没找到「职责」" && search.current(none.ids) == nil)
+        search.cancel()
+        #expect(!search.open && search.query.isEmpty && search.current(ids) == nil)
+        #expect(ChatRoster.eventSummary(nil) == nil)
+        var row: [String: Any] = ["id": "e", "sender_id": "a", "source": "fixture", "raw_ref": ref("a"),
+                                  "dedupe_key": "one", "received_at": "2026-01-01T00:00:00Z",
+                                  "trust": "external", "route": "escalate", "triage": NSNull()]
+        let missing = try decoded(AnpaiAPI.Event.self, row)
+        #expect(ChatRoster.eventSummary(missing) == nil)
+        row["triage"] = ["summary": "收到试用需求", "category": "test", "urgency": "normal"]
+        let received = try decoded(AnpaiAPI.Event.self, row)
+        #expect(ChatRoster.eventSummary(received) == "收到试用需求")
+    }
+
+    @Test func chatHistoryMenuAndStartBelongToThisPerson() async throws {
+        let (model, transport, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        var second = try decoded(AnpaiAPI.Session.self, session("second"))
+        second.bot_id = "other"
+        model.sessions.append(second)
+        #expect(model.sessionChoices.map(\.id) == ["s1"])
+        model.selectSession("second")
+        #expect(model.selectedSessionID == "s1")
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s0")))
+        #expect(model.sessionChoices.map(\.id) == ["s1", "s0"])
+        for state in ["idle", "busy", "starting"] {
+            model.sessions[0].state = state
+            #expect(model.startTitle == nil)
+            await model.startSession()
+        }
+        #expect(await transport.requests.isEmpty)
+        for state in ["unknown", "ended"] {
+            model.sessions[0].state = state
+            #expect(model.startTitle == "新开会话")
+        }
+        model.selectSession(nil, load: false)
+        #expect(model.startTitle == "启动会话")
+        await transport.loseStart()
+        await model.startSession()
+        #expect(model.retryStartAvailable && model.startTitle == nil)
+    }
+
+    @Test func chatActivityNeedsPositiveEvidence() async throws {
+        let (model, transport, _, file) = try setup("busy")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let person = try #require(model.selectedBot)
+        #expect(model.detail(for: person).answering && model.detail(for: person).line == "正在回答")
+        model.connection = .unavailable
+        #expect(!model.detail(for: person).answering)
+        model.connection = .connected
+        for state in ["unknown", "ended", "starting", "idle"] {
+            model.sessions[0].state = state
+            #expect(!model.detail(for: person).answering)
+        }
+        model.draft = "合成消息"
+        await transport.loseMessageResponse()
+        await model.send()
+        #expect(model.retrySendAvailable)
+        #expect(!model.detail(for: person).answering && model.detail(for: person).time == nil)
+    }
+
+    @Test func chatRestoresTheSavedSessionBeforeLoadingAnyOtherHistory() async throws {
+        let (model, transport, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        let suite = "ChatTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        model.prepareForLaunch(leadID: "bot", defaults: defaults)
+        model.selectSession("s1")
+        let restored = ConversationModel(client: model.client, proof: ProofStub())
+        restored.prepareForLaunch(leadID: "bot", defaults: defaults)
+        var other = bot()
+        other["id"] = "other"
+        var otherSession = session("other-session")
+        otherSession["bot_id"] = "other"
+        var second = session("s2")
+        second["started_at"] = "2026-11-10T00:00:00Z"
+        second["cli_session_id"] = "different"
+        let snapshot = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 2,
+            "objects": ["bots": [other, bot()], "sessions": [otherSession, second, session()],
+                        "tasks": [], "decisions": [decision()]] as [String: Any]])
+        await transport.pauseHistory()
+        restored.apply(.snapshot(snapshot))
+        try await transport.waitForHeldHistory()
+        let paths = await transport.requests.compactMap(\.url?.path).filter { $0.hasSuffix("/messages") }
+        await transport.finishHistory()
+        #expect(paths == ["/v1/sessions/s1/messages"])
+        #expect(restored.selectedBotID == "bot" && restored.selectedSessionID == "s1")
+        #expect(restored.pendingDecisionCount == 1 && restored.focusedDecisionID == nil)
+        #expect(restored.detail(for: restored.bots[0]).time == nil)
+        #expect(restored.detail(for: restored.bots[0]).line == restored.bots[0].brief)
+    }
+}
+
+/// Synthetic service records follow the local window's handoff format. The first page can be
+/// held across a newer read without sleeping or opening a real connection.
+private actor ChatHistorySource: APITransport {
+    let arrived = TestLatch()
+    let release = TestLatch()
+    private var reads = 0
+    private var failBody = false
+
+    func failNextReply() { failBody = true }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let url = try #require(request.url)
+        let result: [String: Any]
+        if url.path.hasSuffix("/messages") {
+            reads += 1
+            let first = reads == 1
+            let second = url.path.contains("/s2/")
+            let sid = second ? "s2" : "s1"
+            let sender = second ? "other" : "bot"
+            func row(_ seq: Int, _ from: String, _ body: String, _ minute: String) -> [String: Any] {
+                var message = msg("m\(seq)", from: from, to: "local", body: body)
+                message["kind"] = "handoff"
+                message["thread"] = sid
+                return ["session_id": sid, "seq": seq, "created_at": "2026-01-02T03:\(minute):00Z", "message": message]
+            }
+            if first {
+                arrived.open()
+                try await release.wait()
+                result = ["items": [row(40, sender, "a", "10")], "next_after": NSNull()]
+            } else {
+                let rows = [row(12, sender, second ? "c" : "b", "42"), row(5, sender, "a", "01"),
+                            row(19, "unrelated", "a", "59")]
+                result = ["items": rows, "next_after": NSNull()]
+            }
+        } else if url.path.contains("/content/") {
+            let key = String(url.lastPathComponent.prefix(1))
+            if failBody && key == "b" { failBody = false; throw APIClientError.invalidResponse }
+            let text = ["a": "旧回复", "b": "### 宽表需横排。第二句。", "c": "已测完！下一句。"][key] ?? ""
+            result = ["text": text, "media_type": "text/plain", "body_ref": ref(key)]
+        } else { throw APIClientError.invalidRequest }
+        return (try JSONSerialization.data(withJSONObject: result),
+                HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!)
+    }
+}
+
+extension ConversationTests {
+    @Test func chatPreviewUsesVerifiedReplyAndTimeAndRejectsALateRead() async throws {
+        let (base, _, proof, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = ChatHistorySource()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: file, transport: source)
+        let model = ConversationModel(client: client, proof: proof)
+        let one = try #require(base.selectedBot)
+        var two = one
+        two.id = "other"
+        two.brief = "检查样表"
+        var other = try decoded(AnpaiAPI.Session.self, session("s2"))
+        other.bot_id = two.id
+        model.bots = [one, two]
+        model.sessions = base.sessions + [other]
+        model.selectedBotID = one.id
+        model.selectSession("s1", load: false)
+        let slow = Task { await model.loadHistory("s1") }
+        try await source.arrived.wait()
+        #expect(model.detail(for: one).time == nil)
+        #expect(await model.loadHistory("s1"))
+        source.release.open()
+        #expect(await slow.value == false)
+        let preview = model.detail(for: one)
+        #expect(preview.line == "宽表需横排。")
+        let time = try Date("2026-01-02T03:42:00Z", strategy: .iso8601)
+        #expect(preview.time == time.formatted(.dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)))
+        #expect(model.detail(for: two).time == nil && model.detail(for: two).line == two.brief)
+
+        model.selectedBotID = two.id
+        model.selectSession("s2", load: false)
+        #expect(await model.loadHistory("s2"))
+        #expect(model.detail(for: two).line == "已测完！")
+        #expect(model.detail(for: one) == preview)
+        model.selectedBotID = one.id
+        var fresh = try decoded(AnpaiAPI.Session.self, session("fresh"))
+        fresh.cli_session_id = nil
+        model.sessions.append(fresh)
+        model.selectSession("fresh", load: false)
+        #expect(model.detail(for: one).time == nil && model.detail(for: one).line == one.brief)
+
+        model.selectSession("s1", load: false)
+        await source.failNextReply()
+        #expect(await model.loadHistory("s1"))
+        #expect(model.detail(for: one).time == nil && model.detail(for: one).line == one.brief)
+        await model.retryHistoryBody("m12")
+        #expect(model.detail(for: one) == preview)
+
+        let snapshot = try decoded(AnpaiAPI.Snapshot.self, ["epoch": "next", "high_watermark": 1,
+            "objects": ["bots": [bot()], "sessions": [session()], "tasks": [], "decisions": []] as [String: Any]])
+        model.apply(.snapshot(snapshot))
+        #expect(model.detail(for: one).time == nil)
+    }
+}
+
+extension ConversationTests {
+    /// Use actual SwiftUI controls but no window, no app lifecycle and no service.
+    @Test func chatWindowlessRosterAndHeaderExposeTheRightActions() throws {
+        let (model, _, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        let preferences = ShellPreferences(defaults: nil)
+        let state = ShellState(preferences: preferences)
+        let store = ProjectStore(snapshot: .fixture)
+        let lead = try #require(model.selectedBot)
+        var staff = lead
+        staff.type = "worker"
+        model.bots = (1...5).map { i in
+            var member = staff
+            member.id = "worker-\(i)"
+            return member
+        } + [lead]
+        var list = ConversationList(store: store, preferences: preferences, state: state, model: model,
+                                    decisionsShown: .constant(false), eventsShown: .constant(false), railWidth: 104)
+        #if DEBUG
+        var localFrames: [String: CGRect] = [:]
+        list.measureRow = { localFrames[$0] = $1 }
+        #endif
+        let main = MainColumn(store: store, state: state, showsContext: true, accent: .clear, ink: .clear,
+                              conversation: model, decisionsShown: false, toggleContext: {})
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let host = NSHostingView(rootView: HStack(spacing: 0) { list.frame(width: 250); main.frame(width: 446) })
+        host.frame = NSRect(x: 0, y: 0, width: 696, height: 700)
+        func frames() -> [String: CGRect] {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            host.layoutSubtreeIfNeeded()
+            var result: [String: CGRect] = [:]
+            func visit(_ node: AnyObject, _ depth: Int) {
+                guard depth < 50 else { return }
+                if let id = node.accessibilityIdentifier?(), let frame = node.accessibilityFrame?() {
+                    result[id] = frame
+                }
+                for child in (node.accessibilityChildren?() ?? nil) ?? [] { visit(child as AnyObject, depth + 1) }
+            }
+            visit(host, 0)
+            return result
+        }
+        let six = frames()
+        #expect(host.window == nil)
+        for id in ["rail-logo", "decisions", "event-section", "lead-bot", "lead-worker-1", "bot-add",
+                   "bot-edit", "main-title", "toggle-context", "conversation-input"] {
+            #expect(six[id] != nil, "\(id)")
+        }
+        #expect(six["bot-search-open"] == nil && six["conversation-history"] == nil)
+        #if DEBUG
+        let pinned = try #require(localFrames["decisions"])
+        let person = try #require(localFrames["lead-bot"])
+        let event = try #require(localFrames["event-section"])
+        #expect(abs(pinned.height - 56) < 0.5 && abs(person.height - 60) < 0.5)
+        #expect(abs(pinned.minX - person.minX) < 0.5 && abs(pinned.width - person.width) < 0.5)
+        #expect(abs(pinned.midY - event.midY) == 56)
+        #expect(abs(pinned.midY - person.midY) > abs(pinned.midY - event.midY))
+        #endif
+        staff.id = "worker-6"
+        model.bots.append(staff)
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
+        let seven = frames()
+        #expect(seven["bot-search-open"] != nil && seven["bot-add"] != nil)
+        #expect(seven["conversation-history"] != nil && seven["conversation-start"] == nil)
+    }
+}
