@@ -1108,7 +1108,7 @@ class ResultTests(unittest.TestCase):
         self.assertLess(listing.index('要你定'), listing.index('ForEach'))
         self.assertIn('连不上本机服务', listing)
         self.assertIn('help: "招人"', listing)
-        self.assertRegex(listing, r'NSTextField[\s\S]*搜索员工')
+        self.assertIn('field.placeholderString = "搜索员工"', listing)
         self.assertNotIn('搜索 bot', listing)
         self.assertNotIn('添加 bot', listing)
         event = listing[listing.index('title: "事件"'):]
