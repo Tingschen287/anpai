@@ -72,4 +72,32 @@ struct MetricsTests {
         // Header controls fit the header row with equal room above and below.
         #expect(Metrics.headerControl < Metrics.header && Metrics.logo < Metrics.header)
     }
+
+    /// The chat page's sizes from unit 1: top bar 56, first row 56, person 60, avatar 36, controls 32,
+    /// all on the 4-point grid. The general row (40) and header (48) stay; the other lists are unchanged.
+    @Test func chatSizesAreTheirOwnAndLeaveTheGeneralOnes() {
+        let chat: [(String, CGFloat, CGFloat)] = [
+            ("chatHeader", Metrics.chatHeader, 56), ("chatEntry", Metrics.chatEntry, 56),
+            ("chatPerson", Metrics.chatPerson, 60), ("chatAvatar", Metrics.chatAvatar, 36),
+            ("chatAction", Metrics.chatAction, 32),
+        ]
+        for (name, value, expected) in chat {
+            #expect(value == expected, "\(name) = \(value)")
+            #expect(value.truncatingRemainder(dividingBy: 4) == 0, "\(name) = \(value)")
+        }
+        #expect(Metrics.header == 48)
+        #expect(Metrics.row == 40)
+        // The avatar fits the person row; the controls fit the first row, the person row and the top bar.
+        #expect(Metrics.chatAvatar < Metrics.chatPerson)
+        #expect(Metrics.chatAction < Metrics.chatEntry && Metrics.chatAction < Metrics.chatPerson && Metrics.chatAction < Metrics.chatHeader)
+        // The chat page's corner radii sit on the grid too; the type steps down from the title to the caption.
+        for (name, value) in [("chatOptionRadius", Metrics.chatOptionRadius), ("chatCardRadius", Metrics.chatCardRadius),
+                              ("chatComposerRadius", Metrics.chatComposerRadius)] {
+            #expect(value.truncatingRemainder(dividingBy: 4) == 0, "\(name) = \(value)")
+        }
+        #expect(Metrics.radius < Metrics.chatOptionRadius && Metrics.chatOptionRadius < Metrics.chatCardRadius
+                && Metrics.chatCardRadius < Metrics.chatComposerRadius)
+        #expect(Metrics.chatTitle == 16 && Metrics.chatBody == 15 && Metrics.chatList == 14 && Metrics.chatNote == 13
+                && Metrics.chatCaption == 12)
+    }
 }

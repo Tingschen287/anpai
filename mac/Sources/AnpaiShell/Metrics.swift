@@ -38,6 +38,30 @@ public enum Metrics {
     /// The rail's group rule.
     public static let separator: CGFloat = 20
 
+    /// The chat page, from unit 2 on. The other pages keep `header` (48) and `row` (40).
+    /// The chat's top bar: the window buttons, the mark and the list title share it.
+    public static let chatHeader: CGFloat = 56
+    /// The list's first row, 要你定.
+    public static let chatEntry: CGFloat = 56
+    /// A person's row.
+    public static let chatPerson: CGFloat = 60
+    /// The avatar in a person's row.
+    public static let chatAvatar: CGFloat = 36
+    /// The controls in the composer: send, stop, add.
+    public static let chatAction: CGFloat = 32
+    /// Corner radii of the chat page: an option row, a card or a bubble, the composer. Controls keep `radius`.
+    public static let chatOptionRadius: CGFloat = 12
+    public static let chatCardRadius: CGFloat = 20
+    public static let chatComposerRadius: CGFloat = 24
+    /// The chat page's type sizes (not spacing): the title, body text, the list, the note beside a
+    /// conclusion and tool summaries, captions and times. Body text is a step heavier than the list,
+    /// so it outweighs the summaries beside it.
+    public static let chatTitle: CGFloat = 16
+    public static let chatBody: CGFloat = 15
+    public static let chatList: CGFloat = 14
+    public static let chatNote: CGFloat = 13
+    public static let chatCaption: CGFloat = 12
+
     /// Symbol point sizes and the rings' stroke: type and stroke, not spacing.
     public static let railSymbol: CGFloat = 15
     public static let headerSymbol: CGFloat = 13
