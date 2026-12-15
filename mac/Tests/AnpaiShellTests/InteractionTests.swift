@@ -48,13 +48,13 @@ struct InteractionTests {
             }
             centers[id] = frame.midY
         }
-        let line = harness.host.window.contentLayoutRect.height - Metrics.header / 2
+        let line = harness.host.window.contentLayoutRect.height - Metrics.chatHeader / 2
         for (id, center) in centers {
             #expect(abs(center - line) < 1, "\(id) center \(center), header line \(line)")
         }
-        // The empty list header still reserves the same 48 points.
+        // The empty list header still reserves the same 56 points.
         let pinned = try #require(harness.host.axFrame("decisions"))
-        #expect(abs(pinned.maxY - (harness.host.window.contentLayoutRect.height - Metrics.header)) < 1)
+        #expect(abs(pinned.maxY - (harness.host.window.contentLayoutRect.height - Metrics.chatHeader)) < 1)
         #expect(harness.host.axFrame("bot-search") == nil)
         #expect(!harness.host.axLabels().contains("添加 bot"))
         #expect(harness.host.axFrame("bot-add") != nil)
@@ -73,7 +73,7 @@ struct InteractionTests {
         let decisions = try #require(harness.host.axFrame("decisions"), "\(harness.host.axIdentifiers())")
         #expect(abs(lead.minX - decisions.minX) < 0.5)
         #expect(abs(lead.width - decisions.width) < 0.5)
-        #expect(abs(lead.height - Metrics.row) < 0.5 && abs(decisions.height - Metrics.row) < 0.5)
+        #expect(abs(lead.height - Metrics.chatPerson) < 0.5 && abs(decisions.height - Metrics.chatEntry) < 0.5)
         #expect(abs(lead.minX - (Metrics.rail + Space.xs)) < 0.5)
     }
 
