@@ -548,9 +548,7 @@ class Turn:
                 ref = save_handoff(self.backend, reason, self.session['bot_id'])
         if self.images:
             delivery = store.images.delivery(self.id)
-            if delivery['state'] in ('pending', 'unconfirmed') and state == 'succeeded':
-                store.images.set_delivery(self.id, 'delivered', now=now())
-            elif delivery['state'] == 'pending':
+            if delivery['state'] == 'pending':
                 store.images.set_delivery(self.id, 'unconfirmed', '图片送达未确认', now=now())
         terminal = store.transition_turn(self.id, state, timing=self._settling_timing)
         if ref:

@@ -3,11 +3,10 @@
 Everything here runs inside the service process with the standard library only.
 PNG and JPEG are parsed by hand: file signature, chunk/marker structure, real
 dimensions, animation, truncation and (for JPEG) every Huffman scan is decoded
-to its exact block count. Pixels are never reconstructed and no thumbnail is
-derived: a pure-Python decoder cannot do 16 million pixels in acceptable time,
-and a decoder dependency has not been approved. Clients scale the authorized
-original locally. No image or storage service is called; bytes only leave the
-machine when the user sends them through the selected executor.
+to its exact block count. Indexed PNG scanlines are unfiltered to check
+their palette references. Clients scale the authorized original locally.
+Image bytes only leave the machine when the user sends them through
+the selected executor.
 
 Normalization strips metadata without re-encoding pixels: PNG keeps its
 critical chunks, transparency and fixed-size colour metadata. JPEG discards
@@ -145,39 +144,85 @@ def _png(data):
         raise ImageError('DAMAGED', 'PNG 没有图像数据')
     passes = _ADAM7 if interlace else ((0, 0, 1, 1),)
     bits = _PNG_CHANNELS[colour] * depth
-    rowsizes = [(1 + (-(-(width - x) // dx) * bits + 7) // 8, -(-(height - y) // dy))
-                for x, y, dx, dy in passes if width > x and height > y]
-    _png_inflate(idat, rowsizes)
+    dimensions = [(-(-(width - x) // dx), -(-(height - y) // dy))
+                  for x, y, dx, dy in passes if width > x and height > y]
+    indexed_palette = palette if colour == 3 and palette < 1 << depth else None
+    _png_inflate(idat, dimensions, bits, indexed_palette)
     return {'media_type': 'image/png', 'width': width, 'height': height,
             'data': _PNG_SIG + chunks[0][1] + b''.join(kept) + chunks[-1][1]}
 
 
-def _png_inflate(idat, rowsizes):
-    """Check each scanline filter with bounded buffers, including Adam7 passes."""
-    filters = iter(size for size, count in rowsizes for _ in range(count))
-    stride = next(filters, None)
-    offset = row_start = 0
-    expected = sum(size * count for size, count in rowsizes)
+def _png_inflate(idat, dimensions, bits, palette):
+    """Check the scanlines using one previous row per pass."""
+    passes = [(width, 1 + (width * bits + 7) // 8, height) for width, height in dimensions]
+    rows = ((width, stride, i == 0) for width, stride, height in passes for i in range(height))
+    width, stride, first = next(rows, (0, 0, False))
+    expected = sum(stride * height for _, stride, height in passes)
+    total = 0
     inflate = zlib.decompressobj()
-    data = bytes(idat)
-    out = b''
+    data, out, remainder = bytes(idat), b'', b''
+    previous = b''
     try:
         while data or len(out) == 65536:
             out = inflate.decompress(data, 65536)
             data = inflate.unconsumed_tail
-            end = offset + len(out)
-            if end > expected:
+            total += len(out)
+            if total > expected:
                 raise ImageError('DAMAGED', 'PNG 像素数据超出声明的大小')
-            while stride is not None and row_start < end:
-                if out[row_start - offset] > 4:
+            block = remainder + out
+            start = 0
+            while stride and start + stride <= len(block):
+                filter_type = block[start]
+                if filter_type > 4:
                     raise ImageError('DAMAGED', 'PNG 像素数据损坏')
-                row_start += stride
-                stride = next(filters, None)
-            offset = end
+                if palette is not None:
+                    row = block[start + 1:start + stride]
+                    previous = _png_indexed_row(row, b'' if first else previous, filter_type)
+                    if bits == 8:
+                        invalid = max(previous) >= palette
+                    else:
+                        mask = (1 << bits) - 1
+                        invalid = any(((previous[bit // 8] >> (8 - bits - bit % 8)) & mask) >= palette
+                                      for bit in range(0, width * bits, bits))
+                    if invalid:
+                        raise ImageError('DAMAGED', 'PNG 像素引用了不存在的调色板索引')
+                start += stride
+                width, stride, first = next(rows, (0, 0, False))
+            remainder = block[start:]
     except zlib.error:
         raise ImageError('DAMAGED', 'PNG 像素数据损坏') from None
-    if offset != expected or not inflate.eof or inflate.unused_data:
+    if total != expected or not inflate.eof or inflate.unused_data:
         raise ImageError('DAMAGED', 'PNG 像素数据不完整或过大')
+
+
+def _png_indexed_row(data, previous, filter_type):
+    """Undo the filter on packed palette indices. Indexed PNG uses a one-byte predictor step."""
+    if filter_type == 0:
+        return data
+    previous = previous or bytes(len(data))
+    row = bytearray(len(data))
+    left = upper_left = 0
+    for index, (value, above) in enumerate(zip(data, previous)):
+        if filter_type == 1:
+            predictor = left
+        elif filter_type == 2:
+            predictor = above
+        elif filter_type == 3:
+            predictor = (left + above) // 2
+        else:
+            estimate = left + above - upper_left
+            left_error = abs(estimate - left)
+            above_error = abs(estimate - above)
+            diagonal_error = abs(estimate - upper_left)
+            if left_error <= min(above_error, diagonal_error):
+                predictor = left
+            elif above_error <= diagonal_error:
+                predictor = above
+            else:
+                predictor = upper_left
+        left = row[index] = (value + predictor) & 0xff
+        upper_left = above
+    return row
 
 
 # --- JPEG ---------------------------------------------------------------------

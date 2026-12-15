@@ -587,6 +587,27 @@ class ImageTests(unittest.TestCase):
         self.assertEqual([e['data']['payload']['code'] for e in events if e['type'] == 'session.turn_event' and e['data']['turn_id'] == turn['id']],
                          ['IMAGES_DELIVERY_UNCONFIRMED'])
 
+    def test_successful_turn_requires_an_explicit_image_delivery_confirmation(self):
+        self.open(driver(takes_images=True), self.verified())
+        s = self.session()
+        fence = self.lease(s)
+        cases = (
+            (('unconfirmed', '连接器断线'), {'state': 'unconfirmed', 'reason': '连接器断线'}),
+            (None, {'state': 'unconfirmed', 'reason': '图片送达未确认'}),
+            (('delivered',), {'state': 'delivered'}),
+        )
+        for outcome, expected in cases:
+            with self.subTest(outcome=outcome):
+                self.connector.outcome = outcome
+                refs = self.refs(s, self.upload(s, png(7, 5)))
+                status, receipt = self.send(s, fence, refs)
+                self.assertEqual(status, 201)
+                live, _ = self.connector.sent[-1]
+                self.assertEqual(self.turn(s, live.id)['delivery']['state'], outcome[0] if outcome else 'pending')
+                self.assertTrue(live.finish('succeeded'))
+                turn = self.turn(s, receipt['turn']['id'])
+                self.assertEqual((turn['state'], turn['delivery']), ('succeeded', expected))
+
     def test_a_connector_that_cannot_take_pictures_never_gets_a_text_only_turn(self):
         self.open(driver(takes_images=True), self.verified())
         s = self.session()
@@ -750,6 +771,35 @@ class ImageTests(unittest.TestCase):
         damaged = begin + chunk(b'IDAT', b'wrong zlib') + end
         with self.assertRaises(service.ImageError):
             service.process_image(damaged)
+
+    def test_indexed_png_rejects_out_of_range_palette_references(self):
+        def indexed(width, height, depth, scanlines, *, colours=2, interlace=0):
+            header = struct.pack('>IIBBBBB', width, height, depth, 3, 0, 0, interlace)
+            palette = bytes(range(3 * colours))
+            return (PNG_SIG + chunk(b'IHDR', header) + chunk(b'PLTE', palette)
+                    + chunk(b'IDAT', zlib.compress(scanlines)) + chunk(b'IEND', b''))
+
+        cases = {
+            'unfiltered': indexed(1, 1, 1, bytes([0, 128]), colours=1),
+            'sub': indexed(5, 1, 2, bytes([1, 64, 64])),
+            'up': indexed(1, 2, 4, bytes([0, 16, 2, 16])),
+            'average': indexed(2, 2, 8, bytes([0, 1, 1, 3, 1, 1])),
+            'paeth': indexed(2, 2, 8, bytes([0, 1, 1, 4, 0, 1])),
+            'adam7': indexed(2, 2, 8, bytes([0, 1, 2, 1, 0, 0, 2]), interlace=1),
+        }
+        for name, picture in cases.items():
+            with self.subTest(name=name), self.assertRaisesRegex(service.ImageError, '调色板'):
+                service.process_image(picture)
+        # Ignore padding after the final sample and reset the previous row at each pass.
+        for valid in (indexed(1, 1, 1, bytes([0, 127]), colours=1),
+                      indexed(2, 2, 8, bytes([0, 1, 2, 1, 0, 0, 1]), interlace=1)):
+            self.assertEqual(service.process_image(valid)['data'], valid)
+
+        self.open()
+        status, result = self.upload(self.session(), cases['unfiltered'])
+        self.assertEqual(status, 400)
+        self.assertEqual(result['error']['code'], 'IMAGE_REJECTED')
+        self.assertEqual(self.count('images'), 0)
 
     def test_reopening_history_keeps_refs_and_marks_pending_delivery_unconfirmed(self):
         self.open(driver(takes_images=True), self.verified())
