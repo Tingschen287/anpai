@@ -5,19 +5,23 @@ valid encoder). No real image, path or model is used.
 """
 import base64
 import hashlib
+import http.client
 import json
 import os
-import shutil
+import socket
 import stat
 import struct
 import tempfile
+import threading
 import unittest
 import uuid
 import zlib
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from core.api import APIError
+from core.api import APIError, LocalService
+from core.api.service import Handler, MAX_BODY
 from core.backend import Backend, Connector, ledger
 from core.backend import images as service
 from core.backend.sessions import Turn, dispatch
@@ -116,7 +120,7 @@ def jpeg(width, height, *, sampling=((1, 1),), progressive=False, restart=0, app
         writer = Bits()
         for unit in range(units):
             if restarts and unit and unit % restarts == 0:
-                writer.restart((unit // restarts - 1) % 7)
+                writer.restart((unit // restarts - 1) % 8)
             for _ in range(bits_per_unit(unit)):
                 writer.put('0')
         if swap is not None:
@@ -150,6 +154,11 @@ class ImageTests(unittest.TestCase):
         brief = self.work / BOT['brief']
         brief.parent.mkdir(parents=True)
         brief.write_text('Synthetic job brief', encoding='utf-8')
+        self.proof_dir = self.work / 'fixtures' / 'image-evidence'
+        self.proof_dir.mkdir(parents=True)
+        patch = mock.patch.object(service, 'SUPPORT_TABLE', self.proof_dir.parent / 'image_support.json')
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def open(self, connector=None, support=None):
         self.connector = connector if connector is not None else driver()
@@ -189,12 +198,8 @@ class ImageTests(unittest.TestCase):
                 'formats': ['image/png', 'image/jpeg'], 'evidence': [self.proof()]}
 
     def proof(self):
-        folder = Path(service.SUPPORT_TABLE).parent / 'image-evidence'
-        folder.mkdir(exist_ok=True)
-        self.addCleanup(lambda: folder.exists() and shutil.rmtree(folder))
-        path = folder / ('u10-' + uuid.uuid4().hex + '.json')
+        path = self.proof_dir / (uuid.uuid4().hex + '.json')
         path.write_text('{"answer": "left red square, right blue circle"}')
-        self.addCleanup(path.unlink, True)
         return {'kind': 'isolated_recognition', 'ref': 'image-evidence/' + path.name,
                 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'verified_at': '2026-12-15T00:00:00Z'}
 
@@ -475,7 +480,7 @@ class ImageTests(unittest.TestCase):
         table = self.work / 'image_support.json'
         evidence = self.work / 'image-evidence'
         evidence.mkdir()
-        with mock.patch.object(service, 'SUPPORT_TABLE', table), mock.patch.object(service, '_support_cache', {}):
+        with mock.patch.object(service, 'SUPPORT_TABLE', table):
             table.write_text(json.dumps({'version': 1, 'combinations': [entry]}))
             self.assertEqual(service.support_table(), {})  # the evidence file does not exist
             (evidence / 'a.json').write_text('{"answer": "left red square, right blue circle"}')
@@ -484,12 +489,11 @@ class ImageTests(unittest.TestCase):
             self.assertEqual(len(service.support_table()), 1)
             self.assertEqual(self.call('get_session_image_capability', id=s['id'])[1]['max_images'], 3)
             (evidence / 'a.json').write_text('changed')
-            table.write_text(json.dumps({'version': 1, 'combinations': [entry]}))
             self.assertEqual(service.support_table(), {})  # altered evidence disables the row
             entry['evidence'][0]['ref'] = '../../etc/hosts'
             table.write_text(json.dumps({'version': 1, 'combinations': [entry]}))
             self.assertEqual(service.support_table(), {})
-        self.assertEqual(json.loads(Path(service.SUPPORT_TABLE).read_text())['combinations'], [])  # unit 10 ships no verified executor
+        self.assertEqual(json.loads((Path(service.__file__).parents[1] / 'connectors' / 'image_support.json').read_text())['combinations'], [])  # unit 10 ships no verified executor
 
     # --- send, binding, delivery and history --------------------------------
 
@@ -597,6 +601,177 @@ class ImageTests(unittest.TestCase):
         dispatch(self.backend, turn, 'send', 'look')
         self.assertEqual(self.connector.sent, [])
         self.assertEqual((store.get_turn('t1')['state'], store.images.delivery('t1')), ('failed', {'state': 'rejected', 'reason': '这个执行器现在不能接收图片'}))
+
+    def test_http_keeps_global_body_limit_and_image_read_window_only(self):
+        self.open()
+        s = self.session()
+        local = LocalService(self.dir, self.backend, allowed_origins=[])
+        local.authority, local.token = '127.0.0.1:18761', uuid.uuid4().hex
+        server = SimpleNamespace(service=local)
+
+        def request(method, path, data=None, *, length=None, bearer=None, identity=None):
+            connection = http.client.HTTPConnection('127.0.0.1', 18761, timeout=5)
+            connection.sock, peer = socket.socketpair()
+            thread = threading.Thread(target=Handler, args=(peer, ('127.0.0.1', 0), server))
+            with peer:
+                thread.start()
+                try:
+                    headers = {'Authorization': 'Bearer ' + (bearer or local.token), 'Idempotency-Key': uuid.uuid4().hex}
+                    if identity is not None:
+                        headers['X-Anpai-Session'] = identity
+                    if length is not None:
+                        headers['Content-Length'] = str(length)
+                    connection.request(method, path, data, headers)
+                    response = connection.getresponse()
+                    return response.status, json.loads(response.read())
+                finally:
+                    connection.close()
+                    thread.join(timeout=5)
+
+        start = self.start(s, b'\x00' * CHUNK)
+        path = f"/v1/sessions/{s['id']}/images/{start['upload_id']}/chunks/0"
+        block = json.dumps({'data': base64.b64encode(b'\x00' * CHUNK).decode()}).encode()
+        self.assertLess(len(block), MAX_BODY)
+        self.assertEqual(request('PUT', path, block.ljust(MAX_BODY, b' '))[0], 200)
+        self.assertEqual(request('PUT', path, length=MAX_BODY + 1)[0], 400)
+        self.assertEqual(self.count('image_chunks'), 1)
+
+        image = self.upload(s, png(5, 5))[1]['image']
+        read_path = f"/v1/sessions/{s['id']}/images/{image['id']}"
+        status, read = request('GET', read_path)
+        self.assertEqual(status, 200)
+        self.assertEqual(hashlib.sha256(base64.b64decode(read['data'])).hexdigest(), image['sha256'])
+        session_token = self.backend.environment(s['id'])['ANPAI_SESSION']
+        self.assertEqual(request('GET', read_path, bearer=session_token, identity=session_token)[0], 403)
+        self.assertEqual(request('GET', read_path, bearer=session_token)[0], 401)
+
+    def test_interrupted_completion_retains_chunks_for_a_retry(self):
+        self.open()
+        s = self.session()
+        data = jpeg(16, 16)
+        start = self.start(s, data)
+        upload_id = start['upload_id']
+        self.put(s, upload_id, 0, data)
+        body = {'sha256': hashlib.sha256(data).hexdigest()}
+        with mock.patch.object(self.store.images, 'finish_upload', side_effect=StoreError('CONFLICT')):
+            self.fails(409, 'CONFLICT', 'post_session_image_complete', body, id=s['id'], upload_id=upload_id, key='interrupted')
+        self.assertEqual(self.count('images'), 0)
+        self.assertTrue((self.dir / 'images' / 'stage' / upload_id / '00').is_file())
+        status, receipt = self.call('post_session_image_complete', body, id=s['id'], upload_id=upload_id, key='interrupted')
+        self.assertEqual((status, receipt['state']), (200, 'completed'))
+        self.assertFalse((self.dir / 'images' / 'stage' / upload_id).exists())
+
+    def test_read_refuses_hardlinks_symlinks_and_public_modes(self):
+        self.open()
+        s = self.session()
+        image = self.upload(s, png(7, 5))[1]['image']
+        path = self.dir / 'images' / 'orig' / image['sha256'][:2] / (image['sha256'] + '.png')
+        alias = self.work / 'alias'
+        os.link(path, alias)
+        self.fails(409, 'CONFLICT', 'get_session_image', id=s['id'], image_id=image['id'])
+        alias.unlink()
+        path.chmod(0o644)
+        self.fails(409, 'CONFLICT', 'get_session_image', id=s['id'], image_id=image['id'])
+        path.chmod(0o600)
+        path.rename(alias)
+        path.symlink_to(alias)
+        self.fails(409, 'CONFLICT', 'get_session_image', id=s['id'], image_id=image['id'])
+
+    def test_empty_text_ref_without_pictures_cannot_start_a_turn(self):
+        self.open()
+        s = self.session()
+        fence = self.lease(s)
+        for text in ('', '  '):
+            ref = self.call('post_v1_content', {'text': text, 'media_type': 'text/plain'})[1]
+            self.fails(400, 'INVALID_REQUEST', 'post_sessions_id_messages',
+                       {'mid': 'empty', 'thread': s['id'], 'to': s['bot_id'], 'kind': 'question', 'body_ref': ref},
+                       fence, id=s['id'])
+        self.assertEqual(self.count('messages'), 0)
+        self.assertEqual(self.count('session_turns'), 0)
+
+    def test_upload_start_and_complete_replay_and_conflict(self):
+        self.open()
+        s = self.session()
+        data = png(7, 5)
+        request = {'media_type': 'image/png', 'total_bytes': len(data)}
+        start = self.call('post_session_image_uploads', request, id=s['id'], key='start')
+        self.assertEqual(self.call('post_session_image_uploads', request, id=s['id'], key='start'), start)
+        self.fails(409, 'IDEMPOTENCY_CONFLICT', 'post_session_image_uploads',
+                   {**request, 'total_bytes': len(data) + 1}, id=s['id'], key='start')
+        upload_id = start[1]['upload_id']
+        self.put(s, upload_id, 0, data)
+        complete = {'sha256': hashlib.sha256(data).hexdigest()}
+        result = self.call('post_session_image_complete', complete, id=s['id'], upload_id=upload_id, key='complete')
+        self.assertEqual(self.call('post_session_image_complete', complete, id=s['id'], upload_id=upload_id), result)
+        self.fails(409, 'CONFLICT', 'post_session_image_complete', {'sha256': '1' * 64},
+                   id=s['id'], upload_id=upload_id)
+        self.assertEqual(self.count('image_uploads'), 1)
+        self.assertEqual(self.count('images'), 1)
+
+    def test_retry_reuploads_but_already_committed_message_is_dispatched_once(self):
+        self.open(driver(takes_images=True), self.verified())
+        s, pictures = self.session(), (png(7, 5), jpeg(16, 16))
+        fence = self.lease(s)
+        def uploaded():
+            return self.refs(s, *(self.upload(s, data) for data in pictures))
+        original = uploaded()
+        receipt = self.send(s, fence, original, mid='same', key='same')
+        refreshed = uploaded()
+        self.assertNotEqual(original, refreshed)
+        self.assertEqual(self.send(s, fence, refreshed, mid='same', key='same'), receipt)
+        self.assertEqual(len(self.connector.sent), 1)
+        self.assertEqual(self.history(s, features=True)[0]['message']['images'], original)
+        self.fails(409, 'IDEMPOTENCY_CONFLICT', 'post_sessions_id_messages',
+                   {'mid': 'same', 'thread': s['id'], 'to': s['bot_id'], 'kind': 'question', 'images': refreshed[::-1]},
+                   fence, id=s['id'], key='same')
+
+    def test_bad_second_image_rejects_whole_batch_before_writing(self):
+        rows = {key: {**row, 'formats': ['image/png']} for key, row in self.verified().items()}
+        self.open(driver(takes_images=True), rows)
+        s = self.session()
+        first, second = self.upload(s, png(7, 5)), self.upload(s, jpeg(16, 16))
+        fence = self.lease(s)
+        self.fails(409, 'IMAGE_CAPABILITY_CHANGED', 'post_sessions_id_messages',
+                   {'mid': 'bad-batch', 'thread': s['id'], 'to': s['bot_id'], 'kind': 'question',
+                    'images': self.refs(s, first, second)}, fence, id=s['id'])
+        self.assertEqual(self.history(s, features=True), [])
+        self.assertEqual(self.count('session_turns'), 0)
+        self.assertEqual(self.connector.sent, [])
+        self.assertEqual(self.count('images'), 2)
+
+    def test_png_adam7_and_invalid_compression(self):
+        header = struct.pack('>IIBBBBB', 1, 1, 8, 2, 0, 0, 1)
+        begin, end = PNG_SIG + chunk(b'IHDR', header), chunk(b'IEND', b'')
+        picture = begin + chunk(b'IDAT', zlib.compress(b'\x00\x11\x22\x33')) + end
+        self.assertEqual(service.process_image(picture)['data'], picture)
+        # Cross an inflate buffer boundary in the middle of a scanline.
+        large = png(501, 53)
+        self.assertEqual(service.process_image(large)['data'], large)
+        damaged = begin + chunk(b'IDAT', b'wrong zlib') + end
+        with self.assertRaises(service.ImageError):
+            service.process_image(damaged)
+
+    def test_reopening_history_keeps_refs_and_marks_pending_delivery_unconfirmed(self):
+        self.open(driver(takes_images=True), self.verified())
+        s = self.session()
+        images = self.refs(s, self.upload(s, png(9, 7)), self.upload(s, jpeg(16, 16)))
+        status, receipt = self.send(s, self.lease(s), images)
+        self.assertEqual(status, 201)
+        turn_id = receipt['turn']['id']
+        self.backend.close()
+        reopened = ledger(self.dir)
+        backend = Backend(reopened, self.dir).start()
+        try:
+            self.assertEqual(backend.handle('get_session_turn', {'id': s['id'], 'turn_id': turn_id},
+                                            {}, None, FEATURE)[1]['delivery']['state'], 'unconfirmed')
+            history = backend.handle('get_v1_sessions_id_messages', {'id': s['id']}, {}, None, FEATURE)[1]
+            self.assertEqual(history['items'][0]['message']['images'], images)
+            for image in images:
+                result = backend.handle('get_session_image', {'id': s['id'], 'image_id': image['id']}, {}, None, {})
+                self.assertEqual(hashlib.sha256(base64.b64decode(result[1]['data'])).hexdigest(), image['sha256'])
+        finally:
+            backend.close()
+            reopened.close()
 
     # --- ledger ---------------------------------------------------------------
 

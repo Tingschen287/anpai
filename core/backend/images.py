@@ -9,10 +9,9 @@ and a decoder dependency has not been approved. Clients scale the authorized
 original locally. No image or storage service is called; bytes only leave the
 machine when the user sends them through the selected executor.
 
-Normalization strips metadata without re-encoding pixels: PNG keeps only its
-critical and colour chunks, JPEG drops every APPn/COM segment except the Adobe
-colour marker and a minimal EXIF orientation tag (GPS, embedded thumbnails,
-XMP, ICC and text never survive).
+Normalization strips metadata without re-encoding pixels: PNG keeps its
+critical chunks, transparency and fixed-size colour metadata. JPEG discards
+every APPn/COM segment and writes back only the EXIF orientation when needed.
 """
 import base64
 import hashlib
@@ -25,8 +24,6 @@ import shutil
 import stat
 import struct
 import tempfile
-import threading
-import time
 import zlib
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -36,14 +33,13 @@ from core.store import StoreError
 
 from .events import rows
 from .registry import caller, validate
-from .sessions import UNCONFIGURED, connector, connector_unavailable, now, save_text
+from .sessions import UNCONFIGURED, connector, connector_unavailable, now, sync_dir
 
 MAX_IMAGES = 4
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_TOTAL_BYTES = 8 * 1024 * 1024
 MAX_CHUNK_BYTES = 512 * 1024
 MAX_CHUNKS = MAX_IMAGE_BYTES // MAX_CHUNK_BYTES
-MAX_CHUNK_TEXT = 4 * ((MAX_CHUNK_BYTES + 2) // 3)
 MAX_EDGE = 4096
 MAX_PIXELS = 16_000_000
 UNBOUND_TTL = 24 * 3600
@@ -54,9 +50,6 @@ FORMATS = ('image/jpeg', 'image/png')
 SUPPORT_TABLE = Path(__file__).resolve().parents[1] / 'connectors' / 'image_support.json'
 FEATURES = 'X-Anpai-Features'
 _LOG = logging.getLogger(__name__)
-_swept = [0.0]
-_lock = threading.Lock()
-_support_cache = {}
 
 
 class ImageError(Exception):
@@ -81,7 +74,9 @@ def _dims(width, height):
 
 
 _PNG_SIG = b'\x89PNG\r\n\x1a\n'
-_PNG_COLOUR = (b'cHRM', b'gAMA', b'iCCP', b'sRGB')
+_PNG_COLOUR = {b'cHRM': 32, b'gAMA': 4, b'sRGB': 1}
+_ADAM7 = ((0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+          (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2))
 _PNG_DEPTH = {0: (1, 2, 4, 8, 16), 2: (8, 16), 3: (1, 2, 4, 8), 4: (8, 16), 6: (8, 16)}
 _PNG_CHANNELS = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}
 
@@ -95,7 +90,7 @@ def _png(data):
             raise ImageError('DAMAGED', 'PNG 数据不完整')
         length = int.from_bytes(data[pos:pos + 4], 'big')
         kind, raw = data[pos + 4:pos + 8], data[pos:pos + 12 + length]
-        if not re.fullmatch(b'[A-Za-z]{4}', kind) or zlib.crc32(raw[4:-4]) != int.from_bytes(raw[-4:], 'big'):
+        if not re.fullmatch(b'[A-Za-z]{2}[A-Z][A-Za-z]', kind) or zlib.crc32(raw[4:-4]) != int.from_bytes(raw[-4:], 'big'):
             raise ImageError('DAMAGED', 'PNG 数据块损坏')
         chunks.append((kind, raw))
         pos += 12 + length
@@ -106,71 +101,83 @@ def _png(data):
     if not chunks or chunks[0][0] != b'IHDR' or len(chunks[0][1]) != 25:
         raise ImageError('DAMAGED', 'PNG 缺少文件头')
     width, height, depth, colour, compression, filter_method, interlace = struct.unpack('>IIBBBBB', chunks[0][1][8:21])
-    if compression or filter_method:
+    if compression or filter_method or interlace not in (0, 1):
         raise ImageError('DAMAGED', 'PNG 文件头不合法')
-    if interlace:
-        raise ImageError('UNSUPPORTED', '暂不支持交错 PNG，请另存为普通 PNG')
     if colour not in _PNG_CHANNELS or depth not in _PNG_DEPTH[colour]:
         raise ImageError('UNSUPPORTED', '不支持这种 PNG 编码')
     if not width or not height:
         raise ImageError('DAMAGED', 'PNG 尺寸不合法')
     _dims(width, height)
-    kept, idat, palette, seen_data = [], bytearray(), None, False
+    kept, idat, palette, seen = [], bytearray(), None, set()
+    data_ended = False
     for kind, raw in chunks[1:-1]:
         body = raw[8:-4]
-        if kind in (b'IHDR', b'IEND', b'fcTL', b'fdAT'):
-            raise ImageError('DAMAGED', 'PNG 数据块顺序不合法')
-        if kind == b'acTL':
+        if kind in (b'acTL', b'fcTL', b'fdAT'):
             raise ImageError('ANIMATED', '不支持动图，请发静态图片')
         if kind == b'IDAT':
-            if colour == 3 and palette is None:
-                raise ImageError('DAMAGED', 'PNG 缺少调色板')
-            seen_data = True
+            if data_ended or (colour == 3 and palette is None):
+                raise ImageError('DAMAGED', 'PNG 图像数据块顺序不合法')
+            seen.add(kind)
             kept.append(raw)
             idat.extend(body)
             continue
-        if seen_data:
-            continue  # ancillary chunks after the pixels carry no picture information
+        data_ended = b'IDAT' in seen
         if kind == b'PLTE':
-            if (colour == 3 and palette is not None) or colour == 0 or not body or len(body) % 3 or len(body) > 768:
+            if (kind in seen or data_ended or b'tRNS' in seen or colour in (0, 4)
+                    or not body or len(body) % 3 or len(body) > 768
+                    or (colour == 3 and len(body) // 3 > 1 << depth)):
                 raise ImageError('DAMAGED', 'PNG 调色板不合法')
-            if colour == 3 and len(body) // 3 > 1 << depth:
-                raise ImageError('DAMAGED', 'PNG 调色板超出位深')
-            palette = body
+            palette = len(body) // 3
         elif kind == b'tRNS':
-            if colour == 3:
-                if not 0 < len(body) <= 1 << depth:
-                    raise ImageError('DAMAGED', 'PNG 透明信息不合法')
-            elif len(body) != {0: 2, 2: 6}.get(colour, -1):
+            if (kind in seen or data_ended or (colour == 3 and not 0 < len(body) <= (palette or 0))
+                    or (colour != 3 and len(body) != {0: 2, 2: 6}.get(colour, -1))):
                 raise ImageError('DAMAGED', 'PNG 透明信息不合法')
         elif kind in _PNG_COLOUR:
-            if len(body) < {b'cHRM': 32, b'gAMA': 4, b'sRGB': 1}.get(kind, 22):
+            if kind in seen or data_ended or palette is not None or len(body) != _PNG_COLOUR[kind]:
                 raise ImageError('DAMAGED', 'PNG 色彩信息不合法')
         elif not kind[0] & 0x20:
             raise ImageError('UNSUPPORTED', 'PNG 含有无法识别的关键数据块')
         else:
-            continue  # text, time, physical, EXIF, background, ... are dropped
+            continue
+        seen.add(kind)
         kept.append(raw)
-    if not seen_data:
+    if b'IDAT' not in seen:
         raise ImageError('DAMAGED', 'PNG 没有图像数据')
-    _png_inflate(bytes(idat), width, height, _PNG_CHANNELS[colour] * depth)
+    passes = _ADAM7 if interlace else ((0, 0, 1, 1),)
+    bits = _PNG_CHANNELS[colour] * depth
+    rowsizes = [(1 + (-(-(width - x) // dx) * bits + 7) // 8, -(-(height - y) // dy))
+                for x, y, dx, dy in passes if width > x and height > y]
+    _png_inflate(idat, rowsizes)
     return {'media_type': 'image/png', 'width': width, 'height': height,
             'data': _PNG_SIG + chunks[0][1] + b''.join(kept) + chunks[-1][1]}
 
 
-def _png_inflate(idat, width, height, bits):
-    """Inflate every scanline to exactly the declared size and check each filter type.
-    PNG is lossless, so a complete, well-formed stream is a decodable picture."""
-    rowbytes = (width * bits + 7) // 8
-    expected = height * (rowbytes + 1)
-    inflate, out, offset = zlib.decompressobj(), bytearray(), 0
-    while offset < len(idat) and len(out) <= expected:
-        out += inflate.decompress(idat[offset:offset + 65536], expected + 1 - len(out))
-        offset += 65536
-    if len(out) != expected or not inflate.eof or inflate.unused_data:
+def _png_inflate(idat, rowsizes):
+    """Check each scanline filter with bounded buffers, including Adam7 passes."""
+    filters = iter(size for size, count in rowsizes for _ in range(count))
+    stride = next(filters, None)
+    offset = row_start = 0
+    expected = sum(size * count for size, count in rowsizes)
+    inflate = zlib.decompressobj()
+    data = bytes(idat)
+    out = b''
+    try:
+        while data or len(out) == 65536:
+            out = inflate.decompress(data, 65536)
+            data = inflate.unconsumed_tail
+            end = offset + len(out)
+            if end > expected:
+                raise ImageError('DAMAGED', 'PNG 像素数据超出声明的大小')
+            while stride is not None and row_start < end:
+                if out[row_start - offset] > 4:
+                    raise ImageError('DAMAGED', 'PNG 像素数据损坏')
+                row_start += stride
+                stride = next(filters, None)
+            offset = end
+    except zlib.error:
+        raise ImageError('DAMAGED', 'PNG 像素数据损坏') from None
+    if offset != expected or not inflate.eof or inflate.unused_data:
         raise ImageError('DAMAGED', 'PNG 像素数据不完整或过大')
-    if any(out[y * (rowbytes + 1)] > 4 for y in range(height)):
-        raise ImageError('DAMAGED', 'PNG 像素数据损坏')
 
 
 # --- JPEG ---------------------------------------------------------------------
@@ -198,7 +205,9 @@ class _Bits:
             self.acc = (self.acc << 8) | self._byte()
             self.n += 8
         self.n -= count
-        return (self.acc >> self.n) & ((1 << count) - 1)
+        value = self.acc >> self.n
+        self.acc &= (1 << self.n) - 1
+        return value
 
     def decode(self, table):
         code = 0
@@ -210,12 +219,20 @@ class _Bits:
         raise ImageError('DAMAGED', 'JPEG 数据损坏')
 
     def restart(self, number):
+        self._check_padding()
         self.acc = self.n = 0
+        while self.d[self.i:self.i + 2] == b'\xff\xff':  # fill bytes before a marker carry no data
+            self.i += 1
         if self.d[self.i:self.i + 2] != bytes((0xFF, 0xD0 + number)):
             raise ImageError('DAMAGED', 'JPEG 缺少重启标记')
         self.i += 2
 
+    def _check_padding(self):
+        if self.acc != (1 << self.n) - 1:
+            raise ImageError('DAMAGED', 'JPEG 扫描填充字节不合法')
+
     def finish(self):
+        self._check_padding()
         if any(b != 0xFF for b in self.d[self.i:self.end]):
             raise ImageError('DAMAGED', 'JPEG 图像数据多于声明的大小')
 
@@ -227,7 +244,7 @@ def _huffman(counts, values):
             if used >= len(values):
                 raise ImageError('DAMAGED', 'JPEG 解码表不合法')
             table[(length, code)], used, code = values[used], used + 1, code + 1
-        if code > 1 << length:
+        if code >= 1 << length:
             raise ImageError('DAMAGED', 'JPEG 解码表不合法')
         code <<= 1
     if used != len(values):
@@ -275,7 +292,7 @@ def _ac_first(bits, table, ss, se, mask, eobrun):
             bits.get(size)
             mask |= 1 << k
         elif run != 15:
-            return mask, (1 << run) + (bits.get(run) if run else 0)
+            return mask, (1 << run) + bits.get(run) - 1
         else:
             k += 15
         k += 1
@@ -292,11 +309,13 @@ def _ac_refine(bits, table, ss, se, mask, eobrun):
     while band is None:
         rs = bits.decode(table)
         run, size = rs >> 4, rs & 15
+        if size > 1:
+            raise ImageError('DAMAGED', 'JPEG 数据损坏')
         fresh = bool(size)
         if fresh:
             bits.get(1)  # sign; a new coefficient is always one bit at this level
         elif run != 15:
-            band = (1 << run) + (bits.get(run) if run else 0)
+            band = (1 << run) + bits.get(run) - 1
             break
         while True:
             if mask >> k & 1:
@@ -342,7 +361,9 @@ def _jpeg_frame(body, progressive):
         h, v = sampling >> 4, sampling & 15
         if not 1 <= h <= 4 or not 1 <= v <= 4 or h * v > 4:
             raise ImageError('DAMAGED', 'JPEG 采样因子不合法')
-        comps.append({'id': identity, 'h': h, 'v': v, 'tq': tq})
+        if tq > 3 or any(comp['id'] == identity for comp in comps):
+            raise ImageError('DAMAGED', 'JPEG 分量编号不合法')
+        comps.append({'id': identity, 'h': h, 'v': v, 'tq': tq, 'precision': [-1] * 64})
         hmax, vmax = max(hmax, h), max(vmax, v)
     if (count == 1 and (comps[0]['h'] != 1 or comps[0]['v'] != 1)) or sum(c['h'] * c['v'] for c in comps) > 10:
         raise ImageError('DAMAGED', 'JPEG 采样因子不合法')
@@ -358,14 +379,14 @@ def _jpeg_tables(body, into, marker):
         if marker == 0xDB:
             if selector >> 4:
                 raise ImageError('UNSUPPORTED', '不支持 16 位量化表')
-            if k + 65 > len(body):
+            if selector > 3 or k + 65 > len(body) or 0 in body[k + 1:k + 65]:
                 raise ImageError('DAMAGED', 'JPEG 量化表不完整')
             into[selector & 15] = True
             k += 65
         else:
             counts = body[k + 1:k + 17]
             total = sum(counts)
-            if not total or k + 17 + total > len(body):
+            if selector >> 4 > 1 or selector & 15 > 3 or not total or k + 17 + total > len(body):
                 raise ImageError('DAMAGED', 'JPEG 解码表不完整')
             into[(selector >> 4, selector & 15)] = _huffman(counts, body[k + 17:k + 17 + total])
             k += 17 + total
@@ -393,12 +414,16 @@ def _jpeg_scan(data, start, frame, tables, quant, restart, state):
     if not progressive:
         if (ss, se, ah, al) != (0, 63, 0, 0):
             raise ImageError('DAMAGED', 'JPEG 扫描参数不合法')
-    elif ss > se or se > 63 or ah not in (al, al + 1) or (ss == 0 and se) or (ss and count != 1):
+    # First scan of a band: Ah = 0; each refinement: Ah = Al + 1. DC bands end at 0; AC scans have one component.
+    elif ss > se or se > 63 or al > 13 or not (ah == 0 or ah == al + 1) or (ss == 0 and se) or (ss and count != 1):
         raise ImageError('DAMAGED', 'JPEG 扫描参数不合法')
     for comp, tdc, tac in comps:
-        if (ss == 0 and (0, tdc) not in tables) or (ss != 0 and (1, tac) not in tables) or (
-                not progressive and ((0, tdc) not in tables or (1, tac) not in tables)):
+        if (ss == 0 and not ah and (0, tdc) not in tables) or ((ss != 0 or not progressive) and (1, tac) not in tables):
             raise ImageError('DAMAGED', 'JPEG 缺少解码表')
+        precision = comp['precision']
+        if (ss and precision[0] == -1) or any(value != (ah if ah else -1) for value in precision[ss:se + 1]):
+            raise ImageError('DAMAGED', 'JPEG 扫描次序不合法')
+        precision[ss:se + 1] = [al] * (se - ss + 1)
     i = start + size
     while True:
         if i + 1 >= len(data):
@@ -420,12 +445,14 @@ def _jpeg_scan(data, start, frame, tables, quant, restart, state):
         columns, lines = -(-frame['width'] * comp['h'] // hmax), -(-frame['height'] * comp['v'] // vmax)
         units = -(-columns // 8) * -(-lines // 8)
     if progressive and ss:
-        state.setdefault(comps[0][0]['id'], [0] * units)
+        if comps[0][0]['id'] not in state:
+            state[comps[0][0]['id']] = [0] * units
     eobrun = 0
     for unit in range(units):
         if restart and unit and unit % restart == 0:
-            bits.restart((unit // restart - 1) % 7)
-            eobrun = 0
+            if eobrun:
+                raise ImageError('DAMAGED', 'JPEG 扫描跨越重启标记')
+            bits.restart((unit // restart - 1) % 8)
         for comp, tdc, tac in comps:
             for _ in range(comp['h'] * comp['v'] if count > 1 else 1):
                 if not progressive:
@@ -459,6 +486,8 @@ def _jpeg_scan(data, start, frame, tables, quant, restart, state):
                     masks, index = state[comp['id']], unit
                     masks[index], eobrun = (_ac_refine(bits, tables[(1, tac)], ss, se, masks[index], eobrun) if ah
                                             else _ac_first(bits, tables[(1, tac)], ss, se, masks[index], eobrun))
+    if eobrun:
+        raise ImageError('DAMAGED', 'JPEG 扫描块数不合法')
     bits.finish()
     return i
 
@@ -467,9 +496,11 @@ def _jpeg(data):
     if not data.startswith(b'\xff\xd8'):
         raise ImageError('FORMAT', '不是 JPEG 图片')
     out, tables, quant, state = [b'\xff\xd8'], {}, {}, {}
-    frame = restart = scans = orientation = adobe = None
+    frame = restart = scans = orientation = None
     i, n = 2, len(data)
     while True:
+        if i >= n or data[i] != 0xFF:
+            raise ImageError('DAMAGED', 'JPEG 缺少标记')
         while i < n and data[i] == 0xFF:
             i += 1
         if i >= n:
@@ -517,17 +548,13 @@ def _jpeg(data):
             # APPn and COM carry text, GPS, embedded thumbnails, XMP and profiles: none is kept.
             if marker == 0xE1 and body.startswith(b'Exif\x00\x00'):
                 orientation = _exif_orientation(body[6:]) or orientation
-            elif marker == 0xEE and body.startswith(b'Adobe') and len(body) == 12:
-                adobe = raw
         else:
             raise ImageError('DAMAGED', 'JPEG 标记不合法')
-    if frame is None or not scans:
+    if frame is None or not scans or any(comp['precision'][0] == -1 for comp in frame['comps']):
         raise ImageError('DAMAGED', 'JPEG 没有图像数据')
     head = out[:1]
     if orientation not in (None, 1):
         head.append(_orientation_tag(orientation))
-    if adobe:
-        head.append(adobe)
     return {'media_type': 'image/jpeg', 'width': frame['width'], 'height': frame['height'],
             'data': b''.join(head + out[1:])}
 
@@ -546,6 +573,8 @@ def process_image(data, media_type=None):
         raise ImageError('FORMAT', '仅支持 PNG 和 JPEG 图片')
     if media_type is not None and media_type != info['media_type']:
         raise ImageError('FORMAT', '文件内容和声明的格式不一致')
+    if len(info['data']) > MAX_IMAGE_BYTES:
+        raise ImageError('TOO_LARGE', '处理后的单张图片不能超过 4 MiB')
     info['sha256'] = hashlib.sha256(info['data']).hexdigest()
     return info
 
@@ -568,13 +597,14 @@ class ImageFiles:
             except FileExistsError:
                 pass
             info = path.lstat()
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
+            if stat.S_IMODE(info.st_mode) != 0o700 or not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid():
                 raise StoreError('CONFLICT', '图片目录不安全')
         return path
 
     @staticmethod
     def _check(info):
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid():
+        if (stat.S_IMODE(info.st_mode) != 0o600 or not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1 or info.st_uid != os.geteuid()):
             raise OSError('unsafe image file')
 
     def put_chunk(self, upload_id, seq, data):
@@ -587,7 +617,7 @@ class ImageFiles:
         return self._read(self.stage(upload_id) / f'{seq:02d}', size)
 
     def drop_stage(self, upload_id):
-        shutil.rmtree(self.root / 'stage' / upload_id, ignore_errors=True)
+        shutil.rmtree(self._directory('stage') / upload_id, ignore_errors=True)
 
     def _write(self, path, data):
         digest = hashlib.sha256(data).hexdigest()
@@ -597,13 +627,18 @@ class ImageFiles:
             if hashlib.sha256(self._read(path, len(data))).hexdigest() != digest:
                 raise StoreError('CONFLICT', '已存图片与摘要不符')
             return digest
-        fd, tmp = tempfile.mkstemp(dir=path.parent)
+        fd, tmp = tempfile.mkstemp(prefix='.pending-', dir=path.parent)
         try:
             with os.fdopen(fd, 'wb') as out:
                 out.write(data)
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(tmp, path)
+            sync_dir(path.parent)
+            sync_dir(path.parent.parent)
+            if path.parent.parent != self.root:
+                sync_dir(self.root)
+            sync_dir(self.root.parent)
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
@@ -645,13 +680,19 @@ class ImageFiles:
         base = self._directory('orig')
         found = set()
         for shard in base.iterdir():
-            if shard.is_dir() and not shard.is_symlink():
-                found.update(path.name.split('.')[0] for path in shard.glob('*.*'))
+            if re.fullmatch(r'[a-f0-9]{2}', shard.name):
+                self._directory('orig', shard.name)
+                for path in shard.iterdir():
+                    if path.name.startswith('.pending-'):
+                        path.unlink(missing_ok=True)
+                    elif re.fullmatch(r'[a-f0-9]{64}\.(png|jpg)', path.name) and path.name.startswith(shard.name):
+                        found.add(path.stem)
         return found - set(live)
 
     def stale_stages(self, live):
         base = self._directory('stage')
-        return {path.name for path in base.iterdir() if path.is_dir() and not path.is_symlink()} - set(live)
+        return {path.name for path in base.iterdir() if re.fullmatch(r'[a-f0-9]{32}', path.name)
+                and path.is_dir() and not path.is_symlink()} - set(live)
 
 
 # --- capability ----------------------------------------------------------------
@@ -661,20 +702,27 @@ def _evidence_sound(item, base):
     evidence file under `base` exists with the recorded digest; at least one must be an isolated
     recognition test. Help text, argument parsing, exit codes or previews are not evidence."""
     if (not isinstance(item, dict) or set(item) != {'cli', 'version', 'model', 'launch', 'max_images', 'formats', 'evidence'}
+            or not all(isinstance(item[key], str) and item[key].strip() for key in ('cli', 'version', 'model'))
             or item['launch'] not in ('new', 'resume') or type(item['max_images']) is not int
             or not 0 <= item['max_images'] <= MAX_IMAGES or not isinstance(item['formats'], list)
-            or not set(item['formats']) <= set(FORMATS) or not isinstance(item['evidence'], list) or not item['evidence']):
+            or not all(fmt in FORMATS for fmt in item['formats']) or (item['max_images'] and not item['formats'])
+            or len(item['formats']) != len(set(item['formats']))
+            or not isinstance(item['evidence'], list) or not item['evidence']):
         return False
     recognized = False
     for proof in item['evidence']:
         if (not isinstance(proof, dict) or set(proof) != {'kind', 'ref', 'sha256', 'verified_at'}
-                or not isinstance(proof['ref'], str) or not isinstance(proof['sha256'], str)
+                or not all(isinstance(value, str) and value for value in proof.values())
                 or not re.fullmatch(r'[a-f0-9]{64}', proof['sha256'])
                 or proof['ref'].startswith('/') or '..' in Path(proof['ref']).parts or '\\' in proof['ref']):
             return False
         try:
-            content = (base / proof['ref']).read_bytes()
-        except OSError:
+            stamp = datetime.fromisoformat(proof['verified_at'].replace('Z', '+00:00'))
+            path = (base / proof['ref']).resolve(strict=True)
+            if stamp.utcoffset() is None or not path.is_file() or not path.is_relative_to(base.resolve()):
+                return False
+            content = path.read_bytes()
+        except (OSError, ValueError, RuntimeError):
             return False
         if hashlib.sha256(content).hexdigest() != proof['sha256']:
             return False
@@ -687,43 +735,42 @@ def support_table(backend=None):
     `backend.image_support` as a mapping of the same rows; they go through the same checks."""
     table = getattr(backend, 'image_support', None)
     if table is not None:
-        items = table.values() if isinstance(table, dict) and all(isinstance(v, dict) for v in table.values()) else ()
-        return {(item['cli'], item['version'], item['model'], item['launch']): item for item in items if _evidence_sound(item, SUPPORT_TABLE.parent)}
-    try:
-        stamp = SUPPORT_TABLE.stat().st_mtime_ns
-    except OSError:
-        return {}
-    with _lock:
-        if _support_cache.get('stamp') == stamp:
-            return _support_cache['rows']
-    try:
-        document = json.loads(SUPPORT_TABLE.read_text(encoding='utf-8'))
-    except (OSError, ValueError):
-        document = {}
-    items = document.get('combinations') if isinstance(document, dict) else None
-    valid = {(item['cli'], item['version'], item['model'], item['launch']): item
-             for item in (items if isinstance(items, list) else []) if _evidence_sound(item, SUPPORT_TABLE.parent)}
-    with _lock:
-        _support_cache.update(stamp=stamp, rows=valid)
-    return valid
+        items = table.values()
+    else:
+        try:
+            document = json.loads(SUPPORT_TABLE.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return {}
+        items = document.get('combinations') if isinstance(document, dict) else None
+        if not isinstance(items, list):
+            return {}
+    rows, duplicates = {}, set()
+    for item in items:
+        if not _evidence_sound(item, SUPPORT_TABLE.parent):
+            continue
+        key = (item['cli'], item['version'], item['model'], item['launch'])
+        if key in rows:
+            duplicates.add(key)
+        rows[key] = item
+    return {key: value for key, value in rows.items() if key not in duplicates}
 
 
-def binding(backend, session):
+def binding(backend, session, *, before_turn=None):
     """What a capability is bound to: executor cli, installed version, model and launch mode."""
     store = backend.store
     bot = store.get_bot(session['bot_id'])
-    definition = store._session_bot_definition(session, bot) or bot['definition']
-    executor = next((item for item in definition['executors'] if item['cli'] == session['cli']), {})
+    definition = store._session_bot_definition(session, bot) or {}
+    executor = next((item for item in definition.get('executors', ()) if item['cli'] == session['cli']), {})
     earlier = rows(store, 'SELECT 1 FROM session_input_resources mine JOIN session_input_resources other'
                          ' ON other.resource_id=mine.resource_id JOIN session_turns t ON t.session_id=other.session_id'
-                         ' WHERE mine.session_id=? LIMIT 1', session['id'])
+                         ' WHERE mine.session_id=? AND t.id IS NOT ? LIMIT 1', session['id'], before_turn)
     return {'cli': session['cli'], 'version': getattr(connector(backend, session['cli']), 'version', None),
             'model': executor.get('model'), 'launch': 'resume' if earlier else 'new'}
 
 
-def capability(backend, session):
+def capability(backend, session, *, before_turn=None):
     """Unverified executors accept no images; the client shows the reason and keeps the draft."""
-    scope = binding(backend, session)
+    scope = binding(backend, session, before_turn=before_turn)
     view = {'state': 'unverified', 'reason': '这个执行器还没验证过看图，现在只能发文字', 'max_images': 0,
             'formats': list(FORMATS), 'max_bytes_per_image': MAX_IMAGE_BYTES, 'max_bytes_total': MAX_TOTAL_BYTES,
             'max_edge': MAX_EDGE, 'max_pixels': MAX_PIXELS, 'batch': 'all_or_nothing', 'binding': scope}
@@ -740,42 +787,53 @@ def capability(backend, session):
     return {**view, 'state': 'available', 'reason': None, 'max_images': row['max_images'], 'formats': row['formats']}
 
 
-def require_capability(backend, session, images):
+def require_capability(backend, session, images, *, before_turn=None):
     """Re-checked inside the send transaction: a changed capability refuses before anything is written."""
-    view = capability(backend, session)
+    view = capability(backend, session, before_turn=before_turn)
     if view['state'] != 'available':
         raise APIError(409, 'IMAGE_CAPABILITY_CHANGED', view['reason'])
     if len(images) > view['max_images']:
         raise APIError(409, 'IMAGE_CAPABILITY_CHANGED', f"这个执行器一次最多看 {view['max_images']} 张图片，现在是 {len(images)} 张")
+    if any(image.get('media_type') not in view['formats'] for image in images if 'media_type' in image):
+        raise APIError(409, 'IMAGE_CAPABILITY_CHANGED', '这个执行器不接收这种图片格式')
     return view
 
 
-def sweep(backend, force=False):
-    """Reclaim expired uploads and unbound images; files referenced by a bound image stay."""
-    if not force and time.monotonic() - _swept[0] < SWEEP_INTERVAL:
-        return None
-    _swept[0] = time.monotonic()
-    files, clock = ImageFiles(backend.data_dir), getattr(backend, 'image_now', None) or now
-    stale, digests = backend.store.images.expire(now=clock())
-    for upload_id in stale:
-        files.drop_stage(upload_id)
-    live = backend.store.images.referenced(digests)
-    files.remove_unreferenced(digests - live)
-    return len(stale)
+def sweep(backend):
+    """Reclaim expired uploads and retain any content that still has a live reference."""
+    files, store = ImageFiles(backend.data_dir), backend.store
+    # Serialize the file cleanup with upload completion and message binding.
+    with store._lock:
+        stale, digests = store.images.expire(now=clock(backend)())
+        for upload_id in stale:
+            files.drop_stage(upload_id)
+        files.remove_unreferenced(digests - store.images.referenced(digests))
+
+
+def _reap(backend):
+    while not backend.closing.wait(SWEEP_INTERVAL):
+        try:
+            sweep(backend)
+        except (OSError, StoreError):
+            _LOG.warning('Image cleanup could not finish')
 
 
 def startup(backend):
-    """Reclaim what an interrupted process left: stale stages and files no row references."""
-    files = ImageFiles(backend.data_dir)
-    sweep(backend, force=True)
+    """Reclaim leftover files and reconcile interrupted image delivery without replay."""
+    files, store = ImageFiles(backend.data_dir), backend.store
+    store.images.recover_delivery(now=now())
     try:
-        open_uploads = {row['id'] for row in rows(backend.store, "SELECT id FROM image_uploads WHERE state='open'")}
-        for upload_id in files.stale_stages(open_uploads):
-            files.drop_stage(upload_id)
-        live = {row['sha256'] for row in rows(backend.store, "SELECT DISTINCT sha256 FROM images")}
-        files.remove_unreferenced(files.orphans(live))
-    except OSError:
+        sweep(backend)
+        with store._lock:
+            open_uploads = {row['id'] for row in rows(store, "SELECT id FROM image_uploads WHERE state='open'")}
+            for upload_id in files.stale_stages(open_uploads):
+                files.drop_stage(upload_id)
+            live = {row['sha256'] for row in rows(store, "SELECT DISTINCT sha256 FROM images")}
+            files.remove_unreferenced(files.orphans(live))
+    except (OSError, StoreError):
         _LOG.warning('Image cleanup could not finish')
+    if not getattr(backend, '_image_reaper', None):
+        backend._image_reaper = backend.spawn(_reap, (backend,), name='anpai-image-gc')
 
 
 # --- HTTP operations -----------------------------------------------------------
@@ -786,17 +844,15 @@ def clock(backend):
 
 def _session(backend, params, headers):
     """Uploads and sends belong to the window principal of a human session."""
-    if headers.get('X-Anpai-Session'):
-        raise APIError(403, 'FORBIDDEN')
+    principal = caller(headers)
     session = backend.store.get_session(params['id'])
     if session['origin'] == 'event':
         raise APIError(403, 'FORBIDDEN')
-    return session, 'local'
+    return session, principal
 
 
 def get_capability(backend, params, query, body, headers):
     session, _ = _session(backend, params, headers)
-    sweep(backend)
     return 200, capability(backend, session)
 
 
@@ -824,12 +880,14 @@ def start_upload(backend, params, query, body, headers):
                             -(-body['total_bytes'] // MAX_CHUNK_BYTES), now=stamp(), expires_at=expires)
         return 201, {'upload_id': upload_id, 'state': 'open', 'chunk_max_bytes': MAX_CHUNK_BYTES,
                      'chunks': -(-body['total_bytes'] // MAX_CHUNK_BYTES), 'expires_at': expires}
-    return backend.once('post_session_image_uploads', params, headers, {**body, 'upload_id': upload_id}, run)[:2]
+    return backend.once('post_session_image_uploads', params, headers, body, run)[:2]
 
 
 def put_chunk(backend, params, query, body, headers):
     validate('ImageChunk', body)
     session, principal = _session(backend, params, headers)
+    if not re.fullmatch(r'[0-9]', params['index']) or int(params['index']) >= MAX_CHUNKS:
+        raise APIError(400, 'INVALID_REQUEST')
     try:
         index, raw = int(params['index']), base64.b64decode(body['data'], validate=True)
     except ValueError:
@@ -841,8 +899,10 @@ def put_chunk(backend, params, query, body, headers):
         upload = ledger.upload(params['upload_id'])
         if upload['session_id'] != session['id'] or upload['principal'] != principal:
             raise APIError(403, 'FORBIDDEN')
-        if upload['state'] != 'open' or upload['expires_at'] <= clock(backend)():
+        if upload['expires_at'] <= clock(backend)():
             raise APIError(410, 'CURSOR_EXPIRED', '这次上传已过期，请重新上传')
+        if upload['state'] != 'open':
+            raise APIError(409, 'CONFLICT', '这次上传已经完成')
         # Every chunk but the last has the full size, so the count cannot be padded or truncated.
         expected = MAX_CHUNK_BYTES if index < upload['chunks'] - 1 else upload['total_bytes'] - MAX_CHUNK_BYTES * (upload['chunks'] - 1)
         if not 0 <= index < upload['chunks'] or len(raw) != expected:
@@ -858,18 +918,28 @@ def put_chunk(backend, params, query, body, headers):
 def complete_upload(backend, params, query, body, headers):
     validate('ImageUploadComplete', body)
     session, principal = _session(backend, params, headers)
-    prepared = {}
+    upload_id = params['upload_id']
+    ledger, files = backend.store.images, ImageFiles(backend.data_dir)
 
-    def prepare(ledger, upload):
-        """Assembly, verification and files happen before the ledger transaction; stored files are
-        content addressed, so a retry that repeats this work changes nothing."""
-        files, pieces = ImageFiles(backend.data_dir), []
-        chunks = ledger.chunks(upload['id'])
+    def run():
+        upload = ledger.upload(upload_id)
+        if upload['session_id'] != session['id'] or upload['principal'] != principal:
+            raise APIError(403, 'FORBIDDEN')
+        stamp = clock(backend)()
+        if upload['expires_at'] <= stamp:
+            raise APIError(410, 'CURSOR_EXPIRED', '这次上传已过期，请重新上传')
+        if upload['state'] == 'completed':
+            image = ledger.image_of_upload(upload_id)
+            if image['upload_sha256'] != body['sha256']:
+                raise APIError(409, 'CONFLICT', '已完成上传的摘要不一致')
+            return 200, image_view(image)
+        chunks = ledger.chunks(upload_id)
         if set(chunks) != set(range(upload['chunks'])):
             raise APIError(409, 'CONFLICT', '图片还没有传完')
-        for seq in range(upload['chunks']):
-            piece = files.chunk(upload['id'], seq, chunks[seq]['bytes'])
-            if hashlib.sha256(piece).hexdigest() != chunks[seq]['sha256']:
+        pieces = []
+        for index, piece_info in chunks.items():
+            piece = files.chunk(upload_id, index, piece_info['bytes'])
+            if hashlib.sha256(piece).hexdigest() != piece_info['sha256']:
                 raise APIError(409, 'CONFLICT')
             pieces.append(piece)
         data = b''.join(pieces)
@@ -879,31 +949,19 @@ def complete_upload(backend, params, query, body, headers):
             info = process_image(data, upload['media_type'])
         except ImageError as exc:
             raise rejected(exc) from None
-        prepared.update(info, image_id=uuid_hex(), upload_id=upload['id'], upload_sha256=body['sha256'],
-                        upload_bytes=len(data), files=files, stored=files.save(info))
-        del data, pieces
+        files.save(info)
+        image_id = uuid_hex()
+        ledger.create_image({'id': image_id, 'session_id': session['id'], 'principal': principal,
+                             'upload_id': upload_id, 'created_at': stamp, 'expires_at': upload['expires_at'],
+                             'bytes': len(info['data']), 'upload_bytes': len(data), 'upload_sha256': body['sha256'],
+                             **{key: info[key] for key in ('media_type', 'width', 'height', 'sha256')}})
+        ledger.finish_upload(upload_id)
+        return 200, image_view(ledger.get_image(image_id))
 
-    def run():
-        ledger, stamp = backend.store.images, clock(backend)
-        upload = ledger.upload(params['upload_id'])
-        if upload['session_id'] != session['id'] or upload['principal'] != principal:
-            raise APIError(403, 'FORBIDDEN')
-        if upload['state'] == 'completed':
-            return 200, image_view(ledger.image_of_upload(upload['id']))
-        if upload['state'] != 'open' or upload['expires_at'] <= stamp():
-            raise APIError(410, 'CURSOR_EXPIRED', '这次上传已过期，请重新上传')
-        if not prepared:
-            prepare(ledger, upload)
-        created = stamp()
-        ledger.create_image({'id': prepared['image_id'], 'session_id': session['id'], 'principal': principal,
-                             'upload_id': upload['id'], 'created_at': created,
-                             'expires_at': _shift(created, UNBOUND_TTL), 'bytes': len(prepared['data']),
-                             **{key: prepared[key] for key in ('media_type', 'width', 'height', 'upload_bytes', 'upload_sha256')},
-                             'sha256': prepared['stored']})
-        ledger.finish_upload(upload['id'], now=created)
-        prepared['files'].drop_stage(upload['id'])
-        return 200, image_view(ledger.get_image(prepared['image_id']))
-    return backend.once('post_session_image_complete', params, headers, {'sha256': body['sha256']}, run)[:2]
+    status, view, fresh = backend.once('post_session_image_complete', params, headers, body, run)
+    if fresh:
+        files.drop_stage(upload_id)
+    return status, view
 
 
 def image_view(image):
@@ -916,9 +974,10 @@ def image_view(image):
 def get_image(backend, params, query, body, headers):
     """Authorized read of a normalized original; only the window reads images. A session callback
     has no image route: connectors receive short-lived copies from the service, never over HTTP."""
-    caller(headers)
+    session, principal = _session(backend, params, headers)
     image = backend.store.images.get_image(params['image_id'])
-    if image['session_id'] != params['id'] or (image['state'] != 'bound' and image['expires_at'] <= clock(backend)()):
+    if (image['session_id'] != session['id'] or image['principal'] != principal
+            or (image['state'] != 'bound' and image['expires_at'] <= clock(backend)())):
         raise APIError(404, 'NOT_FOUND')
     try:
         data = ImageFiles(backend.data_dir).load(image['sha256'], image['media_type'], image['bytes'])
@@ -928,31 +987,34 @@ def get_image(backend, params, query, body, headers):
                  'data': base64.b64encode(data).decode('ascii')}
 
 
-def bind_images(backend, session_id, principal, mid, refs):
-    """Inside the send transaction: every reference must name a ready, unexpired image of this
-    session and principal with the digest the client recorded, and the batch must fit the total."""
-    ledger = backend.store.images
-    found, total = [], 0
+def verify_batch(backend, session_id, principal, refs, formats):
+    """Validate every staged reference and persisted original before any message is written."""
+    ledger, files = backend.store.images, ImageFiles(backend.data_dir)
+    stamp = clock(backend)()
+    if len({ref['id'] for ref in refs}) != len(refs):
+        raise APIError(400, 'IMAGE_REJECTED', '同一个图片引用不能重复使用，请重新添加')
+    found, total, normalized_total = [], 0, 0
     for ref in refs:
         try:
             image = ledger.get_image(ref['id'])
         except StoreError:
             raise APIError(400, 'IMAGE_REJECTED', '图片引用无效或已过期，请重新添加') from None
-        if image['sha256'] != ref['sha256'] or image['state'] != 'ready' or image['expires_at'] <= clock(backend)():
-            raise APIError(400, 'IMAGE_REJECTED', '图片引用无效或已过期，请重新添加')
         if image['session_id'] != session_id or image['principal'] != principal:
             raise APIError(403, 'FORBIDDEN')
+        if image['sha256'] != ref['sha256'] or image['state'] != 'ready' or image['expires_at'] <= stamp:
+            raise APIError(400, 'IMAGE_REJECTED', '图片引用无效或已过期，请重新添加')
+        if image['media_type'] not in formats:
+            raise APIError(409, 'IMAGE_CAPABILITY_CHANGED', '这个执行器不接收这种图片格式')
         total += image['upload_bytes']
-        found.append(image)
-    if total > MAX_TOTAL_BYTES:
-        raise APIError(400, 'IMAGE_REJECTED', '这条消息的图片合计不能超过 8 MiB')
-    try:
-        ledger.bind(mid, session_id, principal, [image['id'] for image in found], now=clock(backend)())
-    except StoreError as exc:
-        if exc.code == 'FORBIDDEN':
-            raise APIError(403, 'FORBIDDEN') from None
-        raise APIError(400, 'IMAGE_REJECTED', '图片已经被另一条消息使用，请重新添加') from None
-    return [{'id': image['id'], 'sha256': image['sha256'], 'media_type': image['media_type']} for image in found]
+        normalized_total += image['bytes']
+        if max(total, normalized_total) > MAX_TOTAL_BYTES:
+            raise APIError(400, 'IMAGE_REJECTED', '这条消息的图片合计不能超过 8 MiB')
+        try:
+            files.load(image['sha256'], image['media_type'], image['bytes'])
+        except StoreError:
+            raise APIError(400, 'IMAGE_REJECTED', '图片已损坏，请重新上传') from None
+        found.append({key: image[key] for key in ('id', 'sha256', 'media_type')})
+    return found
 
 
 def message_images(backend, mid):
@@ -962,8 +1024,11 @@ def message_images(backend, mid):
 def turn_delivery(backend, turn_id, headers):
     """`delivery` is only reported for turns that carry images, and only to a client that
     declared the feature, so an older client never meets a field it cannot decode."""
-    found = backend.store.images.delivery(turn_id)
-    return found if found and headers.get(FEATURES) else None
+    return backend.store.images.delivery(turn_id) if wants_images(headers) else None
+
+
+def wants_images(headers):
+    return 'images' in {name.strip() for name in headers.get(FEATURES, '').split(',')}
 
 
 OPERATIONS = {

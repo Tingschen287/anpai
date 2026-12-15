@@ -5,21 +5,10 @@ without images still opens it. Files live under `<data_dir>/images/` and are
 named by content digest only; this module records references, bindings and the
 delivery state of a turn's images. It never stores image bytes.
 """
-import re
 import sqlite3
 from pathlib import Path
 
-from .sqlite import StoreError, _now
-
-_ID = re.compile(r"[0-9a-f]{32}\Z")
-_DIGEST = re.compile(r"[0-9a-f]{64}\Z")
-
-
-def _digest(value):
-    if not isinstance(value, str) or not _DIGEST.fullmatch(value):
-        raise StoreError("INVALID_REQUEST", "invalid digest")
-    return value
-
+from .sqlite import StoreError
 
 class ImageLedger:
     def __init__(self, store):
@@ -44,13 +33,13 @@ class ImageLedger:
     # -- uploads ---------------------------------------------------------
     def unbound_bytes(self, session_id, principal):
         return sum(row["total"] for row in self._rows(
-            "SELECT coalesce(sum(bytes),0) AS total FROM images WHERE state='ready' AND session_id=? AND principal=?"
+            "SELECT coalesce(sum(max(bytes,upload_bytes)),0) AS total FROM images WHERE state='ready' AND session_id=? AND principal=?"
             " UNION ALL SELECT coalesce(sum(total_bytes),0) FROM image_uploads WHERE state='open' AND session_id=? AND principal=?",
             session_id, principal, session_id, principal))
 
     def principal_unbound_bytes(self, principal):
         return sum(row["total"] for row in self._rows(
-            "SELECT coalesce(sum(bytes),0) AS total FROM images WHERE state='ready' AND principal=?"
+            "SELECT coalesce(sum(max(bytes,upload_bytes)),0) AS total FROM images WHERE state='ready' AND principal=?"
             " UNION ALL SELECT coalesce(sum(total_bytes),0) FROM image_uploads WHERE state='open' AND principal=?",
             principal, principal))
 
@@ -84,7 +73,7 @@ class ImageLedger:
         return {row["seq"]: row for row in self._rows(
             "SELECT seq,sha256,bytes FROM image_chunks WHERE upload_id=? ORDER BY seq", upload_id)}
 
-    def finish_upload(self, upload_id, *, now):
+    def finish_upload(self, upload_id):
         with self._write():
             self.store._conn.execute("UPDATE image_uploads SET state='completed' WHERE id=? AND state='open'", (upload_id,))
 
@@ -113,7 +102,6 @@ class ImageLedger:
     def bind(self, mid, session_id, principal, ids, *, now):
         """Bind ordered, ready, unexpired images of this session and principal to one message."""
         with self._write():
-            bound = []
             for position, image_id in enumerate(ids):
                 found = self.store._conn.execute(
                     "SELECT session_id,principal,state,expires_at FROM images WHERE id=?", (image_id,)).fetchone()
@@ -128,8 +116,6 @@ class ImageLedger:
                     (mid, position, image_id))
                 if updated.rowcount != 1:
                     raise StoreError("CONFLICT", "图片已经被另一条消息使用")
-                bound.append(position)
-            return bound
 
     def images_for_message(self, mid):
         return self._rows(
@@ -152,18 +138,18 @@ class ImageLedger:
                 "SELECT id FROM image_uploads WHERE state='open' AND expires_at<=?", now)]
             self.store._conn.execute("UPDATE image_uploads SET state='expired' WHERE state='open' AND expires_at<=?", (now,))
             expired = self._rows("SELECT id,sha256 FROM images WHERE state='ready' AND expires_at<=?", now)
-            ids = [row["id"] for row in expired]
-            if ids:
-                self.store._conn.execute(
-                    f"UPDATE images SET state='discarded' WHERE id IN ({','.join('?' * len(ids))})", ids)
-                self.store._conn.execute(
-                    f"DELETE FROM images WHERE id IN ({','.join('?' * len(ids))})", ids)
+            self.store._conn.execute("DELETE FROM images WHERE state='ready' AND expires_at<=?", (now,))
             self.store._conn.execute("DELETE FROM image_chunks WHERE upload_id IN (SELECT id FROM image_uploads WHERE state IN ('expired','completed') AND expires_at<=?)", (now,))
             self.store._conn.execute("DELETE FROM image_uploads WHERE state='expired' AND expires_at<=?", (now,))
             self.store._conn.execute("DELETE FROM image_uploads WHERE state='completed' AND expires_at<=?", (now,))
         return stale, {row["sha256"] for row in expired}
 
     # -- delivery --------------------------------------------------------
+    def recover_delivery(self, *, now):
+        with self._write():
+            self.store._conn.execute(
+                "UPDATE turn_image_delivery SET state='unconfirmed',reason='',updated_at=? WHERE state='pending'", (now,))
+
     def set_delivery(self, turn_id, state, reason="", *, now):
         with self._write():
             found = self.store._conn.execute("SELECT 1 FROM turn_image_delivery WHERE turn_id=?", (turn_id,)).fetchone()
