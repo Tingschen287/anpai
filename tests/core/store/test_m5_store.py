@@ -77,9 +77,9 @@ class M5StoreTests(unittest.TestCase):
                          ["m5_candidate_proposals", "m5_candidates_state", "m5_decision_projects",
                           "m5_decision_projects_project", "m5_event_consumptions", "m5_tasks_line",
                           "m5_workspace_check_details", "m5_workspace_check_event", "m5_workspace_projects"])
-        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 4)
         self.assertEqual([tuple(row) for row in db.execute("SELECT version,checksum FROM schema_migrations ORDER BY version")],
-                         [(1, "draft-1"), (2, "m3-1"), (3, "stream-retention-1")])
+                         [(1, "draft-1"), (2, "m3-1"), (3, "stream-retention-1"), (4, "turn-timing-1")])
         self.assertEqual(db.execute("PRAGMA foreign_key_check").fetchall(), [])
         self.assertEqual(self.store.m5.get_line("line-a"), self.line())
         self.assertEqual(self.store.m5.get_candidate("candidate-one")["state"], "proposed")
@@ -99,7 +99,7 @@ class M5StoreTests(unittest.TestCase):
         old.commit()
         old.close()
         self.store = Store(self.path, epoch="test")
-        self.assertEqual(self.store._conn.execute("PRAGMA user_version").fetchone()[0], 3)
+        self.assertEqual(self.store._conn.execute("PRAGMA user_version").fetchone()[0], 4)
         self.assertEqual(self.store.m5.get_line("line-old")["name"], "daily")
         self.assertEqual(self.store.m5.consumption("any", "line-old"), None)
 
