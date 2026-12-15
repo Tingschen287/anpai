@@ -352,6 +352,42 @@ private actor ParkedRefreshTransport: APITransport {
 }
 
 struct M3EventTests {
+    @MainActor @Test func anEventJumpUsesTheSameChoiceAndClosesTheChatCard() async throws {
+        struct Proof: HumanProofProviding {
+            func answer(decisionID: String, answer: String) async throws -> String {
+                Issue.record("Opening or selecting must not ask for proof")
+                throw HumanProofError.unavailable
+            }
+
+            func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String {
+                throw HumanProofError.unavailable
+            }
+        }
+
+        let fixture = try token()
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let transport = DetailTransport()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: fixture, transport: transport)
+        let model = ConversationModel(client: client, proof: Proof())
+        let decision = try decode(AnpaiAPI.Decision.self, [
+            "id": "d1", "event_id": "e1", "context": "下一步怎么处理？", "options": ["是", "否"],
+            "recommend": "是", "state": "open", "action": NSNull(), "action_approve_option": NSNull(),
+            "answer": NSNull(), "answered_by": NSNull(), "answered_via": NSNull()
+        ])
+        let linkedEvent = try decode(AnpaiAPI.Event.self, event("e1", links: [["decision_id": "d1"]]))
+        model.apply(.snapshot(.init(epoch: "fixture", high_watermark: 1,
+                                    objects: .init(bots: [], sessions: [], tasks: [], decisions: [decision], events: [linkedEvent]))))
+        #expect(model.openDecisionFromChat())
+        model.choose("否", for: decision.id)
+        model.events.select(linkedEvent.id)
+        try await BoundedWait.until("related event detail") { await model.events.waitForIdle() }
+        let linked = try #require(model.events.decisionIDs(model.decisions).first)
+        model.focusDecisionFromEvent(linked)
+        #expect(model.focusedDecisionID == decision.id && model.expandedDecision == nil)
+        #expect(model.choice(for: linked) == "否")
+        #expect(await transport.requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+
     @Test func eventDetailsWireManualTriageRetry() throws {
         let source = root.appendingPathComponent("mac/Sources/AnpaiShell/EventViews.swift")
         let view = try String(contentsOf: source, encoding: .utf8)

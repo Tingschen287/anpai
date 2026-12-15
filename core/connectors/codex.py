@@ -30,6 +30,7 @@ BYPASS = ("--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-ho
 
 
 class CodexConnector(ProcessLifecycle):
+    image_input = True
     interrupt_exit_codes = (1, -signal.SIGINT)
     external_isolation = 'none'
     """One `codex exec --json` process per turn. The service owns leases and the ledger.
@@ -78,12 +79,18 @@ class CodexConnector(ProcessLifecycle):
             raise ValueError("explicit model and reasoning effort required")
         return model, effort
 
-    def _argv(self, session):
+    def _argv(self, session, images=None):
         model, effort = self._explicit(session)
         # `--config` overrides this process only; it does not write ~/.codex.
         # `exec resume` has no -C/--color (codex-cli 0.165); the child cwd is the workspace.
-        shared = ["--json", "--skip-git-repo-check", "-m", model,
-                  "--config", f'model_reasoning_effort="{effort}"']
+        # Keep a flag immediately after the last --image value. Even a variadic
+        # option must not consume the resume thread id or the stdin placeholder.
+        shared = []
+        if images is not None:
+            for path in images.paths():
+                shared.extend(("--image", path))
+        shared.extend(("--json", "--skip-git-repo-check", "-m", model,
+                       "--config", f'model_reasoning_effort="{effort}"'))
         if session.native_id and not session.fresh:
             argv = [*self.command, "exec", "resume", *shared, session.native_id, "-"]
         else:
@@ -92,32 +99,38 @@ class CodexConnector(ProcessLifecycle):
             raise ValueError("confirmation bypass is not allowed")
         return argv
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal):
-        if not turn_id or not isinstance(text, str) or not text:
-            raise ValueError("turn id and nonempty text required")
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None):
+        if images is not None and session.external:
+            raise ConnectorError("EXTERNAL_ISOLATION_UNAVAILABLE")
+        if not turn_id or not isinstance(text, str) or (not text and images is None):
+            raise ValueError("turn id and text or images required")
         prompt = text.encode("utf-8")
-        if not prompt.endswith(b"\n"):
+        if prompt and not prompt.endswith(b"\n"):
             prompt += b"\n"
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._check(session, resource)
-            argv = self._argv(session)  # Refuse before a turn exists, so config is not consulted.
             old = self.gate.turns.get(resource)
             if (session.state != "idle" or
                     (old and (not old.drained.is_set() or old.state == "unknown"))):
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
+            argv = self._argv(session, images)
             if session.native_id and not session.fresh:
                 self._usage.setdefault(session.native_id, (None, None))
-            turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
+            turn = Turn(turn_id, session, lease_id=lease_id, generation=generation,
+                        principal=principal, images=images)
             turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
             if turn._rerun_input_guard is not None:
                 turn._rerun_input_guard.expect(len(prompt))
-            self.gate.turns[resource] = session.turn = turn
-            session.state = "busy"
             env = child_environment("codex", session.env)
             if session.codex_task_timing and env.get("CODEX_HOME"):
                 turn.codex_timing = CodexTiming(env["CODEX_HOME"])
+            if images is not None:
+                images.check_size(prompt)
+                images.check()  # The child can read the paths as soon as it starts.
+            self.gate.turns[resource] = session.turn = turn
+            session.state = "busy"
             try:
                 turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -126,7 +139,7 @@ class CodexConnector(ProcessLifecycle):
                     turn.root_identity = self._process_info(turn.process.pid)
                 except Exception:
                     turn.root_identity = None
-            except OSError:
+            except (OSError, ValueError):
                 if session.native_id:
                     self._usage[session.native_id] = (None, None)
                 self._unknown(turn, "spawn_failed")
@@ -134,7 +147,14 @@ class CodexConnector(ProcessLifecycle):
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
-            threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
+            try:
+                threading.Thread(target=self._run, args=(turn, prompt), daemon=True).start()
+            except Exception:
+                proc = turn.process
+                self._finish_lifecycle(turn, (proc.stdin, proc.stdout, proc.stderr), "thread_start_failed",
+                                       cleaned=False, detached=(), pending=None, map_record=None)
+                if images is None:
+                    raise
             return turn
 
     def interrupt(self, session, *, lease_id, generation, principal):
@@ -329,6 +349,9 @@ class CodexConnector(ProcessLifecycle):
                 self._finish(turn, False, seen)
             else:
                 err = raw.get("error") if isinstance(raw.get("error"), dict) else {}
+                if (turn.images is not None and not turn.result_seen
+                        and turn.cancel_at is None and err.get("code") == "unsupported_image"):
+                    turn.images.reject()
                 self._finish(turn, True, seen, err.get("message") or seen.get("error"))
         elif kind not in ("thread.started", "turn.started"):
             return

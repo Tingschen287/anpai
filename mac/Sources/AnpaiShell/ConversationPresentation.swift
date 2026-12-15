@@ -9,20 +9,24 @@ private extension AnpaiAPI.JSONValue {
 
 /// One line that says what a tool call did (C12). The order is fixed: a command first, then the
 /// supervisor's own five tools, the usual native tools, an outside tool, Codex's item types, the
-/// `kind` ACP and Grok send, the title the CLI gave itself, and a plain fallback. No identifier
-/// and no full path reaches the title; one call stays one line.
+/// `kind` ACP and Grok send, the title the CLI gave itself, and a plain fallback. File arguments
+/// show only the final path component. The collapsed line keeps just the action.
 enum ToolTitle {
-    static func call(_ payload: [String: AnpaiAPI.JSONValue]) -> String {
+    static func call(_ payload: [String: AnpaiAPI.JSONValue], showingArguments: Bool = true) -> String {
         let input = payload["input"]?.object ?? payload["rawInput"]?.object ?? [:]
         let name = payload["name"]?.string ?? payload["toolName"]?.string
-        if let command = commandLine(input, payload), let first = command.split(separator: "\n").first {
-            return whole("运行 " + first)
+        if let command = commandLine(input, payload) {
+            let first = plainLine(command)
+            return showingArguments && !first.isEmpty ? whole("运行 " + first) : "运行命令"
         }
-        if let name, name.hasPrefix("mcp__anpai__"), let title = supervisor(name, input: input) { return whole(title) }
-        if let name, let title = native(name, input: input) { return whole(title) }
-        if let name, let title = outside(name) { return whole(title) }
+        let arguments = showingArguments ? input : [:]
+        if let name, let title = supervisor(name, input: arguments) { return whole(title) }
+        if let name, let title = native(name, input: arguments) { return whole(title) }
+        if let name, let title = outside(name) { return showingArguments ? whole(title) : "用外接工具" }
         if let type = payload["type"]?.string, let title = codex(type) { return whole(title) }
-        if let kind = payload["kind"]?.string, kind != "other", let title = kindTitle(kind, payload: payload) { return whole(title) }
+        if let kind = payload["kind"]?.string,
+           let title = kindTitle(kind, payload: showingArguments ? payload : [:]) { return whole(title) }
+        guard showingArguments else { return "用了一个工具" }
         if let title = payload["title"]?.string, !title.isEmpty { return whole(title) }
         if let name, !name.isEmpty { return whole("用工具 " + name) }
         return "用了一个工具"
@@ -70,7 +74,7 @@ enum ToolTitle {
     /// Codex names its items by type. A command execution has already been read as a command.
     private static func codex(_ type: String) -> String? {
         switch type {
-        case "command_execution": return nil
+        case "command_execution": return "运行命令"
         case "file_change": return "改文件"
         // The fields that would name the server and the tool are not verified; the plain wording stands.
         case "mcp_tool_call": return "用外接工具"
@@ -121,19 +125,26 @@ enum ToolTitle {
 
     /// Only the last component of a path, so that no directory reaches the title.
     private static func lastComponent(_ path: String) -> String? {
-        let pieces = path.split(separator: "/", omittingEmptySubsequences: true)
-        guard let last = pieces.last, !last.isEmpty else { return nil }
+        let pieces = path.split(whereSeparator: { $0 == "/" || $0 == "\\" })
+        guard let last = pieces.last, last != ".", last != ".." else { return nil }
         return String(last)
     }
 
     private static func host(_ address: String) -> String? {
-        guard let components = URLComponents(string: address), let host = components.host, !host.isEmpty else { return nil }
+        guard let components = URLComponents(string: address), components.user == nil,
+              let scheme = components.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              let host = components.host, !host.isEmpty else { return nil }
         return host
     }
 
     /// An argument stays short; the whole line keeps the limit the title has always had.
-    private static func part(_ value: String) -> String { String(value.prefix(40)) }
-    private static func whole(_ value: String) -> String { String(value.prefix(100)) }
+    private static func part(_ value: String) -> String { String(plainLine(value).prefix(40)) }
+    private static func whole(_ value: String) -> String { String(plainLine(value).prefix(100)) }
+
+    private static func plainLine(_ value: String) -> String {
+        DisplayText.clean(value).split(whereSeparator: \.isNewline).first.map(String.init)?
+            .trimmingCharacters(in: .whitespaces) ?? ""
+    }
 }
 
 /// Whether the timeline follows new content to the bottom (C5、动效 B3). Only the rule and its
@@ -167,34 +178,132 @@ struct TimelineFollow: Equatable {
 }
 
 struct ToolActivity: Identifiable, Equatable {
-    let id: String
-    var title: String
+    private let scope: ConversationModel.TurnKey
+    private let toolID: String?
+    private let isACP: Bool
+    let eventID: String
+    private(set) var isCall: Bool
+    private(set) var action: String
     var call: String = ""
     var result: String = ""
+    var id: String { toolID ?? eventID }
+    var title: String { call.isEmpty ? action : call }
     enum Outcome {
         case completed, failed
         var displayText: String { self == .completed ? "完成" : "失败" }
     }
     var outcomeKind: Outcome?
     var outcome: String { outcomeKind?.displayText ?? "" }
+    var status: String { outcomeKind?.displayText ?? "结果待确认" }
 
-    /// `fallbackID` names a call the event does not name itself. The model passes the event's own
-    /// sequence, so rebuilding the table gives the same call the same identity every time (A5);
-    /// a caller that has nothing to pass gets a fresh one, as before.
+    /// The tool's identifier pairs events. The sequence identifies the displayed row even when
+    /// a result and a later call share the same tool identifier.
     static func record(_ event: AnpaiAPI.TurnEvent, in tools: inout [ToolActivity],
                        fallbackID: String = UUID().uuidString) {
-        let p = event.payload
-        let id = p["tool_use_id"]?.string ?? p["toolCallId"]?.string ?? p["item_id"]?.string ?? p["id"]?.string
-        let json = (try? JSONEncoder().encode(p)).flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        if event.kind == "tool_call" {
-            tools.append(ToolActivity(id: id ?? fallbackID, title: ToolTitle.call(p), call: json))
+        let payload = event.payload
+        let scope = ConversationModel.TurnKey(sessionID: event.session_id, turnID: event.turn_id)
+        let update = payload["sessionUpdate"]?.string
+        let acpID: String?
+        if update == "tool_call" || update == "tool_call_update",
+           let id = payload["toolCallId"]?.string, !id.isEmpty {
+            acpID = id
         } else {
-            let index = id.flatMap { key in tools.lastIndex { $0.id == key } }
-                ?? (id == nil ? tools.lastIndex { $0.result.isEmpty } : nil)
-            let failed = p["is_error"]?.bool == true || ["failed", "error"].contains(p["status"]?.string ?? "")
-            if let index { tools[index].result = json; tools[index].outcomeKind = failed ? .failed : .completed }
-            else { tools.append(ToolActivity(id: id ?? fallbackID, title: "工具结果", result: json, outcomeKind: failed ? .failed : .completed)) }
+            acpID = nil
         }
+        let toolID = acpID ?? ["tool_use_id", "toolCallId", "item_id", "id"].lazy
+            .compactMap { payload[$0]?.string }.first { !$0.isEmpty }
+        let acpIndex = acpID.flatMap { id in
+            tools.lastIndex { $0.scope == scope && $0.isACP && $0.toolID == id }
+        }
+        if event.kind == "tool_call" {
+            // ACP reports progress as a call event. Keep the original call's label, and
+            // keep any result already received for this ID when the call itself arrives late.
+            if let acpIndex, tools[acpIndex].isCall, update == "tool_call_update" { return }
+            let action = ToolTitle.call(payload, showingArguments: false)
+            let title = ToolTitle.call(payload)
+            let call = title == action ? "" : title
+            if let acpIndex {
+                tools[acpIndex].isCall = true
+                tools[acpIndex].action = action
+                tools[acpIndex].call = call
+            } else {
+                tools.append(ToolActivity(scope: scope, toolID: toolID, isACP: acpID != nil, eventID: fallbackID,
+                                          isCall: true, action: action, call: call))
+            }
+        } else if event.kind == "tool_result" {
+            let index = acpID != nil ? acpIndex : tools.lastIndex { tool in
+                guard tool.scope == scope else { return false }
+                if let toolID { return tool.toolID == toolID }
+                return tool.isCall && tool.outcomeKind == nil
+            }
+            let result = resultText(payload)
+            let failed = payload["is_error"]?.bool == true ||
+                ["failed", "error", "cancelled", "declined"].contains(payload["status"]?.string ?? "")
+            let outcome: Outcome = failed ? .failed : .completed
+            if let index {
+                tools[index].result = result
+                tools[index].outcomeKind = outcome
+            } else {
+                tools.append(ToolActivity(scope: scope, toolID: toolID, isACP: acpID != nil, eventID: fallbackID,
+                                          isCall: false, action: "工具结果", result: result, outcomeKind: outcome))
+            }
+        }
+    }
+
+    private static func resultText(_ payload: [String: AnpaiAPI.JSONValue]) -> String {
+        let text: String
+        switch payload["type"] ?? payload["sessionUpdate"] {
+        case nil, .string("tool_result"), .string("tool_call"), .string("tool_call_update"):
+            let content = payload["content"]
+            text = content?.string ?? content?.array?.compactMap { block -> String? in
+                guard let fields = block.object else { return nil }
+                let body = fields["type"]?.string == "content" ? fields["content"]?.object : fields
+                return body?["type"]?.string == "text" ? body?["text"]?.string : nil
+            }.joined(separator: "\n") ?? ""
+        case .string("command_execution"):
+            text = payload["aggregated_output"]?.string ?? ""
+        default:
+            return ""
+        }
+        let cleaned = DisplayText.clean(text).trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefix = cleaned.prefix(600)
+        return prefix.endIndex == cleaned.endIndex ? cleaned : String(prefix) + "…"
+    }
+}
+
+struct TurnSteps: Equatable {
+    let title: String?
+    let status: String?
+    let duration: String?
+
+    /// The caller can supply the output of formatTurnDuration once measured durations are wired in.
+    init(_ tools: [ToolActivity], formattedDuration: String? = nil) {
+        duration = formattedDuration.map { "用时 " + $0 }
+        let calls = tools.filter(\.isCall)
+        let results = tools.count - calls.count
+        let completed = calls.count { $0.outcomeKind == .completed }
+        let failed = calls.count { $0.outcomeKind == .failed }
+        let unconfirmed = calls.count - completed - failed
+        switch calls.count {
+        case 0:
+            title = results == 0 ? nil : "工具结果"
+        case 1:
+            title = calls.first?.action
+        case _ where completed > 0:
+            title = "完成 \(completed) 个步骤"
+        default:
+            title = "\(calls.count) 个步骤"
+        }
+
+        var counts: [String] = []
+        if calls.count == 1, let call = calls.first {
+            counts.append(call.status)
+        } else {
+            if failed > 0 { counts.append("\(failed) 个失败") }
+            if unconfirmed > 0 { counts.append("\(unconfirmed) 个结果待确认") }
+        }
+        if results > 0 { counts.append("\(results) 条未配对结果") }
+        status = counts.isEmpty ? nil : counts.joined(separator: " · ")
     }
 }
 
@@ -232,6 +341,32 @@ enum ConversationRow: Identifiable, Equatable {
 }
 
 extension ConversationModel {
+    /// Only a unique local question and its durable handoff can authorize formatting.
+    /// Resumed conversations share a timeline, but each pair must belong to one human session.
+    static func confirmedReplies(_ records: [AnpaiAPI.SessionMessage], sessions: [AnpaiAPI.Session],
+                                 statuses: [AnpaiAPI.SessionTurn], turns: [Turn], excluded: Set<String>) -> Set<String> {
+        let pairs = Dictionary(grouping: records, by: \.turn_id)
+        let bySession = Dictionary(grouping: sessions, by: \.id)
+        let byTurn = Dictionary(grouping: turns, by: \.id)
+        var result = Set<String>()
+        for status in statuses {
+            guard !status.id.isEmpty, status.state == "succeeded",
+                  let matches = bySession[status.session_id], matches.count == 1,
+                  let session = matches.first, !session.bot_id.isEmpty,
+                  let owners = byTurn[status.id], owners.count == 1, let turn = owners.first,
+                  turn.sessionID == session.id, turn.state == status.state, turn.kind == .conversation,
+                  let pair = pairs[status.id], pair.count == 2 else { continue }
+            let input = pair[0], reply = pair[1]
+            guard input.seq < reply.seq, !excluded.contains(input.message.mid), !excluded.contains(reply.message.mid),
+                  turn.inputMID == nil || turn.inputMID == input.message.mid,
+                  input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id),
+                  reply.isDirectOwnerMessage(in: session, kind: "handoff", from: session.bot_id, to: "local")
+            else { continue }
+            result.insert(reply.message.mid)
+        }
+        return result
+    }
+
     var conversationRows: [ConversationRow] {
         var rows: [ConversationRow] = [], used: Set<String> = []
         func attach(_ id: String, turnID: String?) {
@@ -306,6 +441,15 @@ enum ChatPage { case unopened, waiting, empty, failed, messages }
 enum ChatBanner { case offline, interrupted, lease, inbox, missing }
 
 enum ChatInput {
+    static func deliveryLine(_ delivery: AnpaiAPI.ImageDelivery) -> String? {
+        switch delivery.state {
+        case .pending: "图片正在交付"
+        case .delivered: nil
+        case .rejected: "图片未送达：" + (delivery.reason ?? "对方未接收")
+        case .unconfirmed: "图片送达未确认"
+        }
+    }
+
     enum Action { case native, send, explain, ignore }
 
     static func action(marked: Bool, shift: Bool, text: String, hasImages: Bool = false,

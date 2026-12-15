@@ -21,6 +21,22 @@ final class ConversationModel {
         var turnID: String? = nil
         var failedBody: AnpaiAPI.Ref? = nil
         var dayStart: String? = nil
+        var source: AnpaiAPI.SessionMessage? = nil
+        private(set) var confirmedReply = false
+        private(set) var richText: ChatRichText? = nil
+
+        // Parse once on receipt (or body retry), never on each streamed chunk or SwiftUI redraw.
+        mutating func applyReceipt(_ confirmed: Set<String>) {
+            confirmedReply = !outgoing && source?.message.mid == id && source?.turn_id == turnID
+                && turnID != nil && confirmed.contains(id)
+            richText = confirmedReply && failedBody == nil ? ChatRichText.parse(text) : nil
+        }
+
+        mutating func restoreBody(_ value: String) {
+            text = value
+            failedBody = nil
+            richText = confirmedReply ? ChatRichText.parse(value) : nil
+        }
     }
     /// Metadata survives a failed body read so a successful retry can supply the same preview.
     private struct ReplyStamp: Equatable {
@@ -101,6 +117,7 @@ final class ConversationModel {
         var failureReason: String?
         var inputMID: String?
         var kind: Kind = .unknown
+        var key: TurnKey { TurnKey(sessionID: sessionID, turnID: id) }
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
     }
     /// One message from the moment Send is pressed: its mid is its identity until the history
@@ -110,11 +127,13 @@ final class ConversationModel {
         let id: String, botID: String, sessionID: String
         let text: String
         var phase: Phase
+        var failure: String? = nil
+        var imageRefs: [AnpaiAPI.ImageRef]? = nil
         var line: String? {
             switch phase {
             case .sending: "发送中"
             case .sent: nil
-            case .failed: "没送到"
+            case .failed: failure ?? "没送到"
             case .sendUnconfirmed: "还没确认消息送到"
             }
         }
@@ -124,11 +143,13 @@ final class ConversationModel {
     }
     private struct DraftState {
         var text = ""
+        var pictures = [ChatPicture]()
         var version = 0
     }
     private struct PendingSend {
         let sessionID: String, input: AnpaiAPI.MessageInput, key: String
         let draftKey: DraftKey
+        let clearedVersion: Int?
     }
     private struct PendingAnswer {
         let decisionID: String, body: AnpaiAPI.AnswerInput
@@ -158,7 +179,7 @@ final class ConversationModel {
         let body: AnpaiAPI.SessionInput, key: String
         let conversationKey: DraftKey, originSessionID: String?
     }
-    private struct TurnKey: Hashable {
+    struct TurnKey: Hashable {
         let sessionID: String, turnID: String
     }
     private struct PendingInterrupt {
@@ -224,6 +245,7 @@ final class ConversationModel {
     private var answerIntents: [String: String] = [:]
     private var answerNotices: [String: String] = [:]
     private var answerBusy: Set<String> = []
+    private var checkingAnswers: Set<String> = []
     private var lastAnswerNoticeID: String?
     private var pendingResumes: [String: PendingResume] = [:]
     private var inboxRecovery: InboxRecovery?
@@ -314,6 +336,172 @@ final class ConversationModel {
     private var notices: [DraftKey: Notice] = [:]
     private var streamNotice: Notice?
     private var drafts: [DraftKey: DraftState] = [:]
+    // Only the text and completed batches belong to a draft. Outstanding imports belong to one editor lifetime.
+    private(set) var editorID = UUID()
+    private(set) var pictureIssue: String?
+    private var imports = 0
+    private var importTail: Task<Void, Never>?
+    private var capability: AnpaiAPI.ImageCapability?
+    private var capabilityID = UUID()
+    private(set) var originals: [String: [ChatPicture]] = [:]
+    private var deliveryByTurn: [TurnKey: AnpaiAPI.ImageDelivery] = [:]
+    private var sentTurns: [TurnKey: String] = [:]
+    private var restartIssue: [String: String] = [:]
+
+    var draftPictures: [ChatPicture] { selectedDraftKey.flatMap { drafts[$0]?.pictures } ?? [] }
+    var draftVersion: Int { selectedDraftKey.flatMap { drafts[$0]?.version } ?? 0 }
+    var pictureAccessIssue: String? {
+        guard let session = selectedSession, session.bot_id == selectedBotID else { return "先启动会话" }
+        return !canType || session.state == "ended" ? "这个会话只读" : nil
+    }
+    var pictureBlock: String? {
+        if imports > 0 { return "正在检查图片" }
+        guard !draftPictures.isEmpty else { return nil }
+        if let issue = pictureAccessIssue { return issue }
+        guard let capability else { return "还不能确认能否看图" }
+        return capability.block(draftPictures)
+    }
+    private func resetEditor() {
+        editorID = UUID()
+        imports = 0
+        importTail = nil
+        pictureIssue = nil
+        capability = nil
+        capabilityID = UUID()
+    }
+
+    @discardableResult
+    func addPictures(_ sources: [PictureSource]) -> Task<Void, Never>? {
+        guard !sources.isEmpty else { return nil }
+        if let reason = pictureAccessIssue { pictureIssue = reason; return nil }
+        guard let key = selectedDraftKey else { return nil }
+        let editor = editorID, previous = importTail
+        imports += 1
+        let task = Task { [weak self] in
+            await previous?.value
+            guard self?.editorID == editor else { return }
+            let result: Result<[ChatPicture], Error>
+            do { result = .success(try await PictureSource.batch(sources)) }
+            catch { result = .failure(error) }
+            guard let self, self.editorID == editor, self.selectedDraftKey == key else { return }
+            defer { self.imports -= 1 }
+            if let reason = self.pictureAccessIssue { self.pictureIssue = reason; return }
+            do {
+                var state = self.drafts[key] ?? DraftState()
+                let all = state.pictures + (try result.get())
+                guard all.count <= 4 else { throw PictureError("一次最多发 4 张图片") }
+                guard all.reduce(0, { $0 + $1.bytes.count }) <= 2 * ChatPicture.limit else {
+                    throw PictureError("图片合计不能超过 8 MB")
+                }
+                state.pictures = all
+                state.version += 1
+                self.drafts[key] = state
+                self.pictureIssue = nil
+                await self.refreshPictures()
+            } catch {
+                self.pictureIssue = (error as? PictureError)?.reason ?? "图片读取失败，请重新选择"
+            }
+        }
+        importTail = task
+        return task
+    }
+
+    func waitForPictures() async { await importTail?.value }
+
+    func removePicture(_ id: UUID) {
+        guard let key = selectedDraftKey, var state = drafts[key], pictureAccessIssue == nil,
+              let i = state.pictures.firstIndex(where: { $0.id == id }) else { return }
+        state.pictures.remove(at: i)
+        state.version += 1
+        drafts[key] = state
+        pictureIssue = nil
+    }
+
+    // A failed message may be retried while the composer contains an unrelated draft.
+    // Check the actual retry batch, including after a model or launch-mode change.
+    private func canRetryPictures(_ pictures: [ChatPicture], session: String) async -> Bool {
+        let editor = editorID
+        guard selectedSessionID == session, pictureAccessIssue == nil, connection == .connected else { return false }
+        let value = try? await client.get(["v1", "sessions", session, "images", "capability"], as: AnpaiAPI.ImageCapability.self)
+        guard editor == editorID, selectedSessionID == session, pictureAccessIssue == nil else { return false }
+        guard let value else { pictureIssue = "还不能确认能否看图"; return false }
+        if let issue = value.block(pictures) { pictureIssue = issue; return false }
+        pictureIssue = nil
+        return true
+    }
+
+    func refreshPictures() async {
+        guard let session = selectedSessionID, !draftPictures.isEmpty else { return }
+        let request = UUID()
+        capabilityID = request
+        capability = nil
+        let value = try? await client.get(["v1", "sessions", session, "images", "capability"], as: AnpaiAPI.ImageCapability.self)
+        guard capabilityID == request, selectedSessionID == session else { return }
+        capability = value
+    }
+
+    private func recordDelivery(_ turn: AnpaiAPI.SessionTurn) {
+        let key = TurnKey(sessionID: turn.session_id, turnID: turn.id)
+        if let delivery = turn.delivery {
+            let old = deliveryByTurn[key]?.state
+            if old != .delivered && old != .rejected && !(old == .unconfirmed && delivery.state == .pending) {
+                deliveryByTurn[key] = delivery
+            }
+        }
+        let state = deliveryByTurn[key]?.state
+        if let mid = sentTurns[key], state == .delivered || (turn.state == "succeeded" && state != .rejected) {
+            originals.removeValue(forKey: mid)
+            sentTurns.removeValue(forKey: key)
+        }
+    }
+
+    func pictureDelivery(_ row: History) -> AnpaiAPI.ImageDelivery? {
+        guard let record = row.source, record.message.images != nil, let turn = record.turn_id else { return nil }
+        return deliveryByTurn[TurnKey(sessionID: record.session_id, turnID: turn)]
+    }
+
+    func verifyPictures(_ row: History) async {
+        guard let session = selectedSessionID, row.source?.message.images != nil,
+              history.contains(where: { $0.id == row.id }) else { return }
+        await loadHistory(session)
+    }
+
+    func retryPictures(_ row: History) async {
+        guard let session = selectedSession, row.source?.session_id == session.id,
+              pictureDelivery(row)?.state == .rejected, row.failedBody == nil, canSend,
+              let refs = row.source?.message.images, !refs.isEmpty else { return }
+        let editor = editorID
+        do {
+            var pictures = originals[row.id] ?? []
+            if pictures.isEmpty {
+                for ref in refs { pictures.append(try await client.original(ref, session: session.id)) }
+            }
+            guard editorID == editor, canSend, await canRetryPictures(pictures, session: session.id),
+                  canSend, pictureDelivery(row)?.state == .rejected else { return }
+            await submitNew(row.text, to: session, pictures: pictures)
+        } catch {
+            if editorID == editor { pictureIssue = "图片读取失败，请重读后再试" }
+        }
+    }
+
+    // Persist only the original identifiers and normalized digests, never a draft or an upload reference.
+    private static let journalKey = "chatPendingPictures"
+    private var journal: [String: [String]] = [:] {
+        didSet { sessionDefaults?.set(journal, forKey: Self.journalKey) }
+    }
+    private func checkJournal(_ session: String, records: [AnpaiAPI.SessionMessage]) {
+        guard let entry = journal[session], let mid = entry.first, pendingSends[session] == nil else { return }
+        if records.contains(where: { $0.session_id == session && $0.message.mid == mid &&
+            $0.turn_id != nil && $0.message.thread == session && $0.message.to == selectedBotID &&
+            $0.message.kind == "question" && $0.message.trust == "owner" && $0.message.from == "local" &&
+            $0.message.images?.map(\.sha256) == Array(entry.dropFirst()) }) {
+            journal[session] = nil
+            restartIssue[session] = nil
+        } else {
+            restartIssue[session] = "上次图片消息未确认，请核对历史，未送达需重新添加图片"
+        }
+    }
+
     private var selectedDraftKey: DraftKey? {
         selectedBotID.map { DraftKey(botID: $0, sessionID: selectedSessionID) }
     }
@@ -330,12 +518,13 @@ final class ConversationModel {
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
     var focusedDecisionID: String?
+    private var expandedDecisionID: String?
     /// The option picked on each open card. Picking only selects; the card's own button submits it.
     private var decisionChoices: [String: String] = [:]
     /// A decision snapshot has been applied at least once, whole or not.
     private var decisionsRead = false
-    var selectedBotID: String?
-    var selectedSessionID: String?
+    var selectedBotID: String? { didSet { if oldValue != selectedBotID { resetEditor() } } }
+    var selectedSessionID: String? { didSet { if oldValue != selectedSessionID { resetEditor() } } }
     var history: [History] = []
     var turns: [Turn] = []
     var draft: String {
@@ -347,7 +536,7 @@ final class ConversationModel {
             state.text = newValue; state.version += 1; drafts[key] = state
         }
     }
-    var connection: ConnectionState = .connecting
+    var connection: ConnectionState = .connecting { didSet { if oldValue != connection { resetEditor() } } }
     var conversationMessage: String? {
         selectedDraftKey.flatMap { notices[$0]?.text } ?? streamNotice?.text
     }
@@ -379,7 +568,7 @@ final class ConversationModel {
         selectedSessionID.flatMap { leases[leaseOwner($0)]?.uncertain } ?? false
     }
     var leaseHolder: String?
-    var isReadOnly = false
+    var isReadOnly = false { didSet { if oldValue != isReadOnly { resetEditor() } } }
     var retrySendAvailable: Bool { selectedSessionID.flatMap { pendingSends[$0] } != nil }
     var retryAnswerAvailable: Bool { !pendingAnswers.isEmpty || !answerIntents.isEmpty }
     func retryAnswerAvailable(for decisionID: String) -> Bool {
@@ -387,6 +576,24 @@ final class ConversationModel {
     }
     func answerIsBusy(_ decisionID: String) -> Bool { answerBusy.contains(decisionID) }
     func answerMessage(_ decisionID: String) -> String? { answerNotices[decisionID] }
+
+    enum AnswerPhase: Equatable {
+        case ready, confirming, submitting, checking, needsConfirmation, unconfirmed
+
+        var locksOptions: Bool {
+            switch self {
+            case .confirming, .submitting, .checking, .unconfirmed: true
+            case .ready, .needsConfirmation: false
+            }
+        }
+    }
+
+    func answerPhase(for decisionID: String) -> AnswerPhase {
+        if checkingAnswers.contains(decisionID) { return .checking }
+        if answerIsBusy(decisionID) { return answerUnconfirmed(decisionID) ? .submitting : .confirming }
+        if answerUnconfirmed(decisionID) { return .unconfirmed }
+        return answerRequiresConfirmation(for: decisionID) ? .needsConfirmation : .ready
+    }
     /// An answer was sent and its result is not confirmed: the card keeps its option until it is.
     func answerUnconfirmed(_ decisionID: String) -> Bool { pendingAnswers[decisionID] != nil }
     /// `partial`: being read again (a snapshot re-read, or a stream gap). `unreadable`: the latest snapshot
@@ -395,11 +602,30 @@ final class ConversationModel {
     /// Counts and「都定完了」need the whole list: a complete snapshot and no stream gap left to read again.
     var decisionsReadState: DecisionsReadState {
         if unreadableDecisions > 0 { return snapshotRereading ? .partial : .unreadable(unreadableDecisions) }
+        if !checkingAnswers.isEmpty { return .partial }
         if decisionSnapshotCursor != nil && decisionCalibrationPending == nil { return .complete }
         return decisionsRead ? .partial : .reading
     }
     var openDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state == "open" } }
     var settledDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state != "open" } }
+    var expandedDecision: AnpaiAPI.Decision? { decisions.first { $0.id == expandedDecisionID } }
+
+    /// Called by the pinned row. Stream updates and snapshots never open a card.
+    func openDecisionFromChat() -> Bool {
+        guard pendingDecisionCount == 1, let only = openDecisions.first else {
+            closeExpandedDecision()
+            return false
+        }
+        expandedDecisionID = only.id
+        return true
+    }
+
+    func closeExpandedDecision() { expandedDecisionID = nil }
+
+    func focusDecisionFromEvent(_ id: String) {
+        closeExpandedDecision()
+        focusedDecisionID = id
+    }
     /// How many decisions wait for an answer; nil until the list has been read whole.
     var pendingDecisionCount: Int? { decisionsReadState == .complete ? openDecisions.count : nil }
     /// The rail's dot on 对话: a readable decision waits, even before the whole list arrives.
@@ -491,6 +717,7 @@ final class ConversationModel {
     func prepareForLaunch(leadID: String, defaults: UserDefaults?) {
         guard !sawFirstSnapshot else { return }
         sessionDefaults = defaults
+        journal = defaults?.dictionary(forKey: Self.journalKey) as? [String: [String]] ?? [:]
         rememberedSessions = defaults?.dictionary(forKey: Self.memoryKey) as? [String: String] ?? [:]
         // Resolve this before the first history request, not after briefly opening the first bot.
         selectedBotID = leadID
@@ -520,7 +747,7 @@ final class ConversationModel {
     }
     var activeTurn: Turn? { currentTurns.last { $0.sessionID == selectedSessionID && ["running", "cancel_pending", "unknown"].contains($0.state) } }
     var canSend: Bool {
-        connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil
+        pictureBlock == nil && connection == .connected && selectedSession?.state == "idle" && !busy && !isReadOnly && activeTurn == nil
             && selectedSessionID.flatMap({ pendingSends[$0] }) == nil
     }
     /// Echoes of the selected conversation that its history does not carry yet.
@@ -542,7 +769,9 @@ final class ConversationModel {
     /// Why text that is in the box cannot be sent now; the first case that holds. With no conversation,
     /// or an ended one, there is nothing to send to and the start button in the top bar is the way on.
     var sendBlockedReason: String? {
-        guard canType, !canSend, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        if let issue = pictureIssue ?? pictureBlock { return issue }
+        if let session = selectedSessionID, draftPictures.isEmpty, let issue = restartIssue[session] { return issue }
+        guard canType, !canSend, !draftPictures.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let state = selectedSession?.state, state != "ended" else { return nil }
         if connection != .connected { return "连上本机服务后再发" }
         if selectedSessionID.flatMap({ pendingSends[$0] }) != nil { return "上一条还在发，等一下" }
@@ -669,6 +898,7 @@ final class ConversationModel {
             let cursor = AnpaiAPI.Cursor(epoch: snapshot.epoch, seq: snapshot.high_watermark)
             let previousEpoch = replayCursor?.epoch ?? sessionSnapshotCursor?.epoch ?? decisionSnapshotCursor?.epoch
             if previousEpoch != snapshot.epoch {
+                resetEditor()
                 for i in turns.indices { turns[i].tools = []; turns[i].toolEvents = [:] }
                 streamGaps.removeAll()
                 seenStreamGaps.removeAll()
@@ -677,6 +907,7 @@ final class ConversationModel {
                 unreadPreview = nil
                 sessions.removeAll(); streamSessionCursors.removeAll(); sessionSnapshotCursor = nil
                 decisions.removeAll(); streamDecisionCursors.removeAll(); decisionSnapshotCursor = nil
+                closeExpandedDecision()
                 calibrationPending = calibrationPending.filter { $0.value.epoch == snapshot.epoch }
                 if decisionCalibrationPending?.epoch != snapshot.epoch { decisionCalibrationPending = nil }
                 cancelCalibration()
@@ -888,13 +1119,16 @@ final class ConversationModel {
     private func recordTool(_ event: AnpaiAPI.TurnEvent, seq: Int, index: Int) {
         guard turns[index].toolEvents[seq] == nil else { return }
         turns[index].toolEvents[seq] = event
+        turns[index].tools = Self.rebuildTools(turns[index].toolEvents)
+    }
+
+    /// Use stream order for pairing, including when a replay supplies an earlier event.
+    static func rebuildTools(_ events: [Int: AnpaiAPI.TurnEvent]) -> [ToolActivity] {
         var tools: [ToolActivity] = []
-        for key in turns[index].toolEvents.keys.sorted() {
-            if let item = turns[index].toolEvents[key] {
-                ToolActivity.record(item, in: &tools, fallbackID: "seq-" + String(key))
-            }
+        for (key, event) in events.sorted(by: { $0.key < $1.key }) {
+            ToolActivity.record(event, in: &tools, fallbackID: "seq-" + String(key))
         }
-        turns[index].tools = tools
+        return tools
     }
     func restoreTools(_ session: String, cursor high: AnpaiAPI.Cursor) async {
         let key = high.epoch + ":" + String(high.seq) + ":" + session
@@ -1062,6 +1296,7 @@ final class ConversationModel {
     }
     private func failEcho(_ mid: String) {
         guard let echo = echoes.first(where: { $0.id == mid }) else { return }
+        if journal[echo.sessionID]?.first == mid { journal[echo.sessionID] = nil }
         setEchoPhase(mid, .failed)
         setNotice("没送到", category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
     }
@@ -1102,12 +1337,17 @@ final class ConversationModel {
             // A history refresh can race a lost receipt. Keep the local row and
             // its recovery actions until the matching turn has been verified.
             var mids = Set<String>()
-            records.removeAll { !mids.insert($0.message.mid).inserted }
+            var duplicateMIDs = Set<String>()
+            records.removeAll {
+                guard !mids.insert($0.message.mid).inserted else { return false }
+                duplicateMIDs.insert($0.message.mid)
+                return true
+            }
             let bot = sessions.first { $0.id == id }?.bot_id
             var restored: [(AnpaiAPI.SessionTurn, Turn.Kind)] = []
-            var seen: Set<String> = []
+            var seen: Set<TurnKey> = []
             for record in records {
-                if let turn = record.turn_id, seen.insert(turn).inserted,
+                if let turn = record.turn_id, seen.insert(TurnKey(sessionID: record.session_id, turnID: turn)).inserted,
                    let status = try? await client.get(["v1", "sessions", record.session_id, "turns", turn], as: AnpaiAPI.SessionTurn.self),
                    status.id == turn, status.session_id == record.session_id {
                     let kind: Turn.Kind
@@ -1127,7 +1367,7 @@ final class ConversationModel {
                 let text = try? await readHistoryBody(ref)
                 rows.append(History(id: record.message.mid, text: text ?? "",
                                     outgoing: record.message.to == bot, turnID: record.turn_id,
-                                    failedBody: text == nil ? ref : nil))
+                                    failedBody: text == nil ? ref : nil, source: record))
                 if let date = SessionDate.parse(record.created_at) {
                     let day = Calendar.current.startOfDay(for: date)
                     if day != previousDay { rows[rows.count - 1].dayStart = record.created_at }
@@ -1135,7 +1375,9 @@ final class ConversationModel {
                 }
             }
             if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
+                if failures == 0 { checkJournal(id, records: records) }
                 for (turn, kind) in restored {
+                    recordDelivery(turn)
                     applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state)
                     let index = turnIndex(turn.id, sessionID: turn.session_id)
                     if kind == .background || turns[index].kind == .unknown {
@@ -1148,6 +1390,14 @@ final class ConversationModel {
                 historyRead = .ready
                 setNotice(nil, category: .history, for: draftKey(for: id))
                 let pendingMIDs = Set(pendingSends.values.map { $0.input.mid })
+                if failures == 0, selectedSession?.origin == "human", selectedBotID == bot {
+                    let confirmed = Self.confirmedReplies(records, sessions: conversationSessions(id),
+                                                          statuses: restored.map(\.0), turns: currentTurns,
+                                                          excluded: duplicateMIDs.union(pendingMIDs))
+                    for index in rows.indices where confirmed.contains(rows[index].id) {
+                        rows[index].applyReceipt(confirmed)
+                    }
+                }
                 history = rows.filter { !pendingMIDs.contains($0.id) }
                 unreadPreview = nil
                 if let owner = selectedSession, owner.bot_id == selectedBotID {
@@ -1239,8 +1489,7 @@ final class ConversationModel {
         guard let text = try? await readHistoryBody(ref), !Task.isCancelled,
               generation == historyGeneration, session == selectedSessionID,
               let index = history.firstIndex(where: { $0.id == id && $0.failedBody == ref }) else { return }
-        history[index].text = text
-        history[index].failedBody = nil
+        history[index].restoreBody(text)
         if let pending = unreadPreview, pending.mid == id {
             recordPreview(pending.stamp, text: text)
             unreadPreview = nil
@@ -1348,38 +1597,70 @@ final class ConversationModel {
     func send() async {
         guard canSend, let session = selectedSession, let key = selectedDraftKey else { return }
         let captured = drafts[key] ?? DraftState()
-        guard !captured.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !captured.pictures.isEmpty || !captured.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if !captured.pictures.isEmpty {
+            // A completed turn may have changed the connector's launch mode since the paste.
+            let editor = editorID
+            await refreshPictures()
+            guard editor == editorID, selectedDraftKey == key, captured.version == draftVersion, canSend else { return }
+        }
         drafts[key] = DraftState(text: "", version: captured.version + 1)
-        await submitNew(captured.text, to: session)
+        pictureIssue = nil
+        await submitNew(captured.text, to: session, pictures: captured.pictures, clearedVersion: captured.version + 1)
     }
     /// Sends a message that was not delivered again, as a new request with a new identity.
     func retryEcho(_ mid: String) async {
         guard let echo = currentEchoes.first(where: { $0.id == mid }), echo.phase == .failed,
               canSend, let session = selectedSession else { return }
+        let pictures = originals[mid] ?? []
+        if !pictures.isEmpty {
+            guard await canRetryPictures(pictures, session: session.id), canSend,
+                  currentEchoes.contains(where: { $0.id == mid && $0.phase == .failed }) else { return }
+        }
         echoes.removeAll { $0.id == mid }
+        originals[mid] = nil
         setNotice(nil, category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
-        await submitNew(echo.text, to: session)
+        await submitNew(echo.text, to: session, pictures: pictures)
     }
-    private func submitNew(_ text: String, to session: AnpaiAPI.Session) async {
+    private func submitNew(_ text: String, to session: AnpaiAPI.Session, pictures: [ChatPicture], clearedVersion: Int? = nil) async {
         let mid = UUID().uuidString
+        if !pictures.isEmpty { originals[mid] = pictures }
         echoes.append(Echo(id: mid, botID: session.bot_id, sessionID: session.id, text: text, phase: .sending))
-        await submit(text, mid: mid, sessionID: session.id, botID: session.bot_id)
+        await submit(text, mid: mid, sessionID: session.id, botID: session.bot_id, clearedVersion: clearedVersion)
     }
     /// Busy ends with the receipt; the history read that follows runs without it.
-    private func submit(_ text: String, mid: String, sessionID: String, botID: String) async {
+    private func submit(_ text: String, mid: String, sessionID: String, botID: String, clearedVersion: Int?) async {
         let conversationKey = DraftKey(botID: botID, sessionID: sessionID)
         guard beginBusy(conversationKey) else { failEcho(mid); return }
         var delivered: String?
         do {
             _ = try await acquire(sessionID)
-            let ref = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: text, media_type: "text/plain"), key: UUID().uuidString, as: AnpaiAPI.Ref.self)
+            let pictures = originals[mid] ?? []
+            let images = try await client.upload(pictures, session: sessionID)
+            var ref: AnpaiAPI.Ref?
+            if images.isEmpty || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ref = try await client.write(["v1", "content"], body: AnpaiAPI.ContentInput(text: text, media_type: "text/plain"), key: UUID().uuidString, as: AnpaiAPI.Ref.self)
+            }
             let pending = PendingSend(sessionID: sessionID,
-                                      input: .init(mid: mid, thread: sessionID, to: botID, kind: "question", body_ref: ref),
-                                      key: UUID().uuidString, draftKey: conversationKey)
+                                      input: .init(mid: mid, thread: sessionID, to: botID, kind: "question", body_ref: ref, images: images.isEmpty ? nil : images),
+                                      key: UUID().uuidString, draftKey: conversationKey, clearedVersion: clearedVersion)
+            if !images.isEmpty {
+                journal[sessionID] = [mid] + images.map(\.sha256)
+                restartIssue[sessionID] = nil
+            }
             pendingSends[sessionID] = pending
             delivered = await performSend(pending)
         } catch {
-            failEcho(mid)
+            // No message request exists yet, so even a lost chunk response is safe to start over.
+            if originals[mid] != nil {
+                let reason: String
+                switch error {
+                case APIClientError.remote(_, "IMAGE_REJECTED"): reason = "图片未通过检查，请重新添加"
+                case APIClientError.remote(429, _): reason = "待发图片太多，稍后再试"
+                default: reason = "图片没传完，请重新发送"
+                }
+                await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
+            } else { failEcho(mid) }
         }
         endBusy(conversationKey)
         if let turn = delivered { await loadHistory(sessionID); poll(sessionID, turn) }
@@ -1401,6 +1682,10 @@ final class ConversationModel {
     func retrySend(_ mid: String? = nil) async {
         guard !busy, let id = selectedSessionID, let pending = pendingSends[id],
               mid == nil || pending.input.mid == mid, beginBusy(pending.draftKey) else { return }
+        if pending.input.images != nil {
+            guard let pictures = originals[pending.input.mid], await canRetryPictures(pictures, session: id),
+                  pendingSends[id]?.key == pending.key else { endBusy(pending.draftKey); return }
+        }
         setEchoPhase(pending.input.mid, .sending)
         let delivered = await performSend(pending, retry: true)
         endBusy(pending.draftKey)
@@ -1419,12 +1704,34 @@ final class ConversationModel {
             return nil
         }
         do {
-            let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: pending.input, key: pending.key, lease: handle, as: AnpaiAPI.SessionSendReceipt.self)
+            var input = pending.input
+            if retry, let expected = input.images {
+                guard let bytes = originals[input.mid],
+                      let fresh = try? await client.upload(bytes, session: pending.sessionID),
+                      fresh.map(\.sha256) == expected.map(\.sha256) else {
+                    markSendUnconfirmed(pending)
+                    return nil
+                }
+                input.images = fresh
+            }
+            let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: input, key: pending.key, lease: handle, as: AnpaiAPI.SessionSendReceipt.self)
             if completeSend(pending, message: receipt.message, turn: receipt.turn) { return receipt.turn.id }
             // A receipt for another message confirms nothing: check once, the same request stays.
             return pendingSends[pending.sessionID]?.key == pending.key ? await reconcileUnknownSend(pending) : nil
         } catch let error as APIClientError {
             if rejected(error) {
+                if pending.input.images != nil, case .remote(_, let code) = error {
+                    if retry {
+                        // Refusal of a replay cannot disprove an earlier successful write.
+                        return await reconcileUnknownSend(pending)
+                    }
+                    if code == "IMAGE_CAPABILITY_CHANGED" || code == "IMAGE_REJECTED" {
+                        let reason = code == "IMAGE_CAPABILITY_CHANGED" ? "这个会话的看图能力变了，请重新确认" : "图片未通过检查，请重新添加"
+                        await restoreRefusedPictures(pending.input.mid, key: pending.draftKey,
+                                                     clearedVersion: pending.clearedVersion, reason: reason)
+                        return nil
+                    }
+                }
                 pendingSends.removeValue(forKey: pending.sessionID)
                 await checkLease(pending.sessionID)
                 failEcho(pending.input.mid)
@@ -1433,13 +1740,51 @@ final class ConversationModel {
             return await reconcileUnknownSend(pending)
         } catch { return await reconcileUnknownSend(pending) }
     }
+    private func restoreRefusedPictures(_ mid: String, key: DraftKey, clearedVersion: Int?, reason: String) async {
+        guard let index = echoes.firstIndex(where: { $0.id == mid }) else { return }
+        let session = echoes[index].sessionID
+        if pendingSends[session]?.input.mid == mid { pendingSends[session] = nil }
+        if journal[session]?.first == mid { journal[session] = nil }
+        guard let version = clearedVersion, drafts[key]?.version == version,
+              selectedDraftKey != key || imports == 0, let pictures = originals.removeValue(forKey: mid) else {
+            echoes[index].failure = reason
+            failEcho(mid)
+            return
+        }
+        let echo = echoes.remove(at: index)
+        drafts[key] = DraftState(text: echo.text, pictures: pictures, version: version + 1)
+        if selectedDraftKey == key {
+            pictureIssue = reason
+            await refreshPictures()
+            if selectedDraftKey == key, pictureIssue == reason, pictureBlock != nil { pictureIssue = nil }
+        }
+    }
+
+    private func matches(_ message: AnpaiAPI.Message, _ input: AnpaiAPI.MessageInput) -> Bool {
+        guard message.mid == input.mid, message.thread == input.thread,
+              message.images?.map(\.sha256) == input.images?.map(\.sha256) else { return false }
+        if input.images != nil {
+            guard message.to == input.to, message.kind == input.kind, message.from == "local",
+                  message.trust == "owner", message.hop == 0 else { return false }
+        }
+        if let ref = input.body_ref { return message.body_ref == ref }
+        return input.images != nil && message.body_ref.sha256 == ChatPicture.digest(Data())
+    }
+
     @discardableResult
     private func completeSend(_ pending: PendingSend, message: AnpaiAPI.Message, turn: AnpaiAPI.SessionTurn) -> Bool {
-        guard pendingSends[pending.sessionID]?.key == pending.key, message.mid == pending.input.mid,
-              message.thread == pending.input.thread, message.body_ref == pending.input.body_ref,
+        guard pendingSends[pending.sessionID]?.key == pending.key, matches(message, pending.input),
               turn.session_id == pending.sessionID else { return false }
         pendingSends.removeValue(forKey: pending.sessionID)
         setNotice(nil, category: .send, for: pending.draftKey)
+        if pending.input.images != nil {
+            journal[pending.sessionID] = nil
+            if let index = echoes.firstIndex(where: { $0.id == message.mid }) {
+                echoes[index].imageRefs = message.images
+            }
+            sentTurns[TurnKey(sessionID: turn.session_id, turnID: turn.id)] = message.mid
+            recordDelivery(turn)
+        }
         setEchoPhase(message.mid, .sent)
         let i = turnIndex(turn.id, sessionID: pending.sessionID)
         turns[i].state = turn.state; turns[i].inputMID = message.mid; turns[i].kind = .conversation
@@ -1453,8 +1798,7 @@ final class ConversationModel {
                                                 query: ["after": String(after), "limit": "100"],
                                                 as: AvailablePage<AnpaiAPI.SessionMessage>.self)
                 if let record = page.values.first(where: {
-                    $0.session_id == pending.sessionID && $0.message.mid == pending.input.mid
-                        && $0.message.thread == pending.input.thread && $0.message.body_ref == pending.input.body_ref
+                    $0.session_id == pending.sessionID && matches($0.message, pending.input)
                 }), let turnID = record.turn_id {
                     let turn = try await client.get(["v1", "sessions", pending.sessionID, "turns", turnID], as: AnpaiAPI.SessionTurn.self)
                     guard turn.id == turnID, turn.session_id == pending.sessionID else { throw APIClientError.invalidResponse }
@@ -1745,6 +2089,8 @@ final class ConversationModel {
             while !Task.isCancelled {
                 do {
                     let value = try await client.get(["v1", "sessions", session, "turns", turn], as: AnpaiAPI.SessionTurn.self)
+                    guard value.id == turn, value.session_id == session else { throw APIClientError.invalidResponse }
+                    recordDelivery(value)
                     applyTurnState(session: session, turn: turn, state: value.state)
                     let turnKey = TurnKey(sessionID: session, turnID: turn)
                     if value.state == "running", let pending = acceptedInterrupts[turnKey] {
@@ -1918,14 +2264,20 @@ final class ConversationModel {
         // The caller's copy may predate an expiry the stream already applied.
         guard let live = decisions.first(where: { $0.id == decision.id }), live.state == "open",
               live.options.contains(option), !answerBusy.contains(decision.id), pendingAnswers[decision.id] == nil else { return }
-        answerBusy.insert(decision.id); answerIntents.removeValue(forKey: decision.id)
+        answerBusy.insert(decision.id)
+        decisionChoices[decision.id] = option
+        answerIntents.removeValue(forKey: decision.id)
+        setAnswerNotice(nil, for: decision.id)
         defer { answerBusy.remove(decision.id) }
         do {
             let token = try await proof.answer(decisionID: decision.id, answer: option)
+            guard decisions.contains(where: { $0.id == decision.id && $0.state == "open" && $0.options.contains(option) })
+            else { return }
             let pending = PendingAnswer(decisionID: decision.id, body: .init(answer: option, proof: token))
             pendingAnswers[decision.id] = pending
             await performAnswer(pending)
         } catch {
+            guard decisions.contains(where: { $0.id == decision.id && $0.state == "open" }) else { return }
             if canRetryProof(error) { answerIntents[decision.id] = option }
             setAnswerNotice(proofFailure(error, action: "答复"), for: decision.id)
         }
@@ -1943,51 +2295,94 @@ final class ConversationModel {
         if answerRequiresConfirmation(for: id) { return }
         guard let pending = pendingAnswers[id] else { return }
         answerBusy.insert(id); defer { answerBusy.remove(id) }
+        guard !(await readSettledAnswer(pending)),
+              decisions.contains(where: { $0.id == id && $0.state == "open" }) else { return }
         await performAnswer(pending)
     }
     private func performAnswer(_ pending: PendingAnswer) async {
         guard pendingAnswers[pending.decisionID]?.body == pending.body else { return }
         do {
             let receipt = try await client.answer(decisionID: pending.decisionID, body: pending.body, key: pending.decisionID)
-            completeAnswer(pending, receipt: receipt)
+            if receipt.id == pending.decisionID, receipt.answer == pending.body.answer, receipt.state != "open" {
+                completeAnswer(pending, receipt: receipt)
+            } else {
+                await reconcileUnknownAnswer(pending)
+            }
         } catch let refusal as APIRefusal {
             guard rejected(refusal.status) else { await reconcileUnknownAnswer(pending); return }
-            pendingAnswers.removeValue(forKey: pending.decisionID)
-            if refusal.code == "HUMAN_PROOF_REQUIRED" { answerIntents[pending.decisionID] = pending.body.answer }
-            setAnswerNotice(Self.refusalMessage(code: refusal.code, reason: refusal.message), for: pending.decisionID)
+            await refuseAnswer(pending, code: refusal.code, reason: refusal.message)
         } catch let error as APIClientError {
-            if rejected(error) {
-                pendingAnswers.removeValue(forKey: pending.decisionID)
-                if case .remote(_, "HUMAN_PROOF_REQUIRED") = error {
-                    answerIntents[pending.decisionID] = pending.body.answer
-                    setAnswerNotice("确认失效了", for: pending.decisionID)
-                } else { setAnswerNotice("答复没成功：服务拒绝了这次请求", for: pending.decisionID) }
+            if case .remote(let status, let code) = error, rejected(status) {
+                await refuseAnswer(pending, code: code, reason: nil)
             } else { await reconcileUnknownAnswer(pending) }
         } catch { await reconcileUnknownAnswer(pending) }
     }
+    private func refuseAnswer(_ pending: PendingAnswer, code: String, reason: String?) async {
+        let id = pending.decisionID
+        if code == "CONFLICT" || code == "IDEMPOTENCY_CONFLICT", await readSettledAnswer(pending) { return }
+        guard pendingAnswers[id]?.body == pending.body else { return }
+        pendingAnswers.removeValue(forKey: id)
+        if code == "HUMAN_PROOF_REQUIRED" { answerIntents[id] = pending.body.answer }
+        setAnswerNotice(Self.refusalMessage(code: code, reason: reason), for: id)
+    }
+
     private func completeAnswer(_ pending: PendingAnswer, receipt: AnpaiAPI.Decision) {
-        guard receipt.id == pending.decisionID, receipt.answer == pending.body.answer else { return }
+        // The stream can settle this card while the POST is in flight. The write receipt may
+        // add a missing answer to an expired record, but must never replace a newer answer.
+        if pendingAnswers[pending.decisionID]?.body != pending.body {
+            guard let current = decisions.first(where: { $0.id == pending.decisionID }),
+                  current.state == "expired", current.answer == nil else { return }
+        }
         applyAnswerReceipt(receipt)
+        events.decisionChanged(receipt)
         pendingAnswers.removeValue(forKey: pending.decisionID)
         answerIntents.removeValue(forKey: pending.decisionID)
         setAnswerNotice(nil, for: pending.decisionID)
     }
-    private func reconcileUnknownAnswer(_ pending: PendingAnswer) async {
-        if let records = try? await readAllPages(["v1", "decisions"], as: AnpaiAPI.Decision.self),
-           let receipt = records.first(where: { $0.id == pending.decisionID }) {
-            if receipt.state != "open", receipt.answer == pending.body.answer {
-                completeAnswer(pending, receipt: receipt); return
+
+    /// Only a complete read can settle an ambiguous write, even if a partial page showed the card.
+    /// A settled stream record wins during the read. An open snapshot from the same epoch
+    /// can still be advanced by a complete read that found the decision settled.
+    private func readSettledAnswer(_ pending: PendingAnswer) async -> Bool {
+        let id = pending.decisionID
+        guard pendingAnswers[id]?.body == pending.body else { return true }
+        checkingAnswers.insert(id)
+        defer { checkingAnswers.remove(id) }
+        let epoch = replayCursor?.epoch ?? streamDecisionCursors[id]?.epoch
+        let records = try? await readAllPages(["v1", "decisions"], as: AnpaiAPI.Decision.self)
+        guard pendingAnswers[id]?.body == pending.body else { return true }
+        guard epoch == (replayCursor?.epoch ?? streamDecisionCursors[id]?.epoch),
+              decisions.contains(where: { $0.id == id && $0.state == "open" }),
+              let records else { return false }
+        mergeAnswerRead(records)
+        return pendingAnswers[id]?.body != pending.body
+    }
+
+    /// The paginated read has no stream watermark. Only add newly seen open decisions and
+    /// advance known open decisions to settled. Keep newer records already settled by the stream.
+    private func mergeAnswerRead(_ records: [AnpaiAPI.Decision]) {
+        var indices = Dictionary(decisions.enumerated().map { ($0.element.id, $0.offset) },
+                                 uniquingKeysWith: { first, _ in first })
+        var changed: [AnpaiAPI.Decision] = []
+        for record in records {
+            if let index = indices[record.id] {
+                guard decisions[index].state == "open", record.state != "open" else { continue }
+                decisions[index] = record
+            } else {
+                guard record.state == "open" else { continue }
+                indices[record.id] = decisions.count
+                decisions.append(record)
             }
-            if receipt.state == "expired" {
-                pendingAnswers.removeValue(forKey: pending.decisionID)
-                setAnswerNotice("答复没成功：决定已过期", for: pending.decisionID); return
-            }
-            if receipt.state != "open" {
-                pendingAnswers.removeValue(forKey: pending.decisionID)
-                setAnswerNotice("答复没成功：和现在的状态对不上", for: pending.decisionID); return
-            }
+            changed.append(record)
         }
-        // The card may have left the pending tab meanwhile, which settled this answer already.
-        if pendingAnswers[pending.decisionID]?.body == pending.body { setAnswerNotice("没确认答复送到", for: pending.decisionID) }
+        guard !changed.isEmpty else { return }
+        pruneDecisionState()
+        changed.forEach(events.decisionChanged)
+    }
+
+    private func reconcileUnknownAnswer(_ pending: PendingAnswer) async {
+        guard !(await readSettledAnswer(pending)),
+              pendingAnswers[pending.decisionID]?.body == pending.body else { return }
+        setAnswerNotice("没确认答复送到", for: pending.decisionID)
     }
 }

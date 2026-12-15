@@ -101,13 +101,34 @@ public enum AnpaiAPI {
         public var started_at: String
         public var interrupted_turn: SessionTurn? = nil
     }
+    public struct ImageRef: Codable, Equatable, Sendable, Identifiable {
+        public let id: String
+        public let sha256: String
+    }
+    struct ImageCapability: Decodable, Sendable {
+        let state: String
+        let reason: String?
+        let max_images: Int
+        let formats: [String]
+
+        func block(_ images: [ChatPicture]) -> String? {
+            guard state == "available", (1...4).contains(max_images) else {
+                return reason ?? (state == "text_only" ? "这个会话只收文字" : "还不能确认能否看图")
+            }
+            if images.count > max_images { return "一次最多发 \(max_images) 张图片" }
+            if images.contains(where: { !formats.contains($0.media) }) { return "这个会话不支持所选图片格式" }
+            return nil
+        }
+    }
     public struct MessageInput: Codable, Sendable, Equatable {
         public var mid: String
         public var thread: String
         public var to: String
         public var kind: String
-        public var body_ref: Ref
-        public init(mid: String, thread: String, to: String, kind: String, body_ref: Ref) {
+        public var body_ref: Ref?
+        public var images: [ImageRef]?
+        public init(mid: String, thread: String, to: String, kind: String, body_ref: Ref?, images: [ImageRef]? = nil) {
+            self.images = images
             self.mid = mid
             self.thread = thread
             self.to = to
@@ -121,6 +142,7 @@ public enum AnpaiAPI {
         public var to: String
         public var kind: String
         public var body_ref: Ref
+        public var images: [ImageRef]? = nil
         public var from: String
         public var trust: String
         public var hop: Int
@@ -202,6 +224,14 @@ public enum AnpaiAPI {
         public var created_at: String
         public var message: Message
         public var turn_id: String?
+
+        // The service stamps these on direct messages. Never infer the sender from the text.
+        func isDirectOwnerMessage(in session: Session, kind: String, from: String, to: String) -> Bool {
+            session.origin == "human" && !session.id.isEmpty && session_id == session.id
+                && message.thread == session.id && message.hop == 0 && message.trust == "owner"
+                && message.kind == kind && message.from == from && message.to == to && from != to
+                && !message.mid.isEmpty
+        }
     }
     public struct ListenMatch: Codable, Sendable, Equatable {
         public var source: String?
@@ -229,6 +259,23 @@ public enum AnpaiAPI {
             self.rules = rules
         }
     }
+    public struct ImageDelivery: Codable, Sendable, Equatable {
+        public enum State: String, Codable, Sendable {
+            case pending, delivered, rejected, unconfirmed
+        }
+        public let state: State
+        public let reason: String?
+        enum CodingKeys: String, CodingKey { case state, reason }
+        public init(from decoder: any Decoder) throws {
+            try requireKeys(decoder, ["state", "reason"])
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            state = try c.decode(State.self, forKey: .state)
+            reason = c.contains(.reason) ? try c.decode(String.self, forKey: .reason) : nil
+            if let reason, reason.unicodeScalars.count > 256 {
+                throw DecodingError.dataCorruptedError(forKey: .reason, in: c, debugDescription: "Image delivery reason too long")
+            }
+        }
+    }
     public struct SessionTurn: Codable, Sendable, Equatable {
         public var id: String
         public var session_id: String
@@ -237,6 +284,7 @@ public enum AnpaiAPI {
         public var ended_at: String? = nil
         public var duration_ms: Int? = nil
         public var duration_source: String? = nil
+        public var delivery: ImageDelivery? = nil
     }
     public struct SessionSendReceipt: Codable, Sendable, Equatable {
         public var message: Message

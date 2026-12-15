@@ -118,6 +118,9 @@ public struct APIClient: Sendable {
     }
     public func get<T: Decodable & Sendable>(_ path: [String], query: [String: String] = [:], lease: AnpaiAPI.LeaseHandle? = nil, as: T.Type) async throws -> T {
         var r = try request(path, query: query)
+        if path.starts(with: ["v1", "sessions"]), path.count >= 4, ["messages", "turns"].contains(path[3]) {
+            r.setValue("images", forHTTPHeaderField: "X-Anpai-Features")
+        }
         if let lease {
             r.setValue(lease.lease_id, forHTTPHeaderField: "X-Anpai-Lease")
             r.setValue(String(lease.generation), forHTTPHeaderField: "X-Anpai-Fence")
@@ -185,5 +188,55 @@ public struct APIClient: Sendable {
         var parts = URLComponents(url: r.url!, resolvingAgainstBaseURL: false)!
         parts.scheme = "ws"; r.url = parts.url
         return try await transport.socket(for: r)
+    }
+}
+
+extension APIClient {
+    private struct Upload: Decodable, Sendable {
+        let upload_id: String
+        let chunk_max_bytes: Int?
+        let image: AnpaiAPI.ImageRef?
+    }
+    private struct Start: Encodable { let media_type: String, total_bytes: Int }
+    private struct ChunkReceipt: Decodable { let upload_id: String, index: Int }
+    private struct Original: Decodable, Sendable { let id: String, sha256: String, data: Data }
+
+    func upload(_ pictures: [ChatPicture], session: String) async throws -> [AnpaiAPI.ImageRef] {
+        let path = ["v1", "sessions", session, "images"]
+        var refs = [AnpaiAPI.ImageRef]()
+        for picture in pictures {
+            let start = try await write(path, body: Start(media_type: picture.media, total_bytes: picture.bytes.count),
+                                        key: UUID().uuidString, as: Upload.self)
+            guard let size = start.chunk_max_bytes, size == 524288 else { throw APIClientError.invalidResponse }
+            let base = path + [start.upload_id]
+            for offset in stride(from: 0, to: picture.bytes.count, by: size) {
+                let index = offset / size
+                let bytes = picture.bytes.subdata(in: offset..<min(offset + size, picture.bytes.count))
+                // Chunk PUTs are idempotent by index, with no resource version.
+                var r = try request(base + ["chunks", String(index)])
+                r.httpMethod = "PUT"
+                r.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                r.setValue(UUID().uuidString, forHTTPHeaderField: "Idempotency-Key")
+                // Escaping every slash in Base64 can push a full chunk past the 1 MiB HTTP limit.
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .withoutEscapingSlashes
+                r.httpBody = try encoder.encode(["data": bytes])
+                let chunk = try await send(r, as: ChunkReceipt.self).0
+                guard chunk.index == index, chunk.upload_id == start.upload_id else { throw APIClientError.invalidResponse }
+            }
+            let done = try await write(base + ["complete"], body: ["sha256": ChatPicture.digest(picture.bytes)],
+                                       key: UUID().uuidString, as: Upload.self)
+            guard done.upload_id == start.upload_id, let image = done.image else { throw APIClientError.invalidResponse }
+            refs.append(image)
+        }
+        return refs
+    }
+
+    func original(_ ref: AnpaiAPI.ImageRef, session: String) async throws -> ChatPicture {
+        let value = try await get(["v1", "sessions", session, "images", ref.id], as: Original.self)
+        guard value.id == ref.id, value.sha256 == ref.sha256, ChatPicture.digest(value.data) == ref.sha256 else {
+            throw APIClientError.invalidResponse
+        }
+        return try ChatPicture.decode(value.data)
     }
 }

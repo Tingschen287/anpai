@@ -308,6 +308,33 @@ class LeaseWriteTests(unittest.TestCase):
                         turn.wait(5)
             self.assertFalse(Path(tmp, 'fake-calls.jsonl').exists(), 'expired input reached the CLI')
 
+    def test_image_check_under_lease_does_not_bypass_retry_or_partial_write_fences(self):
+        from unittest.mock import MagicMock
+        from core.connectors import Session, Turn
+
+        status = dict(resource_id='r', can_write=True)
+        gate = LeaseGate(lambda *args, **kwargs: status)
+        turn = Turn('t', Session('s', '.', 'r'), lease_id='l', generation=1, principal='owner')
+        turn.images = MagicMock()
+        turn._rerun_input_guard = guard = MagicMock()
+        with patch('os.write', return_value=2) as write:
+            guard.hold.return_value.__enter__.side_effect = ConnectorError('GRAPH_RERUN_NOT_SENT')
+            with self.assertRaisesRegex(ConnectorError, 'GRAPH_RERUN_NOT_SENT'):
+                gate.write(turn, 9, b'data', check_running=True)
+            turn.images.check.assert_not_called()
+            guard.hold.return_value.__enter__.side_effect = None
+            turn.images.check.side_effect = ConnectorError('IMAGES_NOT_DELIVERED')
+            with self.assertRaisesRegex(ConnectorError, 'IMAGES_NOT_DELIVERED'):
+                gate.write(turn, 9, b'data', check_running=True)
+            write.assert_not_called()
+            turn.images.check.side_effect = None
+            self.assertEqual(gate.write(turn, 9, b'data', check_running=True), 2)
+            guard.wrote.assert_called_once_with(2)
+            status['can_write'] = False
+            with self.assertRaisesRegex(ConnectorError, 'LEASE_REVOKED'):
+                gate.write(turn, 9, b'ta', check_running=True)
+            write.assert_called_once_with(9, b'data')
+
     def test_every_connector_rechecks_at_actual_input_boundary(self):
         """A fake clock or changed identity/fence cannot slip past a paused write."""
         for name in ('claude', 'codex', 'acp', 'grok'):

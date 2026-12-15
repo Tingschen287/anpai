@@ -1,3 +1,4 @@
+import base64
 import copy
 import hashlib
 import html
@@ -121,6 +122,103 @@ class SchemaTests(unittest.TestCase):
                        {'duration_ms': False}, {'duration_source': 'caller'}):
             with self.subTest(fields=fields), self.assertRaises(ValidationError):
                 ws.validate(timed | {'data': data | fields})
+
+    def test_session_images_are_optional_and_ordered(self):
+        schema = {'$ref': '#/components/schemas/SessionMessage'}
+        legacy = next(f for f in FIXTURES if f['method'] == 'get' and f['path'] == '/v1/sessions/{id}/messages')['response']['items'][0]
+        validate(schema, legacy)  # the old text-only shape is unchanged
+        info = next(f for f in FIXTURES if f['path'] == '/v1/sessions/{id}/images/{upload_id}/complete')['response']['image']
+        ref = {'id': info['id'], 'sha256': info['sha256']}
+        validate(schema, legacy | {'message': legacy['message'] | {'images': [ref, ref | {'id': 'd' * 32}]}})
+        for bad in ({'images': []}, {'images': [info]}, {'images': [ref] * 5}, {'images': [ref | {'id': 'IMAGE'}]},
+                    {'images': [ref | {'sha256': 'abc'}]}, {'images': ref}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate(schema, legacy | {'message': legacy['message'] | bad})
+
+    def test_image_send_needs_text_or_images_and_old_shapes_stay_valid(self):
+        op = API['paths']['/v1/sessions/{id}/messages']['post']
+        schema = op['requestBody']['content']['application/json']['schema']
+        text = next(f for f in FIXTURES if f['method'] == 'post' and f['path'] == '/v1/sessions/{id}/messages')['request']
+        info = next(f for f in FIXTURES if f['path'] == '/v1/sessions/{id}/images/{upload_id}/complete')['response']['image']
+        images = [{'id': info['id'], 'sha256': info['sha256']}]
+        bare = {key: value for key, value in text.items() if key != 'body_ref'}
+        validate(schema, text)  # what an old client sends
+        validate(schema, text | {'images': images})  # text and pictures
+        validate(schema, bare | {'images': images})  # pictures only
+        for bad in (bare, text | {'images': []}, text | {'images': images * 5}, text | {'images': [{'id': info['id']}]},
+                    text | {'images': images, 'path': '/tmp/a.png'}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate(schema, bad)
+        # An old service keeps its old schema: body_ref required and no images property.
+        old = copy.deepcopy(API['components'])
+        old['schemas']['MessageInput']['required'] = ['mid', 'thread', 'to', 'kind', 'body_ref']
+        old['schemas']['MessageInput'].pop('anyOf')
+        old['schemas']['MessageInput']['properties'].pop('images')
+        before = Draft202012Validator({'$ref': '#/components/schemas/MessageInput', 'components': old}, format_checker=FormatChecker())
+        before.validate(text)
+        for bad in (bare | {'images': images}, text | {'images': images}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                before.validate(bad)
+
+    def test_image_capability_states_have_displayable_reasons(self):
+        schema = API['paths']['/v1/sessions/{id}/images/capability']['get']['responses']['200']['content']['application/json']['schema']
+        base = next(f['response'] for f in FIXTURES if f['path'] == '/v1/sessions/{id}/images/capability')
+        validate(schema, base)
+        for state in ('unavailable', 'text_only'):
+            validate(schema, base | {'state': state})
+        available = base | {'state': 'available', 'reason': None, 'max_images': 2}
+        validate(schema, available)
+        for bad in (base | {'state': 'available'}, available | {'max_images': 0}, available | {'reason': 'ok'}, base | {'max_images': 1},
+                    base | {'reason': ''}, base | {'reason': None}, base | {'binding': base['binding'] | {'launch': 'restart'}},
+                    base | {'batch': 'partial'}, base | {'formats': ['image/gif']}, base | {'state': 'ready'}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate(schema, bad)
+
+    def test_image_upload_bounds_and_feature_negotiation(self):
+        put = API['paths']['/v1/sessions/{id}/images/{upload_id}/chunks/{index}']['put']
+        chunk = put['requestBody']['content']['application/json']['schema']
+        limit = base64.b64encode(b'\x00' * 524288).decode('ascii')
+        validate(chunk, {'data': limit})
+        self.assertLess(len(json.dumps({'data': limit}).encode('utf-8')), 1024 * 1024)  # Base64 plus JSON stays under the body limit
+        with self.assertRaises(ValidationError):
+            validate(chunk, {'data': limit + 'A'})  # one byte over the chunk limit
+        self.assertEqual([p['name'] for p in put['parameters'] if p.get('required')], ['id', 'upload_id', 'index', 'Idempotency-Key'])
+        start = API['paths']['/v1/sessions/{id}/images']['post']
+        size = start['requestBody']['content']['application/json']['schema']
+        validate(size, {'media_type': 'image/jpeg', 'total_bytes': 4194304})
+        for bad in ({'media_type': 'image/jpeg', 'total_bytes': 4194305}, {'media_type': 'image/jpeg', 'total_bytes': 0},
+                    {'media_type': 'image/gif', 'total_bytes': 10}, {'media_type': 'image/jpeg', 'total_bytes': 10, 'name': 'a.jpg'}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate(size, bad)
+        for path in ('/v1/sessions/{id}/messages', '/v1/sessions/{id}/turns/{turn_id}'):
+            feature = [p for p in API['paths'][path]['get']['parameters'] if p['name'] == 'X-Anpai-Features']
+            self.assertEqual([(p['in'], p.get('required', False)) for p in feature], [('header', False)], path)
+        turn = API['paths']['/v1/sessions/{id}/turns/{turn_id}']['get']['responses']['200']['content']['application/json']['schema']
+        fixture = next(f for f in FIXTURES if f['path'] == '/v1/sessions/{id}/turns/{turn_id}')
+        validate(turn, fixture['additional_responses'][0] | {'delivery': {'state': 'rejected', 'reason': '这个执行器现在不能接收图片'}})
+        for bad in ({'state': 'sent'}, {}, {'state': 'pending', 'reason': 'r' * 257}):
+            with self.subTest(bad=bad), self.assertRaises(ValidationError):
+                validate(turn, fixture['additional_responses'][0] | {'delivery': bad})
+
+    def test_image_errors_are_distinct_from_legacy_codes(self):
+        schema = {'$ref': '#/components/schemas/Error'}
+        documented = (ROOT / 'README.md').read_text(encoding='utf-8')
+        for code, status in (('IMAGE_REJECTED', '400'), ('IMAGE_CAPABILITY_CHANGED', '409')):
+            validate(schema, {'error': {'code': code, 'message': 'fixture', 'request_id': 'fixture'}})
+            self.assertRegex(documented, rf'\|{status}\|[^\n]*\b{code}\b')
+        with self.assertRaises(ValidationError):
+            validate(schema, {'error': {'code': 'IMAGE_UNSUPPORTED', 'message': 'fixture', 'request_id': 'fixture'}})
+
+    def test_ws_image_turn_delivery_is_optional(self):
+        ws = Draft202012Validator(read('ws.schema.json'), format_checker=FormatChecker())
+        events = [e['data']['interrupted_turn'] for e in read('ws.fixtures.json')['positive']
+                  if e['type'] == 'session.state' and 'interrupted_turn' in e['data']]
+        with_delivery = next(turn for turn in events if 'delivery' in turn)
+        ws.validate({'version': 1, 'epoch': 'fixture', 'seq': 99, 'type': 'session.state',
+                     'data': {'id': 'fixture', 'bot_id': 'fixture', 'bot_version': 1, 'cli': 'fixture', 'cli_session_id': None,
+                              'state': 'idle', 'origin': 'human', 'workdir': 'fixture', 'started_at': '2026-11-09T00:00:00Z',
+                              'interrupted_turn': with_delivery}})
+        self.assertTrue(any('delivery' not in turn for turn in events))
 
     def test_session_external_isolation_is_optional_in_http_and_ws(self):
         legacy = next(f for f in FIXTURES if f['method'] == 'get' and f['path'] == '/v1/sessions')['response']['items'][0]
@@ -497,6 +595,33 @@ class StoreTests(unittest.TestCase):
                 self.db.execute(statement)
         stored = self.db.execute("SELECT state,ended_at,duration_ms,duration_source FROM session_turns WHERE id='timed-turn'")
         self.assertEqual(stored.fetchone(), ('succeeded', '2026-11-09T00:01:12.400Z', 72400, 'service'))
+
+    def test_images_bind_once_inside_their_session_and_delivery_is_one_way(self):
+        fixture = read('sql.fixtures.json')['images']
+        for statement in fixture['setup']:
+            self.db.execute(statement)
+        for statement in fixture['bind_rejected']:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(statement)
+        self.db.execute(fixture['bind'])
+        for statement in fixture['bound_rejected']:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(statement)
+        self.db.execute(fixture['unbound_delete'])
+        self.db.execute("DELETE FROM images WHERE id='pic9'")  # an unbound image may be reclaimed
+        delivery = fixture['delivery']
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'CONFLICT'):
+            self.db.execute(delivery['start_rejected'])
+        self.db.execute(delivery['setup'])
+        self.db.execute(delivery['unconfirmed'])
+        self.db.execute(delivery['delivered'])
+        for statement in delivery['after_delivered_rejected']:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(statement)
+        self.assertEqual(self.db.execute("SELECT state,bound_mid,position FROM images WHERE id='pic'").fetchone(), ('bound', 'pic-m', 0))
+        self.assertEqual(self.db.execute('SELECT count(*) FROM images').fetchone()[0], 1)
+        self.assertEqual(self.db.execute("SELECT state FROM turn_image_delivery WHERE turn_id='pic-turn'").fetchone()[0], 'delivered')
+        self.assertEqual(self.db.execute('PRAGMA user_version').fetchone()[0], 1)
 
     def test_restart_unknown_no_replay(self):
         for j, state in enumerate(('starting', 'idle', 'busy', 'ended')):
@@ -954,6 +1079,16 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request('/v1/sessions/fixture/messages', headers={'Authorization':'Bearer fixture-other'})[0], 403)
         forged = dict(data, mid='m2', body_ref=dict(ref, path='another/body.txt'))
         self.assertEqual(self.request('/v1/sessions/fixture/messages', 'POST', forged, headers={**lease_headers, 'Idempotency-Key':'forged'})[0], 403)
+
+    def test_mock_image_read_stays_with_the_owner_of_the_fixture_session(self):
+        route = '/v1/sessions/{id}/images/{image_id}'
+        image = next(f['response'] for f in FIXTURES if f['path'] == route)
+        path = route.format(id='fixture', image_id=image['id'])
+        self.assertEqual(self.request(path), (200, image))
+        self.assertEqual(self.request(path, headers={'Authorization': 'Bearer fixture-other'})[0], 403)
+        self.assertEqual(self.request(path, headers={'X-Anpai-Session': 'fixture-callback'})[0], 403)
+        self.assertEqual(self.request(route.format(id='other', image_id=image['id']))[0], 404)
+        self.assertEqual(self.request(route.format(id='fixture', image_id='f' * 32))[0], 404)
 
     def test_proof_bound_answer_replay_and_conflicts(self):
         Handler.test_proofs['proof-fixture'] = ('owner', 'd', 'fixture')

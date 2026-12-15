@@ -83,6 +83,7 @@ class _GrokTurn(Turn):
 
 
 class GrokConnector(ProcessLifecycle):
+    image_input = True
     interrupt_exit_codes = (130, -signal.SIGINT)
     external_isolation = 'none'
     capabilities = dict(resume=True, stream_json=True, interrupt=True,
@@ -179,10 +180,11 @@ class GrokConnector(ProcessLifecycle):
         except (OSError, TypeError, ValueError):
             return False
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal):
-        if not turn_id or not isinstance(text, str) or not text:
-            raise ValueError("turn id and nonempty text required")
-        prompt = None
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None):
+        if images is not None and session.external:
+            raise ConnectorError("EXTERNAL_ISOLATION_UNAVAILABLE")
+        if not turn_id or not isinstance(text, str) or (not text and images is None):
+            raise ValueError("turn id and text or images required")
         with self.gate.hold(session.id, lease_id, generation, principal, session.resource_id) as resource:
             self._retire_pending_prompts()
             self._check(session, resource)
@@ -199,20 +201,29 @@ class GrokConnector(ProcessLifecycle):
                 confirm_native(session, session.native_id)
             env = child_environment("grok", session.env)
             turn = _GrokTurn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal,
-                             output_format=self._output_format(env))
+                             output_format=self._output_format(env), images=images)
             turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
-            self.gate.turns[resource] = session.turn = turn
-            session.state = "busy"
+            paths = images.paths() if images is not None else ()
             try:
                 prompt = self._write_prompt(text)
             except (OSError, UnicodeError):
+                self.gate.turns[resource] = session.turn = turn
                 self._unknown(turn, "prompt_failed")
                 turn.stopped = True
                 turn.drained.set()
                 turn.events.put(None)
                 return turn
-            if turn._rerun_input_guard is not None:
-                turn._rerun_input_guard.expect(len(prompt.data))
+            try:
+                if turn._rerun_input_guard is not None:
+                    turn._rerun_input_guard.expect(len(prompt.data))
+                if images is not None:
+                    images.check_size(prompt.data)
+                    images.check()  # Paths are readable before the first prompt write.
+            except BaseException:
+                self._discard(prompt)
+                raise
+            self.gate.turns[resource] = session.turn = turn
+            session.state = "busy"
             # Choose the native id before launch so an interrupted first turn
             # can be resumed even if its terminal record never arrives.
             if session.native_id is None:
@@ -224,6 +235,8 @@ class GrokConnector(ProcessLifecycle):
                     "--prompt-file", prompt.path,
                     "--model", session.model or self.model,
                     "--permission-mode", "default"]
+            for path in paths:
+                argv.extend(("--image", path))
             effort = session.effort or self.effort
             if effort:
                 argv += ["--reasoning-effort", effort]
@@ -259,7 +272,8 @@ class GrokConnector(ProcessLifecycle):
                     cleaned=False, detached=(), pending=None, map_record=None,
                     after_exit=lambda: self._discard(prompt),
                 )
-                raise
+                if images is None:
+                    raise
             return turn
 
     def interrupt(self, session, *, lease_id, generation, principal):
@@ -410,6 +424,9 @@ class GrokConnector(ProcessLifecycle):
                 state = "succeeded" if stop == "end_turn" else "failed"
             self._receipt(turn, raw, state, stop, usage)
         elif kind == "error":
+            if (turn.images is not None and not turn.result_seen
+                    and turn.cancel_at is None and raw.get("code") == "unsupported_image"):
+                turn.images.reject()
             if turn.cancel_at:
                 # Not a cancel receipt: keep waiting for the end line. Without one the
                 # turn still ends unknown, and a late end.cancelled can still be the receipt.
@@ -517,6 +534,10 @@ class GrokConnector(ProcessLifecycle):
                 raise ConnectorError("conflicting_result")
             if state != "interrupted" or turn.result_state == "interrupted":
                 return
+        error = raw.get("error")
+        if (turn.images is not None and state == "failed" and is_error
+                and isinstance(error, dict) and error.get("code") == "unsupported_image"):
+            turn.images.reject()
         usage = self._usage(raw)
         incomplete = raw.get("usage_is_incomplete")
         if not any(usage.values()):
@@ -648,17 +669,18 @@ class GrokConnector(ProcessLifecycle):
                         break
                     if turn.cancel_at is not None:
                         delivery_cancelled = True
-                    if not delivery_cancelled and prompt.sent < len(prompt.data):
-                        if prompt.fd is not None:
-                            try:
-                                prompt.sent += self.gate.write(turn, prompt.fd,
-                                    prompt.data[prompt.sent:prompt.sent + 65536], check_running=True)
-                            except ConnectorError as error:
-                                if error.code != "INPUT_CANCELLED" or turn.cancel_at is None:
-                                    raise
-                                delivery_cancelled = True
-                            except BlockingIOError:
-                                pass
+                    # Even an images-only turn must clear the input fence before EOF.
+                    if not delivery_cancelled and prompt.fd is not None:
+                        try:
+                            prompt.sent += self.gate.write(turn, prompt.fd,
+                                prompt.data[prompt.sent:prompt.sent + 65536], check_running=True)
+                        except ConnectorError as error:
+                            if error.code != "INPUT_CANCELLED" or turn.cancel_at is None:
+                                raise
+                            delivery_cancelled = True
+                        except BlockingIOError:
+                            pass
+                        else:
                             if prompt.sent == len(prompt.data):
                                 os.close(prompt.fd)
                                 prompt.fd = None  # EOF lets the CLI finish reading
