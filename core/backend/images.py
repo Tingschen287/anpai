@@ -800,17 +800,34 @@ def support_table(backend=None):
     return {key: value for key, value in rows.items() if key not in duplicates}
 
 
+def native_image_launch(session):
+    """A reserved fresh ID is not yet a native session the CLI can resume."""
+    return 'resume' if session.native_id and not session.fresh else 'new'
+
+
 def binding(backend, session, *, before_turn=None):
     """What a capability is bound to: executor cli, installed version, model and launch mode."""
     store = backend.store
     bot = store.get_bot(session['bot_id'])
     definition = store._session_bot_definition(session, bot) or {}
     executor = next((item for item in definition.get('executors', ()) if item['cli'] == session['cli']), {})
-    earlier = rows(store, 'SELECT 1 FROM session_input_resources mine JOIN session_input_resources other'
-                         ' ON other.resource_id=mine.resource_id JOIN session_turns t ON t.session_id=other.session_id'
-                         ' WHERE mine.session_id=? AND t.id IS NOT ? LIMIT 1', session['id'], before_turn)
-    return {'cli': session['cli'], 'version': getattr(connector(backend, session['cli']), 'version', None),
-            'model': executor.get('model'), 'launch': 'resume' if earlier else 'new'}
+    driver = connector(backend, session['cli'])
+    native = getattr(driver, 'sessions', {}).get(session['id'])
+    if native is not None and hasattr(native, 'native_id'):
+        launch = native_image_launch(native)
+        active = native.turn
+        # ACP may bind the native ID during the handshake. Recheck the evidence
+        # for the launch already in progress, not the one for the next prompt.
+        if session['cli'] == 'acp' and active is not None and active.id == before_turn and active.images is not None:
+            launch = active.images.launch
+    else:
+        # Connectors without a live native session retain the ledger fallback.
+        earlier = rows(store, 'SELECT 1 FROM session_input_resources mine JOIN session_input_resources other'
+                             ' ON other.resource_id=mine.resource_id JOIN session_turns t ON t.session_id=other.session_id'
+                             ' WHERE mine.session_id=? AND t.id IS NOT ? LIMIT 1', session['id'], before_turn)
+        launch = 'resume' if earlier else 'new'
+    return {'cli': session['cli'], 'version': getattr(driver, 'version', None),
+            'model': executor.get('model'), 'launch': launch}
 
 
 def capability(backend, session, *, before_turn=None):

@@ -160,6 +160,37 @@ class ImageWiringTests(unittest.TestCase):
         self.assertEqual(self.turn(self.s, tid)['delivery']['state'], 'rejected')
         self.assertFalse((self.cwd / 'received').exists())
 
+    def test_first_refusal_without_native_session_retries_as_new(self):
+        for cli in CLIS:
+            with self.subTest(cli=cli):
+                self.session(cli)
+                resume = self.backend.image_support.pop('resume')
+                if cli == 'codex':
+                    self.backend.image_support['new']['evidence'].pop()
+                    tid = self.submit()
+                elif cli in ('claude-code', 'grok'):
+                    # An assigned --session-id alone is not a started native session.
+                    with patch('core.connectors.image_input.MAX_FRAME', 1):
+                        tid = self.submit(text='图文')
+                else:
+                    tid = self.submit(mode='no-image')
+                self.assertEqual(self.turn(self.s, tid)['delivery']['state'], 'rejected')
+                self.assertFalse((self.cwd / 'received').exists())
+                view = self.call('get_session_image_capability', id=self.s['id'])[1]
+                self.assertEqual((view['binding']['launch'], view['state']), ('new', 'available'))
+
+                # ACP can confirm its new native ID before the first prompt write.
+                retry = self.submit(text='重试')
+                self.assertEqual(self.store.get_turn(retry)['state'], 'succeeded')
+                self.assertEqual(self.received()['launch'], 'new')
+                self.assertEqual(len(self.received()['pictures']), 2)
+                view = self.call('get_session_image_capability', id=self.s['id'])[1]
+                self.assertEqual((view['binding']['launch'], view['state']), ('resume', 'unverified'))
+                self.backend.image_support['resume'] = resume
+                followup = self.submit(text='继续')
+                self.assertEqual(self.store.get_turn(followup)['state'], 'succeeded')
+                self.assertEqual(self.received()['launch'], 'resume')
+
     def test_version_downgrade_and_unknown_banner_invalidate_binding(self):
         self.session('codex')
         path = self.bin / 'codex'

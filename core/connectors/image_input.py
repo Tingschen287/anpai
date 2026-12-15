@@ -7,7 +7,7 @@ import stat
 import uuid
 
 from core.api import APIError
-from core.backend.images import ImageFiles, require_capability, support_table
+from core.backend.images import ImageFiles, native_image_launch, require_capability, support_table
 from core.store import StoreError
 from .claude import ConnectorError
 
@@ -62,7 +62,8 @@ class ImageInput:
         self.scope = None
         self.command = tuple(command)
         self.resource = session.resource_id
-        self.launch = 'resume' if session.native_id and not session.fresh else 'new'
+        self.launch = native_image_launch(session)
+        self.encodings = set()
         if (turn.session['origin'] != 'human' or session.external or not turn.message
                 or turn.message.get('kind') == 'dispatch' or not _TURN.fullmatch(turn.id)
                 or turn.inbox_item_id or getattr(turn, 'direct_delivery', False)
@@ -135,6 +136,7 @@ class ImageInput:
         content = [{'type': 'text', 'text': text}] if text else []
         for row in self.records:
             data = base64.b64encode(self._load(row)).decode('ascii')
+            self.encodings.add(data.rstrip('='))
             if cli == 'acp':
                 content.append(dict(type='image', mimeType=row['media_type'], data=data))
             else:
@@ -158,6 +160,7 @@ class ImageInput:
                     with os.fdopen(fd, 'wb') as out:
                         out.write(data)
                     self.copies.append(path)
+                    self.encodings.add(base64.b64encode(data).decode('ascii').rstrip('='))
             except (StoreError, OSError):
                 self._refuse(_UNAVAILABLE)
         return [str(path) for path in self.copies]
@@ -184,40 +187,117 @@ class ImageInput:
             _remove(self.directory)
 
 
-# Mask whole values, including unknown nested tool/result fields and split text deltas.
-_EMBEDDED = re.compile(r'data:image/|base64,|/images/turns/|[a-f0-9]{32}\.(?:png|jpg)|[A-Za-z0-9+/]{64,}', re.I)
+# Explicit image envelopes and private copy paths remain sensitive in their own right.
+_EMBEDDED = re.compile(r'data:image/|base64,|/images/turns/|[a-f0-9]{32}\.(?:png|jpg)', re.I)
 _HIDDEN = '〔图片内容已隐藏〕'
 
 
-def _safe(value):
+def _compact(text):
+    return ''.join(text.split()).replace('\\/', '/').replace('-', '+').replace('_', '/')
+
+
+def _mask(text, encodings):
+    """Match the exact unpadded bytes and project matches back onto the original text."""
+    compact = _compact(text)
+    spans = []
+    for image in encodings:
+        start = compact.find(image)
+        while start >= 0:
+            end = start + len(image)
+            padding = '=' * (-len(image) % 4)
+            if compact.startswith(padding, end):
+                end += len(padding)
+            spans.append((start, end))
+            start = compact.find(image, end)
+    if not spans:
+        return text
+
+    # Map only the match boundaries, without a per-character offset table.
+    boundaries = sorted({i for start, end in spans for i in (start, end - 1)}, reverse=True)
+    positions = {}
+    count = 0
+    for run in re.finditer(r'\\\s*/|[^\s\\]+|\\', text):
+        escaped = run[0].startswith('\\') and len(run[0]) > 1
+        size = 1 if escaped else len(run[0])
+        while boundaries and boundaries[-1] < count + size:
+            index = boundaries.pop()
+            pos = run.start() + index - count
+            positions[index] = (pos, run.end() if escaped else pos + 1)
+        if not boundaries:
+            break
+        count += size
+
+    parts = []
+    cursor = 0
+    for start, end in sorted(spans):
+        left, right = positions[start][0], positions[end - 1][1]
+        if left >= cursor:
+            parts.extend((text[cursor:left], _HIDDEN))
+        cursor = max(cursor, right)
+    return ''.join(parts) + text[cursor:]
+
+
+def _safe(value, encodings):
     if isinstance(value, str):
-        return _HIDDEN if _EMBEDDED.search(value.replace('\\/', '/')) else value
+        return _HIDDEN if _EMBEDDED.search(value.replace('\\/', '/')) else _mask(value, encodings)
     if isinstance(value, dict):
         if value.get('type') in ('image', 'input_image', 'image_url', 'base64'):
             return _HIDDEN
-        return {_safe(k): _safe(v) for k, v in value.items()}
+        return {_safe(k, encodings): _safe(v, encodings) for k, v in value.items()}
     if isinstance(value, list):
-        return [_safe(v) for v in value]
+        return [_safe(v, encodings) for v in value]
     return value
 
 
-def safe_output(events, closing):
-    """Coalesce an unfinished line so a path or data URL split across deltas stays private."""
-    pending = []
+def _continuations(line, encodings, previous):
+    """Track exact image prefixes spanning lines, without rescanning earlier lines."""
+    for image, matched in previous:
+        if matched + len(line) < len(image) and image.startswith(line, matched):
+            yield image, matched + len(line)
+    for image in encodings:
+        # Search for the header first, including a header split at the newline.
+        header = image[:8]
+        start = line.find(header, max(0, len(line) - len(image) + 1))
+        while start >= 0:
+            if image.startswith(line[start:]):
+                yield image, len(line) - start
+            start = line.find(header, start + 1)
+        for size in range(1, min(len(header), len(line) + 1)):
+            if line.endswith(header[:size]):
+                yield image, size
+
+
+def safe_output(events, closing, encodings):
+    """Hold unfinished lines and possible wrapped echoes until a full comparison is possible."""
+    pending, wrapped, prefixes = [], [], []
     for event in events:
         if event is closing:
             yield event
             continue
         data = event['data']
-        if event['type'] == 'session.output':
-            lines = data['chunk'].split('\n')
-            if len(lines) == 1:
-                pending.append(lines[0])
-                continue
-            lines[0] = ''.join(pending) + lines[0]
-            pending = [lines.pop()]
-            yield {'type': 'session.output', 'data': {'chunk': ''.join(_safe(s) + '\n' for s in lines)}}
-        else:
-            yield {**event, 'data': {**data, 'payload': _safe(data['payload'])}}
-    if tail := ''.join(pending):
-        yield {'type': 'session.output', 'data': {'chunk': _safe(tail)}}
+        if event['type'] != 'session.output':
+            yield {**event, 'data': {**data, 'payload': _safe(data['payload'], encodings)}}
+            continue
+        lines = data['chunk'].split('\n')
+        pending.append(lines[0])
+        if len(lines) == 1:
+            continue
+        lines[0] = ''.join(pending)
+        pending = [lines.pop()]
+        ready = []
+        for line in lines:
+            wrapped.append(line + '\n')
+            prefixes = list(_continuations(_compact(line), encodings, prefixes))
+            if not prefixes:
+                ready.extend(wrapped)
+                wrapped.clear()
+        if ready:
+            yield {'type': 'session.output', 'data': {'chunk': _safe_lines(''.join(ready), encodings)}}
+    if tail := ''.join(wrapped + pending):
+        yield {'type': 'session.output', 'data': {'chunk': _safe_lines(tail, encodings)}}
+
+
+def _safe_lines(text, encodings):
+    masked = _mask(text, encodings)
+    return '\n'.join(_HIDDEN if _EMBEDDED.search(line.replace('\\/', '/')) else line
+                     for line in masked.split('\n'))

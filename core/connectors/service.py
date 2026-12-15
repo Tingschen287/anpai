@@ -381,7 +381,7 @@ class ClaudeCode(Connector):
                 return
             events = handle.read()
             if images is not None:
-                events = safe_output(events, _CLOSING)
+                events = safe_output(events, _CLOSING, images.encodings)
             for event in events:
                 if abandoned():
                     return
