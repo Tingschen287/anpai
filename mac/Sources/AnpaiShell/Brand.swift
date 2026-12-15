@@ -82,27 +82,240 @@ private struct A4Mark: View {
     }
 }
 
-public struct BotAvatar: View {
-    var size: CGFloat = 36
-    var color: Color = Color(hex: 0x8B5CF6)
-    var ink: Color = .white
-    var status: String?
+/// A stable hash: FNV-1a over the UTF-8 bytes, the same on every launch. `hashValue` is seeded per
+/// process and would hand a bot a new face each time.
+enum StableHash {
+    static func fnv1a32(_ text: String) -> UInt32 {
+        var hash: UInt32 = 0x811C_9DC5
+        for byte in text.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 0x0100_0193
+        }
+        return hash
+    }
+}
 
+/// An avatar's outline, drawn on a 36-point design grid. The outlines come from the merged mock-up.
+public enum AvatarShape: CaseIterable, Sendable, Equatable {
+    /// The supervisor's rounded square.
+    case rounded
+    case circle, arch, bloom, tilt, gem, squircle
+
+    /// What a staff avatar may take: everything but the supervisor's `rounded`, so a supervisor and a
+    /// staff member still differ by outline alone.
+    public static let staff: [AvatarShape] = [.circle, .arch, .bloom, .tilt, .gem, .squircle]
+
+    /// How far the eyes turn with the outline, in degrees.
+    public var eyeTurn: Double {
+        switch self {
+        case .rounded, .arch, .squircle: 0
+        case .circle: -18
+        case .tilt: 10
+        case .bloom: 12
+        case .gem: -8
+        }
+    }
+
+    /// How far the outline itself turns. Only the tilted square does.
+    private var outlineTurn: Double { self == .tilt ? 12 : 0 }
+
+    /// The outline fitted into `frame`, centered and kept square.
+    public func path(in frame: CGRect) -> Path { fitted(outline, into: frame) }
+
+    /// The two eyes: short upright strokes, turned with the outline.
+    public func eyesPath(in frame: CGRect) -> Path { fitted(eyes, into: frame) }
+
+    private func fitted(_ design: Path, into frame: CGRect) -> Path {
+        let scale = min(frame.width, frame.height) / 36
+        let move = CGAffineTransform(translationX: frame.midX - 18 * scale, y: frame.midY - 18 * scale)
+        return design.applying(CGAffineTransform(scaleX: scale, y: scale).concatenating(move))
+    }
+
+    /// Turns a design-grid path by `degrees` about the grid's center.
+    private static func turned(_ degrees: Double, _ path: Path) -> Path {
+        path.applying(CGAffineTransform(translationX: -18, y: -18)
+            .concatenating(CGAffineTransform(rotationAngle: degrees * .pi / 180))
+            .concatenating(CGAffineTransform(translationX: 18, y: 18)))
+    }
+
+    private var outline: Path {
+        var path = Path()
+        switch self {
+        case .rounded:
+            path = Path(roundedRect: CGRect(x: 1, y: 1, width: 34, height: 34), cornerRadius: 11)
+        case .circle:
+            path = Path(ellipseIn: CGRect(x: 1, y: 1, width: 34, height: 34))
+        case .arch:
+            path.move(to: CGPoint(x: 2, y: 22))
+            path.addQuadCurve(to: CGPoint(x: 17, y: 2), control: CGPoint(x: 2, y: 4))
+            path.addQuadCurve(to: CGPoint(x: 35, y: 22), control: CGPoint(x: 32, y: 0))
+            path.addQuadCurve(to: CGPoint(x: 25, y: 34), control: CGPoint(x: 36, y: 34))
+            path.addLine(to: CGPoint(x: 11, y: 34))
+            path.addQuadCurve(to: CGPoint(x: 2, y: 22), control: CGPoint(x: 1, y: 34))
+            path.closeSubpath()
+        case .bloom:
+            path.move(to: CGPoint(x: 18, y: 1))
+            path.addQuadCurve(to: CGPoint(x: 26, y: 6), control: CGPoint(x: 24, y: 1))
+            path.addQuadCurve(to: CGPoint(x: 34, y: 12), control: CGPoint(x: 33, y: 5))
+            path.addQuadCurve(to: CGPoint(x: 33, y: 21), control: CGPoint(x: 37, y: 16))
+            path.addQuadCurve(to: CGPoint(x: 29, y: 30), control: CGPoint(x: 36, y: 28))
+            path.addQuadCurve(to: CGPoint(x: 18, y: 33), control: CGPoint(x: 24, y: 36))
+            path.addQuadCurve(to: CGPoint(x: 7, y: 31), control: CGPoint(x: 11, y: 37))
+            path.addQuadCurve(to: CGPoint(x: 3, y: 22), control: CGPoint(x: 0, y: 29))
+            path.addQuadCurve(to: CGPoint(x: 3, y: 12), control: CGPoint(x: -1, y: 16))
+            path.addQuadCurve(to: CGPoint(x: 10, y: 6), control: CGPoint(x: 4, y: 5))
+            path.addQuadCurve(to: CGPoint(x: 18, y: 1), control: CGPoint(x: 12, y: 1))
+            path.closeSubpath()
+        case .tilt:
+            path = Self.turned(outlineTurn, Path(roundedRect: CGRect(x: 2, y: 2, width: 32, height: 32), cornerRadius: 12))
+        case .gem:
+            path.move(to: CGPoint(x: 7, y: 5))
+            path.addQuadCurve(to: CGPoint(x: 25, y: 4), control: CGPoint(x: 13, y: -1))
+            path.addLine(to: CGPoint(x: 33, y: 12))
+            path.addQuadCurve(to: CGPoint(x: 32, y: 25), control: CGPoint(x: 37, y: 17))
+            path.addLine(to: CGPoint(x: 24, y: 33))
+            path.addQuadCurve(to: CGPoint(x: 10, y: 32), control: CGPoint(x: 18, y: 37))
+            path.addLine(to: CGPoint(x: 3, y: 24))
+            path.addQuadCurve(to: CGPoint(x: 4, y: 11), control: CGPoint(x: -1, y: 18))
+            path.closeSubpath()
+        case .squircle:
+            path = RoundedRectangle(cornerRadius: 14, style: .continuous).path(in: CGRect(x: 1, y: 1, width: 34, height: 34))
+        }
+        return path
+    }
+
+    /// The eyes on the design grid, turned with the outline. Three points wide, round caps.
+    private var eyes: Path {
+        var eyes = Path()
+        for x in [14.0, 22.0] {
+            eyes.move(to: CGPoint(x: x, y: 14))
+            eyes.addLine(to: CGPoint(x: x, y: 18))
+        }
+        return Self.turned(eyeTurn, eyes)
+    }
+}
+
+/// How one avatar looks: which outline, what fills it, what color the eyes are. Plain numbers, so it
+/// compares and travels.
+public struct AvatarStyle: Equatable, Sendable {
+    public let shape: AvatarShape
+    public let fill: UInt32
+    public let eyes: UInt32
+
+    public init(shape: AvatarShape, fill: UInt32, eyes: UInt32) {
+        self.shape = shape
+        self.fill = fill
+        self.eyes = eyes
+    }
+
+    /// The staff palette: a fixed list, and the only place these colors appear.
+    public enum Tint: CaseIterable, Sendable, Equatable {
+        case violet, jade, clay, cobalt, slate, plum
+
+        public var hex: UInt32 {
+            switch self {
+            case .violet: 0x7256C8
+            case .jade: 0x198675
+            case .clay: 0xBB6347
+            case .cobalt: 0x4575CE
+            case .slate: 0x707480
+            case .plum: 0xA55783
+            }
+        }
+    }
+
+    private static let white: UInt32 = 0xFFFFFF
+
+    /// The supervisor: a neutral rounded square, the same for every id. Dark fill with white eyes in
+    /// the light appearance, the reverse in the dark one.
+    public static func lead(dark: Bool) -> AvatarStyle {
+        AvatarStyle(shape: .rounded, fill: dark ? 0xE4E4E7 : 0x232326, eyes: dark ? 0x222224 : white)
+    }
+
+    /// A staff member's default avatar: the id's UTF-8 bytes hash to one outline and one tint from the
+    /// lists above. A rename, a new order or a relaunch gives the same pair for the same id.
+    public static func staff(id: String) -> AvatarStyle {
+        let hash = StableHash.fnv1a32(id)
+        let shapes = AvatarShape.staff
+        let tints = Tint.allCases
+        let shape = shapes[Int(hash % UInt32(shapes.count))]
+        let tint = tints[Int((hash / UInt32(shapes.count)) % UInt32(tints.count))]
+        return AvatarStyle(shape: shape, fill: tint.hex, eyes: white)
+    }
+
+    /// An avatar value the window does not know: the local neutral eyes, a gray circle. The value is
+    /// never read as a path or an address.
+    public static let fallback = AvatarStyle(shape: .circle, fill: Tint.slate.hex, eyes: white)
+}
+
+/// Which face a bot gets.
+public enum BotAvatarStyle {
+    /// What the staff editor writes for a new bot: the default, meaning "pick for me".
+    public static let defaultAvatar = "circle"
+    /// The service's supervisor types (core/store/sqlite.py, SUPERVISOR_TYPES).
+    static let supervisorTypes: Set<String> = ["supervisor", "lead"]
+
+    /// A supervisor is always neutral. A staff member with the default value is picked by id; any other
+    /// value — the old 「主」 and 「S」, an address, a path — falls back to the local eyes.
+    public static func resolve(id: String, type: String, avatar: String, dark: Bool) -> AvatarStyle {
+        if supervisorTypes.contains(type) { return .lead(dark: dark) }
+        guard avatar == defaultAvatar else { return .fallback }
+        return .staff(id: id)
+    }
+}
+
+/// The face drawn from an `AvatarStyle`: the outline filled, the eyes stroked. Nothing here loads.
+struct AvatarFace: View {
+    let style: AvatarStyle
+
+    var body: some View {
+        Canvas { context, size in
+            let frame = CGRect(origin: .zero, size: size)
+            context.fill(style.shape.path(in: frame), with: .color(Color(hex: style.fill)))
+            context.stroke(style.shape.eyesPath(in: frame), with: .color(Color(hex: style.eyes)),
+                           style: StrokeStyle(lineWidth: min(size.width, size.height) / 36 * 3, lineCap: .round))
+        }
+    }
+}
+
+public struct BotAvatar: View {
+    private enum Face {
+        case themed(color: Color, ink: Color)
+        case styled(AvatarStyle)
+    }
+
+    private let size: CGFloat
+    private let face: Face
+    private var status: String?
+
+    /// The themed rounded square the other pages still show. The chat list moves to `init(style:)` in
+    /// unit 2.
     public init(size: CGFloat = 36, color: Color = Color(hex: 0x8B5CF6), ink: Color = .white, status: String? = nil) {
         self.size = size
-        self.color = color
-        self.ink = ink
+        self.face = .themed(color: color, ink: ink)
+        self.status = status
+    }
+
+    /// The chat list's avatar: outline and tint fixed per bot, the supervisor neutral.
+    public init(style: AvatarStyle, size: CGFloat = Metrics.chatAvatar, status: String? = nil) {
+        self.size = size
+        self.face = .styled(style)
         self.status = status
     }
 
     public var body: some View {
         ZStack {
-            RoundedRectangle(cornerRadius: size * 0.3, style: .continuous).fill(color)
-            HStack(spacing: size * 0.13) {
-                Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)
-                Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)
+            switch face {
+            case .themed(let color, let ink):
+                RoundedRectangle(cornerRadius: size * 0.3, style: .continuous).fill(color)
+                HStack(spacing: size * 0.13) {
+                    Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)
+                    Capsule().fill(ink).frame(width: size * 0.09, height: size * 0.18)
+                }
+                .offset(y: -size * 0.05)
+            case .styled(let style):
+                AvatarFace(style: style)
             }
-            .offset(y: -size * 0.05)
         }
         .frame(width: size, height: size)
         .overlay(alignment: .bottomTrailing) {

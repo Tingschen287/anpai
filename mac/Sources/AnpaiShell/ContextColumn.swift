@@ -31,23 +31,34 @@ public struct ContextColumn: View {
         _panels = State(initialValue: panels ?? SidebarPanelStore.local(actions: actions))
     }
 
+    private func reload() {
+        panels.graph.reread()
+        Task { await panels.refresh() }
+    }
+
+    private func collapse() {
+        withAnimation(Motion.animation(.structure)) { close() }
+    }
+
     public var body: some View {
         let dark = scheme == .dark
+        let chat = state.route.section == .conversation && !state.showsWork
         VStack(spacing: 0) {
             HStack(spacing: Space.xxs) {
-                Text("项目").font(.system(size: 15, weight: .semibold))
+                Text(chat ? "关联项目" : "项目").font(.system(size: chat ? Metrics.chatTitle : 15, weight: .semibold))
                     .accessibilityIdentifier("context-title")
                 Spacer()
-                SmallIconButton("arrow.clockwise", help: "重新读取") {
-                    panels.graph.reread()
-                    Task { await panels.refresh() }
-                }
-                SmallIconButton("xmark", help: "收起") {
-                    withAnimation(Motion.animation(.structure)) { close() }
+                if chat {
+                    ChatIconButton("arrow.clockwise", help: "重新读取", action: reload)
+                    ChatIconButton("xmark", help: "收起关联项目", action: collapse)
+                } else {
+                    SmallIconButton("arrow.clockwise", help: "重新读取", action: reload)
+                    SmallIconButton("xmark", help: "收起", action: collapse)
                 }
             }
             .padding(.leading, Space.m).padding(.trailing, Space.xs)
-            .frame(height: Metrics.header)
+            .frame(height: chat ? Metrics.chatHeader : Metrics.header)
+            .background { if chat { Color.clear.contentShape(Rectangle()).gesture(WindowDragGesture()) } }
             .overlay(alignment: .bottom) { Hairline() }
 
             let graphClosed = Self.showsGraphAccess(panels)
@@ -105,7 +116,9 @@ public struct ContextColumn: View {
             }
         }
         .frame(maxHeight: .infinity)
-        .background(ShellPalette.background(dark))
+        .background {
+            if chat { ChatSidebarFill() } else { ShellPalette.background(dark) }
+        }
         .overlay(alignment: .leading) { Hairline(vertical: true) }
         .task {
             let env = ProcessInfo.processInfo.environment

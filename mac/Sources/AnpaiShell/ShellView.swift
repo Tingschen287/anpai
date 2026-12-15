@@ -9,9 +9,11 @@ public struct ShellView: View {
     let state: ShellState
     let ringState: ShellRingState
     let ringActions: ShellRingActions
+    let sessionDefaults: UserDefaults?
 
     public init(store: ProjectStore, quota: any QuotaDataSource, preferences: ShellPreferences, state: ShellState,
-                ringState: ShellRingState, ringActions: ShellRingActions) {
+                ringState: ShellRingState, ringActions: ShellRingActions, sessionDefaults: UserDefaults? = nil) {
+        self.sessionDefaults = sessionDefaults
         self.store = store
         self.quota = quota
         self.preferences = preferences
@@ -32,11 +34,16 @@ public struct ShellView: View {
     @State private var eventsShown = false
     @State private var settingsPresentation = SettingsPresentation()
 
+    private var chat: Bool {
+        state.route.section == .conversation && !state.showsBoard && !state.showsWork
+    }
+
     public var body: some View {
         GeometryReader { geometry in
             let dark = preferences.appearance.isDark
             let colors = preferences.accent.colors(dark: dark)
-            let showsContext = !eventsShown && (preferences.contextVisible ?? ColumnLayout.defaultsContext(width: geometry.size.width))
+            let showsContext = ChatLayout.showsProject(width: geometry.size.width, preference: preferences.contextVisible,
+                                                      events: chat && eventsShown)
             let layout = ColumnLayout.make(width: geometry.size.width,
                                            showsContext: showsContext && !state.showsBoard,
                                            quotaNumbers: preferences.quotaNumbers)
@@ -46,7 +53,8 @@ public struct ShellView: View {
                 HStack(spacing: 0) {
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
                              preferences: preferences, state: state,
-                             pendingDecisions: conversation.showsPendingDecisionDot)
+                             pendingDecisions: conversation.showsPendingDecisionDot,
+                             returnToChat: { eventsShown = false; decisionsShown = false })
                         .frame(width: layout.rail)
                     if state.showsBoard {
                         // The board takes the columns' place; its own back button (and Esc)
@@ -60,28 +68,37 @@ public struct ShellView: View {
                                 WorkList(model: conversation.work)
                             } else if state.route.section == .conversation {
                                 ConversationList(store: store, preferences: preferences, state: state,
-                                                 model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown)
+                                                 model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown,
+                                                 railWidth: layout.rail)
                             } else {
                                 ListColumn(store: store, preferences: preferences, state: state)
                             }
                         }.frame(width: layout.list)
                         if state.showsWork {
                             WorkView(model: conversation.work,
-                                     onOpenConversation: { state.showsWork = false; eventsShown = false; decisionsShown = false; state.select(section: .conversation) })
+                                     onOpenConversation: {
+                                         state.showsWork = false
+                                         eventsShown = false
+                                         decisionsShown = false
+                                         if state.route.section != .conversation { state.select(section: .conversation) }
+                                     })
                                 .frame(width: layout.main)
                         } else if eventsShown && state.route.section == .conversation {
                             EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
                                             openSettings: { settingsPresentation.open($0, state: state) }) { id in
                                 conversation.focusedDecisionID = id
                                 eventsShown = false; decisionsShown = true
-                            }.frame(width: layout.main)
+                            }
+                            // The event center keeps its shared header. Align its title with the chat list.
+                            .padding(.top, (Metrics.chatHeader - Metrics.header) / 2)
+                            .frame(width: layout.main)
                         } else {
-                        MainColumn(store: store, state: state, showsContext: showsContext,
-                                   accent: colors.accent, ink: colors.ink,
-                                   conversation: conversation, decisionsShown: decisionsShown) {
-                            preferences.contextVisible = !showsContext
-                        }
-                        .frame(width: layout.main)
+                            MainColumn(store: store, state: state, showsContext: showsContext,
+                                       accent: colors.accent, ink: colors.ink,
+                                       conversation: conversation, decisionsShown: decisionsShown) {
+                                preferences.contextVisible = !showsContext
+                            }
+                            .frame(width: layout.main)
                         }
                         if showsContext {
                             ContextColumn(store: store, state: state, actions: panels.actions, panels: panels,
@@ -170,6 +187,7 @@ public struct ShellView: View {
                 WorkspaceWizardView(model: workspaceWizard)
             }
         }
+        .ignoresSafeArea(.container, edges: chat ? .top : [])
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
         .onChange(of: state.route.section) { _, _ in decisionsShown = false; eventsShown = false }
@@ -178,6 +196,7 @@ public struct ShellView: View {
             let env = ProcessInfo.processInfo.environment
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
                 _ = await workspaceWizard.presentIfNeeded()
+                conversation.prepareForLaunch(leadID: state.route.leadID, defaults: sessionDefaults)
                 await conversation.run()
             }
         }
@@ -273,5 +292,74 @@ private struct TestNumberButton: NSViewRepresentable {
         var action: () -> Void
         init(_ action: @escaping () -> Void) { self.action = action }
         @objc func press() { action() }
+    }
+}
+
+/// Coordinates are measured from the leading edge of the window's content, not the list.
+enum ChatLayout {
+    static func showsProject(width: CGFloat, preference: Bool?, events: Bool) -> Bool {
+        !events && (preference ?? ColumnLayout.defaultsContext(width: width))
+    }
+
+    static func brandFrame(rail: CGFloat, buttonsRight: CGFloat) -> CGRect {
+        CGRect(x: max(rail + Space.s, buttonsRight + Space.m), y: (Metrics.chatHeader - Metrics.logo) / 2,
+               width: Metrics.logo, height: Metrics.logo)
+    }
+
+    static func readingWidth(_ width: CGFloat) -> CGFloat {
+        min(768, max(0, width - 2 * (width <= 690 ? 20 : 32)))
+    }
+}
+
+/// Just the native buttons' occupied width. AppKit keeps ownership of dragging, zoom,
+/// close, minimize and full screen. Re-measure on layout including full-screen transitions.
+struct WindowButtonBounds: NSViewRepresentable {
+    @Binding var right: CGFloat
+    let search: (() -> Void)?
+
+    final class Probe: NSView {
+        var changed: ((CGFloat) -> Void)?
+        private var last: CGFloat?
+        var search: (() -> Void)?
+
+        override func performKeyEquivalent(with event: NSEvent) -> Bool {
+            guard let search, let window, window.isKeyWindow, window.attachedSheet == nil,
+                  !(window.firstResponder is NSTextView),
+                  event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+                  ["f", "k"].contains(event.charactersIgnoringModifiers ?? "") else {
+                return super.performKeyEquivalent(with: event)
+            }
+            search()
+            return true
+        }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            needsLayout = true
+        }
+        override func layout() {
+            super.layout()
+            guard let window else { return }
+            let kinds: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+            let edge = kinds.compactMap { window.standardWindowButton($0) }
+                .filter { !$0.isHiddenOrHasHiddenAncestor }
+                .map { $0.convert($0.bounds, to: nil).maxX }.max() ?? 0
+            guard last != edge else { return }
+            last = edge
+            Task { @MainActor [weak self] in self?.changed?(edge) }
+        }
+    }
+
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {
+        view.search = search
+        view.changed = { right = $0 }
+    }
+}
+
+extension View {
+    func chatTitleBar() -> some View {
+        frame(height: Metrics.chatHeader)
+            .background { Color.clear.contentShape(Rectangle()).gesture(WindowDragGesture()) }
     }
 }

@@ -1,7 +1,7 @@
 import LiangUI
 import SwiftUI
 
-/// The rail: the logo in the header row, the sections, then at the foot
+/// The rail: the chat logo lives beside the list title. At the foot,
 /// the rings, the company ring, settings and appearance — every
 /// control a 32-point square 4 points from the next, groups split by one rule.
 public struct RailView: View {
@@ -12,10 +12,13 @@ public struct RailView: View {
     let state: ShellState
     /// Something waits in 要你定: the conversation section carries a dot.
     let pendingDecisions: Bool
+    let returnToChat: () -> Void
     @Environment(\.colorScheme) private var scheme
 
     public init(quota: any QuotaDataSource, ringState: ShellRingState, ringActions: ShellRingActions,
-                preferences: ShellPreferences, state: ShellState, pendingDecisions: Bool = false) {
+                preferences: ShellPreferences, state: ShellState, pendingDecisions: Bool = false,
+                returnToChat: @escaping () -> Void = {}) {
+        self.returnToChat = returnToChat
         self.quota = quota
         self.ringState = ringState
         self.ringActions = ringActions
@@ -24,18 +27,25 @@ public struct RailView: View {
         self.pendingDecisions = pendingDecisions
     }
 
+    private var chat: Bool { !state.showsBoard && !state.showsWork && state.route.section == .conversation }
+
     public var body: some View {
         let dark = scheme == .dark
         let colors = preferences.accent.colors(dark: dark)
         VStack(spacing: 0) {
-            BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
-                      accent: colors.accent, ink: colors.ink)
-                .accessibilityIdentifier("rail-logo")
-                .frame(height: Metrics.header)
+            if chat {
+                Color.clear.chatTitleBar()
+            } else {
+                BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
+                          accent: colors.accent, ink: colors.ink)
+                    .accessibilityIdentifier("rail-logo")
+                    .frame(height: Metrics.header)
+            }
             VStack(spacing: Space.xxs) {
                 RailIconButton("bubble.left.and.bubble.right", help: "对话",
                                selected: state.route.section == .conversation && !state.showsBoard && !state.showsWork) {
-                    state.select(section: .conversation)
+                    if chat { returnToChat() }
+                    if state.route.section != .conversation { state.select(section: .conversation) }
                     state.showsBoard = false
                     state.showsWork = false
                 }
@@ -69,7 +79,11 @@ public struct RailView: View {
         .padding(.bottom, Space.s)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, Space.s)
-        .background(ShellPalette.sidebar(dark))
-        .overlay(alignment: .trailing) { Hairline(vertical: true) }
+        .background {
+            if chat { ChatSidebarFill() } else { ShellPalette.sidebar(dark) }
+        }
+        .overlay(alignment: .trailing) {
+            Hairline(vertical: true).padding(.top, chat ? Metrics.chatHeader : 0)
+        }
     }
 }

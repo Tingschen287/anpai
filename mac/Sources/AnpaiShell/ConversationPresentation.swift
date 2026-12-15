@@ -157,7 +157,7 @@ struct TimelineFollow: Equatable {
     /// Returns whether the timeline should scroll to the bottom.
     @discardableResult
     mutating func contentArrived(ownMessage: Bool) -> Bool {
-        if isAtBottom || ownMessage { hasNewBelow = false; return true }
+        if isAtBottom || ownMessage { landed(); return true }
         hasNewBelow = true
         return false
     }
@@ -283,6 +283,10 @@ extension ConversationModel {
 }
 
 enum SessionDate {
+    static func parse(_ value: String) -> Date? {
+        (try? Date(value, strategy: .iso8601)) ?? (try? Date(value, strategy: .iso8601.time(includingFractionalSeconds: true)))
+    }
+
     static func label(_ value: String, now: Date = Date(), calendar: Calendar = .current) -> String {
         let iso = ISO8601DateFormatter()
         let date = iso.date(from: value) ?? { iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]; return iso.date(from: value) }()
@@ -295,5 +299,70 @@ enum SessionDate {
         }
         format.dateFormat = calendar.component(.year, from: date) == calendar.component(.year, from: now) ? "M月d日 HH:mm" : "yyyy年M月d日 HH:mm"
         return format.string(from: date)
+    }
+}
+
+enum ChatPage { case unopened, waiting, empty, failed, messages }
+enum ChatBanner { case offline, interrupted, lease, inbox, missing }
+
+enum ChatInput {
+    enum Action { case native, send, explain, ignore }
+
+    static func action(marked: Bool, shift: Bool, text: String, hasImages: Bool = false,
+                       writable: Bool, canSend: Bool) -> Action {
+        if marked || shift { return .native }
+        guard writable, hasImages || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return .ignore }
+        return canSend ? .send : .explain
+    }
+
+    static func canStop(state: String, elapsed: Duration) -> Bool {
+        state == "running" && elapsed >= ComposerKeys.stopGuard
+    }
+}
+
+enum ChatMessage {
+    static func width(column: CGFloat, measured: CGFloat) -> CGFloat {
+        min(column * 0.72, measured + 32)
+    }
+
+    static func phase(_ state: String, elapsed: String? = nil) -> String? {
+        let label: String
+        switch state {
+        case "starting": label = "正在启动"
+        case "busy", "running": label = "正在回答"
+        case "cancel_pending": label = "正在停止"
+        case "interrupted": label = "已停止"
+        case "failed": label = "出错了"
+        case "succeeded", "history": return elapsed
+        case "ended": label = "已结束"
+        default: label = "状态不明"
+        }
+        return [label, elapsed].compactMap { $0 }.joined(separator: " · ")
+    }
+}
+
+extension ConversationModel {
+    var chatPage: ChatPage {
+        guard selectedSession != nil else { return .unopened }
+        guard history.isEmpty, currentEchoes.isEmpty, currentTurns.isEmpty, unreadableMessages == 0,
+              currentStreamGaps.isEmpty else { return .messages }
+        switch historyRead {
+        case .waiting: return .waiting
+        case .failed: return .failed
+        case .ready: return selectedSession?.state == "idle" ? .empty : .messages
+        }
+    }
+
+    var chatBanner: ChatBanner? {
+        if connection == .unavailable { return .offline }
+        if selectedSession?.state == "unknown" { return .interrupted }
+        if leaseStatus != nil { return .lease }
+        if canResumeInbox || inboxFeedback != nil || inboxChecking { return .inbox }
+        if unreadableMessages > 0 && !unreadableMessagesRereading { return .missing }
+        return nil
+    }
+
+    var chatPhase: String? {
+        currentTurns.last.flatMap { ChatMessage.phase($0.state) }
     }
 }

@@ -148,6 +148,268 @@ struct ContrastTests {
         }
     }
 
+    // MARK: Chat page, unit 1: colors, sizes and avatars
+
+    /// Five themes, two appearances and four marks: every combination survives the preferences store, and
+    /// what an older version wrote still reads back. The five themes keep their original colors.
+    @Test @MainActor func fiveThemesTwoAppearancesAndTheLogoRoundTrip() throws {
+        #expect(AccentTheme.allCases.count == 5)
+        #expect(AppearancePreference.allCases == [.light, .dark])
+        #expect(LogoPreference.allCases == [.a4, .an, .dot, .custom])
+        for accent in AccentTheme.allCases {
+            #expect(try JSONDecoder().decode(AccentTheme.self, from: JSONEncoder().encode(accent)) == accent)
+            for appearance in AppearancePreference.allCases {
+                for logo in LogoPreference.allCases {
+                    let (defaults, suite) = Self.freshDefaults()
+                    defer { defaults.removePersistentDomain(forName: suite) }
+                    let preferences = ShellPreferences(defaults: defaults)
+                    preferences.accent = accent
+                    preferences.appearance = appearance
+                    preferences.logo = logo
+                    let restored = ShellPreferences(defaults: defaults)
+                    #expect(restored.accent == accent && restored.appearance == appearance && restored.logo == logo,
+                            "\(accent) \(appearance) \(logo)")
+                    #expect(defaults.string(forKey: "accent") == accent.rawValue)
+                    #expect(defaults.string(forKey: "appearance") == appearance.rawValue)
+                    #expect(defaults.string(forKey: "logo") == logo.rawValue)
+                }
+            }
+        }
+        // An older version stored only the theme and the mark: both read back, the appearance stays light.
+        let (defaults, suite) = Self.freshDefaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set("teal", forKey: "accent")
+        defaults.set("an", forKey: "logo")
+        let legacy = ShellPreferences(defaults: defaults)
+        #expect(legacy.accent == .teal && legacy.logo == .an && legacy.appearance == .light)
+        // The original theme colors as (accent, ink, text), light then dark.
+        let original: [AccentTheme: [[UInt32]]] = [
+            .neutral: [[0x18181B, 0xFFFFFF, 0x18181B], [0xE4E4E7, 0x111111, 0xE4E4E7]],
+            .blue: [[0x2556CC, 0xFFFFFF, 0x2556CC], [0x8EB0FF, 0x0B1020, 0x8EB0FF]],
+            .purple: [[0x5F43D6, 0xFFFFFF, 0x5F43D6], [0xB9A8FF, 0x120B24, 0xB9A8FF]],
+            .orange: [[0xA84312, 0xFFFFFF, 0xA84312], [0xFFAB7D, 0x1F0E04, 0xFFAB7D]],
+            .teal: [[0x0B6F66, 0xFFFFFF, 0x0B6F66], [0x5FE0D0, 0x04201C, 0x5FE0D0]],
+        ]
+        for accent in AccentTheme.allCases {
+            for dark in [false, true] {
+                let colors = accent.colors(dark: dark)
+                let expected = original[accent]![dark ? 1 : 0]
+                #expect(try hex(colors.accent) == expected[0], "\(accent) dark=\(dark) accent")
+                #expect(try hex(colors.ink) == expected[1], "\(accent) dark=\(dark) ink")
+                #expect(try hex(colors.text) == expected[2], "\(accent) dark=\(dark) text")
+            }
+        }
+    }
+
+    /// Every chat ink on every chat surface: the original contrast formula, each pair at least 4.5. The
+    /// `Color` the views receive matches the table, body text always outweighs description, description
+    /// always outweighs the summary.
+    @Test func chatInkMeetsAAOnEveryChatSurface() throws {
+        for dark in [false, true] {
+            for surface in ChatPalette.Surface.allCases {
+                let ground = ChatPalette.hex(surface, dark: dark)
+                for ink in ChatPalette.Ink.allCases {
+                    let value = AccentTheme.contrast(ChatPalette.hex(ink, dark: dark), ground)
+                    #expect(value >= 4.5, "\(ink) on \(surface), dark=\(dark): \(value)")
+                    let drawn = try contrast(ChatPalette.ink(ink, dark: dark), ChatPalette.surface(surface, dark: dark))
+                    #expect(abs(drawn - value) < 0.01, "\(ink) on \(surface), dark=\(dark): \(drawn) vs \(value)")
+                }
+                let primary = AccentTheme.contrast(ChatPalette.hex(.primary, dark: dark), ground)
+                let secondary = AccentTheme.contrast(ChatPalette.hex(.secondary, dark: dark), ground)
+                let mute = AccentTheme.contrast(ChatPalette.hex(.mute, dark: dark), ground)
+                #expect(primary > secondary && secondary > mute, "hierarchy on \(surface), dark=\(dark)")
+            }
+        }
+    }
+
+    /// Status text reaches 4.5 on its own hint fill and on every regular surface (the disabled fill only
+    /// ever carries the disabled ink). Every status object carries both words and a mark, and the four
+    /// marks differ.
+    @Test func chatStatusTextMeetsAAOnItsHintAndAlwaysCarriesAMark() throws {
+        let marks = ChatTone.allCases.map(\.symbol)
+        #expect(!marks.contains("") && Set(marks).count == ChatTone.allCases.count)
+        for dark in [false, true] {
+            for tone in ChatTone.allCases {
+                if let hint = tone.hintHex(dark: dark) {
+                    let value = AccentTheme.contrast(tone.textHex(dark: dark), hint)
+                    #expect(value >= 4.5, "\(tone) on its hint, dark=\(dark): \(value)")
+                    let fill = try #require(tone.hint(dark: dark))
+                    #expect(abs(try contrast(tone.text(dark: dark), fill) - value) < 0.01, "\(tone) dark=\(dark)")
+                } else {
+                    #expect(tone == .pending, "only the pending tone has no hint, dark=\(dark)")
+                }
+                for surface in ChatPalette.Surface.allCases where surface != .disabled {
+                    let value = AccentTheme.contrast(tone.textHex(dark: dark), ChatPalette.hex(surface, dark: dark))
+                    #expect(value >= 4.5, "\(tone) on \(surface), dark=\(dark): \(value)")
+                }
+            }
+            // The inverted words on a primary control clear 4.5 too.
+            let control = try contrast(ChatPalette.inverse(dark), ChatPalette.control(dark))
+            #expect(control >= 4.5, "inverse on control, dark=\(dark): \(control)")
+        }
+        for tone in ChatTone.allCases {
+            let status = ChatStatus(tone, "已送达")
+            #expect(status.text == "已送达")
+            #expect(status.symbol == tone.symbol && !status.symbol.isEmpty)
+        }
+    }
+
+    /// The focus ring clears every regular surface by 3. With "reduce transparency" on, the sidebar falls
+    /// back to the mock-up's solid color, fully opaque.
+    @Test func chatFocusRingClearsEverySurfaceAndReduceTransparencyGoesSolid() throws {
+        #expect(ChatPalette.SidebarFill.resolve(reduceTransparency: true) == .solid)
+        #expect(ChatPalette.SidebarFill.resolve(reduceTransparency: false) == .translucent)
+        for dark in [false, true] {
+            for surface in ChatPalette.Surface.allCases {
+                let value = try contrast(ChatPalette.focus(dark), ChatPalette.surface(surface, dark: dark))
+                #expect(value >= 3, "focus on \(surface), dark=\(dark): \(value)")
+            }
+            let solid = try #require(NSColor(ChatPalette.sidebar(dark, fill: .solid)).usingColorSpace(.sRGB))
+            let translucent = try #require(NSColor(ChatPalette.sidebar(dark, fill: .translucent)).usingColorSpace(.sRGB))
+            #expect(solid.alphaComponent == 1, "dark=\(dark)")
+            #expect(translucent.alphaComponent < 1 && translucent.alphaComponent > 0, "dark=\(dark)")
+            // The same color, only the alpha differs.
+            #expect(abs(solid.redComponent - translucent.redComponent) < 0.001
+                    && abs(solid.greenComponent - translucent.greenComponent) < 0.001
+                    && abs(solid.blueComponent - translucent.blueComponent) < 0.001, "dark=\(dark)")
+        }
+    }
+
+    /// A staff member's default avatar comes from a stable hash of the id's UTF-8 bytes: a rename, a new
+    /// order or a relaunch gives the same pair for the same id.
+    @Test func staffAvatarFollowsTheIDNotTheNameOrTheOrder() {
+        var bots = (0..<12).map { (id: "bot-\($0)", name: "员工\($0)") }
+        let before = Dictionary(uniqueKeysWithValues: bots.map { ($0.id, AvatarStyle.staff(id: $0.id)) })
+        bots.shuffle()
+        for index in bots.indices { bots[index].name = "改名\(index)" }
+        for bot in bots { #expect(AvatarStyle.staff(id: bot.id) == before[bot.id], "\(bot.id)") }
+        // Pinned results for a few ids (FNV-1a 32-bit, computed again outside Swift): a changed hash
+        // shows up here.
+        #expect(StableHash.fnv1a32("bot-1") == 0xCA21B948)
+        #expect(StableHash.fnv1a32("工程师") == 0xC2C8C25B)
+        #expect(AvatarStyle.staff(id: "bot-1") == AvatarStyle(shape: .circle, fill: AvatarStyle.Tint.clay.hex, eyes: 0xFFFFFF))
+        #expect(AvatarStyle.staff(id: "worker-7") == AvatarStyle(shape: .tilt, fill: AvatarStyle.Tint.violet.hex, eyes: 0xFFFFFF))
+        #expect(AvatarStyle.staff(id: "b0e4a1c2-3d5f-4a6b-8c9d-0e1f2a3b4c5d")
+                == AvatarStyle(shape: .gem, fill: AvatarStyle.Tint.jade.hex, eyes: 0xFFFFFF))
+        #expect(AvatarStyle.staff(id: "工程师") == AvatarStyle(shape: .arch, fill: AvatarStyle.Tint.plum.hex, eyes: 0xFFFFFF))
+        // The hash spreads: 60 ids cover all six outlines and all six tints, and none takes the
+        // supervisor's rounded square.
+        let styles = (0..<60).map { AvatarStyle.staff(id: "bot-\($0)") }
+        #expect(Set(styles.map(\.shape)) == Set(AvatarShape.staff))
+        #expect(Set(styles.map(\.fill)) == Set(AvatarStyle.Tint.allCases.map(\.hex)))
+        #expect(!styles.contains { $0.shape == .rounded })
+        // Every listed outline sits in the 36-point grid, near its center, and differs from the others; a
+        // turned outline and the eyes turn about the grid's center and stay on the face. In a frame that
+        // is not square the outline stays square, scaled by the short side, grid center on frame center.
+        let box = CGRect(x: 0, y: 0, width: 36, height: 36)
+        var signatures: [String: [AvatarShape]] = [:]
+        for shape in AvatarShape.allCases {
+            let bounds = shape.path(in: box).cgPath.boundingBoxOfPath
+            // Where the outline sits in the grid: how far the grid's center lies from the bounding box,
+            // carried over to any frame.
+            let offset = CGPoint(x: bounds.midX - box.midX, y: bounds.midY - box.midY)
+            func placed(in frame: CGRect) -> (box: CGRect, scale: CGFloat) {
+                (shape.path(in: frame).cgPath.boundingBoxOfPath, min(frame.width, frame.height) / 36)
+            }
+            #expect(bounds.minX >= 0.5 && bounds.minY >= 0.5 && bounds.maxX <= 35.5 && bounds.maxY <= 35.5, "\(shape): \(bounds)")
+            #expect(bounds.width >= 30 && bounds.height >= 30, "\(shape): \(bounds)")
+            #expect(abs(offset.x) < 1 && abs(offset.y) < 1, "\(shape): \(bounds)")
+            let eyes = shape.eyesPath(in: box).cgPath.boundingBoxOfPath
+            #expect(box.contains(eyes), "\(shape) eyes: \(eyes)")
+            #expect(abs(eyes.midX - 18) < 0.8 && abs(eyes.midY - 16) < 0.8, "\(shape) eyes: \(eyes)")
+            // Wide, tall, small and off-center frames.
+            for frame in [CGRect(x: 10, y: 20, width: 100, height: 36), CGRect(x: 0, y: 0, width: 36, height: 72),
+                          CGRect(x: 0, y: 0, width: 20, height: 20), CGRect(x: -3, y: 5, width: 54, height: 18)] {
+                let (fitted, scale) = placed(in: frame)
+                #expect(abs(fitted.midX - (frame.midX + offset.x * scale)) < 0.01, "\(shape) in \(frame): \(fitted)")
+                #expect(abs(fitted.midY - (frame.midY + offset.y * scale)) < 0.01, "\(shape) in \(frame): \(fitted)")
+                #expect(abs(fitted.width - bounds.width * scale) < 0.01, "\(shape) in \(frame): \(fitted)")
+                #expect(abs(fitted.height - bounds.height * scale) < 0.01, "\(shape) in \(frame): \(fitted)")
+            }
+            signatures[Self.signature(shape.path(in: box)), default: []].append(shape)
+        }
+        for (signature, shapes) in signatures { #expect(shapes.count == 1, "\(shapes) 画出来一样：\(signature)") }
+        // The eyes clear their own fill by 3: the supervisor's two appearances, the six staff tints.
+        for dark in [false, true] {
+            let lead = AvatarStyle.lead(dark: dark)
+            #expect(AccentTheme.contrast(lead.eyes, lead.fill) >= 3, "dark=\(dark)")
+        }
+        for tint in AvatarStyle.Tint.allCases {
+            #expect(AccentTheme.contrast(0xFFFFFF, tint.hex) >= 3, "\(tint)")
+        }
+    }
+
+    /// An avatar value the window does not know always falls back to the local neutral eyes — an address,
+    /// a path or an old default alike — and nothing external is read. A supervisor is always neutral,
+    /// inverted in the dark appearance.
+    @Test func unknownAvatarValuesFallBackToLocalEyes() throws {
+        let unknown = ["https://cdn.example.invalid/face.png", "file:///Users/example/face.png", "/tmp/face.png",
+                       "data:image/png;base64,AAAA", "主", "S", "fixture", "Circle", "circle ", ""]
+        for value in unknown {
+            let style = BotAvatarStyle.resolve(id: "bot-1", type: "worker", avatar: value, dark: false)
+            #expect(style == .fallback, "avatar=\(value)")
+            #expect(style.shape == .circle && style.fill == AvatarStyle.Tint.slate.hex && style.eyes == 0xFFFFFF)
+        }
+        // Only the known default is picked by id; the other staff types behave the same.
+        for type in ["worker", "reviewer"] {
+            let picked = BotAvatarStyle.resolve(id: "bot-1", type: type, avatar: "circle", dark: true)
+            #expect(picked == AvatarStyle.staff(id: "bot-1"), "\(type)")
+        }
+        #expect(AvatarStyle.lead(dark: false) == AvatarStyle(shape: .rounded, fill: 0x232326, eyes: 0xFFFFFF))
+        #expect(AvatarStyle.lead(dark: true) == AvatarStyle(shape: .rounded, fill: 0xE4E4E7, eyes: 0x222224))
+        for type in ["supervisor", "lead"] {
+            for value in ["circle", "主", unknown[0]] {
+                for dark in [false, true] {
+                    let style = BotAvatarStyle.resolve(id: "bot-1", type: type, avatar: value, dark: dark)
+                    #expect(style == AvatarStyle.lead(dark: dark), "\(type) \(value) dark=\(dark)")
+                }
+            }
+        }
+        // The avatar code loads no image, builds no address and reads no file.
+        let brand = try Self.shellSource("Brand.swift")
+        let avatar = String(brand[brand.range(of: "enum StableHash")!.lowerBound...])
+        for token in ["NSImage", "Image(", "AsyncImage", "URL", "Data(", "contentsOf", "session"] {
+            #expect(!avatar.contains(token), "头像代码里出现 \(token)")
+        }
+    }
+
+    private static func freshDefaults() -> (UserDefaults, String) {
+        let suite = "AnpaiTests.\(UUID().uuidString)"
+        return (UserDefaults(suiteName: suite)!, suite)
+    }
+
+    private static func shellSource(_ name: String) throws -> String {
+        let file = URL(fileURLWithPath: #filePath)          // Tests/AnpaiShellTests/ContrastTests.swift
+            .deletingLastPathComponent()                     // Tests/AnpaiShellTests
+            .deletingLastPathComponent()                     // Tests
+            .deletingLastPathComponent()                     // mac
+            .appendingPathComponent("Sources/AnpaiShell/\(name)")
+        return try String(contentsOf: file, encoding: .utf8)
+    }
+
+    /// A color as its sRGB hex, rounded to the nearest 8-bit step.
+    private func hex(_ color: Color) throws -> UInt32 {
+        let srgb = try #require(NSColor(color).usingColorSpace(.sRGB))
+        func channel(_ value: CGFloat) -> UInt32 { UInt32((Double(value) * 255).rounded()) }
+        return channel(srgb.redComponent) << 16 | channel(srgb.greenComponent) << 8 | channel(srgb.blueComponent)
+    }
+
+    /// A path's points in tenths, so two outlines that draw the same compare equal.
+    private static func signature(_ path: Path) -> String {
+        var out: [String] = []
+        func point(_ p: CGPoint) -> String { "\(Int((p.x * 10).rounded())):\(Int((p.y * 10).rounded()))" }
+        path.forEach { element in
+            switch element {
+            case .move(let p): out.append("M" + point(p))
+            case .line(let p): out.append("L" + point(p))
+            case .quadCurve(let p, let control): out.append("Q" + point(control) + point(p))
+            case .curve(let p, let control1, let control2): out.append("C" + point(control1) + point(control2) + point(p))
+            case .closeSubpath: out.append("Z")
+            }
+        }
+        return out.joined(separator: " ")
+    }
+
     /// Every surface words are written on: the two grounds, the two fills, and
     /// each ground under a card tint.
     private func shellSurfaces(_ dark: Bool) throws -> [(String, Color)] {

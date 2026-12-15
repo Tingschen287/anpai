@@ -20,52 +20,93 @@ enum PopoverPlacement {
     }
 }
 
-/// The quota rings as rail controls: Liang's `QuotaRing` in the rail's 32-point
-/// square, 4 points apart like the icons, the company ring under a rule.
-/// Hovering shows the system tooltip — one line of quota — and draws nothing
-/// over the list; pressing opens the card.
+/// Positions follow the visible sources, but detail actions always carry the source ID.
+struct RailQuota: Equatable {
+    let id: String
+    let number: Int
+    let left: Double?
+    let stale: Bool
+
+    init(id: String, number: Int, left: Double?, available: Bool, stale: Bool) {
+        self.id = id
+        self.number = number
+        self.left = available && left.map { (0...100).contains($0) } == true ? left : nil
+        self.stale = stale
+    }
+
+    var value: String {
+        if stale { return "已过期" }
+        return left.map { "\(Int($0.rounded()))%" } ?? "—"
+    }
+
+    @MainActor func open(_ actions: any QuotaRingActions) { actions.toggle(id) }
+}
+
 struct RailRings: View {
     let model: any QuotaDataSource
     let state: any QuotaRingState
     let actions: any QuotaRingActions
 
     var body: some View {
+        let personal = model.shownPersonal
         VStack(spacing: Space.xxs) {
-            ForEach(model.shownPersonal) { row in
+            ForEach(Array(personal.enumerated()), id: \.element.id) { index, row in
                 let plan = model.plan(for: row.id)
                 let left = plan != nil ? plan?.quota?.percentRemaining : row.tightest?.percentRemaining
-                RailRingButton(id: row.id, left: left, available: row.available, stale: plan?.isStale ?? row.isStale,
-                               value: left.map { "\(Int($0.rounded()))%" } ?? QuotaText.value(of: row),
-                               valueColor: left.map { LiangUI.Theme.tone(left: $0) } ?? QuotaText.valueColor(of: row),
-                               tooltip: QuotaText.hoverText(row: row, plan: plan),
-                               label: plan.map { "\(LiangUI.Theme.source(row.id).name)，\($0.hover)" } ?? QuotaText.label(of: row),
-                               state: state, actions: actions)
+                let quota = RailQuota(id: row.id, number: index + 1, left: left, available: row.available,
+                                      stale: plan?.isStale ?? row.isStale)
+                RailRingButton(quota: quota, tooltip: QuotaText.hoverText(row: row, plan: plan),
+                               label: LiangUI.Theme.source(row.id).name, state: state, actions: actions)
             }
             if model.showsCompany {
                 RailRule()
-                let left = model.companyTightest?.percentRemaining
-                RailRingButton(id: "company", left: left, available: true, stale: model.companyIsStale,
-                               value: left.map { "\(Int($0.rounded()))%" } ?? "公司",
-                               valueColor: left.map { LiangUI.Theme.tone(left: $0) } ?? LiangUI.Theme.muted,
-                               tooltip: QuotaText.companyHoverText(model),
-                               label: left.map { "公司 Coding Plan，剩余 \(Int($0.rounded()))%" } ?? "公司 Coding Plan",
-                               state: state, actions: actions)
+                let quota = RailQuota(id: "company", number: personal.count + 1,
+                                      left: model.companyTightest?.percentRemaining, available: true, stale: model.companyIsStale)
+                RailRingButton(quota: quota, tooltip: QuotaText.companyHoverText(model),
+                               label: "公司额度", state: state, actions: actions)
             }
         }
     }
 }
 
 private struct RailRingButton: View {
-    let id: String
-    let left: Double?
-    let available: Bool
-    let stale: Bool
-    let value: String
-    let valueColor: Color
+    let quota: RailQuota
     let tooltip: String
     let label: String
     let state: any QuotaRingState
     let actions: any QuotaRingActions
+    @Environment(\.colorScheme) private var scheme
+    private var id: String { quota.id }
+    private var left: Double? { quota.stale ? nil : quota.left }
+    private var value: String { quota.value }
+    private var valueColor: Color {
+        quota.stale ? ChatTone.warning.text(dark: scheme == .dark) : ChatPalette.ink(.secondary, dark: scheme == .dark)
+    }
+
+    private var ring: some View {
+        ZStack {
+            Circle().strokeBorder(ChatPalette.edge(scheme == .dark), lineWidth: Metrics.ringStroke)
+            if let left, left > 0 {
+                Path { path in
+                    let center = Metrics.ring / 2
+                    path.addArc(center: CGPoint(x: center, y: center), radius: center - Metrics.ringStroke / 2,
+                                startAngle: .degrees(-90), endAngle: .degrees(left * 3.6 - 90), clockwise: false)
+                }
+                .stroke(LiangUI.Theme.tone(left: left), style: StrokeStyle(lineWidth: Metrics.ringStroke, lineCap: .round))
+            }
+            Text(String(quota.number)).font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                .foregroundStyle(valueColor)
+        }
+        .frame(width: Metrics.ring, height: Metrics.ring)
+        .overlay(alignment: .topTrailing) {
+            if quota.stale {
+                Image(systemName: "clock").font(.system(size: 9)).foregroundStyle(valueColor)
+                    .background(ChatPalette.sidebar(scheme == .dark), in: Circle())
+                    .offset(x: 3, y: -2)
+            }
+        }
+    }
+
     /// Whether the numbers are in the tree. Follows `state.numbers` through a change of its own, so
     /// widening lets the rail spring first and the numbers fade in after it arrives, and narrowing
     /// fades them out before the rail shrinks (C2). Each ring button keeps its own.
@@ -75,11 +116,10 @@ private struct RailRingButton: View {
         // With reduced motion the layout follows the flag at once; the numbers only fade (C2).
         let layoutNumbers = Motion.reduced ? state.numbers : displayNumbers
         return Button {
-            actions.toggle(id)
+            quota.open(actions)
         } label: {
             HStack(spacing: Space.xxs) {
-                QuotaRing(id: id, left: left, available: available, size: Metrics.ring, stale: stale,
-                          lineWidth: Metrics.ringStroke)
+                ring
                 if displayNumbers {
                     Spacer(minLength: 0)
                     if let left {
@@ -87,7 +127,6 @@ private struct RailRingButton: View {
                             .font(.system(size: 12, weight: .semibold)).monospacedDigit()
                             .foregroundStyle(valueColor)
                             .lineLimit(1).minimumScaleFactor(0.75)
-                            .opacity(stale ? 0.6 : 1)
                             .contentTransition(Motion.content(.number(left)))
                             .animation(Motion.animation(.standard), value: left)
                             .transition(Motion.fade)
@@ -96,7 +135,6 @@ private struct RailRingButton: View {
                             .font(.system(size: 12, weight: .semibold)).monospacedDigit()
                             .foregroundStyle(valueColor)
                             .lineLimit(1).minimumScaleFactor(0.75)
-                            .opacity(stale ? 0.6 : 1)
                             .contentTransition(Motion.content(.text))
                             .animation(Motion.animation(.standard), value: left)
                             .transition(Motion.fade)
@@ -117,8 +155,8 @@ private struct RailRingButton: View {
             }
         }
         .onHover { actions.hover(id, $0) }
-        .help(tooltip)
-        .accessibilityLabel(label)
+        .help(quota.stale ? "\(label) · 已过期" : tooltip)
+        .accessibilityLabel("\(quota.number)，\(label)，\(value == "—" ? "暂无数据" : value)")
         .accessibilityIdentifier("ring-\(id)")
         .anchorPreference(key: RingFramesKey.self, value: .bounds) { [id: $0] }
     }

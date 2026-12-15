@@ -9,6 +9,7 @@ public struct MainColumn: View {
     let toggleContext: () -> Void
     let conversation: ConversationModel
     let decisionsShown: Bool
+    @State private var editing = false
     @State private var showsProjectErrorDetail = false
     @Environment(\.colorScheme) private var scheme
 
@@ -53,40 +54,118 @@ public struct MainColumn: View {
         self.decisionsShown = decisionsShown; self.toggleContext = toggleContext
     }
 
+    private var title: some View {
+        Text(DisplayText.clean(conversation.selectedBot?.name ?? store.snapshot?.project.displayName ?? "安排"))
+            .font(.system(size: Metrics.chatTitle, weight: .semibold))
+            .lineLimit(1).truncationMode(.tail)
+            .accessibilityIdentifier("main-title")
+    }
+
+    @ViewBuilder private var sessionTitle: some View {
+        let choices = conversation.sessionChoices
+        if choices.count > 1 {
+            // Native menu owns arrow keys, Return and Escape, and keeps selection on cancel.
+            Menu {
+                ForEach(choices, id: \.id) { session in
+                    Button {
+                        conversation.selectSession(session.id)
+                    } label: {
+                        let date = SessionDate.label(session.started_at)
+                        let label = session.state == "ended" ? date + " · 已结束" : date
+                        if session.id == conversation.selectedSessionID {
+                            Label(label, systemImage: "checkmark")
+                        } else { Text(label) }
+                    }
+                }
+            } label: {
+                HStack(spacing: Space.xs) {
+                    title
+                    if let selected = conversation.selectedSession, selected.id != choices.first?.id {
+                        ViewThatFits(in: .horizontal) {
+                            Text(SessionDate.label(selected.started_at)).font(.caption).fixedSize()
+                            EmptyView()
+                        }
+                    }
+                    Image(systemName: "chevron.down").font(.caption2)
+                }.frame(height: Metrics.chatAction)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal: false, vertical: true)
+            .help("切换会话").accessibilityLabel("切换会话")
+            .accessibilityIdentifier("conversation-history")
+        } else { title }
+    }
+
+    private func chatHeader(dark: Bool) -> some View {
+        HStack(spacing: Space.xs) {
+            if decisionsShown {
+                Image(systemName: "tray").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                Text("要你定").font(.system(size: Metrics.chatTitle, weight: .semibold))
+                    .accessibilityIdentifier("main-title")
+            } else {
+                let bot = conversation.selectedBot
+                BotAvatar(style: BotAvatarStyle.resolve(id: bot?.id ?? "main", type: bot?.type ?? "supervisor",
+                                                        avatar: bot?.avatar ?? "circle", dark: dark),
+                          size: Metrics.rowIcon)
+                sessionTitle
+                if let node = store.selectedNode {
+                    Text(node.displayName).font(.system(size: Metrics.chatNote))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                        .lineLimit(1).truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 0)
+            if !decisionsShown, store.selectedNode == nil, conversation.selectedBot != nil {
+                if let start = conversation.startTitle {
+                    Button(start) { Task { await conversation.startSession() } }
+                        .fixedSize()
+                        .disabled(conversation.busy || conversation.connection != .connected)
+                        .accessibilityIdentifier("conversation-start")
+                }
+                Button { editing = true } label: {
+                    ZStack {
+                        Image(systemName: "person").font(.system(size: 15)).offset(x: -2)
+                        Image(systemName: "pencil").font(.system(size: 11, weight: .medium))
+                            .background(ChatPalette.surface(.paper, dark: dark), in: Circle())
+                            .offset(x: 6, y: 4)
+                    }.frame(width: Metrics.chatAction, height: Metrics.chatAction)
+                }
+                .buttonStyle(ChatButtonStyle())
+                .help("员工设定").accessibilityLabel("员工设定")
+                .accessibilityIdentifier("bot-edit")
+                Divider().frame(height: Space.m)
+            }
+            ChatIconButton("sidebar.right", help: "关联项目", selected: showsContext) {
+                withAnimation(Motion.animation(.structure)) { toggleContext() }
+            }.accessibilityIdentifier("toggle-context")
+        }
+        .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+        .padding(.leading, Space.l).padding(.trailing, Space.m)
+        .chatTitleBar()
+        .overlay(alignment: .bottom) { Hairline() }
+        .sheet(isPresented: $editing) {
+            if let bot = conversation.selectedBot {
+                BotEditor(client: conversation.client, bot: bot) { conversation.savedBot($0) }
+            }
+        }
+    }
+
     public var body: some View {
         let dark = scheme == .dark
         VStack(spacing: 0) {
-            HStack(spacing: Space.xs) {
-                if state.route.section == .staff {
+            if state.route.section == .staff {
+                HStack(spacing: Space.xs) {
                     Image(systemName: "person.2").font(.system(size: Metrics.railSymbol))
                         .foregroundStyle(ShellPalette.muted(dark))
                         .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                     Text("员工").font(.system(size: 15, weight: .semibold))
-                } else if decisionsShown {
-                    Image(systemName: "tray").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
-                    Text("要你定").font(.system(size: 15, weight: .semibold))
-                } else {
-                    BotAvatar(size: Metrics.rowIcon, color: accent, ink: ink)
-                    Text(DisplayText.clean(conversation.selectedBot?.name ?? store.snapshot?.project.displayName ?? "安排"))
-                        .font(.system(size: 15, weight: .semibold))
-                        .lineLimit(1)
-                        .accessibilityIdentifier("main-title")
-                    if let node = store.selectedNode {
-                        Text(node.displayName).font(.system(size: 13)).foregroundStyle(ShellPalette.soft(dark))
-                            .lineLimit(1).truncationMode(.middle)
-                            .padding(.leading, Space.xxs)
-                    }
+                    Spacer()
                 }
-                Spacer(minLength: Space.xs)
-                if state.route.section == .conversation {
-                    SmallIconButton("sidebar.right", help: "项目", selected: showsContext) {
-                        withAnimation(Motion.animation(.structure)) { toggleContext() }
-                    }
-                }
+                .padding(.leading, Space.m).padding(.trailing, Space.xs)
+                .frame(height: Metrics.header)
+                .overlay(alignment: .bottom) { Hairline() }
+            } else {
+                chatHeader(dark: dark)
             }
-            .padding(.leading, Space.m).padding(.trailing, Space.xs)
-            .frame(height: Metrics.header)
-            .overlay(alignment: .bottom) { Hairline() }
 
             // Node detail belongs to the conversation page alone; the staff
             // page never shows a node even if one is still selected (R4).
@@ -135,6 +214,6 @@ public struct MainColumn: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(ShellPalette.background(dark))
+        .background(state.route.section == .conversation ? ChatPalette.surface(.paper, dark: dark) : ShellPalette.background(dark))
     }
 }
