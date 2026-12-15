@@ -61,13 +61,48 @@ else:
 '''
 
 
+STRUCTURED_PEER = r'''
+import base64
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+if sys.argv[1:] == ['--version']:
+    print('2.1.322 (Claude Code)')
+    sys.exit()
+
+frame = json.load(sys.stdin)
+data = base64.b64decode(frame['message']['content'][-1]['source']['data'])
+standard = base64.b64encode(data).decode()
+safe = base64.urlsafe_b64encode(data).decode()
+parts = [standard[i:i+48] for i in range(0, len(standard), 48)]
+mode = Path('mode').read_text()
+if mode == 'array':
+    value = parts
+elif mode == 'fields':
+    value = {str(i): part for i, part in enumerate(parts)}
+elif mode == 'prose':
+    value = '开头' * 60 + safe[7:20] + ' \t\n' + safe[20:47] + '结尾' * 60
+elif mode == 'adjacent':
+    value = [False, safe[1:14], ' \n', safe[14:41], {'end': True}]
+else:
+    value = [safe[1:40], None, safe[40:45]]
+payload = {'nested': {'inline': value}, 'sha': hashlib.sha256(data).hexdigest(), 'hex': bytes(range(128)).hex()}
+for role, block in [('assistant', dict(type='tool_use', id='tool', name='read', input=payload)),
+                    ('user', dict(type='tool_result', tool_use_id='tool', content=payload))]:
+    print(json.dumps(dict(type=role, message={'content': [block]})))
+print(json.dumps(dict(type='result', session_id=frame['session_id'], is_error=False)))
+'''
+
+
 class ImageEchoTests(unittest.TestCase):
-    def run_peer(self, mode, cli='claude-code'):
+    def run_peer(self, mode, cli='claude-code', peer=PEER):
         service = wiring.ImageWiringTests()
         self.addCleanup(service.doCleanups)
         service.setUp()
         script = service.bin / ('claude' if cli == 'claude-code' else cli)
-        script.write_text(f'#!{sys.executable}\n' + PEER)
+        script.write_text(f'#!{sys.executable}\n' + peer)
         service.session(cli)
         tid = service.submit(mode=mode, text='核对')
         self.assertEqual(service.store.get_turn(tid)['state'], 'succeeded')
@@ -111,3 +146,36 @@ class ImageEchoTests(unittest.TestCase):
         encodings = {png.rstrip('='), jpeg.rstrip('=')}
         result = ''.join(e['data']['chunk'] for e in safe_output(events, None, encodings))
         self.assertEqual(result, f'{near}\n前 {hidden} 中 {hidden} 后\n{hidden}')
+
+    def test_structured_tool_echoes_are_hidden_before_storage(self):
+        data = wiring.NORMAL[-1]['data']
+        standard = base64.b64encode(data).decode()
+        safe = base64.urlsafe_b64encode(data).decode()
+        hidden = '〔图片内容已隐藏〕'
+        fields = {str(i // 48): hidden if len(standard[i:i+48]) >= 40 else standard[i:i+48]
+                  for i in range(0, len(standard), 48)}
+        for mode, expected in [('array', hidden), ('fields', fields), ('prose', hidden),
+                               ('adjacent', hidden), ('separate', [safe[1:40], None, safe[40:45]])]:
+            with self.subTest(mode=mode):
+                self.run_peer(mode, peer=STRUCTURED_PEER)
+                tools = {e['kind']: json.loads(e['payload']) for e in self.events if e['kind'].startswith('tool_')}
+                for payload in (tools['tool_call']['input'], tools['tool_result']['content']):
+                    self.assertEqual(payload['nested']['inline'], expected)
+                    self.assertEqual(payload['sha'], hashlib.sha256(data).hexdigest())
+                    self.assertEqual(payload['hex'], bytes(range(128)).hex())
+                self.assertFalse(any(standard[:40] in e['data'] for e in self.stream))
+
+    def test_fragment_matches_every_alignment_and_verifies_hash_collisions(self):
+        from unittest.mock import patch
+        from core.connectors.image_input import safe_output
+
+        encoded = base64.b64encode(wiring.NORMAL[0]['data']).decode()
+        leaves = {str(i): encoded[i:i+40] for i in range(len(encoded) - 39)}
+        leaves['short'] = encoded[:39]
+        leaves['different'] = encoded[:39] + '!'
+        event = {'type': 'session.turn_event', 'data': {'kind': 'tool_result', 'payload': leaves}}
+        with patch('core.connectors.image_input.hash', return_value=0, create=True):
+            result, = safe_output([event], None, {encoded.rstrip('=')})
+        filtered = result['data']['payload']
+        for key, value in leaves.items():
+            self.assertEqual(filtered[key], '〔图片内容已隐藏〕' if key.isdigit() else value)

@@ -229,6 +229,23 @@ public enum AnpaiAPI {
             self.rules = rules
         }
     }
+    public struct ImageDelivery: Codable, Sendable, Equatable {
+        public enum State: String, Codable, Sendable {
+            case pending, delivered, rejected, unconfirmed
+        }
+        public let state: State
+        public let reason: String?
+        enum CodingKeys: String, CodingKey { case state, reason }
+        public init(from decoder: any Decoder) throws {
+            try requireKeys(decoder, ["state", "reason"])
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            state = try c.decode(State.self, forKey: .state)
+            reason = c.contains(.reason) ? try c.decode(String.self, forKey: .reason) : nil
+            if let reason, reason.unicodeScalars.count > 256 {
+                throw DecodingError.dataCorruptedError(forKey: .reason, in: c, debugDescription: "Image delivery reason too long")
+            }
+        }
+    }
     public struct SessionTurn: Codable, Sendable, Equatable {
         public var id: String
         public var session_id: String
@@ -237,6 +254,7 @@ public enum AnpaiAPI {
         public var ended_at: String? = nil
         public var duration_ms: Int? = nil
         public var duration_source: String? = nil
+        public var delivery: ImageDelivery? = nil
     }
     public struct SessionSendReceipt: Codable, Sendable, Equatable {
         public var message: Message

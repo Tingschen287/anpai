@@ -1,4 +1,5 @@
 """Translate a bound human message into a single, fenced native image input."""
+from array import array
 import base64
 import hashlib
 import os
@@ -237,15 +238,78 @@ def _mask(text, encodings):
     return ''.join(parts) + text[cursor:]
 
 
-def _safe(value, encodings):
+class _ImageFragments:
+    """Every 40-character match includes a complete aligned 20-character image block."""
+    BLOCK = 20
+    WIDTH = 2 * BLOCK
+
+    def __init__(self, encoded):
+        self.image = encoded + '=' * (-len(encoded) % 4)
+        # Two packed indices per block, about 2.2 MiB for a 4 MiB original.
+        # Keep every collision in the chain and verify the actual characters.
+        count = len(self.image) // self.BLOCK
+        self.heads = array('i', [-1]) * count
+        self.links = array('i')
+        for index in range(count):
+            pos = index * self.BLOCK
+            bucket = hash(self.image[pos:pos + self.BLOCK]) % count
+            self.links.append(self.heads[bucket])
+            self.heads[bucket] = index
+
+    def matches(self, text):
+        if len(self.image) < self.WIDTH or len(text) < self.WIDTH:
+            return False
+        for offset in range(len(text) - self.BLOCK + 1):
+            block = text[offset:offset + self.BLOCK]
+            index = self.heads[hash(block) % len(self.heads)]
+            while index >= 0:
+                pos = index * self.BLOCK
+                index = self.links[index]
+                if not self.image.startswith(block, pos):
+                    continue
+                # The first aligned block starts 0..19 characters into a match.
+                left = 0
+                limit = min(self.BLOCK - 1, offset, pos)
+                while left < limit and text[offset - left - 1] == self.image[pos - left - 1]:
+                    left += 1
+                start = offset - left
+                end = start + self.WIDTH
+                if end <= len(text) and self.image.startswith(text[start:end], pos - left):
+                    return True
+        return False
+
+
+def _has_fragment(values, indexes):
+    """Join only adjacent strings and retain just enough overlap across boundaries."""
+    chunk_size = 16 * 1024
+    tail = ''
+    for value in values:
+        if not isinstance(value, str):
+            tail = ''
+            continue
+        for offset in range(0, len(value), chunk_size):
+            text = _compact(tail + value[offset:offset + chunk_size])
+            if any(index.matches(text) for index in indexes):
+                return True
+            tail = text[-(_ImageFragments.WIDTH - 1):]
+    return False
+
+
+def _safe(value, encodings, indexes=None):
     if isinstance(value, str):
-        return _HIDDEN if _EMBEDDED.search(value.replace('\\/', '/')) else _mask(value, encodings)
+        if _EMBEDDED.search(value.replace('\\/', '/')):
+            return _HIDDEN
+        if indexes is not None:
+            return _HIDDEN if _has_fragment((value,), indexes) else value
+        return _mask(value, encodings)
     if isinstance(value, dict):
         if value.get('type') in ('image', 'input_image', 'image_url', 'base64'):
             return _HIDDEN
-        return {_safe(k, encodings): _safe(v, encodings) for k, v in value.items()}
+        return {_safe(k, encodings, indexes): _safe(v, encodings, indexes) for k, v in value.items()}
     if isinstance(value, list):
-        return [_safe(v, encodings) for v in value]
+        if indexes is not None and _has_fragment(value, indexes):
+            return _HIDDEN
+        return [_safe(v, encodings, indexes) for v in value]
     return value
 
 
@@ -270,13 +334,19 @@ def _continuations(line, encodings, previous):
 def safe_output(events, closing, encodings):
     """Hold unfinished lines and possible wrapped echoes until a full comparison is possible."""
     pending, wrapped, prefixes = [], [], []
+    indexes = None
     for event in events:
         if event is closing:
             yield event
             continue
         data = event['data']
         if event['type'] != 'session.output':
-            yield {**event, 'data': {**data, 'payload': _safe(data['payload'], encodings)}}
+            tool = data.get('kind') in ('tool_call', 'tool_result')
+            # ACP constructs the input after its handshake, while the pump is running.
+            if tool and indexes is None and encodings:
+                indexes = [_ImageFragments(image) for image in encodings]
+            payload = _safe(data['payload'], encodings, indexes if tool else None)
+            yield {**event, 'data': {**data, 'payload': payload}}
             continue
         lines = data['chunk'].split('\n')
         pending.append(lines[0])
