@@ -162,6 +162,50 @@ echo '{{"type":"turn.completed","turn_id":"current","extra":"discard-this-field"
                     thread = thread[:-1] + '2'
                     path = path.rename(path.with_name(f'rollout-{day:%Y-%m-%d}T10-00-00-{thread}.jsonl'))
 
+    def test_grok_native_wall_time_and_service_fallback(self):
+        executable = self.bin / 'grok'
+        fixture = """
+import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+scenario = Path.cwd().name
+if args == ["--version"]:
+    # Both the registry and the adapter probe the same executable.
+    print(VERSION)
+    sys.exit(0)
+native = args[args.index("--session-id") + 1]
+prompt = Path(args[args.index("--prompt-file") + 1]).read_text()
+assert prompt == "{}"
+output_format = args[args.index("--output-format") + 1]
+if scenario == "legacy":
+    assert output_format == "streaming-json"
+    records = [dict(type="text", data="Grok"), dict(type="end", sessionId=native,
+                   stopReason="end_turn", duration_ms=9999)]
+else:
+    assert output_format == "streaming-messages-json"
+    result = dict(type="result", subtype="success", is_error=False, session_id=native,
+                  stop_reason="end_turn", result="Grok", duration_api_ms=19,
+                  extra="discard-this-field")
+    if scenario != "no-wall-time":
+        result["duration_ms"] = 8123
+    records = [dict(type="system", subtype="init", session_id=native), result]
+    if scenario == "two-results":
+        records.append(dict(result, duration_ms=8124))
+for record in records:
+    print(json.dumps(record))
+"""
+        executable.write_text(f'#!{sys.executable}\nVERSION = "grok 2.0.13"\n' + fixture)
+        executable.chmod(0o700)
+        for name, source, duration in (('wall-time', 'native', 8123),
+                                       ('no-wall-time', 'service', None), ('two-results', 'service', None),
+                                       ('legacy', 'service', None)):
+            with self.subTest(scenario=name):
+                if name == 'legacy':
+                    executable.write_text(f'#!{sys.executable}\nVERSION = "grok 2.0.14"\n' + fixture)
+                self.check_timing('grok', name, source, duration)
+
     def test_kimi_and_plain_codex_use_service_clock(self):
         for cli in ('acp', 'codex'):
             self.install_native_fixture(cli)
