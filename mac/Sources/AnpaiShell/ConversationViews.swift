@@ -98,13 +98,49 @@ enum DecisionRow {
         return DisplayText.clean(option)
     }
 
-    /// The card's main button: grey 按这个办 until an option is picked, then the pick by name
-    /// unless the name is too long to read on a button.
+    /// The independent page's placeholder and the chosen option's button title.
     static func submitTitle(_ decision: AnpaiAPI.Decision, choice: String?) -> String {
         if isNotice(decision) { return "知道了" }
         guard let choice else { return "按这个办" }
         let name = displayName(choice, in: decision)
-        return name.count > 12 || name.contains(where: \.isNewline) ? "按这个办" : "按「\(name)」办"
+        return name.count > 12 || choice.contains(where: \.isNewline) || name.trimmingCharacters(in: .whitespaces).isEmpty
+            ? "按这个办" : "按「\(name)」办"
+    }
+
+    struct Submission: Equatable {
+        enum Action: Equatable { case confirm(String), retry }
+        let title: String
+        let action: Action?
+    }
+
+    static func submission(_ decision: AnpaiAPI.Decision, choice: String?,
+                           phase: ConversationModel.AnswerPhase, inChat: Bool) -> Submission {
+        switch phase {
+        case .confirming: return Submission(title: "等待在 Mac 上确认…", action: nil)
+        case .submitting: return Submission(title: "正在提交答复…", action: nil)
+        case .checking: return Submission(title: "正在核对答复…", action: nil)
+        case .unconfirmed: return Submission(title: "再试一次", action: .retry)
+        case .ready, .needsConfirmation:
+            let option = isNotice(decision) ? decision.options.first : choice
+            let title = inChat && option == nil ? "先选一项" : submitTitle(decision, choice: choice)
+            return Submission(title: title, action: option.map(Submission.Action.confirm))
+        }
+    }
+
+    static func nextOption(for key: KeyEquivalent, from index: Int, count: Int) -> Int? {
+        guard count > 0, (0..<count).contains(index) else { return nil }
+        switch key {
+        case .upArrow: return (index + count - 1) % count
+        case .downArrow: return (index + 1) % count
+        default: return nil
+        }
+    }
+
+    /// The disclosure only contains the ordinary context after its title, cleaned as external text.
+    static func evidence(_ decision: AnpaiAPI.Decision) -> String? {
+        guard cardTitle(decision) != nil else { return nil }
+        let text = DisplayText.clean(body(decision))
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
     /// A card without an action outlines its recommended option. A card with an action
@@ -117,10 +153,15 @@ enum DecisionRow {
     static func answerLine(_ decision: AnpaiAPI.Decision) -> String? {
         guard let answer = decision.answer else { return nil }
         let line = "你答：\(displayName(answer, in: decision))"
+        return answerSource(decision).map { line + " · " + $0 } ?? line
+    }
+
+    static func answerSource(_ decision: AnpaiAPI.Decision) -> String? {
+        guard decision.answer != nil else { return nil }
         switch decision.answered_via {
-        case "mac_signed": return line + " · 在 Mac 上确认"
-        case "web_passkey": return line + " · 在网页上确认"
-        default: return line
+        case "mac_signed": return "在 Mac 上确认"
+        case "web_passkey": return "在网页上确认"
+        default: return nil
         }
     }
 
@@ -134,7 +175,7 @@ enum DecisionRow {
     /// numbering marks dropped, white space folded. A line with no letter, digit or Han
     /// character counts as empty. Returns the line and its index among the context's lines.
     static func firstLine(_ text: String) -> (text: String, index: Int)? {
-        for (index, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+        for (index, raw) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
             var line = DisplayText.clean(String(raw))
                 .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
                 .trimmingCharacters(in: .whitespaces)
@@ -162,7 +203,7 @@ enum DecisionRow {
     /// The lines after the title line, for the card's secondary text.
     static func body(_ decision: AnpaiAPI.Decision) -> String {
         guard let index = firstLine(decision.context)?.index else { return decision.context }
-        let rest = decision.context.split(separator: "\n", omittingEmptySubsequences: false).dropFirst(index + 1)
+        let rest = decision.context.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).dropFirst(index + 1)
         return rest.joined(separator: "\n").trimmingCharacters(in: .newlines)
     }
 
@@ -420,6 +461,7 @@ struct ConversationList: View {
 
     private func choose(_ id: String) {
         search.cancel()
+        model.closeExpandedDecision()
         decisionsShown = false
         eventsShown = false
         state.select(leadID: id)
@@ -468,16 +510,20 @@ struct ConversationList: View {
     private var entries: some View {
         VStack(spacing: 0) {
             Button {
-                decisionsShown = true
                 eventsShown = false
                 model.focusedDecisionID = nil
+                decisionsShown = !model.openDecisionFromChat()
+                if !decisionsShown, state.route.nodeID != nil { state.select(section: .conversation) }
             } label: {
                 DecisionRow.Pinned(title: "要你定", model: model) { icon("tray") }
-            }.buttonStyle(ChatRowButtonStyle(selected: decisionsShown)).accessibilityIdentifier("decisions")
+            }
+            .buttonStyle(ChatRowButtonStyle(selected: decisionsShown || model.expandedDecision != nil))
+            .accessibilityIdentifier("decisions")
             #if DEBUG
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureRow?("decisions", $0) }
             #endif
             Button {
+                model.closeExpandedDecision()
                 decisionsShown = false
                 eventsShown = true
             } label: {
@@ -684,6 +730,7 @@ private struct OutgoingLayout: Layout {
 struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
+    @State private var decisionCardHeight: CGFloat?
     var imageDraft: AnyView? = nil
     var elapsed: (ConversationModel.Turn) -> String? = { _ in nil }
     @State private var armedStop: String?
@@ -924,7 +971,7 @@ struct ConversationView: View {
 
     var body: some View {
         GeometryReader { geometry in
-            content(width: geometry.size.width)
+            content(size: geometry.size)
         }
     }
 
@@ -1164,8 +1211,21 @@ struct ConversationView: View {
         .padding(.top, 8).padding(.bottom, 24)
     }
 
-    private func content(width: CGFloat) -> some View {
-        VStack(spacing: 0) {
+    private func decisionDrawer(_ decision: AnpaiAPI.Decision, size: CGSize) -> some View {
+        let height = min(size.height * 0.5, decisionCardHeight ?? size.height * 0.5)
+        return ScrollView {
+            DecisionCard(model: model, decision: decision, inChat: true)
+                .id(decision.id)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { decisionCardHeight = $0 }
+        }
+        .frame(width: ChatLayout.readingWidth(size.width), height: height)
+        .padding(.top, Space.xs)
+        .accessibilityIdentifier("conversation-expanded-decision")
+    }
+
+    private func content(size: CGSize) -> some View {
+        let width = size.width
+        return VStack(spacing: 0) {
             if model.chatBanner != nil {
                 notices.font(.system(size: Metrics.chatNote)).padding(10)
                     .frame(width: ChatLayout.readingWidth(width))
@@ -1173,6 +1233,7 @@ struct ConversationView: View {
             }
             timeline
             footer
+            if let decision = model.expandedDecision { decisionDrawer(decision, size: size) }
             composer(width: width)
         }
         .onChange(of: model.selectedSessionID) { confirmResume = false; emphasis = 0; follow = TimelineFollow() }
@@ -1289,29 +1350,94 @@ struct DecisionsView: View {
     }
 
     private func card(_ decision: AnpaiAPI.Decision) -> some View {
-        VStack(alignment: .leading, spacing: Space.s) {
-            content(decision)
-            if DecisionRow.showsOptions(decision) { options(decision) } else { record(decision) }
-            if let message = model.answerMessage(decision.id) {
-                HStack {
-                    Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                    // A delivery nobody confirmed goes again under the same key. A lapsed
-                    // confirmation has no button of its own: the card's button signs again.
-                    if model.answerUnconfirmed(decision.id) {
-                        Button("再试一次") { Task { await model.retryAnswer(decision.id) } }
-                            .disabled(model.answerIsBusy(decision.id))
-                    }
-                }.font(.system(size: 12))
-            }
-        }
-        .padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.07), in: RoundedRectangle(cornerRadius: 10))
-        .id(decision.id)
+        DecisionCard(model: model, decision: decision, inChat: false).id(decision.id)
     }
 
-    @ViewBuilder private func content(_ decision: AnpaiAPI.Decision) -> some View {
-        let dark = scheme == .dark
-        let links = OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded }
+    private func departed(_ decision: AnpaiAPI.Decision) -> some View {
+        Text(DecisionRow.departedLine(decision)).font(.system(size: 13)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+            .padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+            .id(decision.id)
+    }
+}
+
+private struct DecisionCard: View {
+    let model: ConversationModel
+    let decision: AnpaiAPI.Decision
+    let inChat: Bool
+    @Environment(\.colorScheme) private var scheme
+    @FocusState private var optionFocus: Int?
+    @State private var evidenceShown = false
+    private var dark: Bool { scheme == .dark }
+    private var externalLinks: OpenURLAction {
+        OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded }
+    }
+
+    private var answerFeedback: String? {
+        guard let message = model.answerMessage(decision.id) else { return nil }
+        return model.answerPhase(for: decision.id) == .needsConfirmation ? message + "，请再确认一次" : message
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 12)
+        VStack(alignment: .leading, spacing: Space.s) {
+            if DecisionRow.showsOptions(decision) {
+                if inChat { heading }
+                content()
+                controls
+            } else {
+                HStack(alignment: .top, spacing: Space.s) {
+                    DisclosureGroup {
+                        VStack(alignment: .leading, spacing: Space.xs) {
+                            content(insideDetails: true)
+                            ForEach(Array(decision.options.enumerated()), id: \.offset) { _, option in
+                                Text(DisplayText.clean(option)).font(.system(size: 13))
+                                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.top, Space.xs)
+                    } label: {
+                        record
+                    }
+                    .accessibilityHint("展开原问题、选项和依据")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    if inChat { closeButton }
+                }
+                if let answerFeedback { feedback(answerFeedback) }
+            }
+        }
+        .padding(Space.m)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(ChatPalette.surface(.card, dark: dark), in: shape)
+        .overlay { shape.strokeBorder(ChatPalette.edge(dark)).allowsHitTesting(false) }
+    }
+
+    private var heading: some View {
+        HStack(spacing: Space.xs) {
+            Label("要你定", systemImage: "tray").foregroundStyle(ShellPalette.warningText(dark))
+            Text("· 全部对话").foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+            Spacer()
+            closeButton
+        }
+        .font(.system(size: 12, weight: .medium))
+    }
+
+    private var closeButton: some View {
+        Button { model.closeExpandedDecision() } label: {
+            Image(systemName: "xmark").frame(width: 24, height: 24).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("收起决定")
+    }
+
+    private func feedback(_ message: String) -> some View {
+        Text(message).font(.system(size: 12)).foregroundStyle(ShellPalette.blockedText(dark))
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private func content(insideDetails: Bool = false) -> some View {
+        let links = externalLinks
         if let candidate = DecisionRow.candidate(decision) {
             Text(candidate.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
                 .textSelection(.enabled)
@@ -1325,10 +1451,9 @@ struct DecisionsView: View {
         } else if let title = DecisionRow.cardTitle(decision) {
             Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
                 .textSelection(.enabled)
-            let rest = DecisionRow.body(decision)
-            if !rest.isEmpty {
-                Text(DisplayText.attributed(rest)).font(.system(size: 13)).foregroundStyle(ShellPalette.soft(dark))
-                    .textSelection(.enabled).environment(\.openURL, links)
+            if (insideDetails || !inChat || decision.action != nil),
+               let evidence = DecisionRow.evidence(decision) {
+                evidenceText(evidence, links: links)
             }
         } else {
             Text(DecisionRow.context(decision)).font(.system(size: 15, weight: .medium))
@@ -1336,69 +1461,136 @@ struct DecisionsView: View {
         }
     }
 
-    /// Picking only selects; the card's button names the pick and submits it, no dialog.
-    /// Nothing can be picked or sent while an answer is in flight or its delivery unconfirmed.
-    @ViewBuilder private func options(_ decision: AnpaiAPI.Decision) -> some View {
-        let locked = model.answerIsBusy(decision.id) || model.answerUnconfirmed(decision.id)
-        if DecisionRow.isNotice(decision), let only = decision.options.first {
-            Button("知道了") { Task { await model.answer(decision, option: only) } }
-                .disabled(locked)
-                .accessibilityIdentifier("decision-\(decision.id)-submit")
-        } else {
-            let choice = model.choice(for: decision.id)
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
-                    optionRow(decision, option, chosen: choice == option)
-                        .disabled(locked)
-                        .accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
+    private func evidenceText(_ evidence: String, links: OpenURLAction) -> some View {
+        Text(DisplayText.attributedVerbatim(evidence)).font(.system(size: 13))
+            .foregroundStyle(ShellPalette.soft(dark))
+            .textSelection(.enabled).environment(\.openURL, links)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var controls: some View {
+        let choice = model.choice(for: decision.id)
+        let phase = model.answerPhase(for: decision.id)
+        let submission = DecisionRow.submission(decision, choice: choice, phase: phase, inChat: inChat)
+        let evidence = inChat && decision.action == nil ? DecisionRow.evidence(decision) : nil
+        return VStack(alignment: .leading, spacing: Space.s) {
+            if !DecisionRow.isNotice(decision) {
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
+                        optionRow(option, index: index, chosen: option == choice)
+                    }
                 }
+                .disabled(phase.locksOptions)
             }
-            Button(DecisionRow.submitTitle(decision, choice: choice)) {
-                if let choice { Task { await model.answer(decision, option: choice) } }
+            HStack(spacing: Space.s) {
+                if evidence != nil {
+                    Button { evidenceShown.toggle() } label: {
+                        Label(evidenceShown ? "收起依据" : "查看依据", systemImage: "doc.text")
+                            .font(.system(size: 12))
+                            .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                            .padding(.vertical, Space.xs).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .accessibilityValue(evidenceShown ? "已展开" : "已收起")
+                }
+                Spacer(minLength: 0)
+                if let answerFeedback { feedback(answerFeedback) }
+                submitButton(submission)
             }
-            .disabled(choice == nil || locked)
-            .accessibilityIdentifier("decision-\(decision.id)-submit")
+            if evidenceShown, let evidence { evidenceText(evidence, links: externalLinks) }
+        }
+        .onChange(of: phase) { _, new in
+            switch new {
+            case .confirming, .submitting, .checking:
+                AccessibilityNotification.Announcement(
+                    DecisionRow.submission(decision, choice: choice, phase: new, inChat: inChat).title
+                ).post()
+            default: break
+            }
         }
     }
 
-    private func optionRow(_ decision: AnpaiAPI.Decision, _ option: String, chosen: Bool) -> some View {
-        Button { model.choose(option, for: decision.id) } label: {
+    private func submitButton(_ submission: DecisionRow.Submission) -> some View {
+        let enabled = submission.action != nil
+        return Button {
+            switch submission.action {
+            case .confirm(let option): Task { await model.answer(decision, option: option) }
+            case .retry: Task { await model.retryAnswer(decision.id) }
+            case nil: break
+            }
+        } label: {
+            Text(submission.title).font(.system(size: 13, weight: .medium))
+                .foregroundStyle(enabled ? ChatPalette.inverse(dark) : ChatPalette.ink(.disabled, dark: dark))
+                .padding(.horizontal, Space.s)
+                .frame(minWidth: 104, minHeight: 32)
+                .background(enabled ? ChatPalette.control(dark) : ChatPalette.surface(.disabled, dark: dark),
+                            in: RoundedRectangle(cornerRadius: 8))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .accessibilityIdentifier("decision-\(decision.id)-submit")
+    }
+
+    private func optionRow(_ option: String, index: Int, chosen: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6)
+        return Button {
+            model.choose(option, for: decision.id)
+            optionFocus = index
+        } label: {
             HStack(spacing: Space.xs) {
                 Image(systemName: chosen ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(chosen ? ChatPalette.control(dark) : ChatPalette.ink(.secondary, dark: dark))
+                    .accessibilityHidden(true)
                 Text(DecisionRow.displayName(option, in: decision)).fontWeight(chosen ? .semibold : .regular)
+                if DecisionRow.outlinesRecommend(option, in: decision) {
+                    Text("推荐").font(.system(size: 11))
+                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        .padding(.horizontal, Space.xxs).padding(.vertical, 2)
+                        .background(ChatPalette.surface(.hover, dark: dark), in: Capsule())
+                }
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, Space.xs).padding(.vertical, Space.xxs)
+            .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
+            .frame(minHeight: 36)
+            .background {
+                if chosen { shape.fill(ChatPalette.surface(.selected, dark: dark)) }
+            }
             .overlay {
-                if DecisionRow.outlinesRecommend(option, in: decision) {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Color.accentColor, lineWidth: 1)
-                }
+                shape.strokeBorder(chosen ? ChatPalette.control(dark) : ChatPalette.line(dark))
+                    .allowsHitTesting(false)
             }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .focusable(interactions: .activate)
+        .focused($optionFocus, equals: index)
+        .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
+            guard !model.answerPhase(for: decision.id).locksOptions,
+                  let next = DecisionRow.nextOption(for: press.key, from: index, count: decision.options.count)
+            else { return .ignored }
+            model.choose(decision.options[next], for: decision.id)
+            optionFocus = next
+            return .handled
+        }
+        .accessibilityAddTraits(chosen ? .isSelected : [])
+        .accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
     }
 
-    @ViewBuilder private func record(_ decision: AnpaiAPI.Decision) -> some View {
-        let dark = scheme == .dark
+    @ViewBuilder private var record: some View {
         if let line = DecisionRow.answerLine(decision) {
-            Text(line).font(.system(size: 13)).foregroundStyle(ShellPalette.text(dark))
+            HStack(spacing: Space.xs) {
+                if inChat { Image(systemName: "tray").accessibilityHidden(true) }
+                Text(line)
+                if DecisionRow.answerSource(decision) != nil {
+                    Image(systemName: "checkmark.shield").accessibilityHidden(true)
+                }
+            }
+            .font(.system(size: 13)).foregroundStyle(ShellPalette.text(dark))
         }
         if let status = DecisionRow.status(decision) {
             Text(status).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
         }
-        if !DecisionRow.known.contains(decision.state) {
-            DisclosureGroup("详细") {
-                Text(DisplayText.clean(decision.state)).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(dark))
-                    .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
-            }.font(.system(size: 12))
-        }
-    }
-
-    private func departed(_ decision: AnpaiAPI.Decision) -> some View {
-        Text(DecisionRow.departedLine(decision)).font(.system(size: 13)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-            .padding(Space.m).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.secondary.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
-            .id(decision.id)
     }
 }

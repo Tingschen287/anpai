@@ -3483,3 +3483,305 @@ extension ConversationTests {
         #expect(ChatMessage.phase("interrupted", elapsed: "用时 2 秒") == "已停止 · 用时 2 秒")
     }
 }
+
+private actor DecisionCardProof: HumanProofProviding {
+    var calls: [String] = []
+    private var failure: HumanProofError?
+    private var gate: (started: TestLatch, release: TestLatch)?
+
+    func failWith(_ error: HumanProofError?) { failure = error }
+    func hold(started: TestLatch, release: TestLatch) { gate = (started, release) }
+
+    func answer(decisionID: String, answer: String) async throws -> String {
+        calls.append("answer:\(decisionID):\(answer)")
+        if let gate {
+            self.gate = nil
+            gate.started.open()
+            try await gate.release.wait()
+        }
+        if let failure { throw failure }
+        return String(repeating: "p", count: 32)
+    }
+
+    func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String {
+        throw HumanProofError.rejected
+    }
+}
+
+private actor DecisionCardService: APITransport {
+    private var reply: Data
+    private var readback: Data
+    private var gates: [String: (started: TestLatch, release: TestLatch)] = [:]
+    var requests: [URLRequest] = []
+
+    init(reply: Data, readback: Data) {
+        self.reply = reply
+        self.readback = readback
+    }
+
+    func setReply(_ reply: Data) { self.reply = reply }
+    func setReadback(_ readback: Data) { self.readback = readback }
+    func hold(_ path: String, started: TestLatch, release: TestLatch) { gates[path] = (started, release) }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        requests.append(request)
+        let url = try #require(request.url)
+        if let gate = gates.removeValue(forKey: url.path) {
+            gate.started.open()
+            try await gate.release.wait()
+        }
+        let payload: Data
+        switch url.path {
+        case "/v1/decisions": payload = readback
+        case "/v1/decisions/d1/answer": payload = reply
+        default: throw URLError(.badServerResponse)
+        }
+        return (payload, try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)))
+    }
+
+    func socket(for request: URLRequest) async throws -> any APIEventSocket {
+        throw APIClientError.invalidRequest
+    }
+}
+
+@MainActor struct DecisionCardTests {
+    @Test(arguments: ["wrong-id", "wrong-answer"])
+    func aMismatchedReceiptReadsBackBeforeUnlocking(_ mismatch: String) async throws {
+        var receipt = decision(mismatch == "wrong-id" ? "another" : "d1", state: "answered")
+        if mismatch == "wrong-answer" { receipt["answer"] = "否" }
+        let transport = try DecisionCardService(reply: JSONSerialization.data(withJSONObject: receipt),
+                                                readback: JSONSerialization.data(withJSONObject: [
+                                                    "items": [decision()], "next_after": NSNull()
+                                                ]))
+        let (model, proof, fixture) = try makeDecisionModel(transport)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        model.choose("是", for: "d1")
+        await model.answer(model.decisions[0], option: "是")
+        #expect(model.openDecisions.map(\.id) == ["d1"])
+        #expect(model.answerUnconfirmed("d1") && model.answerMessage("d1") == "没确认答复送到")
+        model.choose("否", for: "d1")
+        #expect(model.choice(for: "d1") == "是")
+        let requests = await transport.requests
+        #expect(requests.compactMap { $0.url?.path } == ["/v1/decisions/d1/answer", "/v1/decisions"])
+        #expect(await proof.calls == ["answer:d1:是"])
+    }
+
+    @Test func onlyExplicitOpeningWithOneCompleteDecisionShowsAChatCard() async throws {
+        let service = DecisionCardService(reply: Data(), readback: Data())
+        let (model, proof, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        #expect(!model.openDecisionFromChat() && model.expandedDecision == nil)
+        readSnapshot([], into: model)
+        #expect(DecisionRow.emptyLine(.open, state: model.decisionsReadState, reachable: true, waited: true) == "都定完了")
+        try model.apply(streamEvent(2, "decision.created", decision()))
+        #expect(model.timeline.isEmpty && model.expandedDecision == nil)
+        #expect(model.openDecisionFromChat() && model.expandedDecision?.id == "d1")
+        model.choose("否", for: "d1")
+        model.closeExpandedDecision()
+        #expect(model.expandedDecision == nil && model.choice(for: "d1") == "否")
+        try model.apply(streamEvent(3, "decision.created", decision("d2")))
+        #expect(!model.openDecisionFromChat())
+        readSnapshot([model.decisions[0]], into: model, high: 4, unreadable: 1)
+        #expect(model.pendingDecisionCount == nil && !model.openDecisionFromChat())
+        #expect(DecisionRow.emptyLine(.open, state: model.decisionsReadState, reachable: true, waited: true) == nil)
+        #expect(await proof.calls.isEmpty)
+        #expect(await service.requests.isEmpty)
+    }
+
+    @Test func arrowsAndRowsChangeOnlyTheChoiceAndShortenTheButtonWhenNeeded() async throws {
+        let service = DecisionCardService(reply: Data(), readback: Data())
+        let (model, proof, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let open = try #require(model.decisions.first)
+        #expect(model.choice(for: open.id) == nil && DecisionRow.outlinesRecommend(open.recommend, in: open))
+        #expect(DecisionRow.submission(open, choice: nil, phase: .ready, inChat: true) ==
+                .init(title: "先选一项", action: nil))
+        let down = try #require(DecisionRow.nextOption(for: .downArrow, from: 0, count: open.options.count))
+        model.choose(open.options[down], for: open.id)
+        #expect(model.choice(for: open.id) == "否")
+        let up = try #require(DecisionRow.nextOption(for: .upArrow, from: down, count: open.options.count))
+        model.choose(open.options[up], for: open.id)
+        #expect(model.choice(for: open.id) == "是")
+        #expect(DecisionRow.nextOption(for: KeyEquivalent("x"), from: up, count: open.options.count) == nil)
+        #expect(DecisionRow.submission(open, choice: model.choice(for: open.id), phase: .ready, inChat: true) ==
+                .init(title: "按「是」办", action: .confirm("是")))
+        for option in ["第一行\n第二行", String(repeating: "一", count: 13)] {
+            let long = try card("问题", options: [option, "否"])
+            #expect(DecisionRow.submission(long, choice: option, phase: .ready, inChat: true) ==
+                    .init(title: "按这个办", action: .confirm(option)))
+        }
+        #expect(await proof.calls.isEmpty)
+        #expect(await service.requests.isEmpty)
+    }
+
+    @Test func waitingForProofAndSubmittingLockOnlyThatCard() async throws {
+        let service = try DecisionCardService(reply: JSONSerialization.data(withJSONObject: decision(state: "answered")),
+                                              readback: Data())
+        let (model, proof, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let open = model.decisions[0]
+        model.decisions.append(try decoded(AnpaiAPI.Decision.self, decision("d2")))
+        let proofStarted = TestLatch(), proofRelease = TestLatch()
+        let writeStarted = TestLatch(), writeRelease = TestLatch()
+        await proof.hold(started: proofStarted, release: proofRelease)
+        await service.hold("/v1/decisions/d1/answer", started: writeStarted, release: writeRelease)
+        let answering = Task { await model.answer(open, option: "是") }
+        defer { proofRelease.open(); writeRelease.open(); answering.cancel() }
+        try await proofStarted.wait()
+        #expect(model.answerPhase(for: "d1") == .confirming && model.answerPhase(for: "d2") == .ready)
+        #expect(DecisionRow.submission(open, choice: "是", phase: .confirming, inChat: true) ==
+                .init(title: "等待在 Mac 上确认…", action: nil))
+        model.choose("否", for: "d1")
+        model.choose("否", for: "d2")
+        await model.answer(open, option: "否")
+        #expect(model.choice(for: "d1") == "是" && model.choice(for: "d2") == "否")
+        #expect(await proof.calls == ["answer:d1:是"])
+        #expect(await service.requests.isEmpty)
+        proofRelease.open()
+        try await writeStarted.wait()
+        #expect(model.answerPhase(for: "d1") == .submitting)
+        #expect(DecisionRow.submission(open, choice: "是", phase: .submitting, inChat: true) ==
+                .init(title: "正在提交答复…", action: nil))
+        await model.answer(open, option: "否")
+        writeRelease.open()
+        try await BoundedWait.until("answer receipt") { await answering.value }
+        #expect(await service.requests.count == 1)
+        #expect(await proof.calls == ["answer:d1:是"])
+        #expect(model.decisions[0].state == "answered" && model.choice(for: "d2") == "否")
+    }
+
+    @Test func aProofTimeoutAllowsAChangedChoiceButIdentityMismatchCannotRetryTheWrite() async throws {
+        var receipt = decision(state: "answered"); receipt["answer"] = "否"
+        let service = try DecisionCardService(reply: JSONSerialization.data(withJSONObject: receipt), readback: Data())
+        let (model, proof, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let open = model.decisions[0]
+        await proof.failWith(.identityMismatch)
+        await model.answer(open, option: "是")
+        await model.retryAnswer(open.id)
+        #expect(model.answerMessage(open.id)?.contains("正式签名") == true)
+        #expect(await proof.calls == ["answer:d1:是"])
+        #expect(await service.requests.isEmpty)
+        await proof.failWith(.expired)
+        await model.answer(open, option: "是")
+        await model.retryAnswer(open.id)
+        #expect(model.answerPhase(for: open.id) == .needsConfirmation && model.answerMessage(open.id) == "确认超时了")
+        #expect(await proof.calls == ["answer:d1:是", "answer:d1:是"])
+        #expect(await service.requests.isEmpty)
+        model.choose("否", for: open.id)
+        #expect(model.choice(for: open.id) == "否" && model.answerPhase(for: open.id) == .ready)
+        await proof.failWith(nil)
+        await model.answer(open, option: "否")
+        #expect(await proof.calls.last == "answer:d1:否")
+        #expect(await service.requests.count == 1)
+        #expect(model.decisions[0].answer == "否")
+    }
+
+    @Test func partialReadKeepsThePickAndCompleteReadAcceptsAnAnswerFromElsewhere() async throws {
+        var elsewhere = decision(state: "answered")
+        elsewhere["answer"] = "否"; elsewhere["answered_via"] = "web_passkey"
+        let service = try DecisionCardService(reply: JSONSerialization.data(withJSONObject: decision("other", state: "answered")),
+                                              readback: page([elsewhere, [:]]))
+        let (model, proof, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let open = model.decisions[0]
+        readSnapshot([open], into: model)
+        #expect(model.openDecisionFromChat())
+        let checking = TestLatch(), release = TestLatch()
+        await service.hold("/v1/decisions", started: checking, release: release)
+        let answering = Task { await model.answer(open, option: "是") }
+        defer { release.open(); answering.cancel() }
+        try await checking.wait()
+        #expect(model.answerPhase(for: "d1") == .checking && model.pendingDecisionCount == nil)
+        #expect(DecisionRow.emptyLine(.open, state: model.decisionsReadState, reachable: true, waited: true) == nil)
+        release.open()
+        try await BoundedWait.until("partial decision read") { await answering.value }
+        #expect(model.decisions[0] == open && model.answerPhase(for: "d1") == .unconfirmed)
+        #expect(DecisionRow.submission(open, choice: model.choice(for: "d1"), phase: .unconfirmed, inChat: true) ==
+                .init(title: "再试一次", action: .retry))
+        await service.setReadback(try page([elsewhere, decision("d2")]))
+        let retryChecking = TestLatch(), retryRelease = TestLatch()
+        await service.hold("/v1/decisions", started: retryChecking, release: retryRelease)
+        let retry = Task { await model.retryAnswer("d1") }
+        defer { retryRelease.open(); retry.cancel() }
+        try await retryChecking.wait()
+        readSnapshot([open], into: model, high: 2)
+        retryRelease.open()
+        try await BoundedWait.until("complete decision read") { await retry.value }
+        #expect(model.expandedDecision?.answer == "否" && model.pendingDecisionCount == 1)
+        #expect(model.openDecisions.map(\.id) == ["d2"])
+        #expect(DecisionRow.answerSource(model.decisions[0]) == "在网页上确认")
+        #expect(await service.requests.count { $0.httpMethod == "POST" } == 1)
+        #expect(await proof.calls == ["answer:d1:是"])
+    }
+
+    @Test func retryUsesTheOriginalBodyAndKey() async throws {
+        let service = try DecisionCardService(reply: JSONSerialization.data(withJSONObject: decision("other", state: "answered")),
+                                              readback: page([decision()]))
+        let (model, proof, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        await model.answer(model.decisions[0], option: "是")
+        model.choose("否", for: "d1")
+        await service.setReply(try JSONSerialization.data(withJSONObject: decision(state: "answered")))
+        await model.retryAnswer("d1")
+        let writes = await service.requests.filter { $0.httpMethod == "POST" }
+        try #require(writes.count == 2)
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+        #expect(writes[0].httpBody == writes[1].httpBody && model.decisions[0].state == "answered")
+        #expect(await proof.calls == ["answer:d1:是"])
+    }
+
+    @Test func aNoticeSubmitsTheOriginalValueAndCompletedCardsShowOnlyKnownConfirmationSources() async throws {
+        let notice = try card("通知", options: ["稍后处理"])
+        let service = DecisionCardService(reply: Data(), readback: Data())
+        let (model, proof, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        model.decisions = [notice]
+        let submission = DecisionRow.submission(notice, choice: nil, phase: .ready, inChat: true)
+        #expect(submission == .init(title: "知道了", action: .confirm("稍后处理")))
+        if case .confirm(let raw) = submission.action { await model.answer(notice, option: raw) }
+        #expect(await proof.calls == ["answer:d1:稍后处理"])
+        let post = await service.requests.first { $0.httpMethod == "POST" }
+        let postedBody = try #require(post?.httpBody)
+        #expect(try JSONDecoder().decode(AnpaiAPI.AnswerInput.self, from: postedBody).answer == "稍后处理")
+
+        #expect(DecisionRow.evidence(try card("标题\n\t\n\u{1B}[33m")) == nil)
+        let context = "问题\n\n原文 [已打码]\n\u{1B}[33m下一行"
+        #expect(DecisionRow.evidence(try card(context)) == "原文 ［已打码］\n下一行")
+        #expect(DecisionRow.evidence(try card("问题\r\n第一行\r\n第二行")) == "第一行\n第二行")
+        let action = try card(context, options: ["批准", "拒绝"], recommend: "拒绝",
+                              action: ["target": ["kind": "core"], "action": "fixture", "arguments": [:]])
+        #expect(DecisionRow.evidence(action) == "原文 ［已打码］\n下一行")
+        #expect(!DecisionRow.outlinesRecommend("拒绝", in: action))
+        let expired = try card(context, state: "expired", answer: "是", via: "mac_signed")
+        #expect(DecisionRow.answerSource(expired) == "在 Mac 上确认" && DecisionRow.status(expired) == "已过期")
+        #expect(DecisionRow.evidence(expired) == "原文 ［已打码］\n下一行" && expired.options == ["是", "否"])
+        #expect(DecisionRow.answerSource(try card(context, state: "answered", answer: "是", via: "new_source")) == nil)
+        #expect(DecisionRow.answerSource(try card(context, state: "answered", answer: "是")) == nil)
+        #expect(DecisionRow.status(try card(context, state: "executed", answer: "是", via: "mac_signed")) == "已执行")
+    }
+
+    private func page(_ items: [[String: Any]]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["items": items, "next_after": NSNull()])
+    }
+
+    private func readSnapshot(_ decisions: [AnpaiAPI.Decision], into model: ConversationModel,
+                              high: Int = 1, unreadable: Int = 0) {
+        var snapshot = AnpaiAPI.Snapshot(epoch: "e", high_watermark: high,
+                                         objects: .init(bots: [], sessions: [], tasks: [], decisions: decisions, events: nil))
+        snapshot.unreadableDecisions = unreadable
+        snapshot.unreadableRows = unreadable
+        model.apply(.snapshot(snapshot))
+    }
+
+    private func makeDecisionModel(_ transport: DecisionCardService) throws -> (ConversationModel, DecisionCardProof, URL) {
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only".utf8).write(to: fixture)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fixture.path)
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: fixture, transport: transport)
+        let proof = DecisionCardProof()
+        let model = ConversationModel(client: client, proof: proof)
+        model.decisions = [try decoded(AnpaiAPI.Decision.self, decision())]
+        return (model, proof, fixture)
+    }
+}

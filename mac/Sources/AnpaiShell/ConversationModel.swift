@@ -225,6 +225,7 @@ final class ConversationModel {
     private var answerIntents: [String: String] = [:]
     private var answerNotices: [String: String] = [:]
     private var answerBusy: Set<String> = []
+    private var checkingAnswers: Set<String> = []
     private var lastAnswerNoticeID: String?
     private var pendingResumes: [String: PendingResume] = [:]
     private var inboxRecovery: InboxRecovery?
@@ -331,6 +332,7 @@ final class ConversationModel {
     var sessions: [AnpaiAPI.Session] = []
     var decisions: [AnpaiAPI.Decision] = []
     var focusedDecisionID: String?
+    private var expandedDecisionID: String?
     /// The option picked on each open card. Picking only selects; the card's own button submits it.
     private var decisionChoices: [String: String] = [:]
     /// A decision snapshot has been applied at least once, whole or not.
@@ -388,6 +390,24 @@ final class ConversationModel {
     }
     func answerIsBusy(_ decisionID: String) -> Bool { answerBusy.contains(decisionID) }
     func answerMessage(_ decisionID: String) -> String? { answerNotices[decisionID] }
+
+    enum AnswerPhase: Equatable {
+        case ready, confirming, submitting, checking, needsConfirmation, unconfirmed
+
+        var locksOptions: Bool {
+            switch self {
+            case .confirming, .submitting, .checking, .unconfirmed: true
+            case .ready, .needsConfirmation: false
+            }
+        }
+    }
+
+    func answerPhase(for decisionID: String) -> AnswerPhase {
+        if checkingAnswers.contains(decisionID) { return .checking }
+        if answerIsBusy(decisionID) { return answerUnconfirmed(decisionID) ? .submitting : .confirming }
+        if answerUnconfirmed(decisionID) { return .unconfirmed }
+        return answerRequiresConfirmation(for: decisionID) ? .needsConfirmation : .ready
+    }
     /// An answer was sent and its result is not confirmed: the card keeps its option until it is.
     func answerUnconfirmed(_ decisionID: String) -> Bool { pendingAnswers[decisionID] != nil }
     /// `partial`: being read again (a snapshot re-read, or a stream gap). `unreadable`: the latest snapshot
@@ -396,11 +416,30 @@ final class ConversationModel {
     /// Counts and「都定完了」need the whole list: a complete snapshot and no stream gap left to read again.
     var decisionsReadState: DecisionsReadState {
         if unreadableDecisions > 0 { return snapshotRereading ? .partial : .unreadable(unreadableDecisions) }
+        if !checkingAnswers.isEmpty { return .partial }
         if decisionSnapshotCursor != nil && decisionCalibrationPending == nil { return .complete }
         return decisionsRead ? .partial : .reading
     }
     var openDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state == "open" } }
     var settledDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state != "open" } }
+    var expandedDecision: AnpaiAPI.Decision? { decisions.first { $0.id == expandedDecisionID } }
+
+    /// Called by the pinned row. Stream updates and snapshots never open a card.
+    func openDecisionFromChat() -> Bool {
+        guard pendingDecisionCount == 1, let only = openDecisions.first else {
+            closeExpandedDecision()
+            return false
+        }
+        expandedDecisionID = only.id
+        return true
+    }
+
+    func closeExpandedDecision() { expandedDecisionID = nil }
+
+    func focusDecisionFromEvent(_ id: String) {
+        closeExpandedDecision()
+        focusedDecisionID = id
+    }
     /// How many decisions wait for an answer; nil until the list has been read whole.
     var pendingDecisionCount: Int? { decisionsReadState == .complete ? openDecisions.count : nil }
     /// The rail's dot on 对话: a readable decision waits, even before the whole list arrives.
@@ -678,6 +717,7 @@ final class ConversationModel {
                 unreadPreview = nil
                 sessions.removeAll(); streamSessionCursors.removeAll(); sessionSnapshotCursor = nil
                 decisions.removeAll(); streamDecisionCursors.removeAll(); decisionSnapshotCursor = nil
+                closeExpandedDecision()
                 calibrationPending = calibrationPending.filter { $0.value.epoch == snapshot.epoch }
                 if decisionCalibrationPending?.epoch != snapshot.epoch { decisionCalibrationPending = nil }
                 cancelCalibration()
@@ -1922,14 +1962,20 @@ final class ConversationModel {
         // The caller's copy may predate an expiry the stream already applied.
         guard let live = decisions.first(where: { $0.id == decision.id }), live.state == "open",
               live.options.contains(option), !answerBusy.contains(decision.id), pendingAnswers[decision.id] == nil else { return }
-        answerBusy.insert(decision.id); answerIntents.removeValue(forKey: decision.id)
+        answerBusy.insert(decision.id)
+        decisionChoices[decision.id] = option
+        answerIntents.removeValue(forKey: decision.id)
+        setAnswerNotice(nil, for: decision.id)
         defer { answerBusy.remove(decision.id) }
         do {
             let token = try await proof.answer(decisionID: decision.id, answer: option)
+            guard decisions.contains(where: { $0.id == decision.id && $0.state == "open" && $0.options.contains(option) })
+            else { return }
             let pending = PendingAnswer(decisionID: decision.id, body: .init(answer: option, proof: token))
             pendingAnswers[decision.id] = pending
             await performAnswer(pending)
         } catch {
+            guard decisions.contains(where: { $0.id == decision.id && $0.state == "open" }) else { return }
             if canRetryProof(error) { answerIntents[decision.id] = option }
             setAnswerNotice(proofFailure(error, action: "答复"), for: decision.id)
         }
@@ -1947,51 +1993,94 @@ final class ConversationModel {
         if answerRequiresConfirmation(for: id) { return }
         guard let pending = pendingAnswers[id] else { return }
         answerBusy.insert(id); defer { answerBusy.remove(id) }
+        guard !(await readSettledAnswer(pending)),
+              decisions.contains(where: { $0.id == id && $0.state == "open" }) else { return }
         await performAnswer(pending)
     }
     private func performAnswer(_ pending: PendingAnswer) async {
         guard pendingAnswers[pending.decisionID]?.body == pending.body else { return }
         do {
             let receipt = try await client.answer(decisionID: pending.decisionID, body: pending.body, key: pending.decisionID)
-            completeAnswer(pending, receipt: receipt)
+            if receipt.id == pending.decisionID, receipt.answer == pending.body.answer, receipt.state != "open" {
+                completeAnswer(pending, receipt: receipt)
+            } else {
+                await reconcileUnknownAnswer(pending)
+            }
         } catch let refusal as APIRefusal {
             guard rejected(refusal.status) else { await reconcileUnknownAnswer(pending); return }
-            pendingAnswers.removeValue(forKey: pending.decisionID)
-            if refusal.code == "HUMAN_PROOF_REQUIRED" { answerIntents[pending.decisionID] = pending.body.answer }
-            setAnswerNotice(Self.refusalMessage(code: refusal.code, reason: refusal.message), for: pending.decisionID)
+            await refuseAnswer(pending, code: refusal.code, reason: refusal.message)
         } catch let error as APIClientError {
-            if rejected(error) {
-                pendingAnswers.removeValue(forKey: pending.decisionID)
-                if case .remote(_, "HUMAN_PROOF_REQUIRED") = error {
-                    answerIntents[pending.decisionID] = pending.body.answer
-                    setAnswerNotice("确认失效了", for: pending.decisionID)
-                } else { setAnswerNotice("答复没成功：服务拒绝了这次请求", for: pending.decisionID) }
+            if case .remote(let status, let code) = error, rejected(status) {
+                await refuseAnswer(pending, code: code, reason: nil)
             } else { await reconcileUnknownAnswer(pending) }
         } catch { await reconcileUnknownAnswer(pending) }
     }
+    private func refuseAnswer(_ pending: PendingAnswer, code: String, reason: String?) async {
+        let id = pending.decisionID
+        if code == "CONFLICT" || code == "IDEMPOTENCY_CONFLICT", await readSettledAnswer(pending) { return }
+        guard pendingAnswers[id]?.body == pending.body else { return }
+        pendingAnswers.removeValue(forKey: id)
+        if code == "HUMAN_PROOF_REQUIRED" { answerIntents[id] = pending.body.answer }
+        setAnswerNotice(Self.refusalMessage(code: code, reason: reason), for: id)
+    }
+
     private func completeAnswer(_ pending: PendingAnswer, receipt: AnpaiAPI.Decision) {
-        guard receipt.id == pending.decisionID, receipt.answer == pending.body.answer else { return }
+        // The stream can settle this card while the POST is in flight. The write receipt may
+        // add a missing answer to an expired record, but must never replace a newer answer.
+        if pendingAnswers[pending.decisionID]?.body != pending.body {
+            guard let current = decisions.first(where: { $0.id == pending.decisionID }),
+                  current.state == "expired", current.answer == nil else { return }
+        }
         applyAnswerReceipt(receipt)
+        events.decisionChanged(receipt)
         pendingAnswers.removeValue(forKey: pending.decisionID)
         answerIntents.removeValue(forKey: pending.decisionID)
         setAnswerNotice(nil, for: pending.decisionID)
     }
-    private func reconcileUnknownAnswer(_ pending: PendingAnswer) async {
-        if let records = try? await readAllPages(["v1", "decisions"], as: AnpaiAPI.Decision.self),
-           let receipt = records.first(where: { $0.id == pending.decisionID }) {
-            if receipt.state != "open", receipt.answer == pending.body.answer {
-                completeAnswer(pending, receipt: receipt); return
+
+    /// Only a complete read can settle an ambiguous write, even if a partial page showed the card.
+    /// A settled stream record wins during the read. An open snapshot from the same epoch
+    /// can still be advanced by a complete read that found the decision settled.
+    private func readSettledAnswer(_ pending: PendingAnswer) async -> Bool {
+        let id = pending.decisionID
+        guard pendingAnswers[id]?.body == pending.body else { return true }
+        checkingAnswers.insert(id)
+        defer { checkingAnswers.remove(id) }
+        let epoch = replayCursor?.epoch ?? streamDecisionCursors[id]?.epoch
+        let records = try? await readAllPages(["v1", "decisions"], as: AnpaiAPI.Decision.self)
+        guard pendingAnswers[id]?.body == pending.body else { return true }
+        guard epoch == (replayCursor?.epoch ?? streamDecisionCursors[id]?.epoch),
+              decisions.contains(where: { $0.id == id && $0.state == "open" }),
+              let records else { return false }
+        mergeAnswerRead(records)
+        return pendingAnswers[id]?.body != pending.body
+    }
+
+    /// The paginated read has no stream watermark. Only add newly seen open decisions and
+    /// advance known open decisions to settled. Keep newer records already settled by the stream.
+    private func mergeAnswerRead(_ records: [AnpaiAPI.Decision]) {
+        var indices = Dictionary(decisions.enumerated().map { ($0.element.id, $0.offset) },
+                                 uniquingKeysWith: { first, _ in first })
+        var changed: [AnpaiAPI.Decision] = []
+        for record in records {
+            if let index = indices[record.id] {
+                guard decisions[index].state == "open", record.state != "open" else { continue }
+                decisions[index] = record
+            } else {
+                guard record.state == "open" else { continue }
+                indices[record.id] = decisions.count
+                decisions.append(record)
             }
-            if receipt.state == "expired" {
-                pendingAnswers.removeValue(forKey: pending.decisionID)
-                setAnswerNotice("答复没成功：决定已过期", for: pending.decisionID); return
-            }
-            if receipt.state != "open" {
-                pendingAnswers.removeValue(forKey: pending.decisionID)
-                setAnswerNotice("答复没成功：和现在的状态对不上", for: pending.decisionID); return
-            }
+            changed.append(record)
         }
-        // The card may have left the pending tab meanwhile, which settled this answer already.
-        if pendingAnswers[pending.decisionID]?.body == pending.body { setAnswerNotice("没确认答复送到", for: pending.decisionID) }
+        guard !changed.isEmpty else { return }
+        pruneDecisionState()
+        changed.forEach(events.decisionChanged)
+    }
+
+    private func reconcileUnknownAnswer(_ pending: PendingAnswer) async {
+        guard !(await readSettledAnswer(pending)),
+              pendingAnswers[pending.decisionID]?.body == pending.body else { return }
+        setAnswerNotice("没确认答复送到", for: pending.decisionID)
     }
 }
