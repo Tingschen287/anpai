@@ -394,6 +394,39 @@ class GrokTests(InterruptChecks, unittest.TestCase):
         self.assertEqual((first_call["flag"], second_call["flag"]), ("--session-id", "--resume"))
         self.assertEqual(first_call["sid"], second_call["sid"])
 
+    def test_messages_keeps_final_text_after_tool_result(self):
+        self.install_messages()
+        opening, checking, final = "准备。", "核对🙂", "\n最终正文"
+        intro = self.message_frame("assistant", [dict(type="text", text=opening)], id="intro")
+        call = self.message_frame("assistant", [
+            dict(type="text", text=checking),
+            dict(type="tool_use", id="read-1", name="read_file", input={}),
+        ], id="tool")
+        tool_result = self.message_frame("user", [
+            dict(type="tool_result", tool_use_id="read-1", content="synthetic", is_error=False)
+        ])
+        for terminal_text, remaining in (
+            (final, final),
+            (checking + final, final),
+            (opening + checking + final, final),
+            (checking, ""),
+            (opening + checking, ""),
+        ):
+            with self.subTest(terminal_text=terminal_text):
+                turn = self.send(records=[self.init_frame(), intro, call, tool_result,
+                                          self.result_frame(result=terminal_text)])
+                events, body = self.output(turn)
+                self.assertEqual(turn.state, "succeeded")
+                expected = [opening, checking] + ([remaining] if remaining else [])
+                self.assertEqual([chunk["chunk"] for chunk in body], expected)
+                if remaining:
+                    self.assertEqual(body[-1]["offset"], len((opening + checking).encode()))
+                    self.assertGreater(
+                        next(i for i, event in enumerate(events) if event["data"] == body[-1]),
+                        next(i for i, event in enumerate(events) if event["data"].get("kind") == "tool_result"),
+                    )
+                self.assertEqual(len(self.payloads(events, "done")), 1)
+
     def test_messages_duration_fallback_and_missing_usage(self):
         self.install_messages()
         reasons = (None, True, -1, 1.5, "7123", 1 << 63)

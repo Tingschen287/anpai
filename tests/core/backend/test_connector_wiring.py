@@ -206,6 +206,34 @@ for record in records:
                     executable.write_text(f'#!{sys.executable}\nVERSION = "grok 2.0.14"\n' + fixture)
                 self.check_timing('grok', name, source, duration)
 
+    def test_grok_repeated_duration_key_uses_service_clock(self):
+        executable = self.bin / 'grok'
+        executable.write_text(f'#!{sys.executable}\n' + """
+import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("grok 2.0.13")
+    sys.exit(0)
+native = args[args.index("--session-id") + 1]
+Path(args[args.index("--prompt-file") + 1]).read_text()
+assert args[args.index("--output-format") + 1] == "streaming-messages-json"
+
+print(json.dumps(dict(type="system", subtype="init", session_id=native)))
+result = dict(type="result", subtype="success", is_error=False, session_id=native,
+              stop_reason="end_turn", result="Grok", duration_ms=100, duration_api_ms=19)
+frame = json.dumps(result)
+if Path.cwd().name == "repeated-duration":
+    print(frame[:-1] + ', "duration_ms": 200}')
+else:
+    print(frame[:-1] + ', "extra": {"duration_ms": 150, "duration_ms": 200}}')
+""")
+        executable.chmod(0o700)
+        self.check_timing('grok', 'repeated-duration', 'service')
+        self.check_timing('grok', 'nested-duplicate', 'native', 100)
+
     def test_kimi_and_plain_codex_use_service_clock(self):
         for cli in ('acp', 'codex'):
             self.install_native_fixture(cli)

@@ -44,6 +44,17 @@ _ERROR_SUBTYPES = frozenset({
 _USAGE_BUCKETS = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
 
 
+class _RepeatedDuration(dict):
+    """A decoded object containing more than one duration_ms field."""
+
+
+def _messages_object(pairs):
+    record = dict(pairs)
+    if len(pairs) != len(record) and sum(key == "duration_ms" for key, _ in pairs) > 1:
+        return _RepeatedDuration(record)
+    return record
+
+
 class GrokLeaseGate(LeaseGate):
     """Same fencing as Claude's gate, with its own native-resource namespace."""
 
@@ -67,6 +78,7 @@ class _GrokTurn(Turn):
     output_format: str = _LEGACY_FORMAT
     tools: dict[str, bool] = field(default_factory=dict)
     assistant_ids: set[str] = field(default_factory=set)
+    assistant_text: list[str] = field(default_factory=list)
     init_count: int = 0
 
 
@@ -447,14 +459,17 @@ class GrokConnector(ProcessLifecycle):
             if message_id in turn.assistant_ids:
                 return
             turn.assistant_ids.add(message_id)
+        response_text = []
         for block in content:
             if not isinstance(block, dict):
                 raise ValueError("invalid message block")
             kind = block.get("type")
             if role == "assistant" and kind == "text":
-                if not isinstance(block.get("text"), str):
+                text = block.get("text")
+                if not isinstance(text, str):
                     raise ValueError("invalid text")
-                self._emit(turn, "text", block["text"])
+                response_text.append(text)
+                self._emit(turn, "text", text)
             elif role == "assistant" and kind in ("tool_use", "server_tool_use"):
                 name, inputs = block.get("name"), block.get("input")
                 if not isinstance(name, str) or not isinstance(inputs, dict):
@@ -475,6 +490,8 @@ class GrokConnector(ProcessLifecycle):
                               and item.get("type") in ("text", "web_search_result")]
                 self._tool(turn, "tool_result", dict(toolCallId=block.get("tool_use_id"),
                           status="failed" if failed else "completed", rawOutput=output))
+        if text := "".join(response_text):
+            turn.assistant_text.append(text)
 
     def _messages_result(self, turn, raw):
         self._bind_message_session(turn, raw)
@@ -514,15 +531,23 @@ class GrokConnector(ProcessLifecycle):
             summary["num_turns"] = num_turns
         if type(incomplete) is bool:
             summary["usage_is_incomplete"] = incomplete
-        if state == "succeeded" and turn.offset == 0 and isinstance(raw.get("result"), str):
-            self._emit(turn, "text", raw["result"])
+        final_text = raw.get("result")
+        if state == "succeeded" and isinstance(final_text, str) and final_text:
+            # The result may repeat the full transcript or its last response.
+            # Preserve a final answer sent only on the result, even after tools.
+            streamed = "".join(turn.assistant_text)
+            if final_text.startswith(streamed):
+                final_text = final_text[len(streamed):]
+            elif turn.assistant_text:
+                final_text = final_text.removeprefix(turn.assistant_text[-1])
+            self._emit(turn, "text", final_text)
         self._receipt(turn, summary, state, stop, usage, report_usage=prior is None)
         turn.result_key = key
         if state == "interrupted":
             turn.result_state = state
         duration = raw.get("duration_ms")
         if (prior is None and turn.init_count == 1 and state in ("succeeded", "failed")
-                and _valid_number(duration)):
+                and not isinstance(raw, _RepeatedDuration) and _valid_number(duration)):
             turn.native_timing = _native(turn, duration)
 
     @staticmethod
@@ -596,9 +621,10 @@ class GrokConnector(ProcessLifecycle):
         drain_deadline = None
         next_sample, detached = started + 1.0, set()
         delivery_cancelled = False
+        object_hook = _messages_object if turn.output_format == _MESSAGES_FORMAT else None
 
         def map_record(line):
-            self._map(turn, json.loads(line))
+            self._map(turn, json.loads(line, object_pairs_hook=object_hook))
 
         try:
             if prompt.read_fd is not None:
