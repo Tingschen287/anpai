@@ -128,7 +128,8 @@ def _view(backend, run_id):
     store = backend.store
     run = store.get_run(run_id)
     session = store.get_session(run['session_id'])
-    existing = rows(store, 'SELECT * FROM session_turns WHERE id=? AND session_id=?', run_id, session['id'])
+    existing = rows(store, 'SELECT id,session_id,state,started_at FROM session_turns WHERE id=? AND session_id=?',
+                    run_id, session['id'])
     turn = existing[0] if existing else None
     ledger = backend.run_resolution
     evidence = ledger.evidence(run_id)

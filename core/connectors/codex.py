@@ -2,6 +2,7 @@
 from core.connectors._environment import child_environment
 from core.connectors.claude import ConnectorError, LeaseGate, Session, Turn
 from ._native import confirm_native
+from ._timing import CodexTiming
 from ._process import ProcessLifecycle
 import json
 import os
@@ -115,6 +116,8 @@ class CodexConnector(ProcessLifecycle):
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             env = child_environment("codex", session.env)
+            if session.codex_task_timing and env.get("CODEX_HOME"):
+                turn.codex_timing = CodexTiming(env["CODEX_HOME"])
             try:
                 turn.process = subprocess.Popen(argv, cwd=session.workdir, env=env,
                                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -303,6 +306,8 @@ class CodexConnector(ProcessLifecycle):
         native = raw.get("thread_id")
         if native:
             self._native(turn, native)
+        if turn.codex_timing is not None:
+            turn.codex_timing.observe(raw)
         if kind in ("item.started", "item.updated", "item.completed"):
             item = raw.get("item")
             if not isinstance(item, dict):

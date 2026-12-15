@@ -15,12 +15,16 @@ from subprocess import SubprocessError, TimeoutExpired, run as run_process
 import sys
 import threading
 import time
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from ._environment import child_environment
+from ._timing import CodexTiming, claude_result
 from ._supervisor_launch import supervisor_arguments
 from .policy import account_home, claude_executable
 from . import policy as external_policy
+
+if TYPE_CHECKING:
+    from core.backend.sessions import NativeTurnTiming
 
 EXTERNAL_TOOLS = ("Read", "Glob", "Grep")
 EXTERNAL_SYSTEM_PROMPT = (
@@ -113,6 +117,7 @@ class Session:
     external: bool = False
     external_dir_identity: tuple[int, int] | None = None
     restricted: bool = False  # a supervisor session: launched under the verified tool policy
+    codex_task_timing: bool = False
 
 
 @dataclass(frozen=True)
@@ -238,6 +243,9 @@ class Turn:
     result_state: str | None = None
     drained: threading.Event = field(default_factory=threading.Event)
     events: queue.Queue = field(default_factory=queue.Queue)
+    native_timing: "NativeTurnTiming | None" = None
+    result_key: tuple | None = None
+    codex_timing: CodexTiming | None = field(default=None, repr=False)
 
     def read(self, timeout=None):
         """One consumer; yields {type,data}. Service adds durable epoch/seq."""
@@ -421,6 +429,7 @@ class ClaudeConnector:
                 # A result emitted while the process continued is not a cancel
                 # receipt; later process-stop evidence can also settle the turn.
                 turn.result_seen = False
+                turn.native_timing = None
             return turn
 
     def resume(self, previous, session_id, *, lease_id, generation, principal,
@@ -463,6 +472,8 @@ class ClaudeConnector:
         turn.state = turn.session.state = "unknown"
 
     def _map(self, turn, raw, streamed):
+        if raw.get("type") == "result" and raw.get("parent_tool_use_id") is not None:
+            return  # A child receipt cannot bind or settle the main session.
         native = raw.get("session_id")
         if native:
             if not isinstance(native, str):
@@ -506,6 +517,7 @@ class ClaudeConnector:
             error = raw.get("is_error")
             if type(error) is not bool:
                 raise ValueError("result missing is_error")
+            claude_result(turn, raw)
             state = ("interrupted" if error else "unknown") if turn.cancel_at is not None else (
                 "failed" if error else "succeeded")
             if turn.cancel_at is not None and (turn.result_seen or turn.state == "unknown"):

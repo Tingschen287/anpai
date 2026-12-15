@@ -573,3 +573,21 @@ class RealKimiTests(unittest.TestCase):
                 events = list(turn.read(timeout=1))
                 self.assertIn(marker, "".join(e["data"]["chunk"] for e in events if e["type"] == "session.output"))
                 self.assertIsNotNone(session.native_id)
+
+
+class KimiTimingTests(unittest.TestCase):
+    def test_replay_and_prompt_metadata_are_not_turn_timing(self):
+        from core.connectors.acp import _Turn
+        cli = ACPConnector(LeaseGate(None), model="test-model")
+        for fields in ({}, {"usage": {"inputTokens": 5}}, {"_meta": {"durationMs": 430}}):
+            turn = _Turn("t", Session("s", ".", "r", "native"), expected=(4,))
+            cli._notification(turn, dict(method="session/update", params=dict(
+                sessionId="native", update=dict(sessionUpdate="agent_message_chunk",
+                                                durationMs=123, content=dict(type="text", text="old")))))
+            self.assertTrue(turn.events.empty())
+            turn.prompted = True
+            cli._map(turn, dict(jsonrpc="2.0", id=4, result=dict(stopReason="end_turn", **fields)),
+                     "", "test-model", None, None, None)
+            self.assertEqual(turn.state, "succeeded")
+            self.assertIsNone(turn.native_timing)
+            self.assertNotIn("duration", repr(turn.receipt_payload))

@@ -121,6 +121,20 @@ CREATE TABLE turn_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, turn_id TEXT NOT
 CREATE TRIGGER turn_event_late BEFORE INSERT ON turn_events WHEN NEW.late!=(SELECT CASE WHEN state!='running' THEN 1 ELSE 0 END FROM session_turns WHERE id=NEW.turn_id) BEGIN SELECT RAISE(ABORT,'CONFLICT'); END;
 CREATE TABLE stream_events(seq INTEGER PRIMARY KEY AUTOINCREMENT, epoch TEXT NOT NULL, type TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data)));
 CREATE TABLE idempotency(principal TEXT, method TEXT, path TEXT, key TEXT, request_hash TEXT NOT NULL, status_code INTEGER NOT NULL CHECK(status_code BETWEEN 200 AND 599), created_at TEXT NOT NULL, expires_at TEXT NOT NULL, response TEXT NOT NULL CHECK(json_valid(response)), PRIMARY KEY(principal,method,path,key));
+-- BEGIN TURN TIMING
+ALTER TABLE session_turns ADD COLUMN ended_at TEXT CHECK(ended_at IS NULL OR
+    (state IN ('succeeded','failed','interrupted') AND length(ended_at)>0));
+ALTER TABLE session_turns ADD COLUMN duration_ms INTEGER CHECK(duration_ms IS NULL OR
+    (state IN ('succeeded','failed','interrupted') AND typeof(duration_ms)='integer' AND duration_ms>=0));
+ALTER TABLE session_turns ADD COLUMN duration_source TEXT CHECK(
+    (duration_source IS NULL AND duration_ms IS NULL) OR
+    (duration_source IS NOT NULL AND duration_ms IS NOT NULL AND
+        (duration_source='native' OR (duration_source='service' AND ended_at IS NOT NULL))));
+CREATE TRIGGER turn_timing_immutable BEFORE UPDATE OF ended_at,duration_ms,duration_source ON session_turns
+WHEN OLD.state IN ('succeeded','failed','interrupted') AND
+    (NEW.ended_at IS NOT OLD.ended_at OR NEW.duration_ms IS NOT OLD.duration_ms OR NEW.duration_source IS NOT OLD.duration_source)
+BEGIN SELECT RAISE(ABORT,'CONFLICT'); END;
+-- END TURN TIMING
 INSERT INTO schema_migrations VALUES(1,'draft-1','2026-11-09T00:00:00Z');
 PRAGMA user_version=1;
 COMMIT;

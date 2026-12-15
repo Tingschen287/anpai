@@ -1145,3 +1145,35 @@ class RealClaudeTests(unittest.TestCase):
                 text = "".join(e["data"]["chunk"] for e in events if e["type"] == "session.output")
                 self.assertIn(marker, text)
                 self.assertIsNotNone(session.native_id)
+
+
+class ClaudeTimingTests(unittest.TestCase):
+    def setUp(self):
+        from core.connectors import Turn
+        self.turn = Turn("turn", Session("session", ".", "resource", "native"))
+        self.cli = ClaudeConnector(LeaseGate(None))
+
+    def result(self, **fields):
+        self.cli._map(self.turn, {"type": "result", "is_error": False, "duration_api_ms": 24,
+                                  "uuid": "main", **fields}, set())
+
+    def test_child_retransmission_and_late_result(self):
+        self.result(parent_tool_use_id="subtask", session_id="child", duration_ms=7)
+        self.assertFalse(self.turn.result_seen)
+        self.result(duration_ms=7210)
+        self.result(duration_ms=7210)
+        self.turn.state = "succeeded"
+        self.result(uuid="late", duration_ms=9000)
+        self.assertEqual(self.turn.native_timing.duration_ms, 7210)
+        self.assertNotIn("duration", repr(list(self.turn.events.queue)))
+
+    def test_ambiguous_main_receipts_preserve_outcome(self):
+        self.result(duration_ms=7100)
+        self.result(uuid="second", duration_ms=8100)
+        self.assertIsNone(self.turn.native_timing)
+        self.assertEqual(self.turn.result_state, "succeeded")
+
+    def test_api_only_failure(self):
+        self.result(is_error=True)
+        self.assertIsNone(self.turn.native_timing)
+        self.assertEqual(self.turn.result_state, "failed")

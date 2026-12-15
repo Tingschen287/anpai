@@ -226,6 +226,18 @@ class CodexTests(InterruptChecks, unittest.TestCase):
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
 
+    def test_usage_only_has_no_native_clock_on_start_or_resume(self):
+        from unittest.mock import patch
+        self.session.codex_task_timing = True
+        with patch.dict(os.environ, {"CODEX_HOME": self.tmp.name}):
+            for _ in range(2):
+                turn = self.send()
+                self.output(turn)
+                self.assertEqual(turn.state, "succeeded")
+                self.assertIsNone(turn.codex_timing.resolve(turn))
+                self.assertIsNone(turn.native_timing)
+        self.assertEqual(["resume" in call["args"] for call in self.calls()], [False, True])
+
     def test_03_events_offsets_usage_and_no_bypass(self):
         turn = self.send()
         events, outputs = self.output(turn)
@@ -649,3 +661,78 @@ class RealCodexTests(unittest.TestCase):
                 self.assertIn(marker, text)
                 self.assertIsNotNone(session.native_id)
                 self.assertTrue(all(flag not in (turn.process.args or []) for flag in BYPASS))
+
+
+class CodexTimingTests(unittest.TestCase):
+    def setUp(self):
+        from datetime import datetime
+        from uuid import UUID
+        from core.connectors import Turn
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.thread = "01940000-0000-7000-8000-000000000001"
+        day = datetime.fromtimestamp((UUID(self.thread).int >> 80) / 1000)
+        folder = self.home / "sessions" / day.strftime("%Y/%m/%d")
+        folder.mkdir(parents=True)
+        self.path = folder / f"rollout-{day:%Y-%m-%d}T10-00-00-{self.thread}.jsonl"
+        self.handle = Turn("t", Session("s", ".", "r", self.thread))
+
+    def resolve(self, start="current", finish="current", duplicate=False):
+        from core.connectors._timing import CodexTiming
+        source = CodexTiming(str(self.home))
+        source.observe(dict(type="thread.started", thread_id=self.thread))
+        source.observe(dict(type="turn.started", turn_id=start))
+        if duplicate:
+            source.observe(dict(type="turn.started", turn_id=start))
+        source.observe(dict(type="turn.completed", turn_id=finish, usage=dict(input_tokens=4)))
+        return source.resolve(self.handle)
+
+    def record(self, **fields):
+        def task(kind, **extra):
+            return json.dumps(dict(type="event_msg", payload=dict(
+                type=kind, turn_id="current", started_at=1700000000, **extra))) + "\n"
+        self.path.write_text(task("task_started") + task("task_complete", **fields))
+
+    def test_same_turn_milliseconds_then_paired_seconds(self):
+        self.record(duration_ms=7123, completed_at=1700000008)
+        self.assertEqual(self.resolve().duration_ms, 7123)
+        self.record(completed_at=1700000008)
+        self.assertEqual(self.resolve().duration_ms, 8000)
+        for fields in (dict(completed_at=1699999999), dict(duration_ms=True), dict(duration_ms=-1), {}):
+            self.record(**fields)
+            self.assertIsNone(self.resolve())
+
+    def test_no_search_or_nearest_turn(self):
+        self.assertIsNone(self.resolve())
+        self.record(duration_ms=123)
+        from unittest.mock import patch
+        with patch("core.connectors._timing.os.open", side_effect=AssertionError):
+            self.assertIsNone(self.resolve(None, None))
+            self.assertIsNone(self.resolve("current", "other"))
+            self.assertIsNone(self.resolve(duplicate=True))
+        self.assertIsNone(self.resolve("other", "other"))
+        original = self.path.read_text()
+        self.path.write_text(original * 2)
+        self.assertIsNone(self.resolve())
+        for bad in ("broken", "{broken}", '{"type":"event_msg","payload":{"type":"task_complete"}}'):
+            self.path.write_text(original + bad + "\n")
+            self.assertIsNone(self.resolve())
+        self.path.write_text(original)
+        self.path.with_name(self.path.name.replace("10-00", "11-00")).write_text(original)
+        self.assertIsNone(self.resolve())
+
+    def test_link_is_not_followed(self):
+        self.record(duration_ms=123)
+        target = self.path.rename(self.home / "outside")
+        self.path.symlink_to(target)
+        self.assertIsNone(self.resolve())
+
+    def test_only_decode_task_metadata(self):
+        from unittest.mock import patch
+        self.record(duration_ms=7000, last_agent_message='discard "nested" text')
+        other = json.dumps(dict(type="event_msg", payload=dict(type="user_message", message="discard")))
+        self.path.write_text(other + "\n" + self.path.read_text())
+        with patch("core.connectors._timing.json.loads", wraps=json.loads) as decode:
+            self.assertEqual(self.resolve().duration_ms, 7000)
+        self.assertEqual(decode.call_count, 2)
+        for call in decode.call_args_list:
+            self.assertNotIn(b"discard", call.args[0])

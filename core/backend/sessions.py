@@ -8,6 +8,8 @@ import tempfile
 import threading
 import uuid
 from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from core.api.events import APIError
@@ -34,6 +36,9 @@ PROCESS_AUDIT = ('@anpai-process', 'INTERNAL', '/turns/process')
 NATIVE_STOP_PROOF = frozenset({'acp', 'codex', 'grok'})
 FOREVER = '9999-12-31T23:59:59Z'
 INTERRUPT_AUDIT = '@anpai-interrupt'
+TIMING_FIELDS = ('ended_at', 'duration_ms', 'duration_source')
+MAX_DURATION_MS = (1 << 63) - 1  # SQLite INTEGER and Swift Int
+_NATIVE_TIMING = ContextVar('native_turn_timing', default=None)
 
 
 class ConnectorError(Exception):
@@ -222,9 +227,10 @@ def session_view(store, session):
     return session
 
 
-def set_state(store, sid, state):
+def set_state(store, sid, state, *, interrupted_turn=None):
     session = session_view(store, store.transition_session(sid, state))
-    store.append_stream_event('session.state', session)
+    data = session if interrupted_turn is None else {**session, 'interrupted_turn': interrupted_turn}
+    store.append_stream_event('session.state', data)
     return session
 
 
@@ -254,6 +260,40 @@ def hold(backend):
         backend.probe.hold()
 
 
+@dataclass(frozen=True)
+class NativeTurnTiming:
+    """Whole-turn metadata supplied by a managed driver after binding its native outcome."""
+
+    session_id: str
+    turn_id: str
+    duration_ms: int | None = None
+    started_at_ms: int | None = None
+    ended_at_ms: int | None = None
+
+    def milliseconds(self, turn):
+        if (self.session_id, self.turn_id) != (turn['session_id'], turn['id']):
+            return None
+
+        def valid(value):
+            return type(value) is int and 0 <= value <= MAX_DURATION_MS
+
+        if valid(self.duration_ms):
+            return self.duration_ms
+        if valid(self.started_at_ms) and valid(self.ended_at_ms) and self.started_at_ms <= self.ended_at_ms:
+            return self.ended_at_ms - self.started_at_ms
+        return None
+
+
+@contextmanager
+def native_completion(timing):
+    """Scope a driver's typed metadata to its accepted outcome callback."""
+    token = _NATIVE_TIMING.set(timing if type(timing) is NativeTurnTiming else None)
+    try:
+        yield
+    finally:
+        _NATIVE_TIMING.reset(token)
+
+
 class Turn:
     """Connector-facing handle for one turn. Each report commits in one ledger transaction with
     its stream event; late reports stay on this turn and can never make it succeed."""
@@ -277,6 +317,7 @@ class Turn:
         self.input_confirmed = self.inbox_handoff = False
         self.offset, self.pending, self.reply, self.closed = 0, '', [], False
         self.lock = threading.RLock()
+        self._settling_timing = None
         self.scorecard_snapshot = None
         if message and message.get('kind') == 'dispatch':
             from .scorecard import snapshot
@@ -331,6 +372,21 @@ class Turn:
                 extra = {'_a19_usage': sample}
             self._event(kind, {k: payload.get(k) for k in USAGE} if kind == 'usage' else payload, extra=extra)
 
+    def _measure(self, record):
+        timing = _NATIVE_TIMING.get()
+        return self.backend.store.turn_timing(record, timing.milliseconds(record) if timing is not None else None)
+
+    def _settle(self, state, timing, collected=None):
+        # Subclasses keep their existing _close hooks, all joining this same transaction.
+        self._settling_timing = timing
+        try:
+            if collected is None:
+                self._close(state)
+            else:
+                self._close(state, collected)
+        finally:
+            self._settling_timing = None
+
     def finish(self, state, payload=None, *, precollect_unknown_artifacts=False):
         """succeeded only for a final non-error result; failed; unknown if it cannot be known."""
         if state not in ('succeeded', 'failed', 'unknown'):
@@ -353,18 +409,17 @@ class Turn:
                 collected = (evidence, artifacts)
             with atomic(self.backend.store):
                 self._flush()
-                current = self.backend.store.get_turn(self.id)['state']
+                record = self.backend.store.get_turn(self.id)
+                current = record['state']
+                timing = self._measure(record) if current == 'running' and state != 'unknown' else None
                 artifact_evidence = None
                 if current == 'running' and state != 'unknown' and self.scorecard_snapshot is not None:
                     from .scorecard import capture
                     artifact_evidence = capture(self.backend, self.scorecard_snapshot)
-                self._event('done' if state == 'succeeded' else 'error', payload or {},
+                self._event('done' if state == 'succeeded' else 'error', payload or {}, timing=timing,
                             extra={'_a19_artifacts': artifact_evidence} if artifact_evidence else None)
                 if current == 'running' or (current == 'cancel_pending' and state == 'unknown'):
-                    if collected is None:
-                        self._close(state)
-                    else:
-                        self._close(state, collected)
+                    self._settle(state, timing, collected)
                     finished = True
             if finished:
                 self._inbox_committed()
@@ -381,14 +436,15 @@ class Turn:
         with self.lock, store._lock:
             with atomic(store):
                 self._flush()
-                current = store.get_turn(self.id)['state']
+                record = store.get_turn(self.id)
+                current = record['state']
                 if current not in ('cancel_pending', 'unknown') or rows(
                         store, 'SELECT 1 FROM turn_stop_evidence WHERE turn_id=?', self.id):
                     return False
                 text = json.dumps(scrub(evidence, secrets=self.backend.intake.files.secrets), ensure_ascii=False, sort_keys=True)
                 store.add_turn_stop_evidence(self.id, kind, save_text(self.backend, text, 'connector'))
                 if current == 'cancel_pending':
-                    self._close('interrupted')
+                    self._settle('interrupted', self._measure(record))
                     finished = True
             if finished:
                 self._inbox_committed()
@@ -420,7 +476,9 @@ class Turn:
             self.reply.append(text)
         self.offset += len(text.encode('utf-8'))
 
-    def _event(self, kind, payload, *, extra=None):
+    def _event(self, kind, payload, *, extra=None, timing=None):
+        if kind in ('done', 'error'):
+            payload = {key: value for key, value in payload.items() if key not in TIMING_FIELDS}
         payload = scrub(payload, secrets=self.backend.intake.files.secrets)
         stored = dict(payload)
         stored.pop('_a19_usage', None)
@@ -430,8 +488,10 @@ class Turn:
         store = self.backend.store
         with atomic(store):
             late = store.append_turn_event(self.id, kind, stored)['late']
-            store.append_stream_event('session.turn_event', {'session_id': self.session['id'], 'turn_id': self.id,
-                                                             'kind': kind, 'late': late, 'payload': payload})
+            store.append_stream_event('session.turn_event', {
+                'session_id': self.session['id'], 'turn_id': self.id, 'kind': kind,
+                'late': late, 'payload': payload, **(timing or {}),
+            })
         if not late and self.include_tool_results and kind == 'tool_result' and isinstance(payload.get('content'), str):
             self.reply.append(payload['content'])
 
@@ -468,7 +528,7 @@ class Turn:
                 reason = '交回正文过大未保存（超过 4 MiB）；请检查原始输出与工作目录中的产物'
                 self._event('error', {'code': 'HANDOFF_TOO_LARGE', 'reason': reason})
                 ref = save_handoff(self.backend, reason, self.session['bot_id'])
-        store.transition_turn(self.id, state)
+        terminal = store.transition_turn(self.id, state, timing=self._settling_timing)
         if ref:
             handoff = {'mid': uuid.uuid4().hex, 'thread': self.message['thread'], 'from': self.session['bot_id'],
                        'to': self.handoff_to or self.message['from'], 'kind': 'handoff', 'trust': self.trust,
@@ -479,7 +539,8 @@ class Turn:
         if self.inbox_item_id:
             self.backend.inbox.finish(self)
         if store.get_session(sid)['state'] == 'busy':
-            set_state(store, sid, 'unknown' if state == 'unknown' else 'idle')
+            interrupted = terminal if state == 'interrupted' and self._settling_timing else None
+            set_state(store, sid, 'unknown' if state == 'unknown' else 'idle', interrupted_turn=interrupted)
         self.closed, self.reply = True, []
         live(self.backend).pop(self.id, None)
 

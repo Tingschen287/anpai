@@ -99,6 +99,7 @@ public enum AnpaiAPI {
         public var origin: String
         public var workdir: String
         public var started_at: String
+        public var interrupted_turn: SessionTurn? = nil
     }
     public struct MessageInput: Codable, Sendable, Equatable {
         public var mid: String
@@ -233,6 +234,9 @@ public enum AnpaiAPI {
         public var session_id: String
         public var state: String
         public var started_at: String
+        public var ended_at: String? = nil
+        public var duration_ms: Int? = nil
+        public var duration_source: String? = nil
     }
     public struct SessionSendReceipt: Codable, Sendable, Equatable {
         public var message: Message
@@ -286,6 +290,9 @@ public enum AnpaiAPI {
         public var kind: String
         public var late: Bool
         public var payload: [String: JSONValue]
+        public var ended_at: String? = nil
+        public var duration_ms: Int? = nil
+        public var duration_source: String? = nil
     }
     public struct Usage: Codable, Sendable, Equatable {
         @Null public var input_tokens: Int?

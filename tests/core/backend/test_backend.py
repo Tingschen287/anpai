@@ -222,6 +222,180 @@ class BackendTests(unittest.TestCase):
         self.fails(404, 'NOT_FOUND', 'post_messages_mid_forward', body, headers,
                    key='missing-source', mid='missing')
 
+    def test_turn_duration_is_atomic_and_replays_with_the_original_turn_identity(self):
+        now = ['2026-12-15T00:00:00Z']
+        self.enterContext(patch.object(self.store, '_turn_clock', lambda: now[0], create=True))
+        session = self.session()
+        fence = self.lease(session)
+        message = self.message(session, 'synthetic question')
+        self.fails(400, 'INVALID_REQUEST', 'post_sessions_id_messages',
+                   {**message, 'duration_ms': 1, 'duration_source': 'native'}, fence, id=session['id'])
+        _, receipt = self.call('post_sessions_id_messages', message, fence, id=session['id'])
+        turn = self.script.sent[-1][0]
+        self.assertNotIn('duration_ms', receipt['turn'])
+        turn.output('synthetic reply\n')
+        spoof = {'ended_at': now[0], 'duration_ms': 1, 'duration_source': 'native'}
+        turn.event('tool_result', spoof)
+        now[0] = '2026-12-15T00:01:12.400Z'
+        expected = {'ended_at': now[0], 'duration_ms': 72400, 'duration_source': 'service'}
+
+        append = self.store.append_stream_event
+
+        def fail_before_commit(kind, data):
+            if kind == 'session.state' and data['state'] == 'idle':
+                self.assertEqual(self.store.get_turn(turn.id), {**receipt['turn'], **expected, 'state': 'succeeded'})
+                raise RuntimeError('synthetic settlement failure')
+            return append(kind, data)
+
+        with patch.object(self.store, 'append_stream_event', fail_before_commit):
+            with self.assertRaisesRegex(RuntimeError, 'synthetic settlement failure'):
+                turn.finish('succeeded', spoof)
+        self.assertEqual(self.store.get_turn(turn.id), receipt['turn'])
+        self.assertFalse(any(e['type'] == 'session.turn_event' and e['data']['kind'] == 'done'
+                             for e in self.stream()))
+
+        self.assertTrue(turn.finish('succeeded', spoof))
+        now[0] = '2026-12-15T01:00:00Z'
+        self.assertFalse(turn.finish('failed', spoof))
+        self.assertFalse(turn.stopped('execution_stopped', {}))
+        turn.output('synthetic late text\n')
+        route = {'id': session['id'], 'turn_id': turn.id}
+        status = self.call('get_session_turn', **route)[1]
+        self.assertEqual(status, {**receipt['turn'], **expected, 'state': 'succeeded'})
+        events = [e['data'] for e in self.stream() if e['type'] == 'session.turn_event']
+        self.assertEqual([(e['kind'], e['late']) for e in events],
+                         [('tool_result', False), ('done', False), ('error', True)])
+        for event in events:
+            self.assertEqual((event['session_id'], event['turn_id']), (session['id'], turn.id))
+            if event['kind'] != 'tool_result':
+                self.assertFalse(spoof.keys() & event['payload'].keys())
+        self.assertEqual(events[0]['payload'], spoof)
+        self.assertEqual({k: events[1][k] for k in expected}, expected)
+        self.assertTrue(all('duration_ms' not in e for e in (events[0], events[2])))
+        other = self.session(self.store.get_bot(session['bot_id']))
+        self.fails(404, 'NOT_FOUND', 'get_session_turn', id=other['id'], turn_id=turn.id)
+        following = self.send(session, fence)
+        self.assertNotIn('duration_ms', following['turn'])
+
+        self.backend.close()
+        self.store.close()
+        self.open()
+        links = {item['turn_id'] for item in self.history(session)}
+        self.assertEqual(links, {turn.id, following['turn']['id']})
+        self.assertEqual(self.call('get_session_turn', **route)[1], status)
+        self.assertEqual([e['data'] for e in self.stream()
+                          if e['type'] == 'session.turn_event' and e['data']['kind'] == 'done'], [events[1]])
+        restarted = self.call('get_session_turn', id=session['id'], turn_id=following['turn']['id'])[1]
+        self.assertEqual(restarted['state'], 'unknown')
+        self.assertFalse(expected.keys() & restarted.keys())
+
+    def test_turn_duration_is_finalized_only_on_confirmed_stop_or_failure(self):
+        now = ['2026-12-15T00:00:00Z']
+        self.enterContext(patch.object(self.store, '_turn_clock', lambda: now[0], create=True))
+        session = self.session()
+        fence = self.lease(session)
+        self.send(session, fence)
+        turn = self.script.sent[-1][0]
+        self.call('post_sessions_id_interrupt', None, fence, id=session['id'])
+        now[0] = '2026-12-15T00:00:04.250Z'
+        self.assertFalse(turn.finish('succeeded', {'duration_ms': 1}))
+        self.assertEqual(self.store.get_turn(turn.id)['state'], 'cancel_pending')
+        self.assertNotIn('duration_ms', self.store.get_turn(turn.id))
+        self.fails(409, 'TURN_STOP_UNCONFIRMED', 'post_sessions_id_messages',
+                   self.message(session, 'still stopping'), fence, id=session['id'])
+        self.assertTrue(turn.stopped('cancel_receipt', {'duration_ms': 1}))
+        now[0] = '2026-12-15T00:00:08Z'
+        self.assertFalse(turn.stopped('execution_stopped', {}))
+        stopped = self.store.get_turn(turn.id)
+        self.assertEqual((stopped['state'], stopped['duration_ms'], stopped['duration_source']),
+                         ('interrupted', 4250, 'service'))
+        events = [e['data']['interrupted_turn'] for e in self.stream()
+                  if e['type'] == 'session.state' and 'interrupted_turn' in e['data']]
+        self.assertEqual(events, [stopped])
+
+        self.send(session, fence)
+        failed = self.script.sent[-1][0]
+        now[0] = '2026-12-15T00:00:09Z'
+        self.assertTrue(failed.finish('failed'))
+        self.assertEqual(self.store.get_turn(failed.id)['duration_ms'], 1000)
+
+        self.send(session, fence)
+        unknown = self.script.sent[-1][0]
+        self.call('post_sessions_id_interrupt', None, fence, id=session['id'])
+        self.assertTrue(unknown.finish('unknown'))
+        self.assertTrue(unknown.stopped('execution_stopped', {}))
+        status = self.store.get_turn(unknown.id)
+        self.assertEqual(status['state'], 'unknown')
+        self.assertNotIn('duration_ms', status)
+
+    def test_turn_duration_prefers_only_bound_trusted_native_measurements(self):
+        from core.backend.sessions import NativeTurnTiming
+        from core.connectors.claude import Session as CLISession, Turn as CLITurn
+        from core.connectors.service import ClaudeCode
+
+        now = ['2026-12-15T00:00:00Z']
+        self.enterContext(patch.object(self.store, '_turn_clock', lambda: now[0], create=True))
+        session = self.session()
+        fence = self.lease(session)
+        cases = [
+            ({'duration_ms': 70000}, 70000, 'native'),
+            ({'started_at_ms': 1000, 'ended_at_ms': 71000}, 70000, 'native'),
+            ({'session_id': 'different-session', 'duration_ms': 70000}, 72000, 'service'),
+            ({'turn_id': 'different-turn', 'duration_ms': 70000}, 72000, 'service'),
+            ({'started_at_ms': 71000, 'ended_at_ms': 1000}, 72000, 'service'),
+            ({'started_at_ms': -1, 'ended_at_ms': 70000}, 72000, 'service'),
+            *[({'duration_ms': value}, 72000, 'service')
+              for value in (-1, True, float('inf'), float('nan'), 2**63, '70', 70.5, None)],
+        ]
+        cases.extend([
+            ({'duration_ms': 70000, 'ended_at': None}, 70000, 'native'),
+            ({'duration_ms': 70000, 'handle_id': 'different-turn'}, 72000, 'service'),
+        ])
+        for candidate, duration, source in cases:
+            with self.subTest(candidate=candidate):
+                now[0] = '2026-12-15T00:00:00Z'
+                self.send(session, fence)
+                turn = self.script.sent[-1][0]
+                fields = dict(candidate)
+                ended_at = fields.pop('ended_at', '2026-12-15T00:01:12Z')
+                handle = CLITurn(fields.pop('handle_id', turn.id), CLISession(session['id'], '.', None))
+                handle.native_timing = NativeTurnTiming(**({'session_id': session['id'], 'turn_id': turn.id} | fields))
+                handle.state = 'succeeded'
+                handle.events.put({'type': 'session.turn_event', 'data': {
+                    'kind': 'done', 'payload': {'duration_ms': 1, 'duration_source': 'native', 'duration': 70},
+                }})
+                handle.events.put(None)
+                handle.drained.set()
+                now[0] = ended_at
+                ClaudeCode._pump(turn, handle)
+                status = self.store.get_turn(turn.id)
+                self.assertEqual((status['duration_ms'], status['duration_source']), (duration, source))
+                self.assertEqual(status.get('ended_at'), now[0])
+
+    def test_turn_duration_omits_invalid_service_clock_without_native_measurement(self):
+        now = ['2026-12-15T00:00:00Z']
+        self.enterContext(patch.object(self.store, '_turn_clock', lambda: now[0], create=True))
+        session = self.session()
+        fence = self.lease(session)
+        for invalid in ('2026-12-14T23:59:59Z', '2026-12-15T00:00:01', 'bad-clock', None):
+            with self.subTest(invalid=invalid):
+                now[0] = '2026-12-15T00:00:00Z'
+                self.send(session, fence)
+                turn = self.script.sent[-1][0]
+                now[0] = invalid
+                self.assertTrue(turn.finish('succeeded'))
+                status = self.store.get_turn(turn.id)
+                self.assertEqual(status['state'], 'succeeded')
+                self.assertFalse({'ended_at', 'duration_ms', 'duration_source'} & status.keys())
+
+        # Receipt creation still needs a timestamp if the turn clock is unavailable.
+        now[0] = None
+        receipt = self.send(session, fence)
+        self.assertTrue(receipt['turn']['started_at'].endswith('Z'))
+        turn = self.script.sent[-1][0]
+        self.assertTrue(turn.finish('succeeded'))
+        self.assertNotIn('duration_ms', self.store.get_turn(turn.id))
+
     def test_output_streams_by_line_then_becomes_the_reply(self):  # 03, 15
         s = self.session()
         self.assertEqual(s['cli_session_id'], 'native-' + s['id'])
