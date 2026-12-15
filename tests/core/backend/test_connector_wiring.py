@@ -100,6 +100,73 @@ class ConnectorWiringTests(unittest.TestCase):
             time.sleep(.01)
         self.assertTrue(ready())
 
+    def check_timing(self, cli, name, source, duration=None, text='{}'):
+        work = self.root / name
+        work.mkdir()
+        _, tid, _, _ = self.start_native_turn(cli, work, text)
+        self.wait_for(lambda: self.store.get_turn(tid)['state'] != 'running')
+        record = self.store.get_turn(tid)
+        self.assertEqual(record['state'], 'succeeded')
+        self.assertEqual(record['duration_source'], source)
+        if duration is not None:
+            self.assertEqual(record['duration_ms'], duration)
+        history = rows(self.store, 'SELECT payload FROM turn_events WHERE turn_id=?', tid)
+        self.assertNotIn('discard-this-field', repr(history))
+        self.assertNotIn('duration_api_ms', repr(history))
+        stream = rows(self.store, 'SELECT data FROM stream_events')
+        self.assertNotIn('discard-this-field', repr(stream))
+
+    def test_claude_native_and_ambiguous_timing(self):
+        script = self.bin / 'claude'
+        script.write_text(f'#!{sys.executable}\n' + """
+import json, sys
+from pathlib import Path
+sys.stdin.read()
+native = sys.argv[sys.argv.index('--session-id') + 1]
+result = dict(type='result', session_id=native, is_error=False, duration_api_ms=2,
+              extra='discard-this-field')
+if Path.cwd().name != 'api':
+    result['duration_ms'] = 7123
+print(json.dumps(result))
+if Path.cwd().name == 'ambiguous':
+    print(json.dumps(dict(result, duration_ms=7000)))
+""")
+        script.chmod(0o700)
+        self.check_timing('claude-code', 'main', 'native', 7123)
+        self.check_timing('claude-code', 'ambiguous', 'service')
+        self.check_timing('claude-code', 'api', 'service')
+
+    def test_codex_version_and_managed_task_record(self):
+        from datetime import datetime
+        thread = '01940000-0000-7000-8000-000000000001'
+        day = datetime.fromtimestamp((uuid.UUID(thread).int >> 80) / 1000)
+        directory = self.root / 'sessions' / day.strftime('%Y/%m/%d')
+        directory.mkdir(parents=True)
+        path = directory / f'rollout-{day:%Y-%m-%d}T10-00-00-{thread}.jsonl'
+        path.write_text(''.join(json.dumps(dict(type='event_msg', payload=payload)) + '\n' for payload in (
+            dict(type='user_message', message='discard-this-field'),
+            dict(type='task_started', turn_id='current', started_at=1700000000),
+            dict(type='task_complete', turn_id='current', duration_ms=7456, last_agent_message='discard-this-field'),
+        )))
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.root)}):
+            for version, source in [('0.177.4', 'native'), ('0.177.5', 'service')]:
+                self.install('codex', f"""
+if [ "$1" = "--version" ]; then echo "codex-cli {version}"; exit 0; fi
+/bin/cat >/dev/null
+echo '{{"type":"thread.started","thread_id":"{thread}"}}'
+echo '{{"type":"turn.started","turn_id":"current"}}'
+echo '{{"type":"turn.completed","turn_id":"current","extra":"discard-this-field"}}'
+""")
+                self.check_timing('codex', version, source, 7456 if source == 'native' else None)
+                if source == 'native':
+                    thread = thread[:-1] + '2'
+                    path = path.rename(path.with_name(f'rollout-{day:%Y-%m-%d}T10-00-00-{thread}.jsonl'))
+
+    def test_kimi_and_plain_codex_use_service_clock(self):
+        for cli in ('acp', 'codex'):
+            self.install_native_fixture(cli)
+            self.check_timing(cli, cli, 'service', text='{"usage":{"inputTokens":3,"input_tokens":3}}')
+
     def test_a21_service_does_not_settle_unsent_cancel_as_interrupted(self):
         self.install_native_fixture('acp', 'test_lease_write.py', 'ACP_FAKE')
         work = self.root / 'acp-turn'

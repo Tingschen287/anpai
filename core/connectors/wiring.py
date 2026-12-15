@@ -97,7 +97,7 @@ class NativeCLI(Connector):
                 return ClaudeCode._never_started(turn)
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
-            command, reason = self.probe.check()
+            command, reason, codex_task_timing = self.probe.launch_info()
             if reason:
                 return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
                                               'cli': self.cli, 'reason': reason})
@@ -111,6 +111,8 @@ class NativeCLI(Connector):
 
             session._persist_native = persist_native
             self.driver.command = command
+            if self.cli == "codex":
+                session.codex_task_timing = codex_task_timing
             guard = rerun_input_guard(turn)
             if guard is not None:
                 session._rerun_input_guard = guard
