@@ -59,6 +59,13 @@ class Handler(BaseHTTPRequestHandler):
                         self.matches(f['path'], url.path)), None)
         if fixture is None:
             return self.respond(404, error('NOT_FOUND'))
+        if fixture['path'].startswith('/v1/sessions/{id}/images'):
+            if principal != 'owner' or self.headers.get('X-Anpai-Session'):
+                return self.respond(403, error('FORBIDDEN'))
+            if url.path.split('/')[3] != 'fixture':
+                return self.respond(404, error('NOT_FOUND'))
+            if fixture['path'].endswith('/{image_id}') and url.path.rsplit('/', 1)[1] != fixture['response']['id']:
+                return self.respond(404, error('NOT_FOUND'))
         operation = API['paths'][fixture['path']][method]
         try:
             for param in operation['parameters']:

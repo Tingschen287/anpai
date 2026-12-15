@@ -1080,6 +1080,16 @@ class HttpTests(unittest.TestCase):
         forged = dict(data, mid='m2', body_ref=dict(ref, path='another/body.txt'))
         self.assertEqual(self.request('/v1/sessions/fixture/messages', 'POST', forged, headers={**lease_headers, 'Idempotency-Key':'forged'})[0], 403)
 
+    def test_mock_image_read_stays_with_the_owner_of_the_fixture_session(self):
+        route = '/v1/sessions/{id}/images/{image_id}'
+        image = next(f['response'] for f in FIXTURES if f['path'] == route)
+        path = route.format(id='fixture', image_id=image['id'])
+        self.assertEqual(self.request(path), (200, image))
+        self.assertEqual(self.request(path, headers={'Authorization': 'Bearer fixture-other'})[0], 403)
+        self.assertEqual(self.request(path, headers={'X-Anpai-Session': 'fixture-callback'})[0], 403)
+        self.assertEqual(self.request(route.format(id='other', image_id=image['id']))[0], 404)
+        self.assertEqual(self.request(route.format(id='fixture', image_id='f' * 32))[0], 404)
+
     def test_proof_bound_answer_replay_and_conflicts(self):
         Handler.test_proofs['proof-fixture'] = ('owner', 'd', 'fixture')
         path = '/v1/decisions/d/answer'
