@@ -15,7 +15,10 @@ from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
-from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, rerun_input_guard, session_view
+from core.backend.sessions import (
+    HandoffWriteError, InterruptNotDispatched, NativeTurnTiming, native_completion, record_process,
+    rerun_input_guard, session_view,
+)
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
@@ -384,13 +387,19 @@ class ClaudeCode(Connector):
             evidence['started'] = False
         attempting_stop = state == 'interrupted' and handle.stopped
         try:
-            if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
-                return
-            attempting_stop = False
-            model = getattr(handle, '_a19_actual_model', None)
-            if isinstance(model, str) and model and not final.get('model'):
-                final = {**final, 'model': model}
-            turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
+            # The managed driver attaches typed metadata to the drained handle.
+            # Report and tool payloads are separate from this trusted channel.
+            native_timing = getattr(handle, 'native_timing', None)
+            if type(native_timing) is NativeTurnTiming and (handle.session.id, handle.id) != (turn.session['id'], turn.id):
+                native_timing = None
+            with native_completion(native_timing):
+                if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
+                    return
+                attempting_stop = False
+                model = getattr(handle, '_a19_actual_model', None)
+                if isinstance(model, str) and model and not final.get('model'):
+                    final = {**final, 'model': model}
+                turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
         except OSError as exc:
             evidence_failed = not isinstance(exc, HandoffWriteError)
             if evidence_failed and not attempting_stop:

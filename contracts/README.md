@@ -128,7 +128,7 @@ run 为 argv 数组，不经 shell；超时30秒，重启后未确认动作标 u
 
 SQLite WAL；每连接 foreign_keys=ON；唯一写者为服务进程内的 `core.store`。
 复杂 definition/inputs 等字段用 JSON；对象 API 字段与 JSON 文档合起来映射同名逻辑对象。
-store.sql 是空库→v1；schema_migrations 记录版本、校验和、时间，user_version 同步。
+`store.sql` 初始化空库。运行时完成版本登记，`schema_migrations` 记录版本号、校验和、登记时间，`user_version` 与之同步。
 后续按序执行只向前迁移，每步单事务，迁移前 SQLite backup API 一致性备份并保留原库。
 失败 rollback，服务拒绝高于自身支持的数据库版本。禁止在旧服务上直接降级打开新库。
 每日备份；回滚用停服务后恢复备份，保留事件 epoch 变更，禁止通过重放动作恢复。
@@ -297,6 +297,10 @@ external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shad
 每次发送返回 `SessionSendReceipt`，包含持久的 turn id；`GET /v1/sessions/{id}/turns/{turn_id}` 查询状态。服务受理打断时将 turn 原子标为 `cancel_pending`，这只是请求已受理，不是停稳回执。可信连接器收到该执行的取消回执，或可信进程监管确认旧执行及其子进程已停止且不再能写原生会话、文件等资源时，保存 `turn_stop_evidence`，再转为 `interrupted`。单纯停止或隔离输入通道不能证明旧执行停止写入。
 
 同一 native resource 上，只要旧轮为 running、cancel_pending，或 unknown 尚未解决，就不得开始新一轮写入，连同一租约持有者和续接出的其他 Session 也不例外。发送时在消息入账、创建 turn 和占用资源的同一事务检查；实际发给 CLI 前再次检查。未满足时返回 `409/TURN_STOP_UNCONFIRMED`，不追加消息或创建 turn。取消请求后的正文、工具、usage、done 和 error 仍归原 turn，标 `late=true`，不能使该轮成功；回执后的迟到事件仍归原 turn 留证，不能算入新轮。`session.output` 和 `session.turn_event` 均带 turn_id/late；客户端按服务给的身份归属，不按到达时间猜轮次。
+
+`SessionTurn` 可选带 `ended_at`（服务 UTC 时间）、`duration_ms`（非负整数毫秒）、`duration_source`（`native` 或 `service`）。成功、明确失败或确认停稳时，在更新状态的同一事务写入计时和流事件。成功和失败的计时字段在 `session.turn_event` 的 `data` 顶层。确认停稳时，在原有 `session.state` 的 `data.interrupted_turn` 附上结算的轮次。实时和重放中的数值与按 `session_id`、`turn_id` 查到的记录一致。
+
+服务优先采用受管连接器绑定到同一轮的整轮毫秒值，其次采用有明确单位的同轮起止差，再从服务记录的创建时间算到结算。普通消息、工具及调用方提供的字段不参与结算。服务时钟异常时省略 `ended_at`。缺少可靠时长时省略 `duration_ms` 和 `duration_source`。运行中、取消待定及未知轮次没有计时字段，迟到事件也不携带计时。v4 升级保留既有 `started_at` 和状态，旧记录的计时列留空。终态触发器禁止改写计时列。
 
 连接器超时拿不到回执时将 turn 和相关 Session/Run 标为 unknown，禁止自动重派和新写入，不能凭超时解除门禁。旧轮保持 unknown；可信连接器或监管进程先保存回执或执行已停且不能再写的证据，再由受信原生 UI 验证 owner 身份并显式确认处理；服务按既有签名桥续接流程，在同一事务消费绑定证明、记录 `turn_unknown_resolutions` 并创建新 Session。只有输入通道隔离、lease 过期、重启或能重新打开会话均不算停稳证据；没有证据就持续阻止写入。重启时 cancel_pending 同样转 unknown。已结束或 unknown 轮次的迟到事件仍留在原轮，不自动改判。Claude 的 message_stop/exit 0 不能单独证明成功，需最终非错误 result；Kimi end_turn 不证明工具成功，另看 tool 状态。Kimi 取消后的 usage_update 是上下文 used/size，不是本轮计费 token；未报告的输入和输出 token 用 null，不填 0。
 

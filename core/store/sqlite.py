@@ -20,6 +20,8 @@ _FOREVER = "9999-12-31T23:59:59Z"
 _UNSET = object()
 _LOG = logging.getLogger(__name__)
 DEFAULT_STREAM_MAX_EVENTS = 10000
+_STORE_SCHEMA = Path(__file__).parents[2] / "contracts" / "store.sql"
+_SCHEMA_MIGRATIONS = ((1, "draft-1"), (2, "m3-1"), (3, "stream-retention-1"), (4, "turn-timing-1"))
 SUPERVISOR_TYPES = frozenset(("supervisor", "lead"))
 # As in backend.redact, match 32-byte unpadded base64url values embedded in text.
 _ISSUED = re.compile(r"[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048][A-Za-z0-9_-]*")
@@ -112,7 +114,7 @@ def _sql_error(error):
 
 class Store:
     def __init__(self, path, *, epoch="local", schema_path=None, backup_keep=7,
-                 stream_max_events=DEFAULT_STREAM_MAX_EVENTS):
+                 stream_max_events=DEFAULT_STREAM_MAX_EVENTS, turn_clock=None):
         if not epoch:
             raise ValueError("epoch is required")
         if type(stream_max_events) is not int or stream_max_events < 1:
@@ -121,6 +123,7 @@ class Store:
         self.epoch = epoch
         self.backup_keep = backup_keep
         self.stream_max_events = stream_max_events
+        self._turn_clock = turn_clock or _now
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(str(path), timeout=30, isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -128,7 +131,7 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=FULL")
         self._conn.execute("PRAGMA busy_timeout=30000")
-        schema = Path(schema_path) if schema_path else Path(__file__).parents[2] / "contracts" / "store.sql"
+        schema = Path(schema_path) if schema_path else _STORE_SCHEMA
         try:
             self._migrate(schema)
             from .m5 import M5Ledger
@@ -204,8 +207,9 @@ class Store:
     def _migrate(self, schema):
         with self._lock:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version > 3:
-                raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 3")
+            latest = _SCHEMA_MIGRATIONS[-1][0]
+            if version > latest:
+                raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than {latest}")
             existing_v1 = version == 1
             existing_v2 = version == 2
             if version == 0:
@@ -220,20 +224,19 @@ class Store:
                         backup.close()
                 self._conn.executescript(schema.read_text(encoding="utf-8"))
             def validate(expected):
-                if expected not in (1, 2, 3):
+                if not 1 <= expected <= latest:
                     raise StoreError("CONFLICT", "schema migration metadata does not match database version")
                 try:
                     rows = self._conn.execute("SELECT version,checksum FROM schema_migrations ORDER BY version").fetchall()
                 except sqlite3.Error as error:
                     raise StoreError("CONFLICT", "missing schema migration metadata") from error
-                required = [(1, "draft-1")] + ([(2, "m3-1")] if expected >= 2 else [])
-                required += [(3, "stream-retention-1")] if expected >= 3 else []
-                if [tuple(row) for row in rows] != required:
+                required = _SCHEMA_MIGRATIONS[:expected]
+                if tuple(map(tuple, rows)) != required:
                     raise StoreError("CONFLICT", "schema migration metadata does not match database version")
             with self._write():
                 version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-                if version > 3:
-                    raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than 3")
+                if version > latest:
+                    raise StoreError("UNSUPPORTED_VERSION", f"database version {version} is newer than {latest}")
                 validate(version)
                 if self._conn.execute("PRAGMA foreign_key_check").fetchall():
                     raise StoreError("CONFLICT", "database has foreign key violations")
@@ -281,8 +284,27 @@ class Store:
                         ORDER BY seq""")
                     self._conn.execute("INSERT INTO schema_migrations VALUES(3,'stream-retention-1',?)", (_now(),))
                     self._conn.execute("PRAGMA user_version=3")
+                if version < 4:
+                    if version == 3:
+                        self._migration_backup(3)
+                    self._install_turn_timing()
+                    self._conn.execute("INSERT INTO schema_migrations VALUES(4,'turn-timing-1',?)", (_now(),))
+                    self._conn.execute("PRAGMA user_version=4")
                 self._scrub_legacy_action_arguments()
-            validate(3)
+            validate(latest)
+
+    def _install_turn_timing(self):
+        # The current bootstrap contract already includes these columns. Upgrades
+        # of earlier ledgers run the same DDL under the existing writer lock.
+        if any(row["name"] == "duration_source" for row in self._conn.execute("PRAGMA table_info(session_turns)")):
+            return
+        ddl = _STORE_SCHEMA.read_text(encoding="utf-8").split("-- BEGIN TURN TIMING\n", 1)[1]
+        statement = ""
+        for line in ddl.split("-- END TURN TIMING", 1)[0].splitlines(keepends=True):
+            statement += line
+            if sqlite3.complete_statement(statement):
+                self._conn.execute(statement)
+                statement = ""
 
     def _scrub_legacy_action_arguments(self):
         # Already-version-3 ledgers can contain these values. Scrub only argument
@@ -460,10 +482,24 @@ class Store:
             self.m5.recover()
         return {"sessions": sessions, "turns": turns, "runs": runs, "actions": actions, "leases": len(leases)}
 
+    def _read_turn_clock(self):
+        try:
+            timestamp = self._turn_clock()
+            instant = _parse_time(timestamp)
+            if instant.utcoffset() is not None:
+                return timestamp, instant
+        except (AttributeError, OverflowError, TypeError, ValueError, OSError):
+            pass
+        return None, None
+
     def create_turn(self, turn_id, session_id, *, started_at=None):
         with self._write():
+            if not started_at:
+                sample, _ = self._read_turn_clock()
+                started_at = sample or _now()
             self._conn.execute(
-                "INSERT INTO session_turns VALUES(?,?,'running',?)", (turn_id, session_id, started_at or _now())
+                "INSERT INTO session_turns(id,session_id,state,started_at) VALUES(?,?,'running',?)",
+                (turn_id, session_id, started_at),
             )
         return self.get_turn(turn_id)
 
@@ -472,12 +508,35 @@ class Store:
             row = self._conn.execute("SELECT * FROM session_turns WHERE id=?", (turn_id,)).fetchone()
         if not row:
             raise StoreError("NOT_FOUND")
-        return dict(row)
+        return {name: value for name, value in dict(row).items() if value is not None}
 
-    def transition_turn(self, turn_id, state):
+    def turn_timing(self, turn, native_duration_ms):
+        """Sample service wall time once. A trusted native duration wins independently."""
+        timing = {}
+        ended_at, ended = self._read_turn_clock()
+        if ended is not None:
+            try:
+                elapsed = ended - _parse_time(turn["started_at"])
+            except (OverflowError, TypeError, ValueError):
+                pass
+            else:
+                if elapsed >= timedelta(0):
+                    timing["ended_at"] = ended_at
+                    timing.update(duration_ms=elapsed // timedelta(milliseconds=1), duration_source="service")
+        if native_duration_ms is not None:
+            timing.update(duration_ms=native_duration_ms, duration_source="native")
+        return timing
+
+    def transition_turn(self, turn_id, state, *, timing=None):
         with self._write():
-            self._conn.execute("UPDATE session_turns SET state=? WHERE id=?", (state, turn_id))
-            if not self._get_exists("session_turns", turn_id):
+            if timing:
+                updated = self._conn.execute(
+                    "UPDATE session_turns SET state=?,ended_at=?,duration_ms=?,duration_source=? WHERE id=?",
+                    (state, timing.get("ended_at"), timing.get("duration_ms"), timing.get("duration_source"), turn_id),
+                )
+            else:
+                updated = self._conn.execute("UPDATE session_turns SET state=? WHERE id=?", (state, turn_id))
+            if updated.rowcount != 1:
                 raise StoreError("NOT_FOUND")
         return self.get_turn(turn_id)
 

@@ -19,5 +19,27 @@
     "INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('stale','t',2,'reviewer','pass','{}')",
     "INSERT INTO sessions VALUES('s','worker',2,'fake',NULL,'idle','human','fixture','fixture')",
     "INSERT INTO messages VALUES('m','th','a','b','notice','owner',9,'{}')"
-  ]
+  ],
+  "turn_timing": {
+    "setup": [
+      "INSERT INTO input_resources(id,connector_id) VALUES('timed-resource','fake')",
+      "INSERT INTO session_input_resources VALUES('worker-session','timed-resource')",
+      "INSERT INTO session_turns(id,session_id,state,started_at) VALUES('timed-turn','worker-session','running','2026-11-09T00:00:00Z')"
+    ],
+    "before_finish_rejected": [
+      "UPDATE session_turns SET duration_ms=10,duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='unknown',ended_at='2026-11-09T00:01:12.400Z' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=-1,duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=1.5,duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=1,duration_source='service' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=1 WHERE id='timed-turn'"
+    ],
+    "finish": "UPDATE session_turns SET state='succeeded',ended_at='2026-11-09T00:01:12.400Z',duration_ms=72400,duration_source='service' WHERE id='timed-turn'",
+    "after_finish_rejected": [
+      "UPDATE session_turns SET ended_at='2026-11-09T00:01:13Z' WHERE id='timed-turn'",
+      "UPDATE session_turns SET duration_ms=73000 WHERE id='timed-turn'",
+      "UPDATE session_turns SET duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET ended_at=NULL,duration_ms=NULL,duration_source=NULL WHERE id='timed-turn'"
+    ]
+  }
 }
