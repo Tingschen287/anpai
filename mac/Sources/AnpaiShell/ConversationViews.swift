@@ -668,30 +668,31 @@ private struct TimelineBottomKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+private struct OutgoingLayout: Layout {
+    let column: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let body = subviews.first else { return .zero }
+        let width = ChatMessage.width(column: column, measured: body.sizeThatFits(.unspecified).width)
+        return CGSize(width: width, height: body.sizeThatFits(.init(width: max(0, width - 32), height: nil)).height + 20)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: .init(x: bounds.minX + 16, y: bounds.minY + 10),
+                              proposal: .init(width: max(0, bounds.width - 32), height: nil))
+    }
+}
+
 struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
+    var imageDraft: AnyView? = nil
+    var elapsed: (ConversationModel.Turn) -> String? = { _ in nil }
     @State private var armedStop: String?
+    @State private var emphasis = 0
+    @FocusState private var editing: Bool
+    private var dark: Bool { scheme == .dark }
     @State private var follow = TimelineFollow()
     @Environment(\.colorScheme) private var scheme
     private static let scrollSpace = "conversation-timeline"
-    private func status(_ state: String) -> String {
-        switch state {
-        case "starting": "正在开"
-        case "idle": "空闲"
-        case "busy", "running": "在回答"
-        case "cancel_pending": "正在打断"
-        case "interrupted": "已打断"
-        case "failed": "出错了"
-        case "succeeded": "答完了"
-        case "unknown": "状态不明"
-        case "ended": "已结束"
-        default: "状态不明"
-        }
-    }
-    private func echoRetries(_ phase: ConversationModel.Echo.Phase) -> Bool {
-        model.currentEchoes.contains { $0.phase == phase }
-    }
     /// New content is in the timeline: follow it only when the reader was at the bottom or has just
     /// sent a message themselves; otherwise 「↓ 新消息」 takes over.
     private func arrived(_ proxy: ScrollViewProxy, ownMessage: Bool) {
@@ -704,47 +705,77 @@ struct ConversationView: View {
         if next != follow { follow = next }
         proxy.scrollTo("conversation-bottom", anchor: .bottom)
     }
-    private func bubble(_ row: ConversationModel.History, width: CGFloat) -> some View {
-        HStack {
-            if row.outgoing { Spacer(minLength: 60) }
-            Group {
-                if row.failedBody != nil {
-                    HStack {
-                        Text("读取失败")
-                        Button("重试") { Task { await model.retryHistoryBody(row.id) } }
-                            .accessibilityIdentifier("conversation-retry-body-\(row.id)")
-                    }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                        // 带测试 id 的控件：进时淡入，退场即时，辅助功能里不会留两份。
-                        .transition(Motion.appear)
-                } else {
-                    PlainExternalText(value: row.text)
-                        .transition(Motion.fade)
-                }
-            }.padding(Space.s).frame(maxWidth: width * 0.78, alignment: .leading)
-                // D12：重试成功后正文原位淡换。标准档在减少动态时为无，布局直接到位。
-                .animation(Motion.animation(.standard), value: row.failedBody != nil)
-                .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-            if !row.outgoing { Spacer(minLength: 60) }
+    @ViewBuilder private func messageBody(_ row: ConversationModel.History, streaming: Bool) -> some View {
+        if row.failedBody != nil {
+            HStack {
+                Text("这条消息没读出来")
+                Button("重新读取") { Task { await model.retryHistoryBody(row.id) } }
+                    .accessibilityIdentifier("conversation-retry-body-\(row.id)")
+            }.font(.system(size: Metrics.chatNote)).transition(Motion.appear)
+        } else if streaming {
+            (Text(DisplayText.attributed(row.text)) + Text(" ▍").foregroundColor(ChatPalette.ink(.mute, dark: dark)))
+                .textSelection(.enabled)
+                .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
+        } else {
+            PlainExternalText(value: row.text)
         }
     }
-    /// A stored message or the echo of one just sent: one row, one identity. Your own text is faint
-    /// until the service has taken it; turning into the stored message only lifts that (B2).
+
+    private func bubble(_ row: ConversationModel.History, width: CGFloat, delivery: ConversationMotion.Message? = nil,
+                        streaming: Bool = false) -> some View {
+        let shape = UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20,
+                                           bottomTrailingRadius: 6, topTrailingRadius: 20)
+        return VStack(spacing: 12) {
+            if let date = row.dayStart {
+                Text(SessionDate.label(date)).monospacedDigit().font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark)).frame(maxWidth: .infinity)
+            }
+            Group {
+                if row.outgoing {
+                    OutgoingLayout(column: width) { messageBody(row, streaming: false) }
+                        .background {
+                            if let row = delivery {
+                                shape.fill(ChatPalette.surface(.bubble, dark: dark))
+                                    .opacity(row.isFaint ? 0.55 : 1)
+                                    .animation(Motion.animation(.micro), value: row.isFaint)
+                            }
+                        }
+                        .overlay {
+                            if delivery?.echo?.phase == .sendUnconfirmed { shape.stroke(ShellPalette.warningText(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 4])) }
+                        }
+                } else {
+                    messageBody(row, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+                }
+            }.frame(maxWidth: .infinity, alignment: row.outgoing ? .trailing : .leading)
+        }
+        .font(.system(size: Metrics.chatBody)).foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+        .animation(Motion.animation(.standard), value: row.failedBody != nil)
+    }
+
     private func messageRow(_ row: ConversationMotion.Message, width: CGFloat) -> some View {
-        VStack(alignment: .trailing, spacing: Space.xxs) {
-            bubble(row.body, width: width)
-                .opacity(row.isFaint ? 0.55 : 1)
-                .animation(Motion.animation(.micro), value: row.isFaint)
+        VStack(alignment: .trailing, spacing: Space.xs) {
+            bubble(row.body, width: width, delivery: row)
             if let echo = row.echo, let line = row.line {
                 HStack(spacing: Space.xs) {
-                    Text(line)
                     switch echo.phase {
-                    case .failed: Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
-                    case .sendUnconfirmed: Button("再试一次") { Task { await model.retrySend() } }.disabled(model.busy)
-                    default: EmptyView()
+                    case .failed:
+                        StatusLabel(ChatStatus(.failure, line))
+                        Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
+                    case .sendUnconfirmed:
+                        StatusLabel(ChatStatus(.warning, "送达未确认"))
+                        Button("复制原文") {
+                            model.copyUnconfirmed(echo.id) { text in
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(text, forType: .string)
+                            }
+                        }
+                        Button("核对送达") { Task { await model.verifyDelivery(echo.id) } }
+                            .disabled(model.busy || model.connection != .connected)
+                        Button("再试一次") { Task { await model.retrySend(echo.id) } }
+                            .disabled(model.busy || model.connection != .connected || model.isReadOnly)
+                    default: Text(line)
                     }
-                }.font(.system(size: 11))
-                    .foregroundStyle([.failed, .sendUnconfirmed].contains(echo.phase)
-                                     ? ShellPalette.blockedText(scheme == .dark) : ShellPalette.soft(scheme == .dark))
+                }.font(.system(size: Metrics.chatCaption)).controlSize(.small)
             }
         }.frame(maxWidth: .infinity, alignment: .trailing)
             .accessibilityIdentifier(row.echo == nil ? "" : "conversation-echo-\(row.id)")
@@ -796,11 +827,11 @@ struct ConversationView: View {
             // from the first streamed chunk to the stored record, so that moment changes nothing (B1).
             ForEach(drawnByTurns[turn.id].map { ConversationMotion.storedReplies($0, of: turn) }
                     ?? ConversationMotion.streamedReply(of: turn, inHistory: model.outputIsInHistory(turn))) { reply in
-                bubble(reply.message, width: width).transition(Motion.still)
+                bubble(reply.message, width: width, streaming: turn.state == "running").transition(Motion.still)
             }
-            if turn.state != "succeeded" && turn.state != "history" {
+            if let phase = ChatMessage.phase(turn.state, elapsed: elapsed(turn)) {
                 VStack(alignment: .leading, spacing: Space.xs) {
-                    Text(status(turn.state))
+                    Text(phase)
                     if let reason = turn.displayedFailureReason {
                         Text(verbatim: reason)
                             .fixedSize(horizontal: false, vertical: true)
@@ -811,30 +842,53 @@ struct ConversationView: View {
             }
         }
     }
-    /// Send and stop share one fixed place; stop ignores clicks for its first half second.
-    @ViewBuilder private var sendOrStop: some View {
-        Group {
-            if let turn = model.activeTurn, turn.state == "running" {
-                let key = turn.sessionID + "-" + turn.id
-                Button { Task { await model.interrupt() } } label: { Image(systemName: "stop.circle.fill").font(.system(size: 24)) }
-                    .buttonStyle(.plain).help("打断")
-                    .disabled(model.busy || model.retryInterruptAvailable || armedStop != key)
-                    .keyboardShortcut(".", modifiers: .command)
-                    .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
-                    .task(id: key) {
-                        armedStop = nil
-                        try? await Task.sleep(for: ComposerKeys.stopGuard)
-                        if !Task.isCancelled { armedStop = key }
-                    }
-            } else {
-                let empty = model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
-                    .buttonStyle(.plain).help(empty ? "发送" : model.sendBlockedReason ?? "发送")
-                    .disabled(!model.canSend || empty)
-                    .accessibilityIdentifier("conversation-send")
+    @ViewBuilder private var actions: some View {
+        if let turn = model.activeTurn, turn.state == "running" {
+            let key = turn.sessionID + "-" + turn.id
+            Button {
+                guard armedStop == key, model.activeTurn?.id == turn.id, model.selectedSessionID == turn.sessionID else { return }
+                Task {
+                    guard model.selectedSessionID == turn.sessionID, model.activeTurn?.id == turn.id else { return }
+                    await model.interrupt()
+                }
+            } label: {
+                Label("停止", systemImage: "stop.fill").padding(.horizontal, 12).frame(height: 32)
+                    .background(ChatPalette.surface(.hover, dark: dark), in: Capsule())
             }
-        }.frame(width: 28, height: 28)
+            .buttonStyle(.plain).keyboardShortcut(".", modifiers: .command)
+            .disabled(model.busy || model.retryInterruptAvailable || model.isReadOnly || armedStop != key || model.connection != .connected)
+            .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
+            .task(id: key) {
+                armedStop = nil
+                let start = ContinuousClock.now
+                try? await Task.sleep(for: ComposerKeys.stopGuard)
+                if !Task.isCancelled, ChatInput.canStop(state: turn.state, elapsed: start.duration(to: .now)) { armedStop = key }
+            }
+            .onDisappear { if armedStop == key { armedStop = nil } }
+        }
+        let enabled = inputAction() == .send
+        Button { submitDraft() } label: {
+            Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(enabled ? ChatPalette.inverse(dark) : ChatPalette.ink(.disabled, dark: dark))
+                .frame(width: 32, height: 32)
+                .background(enabled ? ChatPalette.control(dark) : ChatPalette.surface(.disabled, dark: dark), in: Circle())
+        }
+        .buttonStyle(.plain).help(model.sendBlockedReason ?? "发送").accessibilityLabel("发送")
+        .disabled(!enabled).accessibilityIdentifier("conversation-send")
     }
+
+    private func inputAction(marked: Bool = false, shift: Bool = false) -> ChatInput.Action {
+        ChatInput.action(marked: marked, shift: shift, text: model.draft, writable: model.canType, canSend: model.canSend)
+    }
+
+    private func submitDraft() {
+        let session = model.selectedSessionID, text = model.draft
+        Task {
+            guard model.selectedSessionID == session, model.draft == text else { return }
+            await model.send()
+        }
+    }
+
     var body: some View {
         GeometryReader { geometry in
             content(width: geometry.size.width)
@@ -842,23 +896,31 @@ struct ConversationView: View {
     }
 
     @ViewBuilder private var notices: some View {
-        if let connection = model.connection.displayText {
-            StatusLabel(ChatStatus(.warning, connection), hinted: true)
-                .font(.system(size: Metrics.chatCaption))
-        }
-        if model.selectedSession?.state == "unknown" {
+        switch model.chatBanner {
+        case .offline:
             HStack {
-                Text("上次的对话中断了，最后一轮不知道做完没有")
+                StatusLabel(ChatStatus(.warning, model.connection.displayText ?? "正在重连"))
                 Spacer()
-                Button("接着聊") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
-                    .accessibilityIdentifier("conversation-resume")
-            }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
-        }
-        if let status = model.leaseStatus {
-            HStack { Text(status); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
-                .font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
-        }
-        if model.canResumeInbox || model.inboxFeedback != nil || model.inboxChecking {
+                Button("检查连接") { Task { await model.checkConnection() } }.disabled(model.probing)
+            }
+        case .interrupted:
+            HStack {
+                StatusLabel(ChatStatus(.warning, "上次对话中断，最后一轮可能没完成"))
+                Spacer()
+                if model.retryResumeAvailable {
+                    Button("再试一次") { Task { await model.retryResume() } }.disabled(model.busy)
+                } else {
+                    Button("接着聊") { confirmResume = true }.disabled(model.busy)
+                        .accessibilityIdentifier("conversation-resume")
+                }
+            }
+        case .lease:
+            HStack {
+                Text(model.leaseStatus ?? "")
+                Spacer()
+                Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } }
+            }
+        case .inbox:
             VStack(alignment: .leading, spacing: Space.xs) {
                 if model.canResumeInbox {
                     HStack {
@@ -883,11 +945,37 @@ struct ConversationView: View {
                 } else if model.inboxChecking { Text("正在检查…") }
             }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
                 .accessibilityIdentifier("conversation-inbox-recovery")
+        case .missing:
+            HStack(spacing: Space.xs) {
+                Text("有 \(model.unreadableMessages) 条消息没读出来").font(.caption)
+                Button("重新读取") { Task { await model.rereadUnreadableMessages() } }
+                    .accessibilityIdentifier("conversation-history-reread")
+            }.foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                .accessibilityIdentifier("conversation-history-failures")
+        case nil: EmptyView()
         }
     }
 
     private func timelineRows(readingWidth: CGFloat, height: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: Space.m) {
+            let page = model.chatPage
+            if page == .empty || page == .unopened, let bot = model.selectedBot {
+                VStack(spacing: 12) {
+                    BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark), size: 52)
+                    Text(DisplayText.clean(bot.name)).font(.title3.bold())
+                    if page == .empty {
+                        let brief = DisplayText.clean(bot.brief)
+                        if !brief.isEmpty { Text(brief) }
+                        Text("发条消息开始聊")
+                    } else { Text("还没开会话") }
+                }.foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .frame(maxWidth: .infinity, minHeight: max(0, height - 90))
+            } else if page == .failed {
+                VStack(spacing: 12) {
+                    StatusLabel(ChatStatus(.failure, "对话历史读取失败"))
+                    Button("重新读取") { Task { await model.retryHistory() } }
+                }.frame(maxWidth: .infinity, minHeight: max(0, height - 90))
+            }
             // 换了对象：模型已等过 300ms，这里只管字样的停留，位置固定。
             LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading) {
                 Text("正在读取…").font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
@@ -919,7 +1007,7 @@ struct ConversationView: View {
     private var timeline: some View {
         GeometryReader { geometry in
             ScrollViewReader { proxy in
-                scrollingTimeline(proxy, size: geometry.size)
+                scrollingTimeline(proxy, size: geometry.size).id(model.selectedSessionID)
             }
         }
     }
@@ -938,11 +1026,15 @@ struct ConversationView: View {
             if next != follow { follow = next }
         }
         // 只在本来就在底部、或自己刚发了消息时跟到底；不在底部只出「↓ 新消息」。
-        .onChange(of: model.currentTurns) { _, _ in arrived(proxy, ownMessage: false) }
-        .onChange(of: model.history.map(\.id)) { _, _ in arrived(proxy, ownMessage: false) }
-        .onChange(of: model.currentEchoes) { old, new in arrived(proxy, ownMessage: new.count > old.count) }
+        .onChange(of: model.timeline.map(\.viewID)) { old, new in
+            let added = Set(new).subtracting(old)
+            guard !added.isEmpty else { return }
+            arrived(proxy, ownMessage: model.currentEchoes.contains { added.contains("msg-" + $0.id) })
+        }
+        .onChange(of: model.currentTurns.map(\.text)) { old, new in
+            if old.count == new.count, new != old { arrived(proxy, ownMessage: false) }
+        }
         // 换一个对话：读完直接落在底部，不从顶部滚下来。
-        .onChange(of: model.selectedSessionID) { _, _ in follow = TimelineFollow() }
         .onChange(of: model.timelineReading) { _, reading in
             guard reading == .none else { return }
             var next = follow
@@ -950,7 +1042,7 @@ struct ConversationView: View {
             if next != follow { follow = next }
             proxy.scrollTo("conversation-bottom", anchor: .bottom)
         }
-        .overlay(alignment: .bottom) {
+        .safeAreaInset(edge: .bottom, spacing: 0) {
             if follow.hasNewBelow {
                 Button {
                     var next = follow
@@ -960,7 +1052,7 @@ struct ConversationView: View {
                         follow = next
                         proxy.scrollTo("conversation-bottom", anchor: .bottom)
                     }
-                } label: { Text("↓ 新消息") }
+                } label: { Label("有新消息", systemImage: "arrow.down") }
                     .accessibilityIdentifier("conversation-new-messages")
                     .padding(.bottom, Space.s)
                     .transition(Motion.appear)
@@ -969,67 +1061,90 @@ struct ConversationView: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if model.unreadableMessages > 0, !model.unreadableMessagesRereading {
-            HStack(spacing: Space.xs) {
-                Text("有 \(model.unreadableMessages) 条消息没读出来").font(.caption)
-                Button("重新读取") { Task { await model.rereadUnreadableMessages() } }
-                    .accessibilityIdentifier("conversation-history-reread")
-            }.foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                .accessibilityIdentifier("conversation-history-failures")
+        if model.historyRead == .failed && model.chatPage == .messages {
+            Button("重新读取对话历史") { Task { await model.retryHistory() } }
         }
-        if let message = model.footerMessage {
+        if model.retryInterruptAvailable && !model.busy {
+            Button("重试停止") { Task { await model.retryInterrupt() } }
+                .disabled(model.connection != .connected)
+        }
+        if let message = model.chatFooter {
             HStack {
                 Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
                 Spacer()
-                if model.retrySendAvailable && !echoRetries(.sendUnconfirmed) { Button("再试一次") { Task { await model.retrySend() } } }
-                if model.retryResumeAvailable { Button("再试一次") { Task { await model.retryResume() } } }
                 if model.retryStartAvailable {
                     Button("再试一次") { Task { await model.startSession() } }
                         .disabled(model.busy || model.connection != .connected)
                         .accessibilityIdentifier("conversation-retry-start")
                 }
-                if model.retryInterruptAvailable { Button("再试一次") { Task { await model.retryInterrupt() } } }
             }.font(.system(size: 12)).padding(.horizontal, Space.m)
         }
     }
 
     private func composer(width: CGFloat) -> some View {
         @Bindable var model = model
-        return VStack(alignment: .leading, spacing: Space.xxs) {
-            HStack(alignment: .bottom, spacing: Space.xs) {
-                TextEditor(text: $model.draft).font(.system(size: 14)).frame(minHeight: 60, maxHeight: 120)
-                    .disabled(!model.canType)
-                    .accessibilityIdentifier("conversation-input")
-                    .overlay(alignment: .topLeading) {
-                        if model.draft.isEmpty, let placeholder = model.inputPlaceholder {
-                            Text(placeholder).font(.system(size: 14)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                .padding(.horizontal, 5).allowsHitTesting(false)
+        let shape = RoundedRectangle(cornerRadius: Metrics.chatComposerRadius)
+        return VStack(alignment: .leading, spacing: 8) {
+            imageDraft
+            Text(verbatim: model.draft + " ").foregroundStyle(.clear).accessibilityHidden(true)
+                .padding(.horizontal, 5).padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 144, alignment: .leading)
+                .overlay(alignment: .topLeading) {
+                    TextEditor(text: $model.draft).scrollContentBackground(.hidden)
+                        .focused($editing).disabled(!model.canType)
+                        .accessibilityIdentifier("conversation-input")
+                        .onKeyPress(.return, phases: .down) { press in
+                            switch inputAction(marked: ComposerKeys.composing(), shift: press.modifiers.contains(.shift)) {
+                            case .native: return .ignored
+                            case .send: submitDraft()
+                            case .explain: emphasis += 1
+                            case .ignore: break
+                            }
+                            return .handled
                         }
+                    if model.draft.isEmpty {
+                        Text(model.inputPlaceholder ?? (model.canType ? "发消息" : ""))
+                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                            .padding(.horizontal, 5).allowsHitTesting(false)
                     }
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
-                    .onKeyPress(.return, phases: .down) { press in
-                        // ⇧↩ is a new line; ↩ while an input method is composing belongs to it.
-                        if press.modifiers.contains(.shift) || ComposerKeys.composing() { return .ignored }
-                        if model.canSend { Task { await model.send() } }
-                        return .handled
-                    }
-                sendOrStop
-            }
-            if let reason = model.sendBlockedReason {
-                Text(reason).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                    .accessibilityIdentifier("conversation-send-reason")
+                }.font(.system(size: Metrics.chatBody))
+            HStack(spacing: 8) {
+                if let reason = model.sendBlockedReason {
+                    Text(reason).font(.system(size: Metrics.chatNote))
+                        .foregroundStyle(emphasis > 0 ? ShellPalette.warningText(dark) : ChatPalette.ink(.secondary, dark: dark))
+                        .bold(emphasis > 0).accessibilityIdentifier("conversation-send-reason")
+                        .task(id: emphasis) {
+                            guard emphasis > 0 else { return }
+                            try? await Task.sleep(for: .seconds(1))
+                            if !Task.isCancelled { emphasis = 0 }
+                        }
+                }
+                Spacer(minLength: 0)
+                actions
             }
         }
+        .padding(.leading, 16).padding(.trailing, 12).padding(.vertical, 12)
         .frame(width: ChatLayout.readingWidth(width))
-        .padding(.vertical, Space.m)
+        .background(ChatPalette.surface(.card, dark: dark), in: shape)
+        .overlay(shape.stroke(editing ? ChatPalette.focus(dark) : ChatPalette.edge(dark)))
+        .shadow(color: .black.opacity(0.07), radius: 8, y: 2)
+        .padding(.top, 8).padding(.bottom, 24)
     }
 
     private func content(width: CGFloat) -> some View {
         VStack(spacing: 0) {
-            notices
+            if model.chatBanner != nil {
+                notices.font(.system(size: Metrics.chatNote)).padding(10)
+                    .frame(width: ChatLayout.readingWidth(width))
+                    .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 12))
+            }
             timeline
             footer
             composer(width: width)
+        }
+        .onChange(of: model.selectedSessionID) { confirmResume = false; emphasis = 0; follow = TimelineFollow() }
+        .onChange(of: model.chatPhase) { _, phase in
+            if let phase { AccessibilityNotification.Announcement(phase).post() }
         }
         .confirmationDialog("接着上次的对话聊？", isPresented: $confirmResume) {
             Button("接着聊") { Task { await model.resume() } }

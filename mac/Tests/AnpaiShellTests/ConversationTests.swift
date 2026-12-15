@@ -3141,3 +3141,273 @@ extension ConversationTests {
         #expect(seven["conversation-history"] != nil && seven["conversation-start"] == nil)
     }
 }
+
+extension ConversationTests {
+    @Test func chatOwnSendReattachesBeforeNextLayout() {
+        var follow = TimelineFollow()
+        follow.moved(distance: 24)
+        #expect({ follow.contentArrived(ownMessage: false) }())
+        follow.moved(distance: 25)
+        #expect(!follow.hasNewBelow)
+        #expect({ !follow.contentArrived(ownMessage: false) }())
+        #expect({ follow.contentArrived(ownMessage: true) }())
+        #expect({ follow.contentArrived(ownMessage: false) }())
+        #expect(!follow.hasNewBelow)
+    }
+}
+
+/// Only alters synthetic GET responses, including the response to a lost POST.
+private actor RecoveryReads: APITransport {
+    enum Fault { case unavailable, session, mid, thread, body, turn, none }
+    let base: ConversationTransport
+    var fault: Fault = .unavailable
+    init(_ base: ConversationTransport) { self.base = base }
+    func inject(_ value: Fault) { fault = value }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let result = try await base.data(for: request)
+        guard request.httpMethod == "GET" else { return result }
+        let path = request.url!.path
+        if path.hasSuffix("/turns/t1"), fault == .turn {
+            var turn = try JSONSerialization.jsonObject(with: result.0) as! [String: Any]
+            turn["id"] = "other"
+            return (try JSONSerialization.data(withJSONObject: turn), result.1)
+        }
+        guard path.hasSuffix("/messages") else { return result }
+        if fault == .unavailable { throw URLError(.cannotConnectToHost) }
+        var page = try JSONSerialization.jsonObject(with: result.0) as! [String: Any]
+        guard var rows = page["items"] as? [[String: Any]], rows.count == 3 else { return result }
+        var row = rows.removeLast()
+        var message = row["message"] as! [String: Any]
+        switch fault {
+        case .session: row["session_id"] = "s2"
+        case .mid: message["mid"] = "other"
+        case .thread: message["thread"] = "other"
+        case .body: message["body_ref"] = ref("b")
+        default: break
+        }
+        row["message"] = message
+        page["items"] = rows + [row, row]
+        return (try JSONSerialization.data(withJSONObject: page), result.1)
+    }
+}
+
+extension ConversationTests {
+    private func recoveryModel(_ transport: RecoveryReads, token: URL) throws -> ConversationModel {
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: transport)
+        let model = ConversationModel(client: client, proof: ProofStub())
+        model.bots = [try decoded(AnpaiAPI.Bot.self, bot())]
+        var independent = session("s2")
+        independent["cli_session_id"] = "independent"
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session()), try decoded(AnpaiAPI.Session.self, independent)]
+        model.selectedBotID = "bot"
+        model.connection = .connected
+        return model
+    }
+
+    @Test func chatReadOnlyVerificationRequiresTheWholeReceipt() async throws {
+        let (_, base, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        let reads = RecoveryReads(base)
+        let model = try recoveryModel(reads, token: token)
+        model.selectSession("s1", load: false)
+        await base.storeSentMessages()
+        await base.loseMessageResponse()
+        model.draft = "原文\n第二行"
+        await model.send()
+        let echo = try #require(model.currentEchoes.first)
+        model.draft = "新草稿"
+        var copied: [String] = []
+        model.copyUnconfirmed("other") { copied.append($0) }
+        model.copyUnconfirmed(echo.id) { copied.append($0) }
+        #expect(copied == ["原文\n第二行"] && model.currentEchoes == [echo])
+        let count = await base.requests.count
+        for fault in [RecoveryReads.Fault.session, .mid, .thread, .body, .turn] {
+            await reads.inject(fault)
+            await model.verifyDelivery(echo.id)
+            #expect(model.retrySendAvailable && !model.canSend && model.currentEchoes == [echo])
+        }
+        await reads.inject(.none)
+        await model.loadHistory("s1")
+        #expect(model.currentEchoes == [echo])
+        await base.pauseHistory()
+        let checking = Task { await model.verifyDelivery(echo.id) }
+        try await base.waitForHeldHistory()
+        #expect(model.busy)
+        await model.retrySend()
+        await model.verifyDelivery(echo.id)
+        await base.finishHistory()
+        await checking.value
+        await model.waitForPolls()
+        #expect(!model.retrySendAvailable && model.currentEchoes.isEmpty && model.draft == "新草稿")
+        #expect(model.history.filter { $0.id == echo.id }.count == 1)
+        #expect(model.currentTurns.contains { $0.id == "t1" && $0.inputMID == echo.id })
+        let requests = await base.requests.dropFirst(count)
+        #expect(requests.allSatisfy { $0.httpMethod == "GET" })
+        #expect(requests.contains { $0.url?.path.hasSuffix("/turns/t1") == true })
+    }
+
+    @Test func chatHistoryRetryAndFirstReadAreScoped() async throws {
+        let (_, base, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        let reads = RecoveryReads(base)
+        let model = try recoveryModel(reads, token: token)
+        #expect(model.chatPage == .unopened && !model.canType && model.startTitle == "启动会话")
+        model.selectSession("s1", load: false)
+        #expect(model.chatPage == .waiting)
+        await model.loadHistory("s1")
+        #expect(model.chatPage == .failed && model.chatFooter == nil)
+        await reads.inject(.none)
+        await model.retryHistory()
+        #expect(model.chatPage == .messages && model.history.count == 2 && model.message == nil)
+        #expect(model.history.compactMap(\.dayStart) == ["2026-11-09T00:00:00Z"])
+        await base.pauseHistory()
+        let late = Task { await model.loadHistory("s1") }
+        try await base.waitForHeldHistory()
+        model.selectSession("s2", load: false)
+        await model.loadHistory("s2")
+        await base.finishHistory()
+        let committed = await late.value
+        #expect(!committed && model.chatPage == .empty)
+        model.turns = [.init(id: "t1", sessionID: "s2")]
+        #expect(model.chatPage == .messages)
+        model.turns = []
+        await base.loseMessageResponse()
+        model.draft = "待核对"
+        await model.send()
+        #expect(model.chatPage == .messages && !model.currentEchoes.isEmpty)
+    }
+
+    @Test func chatColumnAndInputDecisions() {
+        #expect([1096, 736, 446, 690, 691].map(ChatLayout.readingWidth) == [768, 672, 406, 650, 627])
+        #expect(ChatMessage.width(column: 406, measured: 30) == 62)
+        #expect(ChatMessage.width(column: 406, measured: 900) == 406 * 0.72)
+        func action(_ text: String, marked: Bool = false, shift: Bool = false, writable: Bool = true,
+                    allowed: Bool = true) -> ChatInput.Action {
+            ChatInput.action(marked: marked, shift: shift, text: text, writable: writable, canSend: allowed)
+        }
+        #expect(action("选词", marked: true) == .native && action("换行", shift: true) == .native)
+        #expect(action(" \n") == .ignore && action("发送") == .send)
+        #expect(action("草稿", writable: false) == .ignore && action("草稿", allowed: false) == .explain)
+        #expect(!ChatInput.canStop(state: "running", elapsed: .milliseconds(499)))
+        #expect(ChatInput.canStop(state: "running", elapsed: .milliseconds(500)))
+        for state in ["cancel_pending", "unknown", "interrupted", "succeeded"] {
+            #expect(!ChatInput.canStop(state: state, elapsed: .seconds(1)))
+            #expect((ChatMessage.phase(state) == "已停止") == (state == "interrupted"))
+        }
+    }
+
+    @Test func chatBannersAndProbeKeepTheDraftAndHistory() async throws {
+        let (model, base, _, token) = try setup("unknown"); defer { try? FileManager.default.removeItem(at: token) }
+        model.unreadableMessages = 1
+        model.inboxFeedback = "待送"
+        model.leaseStatus = "只读"
+        model.connection = .unavailable
+        model.history = [.init(id: "m", text: "保留", outgoing: true)]
+        model.draft = "草稿"
+        #expect(model.chatBanner == .offline && model.canType)
+        await model.checkConnection()
+        await model.waitForCalibrations()
+        #expect(await base.requests.filter { $0.url?.path == "/v1/status" }.count == 1)
+        #expect(await base.requests.allSatisfy { $0.httpMethod == "GET" })
+        #expect(model.draft == "草稿" && model.history.first?.text == "保留")
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: "unknown"))]
+        #expect(model.chatBanner == .interrupted)
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session())]
+        #expect(model.chatBanner == .lease)
+        model.leaseStatus = nil
+        #expect(model.chatBanner == .inbox)
+        model.inboxFeedback = nil
+        #expect(model.chatBanner == .missing)
+        model.unreadableMessages = 0
+        #expect(model.chatBanner == nil)
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        let phase = model.chatPhase
+        model.turns[0].chunks[0] = "片段"
+        #expect(phase == "正在回答" && model.chatPhase == phase)
+        model.turns[0].state = "cancel_pending"
+        await model.interrupt()
+        #expect(model.chatPhase == "正在停止" && model.turns[0].text == "片段")
+        #expect(await base.requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+}
+
+private actor ChatReadClock {
+    private let ready = TestLatch()
+    private let due = TestLatch()
+    private var deadline: Duration = .zero
+
+    func sleep(_ delay: Duration) async throws {
+        deadline = delay
+        ready.open()
+        try await due.wait(limit: .seconds(5))
+    }
+
+    func advance(to time: Duration) async throws {
+        try await ready.wait(limit: .seconds(5))
+        if time >= deadline { due.open() }
+    }
+}
+
+extension ConversationTests {
+    @Test func chatReadDelayHasAnExactBoundary() async throws {
+        let (_, base, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        let clock = ChatReadClock()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token, transport: base)
+        let model = ConversationModel(client: client, proof: ProofStub(), slotDelay: { try await clock.sleep($0) })
+        model.selectedBotID = "bot"
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session())]
+        await base.pauseHistory()
+        model.selectSession("s1")
+        try await base.waitForHeldHistory()
+        try await clock.advance(to: .milliseconds(299))
+        #expect(model.timelineReading == .slot)
+        try await clock.advance(to: .milliseconds(300))
+        try await BoundedWait.until("reading at 300 ms") {
+            while await model.timelineReading != .reading { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        await base.finishHistory()
+        try await BoundedWait.until("settled") {
+            while await model.timelineReading != .none { try await Task.sleep(for: .milliseconds(2)) }
+        }
+        #expect(model.chatPage == .messages)
+    }
+
+    @Test func chatReturnNeverStopsAndRoutesOneSend() async throws {
+        let (model, base, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.draft = "下一条"
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        func press() async -> ChatInput.Action {
+            let action = ChatInput.action(marked: false, shift: false, text: model.draft,
+                                          writable: model.canType, canSend: model.canSend)
+            if action == .send { await model.send() }
+            return action
+        }
+        let waiting = await press()
+        #expect(waiting == .explain && model.sendBlockedReason == "等它答完再发")
+        model.connection = .unavailable
+        let offline = await press()
+        #expect(offline == .explain && model.sendBlockedReason == "连上本机服务后再发")
+        #expect(await base.requests.isEmpty)
+        model.connection = .connected
+        model.turns = []
+        let send = await press()
+        let again = await press()
+        #expect(send == .send && again == .ignore)
+        await model.waitForPolls()
+        #expect(await base.requests.filter { $0.httpMethod == "POST" && $0.url?.path.hasSuffix("/messages") == true }.count == 1)
+    }
+}
+
+extension ConversationTests {
+    @Test func chatStreamLossIsSeparateFromTheLeaseAndService() async throws {
+        let (model, base, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        model.streamDisconnected()
+        #expect(model.connection == .connected && model.chatBanner == nil && model.chatFooter != nil)
+        model.isReadOnly = true
+        model.leaseStatus = "只读"
+        #expect(!model.canType && !model.canSend && model.chatBanner == .lease)
+        await model.checkLease("s1")
+        let paths = await base.requests.map { $0.url?.path }
+        #expect(paths == ["/v1/sessions/s1/lease"])
+        #expect(ChatMessage.phase("interrupted", elapsed: "用时 2 秒") == "已停止 · 用时 2 秒")
+    }
+}

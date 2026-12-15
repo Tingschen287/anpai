@@ -20,6 +20,7 @@ final class ConversationModel {
         let outgoing: Bool
         var turnID: String? = nil
         var failedBody: AnpaiAPI.Ref? = nil
+        var dayStart: String? = nil
     }
     /// Metadata survives a failed body read so a successful retry can supply the same preview.
     private struct ReplyStamp: Equatable {
@@ -238,6 +239,29 @@ final class ConversationModel {
     private var interruptCursors: [String: AnpaiAPI.Cursor] = [:]
     private var polling: Set<String> = []
     private var historyGeneration = 0
+    var chatFooter: String? {
+        let stream = connection == .unavailable ? nil : streamNotice?.text
+        if let notice = selectedDraftKey.flatMap({ notices[$0] }) {
+            if notice.category == .history { return stream }
+            if notice.category == .send && currentEchoes.contains(where: { $0.phase == .failed || $0.phase == .sendUnconfirmed }) {
+                return stream
+            }
+            if notice.category == .resume && chatBanner != .interrupted { return nil }
+            return notice.text
+        }
+        return stream
+    }
+
+    enum HistoryRead { case waiting, ready, failed }
+    private(set) var historyRead: HistoryRead = .waiting
+
+    func retryHistory() async {
+        guard let id = selectedSessionID, historyRead == .failed else { return }
+        if chatPage == .failed { beginReadingSlot() }
+        historyRead = .waiting
+        await loadHistory(id)
+    }
+
     private var replayCursor: AnpaiAPI.Cursor?
     private var replayedSessions: Set<String> = []
     private var seenStreamGaps: Set<String> = []
@@ -589,13 +613,13 @@ final class ConversationModel {
                 } catch is CancellationError { return }
                 catch APIClientError.unverifiedStreamStart {
                     guard !Task.isCancelled else { return }
-                    streamNotice = Notice(category: .stream, text: "实时连接失败")
+                    streamDisconnected()
                     while !Task.isCancelled, connectionGeneration == generation {
                         try? await Task.sleep(for: .seconds(1))
                     }
                 } catch {
                     guard !Task.isCancelled else { return }
-                    streamNotice = Notice(category: .stream, text: "实时连接失败")
+                    streamDisconnected()
                     try? await Task.sleep(for: .seconds(3))
                 }
             }
@@ -614,18 +638,31 @@ final class ConversationModel {
             }
         }
         while !Task.isCancelled {
-            do {
-                _ = try await client.status()
-                guard !Task.isCancelled else { return }
-                if connection == .unavailable {
-                    connectionGeneration += 1
-                    scheduleCalibration(restart: true)
-                }
-                connection = .connected
-            } catch { if !Task.isCancelled { connection = .unavailable } }
+            await checkConnection()
             try? await Task.sleep(for: .seconds(5))
         }
     }
+
+    func streamDisconnected() {
+        streamNotice = Notice(category: .stream, text: "实时连接失败")
+    }
+
+    private(set) var probing = false
+    func checkConnection() async {
+        guard !probing else { return }
+        probing = true
+        defer { probing = false }
+        do {
+            _ = try await client.status()
+            guard !Task.isCancelled else { return }
+            if connection == .unavailable {
+                connectionGeneration += 1
+                scheduleCalibration(restart: true)
+            }
+            connection = .connected
+        } catch { if !Task.isCancelled { connection = .unavailable } }
+    }
+
     func apply(_ update: APIStream.Update) {
         switch update {
         case .snapshot(let snapshot):
@@ -947,6 +984,7 @@ final class ConversationModel {
         guard selectedSessionID != id else { return }
         unreadPreview = nil
         historyGeneration += 1
+        historyRead = .waiting
         selectedSessionID = id; history = []; unreadableMessages = 0; isReadOnly = false; leaseHolder = nil; leaseStatus = nil
         unreadableRereadUsed = false
         endReadingSlot()
@@ -1061,6 +1099,10 @@ final class ConversationModel {
             }
             // Message seq is global and persistent, including across resumed Sessions.
             records.sort { $0.seq < $1.seq }
+            // A history refresh can race a lost receipt. Keep the local row and
+            // its recovery actions until the matching turn has been verified.
+            var mids = Set<String>()
+            records.removeAll { !mids.insert($0.message.mid).inserted }
             let bot = sessions.first { $0.id == id }?.bot_id
             var restored: [(AnpaiAPI.SessionTurn, Turn.Kind)] = []
             var seen: Set<String> = []
@@ -1078,6 +1120,7 @@ final class ConversationModel {
                 }
             }
             var rows: [History] = []
+            var previousDay: Date?
             for record in records {
                 try Task.checkCancellation()
                 let ref = record.message.body_ref
@@ -1085,6 +1128,11 @@ final class ConversationModel {
                 rows.append(History(id: record.message.mid, text: text ?? "",
                                     outgoing: record.message.to == bot, turnID: record.turn_id,
                                     failedBody: text == nil ? ref : nil))
+                if let date = SessionDate.parse(record.created_at) {
+                    let day = Calendar.current.startOfDay(for: date)
+                    if day != previousDay { rows[rows.count - 1].dayStart = record.created_at }
+                    previousDay = day
+                }
             }
             if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
                 for (turn, kind) in restored {
@@ -1097,7 +1145,10 @@ final class ConversationModel {
                         poll(turn.session_id, turn.id)
                     }
                 }
-                history = rows
+                historyRead = .ready
+                setNotice(nil, category: .history, for: draftKey(for: id))
+                let pendingMIDs = Set(pendingSends.values.map { $0.input.mid })
+                history = rows.filter { !pendingMIDs.contains($0.id) }
                 unreadPreview = nil
                 if let owner = selectedSession, owner.bot_id == selectedBotID {
                     // Resumes can share the timeline. A preview belongs to the exact session only.
@@ -1109,13 +1160,14 @@ final class ConversationModel {
                         break
                     }
                 }
-                let read = Set(rows.map(\.id))
+                let read = Set(history.map(\.id))
                 echoes.removeAll { read.contains($0.id) }
                 unreadableMessages = failures
                 loaded = true
             }
         } catch {
             if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
+                historyRead = .failed
                 setNotice("对话历史读取失败", category: .history, for: draftKey(for: id))
             }
         }
@@ -1124,9 +1176,12 @@ final class ConversationModel {
             if let cursor = replayCursor { await restoreTools(id, cursor: cursor) }
         }
         // 消息没读全时先自己补读一次；补上了这一行就没有了，补不上才留给「重新读取」。
-        if loaded, unreadableMessages > 0, !unreadableRereadUsed, !Task.isCancelled, selectedSessionID == id {
+        if loaded, generation == historyGeneration, unreadableMessages > 0, !unreadableRereadUsed, !Task.isCancelled, selectedSessionID == id {
             unreadableRereadUsed = true
-            historyRereads.track { _ = await self.loadHistory(id) }
+            historyRereads.track {
+                guard self.historyGeneration == generation else { return }
+                await self.loadHistory(id)
+            }
         }
         return loaded
     }
@@ -1329,8 +1384,23 @@ final class ConversationModel {
         endBusy(conversationKey)
         if let turn = delivered { await loadHistory(sessionID); poll(sessionID, turn) }
     }
-    func retrySend() async {
-        guard !busy, let id = selectedSessionID, let pending = pendingSends[id], beginBusy(pending.draftKey) else { return }
+    func copyUnconfirmed(_ mid: String, write: (String) -> Void) {
+        guard let echo = currentEchoes.first(where: { $0.id == mid && $0.phase == .sendUnconfirmed }) else { return }
+        write(echo.text)
+    }
+
+    func verifyDelivery(_ mid: String) async {
+        guard !busy, let id = selectedSessionID, let pending = pendingSends[id],
+              pending.input.mid == mid, currentEchoes.contains(where: { $0.id == mid && $0.phase == .sendUnconfirmed }),
+              beginBusy(pending.draftKey) else { return }
+        let delivered = await reconcileUnknownSend(pending)
+        endBusy(pending.draftKey)
+        if let turn = delivered { await loadHistory(id); poll(id, turn) }
+    }
+
+    func retrySend(_ mid: String? = nil) async {
+        guard !busy, let id = selectedSessionID, let pending = pendingSends[id],
+              mid == nil || pending.input.mid == mid, beginBusy(pending.draftKey) else { return }
         setEchoPhase(pending.input.mid, .sending)
         let delivered = await performSend(pending, retry: true)
         endBusy(pending.draftKey)
@@ -1366,6 +1436,7 @@ final class ConversationModel {
     @discardableResult
     private func completeSend(_ pending: PendingSend, message: AnpaiAPI.Message, turn: AnpaiAPI.SessionTurn) -> Bool {
         guard pendingSends[pending.sessionID]?.key == pending.key, message.mid == pending.input.mid,
+              message.thread == pending.input.thread, message.body_ref == pending.input.body_ref,
               turn.session_id == pending.sessionID else { return false }
         pendingSends.removeValue(forKey: pending.sessionID)
         setNotice(nil, category: .send, for: pending.draftKey)
