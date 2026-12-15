@@ -441,6 +441,15 @@ enum ChatPage { case unopened, waiting, empty, failed, messages }
 enum ChatBanner { case offline, interrupted, lease, inbox, missing }
 
 enum ChatInput {
+    static func deliveryLine(_ delivery: AnpaiAPI.ImageDelivery) -> String? {
+        switch delivery.state {
+        case .pending: "图片正在交付"
+        case .delivered: nil
+        case .rejected: "图片未送达：" + (delivery.reason ?? "对方未接收")
+        case .unconfirmed: "图片送达未确认"
+        }
+    }
+
     enum Action { case native, send, explain, ignore }
 
     static func action(marked: Bool, shift: Bool, text: String, hasImages: Bool = false,

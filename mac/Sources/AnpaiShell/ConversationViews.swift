@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Clean external text before escaping forged redaction markers and creating links.
 enum DisplayText {
@@ -854,11 +855,10 @@ struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
     @State private var decisionCardHeight: CGFloat?
-    var imageDraft: AnyView? = nil
     var elapsed: (ConversationModel.Turn) -> String? = { _ in nil }
     @State private var armedStop: String?
     @State private var emphasis = 0
-    @FocusState private var editing: Bool
+    @State private var editing = false
     private var dark: Bool { scheme == .dark }
     @State private var follow = TimelineFollow()
     @Environment(\.colorScheme) private var scheme
@@ -892,6 +892,24 @@ struct ConversationView: View {
         }
     }
 
+    @ViewBuilder private func outgoingPictures(_ row: ConversationModel.History, echo: ConversationModel.Echo?, width: CGFloat) -> some View {
+        let size = min(220, max(1, (width * 0.72 - 9) / 2))
+        let columns = [GridItem(.fixed(size), spacing: 9), GridItem(.fixed(size))]
+        if let refs = row.source?.message.images ?? echo?.imageRefs,
+           let session = row.source?.session_id ?? echo?.sessionID, !refs.isEmpty {
+            LazyVGrid(columns: Array(columns.prefix(refs.count)), spacing: 9) {
+                ForEach(refs) { ref in
+                    HistoryPicture(client: model.client, session: session, ref: ref, size: size)
+                        .id(session + ref.id)
+                }
+            }.frame(width: refs.count == 1 ? size : size * 2 + 9)
+        } else if let originals = model.originals[row.id] {
+            LazyVGrid(columns: Array(columns.prefix(originals.count)), spacing: 9) {
+                ForEach(originals) { PicturePreview(picture: $0, size: size) }
+            }.frame(width: originals.count == 1 ? size : size * 2 + 9)
+        }
+    }
+
     private func bubble(_ row: ConversationModel.History, width: CGFloat, delivery: ConversationMotion.Message? = nil,
                         streaming: Bool = false) -> some View {
         let shape = UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20,
@@ -903,17 +921,23 @@ struct ConversationView: View {
             }
             Group {
                 if row.outgoing {
-                    OutgoingLayout(column: width) { messageBody(row, width: width, streaming: false) }
-                        .background {
-                            if let row = delivery {
-                                shape.fill(ChatPalette.surface(.bubble, dark: dark))
-                                    .opacity(row.isFaint ? 0.55 : 1)
-                                    .animation(Motion.animation(.micro), value: row.isFaint)
-                            }
+                    VStack(alignment: .trailing, spacing: 9) {
+                        outgoingPictures(row, echo: delivery?.echo, width: width)
+                            .opacity(delivery?.isFaint == true ? 0.55 : 1)
+                        if !row.text.isEmpty || row.failedBody != nil {
+                            OutgoingLayout(column: width) { messageBody(row, width: width, streaming: false) }
+                                .background {
+                                    if let row = delivery {
+                                        shape.fill(ChatPalette.surface(.bubble, dark: dark))
+                                            .opacity(row.isFaint ? 0.55 : 1)
+                                            .animation(Motion.animation(.micro), value: row.isFaint)
+                                    }
+                                }
+                                .overlay {
+                                    if delivery?.echo?.phase == .sendUnconfirmed { shape.stroke(ShellPalette.warningText(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 4])) }
+                                }
                         }
-                        .overlay {
-                            if delivery?.echo?.phase == .sendUnconfirmed { shape.stroke(ShellPalette.warningText(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 4])) }
-                        }
+                    }
                 } else {
                     messageBody(row, width: width, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
                 }
@@ -926,6 +950,17 @@ struct ConversationView: View {
     private func messageRow(_ row: ConversationMotion.Message, width: CGFloat) -> some View {
         VStack(alignment: .trailing, spacing: Space.xs) {
             bubble(row.body, width: width, delivery: row)
+            if let status = model.pictureDelivery(row.body), let line = ChatInput.deliveryLine(status) {
+                HStack {
+                    Text(verbatim: line).fixedSize(horizontal: false, vertical: true)
+                    if status.state == .rejected, row.body.source?.session_id == model.selectedSessionID {
+                        Button("再试一次") { Task { await model.retryPictures(row.body) } }
+                            .disabled(!model.canSend || row.body.failedBody != nil)
+                    } else if status.state == .unconfirmed {
+                        Button("核对送达") { Task { await model.verifyPictures(row.body) } }
+                    }
+                }.font(.system(size: Metrics.chatNote)).foregroundStyle(ShellPalette.warningText(dark))
+            }
             if let echo = row.echo, let line = row.line {
                 HStack(spacing: Space.xs) {
                     switch echo.phase {
@@ -934,10 +969,12 @@ struct ConversationView: View {
                         Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
                     case .sendUnconfirmed:
                         StatusLabel(ChatStatus(.warning, "送达未确认"))
-                        Button("复制原文") {
-                            model.copyUnconfirmed(echo.id) { text in
-                                NSPasteboard.general.clearContents()
-                                NSPasteboard.general.setString(text, forType: .string)
+                        if !echo.text.isEmpty {
+                            Button("复制原文") {
+                                model.copyUnconfirmed(echo.id) { text in
+                                    NSPasteboard.general.clearContents()
+                                    NSPasteboard.general.setString(text, forType: .string)
+                                }
                             }
                         }
                         Button("核对送达") { Task { await model.verifyDelivery(echo.id) } }
@@ -1082,13 +1119,13 @@ struct ConversationView: View {
     }
 
     private func inputAction(marked: Bool = false, shift: Bool = false) -> ChatInput.Action {
-        ChatInput.action(marked: marked, shift: shift, text: model.draft, writable: model.canType, canSend: model.canSend)
+        ChatInput.action(marked: marked, shift: shift, text: model.draft, hasImages: !model.draftPictures.isEmpty, writable: model.canType, canSend: model.canSend)
     }
 
     private func submitDraft() {
-        let session = model.selectedSessionID, text = model.draft
+        let editor = model.editorID, version = model.draftVersion
         Task {
-            guard model.selectedSessionID == session, model.draft == text else { return }
+            guard model.editorID == editor, model.draftVersion == version else { return }
             await model.send()
         }
     }
@@ -1285,27 +1322,53 @@ struct ConversationView: View {
         }
     }
 
+    private func pickPictures() {
+        let editor = model.editorID
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.png, .jpeg]
+        panel.allowsMultipleSelection = true
+        panel.canChooseDirectories = false
+        panel.begin { response in
+            guard response == .OK, model.editorID == editor else { return }
+            model.addPictures(panel.urls.map(PictureSource.file))
+        }
+    }
+
+    @ViewBuilder private func imageDraft(width: CGFloat) -> some View {
+        if !model.draftPictures.isEmpty {
+            HStack(spacing: 10) {
+                ForEach(Array(model.draftPictures.enumerated()), id: \.element.id) { index, picture in
+                    PicturePreview(picture: picture, size: max(1, min(width <= 540 ? 80 : 105, (ChatLayout.readingWidth(width) - 66) / 4)))
+                        .overlay(alignment: .topTrailing) {
+                            Button { model.removePicture(picture.id) } label: {
+                                Image(systemName: "xmark").font(.system(size: 12, weight: .medium))
+                                    .frame(width: 24, height: 24).foregroundStyle(.white).background(.black.opacity(0.8), in: Circle())
+                            }
+                            .buttonStyle(.plain).focusable(interactions: .activate).accessibilityLabel("移除第 \(index + 1) 张图片")
+                            .disabled(model.pictureAccessIssue != nil).offset(x: 5, y: -5)
+                        }
+                }
+            }
+        }
+    }
+
     private func composer(width: CGFloat) -> some View {
-        @Bindable var model = model
         let shape = RoundedRectangle(cornerRadius: Metrics.chatComposerRadius)
         return VStack(alignment: .leading, spacing: 8) {
-            imageDraft
+            imageDraft(width: width)
             Text(verbatim: model.draft + " ").foregroundStyle(.clear).accessibilityHidden(true)
                 .padding(.horizontal, 5).padding(.vertical, 4)
                 .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 144, alignment: .leading)
                 .overlay(alignment: .topLeading) {
-                    TextEditor(text: $model.draft).scrollContentBackground(.hidden)
-                        .focused($editing).disabled(!model.canType)
-                        .accessibilityIdentifier("conversation-input")
-                        .onKeyPress(.return, phases: .down) { press in
-                            switch inputAction(marked: ComposerKeys.composing(), shift: press.modifiers.contains(.shift)) {
-                            case .native: return .ignored
-                            case .send: submitDraft()
-                            case .explain: emphasis += 1
-                            case .ignore: break
-                            }
-                            return .handled
+                    PictureEditor(model: model, editing: $editing) {
+                        switch inputAction() {
+                        case .send: submitDraft()
+                        case .explain: emphasis += 1
+                        case .ignore, .native: break
                         }
+                    }
+                    .id(model.editorID)
+                    .accessibilityIdentifier("conversation-input")
                     if model.draft.isEmpty {
                         Text(model.inputPlaceholder ?? (model.canType ? "发消息" : ""))
                             .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
@@ -1313,9 +1376,14 @@ struct ConversationView: View {
                     }
                 }.font(.system(size: Metrics.chatBody))
             HStack(spacing: 8) {
+                Button(action: pickPictures) {
+                    Image(systemName: "plus").frame(width: 30, height: 30)
+                        .background(ChatPalette.surface(.hover, dark: dark), in: Circle()).contentShape(Circle())
+                }.buttonStyle(.plain).accessibilityLabel("添加图片").help("添加图片")
+                    .disabled(model.pictureAccessIssue != nil)
                 if let reason = model.sendBlockedReason {
-                    Text(reason).font(.system(size: Metrics.chatNote))
-                        .foregroundStyle(emphasis > 0 ? ShellPalette.warningText(dark) : ChatPalette.ink(.secondary, dark: dark))
+                    Text(reason).font(.system(size: Metrics.chatNote)).fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(emphasis > 0 || model.pictureIssue != nil || model.pictureBlock != nil ? ShellPalette.warningText(dark) : ChatPalette.ink(.secondary, dark: dark))
                         .bold(emphasis > 0).accessibilityIdentifier("conversation-send-reason")
                         .task(id: emphasis) {
                             guard emphasis > 0 else { return }
@@ -1359,6 +1427,8 @@ struct ConversationView: View {
             footer
             if let decision = model.expandedDecision { decisionDrawer(decision, size: size) }
             composer(width: width)
+                .task(id: model.editorID) { await model.refreshPictures() }
+                .onChange(of: model.selectedSession?.state) { Task { await model.refreshPictures() } }
         }
         .onChange(of: model.selectedSessionID) { confirmResume = false; emphasis = 0; follow = TimelineFollow() }
         .onChange(of: model.chatPhase) { _, phase in

@@ -101,13 +101,34 @@ public enum AnpaiAPI {
         public var started_at: String
         public var interrupted_turn: SessionTurn? = nil
     }
+    public struct ImageRef: Codable, Equatable, Sendable, Identifiable {
+        public let id: String
+        public let sha256: String
+    }
+    struct ImageCapability: Decodable, Sendable {
+        let state: String
+        let reason: String?
+        let max_images: Int
+        let formats: [String]
+
+        func block(_ images: [ChatPicture]) -> String? {
+            guard state == "available", (1...4).contains(max_images) else {
+                return reason ?? (state == "text_only" ? "这个会话只收文字" : "还不能确认能否看图")
+            }
+            if images.count > max_images { return "一次最多发 \(max_images) 张图片" }
+            if images.contains(where: { !formats.contains($0.media) }) { return "这个会话不支持所选图片格式" }
+            return nil
+        }
+    }
     public struct MessageInput: Codable, Sendable, Equatable {
         public var mid: String
         public var thread: String
         public var to: String
         public var kind: String
-        public var body_ref: Ref
-        public init(mid: String, thread: String, to: String, kind: String, body_ref: Ref) {
+        public var body_ref: Ref?
+        public var images: [ImageRef]?
+        public init(mid: String, thread: String, to: String, kind: String, body_ref: Ref?, images: [ImageRef]? = nil) {
+            self.images = images
             self.mid = mid
             self.thread = thread
             self.to = to
@@ -121,6 +142,7 @@ public enum AnpaiAPI {
         public var to: String
         public var kind: String
         public var body_ref: Ref
+        public var images: [ImageRef]? = nil
         public var from: String
         public var trust: String
         public var hop: Int
