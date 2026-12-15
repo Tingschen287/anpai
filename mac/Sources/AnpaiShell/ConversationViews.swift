@@ -308,7 +308,6 @@ extension DecisionRow {
     struct Pinned<Icon: View>: View {
         let title: String
         let model: ConversationModel
-        let selected: Bool
         @ViewBuilder let icon: Icon
         @State private var lastTitle: String?
         @State private var waited = false
@@ -319,27 +318,24 @@ extension DecisionRow {
             let state = model.decisionsReadState
             let first = model.openDecisions.first
             let current = state == .complete ? first.map(DecisionRow.pinnedTitle) : nil
-            HStack(spacing: Space.xs) {
+            HStack(spacing: Space.s) {
                 icon
-                VStack(alignment: .leading, spacing: 1) {
-                    HStack(spacing: Space.xxs) {
-                        Text(title).foregroundStyle(ShellPalette.text(dark))
-                        Spacer(minLength: Space.xxs)
-                        if let count = model.pendingDecisionCount, count > 0 {
-                            Text(String(count)).monospacedDigit().foregroundStyle(ShellPalette.text(dark))
-                        }
-                    }.font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    Text(title).font(.system(size: Metrics.chatList, weight: .semibold))
                     if let line = DecisionRow.pinnedSubtitle(state: state, first: first, last: lastTitle, waited: waited) {
-                        Text(line).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(dark))
+                        Text(model.connection == .unavailable ? "离线前 · " + line : line)
+                            .font(.system(size: 12.5)).foregroundStyle(ChatPalette.ink(.mute, dark: dark))
                             .lineLimit(1).truncationMode(.tail)
                     }
+                }.frame(maxWidth: .infinity, alignment: .leading)
+                if let count = model.pendingDecisionCount, count > 0 {
+                    Text(String(count)).monospacedDigit().font(.system(size: Metrics.chatCaption, weight: .semibold))
+                        .padding(.horizontal, Space.xxs).frame(minWidth: 20, minHeight: 20)
+                        .foregroundStyle(ChatPalette.inverse(dark)).background(ChatPalette.control(dark), in: Capsule())
                 }
             }
-            .padding(.horizontal, Space.xs)
-            .frame(height: Metrics.row)
-            .background(RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous)
-                .fill(selected ? ShellPalette.selected(dark) : .clear))
-            .contentShape(Rectangle())
+            .padding(.horizontal, Space.s)
+            .frame(height: Metrics.chatEntry)
             .accessibilityElement(children: .combine)
             .help(state == .complete ? first.flatMap(DecisionRow.pinnedHelp) ?? "" : "")
             .onChange(of: current, initial: true) { _, value in if state == .complete { lastTitle = value } }
@@ -357,6 +353,43 @@ struct PlainExternalText: View {
     }
 }
 
+struct ChatRoster {
+    let leads: [AnpaiAPI.Bot]
+    let staff: [AnpaiAPI.Bot]
+    var ids: [String] { (leads + staff).map(\.id) }
+    let noMatch: String?
+
+    init(_ bots: [AnpaiAPI.Bot], query: String) {
+        let term = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = bots.filter { term.isEmpty || DisplayText.clean($0.name).localizedCaseInsensitiveContains(term) }
+        leads = matches.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
+        staff = matches.filter { !BotAvatarStyle.supervisorTypes.contains($0.type) }
+        noMatch = !term.isEmpty && matches.isEmpty ? "没找到「\(term)」" : nil
+    }
+
+    static func eventSummary(_ event: AnpaiAPI.Event?) -> String? {
+        guard let summary = event?.triage?.summary else { return nil }
+        let clean = EventText.clean(summary).trimmingCharacters(in: .whitespacesAndNewlines)
+        return clean.isEmpty ? nil : clean
+    }
+}
+
+struct RosterSearch {
+    var open = false
+    var query = "" { didSet { if query != oldValue { highlight = nil } } }
+    private var highlight: String?
+
+    func current(_ ids: [String]) -> String? {
+        guard open else { return nil }
+        return highlight.flatMap { ids.contains($0) ? $0 : nil } ?? ids.first
+    }
+    mutating func move(_ step: Int, in ids: [String]) {
+        guard let id = current(ids), let index = ids.firstIndex(of: id) else { return }
+        highlight = ids[min(ids.count - 1, max(0, index + step))]
+    }
+    mutating func cancel() { self = Self() }
+}
+
 struct ConversationList: View {
     let store: ProjectStore
     let preferences: ShellPreferences
@@ -364,90 +397,258 @@ struct ConversationList: View {
     let model: ConversationModel
     @Binding var decisionsShown: Bool
     @Binding var eventsShown: Bool
+    let railWidth: CGFloat
+    #if DEBUG
+    // Windowless AX elements have no screen frame. Let a layout test read their local bounds.
+    var measureRow: ((String, CGRect) -> Void)?
+    #endif
     @State private var adding = false
-    @State private var search = ""
+    @State private var search = RosterSearch()
+    @State private var buttonsRight: CGFloat = 72
     @Environment(\.colorScheme) private var scheme
 
     static func showsBotSearch(count: Int) -> Bool { count >= 7 }
 
-    /// The saved lead, when that person is still listed and not already selected.
     static func rememberedLead(routeLeadID: String, botIDs: [String], selectedBotID: String?) -> String? {
         guard botIDs.contains(routeLeadID), selectedBotID != routeLeadID else { return nil }
         return routeLeadID
     }
 
-    private var listedBots: [AnpaiAPI.Bot] {
-        let bots = model.bots
-        guard Self.showsBotSearch(count: bots.count), !search.isEmpty else { return bots }
-        return bots.filter { $0.name.localizedCaseInsensitiveContains(search) }
+    private var searchable: Bool { Self.showsBotSearch(count: model.bots.count) }
+    private var roster: ChatRoster { ChatRoster(model.bots, query: searchable ? search.query : "") }
+    private var dark: Bool { scheme == .dark }
+
+    private func choose(_ id: String) {
+        search.cancel()
+        decisionsShown = false
+        eventsShown = false
+        state.select(leadID: id)
+        model.selectBot(id)
+    }
+
+    private var head: some View {
+        let colors = preferences.accent.colors(dark: dark)
+        let brand = ChatLayout.brandFrame(rail: railWidth, buttonsRight: buttonsRight)
+        return HStack(spacing: Space.xxs) {
+            if searchable && search.open {
+                RosterField(query: $search.query, move: { search.move($0, in: roster.ids) },
+                            submit: { if let id = search.current(roster.ids) { choose(id) } },
+                            cancel: { search.cancel() })
+                    .frame(height: Metrics.chatAction)
+                    .accessibilityIdentifier("bot-search")
+                ChatIconButton("xmark", help: "关闭搜索") { search.cancel() }
+            } else {
+                BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
+                          accent: colors.accent, ink: colors.ink)
+                    .accessibilityIdentifier("rail-logo")
+                Text("安排").font(.system(size: Metrics.chatTitle, weight: .semibold))
+                    .padding(.leading, Space.xxs).lineLimit(1)
+                Spacer(minLength: 0)
+                if searchable {
+                    ChatIconButton("magnifyingglass", help: "搜索员工") { search.open = true }
+                        .accessibilityIdentifier("bot-search-open")
+                }
+            }
+            ChatIconButton("person.badge.plus", help: "招人") { adding = true }
+                .accessibilityIdentifier("bot-add")
+        }
+        .padding(.leading, max(0, brand.minX - railWidth - Space.xs))
+        .padding(.trailing, Space.xxs)
+        .chatTitleBar()
+        .background {
+            WindowButtonBounds(right: $buttonsRight, search: searchable && !search.open ? { search.open = true } : nil)
+        }
+    }
+
+    private func icon(_ symbol: String) -> some View {
+        Image(systemName: symbol).font(.system(size: 17))
+            .frame(width: Metrics.chatAvatar, height: Metrics.chatAvatar)
+    }
+
+    private var entries: some View {
+        VStack(spacing: 0) {
+            Button {
+                decisionsShown = true
+                eventsShown = false
+                model.focusedDecisionID = nil
+            } label: {
+                DecisionRow.Pinned(title: "要你定", model: model) { icon("tray") }
+            }.buttonStyle(ChatRowButtonStyle(selected: decisionsShown)).accessibilityIdentifier("decisions")
+            #if DEBUG
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureRow?("decisions", $0) }
+            #endif
+            Button {
+                decisionsShown = false
+                eventsShown = true
+            } label: {
+                eventRow(title: "事件", summary: ChatRoster.eventSummary(model.events.ordered.first))
+            }.buttonStyle(ChatRowButtonStyle(selected: eventsShown)).accessibilityIdentifier("event-section")
+            #if DEBUG
+            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureRow?("event-section", $0) }
+            #endif
+        }
+    }
+
+    private func eventRow(title: String, summary: String?) -> some View {
+        HStack(spacing: Space.s) {
+            icon("bell").foregroundStyle(ShellPalette.muted(dark))
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                Text(title).font(.system(size: Metrics.chatList, weight: .semibold))
+                if let summary {
+                    Text(verbatim: summary).font(.system(size: 12.5))
+                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark)).lineLimit(1)
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, Space.s).frame(height: Metrics.chatEntry)
+    }
+
+    private func people(_ bots: [AnpaiAPI.Bot], heading: String?, highlighted: String?) -> some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            if let heading, !bots.isEmpty {
+                Text(heading).font(.system(size: Metrics.chatCaption, weight: .medium))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
+            }
+            ForEach(bots, id: \.id) { bot in
+                let selected = !decisionsShown && !eventsShown && model.selectedBotID == bot.id
+                let detail = model.detail(for: bot)
+                Button { choose(bot.id) } label: {
+                    HStack(spacing: Space.s) {
+                        BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark),
+                                  status: detail.answering ? "running" : nil)
+                        VStack(alignment: .leading, spacing: Space.xxs) {
+                            HStack(spacing: Space.xs) {
+                                Text(DisplayText.clean(bot.name)).font(.system(size: Metrics.chatList, weight: .semibold))
+                                Spacer(minLength: 0)
+                                if let time = detail.time {
+                                    Text(time).monospacedDigit().font(.system(size: Metrics.chatCaption))
+                                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark)).fixedSize()
+                                }
+                            }
+                            if !detail.line.isEmpty {
+                                Text(verbatim: detail.line).font(.system(size: 12.5))
+                                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                            }
+                        }.lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, Space.s).frame(height: Metrics.chatPerson)
+                }
+                .buttonStyle(ChatRowButtonStyle(selected: selected))
+                .chatFocusRing(highlighted == bot.id)
+                .accessibilityIdentifier("lead-\(bot.id)")
+                #if DEBUG
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureRow?("lead-\(bot.id)", $0) }
+                #endif
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .id(bot.id)
+            }
+        }
     }
 
     var body: some View {
-        let dark = scheme == .dark
-        let colors = preferences.accent.colors(dark: dark)
+        let list = roster
+        let highlighted = search.current(list.ids)
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                if Self.showsBotSearch(count: model.bots.count) {
-                    TextField("搜索", text: $search).textFieldStyle(.plain).accessibilityIdentifier("bot-search")
-                }
-                SmallIconButton("plus", help: "招人") { adding = true }
-                    .accessibilityIdentifier("bot-add")
-            }.frame(height: Metrics.header).padding(.horizontal, Space.xs)
-            Button { decisionsShown = true; eventsShown = false; model.focusedDecisionID = nil } label: {
-                DecisionRow.Pinned(title: "要你定", model: model, selected: decisionsShown) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: Metrics.rowIcon * 0.3, style: .continuous).fill(colors.accent)
-                        Image(systemName: "tray").font(.system(size: Metrics.headerSymbol, weight: .medium)).foregroundStyle(colors.ink)
-                    }.frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
-                }
-            }.buttonStyle(.plain).accessibilityIdentifier("decisions")
-            ScrollView { VStack(spacing: Space.xxs) {
-                if model.connection == .unavailable && model.bots.isEmpty {
-                    Text("连不上本机服务")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(ShellPalette.soft(dark))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, Space.xs)
-                        .frame(height: Metrics.row)
-                } else if model.bots.isEmpty {
-                    Button { decisionsShown = false; eventsShown = false; state.select(leadID: "main") } label: {
-                        ListRow(title: store.snapshot?.project.displayName ?? "安排", selected: !decisionsShown && !eventsShown) {
-                            BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
+            head
+            entries
+            Hairline().padding(.horizontal, Space.s).padding(.vertical, Space.s)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: Space.s) {
+                        if let noMatch = list.noMatch {
+                            Text(verbatim: noMatch).padding(Space.s)
+                        } else if model.bots.isEmpty && model.connection == .unavailable {
+                            Text("连不上本机服务").padding(Space.s)
+                        } else if model.bots.isEmpty {
+                            Button { choose("main") } label: {
+                                HStack(spacing: Space.s) {
+                                    BotAvatar(style: .lead(dark: dark))
+                                    Text(store.snapshot?.project.displayName ?? "安排").lineLimit(1)
+                                    Spacer()
+                                }.padding(.horizontal, Space.s).frame(height: Metrics.chatPerson)
+                            }.buttonStyle(ChatRowButtonStyle(selected: !eventsShown && !decisionsShown))
+                                .accessibilityIdentifier("lead-main")
+                        } else {
+                            people(list.leads, heading: list.leads.count > 1 ? "主管" : nil, highlighted: highlighted)
+                            people(list.staff, heading: "员工", highlighted: highlighted)
                         }
-                    }.buttonStyle(.plain).accessibilityIdentifier("lead-main")
-                } else {
-                    ForEach(listedBots, id: \.id) { bot in
-                        Button {
-                            decisionsShown = false; eventsShown = false; state.select(leadID: bot.id); model.selectBot(bot.id)
-                        } label: {
-                            ListRow(title: DisplayText.clean(bot.name), selected: !decisionsShown && !eventsShown && model.selectedBotID == bot.id) {
-                                BotAvatar(size: Metrics.rowIcon, color: colors.accent, ink: colors.ink)
-                            }
-                        }.buttonStyle(.plain).accessibilityIdentifier("lead-\(bot.id)")
-                    }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.vertical, Space.xxs)
                 }
-                Button {
-                    state.select(section: .conversation); decisionsShown = false; eventsShown = true
-                } label: {
-                    ListRow(title: "事件", selected: eventsShown) {
-                        Image(systemName: "tray.full")
-                            .font(.system(size: Metrics.headerSymbol, weight: .medium))
-                            .foregroundStyle(ShellPalette.muted(dark))
-                            .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
-                    }
-                }.buttonStyle(.plain).accessibilityIdentifier("event-section")
-            }}
-            Spacer()
+                .contentMargins(.horizontal, Space.xxs, for: .scrollContent)
+                .padding(.horizontal, -Space.xxs)
+                .onChange(of: highlighted) { _, id in if let id { proxy.scrollTo(id) } }
+            }
         }
         .padding(.horizontal, Space.xs)
         .frame(maxHeight: .infinity)
-        .background(ShellPalette.sidebar(dark))
+        .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+        .background { ChatSidebarFill() }
         .overlay(alignment: .trailing) { Hairline(vertical: true) }
-        .sheet(isPresented: $adding) { BotEditor(client: model.client, bot: nil) { model.savedBot($0); decisionsShown = false } }
-        .task(id: model.bots.map(\.id).joined(separator: "\n")) {
+        .onChange(of: searchable) { _, allowed in if !allowed { search.cancel() } }
+        .sheet(isPresented: $adding) {
+            BotEditor(client: model.client, bot: nil) { bot in
+                model.botChanged(bot)
+                choose(bot.id)
+            }
+        }
+        .task(id: model.bots.map(\.id)) {
             if let picked = model.leadToRestore(routeLeadID: state.route.leadID, botIDs: model.bots.map(\.id)) {
                 model.selectBot(picked)
             }
+        }
+    }
+}
+
+
+/// The field editor owns arrow keys and Return on macOS. Leave marked text to the input method.
+private struct RosterField: NSViewRepresentable {
+    @Binding var query: String
+    let move: (Int) -> Void
+    let submit: () -> Void
+    let cancel: () -> Void
+
+    final class Field: NSTextField {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { window.makeFirstResponder(self) }
+        }
+    }
+
+    func makeNSView(context: Context) -> NSTextField {
+        let field = Field()
+        field.placeholderString = "搜索员工"
+        field.bezelStyle = .roundedBezel
+        field.delegate = context.coordinator
+        field.setAccessibilityIdentifier("bot-search")
+        field.setAccessibilityLabel("搜索员工")
+        return field
+    }
+
+    func updateNSView(_ field: NSTextField, context: Context) {
+        context.coordinator.owner = self
+        if field.stringValue != query && field.currentEditor() == nil { field.stringValue = query }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var owner: RosterField
+        init(_ owner: RosterField) { self.owner = owner }
+
+        func controlTextDidChange(_ notification: Notification) {
+            if let field = notification.object as? NSTextField { owner.query = field.stringValue }
+        }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {
+            guard !textView.hasMarkedText() else { return false }
+            switch command {
+            case #selector(NSResponder.moveDown(_:)): owner.move(1)
+            case #selector(NSResponder.moveUp(_:)): owner.move(-1)
+            case #selector(NSResponder.insertNewline(_:)): owner.submit()
+            case #selector(NSResponder.cancelOperation(_:)): owner.cancel()
+            default: return false
+            }
+            return true
         }
     }
 }
@@ -467,31 +668,31 @@ private struct TimelineBottomKey: PreferenceKey {
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
+private struct OutgoingLayout: Layout {
+    let column: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let body = subviews.first else { return .zero }
+        let width = ChatMessage.width(column: column, measured: body.sizeThatFits(.unspecified).width)
+        return CGSize(width: width, height: body.sizeThatFits(.init(width: max(0, width - 32), height: nil)).height + 20)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: .init(x: bounds.minX + 16, y: bounds.minY + 10),
+                              proposal: .init(width: max(0, bounds.width - 32), height: nil))
+    }
+}
+
 struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
-    @State private var editing = false
+    var imageDraft: AnyView? = nil
+    var elapsed: (ConversationModel.Turn) -> String? = { _ in nil }
     @State private var armedStop: String?
+    @State private var emphasis = 0
+    @FocusState private var editing: Bool
+    private var dark: Bool { scheme == .dark }
     @State private var follow = TimelineFollow()
     @Environment(\.colorScheme) private var scheme
     private static let scrollSpace = "conversation-timeline"
-    private func status(_ state: String) -> String {
-        switch state {
-        case "starting": "正在开"
-        case "idle": "空闲"
-        case "busy", "running": "在回答"
-        case "cancel_pending": "正在打断"
-        case "interrupted": "已打断"
-        case "failed": "出错了"
-        case "succeeded": "答完了"
-        case "unknown": "状态不明"
-        case "ended": "已结束"
-        default: "状态不明"
-        }
-    }
-    private func echoRetries(_ phase: ConversationModel.Echo.Phase) -> Bool {
-        model.currentEchoes.contains { $0.phase == phase }
-    }
     /// New content is in the timeline: follow it only when the reader was at the bottom or has just
     /// sent a message themselves; otherwise 「↓ 新消息」 takes over.
     private func arrived(_ proxy: ScrollViewProxy, ownMessage: Bool) {
@@ -504,47 +705,77 @@ struct ConversationView: View {
         if next != follow { follow = next }
         proxy.scrollTo("conversation-bottom", anchor: .bottom)
     }
-    private func bubble(_ row: ConversationModel.History, width: CGFloat) -> some View {
-        HStack {
-            if row.outgoing { Spacer(minLength: 60) }
-            Group {
-                if row.failedBody != nil {
-                    HStack {
-                        Text("读取失败")
-                        Button("重试") { Task { await model.retryHistoryBody(row.id) } }
-                            .accessibilityIdentifier("conversation-retry-body-\(row.id)")
-                    }.font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                        // 带测试 id 的控件：进时淡入，退场即时，辅助功能里不会留两份。
-                        .transition(Motion.appear)
-                } else {
-                    PlainExternalText(value: row.text)
-                        .transition(Motion.fade)
-                }
-            }.padding(Space.s).frame(maxWidth: width * 0.78, alignment: .leading)
-                // D12：重试成功后正文原位淡换。标准档在减少动态时为无，布局直接到位。
-                .animation(Motion.animation(.standard), value: row.failedBody != nil)
-                .background(row.outgoing ? Color.accentColor.opacity(0.15) : Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-            if !row.outgoing { Spacer(minLength: 60) }
+    @ViewBuilder private func messageBody(_ row: ConversationModel.History, streaming: Bool) -> some View {
+        if row.failedBody != nil {
+            HStack {
+                Text("这条消息没读出来")
+                Button("重新读取") { Task { await model.retryHistoryBody(row.id) } }
+                    .accessibilityIdentifier("conversation-retry-body-\(row.id)")
+            }.font(.system(size: Metrics.chatNote)).transition(Motion.appear)
+        } else if streaming {
+            (Text(DisplayText.attributed(row.text)) + Text(" ▍").foregroundColor(ChatPalette.ink(.mute, dark: dark)))
+                .textSelection(.enabled)
+                .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
+        } else {
+            PlainExternalText(value: row.text)
         }
     }
-    /// A stored message or the echo of one just sent: one row, one identity. Your own text is faint
-    /// until the service has taken it; turning into the stored message only lifts that (B2).
+
+    private func bubble(_ row: ConversationModel.History, width: CGFloat, delivery: ConversationMotion.Message? = nil,
+                        streaming: Bool = false) -> some View {
+        let shape = UnevenRoundedRectangle(topLeadingRadius: 20, bottomLeadingRadius: 20,
+                                           bottomTrailingRadius: 6, topTrailingRadius: 20)
+        return VStack(spacing: 12) {
+            if let date = row.dayStart {
+                Text(SessionDate.label(date)).monospacedDigit().font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark)).frame(maxWidth: .infinity)
+            }
+            Group {
+                if row.outgoing {
+                    OutgoingLayout(column: width) { messageBody(row, streaming: false) }
+                        .background {
+                            if let row = delivery {
+                                shape.fill(ChatPalette.surface(.bubble, dark: dark))
+                                    .opacity(row.isFaint ? 0.55 : 1)
+                                    .animation(Motion.animation(.micro), value: row.isFaint)
+                            }
+                        }
+                        .overlay {
+                            if delivery?.echo?.phase == .sendUnconfirmed { shape.stroke(ShellPalette.warningText(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 4])) }
+                        }
+                } else {
+                    messageBody(row, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+                }
+            }.frame(maxWidth: .infinity, alignment: row.outgoing ? .trailing : .leading)
+        }
+        .font(.system(size: Metrics.chatBody)).foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+        .animation(Motion.animation(.standard), value: row.failedBody != nil)
+    }
+
     private func messageRow(_ row: ConversationMotion.Message, width: CGFloat) -> some View {
-        VStack(alignment: .trailing, spacing: Space.xxs) {
-            bubble(row.body, width: width)
-                .opacity(row.isFaint ? 0.55 : 1)
-                .animation(Motion.animation(.micro), value: row.isFaint)
+        VStack(alignment: .trailing, spacing: Space.xs) {
+            bubble(row.body, width: width, delivery: row)
             if let echo = row.echo, let line = row.line {
                 HStack(spacing: Space.xs) {
-                    Text(line)
                     switch echo.phase {
-                    case .failed: Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
-                    case .sendUnconfirmed: Button("再试一次") { Task { await model.retrySend() } }.disabled(model.busy)
-                    default: EmptyView()
+                    case .failed:
+                        StatusLabel(ChatStatus(.failure, line))
+                        Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
+                    case .sendUnconfirmed:
+                        StatusLabel(ChatStatus(.warning, "送达未确认"))
+                        Button("复制原文") {
+                            model.copyUnconfirmed(echo.id) { text in
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(text, forType: .string)
+                            }
+                        }
+                        Button("核对送达") { Task { await model.verifyDelivery(echo.id) } }
+                            .disabled(model.busy || model.connection != .connected)
+                        Button("再试一次") { Task { await model.retrySend(echo.id) } }
+                            .disabled(model.busy || model.connection != .connected || model.isReadOnly)
+                    default: Text(line)
                     }
-                }.font(.system(size: 11))
-                    .foregroundStyle([.failed, .sendUnconfirmed].contains(echo.phase)
-                                     ? ShellPalette.blockedText(scheme == .dark) : ShellPalette.soft(scheme == .dark))
+                }.font(.system(size: Metrics.chatCaption)).controlSize(.small)
             }
         }.frame(maxWidth: .infinity, alignment: .trailing)
             .accessibilityIdentifier(row.echo == nil ? "" : "conversation-echo-\(row.id)")
@@ -596,11 +827,11 @@ struct ConversationView: View {
             // from the first streamed chunk to the stored record, so that moment changes nothing (B1).
             ForEach(drawnByTurns[turn.id].map { ConversationMotion.storedReplies($0, of: turn) }
                     ?? ConversationMotion.streamedReply(of: turn, inHistory: model.outputIsInHistory(turn))) { reply in
-                bubble(reply.message, width: width).transition(Motion.still)
+                bubble(reply.message, width: width, streaming: turn.state == "running").transition(Motion.still)
             }
-            if turn.state != "succeeded" && turn.state != "history" {
+            if let phase = ChatMessage.phase(turn.state, elapsed: elapsed(turn)) {
                 VStack(alignment: .leading, spacing: Space.xs) {
-                    Text(status(turn.state))
+                    Text(phase)
                     if let reason = turn.displayedFailureReason {
                         Text(verbatim: reason)
                             .fixedSize(horizontal: false, vertical: true)
@@ -611,208 +842,309 @@ struct ConversationView: View {
             }
         }
     }
-    /// Send and stop share one fixed place; stop ignores clicks for its first half second.
-    @ViewBuilder private var sendOrStop: some View {
-        Group {
-            if let turn = model.activeTurn, turn.state == "running" {
-                let key = turn.sessionID + "-" + turn.id
-                Button { Task { await model.interrupt() } } label: { Image(systemName: "stop.circle.fill").font(.system(size: 24)) }
-                    .buttonStyle(.plain).help("打断")
-                    .disabled(model.busy || model.retryInterruptAvailable || armedStop != key)
-                    .keyboardShortcut(".", modifiers: .command)
-                    .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
-                    .task(id: key) {
-                        armedStop = nil
-                        try? await Task.sleep(for: ComposerKeys.stopGuard)
-                        if !Task.isCancelled { armedStop = key }
-                    }
-            } else {
-                let empty = model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                Button { Task { await model.send() } } label: { Image(systemName: "arrow.up.circle.fill").font(.system(size: 24)) }
-                    .buttonStyle(.plain).help(empty ? "发送" : model.sendBlockedReason ?? "发送")
-                    .disabled(!model.canSend || empty)
-                    .accessibilityIdentifier("conversation-send")
+    @ViewBuilder private var actions: some View {
+        if let turn = model.activeTurn, turn.state == "running" {
+            let key = turn.sessionID + "-" + turn.id
+            Button {
+                guard armedStop == key, model.activeTurn?.id == turn.id, model.selectedSessionID == turn.sessionID else { return }
+                Task {
+                    guard model.selectedSessionID == turn.sessionID, model.activeTurn?.id == turn.id else { return }
+                    await model.interrupt()
+                }
+            } label: {
+                Label("停止", systemImage: "stop.fill").padding(.horizontal, 12).frame(height: 32)
+                    .background(ChatPalette.surface(.hover, dark: dark), in: Capsule())
             }
-        }.frame(width: 28, height: 28)
+            .buttonStyle(.plain).keyboardShortcut(".", modifiers: .command)
+            .disabled(model.busy || model.retryInterruptAvailable || model.isReadOnly || armedStop != key || model.connection != .connected)
+            .accessibilityIdentifier("conversation-stop-\(turn.sessionID)-\(turn.id)")
+            .task(id: key) {
+                armedStop = nil
+                let start = ContinuousClock.now
+                try? await Task.sleep(for: ComposerKeys.stopGuard)
+                if !Task.isCancelled, ChatInput.canStop(state: turn.state, elapsed: start.duration(to: .now)) { armedStop = key }
+            }
+            .onDisappear { if armedStop == key { armedStop = nil } }
+        }
+        let enabled = inputAction() == .send
+        Button { submitDraft() } label: {
+            Image(systemName: "arrow.up").font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(enabled ? ChatPalette.inverse(dark) : ChatPalette.ink(.disabled, dark: dark))
+                .frame(width: 32, height: 32)
+                .background(enabled ? ChatPalette.control(dark) : ChatPalette.surface(.disabled, dark: dark), in: Circle())
+        }
+        .buttonStyle(.plain).help(model.sendBlockedReason ?? "发送").accessibilityLabel("发送")
+        .disabled(!enabled).accessibilityIdentifier("conversation-send")
     }
+
+    private func inputAction(marked: Bool = false, shift: Bool = false) -> ChatInput.Action {
+        ChatInput.action(marked: marked, shift: shift, text: model.draft, writable: model.canType, canSend: model.canSend)
+    }
+
+    private func submitDraft() {
+        let session = model.selectedSessionID, text = model.draft
+        Task {
+            guard model.selectedSessionID == session, model.draft == text else { return }
+            await model.send()
+        }
+    }
+
     var body: some View {
-        @Bindable var model = model
-        VStack(spacing: 0) {
+        GeometryReader { geometry in
+            content(width: geometry.size.width)
+        }
+    }
+
+    @ViewBuilder private var notices: some View {
+        switch model.chatBanner {
+        case .offline:
             HStack {
-                if let connection = model.connection.displayText {
-                    Text(connection).foregroundStyle(model.connection == .connected ? ShellPalette.soft(scheme == .dark) : ShellPalette.blockedText(scheme == .dark))
-                }
-                if let session = model.selectedSession {
-                    Text(model.connection.displayText == nil ? status(session.state) : "· \(status(session.state))")
-                }
+                StatusLabel(ChatStatus(.warning, model.connection.displayText ?? "正在重连"))
                 Spacer()
-                if model.selectedBot != nil {
-                    SmallIconButton("slider.horizontal.3", help: "修改 bot") { editing = true }
-                        .accessibilityIdentifier("bot-edit")
-                }
-                let sessions = model.sessions.filter { $0.bot_id == model.selectedBotID }.sorted { $0.started_at > $1.started_at }
-                if sessions.count > 1 {
-                    Picker("会话", selection: Binding(get: { model.selectedSessionID ?? "" }, set: { model.selectSession($0) })) {
-                        ForEach(sessions, id: \.id) { session in
-                            Text("\(SessionDate.label(session.started_at)) · \(status(session.state))").tag(session.id)
-                        }
-                    }.labelsHidden().frame(maxWidth: 210)
-                }
-                if model.canStartNewSession && !model.retryStartAvailable {
-                    Button(model.selectedSession == nil ? "启动会话" : "新建会话") { Task { await model.startSession() } }
-                        .disabled(model.busy || model.connection != .connected)
-                        .accessibilityIdentifier("conversation-start")
-                }
-            }.font(.system(size: 12)).padding(.horizontal, Space.m).padding(.vertical, Space.xs)
-            if model.selectedSession?.state == "unknown" {
-                HStack {
-                    Text("上次的对话中断了，最后一轮不知道做完没有")
-                    Spacer()
-                    Button("接着聊") { confirmResume = true }.disabled(model.busy || model.retryResumeAvailable)
+                Button("检查连接") { Task { await model.checkConnection() } }.disabled(model.probing)
+            }
+        case .interrupted:
+            HStack {
+                StatusLabel(ChatStatus(.warning, "上次对话中断，最后一轮可能没完成"))
+                Spacer()
+                if model.retryResumeAvailable {
+                    Button("再试一次") { Task { await model.retryResume() } }.disabled(model.busy)
+                } else {
+                    Button("接着聊") { confirmResume = true }.disabled(model.busy)
                         .accessibilityIdentifier("conversation-resume")
-                }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
+                }
             }
-            if let status = model.leaseStatus {
-                HStack { Text(status); Spacer(); Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } } }
-                    .font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
+        case .lease:
+            HStack {
+                Text(model.leaseStatus ?? "")
+                Spacer()
+                Button("重新检查") { if let id = model.selectedSessionID { Task { await model.checkLease(id) } } }
             }
-            if model.canResumeInbox || model.inboxFeedback != nil || model.inboxChecking {
-                VStack(alignment: .leading, spacing: Space.xs) {
-                    if model.canResumeInbox {
-                        HStack {
-                            Text("服务重启前，有消息还没送给\(DisplayText.clean(model.selectedBot?.name ?? "主管"))")
-                            Spacer()
-                            Button(model.retryInboxResumeAvailable ? "再试一次" : "继续送") {
-                                Task { await model.resumeInbox() }
-                            }.disabled(model.busy || model.inboxChecking)
-                                .accessibilityIdentifier("conversation-resume-inbox")
+        case .inbox:
+            VStack(alignment: .leading, spacing: Space.xs) {
+                if model.canResumeInbox {
+                    HStack {
+                        Text("服务重启前，有消息还没送给\(DisplayText.clean(model.selectedBot?.name ?? "主管"))")
+                        Spacer()
+                        Button(model.retryInboxResumeAvailable ? "再试一次" : "继续送") {
+                            Task { await model.resumeInbox() }
+                        }.disabled(model.busy || model.inboxChecking)
+                            .accessibilityIdentifier("conversation-resume-inbox")
+                    }
+                }
+                if let feedback = model.inboxFeedback {
+                    HStack {
+                        Text(feedback)
+                        Spacer()
+                        if model.canRefreshInboxRecovery {
+                            Button("重新读取") { Task { await model.refreshInboxRecovery() } }
+                                .disabled(model.busy || model.inboxChecking)
+                                .accessibilityIdentifier("conversation-retry-inbox-status")
                         }
                     }
-                    if let feedback = model.inboxFeedback {
-                        HStack {
-                            Text(feedback)
-                            Spacer()
-                            if model.canRefreshInboxRecovery {
-                                Button("重新读取") { Task { await model.refreshInboxRecovery() } }
-                                    .disabled(model.busy || model.inboxChecking)
-                                    .accessibilityIdentifier("conversation-retry-inbox-status")
-                            }
-                        }
-                    } else if model.inboxChecking { Text("正在检查…") }
-                }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
-                    .accessibilityIdentifier("conversation-inbox-recovery")
+                } else if model.inboxChecking { Text("正在检查…") }
+            }.font(.system(size: 12)).padding(Space.xs).background(.orange.opacity(0.12))
+                .accessibilityIdentifier("conversation-inbox-recovery")
+        case .missing:
+            HStack(spacing: Space.xs) {
+                Text("有 \(model.unreadableMessages) 条消息没读出来").font(.caption)
+                Button("重新读取") { Task { await model.rereadUnreadableMessages() } }
+                    .accessibilityIdentifier("conversation-history-reread")
+            }.foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                .accessibilityIdentifier("conversation-history-failures")
+        case nil: EmptyView()
+        }
+    }
+
+    private func timelineRows(readingWidth: CGFloat, height: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            let page = model.chatPage
+            if page == .empty || page == .unopened, let bot = model.selectedBot {
+                VStack(spacing: 12) {
+                    BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark), size: 52)
+                    Text(DisplayText.clean(bot.name)).font(.title3.bold())
+                    if page == .empty {
+                        let brief = DisplayText.clean(bot.brief)
+                        if !brief.isEmpty { Text(brief) }
+                        Text("发条消息开始聊")
+                    } else { Text("还没开会话") }
+                }.foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                    .frame(maxWidth: .infinity, minHeight: max(0, height - 90))
+            } else if page == .failed {
+                VStack(spacing: 12) {
+                    StatusLabel(ChatStatus(.failure, "对话历史读取失败"))
+                    Button("重新读取") { Task { await model.retryHistory() } }
+                }.frame(maxWidth: .infinity, minHeight: max(0, height - 90))
             }
-            GeometryReader { geometry in
-              ScrollViewReader { proxy in
-               ScrollView {
-                VStack(alignment: .leading, spacing: Space.m) {
-                    // 换了对象：模型已等过 300ms，这里只管字样的停留，位置固定。
-                    LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading) {
-                        Text("正在读取…").font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                            .accessibilityIdentifier("conversation-reading")
+            // 换了对象：模型已等过 300ms，这里只管字样的停留，位置固定。
+            LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading) {
+                Text("正在读取…").font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                    .accessibilityIdentifier("conversation-reading")
+            }
+            // 换对话就是换对象：槽随对话换身份，新对话从空槽开始，不沿用上一个对话的停留。
+            .id(model.selectedSessionID)
+            let drawnByTurns = model.repliesDrawnByTurns
+            let drawn = Set(drawnByTurns.values.joined().map(\.id))
+            // 整块换身份：换对话、或它的读取刚落定，整批历史一次出现，不逐行入场；旧对话的内容即时消失。
+            // 行动画留在块身份内，只作用于同一块里的增减，不给换块那一次更新注入动画。
+            ConversationMotion.testProbe(VStack(alignment: .leading, spacing: Space.m) {
+                ForEach(model.timeline, id: \.viewID) { item in
+                    timelineRow(item, drawnByTurns: drawnByTurns, drawn: drawn, width: readingWidth)
+                }
+            })
+            .animation(Motion.animation(.standard), value: model.timeline.map(\.viewID))
+            .id(ConversationMotion.Block.of(sessionID: model.selectedSessionID, reading: model.timelineReading))
+            Color.clear.frame(height: 1).id("conversation-bottom")
+                .background(GeometryReader { marker in
+                    Color.clear.preference(key: TimelineBottomKey.self, value: marker.frame(in: .named(Self.scrollSpace)).maxY - height)
+                })
+        }
+        .frame(width: readingWidth, alignment: .leading)
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, Space.m)
+    }
+
+    private var timeline: some View {
+        GeometryReader { geometry in
+            ScrollViewReader { proxy in
+                scrollingTimeline(proxy, size: geometry.size).id(model.selectedSessionID)
+            }
+        }
+    }
+
+    private func scrollingTimeline(_ proxy: ScrollViewProxy, size: CGSize) -> some View {
+        ScrollView {
+            timelineRows(readingWidth: ChatLayout.readingWidth(size.width), height: size.height)
+        }
+        // 回到对话时（视图是新建的）一开始就在最新处，不从上往下滚。
+        .defaultScrollAnchor(.bottom, for: .initialOffset)
+        .measuresStream(ConversationMotion.isStreaming(model.currentTurns))
+        .coordinateSpace(name: Self.scrollSpace)
+        .onPreferenceChange(TimelineBottomKey.self) { distance in
+            var next = follow
+            next.moved(distance: distance)
+            if next != follow { follow = next }
+        }
+        // 只在本来就在底部、或自己刚发了消息时跟到底；不在底部只出「↓ 新消息」。
+        .onChange(of: model.timeline.map(\.viewID)) { old, new in
+            let added = Set(new).subtracting(old)
+            guard !added.isEmpty else { return }
+            arrived(proxy, ownMessage: model.currentEchoes.contains { added.contains("msg-" + $0.id) })
+        }
+        .onChange(of: model.currentTurns.map(\.text)) { old, new in
+            if old.count == new.count, new != old { arrived(proxy, ownMessage: false) }
+        }
+        // 换一个对话：读完直接落在底部，不从顶部滚下来。
+        .onChange(of: model.timelineReading) { _, reading in
+            guard reading == .none else { return }
+            var next = follow
+            next.landed()
+            if next != follow { follow = next }
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if follow.hasNewBelow {
+                Button {
+                    var next = follow
+                    next.landed()
+                    // 点它才带动画滚到底；减少动态时直接定位。
+                    withAnimation(Motion.scroll) {
+                        follow = next
+                        proxy.scrollTo("conversation-bottom", anchor: .bottom)
                     }
-                    // 换对话就是换对象：槽随对话换身份，新对话从空槽开始，不沿用上一个对话的停留。
-                    .id(model.selectedSessionID)
-                    let drawnByTurns = model.repliesDrawnByTurns
-                    let drawn = Set(drawnByTurns.values.joined().map(\.id))
-                    // 整块换身份：换对话、或它的读取刚落定，整批历史一次出现，不逐行入场；旧对话的内容即时消失。
-                    // 行动画留在块身份内，只作用于同一块里的增减，不给换块那一次更新注入动画。
-                    ConversationMotion.testProbe(VStack(alignment: .leading, spacing: Space.m) {
-                        ForEach(model.timeline, id: \.viewID) { item in
-                            timelineRow(item, drawnByTurns: drawnByTurns, drawn: drawn, width: geometry.size.width)
-                        }
-                    })
-                    .animation(Motion.animation(.standard), value: model.timeline.map(\.viewID))
-                    .id(ConversationMotion.Block.of(sessionID: model.selectedSessionID, reading: model.timelineReading))
-                    Color.clear.frame(height: 1).id("conversation-bottom")
-                        .background(GeometryReader { marker in
-                            Color.clear.preference(key: TimelineBottomKey.self, value: marker.frame(in: .named(Self.scrollSpace)).maxY - geometry.size.height)
-                        })
-                }.frame(maxWidth: .infinity, alignment: .leading).padding(Space.m)
-               }
-               // 回到对话时（视图是新建的）一开始就在最新处，不从上往下滚。
-               .defaultScrollAnchor(.bottom, for: .initialOffset)
-               .measuresStream(ConversationMotion.isStreaming(model.currentTurns))
-               .coordinateSpace(name: Self.scrollSpace)
-               .onPreferenceChange(TimelineBottomKey.self) { distance in
-                   var next = follow
-                   next.moved(distance: distance)
-                   if next != follow { follow = next }
-               }
-               // 只在本来就在底部、或自己刚发了消息时跟到底；不在底部只出「↓ 新消息」。
-               .onChange(of: model.currentTurns) { _, _ in arrived(proxy, ownMessage: false) }
-               .onChange(of: model.history.map(\.id)) { _, _ in arrived(proxy, ownMessage: false) }
-               .onChange(of: model.currentEchoes) { old, new in arrived(proxy, ownMessage: new.count > old.count) }
-               // 换一个对话：读完直接落在底部，不从顶部滚下来。
-               .onChange(of: model.selectedSessionID) { _, _ in follow = TimelineFollow() }
-               .onChange(of: model.timelineReading) { _, reading in
-                   guard reading == .none else { return }
-                   var next = follow
-                   next.landed()
-                   if next != follow { follow = next }
-                   proxy.scrollTo("conversation-bottom", anchor: .bottom)
-               }
-               .overlay(alignment: .bottom) {
-                   if follow.hasNewBelow {
-                       Button {
-                           var next = follow
-                           next.landed()
-                           // 点它才带动画滚到底；减少动态时直接定位。
-                           withAnimation(Motion.scroll) {
-                               follow = next
-                               proxy.scrollTo("conversation-bottom", anchor: .bottom)
-                           }
-                       } label: { Text("↓ 新消息") }
-                           .accessibilityIdentifier("conversation-new-messages")
-                           .padding(.bottom, Space.s)
-                           .transition(Motion.appear)
-                   }
-               }
-              }
+                } label: { Label("有新消息", systemImage: "arrow.down") }
+                    .accessibilityIdentifier("conversation-new-messages")
+                    .padding(.bottom, Space.s)
+                    .transition(Motion.appear)
             }
-            if model.unreadableMessages > 0, !model.unreadableMessagesRereading {
-                HStack(spacing: Space.xs) {
-                    Text("有 \(model.unreadableMessages) 条消息没读出来").font(.caption)
-                    Button("重新读取") { Task { await model.rereadUnreadableMessages() } }
-                        .accessibilityIdentifier("conversation-history-reread")
-                }.foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                    .accessibilityIdentifier("conversation-history-failures")
-            }
-            if let message = model.footerMessage {
-                HStack {
-                    Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
-                    Spacer()
-                    if model.retrySendAvailable && !echoRetries(.sendUnconfirmed) { Button("再试一次") { Task { await model.retrySend() } } }
-                    if model.retryResumeAvailable { Button("再试一次") { Task { await model.retryResume() } } }
-                    if model.retryStartAvailable { Button("再试一次") { Task { await model.startSession() } } }
-                    if model.retryInterruptAvailable { Button("再试一次") { Task { await model.retryInterrupt() } } }
-                }.font(.system(size: 12)).padding(.horizontal, Space.m)
-            }
-            VStack(alignment: .leading, spacing: Space.xxs) {
-                HStack(alignment: .bottom, spacing: Space.xs) {
-                    TextEditor(text: $model.draft).font(.system(size: 14)).frame(minHeight: 60, maxHeight: 120)
-                        .disabled(!model.canType)
+        }
+    }
+
+    @ViewBuilder private var footer: some View {
+        if model.historyRead == .failed && model.chatPage == .messages {
+            Button("重新读取对话历史") { Task { await model.retryHistory() } }
+        }
+        if model.retryInterruptAvailable && !model.busy {
+            Button("重试停止") { Task { await model.retryInterrupt() } }
+                .disabled(model.connection != .connected)
+        }
+        if let message = model.chatFooter {
+            HStack {
+                Text(message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                Spacer()
+                if model.retryStartAvailable {
+                    Button("再试一次") { Task { await model.startSession() } }
+                        .disabled(model.busy || model.connection != .connected)
+                        .accessibilityIdentifier("conversation-retry-start")
+                }
+            }.font(.system(size: 12)).padding(.horizontal, Space.m)
+        }
+    }
+
+    private func composer(width: CGFloat) -> some View {
+        @Bindable var model = model
+        let shape = RoundedRectangle(cornerRadius: Metrics.chatComposerRadius)
+        return VStack(alignment: .leading, spacing: 8) {
+            imageDraft
+            Text(verbatim: model.draft + " ").foregroundStyle(.clear).accessibilityHidden(true)
+                .padding(.horizontal, 5).padding(.vertical, 4)
+                .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 144, alignment: .leading)
+                .overlay(alignment: .topLeading) {
+                    TextEditor(text: $model.draft).scrollContentBackground(.hidden)
+                        .focused($editing).disabled(!model.canType)
                         .accessibilityIdentifier("conversation-input")
-                        .overlay(alignment: .topLeading) {
-                            if model.draft.isEmpty, let placeholder = model.inputPlaceholder {
-                                Text(placeholder).font(.system(size: 14)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                    .padding(.horizontal, 5).allowsHitTesting(false)
-                            }
-                        }
-                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.25)))
                         .onKeyPress(.return, phases: .down) { press in
-                            // ⇧↩ is a new line; ↩ while an input method is composing belongs to it.
-                            if press.modifiers.contains(.shift) || ComposerKeys.composing() { return .ignored }
-                            if model.canSend { Task { await model.send() } }
+                            switch inputAction(marked: ComposerKeys.composing(), shift: press.modifiers.contains(.shift)) {
+                            case .native: return .ignored
+                            case .send: submitDraft()
+                            case .explain: emphasis += 1
+                            case .ignore: break
+                            }
                             return .handled
                         }
-                    sendOrStop
-                }
+                    if model.draft.isEmpty {
+                        Text(model.inputPlaceholder ?? (model.canType ? "发消息" : ""))
+                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                            .padding(.horizontal, 5).allowsHitTesting(false)
+                    }
+                }.font(.system(size: Metrics.chatBody))
+            HStack(spacing: 8) {
                 if let reason = model.sendBlockedReason {
-                    Text(reason).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                        .accessibilityIdentifier("conversation-send-reason")
+                    Text(reason).font(.system(size: Metrics.chatNote))
+                        .foregroundStyle(emphasis > 0 ? ShellPalette.warningText(dark) : ChatPalette.ink(.secondary, dark: dark))
+                        .bold(emphasis > 0).accessibilityIdentifier("conversation-send-reason")
+                        .task(id: emphasis) {
+                            guard emphasis > 0 else { return }
+                            try? await Task.sleep(for: .seconds(1))
+                            if !Task.isCancelled { emphasis = 0 }
+                        }
                 }
-            }.padding(Space.m)
+                Spacer(minLength: 0)
+                actions
+            }
+        }
+        .padding(.leading, 16).padding(.trailing, 12).padding(.vertical, 12)
+        .frame(width: ChatLayout.readingWidth(width))
+        .background(ChatPalette.surface(.card, dark: dark), in: shape)
+        .overlay(shape.stroke(editing ? ChatPalette.focus(dark) : ChatPalette.edge(dark)))
+        .shadow(color: .black.opacity(0.07), radius: 8, y: 2)
+        .padding(.top, 8).padding(.bottom, 24)
+    }
+
+    private func content(width: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            if model.chatBanner != nil {
+                notices.font(.system(size: Metrics.chatNote)).padding(10)
+                    .frame(width: ChatLayout.readingWidth(width))
+                    .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 12))
+            }
+            timeline
+            footer
+            composer(width: width)
+        }
+        .onChange(of: model.selectedSessionID) { confirmResume = false; emphasis = 0; follow = TimelineFollow() }
+        .onChange(of: model.chatPhase) { _, phase in
+            if let phase { AccessibilityNotification.Announcement(phase).post() }
         }
         .confirmationDialog("接着上次的对话聊？", isPresented: $confirmResume) {
             Button("接着聊") { Task { await model.resume() } }
@@ -820,9 +1152,6 @@ struct ConversationView: View {
             Button("取消", role: .cancel) { }
         } message: {
             Text("终端里也开着它的话，先关掉。")
-        }
-        .sheet(isPresented: $editing) {
-            if let bot = model.selectedBot { BotEditor(client: model.client, bot: bot) { model.savedBot($0) } }
         }
     }
 }

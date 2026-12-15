@@ -61,14 +61,14 @@ public enum AccentTheme: String, CaseIterable, Codable, Sendable {
     }
 }
 
-public enum AppearancePreference: String, Codable, Sendable {
+public enum AppearancePreference: String, CaseIterable, Codable, Sendable {
     case light, dark
 
     public var colorScheme: ColorScheme { self == .dark ? .dark : .light }
     public var isDark: Bool { self == .dark }
 }
 
-public enum LogoPreference: String, Codable, Sendable {
+public enum LogoPreference: String, CaseIterable, Codable, Sendable {
     case a4, an, dot, custom
 }
 
@@ -92,6 +92,163 @@ public enum ShellPalette {
     public static func blockedText(_ dark: Bool) -> Color { Color(hex: dark ? 0xFF8F83 : 0xA42B20) }
     public static func warningText(_ dark: Bool) -> Color { Color(hex: dark ? 0xFF9F0A : 0x864B00) }
     public static func pendingText(_ dark: Bool) -> Color { Color(hex: dark ? 0x7FB0FF : 0x244FB8) }
+}
+
+/// The chat page's surfaces and inks. The values come from the merged mock-up (chat-redesign/merged/index.html);
+/// the chat views take their colors here from unit 2 on. The other pages keep `ShellPalette` until their
+/// own re-skin. `ContrastTests` checks every `Ink` against every `Surface` for 4.5.
+public enum ChatPalette {
+    /// The surfaces the chat page writes on.
+    public enum Surface: CaseIterable, Sendable {
+        /// The paper the body text sits on.
+        case paper
+        /// The rail and the list.
+        case sidebar
+        /// Under the mouse, and the fill of code blocks and secondary buttons.
+        case hover
+        /// A chosen row or option.
+        case selected
+        /// A card raised over the paper: a decision, the composer.
+        case card
+        /// The message I sent.
+        case bubble
+        /// A control that cannot be used.
+        case disabled
+    }
+
+    /// The chat page's words, heaviest first: `primary` for body text, `secondary` for the note beside a
+    /// conclusion, `mute` for times and tool summaries.
+    public enum Ink: CaseIterable, Sendable {
+        case primary, secondary, mute, disabled
+    }
+
+    /// Whether the sidebar lets what is behind it show. With the system's "reduce transparency" on it does
+    /// not, and takes the mock-up's solid color.
+    public enum SidebarFill: Equatable, Sendable {
+        case translucent
+        case solid
+
+        public static func resolve(reduceTransparency: Bool) -> Self { reduceTransparency ? .solid : .translucent }
+    }
+
+    /// How much of the tint a translucent sidebar keeps: the mock-up's solid color at this opacity, so a
+    /// hint of the window behind shows through.
+    public static let sidebarTintOpacity = 0.86
+
+    public static func surface(_ surface: Surface, dark: Bool) -> Color { Color(hex: hex(surface, dark: dark)) }
+    public static func ink(_ ink: Ink, dark: Bool) -> Color { Color(hex: hex(ink, dark: dark)) }
+    /// Rules and card strokes: `line` is light, `edge` one step heavier.
+    public static func line(_ dark: Bool) -> Color { Color(hex: dark ? 0x323235 : 0xE8E8EB) }
+    public static func edge(_ dark: Bool) -> Color { Color(hex: dark ? 0x424248 : 0xDCDCE0) }
+    /// A primary control's fill and the words on it.
+    public static func control(_ dark: Bool) -> Color { Color(hex: dark ? 0xE4E4E7 : 0x18181B) }
+    public static func inverse(_ dark: Bool) -> Color { Color(hex: dark ? 0x151517 : 0xFFFFFF) }
+    /// The keyboard's focus ring.
+    public static func focus(_ dark: Bool) -> Color { Color(hex: dark ? 0xA3BCFF : 0x315BC0) }
+
+    /// The sidebar's fill. `solid` is the mock-up's color, fully opaque; `translucent` leaves some alpha
+    /// for the native material under it.
+    public static func sidebar(_ dark: Bool, fill: SidebarFill = .solid) -> Color {
+        let solid = NSColor(hex: hex(.sidebar, dark: dark))
+        return Color(nsColor: solid.withAlphaComponent(fill == .solid ? 1 : sidebarTintOpacity))
+    }
+
+    /// The color table. The tests feed it to the original contrast formula (`AccentTheme.contrast`).
+    static func hex(_ surface: Surface, dark: Bool) -> UInt32 {
+        switch (surface, dark) {
+        case (.paper, false): 0xFFFFFF
+        case (.paper, true): 0x151515
+        case (.sidebar, false): 0xF7F7F8
+        case (.sidebar, true): 0x1C1C1D
+        case (.hover, false): 0xF6F6F7
+        case (.hover, true): 0x232325
+        case (.selected, false): 0xE9E9EC
+        case (.selected, true): 0x303034
+        case (.card, false): 0xFFFFFF
+        case (.card, true): 0x202022
+        case (.bubble, false): 0xF1F1F3
+        case (.bubble, true): 0x2A2A2D
+        case (.disabled, false): 0xDEDEE2
+        case (.disabled, true): 0x39393E
+        }
+    }
+
+    static func hex(_ ink: Ink, dark: Bool) -> UInt32 {
+        switch (ink, dark) {
+        case (.primary, false): 0x19191C
+        case (.primary, true): 0xF0F0F1
+        case (.secondary, false): 0x505056
+        case (.secondary, true): 0xCACACF
+        case (.mute, false): 0x61616A
+        case (.mute, true): 0xAAAAB3
+        case (.disabled, false): 0x55555C
+        case (.disabled, true): 0xC2C2C9
+        }
+    }
+}
+
+/// Status words of the chat: green, amber and red each pair with a light hint fill; blue (waiting) has no
+/// hint and sits on a regular surface. Status dots do not come from here — those take `ShellPalette`'s
+/// dot colors; only words need 4.5.
+public enum ChatTone: CaseIterable, Sendable, Equatable {
+    case success, warning, failure, pending
+
+    /// The line icon drawn beside the words. The four differ, so the tone survives without color.
+    public var symbol: String {
+        switch self {
+        case .success: "checkmark.circle"
+        case .warning: "exclamationmark.triangle"
+        case .failure: "xmark.circle"
+        case .pending: "clock"
+        }
+    }
+
+    public func text(dark: Bool) -> Color { Color(hex: textHex(dark: dark)) }
+
+    /// The hint fill. `pending` has none and returns `nil`.
+    public func hint(dark: Bool) -> Color? {
+        guard let hex = hintHex(dark: dark) else { return nil }
+        return Color(hex: hex)
+    }
+
+    func textHex(dark: Bool) -> UInt32 {
+        switch (self, dark) {
+        case (.success, false): 0x247142
+        case (.success, true): 0x80D79B
+        case (.warning, false): 0x885100
+        case (.warning, true): 0xFFC56E
+        case (.failure, false): 0xA42B20
+        case (.failure, true): 0xFF9B91
+        case (.pending, false): 0x244FB8
+        case (.pending, true): 0x7FB0FF
+        }
+    }
+
+    func hintHex(dark: Bool) -> UInt32? {
+        switch (self, dark) {
+        case (.success, false): 0xEBF7EE
+        case (.success, true): 0x1F382A
+        case (.warning, false): 0xFFF3DA
+        case (.warning, true): 0x3C2F1C
+        case (.failure, false): 0xFDF1F0
+        case (.failure, true): 0x412624
+        case (.pending, _): nil
+        }
+    }
+}
+
+/// One status: its words and its mark together, and `StatusLabel` draws both. Color alone does not count
+/// as saying it.
+public struct ChatStatus: Equatable, Sendable {
+    public let tone: ChatTone
+    public let text: String
+    public let symbol: String
+
+    public init(_ tone: ChatTone, _ text: String) {
+        self.tone = tone
+        self.text = text
+        self.symbol = tone.symbol
+    }
 }
 
 extension Color {

@@ -210,6 +210,28 @@ struct Scope {
         return AXUIElementSetAttributeValue(node, kAXValueAttribute as CFString, value as CFString)
     }
 
+    /// A box only takes AX text while it is the one being edited, so give it the focus first.
+    func focus(_ node: AXUIElement) -> AXError {
+        guard owns(node) else { return .illegalArgument }
+        return AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+    }
+
+    /// Ends editing so the App hands the typed text to the form's binding. Clearing the box's own
+    /// focus is the direct way; if the box still owns it, the next box in the same sheet or window
+    /// takes it, so the move stays where the box is.
+    func leave(_ node: AXUIElement, in tree: Tree) {
+        _ = AXUIElementSetAttributeValue(node, kAXFocusedAttribute as CFString, kCFBooleanFalse)
+        guard let focused = related(tree.root, kAXFocusedUIElementAttribute), CFEqual(focused, node),
+              let box = tree.entries.firstIndex(where: { CFEqual($0.element, node) }),
+              let container = tree.container(box) else { return }
+        for (index, entry) in tree.entries.enumerated()
+        where index != box && tree.chain(index).contains(container) {
+            guard editable(entry.element) else { continue }
+            _ = AXUIElementSetAttributeValue(entry.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+            return
+        }
+    }
+
     func describe(_ node: AXUIElement) -> [String: Any] {
         guard owns(node) else { return [:] }
         var row = safeTextFields { string(node, $0) }
@@ -273,16 +295,36 @@ func allowedIdentifier(_ identifier: String) -> Bool {
 }
 
 struct Tree {
+    let root: AXUIElement
     let scope: Scope
     var entries: [(element: AXUIElement, parent: Int?)] = []
 
     init(_ root: AXUIElement, scope: Scope) {
+        self.root = root
         self.scope = scope
         append(root, parent: nil, depth: 0)
     }
 
     var nodes: [AXUIElement] { entries.map(\.element) }
     var modals: [AXUIElement] { nodes.filter(scope.isModal) }
+
+    /// Indexes from the node itself up to the root of this tree.
+    func chain(_ index: Int) -> [Int] {
+        var result: [Int] = []
+        var current: Int? = index
+        while let at = current, at >= 0, at < entries.count, !result.contains(at) {
+            result.append(at)
+            current = entries[at].parent
+        }
+        return result
+    }
+
+    /// The nearest sheet or window around a node: a focus move stays inside it.
+    func container(_ index: Int) -> Int? {
+        chain(index).first {
+            [kAXSheetRole, kAXWindowRole].contains(scope.string(entries[$0].element, kAXRoleAttribute) ?? "")
+        }
+    }
 
     private mutating func append(_ node: AXUIElement, parent: Int?, depth: Int) {
         guard scope.owns(node), depth < 45, entries.count < 3000,
@@ -527,7 +569,17 @@ struct Driver {
                 return actionReply(scope.press(node))
             }
             guard let value = request["value"] as? String else { return error("MISSING_VALUE") }
-            return actionReply(scope.set(node, value), success: "set")
+            // Write only once the box is being edited, then leave it so the form takes the text,
+            // and read the box back: a box that drops the text is written again by the caller.
+            _ = scope.focus(node)
+            let written = scope.set(node, value)
+            scope.leave(node, in: tree)
+            var reply = actionReply(written, success: "set")
+            if written == .success {
+                usleep(50_000)  // let the App re-render the box after the edit ends
+                reply["read_back"] = scope.string(node, kAXValueAttribute) == value
+            }
+            return reply
         default:
             return error("UNKNOWN_COMMAND")
         }

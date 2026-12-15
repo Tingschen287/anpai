@@ -15,7 +15,10 @@ from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
-from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, rerun_input_guard, session_view
+from core.backend.sessions import (
+    HandoffWriteError, InterruptNotDispatched, NativeTurnTiming, native_completion, record_process,
+    rerun_input_guard, session_view,
+)
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
@@ -54,9 +57,10 @@ class CLIProbe:
         self.search_directories = tuple(os.path.normpath(os.path.join(startup_directory, path))
                                         for path in search_directories)
         self.resolved = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.cached = None
         self.timeout = 2
+        self.codex_task_timing = False
 
     @staticmethod
     def _executable_stat(path):
@@ -74,6 +78,12 @@ class CLIProbe:
             if info is not None:
                 return path, info
         return None, None
+
+    def launch_info(self):
+        """Snapshot the version capability under the same lock as the command."""
+        with self.lock:
+            command, reason = self.check()
+            return command, reason, self.codex_task_timing
 
     def check(self):
         """Return the command and its probe result for discovery and for launching."""
@@ -97,6 +107,7 @@ class CLIProbe:
                 previous, expires, reason = self.cached
                 if previous == fingerprint and time.monotonic() < expires:
                     return command, reason
+            self.codex_task_timing = False
             reason = self._probe([*command, '--version'])
             self.cached = (fingerprint, time.monotonic() + 60, reason)
             return command, reason
@@ -115,6 +126,7 @@ class CLIProbe:
             return f'{prefix} exited with status {result.returncode}'
         if not result.stdout.strip():
             return f'{prefix} produced no version output'
+        self.codex_task_timing = self.cli == 'codex' and result.stdout.strip() == b'codex-cli 0.177.4'
 
 
 def workspace_directory(workspace, workdir):
@@ -384,13 +396,23 @@ class ClaudeCode(Connector):
             evidence['started'] = False
         attempting_stop = state == 'interrupted' and handle.stopped
         try:
-            if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
-                return
-            attempting_stop = False
-            model = getattr(handle, '_a19_actual_model', None)
-            if isinstance(model, str) and model and not final.get('model'):
-                final = {**final, 'model': model}
-            turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
+            # The managed driver attaches typed metadata to the drained handle.
+            # Report and tool payloads are separate from this trusted channel.
+            native_timing = getattr(handle, 'native_timing', None)
+            codex_timing = getattr(handle, 'codex_timing', None)
+            if type(native_timing) is NativeTurnTiming or codex_timing is not None:
+                if (handle.session.id, handle.id) != (turn.session['id'], turn.id):
+                    native_timing = None
+                elif state in ('succeeded', 'failed') and codex_timing is not None:
+                    native_timing = codex_timing.resolve(handle)
+            with native_completion(native_timing):
+                if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
+                    return
+                attempting_stop = False
+                model = getattr(handle, '_a19_actual_model', None)
+                if isinstance(model, str) and model and not final.get('model'):
+                    final = {**final, 'model': model}
+                turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
         except OSError as exc:
             evidence_failed = not isinstance(exc, HandoffWriteError)
             if evidence_failed and not attempting_stop:

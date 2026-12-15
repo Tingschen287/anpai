@@ -127,6 +127,73 @@ public struct SmallIconButton: View {
     }
 }
 
+/// The chat page's fills for anything pressable: clear at rest, the chat's `selected` fill under the
+/// mouse, pressed or chosen — the mock-up uses one fill for all three. Only the fill changes; the
+/// label's own colors stay, so rows decide their text.
+struct ChatButtonStyle: ButtonStyle {
+    var selected = false
+    var radius: CGFloat = Metrics.radius
+
+    func makeBody(configuration: Configuration) -> some View {
+        ChatButtonBody(configuration: configuration, selected: selected, radius: radius)
+    }
+}
+
+/// A row of the chat list: `ChatButtonStyle` across the whole row, with the option row's corners.
+struct ChatRowButtonStyle: ButtonStyle {
+    var selected = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        ChatButtonStyle(selected: selected, radius: Metrics.chatOptionRadius).makeBody(configuration: configuration)
+    }
+}
+
+private struct ChatButtonBody: View {
+    let configuration: ButtonStyleConfiguration
+    let selected: Bool
+    let radius: CGFloat
+    @State private var tracking = false
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        let lit = tracking || configuration.isPressed
+        configuration.label
+            .background(RoundedRectangle(cornerRadius: radius, style: .continuous)
+                .fill(selected || lit ? ChatPalette.surface(.selected, dark: dark) : .clear))
+            .contentShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .onHover { tracking = $0 }
+            .animation(Motion.animation(.micro), value: lit)
+    }
+}
+
+/// A 32-point square control of the chat page — the top bar's, the list head's: `ChatButtonStyle`
+/// around a line icon.
+public struct ChatIconButton: View {
+    let symbol: String
+    let help: String
+    var selected = false
+    let action: () -> Void
+
+    public init(_ symbol: String, help: String, selected: Bool = false, action: @escaping () -> Void) {
+        self.symbol = symbol
+        self.help = help
+        self.selected = selected
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: Metrics.chatAction / 2, weight: .regular))
+                .frame(width: Metrics.chatAction, height: Metrics.chatAction)
+        }
+        .buttonStyle(ChatButtonStyle(selected: selected))
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
 /// A one-pixel rule in the shell's line color: column edges, header bottoms and
 /// the rail's group rules all use this one.
 struct Hairline: View {
@@ -139,5 +206,69 @@ struct Hairline: View {
         let pixel = 1 / max(scale, 1)
         Rectangle().fill(ShellPalette.line(scheme == .dark))
             .frame(width: vertical ? pixel : length, height: vertical ? length : pixel)
+    }
+}
+
+/// One status line of the chat page: the mark and the words side by side, so the tone survives without
+/// color. `hinted` puts it on the tone's own light fill.
+public struct StatusLabel: View {
+    let status: ChatStatus
+    var hinted = false
+    @Environment(\.colorScheme) private var scheme
+
+    public init(_ status: ChatStatus, hinted: Bool = false) {
+        self.status = status
+        self.hinted = hinted
+    }
+
+    public var body: some View {
+        let dark = scheme == .dark
+        HStack(spacing: Space.xxs) {
+            Image(systemName: status.symbol).font(.system(size: Metrics.headerSymbol, weight: .medium))
+            Text(status.text)
+        }
+        .foregroundStyle(status.tone.text(dark: dark))
+        .padding(.horizontal, hinted ? Space.xs : 0)
+        .padding(.vertical, hinted ? Space.xxs : 0)
+        .background(RoundedRectangle(cornerRadius: Space.s, style: .continuous)
+            .fill(hinted ? status.tone.hint(dark: dark) ?? .clear : .clear))
+    }
+}
+
+/// The keyboard's focus ring: 2 points wide, 2 points outside the control, taking no layout. It clears
+/// every regular surface by 3 (`ContrastTests`).
+extension View {
+    func chatFocusRing(_ focused: Bool) -> some View { modifier(ChatFocusRing(focused: focused)) }
+}
+
+private struct ChatFocusRing: ViewModifier {
+    let focused: Bool
+    @Environment(\.colorScheme) private var scheme
+
+    func body(content: Content) -> some View {
+        content.overlay {
+            if focused {
+                RoundedRectangle(cornerRadius: Metrics.radius + Space.xxs, style: .continuous)
+                    .strokeBorder(ChatPalette.focus(scheme == .dark), lineWidth: 2)
+                    .padding(-Space.xxs)
+            }
+        }
+    }
+}
+
+/// The chat sidebars' fill: a little of what is behind the window shows through, unless the system asks
+/// to reduce transparency — then the mock-up's solid color, exactly.
+public struct ChatSidebarFill: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    public init() {}
+
+    public var body: some View {
+        let fill = ChatPalette.SidebarFill.resolve(reduceTransparency: reduceTransparency)
+        ZStack {
+            if fill == .translucent { Rectangle().fill(.ultraThinMaterial) }
+            ChatPalette.sidebar(scheme == .dark, fill: fill)
+        }
     }
 }

@@ -2,7 +2,7 @@
 import re
 
 from fake_work import ARTIFACT, HANDOFFS, NOTES, TITLES
-from runtime import require, wait_for
+from runtime import CheckFailed, require, wait_for
 
 BOT_FIELDS = {'bot-name': 'name', 'bot-studio': 'studio', 'bot-brief': 'brief'}
 EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
@@ -15,8 +15,39 @@ FIELD_HINTS = {'起个名字': 'bot-name', '选一个工作目录': 'bot-studio'
                '写几句这位员工负责什么': 'bot-brief'}
 ROW_HINTS = {'选一个执行者': 'cli', '填一个模型': 'model', '选一档思考程度': 'effort'}
 BOT_FORM_LABELS = (BOT_FORM_VALIDATION, *FIELD_HINTS, *ROW_HINTS)
-MISSING_STAFF = '界面没有这个入口：员工页新建及编辑 bot'
+# The boxes the new-bot form is filled in, in the order the form reads them.
+STAFF_FORM_FIELDS = {'bot-name': '名称', 'bot-studio': '工作目录', 'bot-brief': '说明'}
+# The type popup carries the current pick's own identifier once a pick is set.
+ROLE_POPUP_IDS = ('bot-role', 'bot-role-lead', 'bot-role-worker', 'bot-role-reviewer')
 MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
+
+
+def staff_field_name(identifier):
+    """Name a box for a failure message: the box and its label only, never the text typed in it."""
+    if identifier in STAFF_FORM_FIELDS:
+        return STAFF_FORM_FIELDS[identifier]
+    found = re.fullmatch(r'bot-executor-(\d+)-(?:cli|model)', identifier or '')
+    if found:
+        return '执行者 %d 的%s' % (int(found.group(1)) + 1, '命令行' if identifier.endswith('cli') else '模型')
+    return '未知字段'
+
+
+def check_staff_fields(ui, fields):
+    """Before saving, every box must still read back this round's text; a miss names that box."""
+    for identifier, text in fields:
+        wait_for(lambda: ui.value_is(identifier, text),
+                 '保存前员工表单字段与本轮输入不一致：' + staff_field_name(identifier), 8)
+
+
+def open_role_menu(ui):
+    """Open the type popup; which identifier it carries depends on the pick it now shows."""
+    for identifier in ROLE_POPUP_IDS:
+        try:
+            ui.press(identifier, timeout=5)
+            return
+        except CheckFailed:
+            continue
+    raise CheckFailed('找不到员工类型选择器')
 
 
 def choose_effort(ui, index, level):
@@ -119,20 +150,26 @@ def m2_staff(ui):
         # Form headings lack identifiers; field actions use their identifiers.
         ui.wait_text('招人', label='招人表单')
         if role != 'supervisor':
-            ui.press('bot-role')
+            open_role_menu(ui)
             ui.press(f'bot-role-{role}', title=label)
         name = 'UI新建' + label
+        # Boxes are typed in the order the form reads: name, working folder, note, then the row.
         ui.set('bot-name', name)
-        ui.set('bot-brief', 'ui/brief.md')
         ui.set('bot-studio', 'ui')
+        ui.set('bot-brief', 'ui/brief.md')
         ui.set('bot-executor-0-cli', 'fake')
         ui.set('bot-executor-0-model', 'fixture')
         choose_effort(ui, 0, 'low')
+        boxes = [('bot-name', name), ('bot-studio', 'ui'), ('bot-brief', 'ui/brief.md'),
+                 ('bot-executor-0-cli', 'fake'), ('bot-executor-0-model', 'fixture')]
         if role == 'worker':
             ui.press('bot-executor-add')
             ui.set('bot-executor-1-cli', 'fake')
             ui.set('bot-executor-1-model', 'fixture-fallback')
             choose_effort(ui, 1, 'low')
+            boxes += [('bot-executor-1-cli', 'fake'), ('bot-executor-1-model', 'fixture-fallback')]
+        # Every box must still hold this round's text before the save is pressed.
+        check_staff_fields(ui, boxes)
         ui.press('bot-save')
         attempt = '新建' + label + '第二次保存：'
         try:
@@ -175,6 +212,7 @@ def m2_staff(ui):
     ui.wait_text('修改' + original['name'], label='修改表单')
     ui.set('bot-name', 'UI改名执行')
     choose_effort(ui, 0, 'medium')
+    check_staff_fields(ui, [('bot-name', 'UI改名执行')])
     ui.press('bot-save')
     edited = wait_for(lambda: named_bot(service, 'UI改名执行'), 'HTTP 读回改名后的 bot')
     expected = {**original, 'name': 'UI改名执行', 'version': original['version'] + 1,

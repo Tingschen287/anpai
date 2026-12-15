@@ -91,6 +91,37 @@ class SchemaTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 validate({'$ref': '#/components/schemas/SessionMessage'}, legacy | {'turn_id': bad})
 
+    def test_turn_timing_http_and_ws_forms(self):
+        fixture = next(f for f in FIXTURES if f['path'] == '/v1/sessions/{id}/turns/{turn_id}')
+        schema = API['paths'][fixture['path']]['get']['responses']['200']['content']['application/json']['schema']
+        for value in (fixture['response'], *fixture['additional_responses']):
+            validate(schema, value)
+        done = fixture['additional_responses'][0]
+        for fields in ({'duration_ms': -1}, {'duration_ms': True}, {'duration_ms': 2**63},
+                       {'duration_source': 'tool'}, {'ended_at': 'now'}, {'state': 'running'},
+                       {'state': 'cancel_pending'}, {'state': 'unknown'}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                validate(schema, done | fields)
+
+        ws = Draft202012Validator(read('ws.schema.json'), format_checker=FormatChecker())
+        events = read('ws.fixtures.json')['positive']
+        timed = next(e for e in events if 'duration_ms' in e['data'])
+        stopped = next(e for e in events if 'interrupted_turn' in e['data'])
+        ws.validate(timed)
+        ws.validate(stopped)
+        interrupted = stopped['data']['interrupted_turn']
+        self.assertEqual((interrupted['session_id'], interrupted['duration_ms']), (stopped['data']['id'], 70000))
+        with self.assertRaises(ValidationError):
+            ws.validate(stopped | {'data': stopped['data'] | {'interrupted_turn': interrupted | {'state': 'succeeded'}}})
+        data = timed['data']
+        self.assertEqual((data['session_id'], data['turn_id']), (done['session_id'], done['id']))
+        for name in ('ended_at', 'duration_ms', 'duration_source'):
+            self.assertEqual(data[name], done[name])
+        for fields in ({'late': True}, {'kind': 'tool_call'}, {'kind': 'tool_result'},
+                       {'duration_ms': False}, {'duration_source': 'caller'}):
+            with self.subTest(fields=fields), self.assertRaises(ValidationError):
+                ws.validate(timed | {'data': data | fields})
+
     def test_session_external_isolation_is_optional_in_http_and_ws(self):
         legacy = next(f for f in FIXTURES if f['method'] == 'get' and f['path'] == '/v1/sessions')['response']['items'][0]
         ws_schema = Draft202012Validator(read('ws.schema.json'))
@@ -453,6 +484,20 @@ class StoreTests(unittest.TestCase):
             self.db.execute(sql)
         self.assertEqual(self.db.execute("SELECT state FROM tasks").fetchone()[0], 'done')
 
+    def test_turn_timing_is_written_once_with_the_terminal_state(self):
+        fixture = read('sql.fixtures.json')['turn_timing']
+        for statement in fixture['setup']:
+            self.db.execute(statement)
+        for statement in fixture['before_finish_rejected']:
+            with self.subTest(statement=statement), self.assertRaises(sqlite3.IntegrityError):
+                self.db.execute(statement)
+        self.db.execute(fixture['finish'])
+        for statement in fixture['after_finish_rejected']:
+            with self.subTest(statement=statement), self.assertRaisesRegex(sqlite3.IntegrityError, 'CONFLICT'):
+                self.db.execute(statement)
+        stored = self.db.execute("SELECT state,ended_at,duration_ms,duration_source FROM session_turns WHERE id='timed-turn'")
+        self.assertEqual(stored.fetchone(), ('succeeded', '2026-11-09T00:01:12.400Z', 72400, 'service'))
+
     def test_restart_unknown_no_replay(self):
         for j, state in enumerate(('starting', 'idle', 'busy', 'ended')):
             self.db.execute('INSERT INTO sessions VALUES(?,?,?,?,?,?,?,?,?)', (str(j),'worker',1,'fake',None,state,'human','fixture','fixture'))
@@ -740,7 +785,7 @@ class StoreTests(unittest.TestCase):
     def test_interrupt_late_events_and_kill_unknown_are_not_success(self):
         self.db.execute("INSERT INTO input_resources VALUES('resource','claude','native-1',1)")
         self.db.execute("INSERT INTO session_input_resources VALUES('worker-session','resource')")
-        self.db.execute("INSERT INTO session_turns VALUES('turn-1','worker-session','running','now')")
+        self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('turn-1','worker-session','running','now')")
         self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','text',0,'{}')")
         self.db.execute("UPDATE session_turns SET state='cancel_pending' WHERE id='turn-1'")
         self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','text',1,'{}')")
@@ -750,7 +795,7 @@ class StoreTests(unittest.TestCase):
             self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1',?,1,'{}')", (kind,))
         with self.assertRaises(sqlite3.IntegrityError): self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('turn-1','usage',0,'{}')")
         with self.assertRaises(sqlite3.IntegrityError): self.db.execute("UPDATE session_turns SET state='succeeded' WHERE id='turn-1'")
-        self.db.execute("INSERT INTO session_turns VALUES('turn-2','worker-session','running','now')")
+        self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('turn-2','worker-session','running','now')")
         self.db.commit(); self.db.executescript((ROOT/'recover.sql').read_text())
         self.assertEqual(self.db.execute("SELECT state FROM session_turns WHERE id='turn-2'").fetchone()[0], 'unknown')
         self.assertEqual(self.db.execute("SELECT turn_id,kind,late FROM turn_events ORDER BY seq DESC LIMIT 1").fetchone(), ('turn-1','done',1))
@@ -759,11 +804,11 @@ class StoreTests(unittest.TestCase):
     def test_cancel_pending_blocks_same_resource_across_resumes_until_stop(self):
         self.db.execute("INSERT INTO input_resources VALUES('resource','claude','native-1',1)")
         self.db.executemany("INSERT INTO session_input_resources VALUES(?,'resource')", [('worker-session',), ('reviewer-session',)])
-        self.db.execute("INSERT INTO session_turns VALUES('a','worker-session','running','now')")
+        self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('a','worker-session','running','now')")
         self.db.execute("UPDATE session_turns SET state='cancel_pending' WHERE id='a'")
         for session in ('worker-session', 'reviewer-session'):
             with self.assertRaisesRegex(sqlite3.IntegrityError, 'TURN_STOP_UNCONFIRMED'):
-                self.db.execute("INSERT INTO session_turns VALUES('b',?,'running','now')", (session,))
+                self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('b',?,'running','now')", (session,))
         with self.assertRaises(sqlite3.IntegrityError):
             self.db.execute("UPDATE session_turns SET state='interrupted' WHERE id='a'")
         with self.assertRaises(sqlite3.IntegrityError):
@@ -772,14 +817,14 @@ class StoreTests(unittest.TestCase):
             self.db.execute("INSERT INTO turn_stop_evidence VALUES('a','execution_stopped','{}')")
         self.db.execute("INSERT INTO turn_stop_evidence VALUES('a','execution_stopped',?)", (STOP_REF,))
         self.db.execute("UPDATE session_turns SET state='interrupted' WHERE id='a'")
-        self.db.execute("INSERT INTO session_turns VALUES('b','reviewer-session','running','now')")
+        self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('b','reviewer-session','running','now')")
         self.db.execute("INSERT INTO turn_events(turn_id,kind,late,payload) VALUES('a','usage',1,'{}')")
         self.assertEqual(self.db.execute("SELECT turn_id,late FROM turn_events").fetchone(), ('a',1))
 
     def test_cancel_timeout_requires_stop_evidence_and_owner_resolution(self):
         self.db.execute("INSERT INTO input_resources VALUES('resource','claude','native-1',1)")
         self.db.executemany("INSERT INTO session_input_resources VALUES(?,'resource')", [('worker-session',), ('reviewer-session',)])
-        self.db.execute("INSERT INTO session_turns VALUES('a','worker-session','running','now')")
+        self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('a','worker-session','running','now')")
         self.db.execute("UPDATE session_turns SET state='cancel_pending' WHERE id='a'")
         self.db.commit(); self.db.executescript((ROOT/'recover.sql').read_text())
         self.assertEqual(self.db.execute("SELECT state FROM session_turns WHERE id='a'").fetchone()[0], 'unknown')
@@ -789,14 +834,14 @@ class StoreTests(unittest.TestCase):
             self.db.execute("INSERT INTO turn_unknown_resolutions VALUES('a','owner-human')")
         self.db.execute("INSERT INTO turn_stop_evidence VALUES('a','execution_stopped',?)", (STOP_REF,))
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'TURN_STOP_UNCONFIRMED'):
-            self.db.execute("INSERT INTO session_turns VALUES('b','worker-session','running','now')")
+            self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('b','worker-session','running','now')")
         self.db.execute("INSERT INTO principals VALUES('other-human','human','mac_signed')")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'HUMAN_PROOF_REQUIRED'):
             self.db.execute("INSERT INTO turn_unknown_resolutions VALUES('a','other-human')")
         self.db.execute("INSERT INTO turn_unknown_resolutions VALUES('a','owner-human')")
         with self.assertRaisesRegex(sqlite3.IntegrityError, 'TURN_STOP_UNCONFIRMED'):
-            self.db.execute("INSERT INTO session_turns VALUES('b','worker-session','running','now')")
-        self.db.execute("INSERT INTO session_turns VALUES('b','reviewer-session','running','now')")
+            self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('b','worker-session','running','now')")
+        self.db.execute("INSERT INTO session_turns(id,session_id,state,started_at) VALUES('b','reviewer-session','running','now')")
         self.assertEqual(self.db.execute("SELECT state FROM session_turns WHERE id='a'").fetchone()[0], 'unknown')
 
     def test_only_verified_human_answers(self):

@@ -39,6 +39,7 @@ struct AnpaiApp: App {
     @State private var state: ShellState
     @State private var ringState: ShellRingState
     @State private var ringActions: ShellRingActions
+    private let sessionDefaults: UserDefaults?
     private let screenshot: Bool
     /// Frame timing for the windowed UI run; nil, and nothing runs, unless the run asked for it.
     private let frameMeter: FrameMeter?
@@ -51,6 +52,7 @@ struct AnpaiApp: App {
         let screenshot = rendering || liveRendering || quotaShots
         let isolatedTest = environment["ANPAI_PACKAGE_TEST_MODE"] == "1"
         self.screenshot = screenshot
+        sessionDefaults = screenshot || isolatedTest ? nil : .standard
         frameMeter = FrameMeter.logURL(in: environment).flatMap { FrameMeter.start(writingTo: $0) }
         // Rendering is temporary and must not change the user's preferences.
         let preferences = ShellPreferences(defaults: screenshot || isolatedTest ? nil : .standard)
@@ -90,7 +92,7 @@ struct AnpaiApp: App {
             WindowRoot(service: service, packaged: AppRuntime.packaged, screenshot: screenshot, frameMeter: frameMeter,
                        start: { await service.start() }) {
                 ShellView(store: store, quota: quota, preferences: preferences, state: state,
-                          ringState: ringState, ringActions: ringActions)
+                          ringState: ringState, ringActions: ringActions, sessionDefaults: sessionDefaults)
                     .task {
                         if screenshot {
                             if await Renderer.runIfAsked(store: store, quota: quota, preferences: preferences,
@@ -120,6 +122,7 @@ struct AnpaiApp: App {
                 }
             }
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1440, height: 900)
     }
 }
