@@ -14,6 +14,8 @@ STATUS = {'INVALID_REQUEST': 400, 'FORBIDDEN': 403, 'NOT_FOUND': 404, 'CONFLICT'
 
 def forward(backend, params, query, body, headers):
     validate('MessageInput', body)
+    if body.get('images'):
+        raise APIError(409, 'CONFLICT', '带图片的消息不能转发')
     who = identity(backend, headers, write=True)
     if who['bot_id'] is None:
         raise APIError(403, 'FORBIDDEN')

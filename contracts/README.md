@@ -64,11 +64,11 @@ event.emit 的 source 必须匹配插件授予的来源，trust 由认证来源�
 
 |HTTP|code|
 |---|---|
-|400|INVALID_REQUEST、UNSUPPORTED_VERSION|
+|400|INVALID_REQUEST、UNSUPPORTED_VERSION、IMAGE_REJECTED|
 |401|UNAUTHENTICATED|
 |403|FORBIDDEN、HUMAN_PROOF_REQUIRED、EVIDENCE_OUTSIDE_PROJECT|
 |404|NOT_FOUND、EVIDENCE_NOT_FOUND|
-|409|CONFLICT、IDEMPOTENCY_CONFLICT、GRAPH_OWNED、TURN_STOP_UNCONFIRMED、EVIDENCE_CHANGED、GRAPH_BINDING_MISMATCH、GRAPH_SNAPSHOT_CHANGED|
+|409|CONFLICT、IDEMPOTENCY_CONFLICT、GRAPH_OWNED、TURN_STOP_UNCONFIRMED、EVIDENCE_CHANGED、GRAPH_BINDING_MISMATCH、GRAPH_SNAPSHOT_CHANGED、IMAGE_CAPABILITY_CHANGED|
 |410|CURSOR_EXPIRED|
 |422|REVIEW_REQUIRED|
 |429|RATE_LIMITED|
@@ -128,7 +128,7 @@ run 为 argv 数组，不经 shell；超时30秒，重启后未确认动作标 u
 
 SQLite WAL；每连接 foreign_keys=ON；唯一写者为服务进程内的 `core.store`。
 复杂 definition/inputs 等字段用 JSON；对象 API 字段与 JSON 文档合起来映射同名逻辑对象。
-store.sql 是空库→v1；schema_migrations 记录版本、校验和、时间，user_version 同步。
+`store.sql` 初始化空库。运行时完成版本登记，`schema_migrations` 记录版本号、校验和、登记时间，`user_version` 与之同步。
 后续按序执行只向前迁移，每步单事务，迁移前 SQLite backup API 一致性备份并保留原库。
 失败 rollback，服务拒绝高于自身支持的数据库版本。禁止在旧服务上直接降级打开新库。
 每日备份；回滚用停服务后恢复备份，保留事件 epoch 变更，禁止通过重放动作恢复。
@@ -176,6 +176,40 @@ HTTP 假服务实现补拉限页、排他游标与 epoch 失配；WS 使用同�
 **I1 修订：**历史项可带服务填写的可选 `turn_id`（发起或产出该消息的那一轮），旧项没有该字段、形状不变；理由是窗口重开时据此认出已进历史的流式输出，不再重复显示。
 
 **M2 新增：**`GET /v1/tasks/{id}` 让丢响应后的客户端按真实 id 核对原任务，`POST /v1/messages/{mid}/forward` 让 bot 经统一通道转发并保留去重、信任上限和 hop 门禁；两者只增路由，不改旧形状。
+
+## 会话图片：上传、能力、权限与历史（聊天页第 10 单，2026-12-15）
+
+图片只在本机处理。服务只用 Python 标准库手写解析，不解码像素，不生成缩略图，不调用任何图像、识别或存储服务；图片字节只在用户明确发送时，经所选执行器离开本机。客户端（第 12 单）在本机从授权读取的原图缩放显示；若将来要服务端缩略图，须另议引入解码依赖，本契约的 `ImageRef` 不为此预留字段。
+
+**本机不外发。** 上传、校验、规范化、落盘、读取都在服务进程内完成。窗口、服务和连接器都不接受消息文本里的路径或远程图片网址；上传请求没有文件名字段，原文件名和路径从不进入服务。
+
+**能力。** `GET /v1/sessions/{id}/images/capability` 返回 `ImageCapability`，绑定会话的执行器 cli、已安装版本、模型和启动方式（`launch` 为 `new`，同一原生资源已有轮次则为 `resume`）。`state` 四选一，各有可显示的中文 `reason`：`unverified`（这个组合没有验证证据）、`unavailable`（执行器不可用，或其连接器当前版本不能传图）、`text_only`（验证过，只收文字）、`available`（`max_images` 1–4）。其余字段是产品上限：单张 4 MiB、合计 8 MiB、PNG/JPEG、长边 4096、总像素 1600 万、`batch` 固定 `all_or_nothing`（整批拒绝：任何一张不合格，整批都不发、不写消息、不建轮次，草稿保留）。发送事务内再查一次；能力变了返回 `409 IMAGE_CAPABILITY_CHANGED`，什么都不写。
+
+已验证组合表是 `core/connectors/image_support.json` 的 `combinations`，每行恰含 `cli`、`version`、`model`、`launch`、`max_images`、`formats`、`evidence`。`evidence` 至少一项，每项是 `{kind,ref,sha256,verified_at}`：`ref` 是相对该目录的路径，不带 `..`，指向隔离环境合成图识图记录（拟放 `core/connectors/image-evidence/<cli>-<version>-<model>-<launch>.json`，第 11 单写入）；加载器逐一读文件比对 `sha256`，文件缺失或被改的行作废；至少一项 `kind` 为 `isolated_recognition` 才启用。帮助文本、参数解析、退出码、静态预览都不是证据。本单没有任何行，可用的执行器一律是 `unverified`。连接器无法报告已安装版本或锁定模型时，能力绑定对应字段为 `null`，该组合不能启用图片。连接器类还要声明 `image_input = True`（第 11 单），表里有行也不会让不能传图的连接器放行。
+
+**上传。** 只接受窗口主体在本人的非外部会话里操作（`X-Anpai-Session` 一律 403）。
+
+* `POST /v1/sessions/{id}/images`，正文 `ImageUploadStart {media_type,total_bytes}`（1 字节到 4 MiB），带 `Idempotency-Key`。返回 `201 ImageUpload`：`state:"open"`、`upload_id`（32 位小写十六进制的不透明标识）、`chunk_max_bytes` 524288、`chunks`、`expires_at`。
+* `PUT /v1/sessions/{id}/images/{upload_id}/chunks/{index}`，正文 `ImageChunk {data}`，`data` 是至多 512 KiB 原始字节的 Base64（最长 699052 字符），整个 JSON 请求小于 1 MiB；不放宽全局上限。除最后一块外每块必须是 512 KiB，最后一块是余数，块数不能凑多或截断。同位置重放相同字节返回 `200 ImageChunkReceipt`，不同字节 `409 CONFLICT`。分块只落在 `<data_dir>/images/stage/<upload_id>/`，不进账本、不进备份。
+* `POST /v1/sessions/{id}/images/{upload_id}/complete`，正文 `ImageUploadComplete {sha256}`（客户端上传字节的摘要）。服务按序拼回，核对总字节数和摘要，再做校验和规范化，然后写文件、签发引用，返回 `state:"completed"` 的 `ImageUpload`，`image` 是 `ImageInfo {id,sha256,media_type,width,height,bytes}`（`sha256` 是规范化后字节的摘要）。分块没到齐返回 `409 CONFLICT`；过期返回 `410 CURSOR_EXPIRED`。账本只记摘要、尺寸和状态，从不记字节或 Base64。
+
+**校验与规范化（标准库手写，不解码像素）。** 先看文件签名，声明的 `media_type` 必须和签名一致；伪扩展名报 `IMAGE_REJECTED`。PNG：逐块校验 CRC，`IHDR` 的位深和颜色类型合法，长边 ≤ 4096、每张总像素 ≤ 1600 万，支持普通与 Adam7 交错；拼接 `IDAT` 用 zlib 完整解到各扫描行的规定字节数，筛选字节必须是 0–4；出现 `acTL` 按动图拒绝；未知关键块拒绝。规范化只保留 `IHDR`、`PLTE`、`tRNS`、`IDAT`、`IEND` 和色彩块（`cHRM`、`gAMA`、`sRGB`），像素字节原样复制不重编码，文本、时间、物理尺寸、ICC、EXIF 全部丢弃。JPEG：只接受 8 位、1 或 3 分量的 Huffman 基线、扩展和渐进式；逐段核对长度、量化表、Huffman 表、扫描头，并把每个扫描的熵编码数据解到恰好那么多块（含重启标记、渐进式逐次逼近），结尾必须正好是 `EOI`；算术编码、无损、多帧、4 分量、结尾后还有数据都拒绝。规范化丢掉全部 `APPn` 和 `COM`（GPS、内嵌缩略图、XMP、ICC、注释）；`EXIF` 方向不是 1 时写回只含方向标签的最小 `APP1`，保留方向。规范化后的字节摘要就是 `ImageInfo.sha256`。任何一项不合格，这张图按 `400 IMAGE_REJECTED` 拒绝，客户端据此整批拒绝。
+
+**权限与读取。** `GET /v1/sessions/{id}/images/{image_id}` 返回 `ImageContent`（规范化原图的 Base64），读取前复算摘要，不符返回 `409 CONFLICT`。读取只开给窗口主体；会话回调（`X-Anpai-Session`）没有图片路由，一律 403，连接器从服务拿受控副本、不经 HTTP 读图。伪造或不存在的引用、别的会话的图、已过期回收的图都是 `404 NOT_FOUND`，不泄漏存在性。文件放在 `<data_dir>/images/orig/<摘要前两位>/<摘要>.<png|jpg>`，目录 0700、文件 0600，拒绝符号链接、硬链接和非本人文件；引用里没有路径，连接器的临时副本（第 11 单）也不依赖这里的路径。
+
+**发送与历史。** `POST /v1/sessions/{id}/messages` 的 `MessageInput` 新增可选 `images`（1–4 个 `ImageRef {id,sha256}`，有序）；`body_ref` 和 `images` 至少一个。纯图片时省略 `body_ref`，服务用正文同一路径写入规范空正文并保留正文校验；既无文字又无图片是 400。带图发送在同一事务里：复核能力、逐个核对引用（必须属于本会话、本主体、`ready`、未过期、摘要与客户端记录一致，合计 ≤ 8 MiB）、写消息、建轮次、按顺序绑定引用、开一条 `turn_image_delivery`（`pending`）。引用不能把文字当图片，也不能跨会话或跨人复用（403）；同一张图绑到第二条消息是 `400 IMAGE_REJECTED`。转发接口遇到 `images` 返回 `409 CONFLICT`，外部事件和后台路径不传图。
+
+带 `images` 的发送请求声明了图片能力，回执带有 `Message.images` 和 `SessionTurn.delivery`。读取历史时用 `X-Anpai-Features: images` 获取 `Message.images`，读取轮次时用相同请求头获取 `SessionTurn.delivery {state,reason?}`（`GET /v1/sessions/{id}/turns/{turn_id}`）。现有流事件保持原形状。不带头的旧客户端读到的形状和以前完全一样；旧服务按旧 schema 拒绝 `images`（`body_ref` 必填、无此字段），所以旧服务不允许带图发送。
+
+**交付状态分开。** `delivery.state`：`pending`（已入账，等待执行器）、`delivered`（执行器确认收下图片）、`rejected`（已入账未交付：执行器拒绝或当前不能传图，轮次以 `IMAGES_NOT_DELIVERED` 失败，图文保留供显式重试，整批拒绝）、`unconfirmed`（送达未确认，等人核对，不自动重发）。只有 `pending → 任意` 和 `unconfirmed → delivered|rejected|unconfirmed`，数据库触发器保证。同键同内容重放返回原回执且只派发一次；同键重试时，可重新上传并用新的引用提交。同一请求比较原消息字段和有序的规范化摘要，摘要或顺序变了返回 `409 IDEMPOTENCY_CONFLICT`。已入账时返回原回执，新的上传仍未绑定。核对时按原请求标识确认回执，再匹配历史里的图片顺序和摘要。
+
+**保留与回收。** 未绑定（`ready`）的上传 24 小时过期，分块暂存一并删除；同一会话未绑定合计上限 64 MiB、同一主体 256 MiB，超出返回 `429 RATE_LIMITED`，防止占满磁盘。已入账的图随历史长期保留，回收只删没有任何活行引用的文件。服务启动时清理中断留下的暂存目录和无主文件，并将待交付轮次标为送达未确认。运行期间每分钟回收过期上传。客户端在送达确认前保留原字节；重试一律重新上传，旧的未绑定上传自己过期。应用重启后图片草稿不恢复。重启前送达未确认的请求按原标识核对，客户端只在用户明确重试时发起上传。
+
+**四个不同的结果。** 能力变化：发送前 `409 IMAGE_CAPABILITY_CHANGED`，零写入。写入中断：上传未完成或服务中途重启，`complete` 返回 `409 CONFLICT` 或 `410 CURSOR_EXPIRED`，客户端重新上传。已入账未交付：消息和轮次已提交，`delivery.state = rejected`，不重发文字。送达未确认：`unconfirmed`，按原请求标识核对，不自动重发。
+
+**不泄漏。** 日志、诊断、遥测和错误文本只有固定中文原因，不含图片字节、Base64、原文件路径或元数据；账本和幂等记录只存摘要。
+
+**理由：**按会话分块才能既守住 1 MiB 全局上限又传 4 MiB 图片；能力绑定版本、模型和启动方式并要证据，才不会把没验证过的组合说成能看图；引用不透明且绑定会话和主体，才做得到跨人、跨会话和过期都拒绝。
 
 ## 本机人类证明桥与调用者权限（P1-2）
 
@@ -297,6 +331,10 @@ external 的所有阶段均 `shadow=true, executed=false`。allow 只产生 shad
 每次发送返回 `SessionSendReceipt`，包含持久的 turn id；`GET /v1/sessions/{id}/turns/{turn_id}` 查询状态。服务受理打断时将 turn 原子标为 `cancel_pending`，这只是请求已受理，不是停稳回执。可信连接器收到该执行的取消回执，或可信进程监管确认旧执行及其子进程已停止且不再能写原生会话、文件等资源时，保存 `turn_stop_evidence`，再转为 `interrupted`。单纯停止或隔离输入通道不能证明旧执行停止写入。
 
 同一 native resource 上，只要旧轮为 running、cancel_pending，或 unknown 尚未解决，就不得开始新一轮写入，连同一租约持有者和续接出的其他 Session 也不例外。发送时在消息入账、创建 turn 和占用资源的同一事务检查；实际发给 CLI 前再次检查。未满足时返回 `409/TURN_STOP_UNCONFIRMED`，不追加消息或创建 turn。取消请求后的正文、工具、usage、done 和 error 仍归原 turn，标 `late=true`，不能使该轮成功；回执后的迟到事件仍归原 turn 留证，不能算入新轮。`session.output` 和 `session.turn_event` 均带 turn_id/late；客户端按服务给的身份归属，不按到达时间猜轮次。
+
+`SessionTurn` 可选带 `ended_at`（服务 UTC 时间）、`duration_ms`（非负整数毫秒）、`duration_source`（`native` 或 `service`）。成功、明确失败或确认停稳时，在更新状态的同一事务写入计时和流事件。成功和失败的计时字段在 `session.turn_event` 的 `data` 顶层。确认停稳时，在原有 `session.state` 的 `data.interrupted_turn` 附上结算的轮次。实时和重放中的数值与按 `session_id`、`turn_id` 查到的记录一致。
+
+服务优先采用受管连接器绑定到同一轮的整轮毫秒值，其次采用有明确单位的同轮起止差，再从服务记录的创建时间算到结算。普通消息、工具及调用方提供的字段不参与结算。服务时钟异常时省略 `ended_at`。缺少可靠时长时省略 `duration_ms` 和 `duration_source`。运行中、取消待定及未知轮次没有计时字段，迟到事件也不携带计时。v4 升级保留既有 `started_at` 和状态，旧记录的计时列留空。终态触发器禁止改写计时列。
 
 连接器超时拿不到回执时将 turn 和相关 Session/Run 标为 unknown，禁止自动重派和新写入，不能凭超时解除门禁。旧轮保持 unknown；可信连接器或监管进程先保存回执或执行已停且不能再写的证据，再由受信原生 UI 验证 owner 身份并显式确认处理；服务按既有签名桥续接流程，在同一事务消费绑定证明、记录 `turn_unknown_resolutions` 并创建新 Session。只有输入通道隔离、lease 过期、重启或能重新打开会话均不算停稳证据；没有证据就持续阻止写入。重启时 cancel_pending 同样转 unknown。已结束或 unknown 轮次的迟到事件仍留在原轮，不自动改判。Claude 的 message_stop/exit 0 不能单独证明成功，需最终非错误 result；Kimi end_turn 不证明工具成功，另看 tool 状态。Kimi 取消后的 usage_update 是上下文 used/size，不是本轮计费 token；未报告的输入和输出 token 用 null，不填 0。
 

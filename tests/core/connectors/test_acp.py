@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.connectors import ConnectorError, LeaseGate, Session
 from core.connectors.acp import ACPConnector
@@ -176,6 +176,40 @@ if current and current.get("mode") == "receipt_hang":
     while True:
         time.sleep(1)
 '''
+
+
+# Independent image handshake peer. Record method names and byte counts only.
+IMAGE_FAKE = r"""
+import json, sys
+mode, model = sys.argv[1], sys.argv[-2]
+for line in sys.stdin.buffer:
+    request = json.loads(line)
+    method = request["method"]
+    with open("requests", "a") as log:
+        print(method, len(line), file=log)
+    if method == "initialize":
+        caps = {"loadSession": mode != "no-load"}
+        if mode != "missing":
+            caps["promptCapabilities"] = {"image": {"false": False, "truthy": 1}.get(mode, True)}
+        result = {"protocolVersion": 1, "agentCapabilities": caps}
+    elif method in ("session/new", "session/load"):
+        result = {"sessionId": "other" if mode == "foreign" else "native",
+                  "configOptions": [{"id": "model", "currentValue": "other" if mode == "wrong" else model}]}
+        if mode == "no-model":
+            result.pop("configOptions")
+    elif method == "session/set_mode":
+        result = {}
+        if mode == "switched":
+            update = {"sessionUpdate": "config_option_update",
+                      "configOptions": [{"id": "model", "currentValue": "other"}]}
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update",
+                              "params": {"sessionId": "native", "update": update}}), flush=True)
+    elif method == "session/prompt":
+        result = {"stopReason": "refusal"}
+    else:
+        raise AssertionError(method)
+    print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
+"""
 
 
 class LeaseStatus:
@@ -549,6 +583,61 @@ class ACPTests(unittest.TestCase):
         self.assertTrue(turn.stopped)
 
 
+class ACPImageTests(unittest.TestCase):
+    def run_peer(self, mode, images, *, resume=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = ACPConnector(LeaseGate(LeaseStatus()), model="fixture",
+                               command=(sys.executable, "-u", "-c", IMAGE_FAKE, mode), turn_timeout=4)
+            session = Session("s", tmp, "resource", "native" if resume else None)
+            turn = cli.send(session, "t", "比较", lease_id="window", generation=1,
+                            principal="owner", images=images)
+            turn.wait(6)
+            self.assertTrue(turn.stopped)
+            calls = [line.split() for line in Path(tmp, "requests").read_text().splitlines()]
+            return turn, {name: int(size) for name, size in calls}
+
+    def test_no_prompt_without_image_capability_and_locked_model(self):
+        for mode in ("missing", "false", "truthy", "no-load", "foreign", "wrong", "no-model", "switched"):
+            with self.subTest(mode=mode):
+                images = Mock()
+                turn, calls = self.run_peer(mode, images)
+                self.assertNotIn("session/prompt", calls)
+                self.assertFalse(turn.prompt_sent)
+                self.assertEqual(turn.state, "failed")
+                images.reject.assert_called_once()
+                images.blocks.assert_not_called()
+
+    def image_input(self):
+        import base64
+        from tests.core.backend.test_images import png
+
+        images = Mock()
+        images.blocks.return_value = [dict(type="text", text="比较"),
+                                      dict(type="image", mimeType="image/png",
+                                           data=base64.b64encode(png(1, 1)).decode("ascii"))]
+        return images
+
+    def test_changed_before_first_write_fails_without_fencing_explicit_retry(self):
+        images = self.image_input()
+        images.check.side_effect = [None, None, ConnectorError("IMAGES_NOT_DELIVERED")]
+        turn, calls = self.run_peer("changed", images)
+        self.assertNotIn("session/prompt", calls)
+        self.assertFalse(turn.prompt_sent)
+        self.assertEqual((turn.state, turn.session.state), ("failed", "idle"))
+
+    def test_prompt_byte_guard_and_explicit_refusal(self):
+        images = self.image_input()
+        turn, calls = self.run_peer("refusal", images, resume=False)
+        self.assertIn("session/new", calls)
+        self.assertEqual(turn.state, "failed")
+        images.reject.assert_called_once()
+        images.blocks.assert_called_once_with("acp", "比较")
+        frame = images.check_size.call_args.args[0]
+        self.assertEqual(len(frame), calls["session/prompt"])
+        self.assertEqual(json.loads(frame)["params"]["prompt"], images.blocks.return_value)
+        self.assertNotIn(images.blocks.return_value[1]["data"], repr(list(turn.read())))
+
+
 @unittest.skipUnless(os.environ.get("ANPAI_REAL_KIMI") == "1", "opt in: ANPAI_REAL_KIMI=1 (at most 2 prompts)")
 class RealKimiTests(unittest.TestCase):
     def test_18_real_stream_and_native_load(self):
@@ -573,3 +662,21 @@ class RealKimiTests(unittest.TestCase):
                 events = list(turn.read(timeout=1))
                 self.assertIn(marker, "".join(e["data"]["chunk"] for e in events if e["type"] == "session.output"))
                 self.assertIsNotNone(session.native_id)
+
+
+class KimiTimingTests(unittest.TestCase):
+    def test_replay_and_prompt_metadata_are_not_turn_timing(self):
+        from core.connectors.acp import _Turn
+        cli = ACPConnector(LeaseGate(None), model="test-model")
+        for fields in ({}, {"usage": {"inputTokens": 5}}, {"_meta": {"durationMs": 430}}):
+            turn = _Turn("t", Session("s", ".", "r", "native"), expected=(4,))
+            cli._notification(turn, dict(method="session/update", params=dict(
+                sessionId="native", update=dict(sessionUpdate="agent_message_chunk",
+                                                durationMs=123, content=dict(type="text", text="old")))))
+            self.assertTrue(turn.events.empty())
+            turn.prompted = True
+            cli._map(turn, dict(jsonrpc="2.0", id=4, result=dict(stopReason="end_turn", **fields)),
+                     "", "test-model", None, None, None)
+            self.assertEqual(turn.state, "succeeded")
+            self.assertIsNone(turn.native_timing)
+            self.assertNotIn("duration", repr(turn.receipt_payload))

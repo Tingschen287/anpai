@@ -194,7 +194,7 @@ struct APIClientTests {
     }
     @Test func allStreamTypesRoundTripAndRejectInvalidEnvelope() throws {
         let events = try eventFixtures()
-        #expect(events.count == 16)
+        #expect(events.count == 19)
         for event in events {
             #expect(try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONEncoder().encode(event)) == event)
         }

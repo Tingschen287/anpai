@@ -15,13 +15,17 @@ from pathlib import Path
 
 from core.backend import Connector, ConnectorError as Refused
 from core.backend.events import atomic
-from core.backend.sessions import HandoffWriteError, InterruptNotDispatched, record_process, rerun_input_guard, session_view
+from core.backend.sessions import (
+    HandoffWriteError, InterruptNotDispatched, NativeTurnTiming, native_completion, record_process,
+    rerun_input_guard, session_view,
+)
 from core.store import StoreError
 from core.store.sqlite import SUPERVISOR_TYPES
 
 from ._environment import child_environment
 from ._supervisor_launch import SUPERVISOR_CAPABILITIES, SwitchProbe, supervisor_managed_policy_reason
 from .claude import ClaudeConnector, ConnectorError, LeaseGate, Session
+from .image_input import ImageInput, safe_output
 from .policy import account_home, verified_external_directory
 
 EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
@@ -54,9 +58,21 @@ class CLIProbe:
         self.search_directories = tuple(os.path.normpath(os.path.join(startup_directory, path))
                                         for path in search_directories)
         self.resolved = None
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.cached = None
         self.timeout = 2
+        self.codex_task_timing = False
+        self._version = None
+
+    def image_launch(self):
+        """Read the executable and parsed version from the same probe result."""
+        with self.lock:
+            command, reason = self.check()
+            return (None, None) if reason else (command, self._version)
+
+    @property
+    def version(self):
+        return self.image_launch()[1]
 
     @staticmethod
     def _executable_stat(path):
@@ -74,6 +90,12 @@ class CLIProbe:
             if info is not None:
                 return path, info
         return None, None
+
+    def launch_info(self):
+        """Snapshot the version capability under the same lock as the command."""
+        with self.lock:
+            command, reason = self.check()
+            return command, reason, self.codex_task_timing
 
     def check(self):
         """Return the command and its probe result for discovery and for launching."""
@@ -97,6 +119,8 @@ class CLIProbe:
                 previous, expires, reason = self.cached
                 if previous == fingerprint and time.monotonic() < expires:
                     return command, reason
+            self.codex_task_timing = False
+            self._version = None
             reason = self._probe([*command, '--version'])
             self.cached = (fingerprint, time.monotonic() + 60, reason)
             return command, reason
@@ -115,6 +139,16 @@ class CLIProbe:
             return f'{prefix} exited with status {result.returncode}'
         if not result.stdout.strip():
             return f'{prefix} produced no version output'
+        # Never use arbitrary banner text (or a guessed version) as a capability key.
+        banners = {
+            'claude': rb'([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\)',
+            'codex': rb'codex-cli ([0-9]+\.[0-9]+\.[0-9]+)',
+            'acp': rb'(?:kimi(?:, version)? |Kimi Code (?:CLI )?v?)([0-9]+\.[0-9]+\.[0-9]+)',
+            'grok': rb'grok ([0-9]+\.[0-9]+\.[0-9]+)(?: \([a-f0-9]+, public [0-9.]+\) \[unified\])?',
+        }
+        match = re.fullmatch(banners[self.cli], result.stdout.strip()) if self.cli in banners else None
+        self._version = match[1].decode('ascii') if match else None
+        self.codex_task_timing = self.cli == 'codex' and result.stdout.strip() == b'codex-cli 0.177.4'
 
 
 def workspace_directory(workspace, workdir):
@@ -128,6 +162,7 @@ class ClaudeCode(Connector):
     """Human workdirs are in the workspace; event workdirs are under the data directory."""
 
     external_isolation = 'tool_policy'
+    image_input = True
 
     def __init__(self, store, workspace, *, check_executable=False, default_triage=False, **options):
         gate = LeaseGate(store.lease_status)
@@ -143,6 +178,21 @@ class ClaudeCode(Connector):
         self.store = store
         self.sessions = {}  # backend session id -> ClaudeConnector Session
         self.switch_probe = SwitchProbe()
+        self.probe = None
+        self._configured_version = None
+        if check_executable and len(self.claude.command) == 1:
+            executable = self.claude.command[0]
+            if os.path.isabs(executable):
+                self.probe = CLIProbe('claude', executable, ('/',))
+
+    @property
+    def version(self):
+        return self.probe.version if self.probe is not None else self._configured_version
+
+    @version.setter
+    def version(self, version):
+        # Custom adapters may publish a display version. Never override a native probe.
+        self._configured_version = version
 
     def unavailable_reason(self):
         if self.check_executable:
@@ -267,9 +317,14 @@ class ClaudeCode(Connector):
                 session._rerun_input_guard = guard
                 turn._rerun_async_input = True
             try:
+                if vars(turn).get('images'):
+                    command = options.get('restricted_command', self.claude.command)
+                    options['images'] = ImageInput(turn, session, command)
                 handle = self.claude.send(session, turn.id, text, lease_id=turn.handle[0],
                                           generation=turn.handle[1], principal=turn.principal, **options)
             except (ConnectorError, ValueError) as exc:
+                if vars(turn).get('images'):
+                    return turn.image_delivery('rejected', getattr(exc, 'reason', None))
                 if 'refresh_input_lease' in options and not turn.input_confirmed:
                     turn.backend.inbox.log_launch_error('connector_send', type(exc))
                 payload = {'code': getattr(exc, 'code', 'INVALID_REQUEST')}
@@ -314,6 +369,7 @@ class ClaudeCode(Connector):
     @staticmethod
     def _pump(turn, handle, *, bind_native=False):
         final = {}
+        images = vars(handle).get('images')
 
         def abandoned():
             """Backend.close() is waiting for this thread: a CLI that may still run is left
@@ -323,7 +379,10 @@ class ClaudeCode(Connector):
         try:
             if abandoned():
                 return
-            for event in handle.read():
+            events = handle.read()
+            if images is not None:
+                events = safe_output(events, _CLOSING, images.encodings)
+            for event in events:
                 if abandoned():
                     return
                 if event is _CLOSING:
@@ -364,6 +423,15 @@ class ClaudeCode(Connector):
         if getattr(turn, 'inbox_item_id', None) and not turn.input_confirmed:
             if diagnostic := getattr(handle, 'launch_error', None):
                 turn.backend.inbox.log_launch_error(*diagnostic)
+        if images is not None and handle.stopped and handle.drained.is_set():
+            images.cleanup()
+            handle.images = None
+            if handle.cancel_at is None and (images.rejection or handle.process is None):
+                if handle.process is None:
+                    # Spawn never happened. Do not strand the driver in unknown.
+                    with turn.backend.store._lock:
+                        handle.state, handle.session.state = 'failed', 'idle'
+                return turn.image_delivery('rejected', images.rejection)
         if state == 'unknown':
             from ._run_stop import record_unknown_stop
             record_unknown_stop(turn, handle)
@@ -384,13 +452,25 @@ class ClaudeCode(Connector):
             evidence['started'] = False
         attempting_stop = state == 'interrupted' and handle.stopped
         try:
-            if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
-                return
-            attempting_stop = False
-            model = getattr(handle, '_a19_actual_model', None)
-            if isinstance(model, str) and model and not final.get('model'):
-                final = {**final, 'model': model}
-            turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
+            # The managed driver attaches typed metadata to the drained handle.
+            # Report and tool payloads are separate from this trusted channel.
+            native_timing = getattr(handle, 'native_timing', None)
+            codex_timing = getattr(handle, 'codex_timing', None)
+            if type(native_timing) is NativeTurnTiming or codex_timing is not None:
+                if (handle.session.id, handle.id) != (turn.session['id'], turn.id):
+                    native_timing = None
+                elif state in ('succeeded', 'failed') and codex_timing is not None:
+                    native_timing = codex_timing.resolve(handle)
+            with native_completion(native_timing):
+                if attempting_stop and turn.stopped(handle.stop_kind, {**final, **evidence}):
+                    return
+                attempting_stop = False
+                model = getattr(handle, '_a19_actual_model', None)
+                if images is not None and model != handle.session.model:
+                    model = None
+                if isinstance(model, str) and model and not final.get('model'):
+                    final = {**final, 'model': model}
+                turn.finish(state if state in ('succeeded', 'failed') else 'unknown', final)
         except OSError as exc:
             evidence_failed = not isinstance(exc, HandoffWriteError)
             if evidence_failed and not attempting_stop:

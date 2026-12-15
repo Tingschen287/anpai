@@ -180,6 +180,41 @@ if mode == "receipt_exit1":
 '''
 
 
+# Synthetic 2.0.13 Messages stream. The parent supplies complete wire records.
+MESSAGES_FAKE = r"""import json
+from pathlib import Path
+import signal
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print(VERSION)
+    sys.exit(VERSION_EXIT)
+assert args[args.index("--permission-mode") + 1] == "default"
+assert "--yolo" not in args and "--always-approve" not in args
+prompt = json.loads(Path(args[args.index("--prompt-file") + 1]).read_text())
+flag = "--session-id" if "--session-id" in args else "--resume"
+sid = args[args.index(flag) + 1]
+with Path("messages-calls.jsonl").open("a") as log:
+    print(json.dumps(dict(format=args[args.index("--output-format") + 1], flag=flag, sid=sid)), file=log)
+
+def emit(records):
+    for record in records:
+        print(json.dumps(record).replace("SYNTHETIC_SESSION", sid), flush=True)
+
+def cancel(*_):
+    emit(prompt.get("cancel", []))
+    sys.exit(130)
+
+signal.signal(signal.SIGINT, cancel)
+emit(prompt["records"])
+if "cancel" in prompt:
+    while True:
+        signal.pause()
+sys.exit(prompt.get("exit_code", 0))
+"""
+
+
 class LeaseStatus:
     """Service lease double: window/terminal share one fenced input resource."""
     def __init__(self):
@@ -238,6 +273,326 @@ class GrokTests(InterruptChecks, unittest.TestCase):
     def calls(self):
         path = Path(self.tmp.name, "fake-calls.jsonl")
         return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+    def install_messages(self, version="grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]",
+                         version_exit=0):
+        executable = Path(self.bin.name, "grok")
+        executable.write_text(f"#!{sys.executable}\nVERSION = {version!r}\n"
+                              f"VERSION_EXIT = {version_exit}\n" + MESSAGES_FAKE)
+        executable.chmod(0o700)
+        self.cli.command = (str(executable),)
+        return executable
+
+    def messages_calls(self):
+        return [json.loads(line) for line in Path(self.tmp.name, "messages-calls.jsonl").read_text().splitlines()]
+
+    @staticmethod
+    def frame(kind, **fields):
+        return dict(type=kind, session_id="SYNTHETIC_SESSION", **fields)
+
+    def init_frame(self):
+        return self.frame("system", subtype="init", permissionMode="default")
+
+    def result_frame(self, **fields):
+        values = dict(subtype="success", is_error=False, stop_reason="end_turn",
+                      duration_ms=7123, duration_api_ms=51, result="",
+                      usage=dict(input_tokens=7, output_tokens=3, cache_read_input_tokens=11,
+                                 cache_creation_input_tokens=2), num_turns=2)
+        return self.frame("result", **(values | fields))
+
+    def message_frame(self, role, content, **fields):
+        return self.frame(role, message=dict(role=role, content=content, **fields),
+                          parent_tool_use_id=None)
+
+    @staticmethod
+    def payloads(events, kind):
+        return [e["data"]["payload"] for e in events if e["data"].get("kind") == kind]
+
+    def test_image_preflight_failure_closes_pipe_before_spawn(self):
+        images = mock.Mock()
+        images.paths.return_value = ["/one.png"]
+        self.session._rerun_input_guard = guard = mock.Mock()
+        prompt = self.cli._write_prompt("图")
+        self.addCleanup(self.cli._discard, prompt)
+        with (mock.patch.object(self.cli, "_write_prompt", return_value=prompt),
+              mock.patch("core.connectors.grok.subprocess.Popen") as launch):
+            self.session.external = True
+            with self.assertRaisesRegex(ConnectorError, "EXTERNAL_ISOLATION_UNAVAILABLE"):
+                self.cli.send(self.session, "external", "图", images=images, **self.lease())
+            self.session.external = False
+            self.authority.valid = False
+            with self.assertRaises(ConnectorError):
+                self.cli.send(self.session, "stale", "图", images=images, **self.lease())
+            images.paths.assert_not_called()
+            self.authority.valid = True
+            images.check.side_effect = ConnectorError("IMAGES_NOT_DELIVERED")
+            with self.assertRaisesRegex(ConnectorError, "IMAGES_NOT_DELIVERED"):
+                self.cli.send(self.session, "changed", "图", images=images, **self.lease())
+            launch.assert_not_called()
+        guard.expect.assert_called_once_with(len("图".encode()))
+        self.assertEqual(images.method_calls, [mock.call.paths(), mock.call.check_size("图".encode()),
+                                              mock.call.check()])
+        self.assertEqual((prompt.read_fd, prompt.fd), (None, None))
+        self.assertEqual(self.session.state, "idle")
+        self.assertIsNone(self.session.turn)
+
+    def test_image_only_prompt_passes_write_gate_before_pipe_eof(self):
+        fake = """
+import json, sys
+from pathlib import Path
+args = sys.argv
+assert Path(args[args.index("--prompt-file") + 1]).read_bytes() == b""
+print(json.dumps(dict(type="end", sessionId=args[args.index("--session-id")+1], stopReason="end_turn")))
+"""
+        self.cli.command = (sys.executable, "-c", fake)
+        images = mock.Mock()
+        images.paths.return_value = ["/one.png"]
+        with mock.patch.object(self.gate, "write", wraps=self.gate.write) as write:
+            turn = self.cli.send(self.session, "only", "", images=images, **self.lease())
+            self.turns.append(turn)
+            self.assertEqual(turn.wait(5), "succeeded")
+            write.assert_called_once_with(turn, mock.ANY, b"", check_running=True)
+        images.check_size.assert_called_once_with(b"")
+        self.assertEqual(images.check.call_count, 2)  # Pre-spawn and first write.
+
+    def test_image_rejection_requires_explicit_error_in_either_protocol(self):
+        from core.connectors.grok import _GrokTurn
+        self.session.native_id = "synthetic-native"
+        for code in ("unsupported_image", "other"):
+            for output, record in (
+                ("streaming-json", dict(type="error", code=code, message="unsupported_image")),
+                ("streaming-messages-json", dict(type="result", session_id=self.session.native_id,
+                     is_error=True, subtype="error_during_execution", error=dict(code=code))),
+            ):
+                with self.subTest(code=code, output=output):
+                    turn = _GrokTurn("images", self.session, output_format=output)
+                    turn.images = mock.Mock()
+                    self.cli._map(turn, record)
+                    self.assertEqual(turn.images.reject.called, code == "unsupported_image")
+
+    def test_messages_version_selection_refreshes_after_binary_replacement(self):
+        for version, exit_code, expected in (
+            ("grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]", 0, "streaming-messages-json"),
+            ("grok 2.0.13", 0, "streaming-messages-json"),
+            ("grok 2.0.12", 0, "streaming-json"),
+            ("grok 2.0.14", 0, "streaming-json"),
+            ("grok 2.0.13-dev", 0, "streaming-json"),
+            ("grok 2.0.13 (unverified, public 1.0.104) [unified]", 0, "streaming-json"),
+            ("grok 2.0.13\nmore output", 0, "streaming-json"),
+            ("", 0, "streaming-json"),
+            ("grok 2.0.13", 1, "streaming-json"),
+        ):
+            with self.subTest(version=version, exit_code=exit_code):
+                self.install_messages(version, exit_code)
+                records = (
+                    [self.init_frame(), self.result_frame()]
+                    if expected == "streaming-messages-json" else
+                    [dict(type="end", sessionId="SYNTHETIC_SESSION", stopReason="end_turn",
+                          duration_ms=9999)]
+                )
+                turn = self.send(records=records)
+                self.output(turn)
+                self.assertEqual(turn.state, "succeeded")
+                self.assertEqual(self.messages_calls()[-1]["format"], expected)
+                self.assertEqual(turn.native_timing is not None, expected == "streaming-messages-json")
+        self.assertEqual(len(self.messages_calls()), len(self.turns))
+
+    def test_messages_first_resume_text_tools_and_usage(self):
+        self.install_messages()
+        start = self.message_frame("assistant", [
+            dict(type="text", text="中文🙂"),
+            dict(type="thinking", thinking="private-thought", duration_ms=600),
+            dict(type="tool_use", id="a", name="read_file", input={"path": "synthetic"}),
+            dict(type="tool_use", id="b", name="read_file", input={}),
+            dict(type="tool_use", id="unpaired", name="read_file", input={}),
+        ], id="response-1", usage={"input_tokens": 900})
+        results = self.message_frame("user", [
+            dict(type="tool_result", tool_use_id="orphan", content="orphan"),
+            dict(type="tool_result", tool_use_id="b", content="Permission denied", is_error=True),
+            dict(type="tool_result", tool_use_id="a", content="Synthetic file", is_error=False),
+        ])
+        end = self.message_frame("assistant", [dict(type="text", text="\n第二行")],
+                                 id="response-2", usage={"input_tokens": 800})
+        partial = self.frame("stream_event", parent_tool_use_id=None,
+                             event=dict(type="content_block_delta", index=0,
+                                        delta=dict(type="text_delta", text="中文🙂")))
+        child = dict(start, parent_tool_use_id="a", message=dict(start["message"],
+                     content=[dict(type="text", text="child-output")]))
+        child_result = dict(self.result_frame(duration_ms=123), parent_tool_use_id="a",
+                            session_id="child-session")
+        turn = self.send(records=[self.init_frame(), partial, child, child_result, start, start,
+                                  results, results, end, self.result_frame(result="\n第二行")])
+        events, body = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual([c["chunk"] for c in body], ["中文🙂", "\n第二行"])
+        self.assertEqual([c["offset"] for c in body], [0, len("中文🙂".encode())])
+        self.assertEqual([p["toolCallId"] for p in self.payloads(events, "tool_call")], ["a", "b", "unpaired"])
+        tools = self.payloads(events, "tool_result")
+        self.assertEqual([(p["toolCallId"], p["status"]) for p in tools],
+                         [("b", "failed"), ("a", "completed")])
+        self.assertEqual(tools[0]["rawOutput"], "Permission denied")
+        self.assertEqual(self.payloads(events, "usage"), [dict(input_tokens=7, output_tokens=3,
+                                                              context_used=None, context_size=None)])
+        done, = self.payloads(events, "done")
+        self.assertEqual((done["cache_read_input_tokens"], done["cache_creation_input_tokens"]), (11, 2))
+        self.assertEqual(done["num_turns"], 2)
+        self.assertEqual(turn.native_timing.milliseconds({"session_id": turn.session.id, "id": turn.id}), 7123)
+        self.assertNotIn("duration", str(events))
+        self.assertNotIn("private-thought", str(events))
+        self.assertNotIn("child-output", str(events))
+
+        cached_miss = dict(input_tokens=20, output_tokens=6, cache_read_input_tokens=0,
+                           cache_creation_input_tokens=0)
+        thinking = self.message_frame("assistant", [dict(type="thinking", thinking="transient")], id="thought")
+        second = self.send(records=[self.init_frame(), thinking,
+                                    self.result_frame(result="续接", duration_ms=82, usage=cached_miss)])
+        events, body = self.output(second)
+        self.assertEqual(second.state, "succeeded")
+        self.assertEqual([c["chunk"] for c in body], ["续接"])
+        self.assertEqual(self.payloads(events, "usage")[0]["input_tokens"], 20)
+        self.assertEqual(self.payloads(events, "done")[0]["cache_read_input_tokens"], 0)
+        self.assertEqual(second.native_timing.duration_ms, 82)
+        first_call, second_call = self.messages_calls()
+        self.assertEqual((first_call["flag"], second_call["flag"]), ("--session-id", "--resume"))
+        self.assertEqual(first_call["sid"], second_call["sid"])
+
+    def test_messages_keeps_final_text_after_tool_result(self):
+        self.install_messages()
+        opening, checking, final = "准备。", "核对🙂", "\n最终正文"
+        intro = self.message_frame("assistant", [dict(type="text", text=opening)], id="intro")
+        call = self.message_frame("assistant", [
+            dict(type="text", text=checking),
+            dict(type="tool_use", id="read-1", name="read_file", input={}),
+        ], id="tool")
+        tool_result = self.message_frame("user", [
+            dict(type="tool_result", tool_use_id="read-1", content="synthetic", is_error=False)
+        ])
+        for terminal_text, remaining in (
+            (final, final),
+            (checking + final, final),
+            (opening + checking + final, final),
+            (checking, ""),
+            (opening + checking, ""),
+        ):
+            with self.subTest(terminal_text=terminal_text):
+                turn = self.send(records=[self.init_frame(), intro, call, tool_result,
+                                          self.result_frame(result=terminal_text)])
+                events, body = self.output(turn)
+                self.assertEqual(turn.state, "succeeded")
+                expected = [opening, checking] + ([remaining] if remaining else [])
+                self.assertEqual([chunk["chunk"] for chunk in body], expected)
+                if remaining:
+                    self.assertEqual(body[-1]["offset"], len((opening + checking).encode()))
+                    self.assertGreater(
+                        next(i for i, event in enumerate(events) if event["data"] == body[-1]),
+                        next(i for i, event in enumerate(events) if event["data"].get("kind") == "tool_result"),
+                    )
+                self.assertEqual(len(self.payloads(events, "done")), 1)
+
+    def test_messages_duration_fallback_and_missing_usage(self):
+        self.install_messages()
+        reasons = (None, True, -1, 1.5, "7123", 1 << 63)
+        for duration in reasons:
+            with self.subTest(duration=duration):
+                result = self.result_frame(duration_ms=duration, usage=dict(input_tokens=0, output_tokens=0,
+                    cache_read_input_tokens=0, cache_creation_input_tokens=0))
+                if duration is None:
+                    del result["duration_ms"]
+                turn = self.send(records=[self.init_frame(), result])
+                events, _ = self.output(turn)
+                self.assertEqual(turn.state, "succeeded")
+                self.assertIsNone(turn.native_timing)
+                self.assertIsNone(self.payloads(events, "usage")[0]["input_tokens"])
+                self.assertIsNone(self.payloads(events, "done")[0]["cache_read_input_tokens"])
+        for records in ([self.result_frame()], [self.init_frame(), self.init_frame(), self.result_frame()],
+                        [self.init_frame(), self.result_frame(), self.result_frame(duration_ms=45)]):
+            turn = self.send(records=records)
+            events, _ = self.output(turn)
+            self.assertEqual(turn.state, "succeeded")
+            self.assertEqual(len(self.payloads(events, "usage")), 1)
+            self.assertEqual(len(self.payloads(events, "done")), 1)
+            self.assertIsNone(turn.native_timing)
+
+    def test_messages_failure_refusal_and_unconfirmed_stop(self):
+        self.install_messages()
+        refusal = self.result_frame(is_error=True, subtype="error_during_execution", stop_reason="refusal")
+        refused = self.send(records=[self.init_frame(), refusal])
+        events, _ = self.output(refused)
+        self.assertEqual(refused.state, "failed")
+        self.assertTrue(refused.stopped)
+        self.assertEqual(self.payloads(events, "error")[0]["stop_reason"], "refusal")
+        self.assertEqual(refused.native_timing.duration_ms, 7123)
+
+        failed = self.send(records=[self.init_frame(), dict(refusal, stop_reason="hook_stopped")], exit_code=1)
+        self.output(failed)
+        self.assertEqual(failed.state, "unknown")
+        self.assertFalse(failed.stopped)
+        self.assertIsNone(failed.native_timing)
+        with self.assertRaises(ConnectorError):
+            self.send(records=[])
+        self.assertEqual(len(self.messages_calls()), 2)
+
+    def test_legacy_refusal_is_a_failed_turn_with_service_timing(self):
+        turn = self.send(stop="refusal")
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "failed")
+        self.assertTrue(turn.stopped)
+        self.assertIsNone(turn.native_timing)
+        self.assertEqual(self.payloads(events, "error")[0]["stop_reason"], "refusal")
+
+    def test_legacy_tool_denial_and_duplicates_keep_original_usage_buckets(self):
+        self.install_messages(version="grok 2.0.12")
+        call = dict(type="tool_call", toolCallId="one", toolName="read_file", status="in_progress")
+        denied = dict(type="tool_call_update", toolCallId="one", status="failed", rawOutput="Permission denied")
+        records = [denied, call, call, denied, denied,
+                   dict(type="usage", usage=dict(input_tokens=999, output_tokens=888)),
+                   dict(type="end", sessionId="SYNTHETIC_SESSION", stopReason="end_turn",
+                        usage=dict(input_tokens=0, output_tokens=3, cache_read_input_tokens=22,
+                                   cache_creation_input_tokens=1))]
+        turn = self.send(records=records)
+        events, _ = self.output(turn)
+        self.assertEqual(turn.state, "succeeded")
+        self.assertEqual(self.payloads(events, "tool_call"), [call])
+        self.assertEqual(self.payloads(events, "tool_result"), [denied])
+        self.assertEqual(self.payloads(events, "usage")[0]["input_tokens"], 0)
+        self.assertEqual(self.payloads(events, "done")[0]["cache_read_input_tokens"], 22)
+        self.assertIsNone(turn.native_timing)
+
+    def test_messages_unconfirmed_outcomes_never_succeed(self):
+        self.install_messages()
+        result = self.result_frame()
+        for records in ([], [dict(result, session_id="other-session")],
+                        [dict(result, stop_reason="unknown")], [result, dict(result, stop_reason="refusal")],
+                        [result, dict(type=7)]):
+            with self.subTest(records=records):
+                self.gate = GrokLeaseGate(self.authority)
+                self.cli.gate = self.gate
+                self.session = self.cli.start("s1", self.tmp.name, **self.lease())
+                turn = self.send(records=[self.init_frame(), *records])
+                self.output(turn)
+                self.assertEqual(turn.state, "unknown")
+                self.assertFalse(turn.stopped)
+                self.assertIsNone(turn.native_timing)
+                self.assert_resume_blocked("after-unconfirmed-messages")
+        self.assertEqual(len(self.messages_calls()), len(self.turns))
+
+    def test_messages_interrupt_uses_receipt_or_verified_stop(self):
+        self.install_messages()
+        for cancel in ([self.result_frame(is_error=True, subtype="error_during_execution",
+                                          stop_reason="cancelled")], [], [self.result_frame()]):
+            with self.subTest(cancel=cancel):
+                ready = self.message_frame("assistant", [dict(type="text", text="就绪")], id="ready")
+                turn = self.send(records=[self.init_frame(), ready], cancel=cancel)
+                self.ready(turn)
+                self.cli.interrupt(self.session, **self.lease())
+                events, _ = self.output(turn)
+                self.assertEqual(turn.state, "interrupted", self.stop_diagnostics(turn, events))
+                self.assertTrue(turn.stopped)
+                self.assertEqual(turn.stop_kind, "cancel_receipt" if cancel and cancel[0]["is_error"]
+                                 else "execution_stopped")
+                self.assertTrue(all(e["data"]["late"] for e in events))
+                self.assertIsNone(turn.native_timing)
+        self.assertEqual(len(self.messages_calls()), 3)
 
     def test_a20_unrecognized_stop_reason_blocks_resume(self):
         turn = self.send(stop="unrecognized-stop-reason")

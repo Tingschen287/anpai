@@ -19,5 +19,68 @@
     "INSERT INTO reviews(id,task_id,revision,reviewer_bot,verdict,notes_ref) VALUES('stale','t',2,'reviewer','pass','{}')",
     "INSERT INTO sessions VALUES('s','worker',2,'fake',NULL,'idle','human','fixture','fixture')",
     "INSERT INTO messages VALUES('m','th','a','b','notice','owner',9,'{}')"
-  ]
+  ],
+  "turn_timing": {
+    "setup": [
+      "INSERT INTO input_resources(id,connector_id) VALUES('timed-resource','fake')",
+      "INSERT INTO session_input_resources VALUES('worker-session','timed-resource')",
+      "INSERT INTO session_turns(id,session_id,state,started_at) VALUES('timed-turn','worker-session','running','2026-11-09T00:00:00Z')"
+    ],
+    "before_finish_rejected": [
+      "UPDATE session_turns SET duration_ms=10,duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='unknown',ended_at='2026-11-09T00:01:12.400Z' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=-1,duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=1.5,duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=1,duration_source='service' WHERE id='timed-turn'",
+      "UPDATE session_turns SET state='succeeded',duration_ms=1 WHERE id='timed-turn'"
+    ],
+    "finish": "UPDATE session_turns SET state='succeeded',ended_at='2026-11-09T00:01:12.400Z',duration_ms=72400,duration_source='service' WHERE id='timed-turn'",
+    "after_finish_rejected": [
+      "UPDATE session_turns SET ended_at='2026-11-09T00:01:13Z' WHERE id='timed-turn'",
+      "UPDATE session_turns SET duration_ms=73000 WHERE id='timed-turn'",
+      "UPDATE session_turns SET duration_source='native' WHERE id='timed-turn'",
+      "UPDATE session_turns SET ended_at=NULL,duration_ms=NULL,duration_source=NULL WHERE id='timed-turn'"
+    ]
+  },
+  "images": {
+    "setup": [
+      "INSERT INTO messages VALUES('pic-m','th','local','worker','notice','owner',0,'{}')",
+      "INSERT INTO session_messages(session_id,mid,created_at) VALUES('worker-session','pic-m','2026-11-09T00:00:00Z')",
+      "INSERT INTO messages VALUES('other-m','th','reviewer','worker','notice','owner',0,'{}')",
+      "INSERT INTO session_messages(session_id,mid,created_at) VALUES('reviewer-session','other-m','2026-11-09T00:00:00Z')",
+      "INSERT INTO input_resources(id,connector_id) VALUES('pic-resource','fake')",
+      "INSERT INTO session_input_resources VALUES('worker-session','pic-resource')",
+      "INSERT INTO session_turns(id,session_id,state,started_at) VALUES('pic-turn','worker-session','running','2026-11-09T00:00:00Z')",
+      "INSERT INTO images(id,session_id,principal,state,media_type,width,height,bytes,upload_bytes,sha256,upload_sha256,upload_id,created_at,expires_at) VALUES('pic','worker-session','local','ready','image/png',640,480,100,120,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','cccccccccccccccccccccccccccccccc','2026-11-09T00:00:00Z','2026-11-10T00:00:00Z')"
+    ],
+    "bind_rejected": [
+      "UPDATE images SET state='bound',bound_mid='missing-m',position=0 WHERE id='pic'",
+      "UPDATE images SET state='bound',bound_mid='other-m',position=0 WHERE id='pic'",
+      "UPDATE images SET state='bound',bound_mid='pic-m',position=4 WHERE id='pic'",
+      "UPDATE images SET state='bound',bound_mid='pic-m' WHERE id='pic'",
+      "UPDATE images SET session_id='reviewer-session' WHERE id='pic'",
+      "UPDATE images SET sha256='eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee' WHERE id='pic'",
+      "INSERT INTO images(id,session_id,principal,state,media_type,width,height,bytes,upload_bytes,sha256,upload_sha256,upload_id,created_at,expires_at) VALUES('pic3','worker-session','local','ready','image/gif',1,1,1,1,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','dddddddddddddddddddddddddddddddd','2026-11-09T00:00:00Z','2026-11-10T00:00:00Z')",
+      "INSERT INTO image_uploads VALUES('u','worker-session','local','image/png',4194305,9,'open','2026-11-09T00:00:00Z','2026-11-10T00:00:00Z')",
+      "INSERT INTO image_chunks VALUES('u',0,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',524289)"
+    ],
+    "bind": "UPDATE images SET state='bound',bound_mid='pic-m',position=0 WHERE id='pic'",
+    "bound_rejected": [
+      "UPDATE images SET state='ready',bound_mid=NULL,position=NULL WHERE id='pic'",
+      "UPDATE images SET position=1 WHERE id='pic'",
+      "UPDATE images SET bound_mid='other-m' WHERE id='pic'",
+      "DELETE FROM images WHERE id='pic'"
+    ],
+    "unbound_delete": "INSERT INTO images(id,session_id,principal,state,media_type,width,height,bytes,upload_bytes,sha256,upload_sha256,upload_id,created_at,expires_at) VALUES('pic9','worker-session','local','ready','image/png',640,480,100,120,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','dddddddddddddddddddddddddddddddd','2026-11-09T00:00:00Z','2026-11-10T00:00:00Z')",
+    "delivery": {
+      "start_rejected": "INSERT INTO turn_image_delivery VALUES('pic-turn','delivered','','2026-11-09T00:00:00Z')",
+      "setup": "INSERT INTO turn_image_delivery VALUES('pic-turn','pending','','2026-11-09T00:00:00Z')",
+      "unconfirmed": "UPDATE turn_image_delivery SET state='unconfirmed',reason='x',updated_at='2026-11-09T00:00:01Z' WHERE turn_id='pic-turn'",
+      "delivered": "UPDATE turn_image_delivery SET state='delivered',reason='',updated_at='2026-11-09T00:00:02Z' WHERE turn_id='pic-turn'",
+      "after_delivered_rejected": [
+        "UPDATE turn_image_delivery SET state='rejected' WHERE turn_id='pic-turn'",
+        "UPDATE turn_image_delivery SET turn_id='pic-turn2' WHERE turn_id='pic-turn'"
+      ]
+    }
+  }
 }

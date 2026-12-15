@@ -59,6 +59,13 @@ class Handler(BaseHTTPRequestHandler):
                         self.matches(f['path'], url.path)), None)
         if fixture is None:
             return self.respond(404, error('NOT_FOUND'))
+        if fixture['path'].startswith('/v1/sessions/{id}/images'):
+            if principal != 'owner' or self.headers.get('X-Anpai-Session'):
+                return self.respond(403, error('FORBIDDEN'))
+            if url.path.split('/')[3] != 'fixture':
+                return self.respond(404, error('NOT_FOUND'))
+            if fixture['path'].endswith('/{image_id}') and url.path.rsplit('/', 1)[1] != fixture['response']['id']:
+                return self.respond(404, error('NOT_FOUND'))
         operation = API['paths'][fixture['path']][method]
         try:
             for param in operation['parameters']:
@@ -206,9 +213,13 @@ class Handler(BaseHTTPRequestHandler):
                 lease = Handler.lease
                 if lease is None or lease['_principal'] != principal or self.headers.get('X-Anpai-Lease') != lease['lease_id'] or self.headers.get('X-Anpai-Fence') != str(lease['generation']):
                     return self.respond(409, error('CONFLICT'))
+                if 'images' in data:
+                    return self.respond(409, error('IMAGE_CAPABILITY_CHANGED'))
                 item = self.contents.get(data['body_ref']['sha256'])
                 if item is None or principal not in item['owners'] or item['body_ref'] != data['body_ref']:
                     return self.respond(403, error('FORBIDDEN'))
+                if not item['text'].strip():
+                    return self.respond(400, error('INVALID_REQUEST'))
                 if any(entry['message']['mid'] == data['mid'] for entry in self.messages):
                     return self.respond(409, error('CONFLICT'))
                 if any(t['state'] in ('running', 'cancel_pending', 'unknown') for t in self.turns.values()):

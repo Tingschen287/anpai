@@ -100,6 +100,39 @@ class ClaudeTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(f"fixture process {pid} is still present")
 
+    def test_image_input_guard_counts_exact_stream_frame_and_denies_external(self):
+        from unittest.mock import Mock
+        from tests.core.backend.test_images import png
+        import base64
+
+        images = Mock()
+        images.blocks.return_value = [
+            dict(type="text", text="看图"),
+            dict(type="image", source=dict(type="base64", media_type="image/png",
+                                           data=base64.b64encode(png(2, 3)).decode())),
+        ]
+        self.session._rerun_input_guard = guard = Mock()
+        self.session.external = True
+        with patch("core.connectors.claude.subprocess.Popen") as launch:
+            with self.assertRaisesRegex(ConnectorError, "EXTERNAL_ISOLATION_UNAVAILABLE"):
+                self.cli.send(self.session, "external", "看图", images=images, **self.lease())
+            images.blocks.assert_not_called()
+            self.session.external = False
+            self.authority.valid = False
+            with self.assertRaisesRegex(ConnectorError, "CONFLICT"):
+                self.cli.send(self.session, "expired", "看图", images=images, **self.lease())
+            images.blocks.assert_not_called()
+            self.authority.valid = True
+            images.check.side_effect = ConnectorError("IMAGES_NOT_DELIVERED")
+            with self.assertRaisesRegex(ConnectorError, "IMAGES_NOT_DELIVERED"):
+                self.cli.send(self.session, "stale", "看图", images=images, **self.lease())
+            launch.assert_not_called()
+        frame = images.check_size.call_args.args[0]
+        guard.expect.assert_called_once_with(len(frame))
+        self.assertTrue(frame.endswith(b"\n"))
+        self.assertEqual(json.loads(frame)["message"]["content"], images.blocks.return_value)
+        self.assertEqual(self.session.state, "idle")
+
     def test_03_utf8_offsets_snapshot_dedup_and_contract_events(self):
         turn = self.send()
         events, outputs = self.output(turn)
@@ -1145,3 +1178,35 @@ class RealClaudeTests(unittest.TestCase):
                 text = "".join(e["data"]["chunk"] for e in events if e["type"] == "session.output")
                 self.assertIn(marker, text)
                 self.assertIsNotNone(session.native_id)
+
+
+class ClaudeTimingTests(unittest.TestCase):
+    def setUp(self):
+        from core.connectors import Turn
+        self.turn = Turn("turn", Session("session", ".", "resource", "native"))
+        self.cli = ClaudeConnector(LeaseGate(None))
+
+    def result(self, **fields):
+        self.cli._map(self.turn, {"type": "result", "is_error": False, "duration_api_ms": 24,
+                                  "uuid": "main", **fields}, set())
+
+    def test_child_retransmission_and_late_result(self):
+        self.result(parent_tool_use_id="subtask", session_id="child", duration_ms=7)
+        self.assertFalse(self.turn.result_seen)
+        self.result(duration_ms=7210)
+        self.result(duration_ms=7210)
+        self.turn.state = "succeeded"
+        self.result(uuid="late", duration_ms=9000)
+        self.assertEqual(self.turn.native_timing.duration_ms, 7210)
+        self.assertNotIn("duration", repr(list(self.turn.events.queue)))
+
+    def test_ambiguous_main_receipts_preserve_outcome(self):
+        self.result(duration_ms=7100)
+        self.result(uuid="second", duration_ms=8100)
+        self.assertIsNone(self.turn.native_timing)
+        self.assertEqual(self.turn.result_state, "succeeded")
+
+    def test_api_only_failure(self):
+        self.result(is_error=True)
+        self.assertIsNone(self.turn.native_timing)
+        self.assertEqual(self.turn.result_state, "failed")

@@ -100,6 +100,145 @@ class ConnectorWiringTests(unittest.TestCase):
             time.sleep(.01)
         self.assertTrue(ready())
 
+    def check_timing(self, cli, name, source, duration=None, text='{}'):
+        work = self.root / name
+        work.mkdir()
+        _, tid, _, _ = self.start_native_turn(cli, work, text)
+        self.wait_for(lambda: self.store.get_turn(tid)['state'] != 'running')
+        record = self.store.get_turn(tid)
+        self.assertEqual(record['state'], 'succeeded')
+        self.assertEqual(record['duration_source'], source)
+        if duration is not None:
+            self.assertEqual(record['duration_ms'], duration)
+        history = rows(self.store, 'SELECT payload FROM turn_events WHERE turn_id=?', tid)
+        self.assertNotIn('discard-this-field', repr(history))
+        self.assertNotIn('duration_api_ms', repr(history))
+        stream = rows(self.store, 'SELECT data FROM stream_events')
+        self.assertNotIn('discard-this-field', repr(stream))
+
+    def test_claude_native_and_ambiguous_timing(self):
+        script = self.bin / 'claude'
+        script.write_text(f'#!{sys.executable}\n' + """
+import json, sys
+from pathlib import Path
+sys.stdin.read()
+native = sys.argv[sys.argv.index('--session-id') + 1]
+result = dict(type='result', session_id=native, is_error=False, duration_api_ms=2,
+              extra='discard-this-field')
+if Path.cwd().name != 'api':
+    result['duration_ms'] = 7123
+print(json.dumps(result))
+if Path.cwd().name == 'ambiguous':
+    print(json.dumps(dict(result, duration_ms=7000)))
+""")
+        script.chmod(0o700)
+        self.check_timing('claude-code', 'main', 'native', 7123)
+        self.check_timing('claude-code', 'ambiguous', 'service')
+        self.check_timing('claude-code', 'api', 'service')
+
+    def test_codex_version_and_managed_task_record(self):
+        from datetime import datetime
+        thread = '01940000-0000-7000-8000-000000000001'
+        day = datetime.fromtimestamp((uuid.UUID(thread).int >> 80) / 1000)
+        directory = self.root / 'sessions' / day.strftime('%Y/%m/%d')
+        directory.mkdir(parents=True)
+        path = directory / f'rollout-{day:%Y-%m-%d}T10-00-00-{thread}.jsonl'
+        path.write_text(''.join(json.dumps(dict(type='event_msg', payload=payload)) + '\n' for payload in (
+            dict(type='user_message', message='discard-this-field'),
+            dict(type='task_started', turn_id='current', started_at=1700000000),
+            dict(type='task_complete', turn_id='current', duration_ms=7456, last_agent_message='discard-this-field'),
+        )))
+        with patch.dict(os.environ, {'CODEX_HOME': str(self.root)}):
+            for version, source in [('0.177.4', 'native'), ('0.177.5', 'service')]:
+                self.install('codex', f"""
+if [ "$1" = "--version" ]; then echo "codex-cli {version}"; exit 0; fi
+/bin/cat >/dev/null
+echo '{{"type":"thread.started","thread_id":"{thread}"}}'
+echo '{{"type":"turn.started","turn_id":"current"}}'
+echo '{{"type":"turn.completed","turn_id":"current","extra":"discard-this-field"}}'
+""")
+                self.check_timing('codex', version, source, 7456 if source == 'native' else None)
+                if source == 'native':
+                    thread = thread[:-1] + '2'
+                    path = path.rename(path.with_name(f'rollout-{day:%Y-%m-%d}T10-00-00-{thread}.jsonl'))
+
+    def test_grok_native_wall_time_and_service_fallback(self):
+        executable = self.bin / 'grok'
+        fixture = """
+import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+scenario = Path.cwd().name
+if args == ["--version"]:
+    # Both the registry and the adapter probe the same executable.
+    print(VERSION)
+    sys.exit(0)
+native = args[args.index("--session-id") + 1]
+prompt = Path(args[args.index("--prompt-file") + 1]).read_text()
+assert prompt == "{}"
+output_format = args[args.index("--output-format") + 1]
+if scenario == "legacy":
+    assert output_format == "streaming-json"
+    records = [dict(type="text", data="Grok"), dict(type="end", sessionId=native,
+                   stopReason="end_turn", duration_ms=9999)]
+else:
+    assert output_format == "streaming-messages-json"
+    result = dict(type="result", subtype="success", is_error=False, session_id=native,
+                  stop_reason="end_turn", result="Grok", duration_api_ms=19,
+                  extra="discard-this-field")
+    if scenario != "no-wall-time":
+        result["duration_ms"] = 8123
+    records = [dict(type="system", subtype="init", session_id=native), result]
+    if scenario == "two-results":
+        records.append(dict(result, duration_ms=8124))
+for record in records:
+    print(json.dumps(record))
+"""
+        executable.write_text(f'#!{sys.executable}\nVERSION = "grok 2.0.13"\n' + fixture)
+        executable.chmod(0o700)
+        for name, source, duration in (('wall-time', 'native', 8123),
+                                       ('no-wall-time', 'service', None), ('two-results', 'service', None),
+                                       ('legacy', 'service', None)):
+            with self.subTest(scenario=name):
+                if name == 'legacy':
+                    executable.write_text(f'#!{sys.executable}\nVERSION = "grok 2.0.14"\n' + fixture)
+                self.check_timing('grok', name, source, duration)
+
+    def test_grok_repeated_duration_key_uses_service_clock(self):
+        executable = self.bin / 'grok'
+        executable.write_text(f'#!{sys.executable}\n' + """
+import json
+from pathlib import Path
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("grok 2.0.13")
+    sys.exit(0)
+native = args[args.index("--session-id") + 1]
+Path(args[args.index("--prompt-file") + 1]).read_text()
+assert args[args.index("--output-format") + 1] == "streaming-messages-json"
+
+print(json.dumps(dict(type="system", subtype="init", session_id=native)))
+result = dict(type="result", subtype="success", is_error=False, session_id=native,
+              stop_reason="end_turn", result="Grok", duration_ms=100, duration_api_ms=19)
+frame = json.dumps(result)
+if Path.cwd().name == "repeated-duration":
+    print(frame[:-1] + ', "duration_ms": 200}')
+else:
+    print(frame[:-1] + ', "extra": {"duration_ms": 150, "duration_ms": 200}}')
+""")
+        executable.chmod(0o700)
+        self.check_timing('grok', 'repeated-duration', 'service')
+        self.check_timing('grok', 'nested-duplicate', 'native', 100)
+
+    def test_kimi_and_plain_codex_use_service_clock(self):
+        for cli in ('acp', 'codex'):
+            self.install_native_fixture(cli)
+            self.check_timing(cli, cli, 'service', text='{"usage":{"inputTokens":3,"input_tokens":3}}')
+
     def test_a21_service_does_not_settle_unsent_cancel_as_interrupted(self):
         self.install_native_fixture('acp', 'test_lease_write.py', 'ACP_FAKE')
         work = self.root / 'acp-turn'

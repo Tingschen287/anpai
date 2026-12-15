@@ -11,6 +11,7 @@ from .acp import ACPConnector
 from .claude import ConnectorError, LeaseGate, Session
 from .codex import CodexConnector, EFFORTS as CODEX_EFFORTS
 from .grok import GrokConnector, GrokLeaseGate
+from .image_input import ImageInput, recover_copies
 from .policy import account_home
 from .service import CLIProbe, ClaudeCode, start_pump, workspace_directory
 
@@ -27,6 +28,11 @@ def _command(executable, directory):
 
 class NativeCLI(Connector):
     external_isolation = 'none'
+    image_input = True
+
+    @property
+    def version(self):
+        return self.probe.version
 
     def __init__(self, cli, executable, driver, workspace, *, directory, persist_native):
         self.cli, self.driver = cli, driver
@@ -97,7 +103,7 @@ class NativeCLI(Connector):
                 return ClaudeCode._never_started(turn)
             if session.resource_id is None:
                 session.resource_id = gate.status(session.id)['resource_id']
-            command, reason = self.probe.check()
+            command, reason, codex_task_timing = self.probe.launch_info()
             if reason:
                 return turn.finish('failed', {'code': 'CONNECTOR_NOT_CONFIGURED',
                                               'cli': self.cli, 'reason': reason})
@@ -111,17 +117,25 @@ class NativeCLI(Connector):
 
             session._persist_native = persist_native
             self.driver.command = command
+            if self.cli == "codex":
+                session.codex_task_timing = codex_task_timing
             guard = rerun_input_guard(turn)
             if guard is not None:
                 session._rerun_input_guard = guard
                 turn._rerun_async_input = True
+            images = None
             try:
+                if vars(turn).get('images'):
+                    images = ImageInput(turn, session, command)
                 handle = self.driver.send(session, turn.id, text, lease_id=turn.handle[0],
-                                          generation=turn.handle[1], principal=turn.principal)
-            except ConnectorError as exc:
-                return turn.finish('failed', {'code': exc.code})
-            except ValueError:
-                return turn.finish('failed', {'code': 'INVALID_REQUEST'})
+                                          generation=turn.handle[1], principal=turn.principal,
+                                          **({'images': images} if images is not None else {}))
+            except (ConnectorError, ValueError) as exc:
+                if vars(turn).get('images'):
+                    if images is not None:
+                        images.cleanup()
+                    return turn.image_delivery('rejected', getattr(exc, 'reason', None))
+                return turn.finish('failed', {'code': getattr(exc, 'code', 'INVALID_REQUEST')})
             finally:
                 if guard is not None:
                     del session._rerun_input_guard
@@ -152,6 +166,7 @@ class NativeCLI(Connector):
 
 
 def production_connectors(store, workspace, claude_command):
+    recover_copies(Path(store.path).parent)
     default_triage = claude_command is None
     if default_triage or list(claude_command) == ['claude']:
         claude_command = _command('claude', '.local/bin')
