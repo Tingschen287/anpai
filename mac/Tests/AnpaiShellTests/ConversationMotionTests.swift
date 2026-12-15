@@ -162,6 +162,72 @@ import Testing
         #expect(one.last?.result == "")
     }
 
+    @Test func acpToolUpdatesAndCompletionShareOneStep() throws {
+        let events = [
+            1: try event("tool_call", [
+                "sessionUpdate": "tool_call", "toolCallId": "step", "kind": "read", "status": "pending",
+            ]),
+            2: try event("tool_call", [
+                "sessionUpdate": "tool_call_update", "toolCallId": "step", "status": "in_progress",
+            ]),
+            3: try event("tool_call", [
+                "sessionUpdate": "tool_call_update", "toolCallId": "step", "status": "in_progress",
+            ]),
+            4: try event("tool_result", [
+                "sessionUpdate": "tool_call_update", "toolCallId": "step", "status": "completed", "content": "完成",
+            ]),
+        ]
+        let tools = ConversationModel.rebuildTools(events)
+        #expect(tools.map(\.eventID) == ["seq-1"])
+        #expect(tools.map(\.outcomeKind) == [.completed])
+        #expect(tools.first?.result == "完成")
+        #expect(TurnSteps(tools).title == "读文件" && TurnSteps(tools).status == "完成")
+    }
+
+    @Test func acpToolUpdatesAndResultsCanArriveOutOfOrder() throws {
+        let call = try event("tool_call", [
+            "sessionUpdate": "tool_call", "toolCallId": "step", "kind": "read", "status": "pending",
+        ])
+        let update = try event("tool_call", [
+            "sessionUpdate": "tool_call_update", "toolCallId": "step", "status": "in_progress",
+        ])
+        let result = try event("tool_result", [
+            "sessionUpdate": "tool_call_update", "toolCallId": "step", "status": "completed", "content": "完成",
+        ])
+        var received = [3: result]
+        #expect(ConversationModel.rebuildTools(received).first?.isCall == false)
+        received[2] = update
+        received[1] = call
+        let replayed = ConversationModel.rebuildTools(received)
+        #expect(replayed.map(\.eventID) == ["seq-1"])
+        #expect(TurnSteps(replayed).title == "读文件" && TurnSteps(replayed).status == "完成")
+
+        let resultFirst = ConversationModel.rebuildTools([1: result, 2: update, 3: call])
+        #expect(resultFirst.map(\.eventID) == ["seq-1"])
+        #expect(resultFirst.first?.result == "完成")
+        #expect(TurnSteps(resultFirst).title == "读文件" && TurnSteps(resultFirst).status == "完成")
+    }
+
+    @Test func acpToolUpdatesWithoutCompletionLeaveOneUnconfirmedStep() throws {
+        let update = try event("tool_call", [
+            "sessionUpdate": "tool_call_update", "toolCallId": "step", "status": "in_progress",
+        ])
+        let tools = ConversationModel.rebuildTools([1: update, 2: update])
+        #expect(tools.map(\.eventID) == ["seq-1"])
+        #expect(tools.map(\.status) == ["结果待确认"])
+        #expect(TurnSteps(tools).status == "结果待确认")
+    }
+
+    @Test func otherToolEventsKeepTheirExistingPairingWithTheSameToolCallId() throws {
+        let call = try event("tool_call", ["type": "tool_call", "toolCallId": "step", "kind": "read"])
+        let result = try event("tool_result", [
+            "type": "tool_call_update", "toolCallId": "step", "status": "completed",
+        ])
+        let tools = ConversationModel.rebuildTools([1: call, 2: call, 3: result])
+        #expect(tools.map(\.eventID) == ["seq-1", "seq-2"])
+        #expect(tools.map(\.outcomeKind) == [nil, .completed])
+    }
+
     @Test func toolDisclosureUsesTheTurnAndEventIdentities() throws {
         let turn = ConversationModel.Turn(id: "t1", sessionID: "s1")
         #expect(turn.key != ConversationModel.Turn(id: "t2", sessionID: "s1").key)

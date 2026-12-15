@@ -180,9 +180,10 @@ struct TimelineFollow: Equatable {
 struct ToolActivity: Identifiable, Equatable {
     private let scope: ConversationModel.TurnKey
     private let toolID: String?
+    private let isACP: Bool
     let eventID: String
-    let isCall: Bool
-    let action: String
+    private(set) var isCall: Bool
+    private(set) var action: String
     var call: String = ""
     var result: String = ""
     var id: String { toolID ?? eventID }
@@ -201,15 +202,36 @@ struct ToolActivity: Identifiable, Equatable {
                        fallbackID: String = UUID().uuidString) {
         let payload = event.payload
         let scope = ConversationModel.TurnKey(sessionID: event.session_id, turnID: event.turn_id)
-        let toolID = ["tool_use_id", "toolCallId", "item_id", "id"].lazy
+        let update = payload["sessionUpdate"]?.string
+        let acpID: String?
+        if update == "tool_call" || update == "tool_call_update",
+           let id = payload["toolCallId"]?.string, !id.isEmpty {
+            acpID = id
+        } else {
+            acpID = nil
+        }
+        let toolID = acpID ?? ["tool_use_id", "toolCallId", "item_id", "id"].lazy
             .compactMap { payload[$0]?.string }.first { !$0.isEmpty }
+        let acpIndex = acpID.flatMap { id in
+            tools.lastIndex { $0.scope == scope && $0.isACP && $0.toolID == id }
+        }
         if event.kind == "tool_call" {
+            // ACP reports progress as a call event. Keep the original call's label, and
+            // keep any result already received for this ID when the call itself arrives late.
+            if let acpIndex, tools[acpIndex].isCall, update == "tool_call_update" { return }
             let action = ToolTitle.call(payload, showingArguments: false)
             let title = ToolTitle.call(payload)
-            tools.append(ToolActivity(scope: scope, toolID: toolID, eventID: fallbackID, isCall: true,
-                                      action: action, call: title == action ? "" : title))
+            let call = title == action ? "" : title
+            if let acpIndex {
+                tools[acpIndex].isCall = true
+                tools[acpIndex].action = action
+                tools[acpIndex].call = call
+            } else {
+                tools.append(ToolActivity(scope: scope, toolID: toolID, isACP: acpID != nil, eventID: fallbackID,
+                                          isCall: true, action: action, call: call))
+            }
         } else if event.kind == "tool_result" {
-            let index = tools.lastIndex { tool in
+            let index = acpID != nil ? acpIndex : tools.lastIndex { tool in
                 guard tool.scope == scope else { return false }
                 if let toolID { return tool.toolID == toolID }
                 return tool.isCall && tool.outcomeKind == nil
@@ -222,8 +244,8 @@ struct ToolActivity: Identifiable, Equatable {
                 tools[index].result = result
                 tools[index].outcomeKind = outcome
             } else {
-                tools.append(ToolActivity(scope: scope, toolID: toolID, eventID: fallbackID, isCall: false,
-                                          action: "工具结果", result: result, outcomeKind: outcome))
+                tools.append(ToolActivity(scope: scope, toolID: toolID, isACP: acpID != nil, eventID: fallbackID,
+                                          isCall: false, action: "工具结果", result: result, outcomeKind: outcome))
             }
         }
     }
