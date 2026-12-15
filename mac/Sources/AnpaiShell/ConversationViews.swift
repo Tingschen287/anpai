@@ -780,24 +780,59 @@ struct ConversationView: View {
         }.frame(maxWidth: .infinity, alignment: .trailing)
             .accessibilityIdentifier(row.echo == nil ? "" : "conversation-echo-\(row.id)")
     }
-    /// One tool line. Its identity is stable, so a later event for the same tool keeps the line
-    /// open; a new line fades in, and the tick or cross fades in when the result arrives (A5、E3).
     private func toolRow(_ tool: ToolActivity) -> some View {
-        DisclosureGroup {
-            if !tool.call.isEmpty { PlainExternalText(value: tool.call) }
-            if !tool.result.isEmpty { PlainExternalText(value: tool.result) }
-        } label: {
-            HStack {
-                Text(DisplayText.clean(tool.title)).lineLimit(1)
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            HStack(spacing: Space.xs) {
+                Text(verbatim: tool.title).lineLimit(1)
+                Spacer(minLength: Space.xs)
                 switch tool.outcomeKind {
-                case .completed: Image(systemName: "checkmark").transition(Motion.fade)
-                case .failed: Image(systemName: "xmark").transition(Motion.fade)
-                case nil: EmptyView()
+                case .completed: StatusLabel(ChatStatus(.success, tool.status)).transition(Motion.fade)
+                case .failed: StatusLabel(ChatStatus(.failure, tool.status)).transition(Motion.fade)
+                case nil: Text(tool.status)
                 }
             }.animation(Motion.animation(.standard), value: tool.outcomeKind)
+            if !tool.result.isEmpty {
+                Text(verbatim: tool.result)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
-        .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
         .transition(Motion.fade)
+    }
+
+    @ViewBuilder private func toolSteps(_ turn: ConversationModel.Turn, formattedDuration: String? = nil) -> some View {
+        let steps = TurnSteps(turn.tools, formattedDuration: formattedDuration)
+        Group {
+            if let title = steps.title {
+                DisclosureGroup {
+                    VStack(alignment: .leading, spacing: Space.xs) {
+                        ForEach(turn.tools, id: \.eventID) { tool in
+                            toolRow(tool)
+                        }
+                    }
+                    .padding(.leading, Space.s)
+                    .padding(.vertical, Space.xs)
+                    .overlay(alignment: .leading) {
+                        Rectangle().fill(ChatPalette.line(dark)).frame(width: 1)
+                            .accessibilityHidden(true)
+                    }
+                    .animation(Motion.animation(.standard), value: turn.tools.map(\.eventID))
+                } label: {
+                    HStack(spacing: Space.xs) {
+                        Image(systemName: "list.bullet").accessibilityHidden(true)
+                        Text(verbatim: title)
+                        if let status = steps.status { Text(verbatim: "· " + status) }
+                        if let duration = steps.duration { Text(verbatim: "· " + duration).monospacedDigit() }
+                    }
+                    .lineLimit(1)
+                }
+                .id(turn.key)
+            } else if let duration = steps.duration {
+                Text(verbatim: duration).monospacedDigit()
+            }
+        }
+        .font(.system(size: Metrics.chatCaption))
+        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
     }
     /// One row of the timeline. What arrives later fades in; the block it belongs to decides
     /// whether an arrival is animated at all (see `ConversationMotion.Block`).
@@ -820,9 +855,7 @@ struct ConversationView: View {
                     .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
                     .transition(Motion.appear)
         case .turn(let turn):
-            ForEach(turn.tools) { tool in
-                toolRow(tool)
-            }.animation(Motion.animation(.standard), value: turn.tools.map(\.id))
+            toolSteps(turn)
             // The reply is drawn where its stored record will be, owned by the turn: one row
             // from the first streamed chunk to the stored record, so that moment changes nothing (B1).
             ForEach(drawnByTurns[turn.id].map { ConversationMotion.storedReplies($0, of: turn) }

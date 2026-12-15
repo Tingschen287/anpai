@@ -101,6 +101,7 @@ final class ConversationModel {
         var failureReason: String?
         var inputMID: String?
         var kind: Kind = .unknown
+        var key: TurnKey { TurnKey(sessionID: sessionID, turnID: id) }
         var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
     }
     /// One message from the moment Send is pressed: its mid is its identity until the history
@@ -158,7 +159,7 @@ final class ConversationModel {
         let body: AnpaiAPI.SessionInput, key: String
         let conversationKey: DraftKey, originSessionID: String?
     }
-    private struct TurnKey: Hashable {
+    struct TurnKey: Hashable {
         let sessionID: String, turnID: String
     }
     private struct PendingInterrupt {
@@ -888,13 +889,16 @@ final class ConversationModel {
     private func recordTool(_ event: AnpaiAPI.TurnEvent, seq: Int, index: Int) {
         guard turns[index].toolEvents[seq] == nil else { return }
         turns[index].toolEvents[seq] = event
+        turns[index].tools = Self.rebuildTools(turns[index].toolEvents)
+    }
+
+    /// Use stream order for pairing, including when a replay supplies an earlier event.
+    static func rebuildTools(_ events: [Int: AnpaiAPI.TurnEvent]) -> [ToolActivity] {
         var tools: [ToolActivity] = []
-        for key in turns[index].toolEvents.keys.sorted() {
-            if let item = turns[index].toolEvents[key] {
-                ToolActivity.record(item, in: &tools, fallbackID: "seq-" + String(key))
-            }
+        for (key, event) in events.sorted(by: { $0.key < $1.key }) {
+            ToolActivity.record(event, in: &tools, fallbackID: "seq-" + String(key))
         }
-        turns[index].tools = tools
+        return tools
     }
     func restoreTools(_ session: String, cursor high: AnpaiAPI.Cursor) async {
         let key = high.epoch + ":" + String(high.seq) + ":" + session

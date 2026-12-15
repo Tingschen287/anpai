@@ -77,6 +77,101 @@ import Testing
         #expect(plain.count == 1 && !plain[0].id.isEmpty)
     }
 
+    @Test func toolStepsDoNotPairAcrossTurns() throws {
+        let call = try event("tool_call", ["id": "step", "name": "Read"])
+        let otherTurn = try JSONDecoder().decode(AnpaiAPI.TurnEvent.self, from: JSONSerialization.data(withJSONObject: [
+            "session_id": call.session_id, "turn_id": "another-turn", "kind": "tool_result", "late": false,
+            "payload": ["tool_use_id": "step", "content": "完成"]
+        ]))
+        var tools: [ToolActivity] = []
+        ToolActivity.record(call, in: &tools, fallbackID: "seq-1")
+        ToolActivity.record(otherTurn, in: &tools, fallbackID: "seq-2")
+        #expect(tools.count == 2)
+        #expect(tools.first?.outcomeKind == nil)
+    }
+
+    @Test func toolStepsDoNotExposeRawPayloads() throws {
+        let call = try event("tool_call", ["id": "step", "name": "Read", "input": ["file_path": "/outside/probe.txt", "extra": "hidden"]])
+        let result = try event("tool_result", ["tool_use_id": "step", "content": "回执", "extra": "hidden"])
+        var tools: [ToolActivity] = []
+        ToolActivity.record(call, in: &tools, fallbackID: "seq-1")
+        ToolActivity.record(result, in: &tools, fallbackID: "seq-2")
+        let tool = try #require(tools.first)
+        #expect(!tool.call.contains("/outside/") && !tool.call.contains("hidden"))
+        #expect(tool.result == "回执")
+    }
+
+    @Test func toolStepsUseOneSummaryAndKeepRoomForMeasuredDuration() throws {
+        let blank = TurnSteps([])
+        #expect(blank.title == nil && blank.status == nil && blank.duration == nil)
+        let durationOnly = TurnSteps([], formattedDuration: "59 秒")
+        #expect(durationOnly.title == nil && durationOnly.duration == "用时 59 秒")
+
+        let call = try event("tool_call", ["id": "a", "name": "Read", "input": ["file_path": "private/probe.md"]])
+        let single = ConversationModel.rebuildTools([1: call])
+        #expect(TurnSteps(single).title == "读文件")
+        #expect(TurnSteps(single).status == "结果待确认")
+        #expect(TurnSteps(single).duration == nil)
+        #expect(single.first?.title == "读 probe.md")
+
+        let calls = try ["a", "b", "c"].map { try event("tool_call", ["id": $0, "name": "Read"]) }
+        let results = try ["c", "a", "b"].map { try event("tool_result", ["tool_use_id": $0]) }
+        let ordered = Dictionary(uniqueKeysWithValues: zip(1...6, calls + results))
+        let tools = ConversationModel.rebuildTools(ordered)
+        let total = TurnSteps(tools, formattedDuration: "1 分 12 秒")
+        #expect(tools.count == 3)
+        #expect(total.title == "完成 3 个步骤" && total.status == nil)
+        #expect(total.duration == "用时 1 分 12 秒")
+        #expect(TurnSteps(tools).duration == nil)
+    }
+
+    @Test func toolStepsKeepFailureAndUnconfirmedCountsSeparateFromUnpairedResults() throws {
+        let tools = ConversationModel.rebuildTools([
+            1: try event("tool_call", ["id": "a"]),
+            2: try event("tool_call", ["id": "b"]),
+            3: try event("tool_call", ["id": "c"]),
+            4: try event("tool_result", ["tool_use_id": "a"]),
+            5: try event("tool_result", ["tool_use_id": "b", "status": "cancelled"]),
+            6: try event("tool_result", ["tool_use_id": "d", "content": "未配对"]),
+        ])
+        let summary = TurnSteps(tools)
+        #expect(summary.title == "完成 1 个步骤")
+        #expect(summary.status == "1 个失败 · 1 个结果待确认 · 1 条未配对结果")
+        #expect(tools.map(\.status) == ["完成", "失败", "结果待确认", "完成"])
+        let resultOnly = TurnSteps(tools.filter { !$0.isCall })
+        #expect(resultOnly.title == "工具结果" && resultOnly.status == "1 条未配对结果")
+    }
+
+    @Test func toolStepsPairInStreamOrderAndMatchIDLessResultsToTheLatestPendingCall() throws {
+        let call = try event("tool_call", ["id": "a", "name": "Read"])
+        let result = try event("tool_result", ["tool_use_id": "a", "content": "先收到结果"])
+        let first = ConversationModel.rebuildTools([2: result])
+        let afterReplay = ConversationModel.rebuildTools([2: result, 1: call])
+        #expect(first.map(\.eventID) == ["seq-2"] && first.first?.isCall == false)
+        #expect(afterReplay.map(\.eventID) == ["seq-1"] && afterReplay.first?.outcome == "完成")
+
+        let noID = try event("tool_result", ["content": ["unknown_format": "隐藏"]])
+        let unpaired = ConversationModel.rebuildTools([1: result, 2: call, 3: call])
+        #expect(unpaired.map(\.eventID) == ["seq-1", "seq-2", "seq-3"])
+        #expect(unpaired.map(\.isCall) == [false, true, true])
+        let all = ConversationModel.rebuildTools([1: result, 2: call, 3: call, 4: noID, 5: noID])
+        #expect(all.map(\.eventID) == unpaired.map(\.eventID))
+        #expect(all.map(\.outcome) == ["完成", "完成", "完成"])
+        let one = ConversationModel.rebuildTools([1: result, 2: call, 3: call, 4: noID])
+        #expect(one.map(\.outcome) == ["完成", "", "完成"])
+        #expect(one.last?.result == "")
+    }
+
+    @Test func toolDisclosureUsesTheTurnAndEventIdentities() throws {
+        let turn = ConversationModel.Turn(id: "t1", sessionID: "s1")
+        #expect(turn.key != ConversationModel.Turn(id: "t2", sessionID: "s1").key)
+        #expect(turn.key != ConversationModel.Turn(id: "t1", sessionID: "s2").key)
+        let source = try views()
+        #expect(source.contains("ForEach(turn.tools, id: \\.eventID)"))
+        #expect(source.contains(".id(turn.key)"))
+        #expect(source.contains("Text(verbatim: tool.title)") && source.contains("Text(verbatim: tool.result)"))
+    }
+
     // MARK: The block, and what the frame meter hears
 
     @Test func aHistoryIsOneBlockPerConversationAndRead() {

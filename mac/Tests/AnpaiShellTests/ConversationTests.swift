@@ -1677,6 +1677,19 @@ private enum BackoffIssueScope {
         #expect(DecisionRow.cardTitle(try card("# 标题\n正文")) == "标题")
     }
 
+    @Test func ordinaryDiffTextKeepsTheNormalConversationRendering() throws {
+        let diff = "--- /dev/null\n+++ b/03.knowledge/memory/probe.md\n+[已打码]\r\n-旧文\n"
+        let ordinary = try candidateCard(diff: diff, bound: false)
+        #expect(DecisionRow.candidate(ordinary) == nil)
+        let plain = DecisionRow.context(ordinary)
+        #expect(String(plain.characters).contains("+［已打码］"))
+        #expect(plain.runs.allSatisfy { $0.foregroundColor == nil })
+        let bound = try candidateCard(diff: diff)
+        let candidate = try #require(DecisionRow.candidate(bound))
+        #expect(Data(candidate.diff.utf8) == Data(diff.utf8))
+        #expect(Data(String(DecisionRow.diffText(candidate.diff).characters).utf8) == Data(diff.utf8))
+    }
+
     @Test func optionsShowTheirDisplayNamesAndTheButtonNamesThePick() throws {
         let plain = try card("要不要继续")
         #expect(DecisionRow.submitTitle(plain, choice: nil) == "按这个办")
@@ -2566,6 +2579,65 @@ finally:
         #expect(links.count == 1 && links[0].absoluteString == "https://example.test/plain")
         #expect(!DisplayText.safeLink(URL(string: "javascript:alert(1)")!))
         #expect(!DisplayText.safeLink(URL(string: "https://user@example.test/")!))
+    }
+
+    @Test func toolDetailsCleanKnownTextAndIgnoreUnknownAndNonTextFields() throws {
+        func event(_ kind: String, _ payload: [String: Any]) throws -> AnpaiAPI.TurnEvent {
+            try decoded(AnpaiAPI.TurnEvent.self, ["session_id": "s1", "turn_id": "t1", "kind": kind,
+                                                 "late": false, "payload": payload])
+        }
+        let unsafe = "\u{1B}[31m[已\u{200B}打码]\u{1B}[0m [附件](file:///outside/probe) https://user@example.test/result "
+        let call = try event("tool_call", ["name": "WebFetch", "input": ["url": "https://user@example.test/result"]])
+        let emptyUser = try event("tool_call", ["name": "WebFetch", "input": ["url": "https://:sample@example.test/result"]])
+        let text = try event("tool_result", [
+            "type": "tool_result", "path": "/outside/raw", "truncated": true,
+            "content": [
+                ["type": "image", "data": "不显示图块"],
+                ["type": "text", "text": unsafe + String(repeating: "字", count: 700) + "不显示尾部"],
+            ],
+        ])
+        let steps = ConversationModel.rebuildTools([1: call, 2: text])
+        let step = try #require(steps.first)
+        #expect(step.title == "打开网页")
+        #expect(ConversationModel.rebuildTools([1: emptyUser]).first?.title == "打开网页")
+        #expect(step.result.hasPrefix("［已打码］ [附件](file:///outside/probe) https://user@example.test/result "))
+        #expect(step.result.count == 601 && step.result.hasSuffix("…"))
+        #expect(!step.result.contains("\u{1B}") && !step.result.contains("\u{200B}"))
+        #expect(!step.result.contains("不显示") && !step.result.contains("/outside/raw"))
+
+        let unknown = try event("tool_result", ["type": "other", "content": "不显示未知形状", "file": "/outside/raw"])
+        #expect(ConversationModel.rebuildTools([1: call, 2: unknown]).first?.result == "")
+        let structured = try event("tool_result", ["content": ["text": "不回显任意对象"]])
+        #expect(ConversationModel.rebuildTools([1: call, 2: structured]).first?.result == "")
+    }
+
+    @Test func unrelatedWorkEvidenceCannotCreateConversationRows() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.history = [.init(id: "message", text: "本轮结论", outgoing: false)]
+        let originalRows = model.conversationRows
+        let task: [String: Any] = [
+            "id": "task-fixture", "title": "一件活", "owner_bot": "bot", "change": true, "line_id": NSNull(),
+            "graph_ref": NSNull(), "state": "active", "evidence": [], "external_ref": NSNull(),
+            "created_by": "owner", "revision": 1,
+        ]
+        model.apply(try streamEvent(1, "task.updated", task))
+        #expect(model.work.tasks.map(\.id) == ["task-fixture"])
+        #expect(model.conversationRows == originalRows)
+
+        let run: [String: Any] = [
+            "id": "some-run", "task_id": "task-fixture", "executor": "bot", "model": "fake", "effort": "low",
+            "status": "done", "tokens_in": NSNull(), "tokens_out": NSNull(), "out_dir": "fixture",
+            "verdict": "accepted", "session_id": "s1", "bot_version": 1, "task_revision": 1,
+        ]
+        model.work.selectedID = "task-fixture"
+        model.apply(try streamEvent(2, "run.finished", run))
+        #expect(model.work.runs.map(\.id) == ["some-run"])
+        #expect(model.conversationRows == originalRows)
+
+        model.work.handoffs["unrelated-run"] = [try decoded(AnpaiAPI.Ref.self, ref("a"))]
+        #expect(model.conversationRows == originalRows)
+        #expect(model.selectedSessionID == "s1")
     }
 
     // C12：一行说清这次调用做了什么（照顾问稿 §5 的对照表）。
