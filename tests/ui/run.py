@@ -12,7 +12,7 @@ import time
 from evidence import app_log_summary, safe_bind
 from fixture import MARKER, RESUMED_MARKER, SECOND_MARKER
 from harness import AX, Gate, HELPER, HERE, ROOT, Service, prepare_helper, screen_lock_status
-from milestones import MISSING_STAFF, MISSING_WORK, m2_staff, m2_work
+from milestones import MISSING_WORK, m2_staff, m2_work
 from runtime import CheckFailed, RESULTS, Suite, Turn, UI, require, wait_for
 
 
@@ -66,6 +66,11 @@ def scenarios(ui, bot):
                     if '待收答复' in text and '签答：B' in text:
                         return Turn(bot['id'], turn.session_id, row['turn_id'])
 
+        # The answer was given on the decisions page; go back to the supervisor's own
+        # conversation before waiting for the message the answer comes back as.
+        ui.press('section-conversation')
+        ui.lead(bot)
+        wait_for(lambda: ui.element('conversation-input') is not None, '回到原主管对话', 8)
         delivered = wait_for(delivery, '答复作为新消息送达原对话')
         cursor = service.get('/v1/snapshot')
         wait_for(lambda: ui.turn_state(delivered) == 'succeeded', '回送轮结束')
@@ -155,7 +160,7 @@ def scenarios(ui, bot):
     suite.run('m1-7', forgery)
     suite.run('m1-8', resume)
     suite.run('new-session', new_session)
-    suite.run('m2-19', lambda: m2_staff(ui), limitations=MISSING_STAFF)
+    suite.run('m2-19', lambda: m2_staff(ui))
     suite.run('m2-20', lambda: m2_work(ui, bot), limitations=MISSING_WORK)
     return suite
 

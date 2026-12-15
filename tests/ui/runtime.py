@@ -92,12 +92,16 @@ class UI:
         wait_for(lambda: self.press_once(identifier, title).get('ok') is True, identifier or title, timeout)
 
     def set(self, identifier, text):
+        """Type into a box, leave it, and only then read the value back.
+
+        The App hands a field's text to the form when editing ends, so the driver focuses the box,
+        writes, and leaves it. A box that reads back anything else is written again."""
         def applied():
-            if self.value_is(identifier, text):
-                return True
             reply = self.ax.call('set', id=identifier, value=text)
-            return reply.get('ok') and self.value_is(identifier, text)
-        wait_for(applied, identifier + ' 可写且值已更新')
+            if reply.get('ok') is not True or reply.get('read_back') is not True:
+                return False
+            return self.value_is(identifier, text)
+        wait_for(applied, identifier + ' 可写、离开输入框后回读为本轮输入')
 
     def send(self, text):
         require(self.bot is not None, '发送前尚未选择测试 bot')
@@ -300,7 +304,12 @@ class UI:
 
         reply = wait_for(submitted, '提交键按不下', 12)
         wait_for(signed_answer, '提交后服务未确认结果' if reply.get('ok') is True else '提交点击回执异常，服务未确认结果')
+        # The service has the answer before the card stops offering it. Wait for this decision's
+        # submit button to leave the window, then read the answer back on the settled tab.
+        wait_for(lambda: self.element(f"decision-{decision['id']}-submit") is None,
+                 '签答后当前决定的提交键仍留在窗口', 15)
         self.press('decisions-tab-settled')
+        self.wait_text('你答：' + decision['options'][index], label='已定页显示本条签答')
         self.wait_text('在 Mac 上确认', label='界面显示在 Mac 上确认')
 
 
