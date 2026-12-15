@@ -21,6 +21,22 @@ final class ConversationModel {
         var turnID: String? = nil
         var failedBody: AnpaiAPI.Ref? = nil
         var dayStart: String? = nil
+        var source: AnpaiAPI.SessionMessage? = nil
+        private(set) var confirmedReply = false
+        private(set) var richText: ChatRichText? = nil
+
+        // Parse once on receipt (or body retry), never on each streamed chunk or SwiftUI redraw.
+        mutating func applyReceipt(_ confirmed: Set<String>) {
+            confirmedReply = !outgoing && source?.message.mid == id && source?.turn_id == turnID
+                && turnID != nil && confirmed.contains(id)
+            richText = confirmedReply && failedBody == nil ? ChatRichText.parse(text) : nil
+        }
+
+        mutating func restoreBody(_ value: String) {
+            text = value
+            failedBody = nil
+            richText = confirmedReply ? ChatRichText.parse(value) : nil
+        }
     }
     /// Metadata survives a failed body read so a successful retry can supply the same preview.
     private struct ReplyStamp: Equatable {
@@ -1146,7 +1162,12 @@ final class ConversationModel {
             // A history refresh can race a lost receipt. Keep the local row and
             // its recovery actions until the matching turn has been verified.
             var mids = Set<String>()
-            records.removeAll { !mids.insert($0.message.mid).inserted }
+            var duplicateMIDs = Set<String>()
+            records.removeAll {
+                guard !mids.insert($0.message.mid).inserted else { return false }
+                duplicateMIDs.insert($0.message.mid)
+                return true
+            }
             let bot = sessions.first { $0.id == id }?.bot_id
             var restored: [(AnpaiAPI.SessionTurn, Turn.Kind)] = []
             var seen: Set<String> = []
@@ -1171,7 +1192,7 @@ final class ConversationModel {
                 let text = try? await readHistoryBody(ref)
                 rows.append(History(id: record.message.mid, text: text ?? "",
                                     outgoing: record.message.to == bot, turnID: record.turn_id,
-                                    failedBody: text == nil ? ref : nil))
+                                    failedBody: text == nil ? ref : nil, source: record))
                 if let date = SessionDate.parse(record.created_at) {
                     let day = Calendar.current.startOfDay(for: date)
                     if day != previousDay { rows[rows.count - 1].dayStart = record.created_at }
@@ -1192,6 +1213,14 @@ final class ConversationModel {
                 historyRead = .ready
                 setNotice(nil, category: .history, for: draftKey(for: id))
                 let pendingMIDs = Set(pendingSends.values.map { $0.input.mid })
+                if failures == 0, selectedSession?.origin == "human", selectedBotID == bot {
+                    let confirmed = Self.confirmedReplies(records, sessions: conversationSessions(id),
+                                                          statuses: restored.map(\.0), turns: currentTurns,
+                                                          excluded: duplicateMIDs.union(pendingMIDs))
+                    for index in rows.indices where confirmed.contains(rows[index].id) {
+                        rows[index].applyReceipt(confirmed)
+                    }
+                }
                 history = rows.filter { !pendingMIDs.contains($0.id) }
                 unreadPreview = nil
                 if let owner = selectedSession, owner.bot_id == selectedBotID {
@@ -1283,8 +1312,7 @@ final class ConversationModel {
         guard let text = try? await readHistoryBody(ref), !Task.isCancelled,
               generation == historyGeneration, session == selectedSessionID,
               let index = history.firstIndex(where: { $0.id == id && $0.failedBody == ref }) else { return }
-        history[index].text = text
-        history[index].failedBody = nil
+        history[index].restoreBody(text)
         if let pending = unreadPreview, pending.mid == id {
             recordPreview(pending.stamp, text: text)
             unreadPreview = nil

@@ -13,6 +13,15 @@ enum DisplayText {
         value = value.replacingOccurrences(of: "[redacted]", with: "［redacted］", options: .caseInsensitive)
         return value.replacingOccurrences(of: "[已打码]", with: "［已打码］")
     }
+
+    /// Plain paths do not run a link detector or a terminal escape regex over unbounded input.
+    static func literal(_ source: String) -> String {
+        let safe = source.unicodeScalars.contains(where: ChatRichText.unsafeScalar)
+            ? String(source.unicodeScalars.filter { !ChatRichText.unsafeScalar($0) }) : source
+        guard safe.contains("[") else { return safe }
+        return safe.replacingOccurrences(of: "[redacted]", with: "［redacted］", options: .caseInsensitive)
+            .replacingOccurrences(of: "[已打码]", with: "［已打码］")
+    }
     static func safeLink(_ url: URL) -> Bool {
         guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return false }
         return parts.scheme?.lowercased() == "https" && !(parts.host ?? "").isEmpty && parts.user == nil
@@ -385,12 +394,126 @@ extension DecisionRow {
     }
 }
 
+/// Plain paths (including external events) never invoke a data detector.
 struct PlainExternalText: View {
     let value: String
     var body: some View {
-        Text(DisplayText.attributed(value))
-            .textSelection(.enabled)
-            .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
+        Text(verbatim: DisplayText.literal(value)).textSelection(.enabled)
+    }
+}
+
+extension ChatRichText {
+    static func attributed(_ spans: [Span], dark: Bool) -> AttributedString {
+        var text = AttributedString()
+        for span in spans {
+            switch span {
+            case .text(let value):
+                text += AttributedString(DisplayText.literal(value))
+            case .bold(let value):
+                var run = AttributedString(DisplayText.literal(value))
+                run.inlinePresentationIntent = .stronglyEmphasized
+                text += run
+            case .code(let value):
+                var run = AttributedString(DisplayText.literal(value))
+                run.font = .system(size: 13, design: .monospaced)
+                run.backgroundColor = ChatPalette.surface(.hover, dark: dark)
+                text += run
+            case .link(let label, let url, let host):
+                let target = label == url.absoluteString ? label : "\(label) (\(host))"
+                var run = AttributedString(DisplayText.literal(target))
+                run.link = url
+                run.underlineStyle = .single
+                text += run
+            }
+        }
+        return text
+    }
+}
+
+private struct RichReply: View {
+    let document: ChatRichText
+    let source: String
+    let width: CGFloat
+    let dark: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(document.blocks.indices, id: \.self) { index in
+                block(document.blocks[index])
+            }
+        }
+        .frame(width: width, alignment: .leading)
+        .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+            ChatRichText.destination(url.absoluteString) == url ? .systemAction : .discarded
+        })
+        .contextMenu { Button("复制原文") { copy(source) } }
+    }
+
+    private func copy(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func inline(_ spans: [ChatRichText.Span]) -> Text {
+        Text(ChatRichText.attributed(spans, dark: dark))
+    }
+
+    @ViewBuilder private func block(_ block: ChatRichText.Block) -> some View {
+        switch block {
+        case .paragraph(let spans):
+            inline(spans).frame(minHeight: Metrics.chatBody)
+        case .heading(let level, let spans):
+            inline(spans).font(.system(size: max(16, 23 - CGFloat(level) * 2), weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+        case .item(let marker, let spans):
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(verbatim: marker).foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .frame(minWidth: 16, alignment: .trailing)
+                inline(spans)
+            }
+        case .quote(let depth, let spans):
+            inline(spans).foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                .padding(.leading, 12)
+                .overlay(alignment: .leading) {
+                    Capsule().fill(ChatPalette.ink(.mute, dark: dark).opacity(0.5)).frame(width: 3)
+                }
+                .padding(.leading, CGFloat(depth - 1) * 12)
+        case .code(let value):
+            VStack(alignment: .trailing, spacing: 4) {
+                Button { copy(value) } label: {
+                    Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
+                }
+                .buttonStyle(.plain).help("复制代码").accessibilityLabel("复制代码")
+                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                ScrollView(.horizontal) {
+                    Text(verbatim: DisplayText.literal(value)).font(.system(size: 13, design: .monospaced))
+                        .fixedSize().padding(.bottom, 6)
+                }
+                .frame(width: max(0, width - 32), alignment: .leading)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 8)
+            .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 14))
+        case .table(let rows):
+            ScrollView(.horizontal) {
+                Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 0) {
+                    ForEach(rows.indices, id: \.self) { row in
+                        GridRow {
+                            ForEach(rows[row].indices, id: \.self) { col in
+                                inline(rows[row][col])
+                                    .font(.system(size: row == 0 ? 13 : 14.5,
+                                                  weight: row == 0 || col == 0 ? .semibold : .regular))
+                                    .foregroundStyle(ChatPalette.ink(row == 0 ? .secondary : .primary, dark: dark))
+                                    .fixedSize().padding(.vertical, 8)
+                            }
+                        }
+                        Divider().gridCellUnsizedAxes(.horizontal)
+                    }
+                }
+                .padding(.bottom, 6)
+            }
+            .frame(width: width, alignment: .leading)
+        }
     }
 }
 
@@ -752,7 +875,7 @@ struct ConversationView: View {
         if next != follow { follow = next }
         proxy.scrollTo("conversation-bottom", anchor: .bottom)
     }
-    @ViewBuilder private func messageBody(_ row: ConversationModel.History, streaming: Bool) -> some View {
+    @ViewBuilder private func messageBody(_ row: ConversationModel.History, width: CGFloat, streaming: Bool) -> some View {
         if row.failedBody != nil {
             HStack {
                 Text("这条消息没读出来")
@@ -760,9 +883,10 @@ struct ConversationView: View {
                     .accessibilityIdentifier("conversation-retry-body-\(row.id)")
             }.font(.system(size: Metrics.chatNote)).transition(Motion.appear)
         } else if streaming {
-            (Text(DisplayText.attributed(row.text)) + Text(" ▍").foregroundColor(ChatPalette.ink(.mute, dark: dark)))
+            (Text(verbatim: DisplayText.literal(row.text)) + Text(" ▍").foregroundColor(ChatPalette.ink(.mute, dark: dark)))
                 .textSelection(.enabled)
-                .environment(\.openURL, OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded })
+        } else if let document = row.richText {
+            RichReply(document: document, source: row.text, width: width, dark: dark)
         } else {
             PlainExternalText(value: row.text)
         }
@@ -779,7 +903,7 @@ struct ConversationView: View {
             }
             Group {
                 if row.outgoing {
-                    OutgoingLayout(column: width) { messageBody(row, streaming: false) }
+                    OutgoingLayout(column: width) { messageBody(row, width: width, streaming: false) }
                         .background {
                             if let row = delivery {
                                 shape.fill(ChatPalette.surface(.bubble, dark: dark))
@@ -791,7 +915,7 @@ struct ConversationView: View {
                             if delivery?.echo?.phase == .sendUnconfirmed { shape.stroke(ShellPalette.warningText(dark), style: StrokeStyle(lineWidth: 1, dash: [4, 4])) }
                         }
                 } else {
-                    messageBody(row, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
+                    messageBody(row, width: width, streaming: streaming).lineSpacing(5).fixedSize(horizontal: false, vertical: true)
                 }
             }.frame(maxWidth: .infinity, alignment: row.outgoing ? .trailing : .leading)
         }

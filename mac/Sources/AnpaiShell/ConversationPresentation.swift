@@ -341,6 +341,32 @@ enum ConversationRow: Identifiable, Equatable {
 }
 
 extension ConversationModel {
+    /// Only a unique local question and its durable handoff can authorize formatting.
+    /// Resumed conversations share a timeline, but each pair must belong to one human session.
+    static func confirmedReplies(_ records: [AnpaiAPI.SessionMessage], sessions: [AnpaiAPI.Session],
+                                 statuses: [AnpaiAPI.SessionTurn], turns: [Turn], excluded: Set<String>) -> Set<String> {
+        let pairs = Dictionary(grouping: records, by: \.turn_id)
+        let bySession = Dictionary(grouping: sessions, by: \.id)
+        let byTurn = Dictionary(grouping: turns, by: \.id)
+        var result = Set<String>()
+        for status in statuses {
+            guard !status.id.isEmpty, status.state == "succeeded",
+                  let matches = bySession[status.session_id], matches.count == 1,
+                  let session = matches.first, !session.bot_id.isEmpty,
+                  let owners = byTurn[status.id], owners.count == 1, let turn = owners.first,
+                  turn.sessionID == session.id, turn.state == status.state, turn.kind == .conversation,
+                  let pair = pairs[status.id], pair.count == 2 else { continue }
+            let input = pair[0], reply = pair[1]
+            guard input.seq < reply.seq, !excluded.contains(input.message.mid), !excluded.contains(reply.message.mid),
+                  turn.inputMID == nil || turn.inputMID == input.message.mid,
+                  input.isDirectOwnerMessage(in: session, kind: "question", from: "local", to: session.bot_id),
+                  reply.isDirectOwnerMessage(in: session, kind: "handoff", from: session.bot_id, to: "local")
+            else { continue }
+            result.insert(reply.message.mid)
+        }
+        return result
+    }
+
     var conversationRows: [ConversationRow] {
         var rows: [ConversationRow] = [], used: Set<String> = []
         func attach(_ id: String, turnID: String?) {

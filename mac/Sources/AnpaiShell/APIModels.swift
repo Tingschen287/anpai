@@ -201,6 +201,14 @@ public enum AnpaiAPI {
         public var created_at: String
         public var message: Message
         public var turn_id: String?
+
+        // The service stamps these on direct messages. Never infer the sender from the text.
+        func isDirectOwnerMessage(in session: Session, kind: String, from: String, to: String) -> Bool {
+            session.origin == "human" && !session.id.isEmpty && session_id == session.id
+                && message.thread == session.id && message.hop == 0 && message.trust == "owner"
+                && message.kind == kind && message.from == from && message.to == to && from != to
+                && !message.mid.isEmpty
+        }
     }
     public struct ListenMatch: Codable, Sendable, Equatable {
         public var source: String?
