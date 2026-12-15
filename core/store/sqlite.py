@@ -136,6 +136,8 @@ class Store:
             self._migrate(schema)
             from .m5 import M5Ledger
             self.m5 = M5Ledger(self)
+            from .images import ImageLedger
+            self.images = ImageLedger(self)
         except Exception:
             self._conn.close()
             raise

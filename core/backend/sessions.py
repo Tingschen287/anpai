@@ -299,8 +299,10 @@ class Turn:
     its stream event; late reports stay on this turn and can never make it succeed."""
 
     def __init__(self, backend, session, turn_id, handle, message=None, *, principal=None, include_tool_results=False,
-                 artifact_callback=None, handoff_to=None):
+                 artifact_callback=None, handoff_to=None, images=()):
         self.backend, self.session, self.id, self.handle, self.message = backend, session, turn_id, handle, message
+        # Ordered [{id,sha256,media_type}] of a message with images; empty for text-only turns.
+        self.images = list(images or ())
         if principal is None and message and message.get('kind') == 'dispatch':
             # Internal dispatch acquired this handle in the same ledger transaction.
             # Capture its holder now; never infer identity later from a replacement lease.
@@ -426,6 +428,16 @@ class Turn:
         if finished and state != 'unknown' and self.session['origin'] != 'event':
             self.backend.m3.turn_finished(self.session['bot_id'])
         return finished
+
+    def image_delivery(self, state, reason=''):
+        """Record how this turn's images reached the executor. `rejected` ends the turn as failed
+        without ever sending text alone; `unconfirmed` keeps the turn for reconciliation."""
+        self.backend.store.images.set_delivery(self.id, state, reason[:256], now=now())
+        if state != 'delivered':
+            self._event('error', {'code': 'IMAGES_NOT_DELIVERED' if state == 'rejected' else 'IMAGES_DELIVERY_UNCONFIRMED',
+                                  'reason': reason})
+        if state == 'rejected':
+            self.finish('failed', {'code': 'IMAGES_NOT_DELIVERED', 'reason': reason})
 
     def stopped(self, kind, evidence):
         """Cancel receipt or verified stop ('cancel_receipt'/'execution_stopped'): the only way
@@ -690,6 +702,10 @@ def dispatch(backend, turn, method, *args):
                         else:
                             turn.finish('failed', payload)
                         return
+                    if turn.images and not getattr(type(driver), 'image_input', False):
+                        # Recorded, never sent as text alone; the images stay bound for an explicit retry.
+                        turn.image_delivery('rejected', '这个执行器现在不能接收图片')
+                        return
                     if rerun_authorize is not None:
                         # The durable handoff and final grant check are atomic.
                         # A subsequent revocation cannot recall a synchronous send.
@@ -830,10 +846,14 @@ def issue_identity(backend, sid, bot, *, locked_definition=None):
 
 
 def send(backend, params, query, body, headers):
-    """Message, turn and busy state commit together behind the lease and the stop gate."""
+    """Message, turn and busy state commit together behind the lease and the stop gate.
+    A message with images also binds its ordered references and opens the delivery record in
+    that transaction; a refused batch writes nothing."""
+    from .images import bind_images, require_capability
     validate('MessageInput', body)
     store, sid, handle, principal = backend.store, params['id'], lease_handle(headers), caller(headers)
     accepted = {}
+    images = body.get('images') or []
 
     def run():
         session = store.get_session(sid)
@@ -847,16 +867,29 @@ def send(backend, params, query, body, headers):
             reason = connector_unavailable(connector(backend, cli), cli)
             if reason:
                 raise APIError(409, 'CONFLICT', reason)
-        if content_ref(backend, body['body_ref']['sha256'], principal)['path'] != body['body_ref']['path']:
-            raise APIError(400, 'INVALID_REQUEST')
+        if images:
+            require_capability(backend, session, images)
+        if body.get('body_ref') is not None:
+            if content_ref(backend, body['body_ref']['sha256'], principal)['path'] != body['body_ref']['path']:
+                raise APIError(400, 'INVALID_REQUEST')
+            text = load_text(backend, body['body_ref'])
+        else:
+            # Images only: the service writes the canonical empty body through the usual body path.
+            body['body_ref'] = save_text(backend, '', principal)
+            text = ''
         message = {**body, 'from': principal, 'trust': 'owner', 'hop': 0}
-        accepted['text'] = supervisor_input(backend, session, load_text(backend, body['body_ref']))
+        accepted['text'] = supervisor_input(backend, session, text)
         turn_id = uuid.uuid4().hex
         store.append_message(sid, message, turn_id=turn_id)
         turn = store.create_turn(turn_id, sid)
+        if images:
+            accepted['images'] = bind_images(backend, sid, principal, message['mid'], images)
+            store.images.set_delivery(turn_id, 'pending', now=now())
         accepted['turn'] = live(backend)[turn['id']] = Turn(backend, set_state(store, sid, 'busy'), turn['id'],
-                                                            handle, message, principal=principal)
-        return 201, {'message': message, 'turn': turn}
+                                                            handle, message, principal=principal,
+                                                            images=accepted.get('images'))
+        delivery = store.images.delivery(turn_id) if images else None  # the sender of images understands the field
+        return 201, {'message': message, 'turn': {**turn, 'delivery': delivery} if delivery else turn}
     status, result, fresh = backend.once('post_sessions_id_messages', params, headers, body, run)
     if fresh:
         reached(backend, 'message_saved')
@@ -868,11 +901,17 @@ def history(backend, params, query, body, headers):
     caller(headers)
     backend.store.get_session(params['id'])
     after, limit = page_args(query)
+    from .images import FEATURES, message_images
     page = backend.store.list_messages(params['id'], after=after, limit=limit)
-    return 200, {'items': [{'seq': r['seq'], 'session_id': r['session_id'], 'created_at': r['created_at'],
-                            'message': {key: r[key] for key in FIELDS},
-                            **({'turn_id': r['turn_id']} if r['turn_id'] else {})} for r in page['items']],
-                 'next_after': page['next_after']}
+    items = []
+    for r in page['items']:
+        message = {key: r[key] for key in FIELDS}
+        found = message_images(backend, r['mid']) if headers.get(FEATURES) else []
+        if found:
+            message['images'] = found  # only a client that declared the feature meets this field
+        items.append({'seq': r['seq'], 'session_id': r['session_id'], 'created_at': r['created_at'], 'message': message,
+                      **({'turn_id': r['turn_id']} if r['turn_id'] else {})})
+    return 200, {'items': items, 'next_after': page['next_after']}
 
 
 def get_turn(backend, params, query, body, headers):
@@ -880,7 +919,9 @@ def get_turn(backend, params, query, body, headers):
     turn = backend.store.get_turn(params['turn_id'])
     if turn['session_id'] != params['id']:
         raise APIError(404, 'NOT_FOUND')
-    return 200, turn
+    from .images import turn_delivery
+    delivery = turn_delivery(backend, turn['id'], headers)
+    return 200, {**turn, 'delivery': delivery} if delivery else turn
 
 
 def interrupt_audit(store, path, key, value):
