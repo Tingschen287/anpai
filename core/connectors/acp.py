@@ -26,7 +26,7 @@ _STOP = ProcessLifecycle()
 
 @dataclass
 class _Turn(Turn):
-    outgoing: deque = field(default_factory=deque)
+    outgoing: deque = field(default_factory=deque, repr=False)
     expected: tuple | None = None
     prompted: bool = False
     prompt_sent: bool = False
@@ -44,6 +44,7 @@ class _Turn(Turn):
 
 
 class ACPConnector(ClaudeConnector):
+    image_input = True
     external_isolation = 'none'
     """Same Session/Turn interface as Claude, with fail-closed ACP permissions.
 
@@ -75,9 +76,11 @@ class ACPConnector(ClaudeConnector):
         if session.native_id:
             self._bind(session.native_id, resource)
 
-    def send(self, session, turn_id, text, *, lease_id, generation, principal):
-        if not turn_id or not isinstance(text, str) or not text:
-            raise ValueError("turn id and nonempty text required")
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None):
+        if images is not None and session.external:
+            raise ConnectorError("EXTERNAL_ISOLATION_UNAVAILABLE")
+        if not turn_id or not isinstance(text, str) or (not text and images is None):
+            raise ValueError("turn id and text or images required")
         model = session.model or self.model
         if (not isinstance(model, str) or not model or model.startswith("-") or
                 any(c.isspace() for c in model)):
@@ -93,7 +96,10 @@ class ACPConnector(ClaudeConnector):
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
-            turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
+            if images is not None:
+                images.check()
+            turn = _Turn(turn_id, session, lease_id=lease_id, generation=generation,
+                         principal=principal, images=images)
             turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
@@ -173,12 +179,15 @@ class ACPConnector(ClaudeConnector):
         return (json.dumps(dict(jsonrpc="2.0", **message), ensure_ascii=False) + "\n").encode()
 
     def _queue(self, turn, message, *, handle=None):
-        data = bytearray(self._frame(message))
+        data = self._frame(message)
         is_prompt = message.get("method") == "session/prompt"
         guard = getattr(turn, '_rerun_input_guard', None)
-        if is_prompt and guard is not None:
-            guard.expect(len(data))
-        turn.outgoing.append([data, handle, is_prompt])
+        if is_prompt:
+            if turn.images is not None:
+                turn.images.check_size(data)
+            if guard is not None:
+                guard.expect(len(data))
+        turn.outgoing.append([bytearray(data), handle, is_prompt])
 
     def _request(self, turn, ident, method, params):
         turn.expected = (ident, method)
@@ -196,6 +205,15 @@ class ACPConnector(ClaudeConnector):
             input_tokens=turn.tokens[0], output_tokens=turn.tokens[1],
             context_used=turn.context[0], context_size=turn.context[1]))
 
+    @staticmethod
+    def _reject_handshake(turn):
+        # No complete prompt has been written. Discard a queued frame if the
+        # peer announced a different model after replying to session/set_mode.
+        turn.outgoing.clear()
+        turn.images.reject("发送前看图能力已变化")
+        turn.state, turn.result_seen = "failed", True
+        turn.receipt_payload = dict(state="failed", code="IMAGES_NOT_DELIVERED")
+
     def _receipt(self, turn, result=None, error=None):
         if turn.cancel_at is not None and not turn.cancel_bytes:
             # The process finished before any cancellation byte was written.
@@ -207,6 +225,11 @@ class ACPConnector(ClaudeConnector):
         turn.tokens = (self._number(usage.get("inputTokens")),
                        self._number(usage.get("outputTokens")))
         stop = result.get("stopReason")
+        if turn.images is not None and turn.cancel_at is None:
+            if not turn.prompt_sent:
+                turn.images.reject("这个执行器现在不能接收图片")
+            elif stop == "refusal" or (error is not None and error.get("code") == -32602):
+                turn.images.reject("模型拒绝看图")
         if error is not None:
             state = "unknown" if turn.cancel_at is not None else "failed"
         elif turn.cancel_at is not None:
@@ -277,14 +300,27 @@ class ACPConnector(ClaudeConnector):
                 turn.context = (self._number(update.get("used")), self._number(update.get("size")))
             # Replay before prompt, thoughts, plans and user chunks are not body.
 
+    @staticmethod
+    def _models(options):
+        if not isinstance(options, list) or not all(isinstance(o, dict) for o in options):
+            return []
+        return [o.get("currentValue") for o in options
+                if o.get("category") == "model" or o.get("id") == "model"]
+
     def _map(self, turn, raw, text, model, lease_id, generation, principal):
         if not isinstance(raw, dict) or raw.get("jsonrpc") != "2.0":
             raise ValueError("invalid JSON-RPC")
         if "method" in raw:
             self._notification(turn, raw)
+            if (turn.images is not None and not turn.result_seen and not turn.prompt_sent
+                    and raw["method"] == "session/update"):
+                update = raw["params"]["update"]
+                if (update.get("sessionUpdate") == "config_option_update"
+                        and self._models(update.get("configOptions", [])) != [model]):
+                    self._reject_handshake(turn)
             return
         ident = raw.get("id")
-        if turn.result_seen and ident == 4:
+        if turn.result_seen and (ident == 4 or turn.images is not None):
             return  # Duplicate receipts cannot revise the first outcome or usage.
         if not turn.expected or type(ident) is not int or ident != turn.expected[0]:
             raise ValueError("unmatched RPC response")
@@ -302,7 +338,13 @@ class ACPConnector(ClaudeConnector):
             if result.get("protocolVersion") != 1:
                 raise ValueError("unsupported ACP version")
             turn.agent = {k: result.get("agentInfo", {}).get(k) for k in ("name", "version")}
-            if turn.session.native_id and not result.get("agentCapabilities", {}).get("loadSession"):
+            caps = result.get("agentCapabilities", {})
+            if turn.images is not None:
+                prompt_caps = caps.get("promptCapabilities") if isinstance(caps, dict) else None
+                if (not isinstance(prompt_caps, dict) or prompt_caps.get("image") is not True
+                        or (turn.session.native_id and caps.get("loadSession") is not True)):
+                    return self._reject_handshake(turn)
+            if turn.session.native_id and not caps.get("loadSession"):
                 self._receipt(turn, error=dict(code=-32601))
                 return
             params = dict(cwd=turn.session.workdir, mcpServers=[])
@@ -313,12 +355,18 @@ class ACPConnector(ClaudeConnector):
             native = result.get("sessionId", turn.session.native_id)
             if not isinstance(native, str) or not native or (
                     turn.session.native_id and native != turn.session.native_id):
+                if turn.images is not None:
+                    return self._reject_handshake(turn)
                 raise ValueError("invalid native session id")
             self._bind(native, turn.session.resource_id)
             confirm_native(turn.session, native)
             options = result.get("configOptions", [])
-            turn.actual_model = next((o.get("currentValue") for o in options
-                                      if o.get("category") == "model" or o.get("id") == "model"), None)
+            # The service verifies model-specific recognition evidence. ACP
+            # must independently confirm that exact model on new AND load.
+            models = self._models(options)
+            if turn.images is not None and models != [model]:
+                return self._reject_handshake(turn)
+            turn.actual_model = models[0] if models else None
             turn.actual_effort = next((o.get("currentValue") for o in options
                                        if o.get("category") == "thought_level"), None)
             if turn.actual_model != model:
@@ -330,8 +378,14 @@ class ACPConnector(ClaudeConnector):
                 self._check(turn.session, resource)
                 if turn.cancel_at is not None:
                     raise ValueError("cancelled before prompt")
-                self._request(turn, 4, "session/prompt", dict(sessionId=turn.session.native_id,
-                              prompt=[dict(type="text", text=text)]))
+                if turn.images is not None:
+                    if "configOptions" in result and self._models(result["configOptions"]) != [model]:
+                        return self._reject_handshake(turn)
+                    turn.images.check()
+                    prompt = turn.images.blocks("acp", text)
+                else:
+                    prompt = [dict(type="text", text=text)]
+                self._request(turn, 4, "session/prompt", dict(sessionId=turn.session.native_id, prompt=prompt))
                 turn.prompted = True
         elif ident == 4:
             self._receipt(turn, result)
@@ -460,6 +514,7 @@ class ACPConnector(ClaudeConnector):
                     turn.stopped = False
                     failure = failure or "process_cleanup_unconfirmed"
                 with self.gate.lock:
+                    turn.outgoing.clear()
                     self._usage(turn)
                     # ACP's own SIGTERM after a receipt is normal cleanup.
                     own_termination = terminated and proc.returncode == -signal.SIGTERM
@@ -467,7 +522,13 @@ class ACPConnector(ClaudeConnector):
                                         turn.cancel_at is None and turn.state == "failed")
                     if proc.returncode != 0 and not own_termination and not reported_failure:
                         failure = failure or "abnormal_exit"
-                    if failure or not turn.result_seen or not turn.stopped:
+                    if (failure == "IMAGES_NOT_DELIVERED" and turn.images is not None
+                            and not turn.prompt_sent and turn.stopped):
+                        # The input guard refused a complete frame before delivery.
+                        # A verified stop keeps the session usable for explicit retry.
+                        turn.state, turn.session.state = "failed", "idle"
+                        self._emit(turn, "error", dict(state="failed", code=failure))
+                    elif failure or not turn.result_seen or not turn.stopped:
                         self._unknown(turn, failure or turn.cleanup_error or "missing_receipt")
                     else:
                         if turn.state == "interrupted":

@@ -100,6 +100,39 @@ class ClaudeTests(unittest.TestCase):
             time.sleep(.01)
         self.fail(f"fixture process {pid} is still present")
 
+    def test_image_input_guard_counts_exact_stream_frame_and_denies_external(self):
+        from unittest.mock import Mock
+        from tests.core.backend.test_images import png
+        import base64
+
+        images = Mock()
+        images.blocks.return_value = [
+            dict(type="text", text="看图"),
+            dict(type="image", source=dict(type="base64", media_type="image/png",
+                                           data=base64.b64encode(png(2, 3)).decode())),
+        ]
+        self.session._rerun_input_guard = guard = Mock()
+        self.session.external = True
+        with patch("core.connectors.claude.subprocess.Popen") as launch:
+            with self.assertRaisesRegex(ConnectorError, "EXTERNAL_ISOLATION_UNAVAILABLE"):
+                self.cli.send(self.session, "external", "看图", images=images, **self.lease())
+            images.blocks.assert_not_called()
+            self.session.external = False
+            self.authority.valid = False
+            with self.assertRaisesRegex(ConnectorError, "CONFLICT"):
+                self.cli.send(self.session, "expired", "看图", images=images, **self.lease())
+            images.blocks.assert_not_called()
+            self.authority.valid = True
+            images.check.side_effect = ConnectorError("IMAGES_NOT_DELIVERED")
+            with self.assertRaisesRegex(ConnectorError, "IMAGES_NOT_DELIVERED"):
+                self.cli.send(self.session, "stale", "看图", images=images, **self.lease())
+            launch.assert_not_called()
+        frame = images.check_size.call_args.args[0]
+        guard.expect.assert_called_once_with(len(frame))
+        self.assertTrue(frame.endswith(b"\n"))
+        self.assertEqual(json.loads(frame)["message"]["content"], images.blocks.return_value)
+        self.assertEqual(self.session.state, "idle")
+
     def test_03_utf8_offsets_snapshot_dedup_and_contract_events(self):
         turn = self.send()
         events, outputs = self.output(turn)
