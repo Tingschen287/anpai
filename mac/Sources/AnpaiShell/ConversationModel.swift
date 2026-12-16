@@ -613,6 +613,9 @@ final class ConversationModel {
     private enum InboxFeedbackCategory { case checking, recovered, readFailed, resumeRejected, resumeUnknown }
     private var inboxFeedbackCategory: InboxFeedbackCategory?
     var inboxFeedback: String?
+    var inboxRecoveryConfirmation: String? {
+        inboxFeedbackCategory == .recovered ? inboxFeedback : nil
+    }
     var inboxReadFailed = false
     var inboxChecking = false
     private var busyConversations: Set<DraftKey> = []

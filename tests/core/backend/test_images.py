@@ -497,6 +497,50 @@ class ImageTests(unittest.TestCase):
 
     # --- send, binding, delivery and history --------------------------------
 
+    def test_image_failures_keep_payloads_out_of_diagnostics_and_errors(self):
+        import io
+        import logging
+        from contextlib import redirect_stderr, redirect_stdout
+
+        metadata = 'fixture-private-image-metadata'
+        original = '/synthetic/private/original-image.png'
+        data = png(9, 7, extra=(chunk(b'tEXt', b'note\0' + metadata.encode()),))
+        encoded = base64.b64encode(data).decode()
+        detail = f'{original} {metadata} {encoded} {data!r}'
+        self.open(driver(takes_images=True, outcome=('rejected', detail)), self.verified())
+        s = self.session()
+        fence = self.lease(s)
+
+        printed, logged = io.StringIO(), io.StringIO()
+        handler = logging.StreamHandler(logged)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        try:
+            with redirect_stdout(printed), redirect_stderr(printed):
+                status, error = self.upload(s, data, digest='e' * 64)
+                self.assertEqual((status, error['error']['code']), (400, 'IMAGE_REJECTED'))
+                image = self.upload(s, data)
+                status, receipt = self.send(s, fence, self.refs(s, image), 'fixture text')
+                self.assertEqual(status, 201)
+                turn = self.turn(s, receipt['turn']['id'])
+                self.assertEqual(turn['delivery'], {'state': 'rejected', 'reason': '这个执行器现在不能接收图片'})
+                with mock.patch.object(service, 'sweep', side_effect=OSError(detail)):
+                    service.startup(self.backend)
+                events = self.backend.events.page(limit=100)
+                diagnostics = self.call('get_status')[1]
+        finally:
+            root.removeHandler(handler)
+            handler.close()
+
+        self.assertIn('Image cleanup could not finish', logged.getvalue())
+        self.assertIn('IMAGES_NOT_DELIVERED', json.dumps(events))
+        outputs = (logged.getvalue(), printed.getvalue(), json.dumps(error, ensure_ascii=False),
+                   json.dumps(turn, ensure_ascii=False), json.dumps(events, ensure_ascii=False),
+                   json.dumps(diagnostics, ensure_ascii=False))
+        for output in outputs:
+            for marker in (encoded, data.hex(), repr(data), original, metadata):
+                self.assertNotIn(marker, output)
+
     def test_send_with_images_is_refused_before_anything_is_written_until_verified(self):
         self.open()
         s = self.session()
