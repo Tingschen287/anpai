@@ -12,7 +12,7 @@ import Testing
         #expect(!code.contains(".buttonStyle(.plain)"))
         #expect(code.components(separatedBy: ".buttonStyle(RowButtonStyle(selected: task.id == model.selectedID))").count == 2, "活列表行")
         #expect(code.components(separatedBy: ".buttonStyle(ChatButtonStyle(radius: 12))").count == 2, "看板卡")
-        #expect(code.components(separatedBy: #"SmallIconButton("list.bullet", help: "查看详情")"#).count == 2, "看板详情")
+        #expect(try workViewsSource().components(separatedBy: #"SmallIconButton("list.bullet", help: "查看详情")"#).count == 2, "看板详情")
         #expect(code.components(separatedBy: ".buttonStyle(TextButtonStyle())").count == 7, "6 个使用统一样式的文字按钮")
     }
 
@@ -22,9 +22,10 @@ import Testing
         let code = try workViews()
         #expect(!code.contains("withAnimation"))
         #expect(code.contains(".motionMatched(id: task.id, in: cards)"), "B5")
-        #expect(code.components(separatedBy: #"accessibilityIdentifier("work-view-toggle")"#).count == 3, "E1")
-        #expect(code.contains(#"Label("看板", systemImage: "chevron.left")"#), "E1 返回看板")
-        #expect(code.contains(#"SmallIconButton("list.bullet", help: "查看详情")"#), "E1 查看详情")
+        let source = try workViewsSource()
+        #expect(source.components(separatedBy: #"accessibilityIdentifier("work-view-toggle")"#).count == 3, "E1")
+        #expect(source.contains(#"Label("看板", systemImage: "chevron.left")"#), "E1 返回看板")
+        #expect(source.contains(#"SmallIconButton("list.bullet", help: "查看详情")"#), "E1 查看详情")
         #expect(code.contains(".transition(Motion.banner)"))
         #expect(code.contains(".contentTransition(Motion.content(.number(Double(model.unreadableTasks))))"), "F3")
     }
@@ -169,9 +170,13 @@ import Testing
     // MARK: Helpers
 
     private func workViews() throws -> String {
+        ViewSourceGuard.code(try workViewsSource())
+    }
+
+    private func workViewsSource() throws -> String {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/WorkViews.swift")
-        return ViewSourceGuard.code(try String(contentsOf: file, encoding: .utf8))
+        return try String(contentsOf: file, encoding: .utf8)
     }
 
     /// Its reads never return, so the view's own polling cannot change what the test set.

@@ -119,9 +119,9 @@ struct ProjectStoreTests {
         #expect(store.selectedNode == nil)
         #expect(state.route.section == .staff)
         #expect(state.route.nodeID == nil)
-        // What a restart would read back: the staff section, no node.
+        // An old staff route restores as a conversation with the node still cleared.
         let reloaded = ShellPreferences(defaults: defaults)
-        #expect(reloaded.route.section == .staff)
+        #expect(reloaded.route.section == .conversation)
         #expect(reloaded.route.nodeID == nil)
     }
 

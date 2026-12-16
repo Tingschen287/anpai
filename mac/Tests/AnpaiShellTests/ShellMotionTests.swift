@@ -47,17 +47,20 @@ private actor AccessCountingService: APITransport {
 }
 
 @MainActor struct ShellMotionTests {
-    /// C1: the right column springs only from a button press. Nothing in the shell wraps a change in
-    /// an animation, and no animation hangs on the width or on whether the column shows, so dragging
-    /// the window across the auto-open width lands at once (N5).
+    /// C1: the right column springs on an explicit toggle or dismissal. Dragging the window
+    /// across the auto-open width still lands at once (N5).
     @Test func theRightColumnAnimatesOnlyFromAButtonPress() throws {
         let main = try source("MainColumn.swift")
         let context = try source("ContextColumn.swift")
         let shell = try source("ShellView.swift")
-        #expect(main.contains("withAnimation(Motion.panelChange(opening: !showsContext)) { toggleContext() }"))
-        #expect(context.contains("withAnimation(Motion.animation(.structure)) { close() }"))
+        #expect(main.contains("ChatIconButton(\"sidebar.right\", help: \"关联项目\", selected: showsContext) {\n                toggleContext()"))
+        #expect(context.contains("ChatIconButton(\"xmark\", help: \"收起关联项目\", action: close)"))
         #expect(shell.contains(".transition(Motion.panel(.trailing))"))
-        #expect(shell.contains("withAnimation(Motion.panelChange(opening: false)) { preferences.contextVisible = false }"))
+        #expect(shell.contains(".onTapGesture { setContext(false) }"))
+        #expect(shell.contains("setContext(!showsContext)"))
+        #expect(shell.components(separatedBy: "withAnimation(Motion.panelChange(opening: open))").count == 2)
+        #expect(shell.contains("if state.showsWork { workContextOverride = open }"))
+        #expect(shell.contains("else { preferences.contextVisible = open }"))
         #expect(!shell.contains("withAnimation(Motion.animation(.structure)) { preferences.contextVisible"))
         #expect(!shell.contains("value: showsContext"))
         #expect(!shell.contains("value: preferences.contextVisible"))

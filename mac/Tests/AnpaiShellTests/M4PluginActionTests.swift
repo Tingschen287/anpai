@@ -533,7 +533,7 @@ struct M4PluginActionTests {
         #expect(pending.message.contains("等待"))
         #expect(!pending.message.contains("草稿"))
         let unknown = try result(outcome: "allow", status: "unknown")
-        #expect(unknown.message.contains("未知"))
+        #expect(unknown.message == "结果不明")
         #expect(!unknown.message.contains("草稿"))
     }
 
@@ -612,9 +612,9 @@ struct M4PluginActionTests {
         guard case .succeeded(let result) = store.phase(for: request) else {
             Issue.record("unknown outcome was not displayed"); return
         }
-        #expect(result.message.contains("待核对"))
+        #expect(result.message == "结果不明")
         let unconfirmed = PanelActionFailure(APIClientError.remote(status: 409, code: "GRAPH_RERUN_UNCONFIRMED"))
-        #expect(unconfirmed.message.contains("待核对"))
+        #expect(unconfirmed.message == "结果不明")
         #expect(store.pendingRerun(projectID: "fixture-project", nodeID: "build",
                                    status: "running", latestAttempt: 2) == request)
         #expect(store.pendingRerun(projectID: "another-project", nodeID: "build",
