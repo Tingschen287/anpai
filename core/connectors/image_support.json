@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "note": "Only single images with a text prompt were tested, one isolated new session per format. No resume, multi-image or Codex empty-stdin recognition evidence. Verify every evidence digest before use.",
+  "note": "Only single images with a text prompt were tested, one isolated new session per format. No resume, multi-image or Codex empty-stdin recognition evidence. Verify every evidence digest before use. Grok 2.0.13 / grok-4.7 JPEG recognition passed with an unknown turn state on the first corrected JPEG. A repeat with the same image returned end_turn, exit 0 and succeeded. The original diagnostic was redacted, so the cause remains undetermined.",
   "combinations": [
     {
       "cli": "codex",
