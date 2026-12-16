@@ -1,0 +1,83 @@
+{
+  "cli": "codex",
+  "model": "gpt-6.1-sol",
+  "version": "0.177.4",
+  "launch": "new",
+  "method": "Anpai Backend and production connector, isolated HOME and empty workspace, one synthetic image per new session. sha256 covers normalized image bytes. Session IDs and local paths redacted.",
+  "cases": [
+    {
+      "cli": "codex",
+      "model": "gpt-6.1-sol",
+      "launch": "new",
+      "format": "image/png",
+      "original_sha256": "9929a749f3dde68b62cd8f00d24b77d1ca95235d12727dd1fee1a612a9c92da8",
+      "sha256": "9929a749f3dde68b62cd8f00d24b77d1ca95235d12727dd1fee1a612a9c92da8",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "argv": [
+        [
+          "<home>/.local/bin/codex",
+          "exec",
+          "--color",
+          "never",
+          "--image",
+          "<tmp>/data/images/turns/<id>/<id>.png",
+          "--json",
+          "--skip-git-repo-check",
+          "-m",
+          "gpt-6.1-sol",
+          "--config",
+          "model_reasoning_effort=\"low\"",
+          "-C",
+          "<tmp>/workspace/blank",
+          "-"
+        ]
+      ],
+      "answer": "9868，三角形",
+      "verified_at": "2026-12-16T03:26:05.899533+00:00",
+      "version": "0.177.4",
+      "state": "succeeded",
+      "expected": [
+        "9868",
+        "三角形"
+      ],
+      "passed": true
+    },
+    {
+      "cli": "codex",
+      "model": "gpt-6.1-sol",
+      "launch": "new",
+      "format": "image/jpeg",
+      "original_sha256": "edd6b968a4c35baccc09d1dd60c28130525eabe6e46db19697a778c95af1185b",
+      "sha256": "5e020da5acbfe741d4517e1c5ba347069ee253fdf510033a6e1ac57057a82cf8",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "argv": [
+        [
+          "<home>/.local/bin/codex",
+          "exec",
+          "--color",
+          "never",
+          "--image",
+          "<tmp>/data/images/turns/<id>/<id>.jpg",
+          "--json",
+          "--skip-git-repo-check",
+          "-m",
+          "gpt-6.1-sol",
+          "--config",
+          "model_reasoning_effort=\"low\"",
+          "-C",
+          "<tmp>/workspace/blank",
+          "-"
+        ]
+      ],
+      "answer": "4688，圆形",
+      "verified_at": "2026-12-16T03:26:25.804701+00:00",
+      "version": "0.177.4",
+      "state": "succeeded",
+      "expected": [
+        "4688",
+        "圆形"
+      ],
+      "passed": true
+    }
+  ]
+}

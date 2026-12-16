@@ -1,0 +1,46 @@
+{
+  "cli": "grok",
+  "model": "grok-4.7",
+  "version": "2.0.13",
+  "launch": "new",
+  "method": "Anpai Backend and production connector, isolated HOME and empty workspace, one synthetic image per new session. sha256 covers normalized image bytes. Session IDs and local paths redacted.",
+  "cases": [
+    {
+      "cli": "grok",
+      "model": "grok-4.7",
+      "launch": "new",
+      "format": "image/png",
+      "original_sha256": "9929a749f3dde68b62cd8f00d24b77d1ca95235d12727dd1fee1a612a9c92da8",
+      "sha256": "9929a749f3dde68b62cd8f00d24b77d1ca95235d12727dd1fee1a612a9c92da8",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "argv": [
+        [
+          "<home>/.grok/bin/grok",
+          "--output-format",
+          "streaming-messages-json",
+          "--prompt-file",
+          "/dev/fd/6",
+          "--model",
+          "grok-4.7",
+          "--permission-mode",
+          "default",
+          "--image",
+          "<tmp>/data/images/turns/<id>/<id>.png",
+          "--reasoning-effort",
+          "low",
+          "--session-id",
+          "<id>"
+        ]
+      ],
+      "answer": "9868，三角形",
+      "verified_at": "2026-12-16T03:24:12.195456+00:00",
+      "version": "2.0.13",
+      "state": "succeeded",
+      "expected": [
+        "9868",
+        "三角形"
+      ],
+      "passed": true
+    }
+  ]
+}
