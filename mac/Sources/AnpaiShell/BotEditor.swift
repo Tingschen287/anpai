@@ -402,6 +402,7 @@ struct BotSaveFace: View {
     let title: String
     let spinning: Bool
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.isEnabled) private var enabled
 
     var body: some View {
         ZStack {
@@ -411,7 +412,10 @@ struct BotSaveFace: View {
                 .contentTransition(Motion.content(.text))
                 .opacity(spinning ? 0 : 1)
             if spinning {
-                ProgressView().controlSize(.small).tint(ChatPalette.inverse(scheme == .dark)).transition(Motion.fade)
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(enabled ? ChatPalette.inverse(scheme == .dark) : ChatPalette.ink(.secondary, dark: scheme == .dark))
+                    .transition(Motion.fade)
             }
         }
         .animation(Motion.animation(.micro), value: title)
@@ -518,7 +522,7 @@ struct BotEditor: View {
                             .accessibilityIdentifier("bot-studio")
                     }
                     Button("选择…", action: chooseDirectory)
-                        .buttonStyle(BotEditorButtonStyle())
+                        .buttonStyle(ChatSecondaryButtonStyle())
                         .accessibilityIdentifier("bot-studio-choose")
                 }
                 hint(.studio, id: "bot-studio-error")
@@ -553,7 +557,7 @@ struct BotEditor: View {
                 } label: {
                     Label("添加执行者", systemImage: "plus")
                 }
-                .buttonStyle(BotEditorButtonStyle())
+                .buttonStyle(ChatSecondaryButtonStyle())
                 .accessibilityIdentifier("bot-executor-add")
             }
             .id(BotEditorModel.Field.executors)
@@ -667,13 +671,13 @@ struct BotEditor: View {
         return HStack(spacing: Space.xs) {
             Spacer()
             Button("取消", action: requestClose)
-                .buttonStyle(BotEditorButtonStyle())
+                .buttonStyle(ChatSecondaryButtonStyle())
                 .keyboardShortcut(.cancelAction)
                 .disabled(editor.closeDisposition == .blocked)
                 .accessibilityIdentifier("bot-cancel")
             if editor.conflict {
                 Button("载入最新") { Task { await editor.loadLatest() } }
-                    .buttonStyle(BotEditorButtonStyle())
+                    .buttonStyle(ChatSecondaryButtonStyle())
                     .disabled(editor.busy)
                     .accessibilityIdentifier("bot-reload")
                     .transition(Motion.insert(.micro))
@@ -683,7 +687,7 @@ struct BotEditor: View {
             } label: {
                 BotSaveLabel(title: saveTitle, saving: editor.saving)
             }
-            .buttonStyle(BotEditorButtonStyle(primary: true))
+            .buttonStyle(ChatPrimaryButtonStyle())
             .disabled(editor.busy)
             .keyboardShortcut(.defaultAction)
             .accessibilityLabel(saveTitle)
@@ -771,25 +775,5 @@ struct BotEditor: View {
         case .confirmDiscard: confirmsDiscard = true
         case .blocked: break
         }
-    }
-}
-
-private struct BotEditorButtonStyle: ButtonStyle {
-    var primary = false
-    @Environment(\.colorScheme) private var scheme
-    @Environment(\.isEnabled) private var enabled
-
-    func makeBody(configuration: Configuration) -> some View {
-        let dark = scheme == .dark
-        let shape = RoundedRectangle(cornerRadius: 9)
-        configuration.label
-            .font(.system(size: Metrics.chatNote, weight: primary ? .semibold : .regular))
-            .foregroundStyle(primary ? ChatPalette.inverse(dark) : ChatPalette.ink(.primary, dark: dark))
-            .padding(.horizontal, Space.m)
-            .frame(minHeight: 34)
-            .background(primary ? ChatPalette.control(dark) : ChatPalette.surface(.hover, dark: dark), in: shape)
-            .overlay { if !primary { shape.strokeBorder(ChatPalette.edge(dark)).allowsHitTesting(false) } }
-            .opacity(enabled ? (configuration.isPressed ? 0.76 : 1) : 0.48)
-            .contentShape(shape)
     }
 }

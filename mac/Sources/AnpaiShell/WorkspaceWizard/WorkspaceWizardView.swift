@@ -33,6 +33,7 @@ struct WorkspaceWizardView: View {
                             .labelsHidden()
                             .accessibilityIdentifier("workspace-path")
                         Button("选择…") { chooseDirectory() }
+                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     }
                 }
                 if model.mode.needsWorkFiles {
@@ -60,6 +61,7 @@ struct WorkspaceWizardView: View {
 
             HStack {
                 Button("暂不设置") { model.cancel() }
+                    .buttonStyle(ChatSecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("workspace-cancel")
                 Spacer()
