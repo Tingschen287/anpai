@@ -1966,7 +1966,7 @@ class ChatPageContractTests(unittest.TestCase):
     SOURCES = harness.ROOT / 'mac/Sources/AnpaiShell'
     # Whole strings the driver waits for that the product no longer draws. Fixed by the owner-approved
     # proposal in the night review; the set may only shrink.
-    KNOWN_STALE = {'已打断'}
+    KNOWN_STALE = set()
 
     def swift(self, name):
         return (self.SOURCES / name).read_text(encoding='utf-8')
