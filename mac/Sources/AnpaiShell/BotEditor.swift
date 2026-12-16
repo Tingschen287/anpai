@@ -301,6 +301,7 @@ private struct EffortPicker: View {
         }
         .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.4)))
         .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text(selected?.label ?? ""))
         .accessibilityValue(selected?.label ?? "")
         .accessibilityIdentifier("bot-executor-\(index)-effort")
     }

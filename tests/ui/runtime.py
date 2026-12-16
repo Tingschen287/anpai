@@ -208,13 +208,18 @@ class UI:
         self.press('section-conversation')
         self.lead(bot)
 
+        def writable(current):
+            return (current is not None
+                    and current['id'] in self.sessions
+                    and current.get('state') == 'idle'
+                    and self.element('conversation-resume') is None
+                    and self.element('conversation-input', action='set'))
+
         def input_state():
+            current = self.latest(bot)
             if self.element('conversation-start', action='press'):
                 return 'start'
-            current = self.latest(bot)
-            if current is not None and current['id'] in self.sessions and self.element('conversation-input', action='set'):
-                return 'ready'
-            return None
+            return 'ready' if writable(current) else None
 
         try:
             state = wait_for(input_state, '既有会话就绪', 3)
@@ -225,8 +230,15 @@ class UI:
                 self.stop_turn(turn)
             state = wait_for(input_state, '会话可写或可新建', 15)
         if state == 'start':
-            self.open_session(bot, 'conversation-start')
-            wait_for(lambda: self.element('conversation-input', action='set'), '新会话可写', 35)
+            created = self.open_session(bot, 'conversation-start')
+
+            def new_session_ready():
+                current = self.latest(bot)
+                return (current is not None and current['id'] == created['id']
+                        and self.element('conversation-start') is None
+                        and writable(current))
+
+            wait_for(new_session_ready, '新会话已选中且可写', 35)
         current = self.latest(bot)
         require(current is not None and current['id'] in self.sessions, '就绪会话不属于本轮')
 
