@@ -109,13 +109,18 @@ import Testing
 
     @Test func everyChangeToTheExecutorOrderIsAnimatedAndARemovedRowLeavesAtOnce() throws {
         let code = try source("BotEditor.swift")
-        let changes = code.components(separatedBy: "\n").filter {
-            $0.range(of: #"editor\.executors\.(swapAt|remove|append)\("#, options: .regularExpression) != nil
-        }
-        #expect(changes.count == 4, "上移、下移、删除、添加")
-        for line in changes {
-            #expect(line.contains("withAnimation(Motion.animation(.standard)) {"), "\(line)")
-        }
+        let card = try #require(code.range(of: "private func executorCard"))
+        let helper = try #require(code.range(of: "private func executorAction"))
+        let hint = try #require(code.range(of: "private func hint"))
+        let actions = code[card.lowerBound..<helper.lowerBound]
+        let actionButton = code[helper.lowerBound..<hint.lowerBound]
+        #expect(actions.components(separatedBy: "executorAction(").count == 4, "上移、下移、删除")
+        #expect(actions.range(of: #"executorAction\("上移",.*\{\s*editor\.moveExecutor\(id, by: -1\)"#, options: .regularExpression) != nil)
+        #expect(actions.range(of: #"executorAction\("下移",.*\{\s*editor\.moveExecutor\(id, by: 1\)"#, options: .regularExpression) != nil)
+        #expect(actions.range(of: #"executorAction\("移除",.*\{\s*editor\.removeExecutor\(id\)"#, options: .regularExpression) != nil)
+        #expect(actionButton.contains("withAnimation(Motion.animation(.standard)) { action() }"))
+        let append = #"withAnimation\(Motion\.animation\(\.standard\)\)\s*\{\s*editor\.executors\.append\("#
+        #expect(code.range(of: append, options: .regularExpression) != nil, "添加")
         #expect(code.contains(".transition(Motion.appear)"))
     }
 
