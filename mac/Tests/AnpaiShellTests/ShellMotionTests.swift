@@ -50,8 +50,8 @@ private actor AccessCountingService: APITransport {
     /// C1: the right column springs on an explicit toggle or dismissal. Dragging the window
     /// across the auto-open width still lands at once (N5).
     @Test func theRightColumnAnimatesOnlyFromAButtonPress() throws {
-        let main = try source("MainColumn.swift")
-        let context = try source("ContextColumn.swift")
+        let main = try rawSource("MainColumn.swift")
+        let context = try rawSource("ContextColumn.swift")
         let shell = try source("ShellView.swift")
         #expect(main.contains("ChatIconButton(\"sidebar.right\", help: \"关联项目\", selected: showsContext) {\n                toggleContext()"))
         #expect(context.contains("ChatIconButton(\"xmark\", help: \"收起关联项目\", action: close)"))
@@ -254,9 +254,13 @@ private actor AccessCountingService: APITransport {
     }
 
     private func source(_ name: String) throws -> String {
+        ViewSourceGuard.code(try rawSource(name))
+    }
+
+    private func rawSource(_ name: String) throws -> String {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/\(name)")
-        return ViewSourceGuard.code(try String(contentsOf: file, encoding: .utf8))
+        return try String(contentsOf: file, encoding: .utf8)
     }
 
     private func appMain() -> URL {
