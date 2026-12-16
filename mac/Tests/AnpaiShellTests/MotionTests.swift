@@ -10,29 +10,41 @@ import Testing
 /// meter, the source guard, and what a windowless host does with motion.
 @MainActor struct MotionTests {
     private typealias Curve = Motion.Curve
+    private static let instant = Curve(shape: .easeOut, duration: 0.05)
+    private static let quick = Curve(shape: .snappy, duration: 0.18)
     private static let micro = Curve(shape: .easeOut, duration: 0.12)
-    private static let fade = Curve(shape: .easeOut, duration: 0.2)
+    private static let fade = Curve(shape: .easeOut, duration: 0.18)
     private static let standard = Curve(shape: .smooth, duration: 0.24)
-    private static let structure = Curve(shape: .smooth, duration: 0.32)
+    private static let structure = Curve(shape: .smooth, duration: 0.30)
 
     /// plan-part2 §2.2's table, one row per use: (use, normal, reduced motion).
     private static let table: [(Motion.Use, Motion.Description, Motion.Description)] = [
+        (.animation(.instant), .curve(instant), .curve(nil)),
+        (.animation(.quick), .curve(quick), .curve(nil)),
         (.animation(.micro), .curve(micro), .curve(micro)),
         (.animation(.fade), .curve(fade), .curve(fade)),
         (.animation(.standard), .curve(standard), .curve(nil)),
         (.animation(.structure), .curve(structure), .curve(nil)),
+        (.exit(.instant), .curve(Curve(shape: .easeOut, duration: 0.05 * 0.7)), .curve(nil)),
+        (.exit(.quick), .curve(Curve(shape: .snappy, duration: 0.18 * 0.7)), .curve(nil)),
         (.exit(.micro), .curve(Curve(shape: .easeOut, duration: 0.12 * 0.7)), .curve(Curve(shape: .easeOut, duration: 0.12 * 0.7))),
-        (.exit(.fade), .curve(Curve(shape: .easeOut, duration: 0.2 * 0.7)), .curve(Curve(shape: .easeOut, duration: 0.2 * 0.7))),
+        (.exit(.fade), .curve(Curve(shape: .easeOut, duration: 0.18 * 0.7)), .curve(Curve(shape: .easeOut, duration: 0.18 * 0.7))),
         (.exit(.standard), .curve(Curve(shape: .smooth, duration: 0.24 * 0.7)), .curve(nil)),
-        (.exit(.structure), .curve(Curve(shape: .smooth, duration: 0.32 * 0.7)), .curve(nil)),
-        (.after(.micro, first: .structure), .curve(Curve(shape: .easeOut, duration: 0.12, delay: 0.32)), .curve(micro)),
-        (.after(.structure, first: .micro), .curve(Curve(shape: .smooth, duration: 0.32, delay: 0.12)), .curve(nil)),
+        (.exit(.structure), .curve(Curve(shape: .smooth, duration: 0.30 * 0.7)), .curve(nil)),
+        (.after(.micro, first: .structure), .curve(Curve(shape: .easeOut, duration: 0.12, delay: 0.30)), .curve(micro)),
+        (.after(.structure, first: .micro), .curve(Curve(shape: .smooth, duration: 0.30, delay: 0.12)), .curve(nil)),
         (.scroll, .curve(standard), .curve(nil)),
-        (.insert(.standard), .passage(.rise(8)), .passage(.fadeIn(micro))),
-        (.insert(.structure), .passage(.rise(8)), .passage(.fadeIn(micro))),
+        (.insert(.quick), .passage(.rise(6)), .passage(.fadeIn(micro))),
+        (.insert(.standard), .passage(.rise(6)), .passage(.fadeIn(micro))),
+        (.insert(.structure), .passage(.rise(6)), .passage(.fadeIn(micro))),
         (.insert(.micro), .passage(.fade), .passage(.fade)),
         (.appear, .passage(.appear), .passage(.appear)),
         (.banner, .passage(.drop), .passage(.fadeIn(micro))),
+        (.directionalBanner(.top), .passage(.edge(.top)), .passage(.fadeIn(micro))),
+        (.directionalBanner(.bottom), .passage(.edge(.bottom)), .passage(.fadeIn(micro))),
+        (.drawer, .passage(.drawer), .passage(.fadeIn(micro))),
+        (.panel(.trailing), .passage(.edge(.trailing)), .passage(.identity)),
+        (.popover, .passage(.popover), .passage(.fade)),
         (.fade, .passage(.fade), .passage(.fade)),
         (.still, .passage(.identity), .passage(.identity)),
         (.content(.text), .swap(.opacity), .swap(.opacity)),
@@ -57,17 +69,18 @@ import Testing
         for use in uses {
             for reduced in [false, true] {
                 guard case .curve(let curve) = Motion.describe(use, reduced: reduced), let curve else { continue }
-                #expect(curve.duration > 0 && curve.duration <= 0.32, "\(use)")
-                #expect(curve.delay >= 0 && curve.delay <= 0.32, "\(use)")
+                #expect(curve.duration > 0 && curve.duration <= Self.structure.duration, "\(use)")
+                #expect(curve.delay >= 0 && curve.delay <= Self.structure.duration, "\(use)")
                 if reduced { #expect(curve.delay == 0, "减少动态时不等：\(use)") }
             }
         }
     }
 
     @Test func curvesTranslateToTheirAnimations() {
+        #expect(Self.quick.animation == .snappy(duration: 0.18))
         #expect(Self.micro.animation == .easeOut(duration: 0.12))
         #expect(Self.standard.animation == .smooth(duration: 0.24))
-        #expect(Curve(shape: .easeOut, duration: 0.12, delay: 0.32).animation == .easeOut(duration: 0.12).delay(0.32))
+        #expect(Curve(shape: .easeOut, duration: 0.12, delay: 0.30).animation == .easeOut(duration: 0.12).delay(0.30))
     }
 
     /// Views read the switch; flipping it changes what they get. Set and restored without suspending.
@@ -80,6 +93,9 @@ import Testing
         #expect(Motion.animation(.standard) == .smooth(duration: 0.24))
         #expect(Motion.scroll == .smooth(duration: 0.24))
         #expect(Motion.travels)
+        #expect(Motion.panelChange(opening: true) == Motion.animation(.structure))
+        #expect(Motion.panelChange(opening: false) == Motion.exit(.structure))
+        #expect(Motion.quotaCardChange(open: false) == Motion.exit(.quick))
         shared.override = true
         #expect(Motion.reduced)
         #expect(Motion.animation(.standard) == nil)
@@ -88,6 +104,9 @@ import Testing
         #expect(Motion.animation(.micro) == .easeOut(duration: 0.12))
         #expect(Motion.animation(.micro, after: .structure) == .easeOut(duration: 0.12))
         #expect(!Motion.travels)
+        #expect(Motion.panelChange(opening: true) == nil)
+        #expect(Motion.panelChange(opening: false) == nil)
+        #expect(Motion.quotaCardChange(open: false) == Motion.exit(.fade))
     }
 
     /// A body that read the switch is drawn again when it changes (plan §2.2: no restart).
@@ -488,6 +507,8 @@ import Testing
         let transitions: [(String, AnyTransition)] = [
             ("opacity", .opacity), ("identity", .identity), ("Motion.appear", Motion.appear),
             ("Motion.insert", Motion.insert(.standard)), ("Motion.banner", Motion.banner), ("Motion.fade", Motion.fade),
+            ("top banner", Motion.banner(.top)), ("bottom banner", Motion.banner(.bottom)),
+            ("drawer", Motion.drawer), ("panel", Motion.panel(.trailing)), ("popover", Motion.popover),
             ("opacity on its own curve", AnyTransition.opacity.animation(.linear(duration: 2))),
         ]
         for (name, transition) in transitions {

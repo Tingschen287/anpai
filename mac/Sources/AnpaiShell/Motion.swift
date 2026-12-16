@@ -12,16 +12,22 @@ import SwiftUI
 public enum Motion {
     /// How strong a change is. The durations are starting values, to be judged in a window.
     public enum Tier: CaseIterable, Sendable {
+        /// A button going down: ease out in 0.05s.
+        case instant
         /// Hover, a press let go, a word or an icon changed in place, a tick: `easeOut` 0.12s.
         case micro
-        /// A plain fade at the standard or structure tier: `easeOut` 0.2s.
+        /// A plain fade: ease out in 0.18s.
         case fade
+        /// Frequent local changes such as a badge or a floating card: 0.18s, no bounce.
+        case quick
         /// Rows added or removed within one column, open and close, banners, floating cards, reordering:
         /// a smooth spring, 0.24s.
         case standard
-        /// A column opening or widening, a card crossing columns, launch to the shell: a smooth spring, 0.32s.
+        /// A column opening or widening, a card crossing columns, launch to the shell: a smooth spring, 0.30s.
         case structure
     }
+
+    public enum Edge: Equatable, Sendable { case top, bottom, trailing }
 
     /// What changes in place, for `content(_:)`.
     public enum Change: Equatable, Sendable {
@@ -44,6 +50,10 @@ public enum Motion {
         case insert(Tier)
         case appear
         case banner
+        case directionalBanner(Edge)
+        case drawer
+        case panel(Edge)
+        case popover
         case fade
         case still
         case content(Change)
@@ -52,7 +62,7 @@ public enum Motion {
 
     /// A curve as a value. Springs never bounce.
     public struct Curve: Equatable, Sendable {
-        public enum Shape: Equatable, Sendable { case easeOut, smooth }
+        public enum Shape: Equatable, Sendable { case easeOut, snappy, smooth }
         public var shape: Shape
         public var duration: Double
         public var delay: Double = 0
@@ -72,6 +82,10 @@ public enum Motion {
         case appear
         /// In: comes down from its top edge and fades. Out: fades.
         case drop
+        /// In and out along the same edge, with a fade.
+        case edge(Edge)
+        case drawer
+        case popover
     }
 
     /// A content transition as a value.
@@ -91,7 +105,7 @@ public enum Motion {
     }
 
     /// How far a new row rises into place.
-    public static let rise: Double = 8
+    public static let rise: Double = 6
 
     /// The table: what a use looks like, with and without reduced motion.
     public static func describe(_ use: Use, reduced: Bool) -> Description {
@@ -111,12 +125,20 @@ public enum Motion {
             if curve(tier, reduced: reduced) == nil, let micro = curve(.micro, reduced: reduced) {
                 return .passage(.fadeIn(micro))
             }
-            return .passage(tier == .standard || tier == .structure ? .rise(rise) : .fade)
+            return .passage([.quick, .standard, .structure].contains(tier) ? .rise(rise) : .fade)
         case .appear:
             return .passage(.appear)
         case .banner:
             if reduced, let micro = curve(.micro, reduced: reduced) { return .passage(.fadeIn(micro)) }
             return .passage(.drop)
+        case .directionalBanner(let edge):
+            return fadeReduced(reduced, passage: .edge(edge))
+        case .drawer:
+            return fadeReduced(reduced, passage: .drawer)
+        case .panel(let edge):
+            return .passage(reduced ? .identity : .edge(edge))
+        case .popover:
+            return .passage(reduced ? .fade : .popover)
         case .fade:
             return .passage(.fade)
         case .still:
@@ -132,12 +154,19 @@ public enum Motion {
         }
     }
 
+    private static func fadeReduced(_ reduced: Bool, passage: Passage) -> Description {
+        guard reduced, let micro = curve(.micro, reduced: true) else { return .passage(passage) }
+        return .passage(.fadeIn(micro))
+    }
+
     private static func curve(_ tier: Tier, reduced: Bool) -> Curve? {
         switch tier {
+        case .instant: reduced ? nil : Curve(shape: .easeOut, duration: 0.05)
         case .micro: Curve(shape: .easeOut, duration: 0.12)
-        case .fade: Curve(shape: .easeOut, duration: 0.2)
+        case .fade: Curve(shape: .easeOut, duration: 0.18)
+        case .quick: reduced ? nil : Curve(shape: .snappy, duration: 0.18)
         case .standard: reduced ? nil : Curve(shape: .smooth, duration: 0.24)
-        case .structure: reduced ? nil : Curve(shape: .smooth, duration: 0.32)
+        case .structure: reduced ? nil : Curve(shape: .smooth, duration: 0.30)
         }
     }
 }
@@ -168,8 +197,22 @@ public enum Motion {
     /// A control with a test id: fades in, leaves at once.
     public static var appear: AnyTransition { transition(for: .appear) }
 
-    /// A banner (J1) or the snapshot failure line. Reduced: it only fades in.
+    /// The original top-banner transition. New bars name their edge explicitly.
     public static var banner: AnyTransition { transition(for: .banner) }
+
+    public static func banner(_ edge: Edge) -> AnyTransition { transition(for: .directionalBanner(edge)) }
+    public static var drawer: AnyTransition { transition(for: .drawer) }
+    public static func panel(_ edge: Edge) -> AnyTransition { transition(for: .panel(edge)) }
+    public static var popover: AnyTransition { transition(for: .popover) }
+
+    /// Animate an explicit toggle. Width-driven layout changes never call this.
+    static func panelChange(opening: Bool) -> Animation? {
+        opening ? animation(.structure) : exit(.structure)
+    }
+
+    static func quotaCardChange(open: Bool) -> Animation? {
+        open ? animation(.fade) : exit(reduced ? .fade : .quick)
+    }
 
     /// A floating card, a detail or the shell coming in (A1, D4, D12, A3).
     public static var fade: AnyTransition { transition(for: .fade) }
@@ -212,7 +255,8 @@ extension Motion.Curve {
     var animation: Animation {
         let base: Animation = switch shape {
         case .easeOut: .easeOut(duration: duration)
-        case .smooth: .smooth(duration: duration)
+        case .snappy: .snappy(duration: duration, extraBounce: 0)
+        case .smooth: .smooth(duration: duration, extraBounce: 0)
         }
         return delay > 0 ? base.delay(delay) : base
     }
@@ -234,6 +278,24 @@ extension Motion.Passage {
             .asymmetric(insertion: .opacity, removal: AnyTransition.identity.animation(nil))
         case .drop:
             .asymmetric(insertion: AnyTransition.move(edge: .top).combined(with: .opacity), removal: .opacity)
+        case .edge(let edge):
+            .move(edge: edge.swiftUIEdge).combined(with: .opacity)
+        case .drawer:
+            .asymmetric(insertion: AnyTransition.offset(y: 12).combined(with: .opacity),
+                        removal: AnyTransition.offset(y: 8).combined(with: .opacity))
+        case .popover:
+            .asymmetric(insertion: AnyTransition.scale(scale: 0.96, anchor: .leading).combined(with: .opacity),
+                        removal: AnyTransition.scale(scale: 0.97, anchor: .leading).combined(with: .opacity))
+        }
+    }
+}
+
+private extension Motion.Edge {
+    var swiftUIEdge: SwiftUI.Edge {
+        switch self {
+        case .top: .top
+        case .bottom: .bottom
+        case .trailing: .trailing
         }
     }
 }
@@ -254,6 +316,32 @@ extension View {
     /// new place's `Motion.insert` fades it in instead.
     public func motionMatched<ID: Hashable>(id: ID, in namespace: Namespace.ID) -> some View {
         modifier(MotionMatched(id: id, namespace: namespace))
+    }
+
+    /// Use on stable containers so both the entry and exit see the change.
+    public func motionPresence(_ present: Bool, tier: Motion.Tier = .standard) -> some View {
+        animation(present ? Motion.animation(tier) : Motion.exit(tier), value: present)
+    }
+
+    public func motionDisclosureRotation(_ expanded: Bool) -> some View {
+        rotationEffect(.degrees(expanded ? 90 : 0))
+            .animation(Motion.reduced ? nil : Motion.animation(.micro), value: expanded)
+    }
+
+    public func motionPressScale(_ pressed: Bool) -> some View {
+        scaleEffect(pressed && !Motion.reduced ? 0.97 : 1)
+            .animation(Motion.reduced ? nil : Motion.animation(pressed ? .instant : .micro), value: pressed)
+    }
+
+    public func motionProgress<V: Equatable>(_ value: V) -> some View {
+        animation(Motion.animation(.quick), value: value)
+    }
+
+    /// The card is already measured and positioned when its state changes to ready.
+    func motionPopoverReady(_ ready: Bool) -> some View {
+        scaleEffect(ready || Motion.reduced ? 1 : 0.96, anchor: .leading)
+            .opacity(ready ? 1 : 0)
+            .animation(Motion.animation(Motion.reduced ? .fade : .quick), value: ready)
     }
 }
 
