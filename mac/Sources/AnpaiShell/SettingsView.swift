@@ -225,6 +225,13 @@ public struct SettingsView: View {
             .accessibilityLabel("外观")
         }
 
+        Toggle("在侧栏显示额度数字", isOn: Binding(
+            get: { preferences.quotaNumbers },
+            set: { preferences.quotaNumbers = $0 }
+        ))
+        .toggleStyle(.switch)
+        .accessibilityIdentifier("settings-quota-numbers")
+
         VStack(alignment: .leading, spacing: Space.s) {
             Text("标志").font(.system(size: 13, weight: .semibold))
             HStack(spacing: Space.s) {

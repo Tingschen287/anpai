@@ -369,7 +369,7 @@ private struct EffortPicker: View {
         }
         .padding(3)
         .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 9))
-        .animation(Motion.animation(.standard), value: selected)
+        .animation(Motion.animation(.quick), value: selected)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(Text(selected?.label ?? ""))
         .accessibilityValue(selected?.label ?? "")

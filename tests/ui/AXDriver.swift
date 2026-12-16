@@ -422,9 +422,30 @@ func dismiss(_ tree: Tree, confirmation: Confirmation?) -> [String: Any] {
     let scope = tree.scope
     for modal in tree.modals.reversed() {
         let local = Tree(modal, scope: scope)
+        if let discard = local.select(["id": "bot-discard"], action: "press", buttonOnly: true) {
+            return actionReply(scope.press(discard), success: "closed")
+        }
         for identifier in ["bot-cancel", "work-content-close", "workspace-cancel"] {
             if let button = local.select(["id": identifier], action: "press", buttonOnly: true) {
-                return actionReply(scope.press(button), success: "closed")
+                let result = scope.press(button)
+                if identifier == "bot-cancel", result == .success {
+                    for _ in 0..<10 {
+                        let latest = Tree(tree.root, scope: scope)
+                        for modal in latest.modals.reversed() {
+                            let local = Tree(modal, scope: scope)
+                            if let discard = local.select(["id": "bot-discard"], action: "press", buttonOnly: true) {
+                                return actionReply(scope.press(discard), success: "closed")
+                            }
+                        }
+                        if latest.select(["id": "bot-cancel"], action: "press", buttonOnly: true) == nil,
+                           latest.modals.isEmpty {
+                            return actionReply(result, success: "closed")
+                        }
+                        usleep(50_000)
+                    }
+                    return error("MODAL_UNCLOSABLE")
+                }
+                return actionReply(result, success: "closed")
             }
         }
         if let confirmation, confirmation.known(local),

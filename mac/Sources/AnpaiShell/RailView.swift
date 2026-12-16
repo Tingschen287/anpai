@@ -81,6 +81,10 @@ public struct RailView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(.horizontal, Space.s)
         .background {
+            Color.clear.contentShape(Rectangle())
+                .onTapGesture { if ringState.open != nil { ringActions.close() } }
+        }
+        .background {
             if chat { ChatSidebarFill() } else { ShellPalette.sidebar(dark) }
         }
         .overlay(alignment: .trailing) {

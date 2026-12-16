@@ -45,3 +45,10 @@ public final class ShellRingActions: QuotaRingActions {
         preferences.quotaNumbers = state.numbers
     }
 }
+
+extension QuotaDataSource {
+    func shellRingIsStale(_ id: String) -> Bool {
+        if id == "company" { return companyIsStale }
+        return plan(for: id)?.isStale ?? rows.first(where: { $0.id == id })?.isStale ?? false
+    }
+}

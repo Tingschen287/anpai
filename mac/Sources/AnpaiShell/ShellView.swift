@@ -104,6 +104,21 @@ public struct ShellView: View {
                     }
                     .motionPresence(state.showsBoard, tier: .fade)
                 }
+                if !state.showsBoard, ringState.open != nil {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .padding(.leading, layout.rail)
+                        .onTapGesture { ringActions.close() }
+                        .accessibilityHidden(true)
+                        .background(alignment: .bottomTrailing) {
+                            Button("关闭额度详情") { ringActions.close() }
+                                .keyboardShortcut(.cancelAction)
+                                .frame(width: 1, height: 1)
+                                .clipped()
+                                .opacity(0.01)
+                                .accessibilityHidden(true)
+                        }
+                }
                 // Liang draws this action inside a menu. That menu does not
                 // open for a sent click, so the same action is a plain
                 // button only when a test asks for it.
@@ -137,8 +152,18 @@ public struct ShellView: View {
                             let rect = proxy[anchor]
                             MeasuredQuotaCard(midY: rect.midY, railWidth: layout.rail,
                                               windowHeight: proxy.size.height) {
-                                QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                                    AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                                VStack(alignment: .leading, spacing: Space.xxs) {
+                                    QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
+                                        AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                                    }
+                                    if quota.shellRingIsStale(id) {
+                                        Label("数据已过期", systemImage: "clock")
+                                            .font(.system(size: Metrics.chatCaption))
+                                            .foregroundStyle(ChatTone.warning.text(dark: dark))
+                                            .padding(.horizontal, Space.s).padding(.vertical, Space.xxs)
+                                            .background(ShellPalette.background(dark), in: Capsule())
+                                            .overlay(Capsule().strokeBorder(ChatPalette.edge(dark)))
+                                    }
                                 }
                                 .accessibilityElement(children: .contain)
                                 .accessibilityIdentifier("quota-card")
@@ -181,6 +206,9 @@ public struct ShellView: View {
         .ignoresSafeArea(.container, edges: .top)
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
+        .onChange(of: preferences.quotaNumbers) { _, numbers in
+            if numbers != ringState.numbers { toggleNumbersAnimated() }
+        }
         .onChange(of: state.route.section) { _, _ in
             conversation.closeExpandedDecision()
             decisionsShown = false; eventsShown = false

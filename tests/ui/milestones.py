@@ -266,6 +266,8 @@ def m2_staff(ui):
     outcome = wait_for(invalid_outcome, '保存不可用执行器后出现具体原因或写入被发现')
     require(outcome == 'rejected', '已验证对话栏创建、修改、保留字段及服务重启；产品保存了未配置的执行器')
     ui.press('bot-cancel')
+    ui.press('bot-discard')
+    wait_for(lambda: ui.element('bot-save') is None, '放弃改动后员工设定已关闭')
     require(service.get('/v1/bots/' + edited['id']) == edited, '拒绝后 bot 版本及完整配置保持不变')
     return '部分：对话栏验证三种角色创建与去重、实跑旧会话的版本、字段保留及服务重启；未注册执行者保存被拒且版本与配置保持。App 重开由 owner 试用。'
 

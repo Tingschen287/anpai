@@ -175,6 +175,22 @@ extension LayoutTests {
         }
     }
 
+    @Test func quotaRingLabelsProgressAndStackHeightFollowItsVisibleState() {
+        let current = RailQuota(id: "claude", number: 2, left: 39.5, available: true, stale: false)
+        let stale = RailQuota(id: "claude", number: 2, left: 39.5, available: true, stale: true)
+        let unavailable = RailQuota(id: "company", number: 5, left: 90, available: false, stale: false)
+        let invalid = RailQuota(id: "claude", number: 2, left: 101, available: true, stale: false)
+        #expect(current.accessibilityLabel == "2，Claude，40%")
+        #expect(current.currentLeft == 39.5 && abs(current.progress - 0.395) < 0.0001)
+        #expect(stale.accessibilityLabel == "2，Claude，已过期" && stale.currentLeft == nil && stale.progress == 0)
+        #expect(unavailable.accessibilityLabel == "5，公司额度，暂无数据" && unavailable.currentLeft == nil && unavailable.progress == 0)
+        #expect(invalid.currentLeft == nil && invalid.progress == 0)
+        #expect(RailRings.visibleLimit == 5)
+        #expect(RailRings.height(rows: 0) == 0)
+        #expect(RailRings.height(rows: 1) == 44)
+        #expect(RailRings.height(rows: 5) == 252)
+    }
+
     @MainActor @Test func chatRingNumbersDescribeOnlyAvailableCurrentValues() {
         let rows = [
             RailQuota(id: "one", number: 1, left: 67, available: false, stale: false),

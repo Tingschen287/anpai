@@ -419,6 +419,9 @@ class AXBoundaryTests(unittest.TestCase):
         source = (harness.HERE / 'AXDriver.swift').read_text()
         dismiss = source.split('func dismiss(', 1)[1].split('func error(', 1)[0]
         self.assertIn('["bot-cancel", "work-content-close", "workspace-cancel"]', dismiss)
+        self.assertIn('["id": "bot-discard"], action: "press", buttonOnly: true', dismiss)
+        milestones_source = (harness.HERE / 'milestones.py').read_text()
+        self.assertIn("ui.press('bot-cancel')\n    ui.press('bot-discard')", milestones_source)
         self.assertIn('kAXCancelButtonAttribute', dismiss)
         self.assertNotIn('kAXCancelAction', source)
         self.assertNotIn('dropFirst()', dismiss)
