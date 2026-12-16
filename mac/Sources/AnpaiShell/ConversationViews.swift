@@ -953,7 +953,7 @@ struct ConversationView: View {
             if let status = model.pictureDelivery(row.body), let line = ChatInput.deliveryLine(status) {
                 HStack {
                     Text(verbatim: line).fixedSize(horizontal: false, vertical: true)
-                    if status.state == .rejected, row.body.source?.session_id == model.selectedSessionID {
+                    if model.showsPictureRetry(row.body) {
                         Button("再试一次") { Task { await model.retryPictures(row.body) } }
                             .disabled(!model.canSend || row.body.failedBody != nil)
                     } else if status.state == .unconfirmed {
@@ -1390,6 +1390,20 @@ struct ConversationView: View {
                             try? await Task.sleep(for: .seconds(1))
                             if !Task.isCancelled { emphasis = 0 }
                         }
+                    if model.canRetryPictureCapability {
+                        if let failure = model.pictureCapabilityFailure {
+                            Text("看图能力没读到：\(failure)").font(.system(size: Metrics.chatNote))
+                                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        }
+                        Button("重新确认看图") { Task { await model.retryPictureCapability() } }
+                            .buttonStyle(.plain).font(.system(size: Metrics.chatNote))
+                            .accessibilityIdentifier("conversation-picture-capability-retry")
+                    }
+                    if model.restartIssueNotice != nil {
+                        Button("不再提示") { model.dismissRestartIssue() }
+                            .buttonStyle(.plain).font(.system(size: Metrics.chatNote))
+                            .accessibilityIdentifier("conversation-restart-dismiss")
+                    }
                 }
                 Spacer(minLength: 0)
                 actions
