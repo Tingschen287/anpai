@@ -150,11 +150,11 @@ struct ContrastTests {
 
     // MARK: Chat page, unit 1: colors, sizes and avatars
 
-    /// Five themes, two appearances and four marks: every combination survives the preferences store, and
+    /// Five themes, three appearances and four marks: every combination survives the preferences store, and
     /// what an older version wrote still reads back. The five themes keep their original colors.
-    @Test @MainActor func fiveThemesTwoAppearancesAndTheLogoRoundTrip() throws {
+    @Test @MainActor func fiveThemesThreeAppearancesAndTheLogoRoundTrip() throws {
         #expect(AccentTheme.allCases.count == 5)
-        #expect(AppearancePreference.allCases == [.light, .dark])
+        #expect(AppearancePreference.allCases == [.light, .dark, .system])
         #expect(LogoPreference.allCases == [.a4, .an, .dot, .custom])
         for accent in AccentTheme.allCases {
             #expect(try JSONDecoder().decode(AccentTheme.self, from: JSONEncoder().encode(accent)) == accent)
