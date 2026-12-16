@@ -40,16 +40,19 @@ struct PreferencesTests {
         #expect(restored.route.nodeID == "n079_gui_shell")
     }
 
-    @Test func initialRouteUsesSavedObjectAndNeverPendingState() {
+    @Test func initialRouteMigratesLegacyStaffAndNeverReadsPendingState() throws {
         let (defaults, suite) = defaults()
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(9, forKey: "pendingDecisions")
-        let saved = ShellRoute(section: .staff, leadID: "main", nodeID: nil)
-        defaults.set(try! JSONEncoder().encode(saved), forKey: "route")
+        let saved = ShellRoute(section: .staff, leadID: "fixture-lead", workerID: "old-worker", nodeID: "old-node")
+        defaults.set(try JSONEncoder().encode(saved), forKey: "route")
         let preferences = ShellPreferences(defaults: defaults)
         let state = ShellState(preferences: preferences)
-        #expect(state.route == saved)
-        #expect(state.route.section == .staff)
+        let migrated = ShellRoute(section: .conversation, leadID: "fixture-lead")
+        #expect(state.route == migrated)
+        let persisted = try #require(defaults.data(forKey: "route"))
+        #expect(try JSONDecoder().decode(ShellRoute.self, from: persisted) == migrated)
+        #expect(defaults.integer(forKey: "pendingDecisions") == 9)
     }
 
     @Test func themeChangeAppliesImmediately() {

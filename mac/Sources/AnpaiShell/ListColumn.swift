@@ -26,10 +26,15 @@ public struct ListColumn: View {
             .frame(height: Metrics.header)
 
             if state.route.section == .staff {
-                Text("员工")
-                    .font(.system(size: 13, weight: .semibold))
-                    .padding(.horizontal, Space.xs)
-                    .frame(height: Metrics.row)
+                Button {
+                    state.select(section: .conversation)
+                } label: {
+                    Label("返回对话", systemImage: "chevron.left")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Space.xs)
+                }
+                .buttonStyle(RowButtonStyle())
+                .accessibilityIdentifier("staff-return-to-chat")
                 Spacer()
             } else {
                 VStack(spacing: Space.xxs) {
