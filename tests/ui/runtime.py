@@ -308,6 +308,9 @@ class UI:
         # submit button to leave the window, then read the answer back on the settled tab.
         wait_for(lambda: self.element(f"decision-{decision['id']}-submit") is None,
                  '签答后当前决定的提交键仍留在窗口', 15)
+        # 只剩一条待定时，「要你定」行开的是聊天里的抽屉，没有页签；答完待定数为 0，再按一次进整页。
+        if self.element('decisions-tab-settled') is None:
+            self.press('decisions')
         self.press('decisions-tab-settled')
         self.wait_text('你答：' + decision['options'][index], label='已定页显示本条签答')
         self.wait_text('在 Mac 上确认', label='界面显示在 Mac 上确认')
