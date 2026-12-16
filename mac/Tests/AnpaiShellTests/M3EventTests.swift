@@ -778,15 +778,15 @@ struct M3EventTests {
             return try decode(AnpaiAPI.Action.self, dict)
         }
         // External shadow actions (contracts/openapi.json: effect=external => shadow=true, executed=false).
-        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "shadowed", shadow: true, executed: false)) == ("影子草稿", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "shadowed", shadow: true, executed: false)) == ("草稿（未发出）", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "awaiting_decision", shadow: true, executed: false, outcome: "decision", decisionID: "d1")) == ("等待决定", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "denied", shadow: true, executed: false, outcome: "deny")) == ("已拒绝", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "unknown", shadow: true, executed: false)) == ("结果不明", nil))
         // Local actions (contracts/openapi.json: running/succeeded/failed => effect=local, shadow=false, executed=true).
         #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "queued", shadow: false, executed: false)) == ("还没开始", nil))
-        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "running", shadow: false, executed: true)) == ("在做", nil))
-        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "succeeded", shadow: false, executed: true)) == ("做完了", nil))
-        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "failed", shadow: false, executed: true)) == ("没做成", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "running", shadow: false, executed: true)) == ("进行中", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "succeeded", shadow: false, executed: true)) == ("已完成", nil))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "failed", shadow: false, executed: true)) == ("失败", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "awaiting_decision", shadow: false, executed: false, outcome: "decision", decisionID: "d1")) == ("等待决定", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "denied", shadow: false, executed: false, outcome: "deny")) == ("已拒绝", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "unknown", shadow: false, executed: false)) == ("结果不明", nil))
@@ -824,11 +824,13 @@ struct M3EventTests {
         let source = root.appendingPathComponent("mac/Sources/AnpaiShell/EventViews.swift")
         let view = try String(contentsOf: source, encoding: .utf8)
         #expect(view.contains("\"去要你定\""))
-        #expect(view.contains("DisclosureGroup(\"详细\""))
+        #expect(view.contains("Text(\"详细\")"))
+        #expect(view.contains("if detailsExpanded {"))
+        #expect(view.contains(".accessibilityValue(detailsExpanded ? \"已展开\" : \"已收起\")"))
         #expect(view.contains("field(\"员工\""))
         #expect(view.contains("\"还没有事件\""))
-        #expect(view.contains("\"选一个事件\""))
-        #expect(view.contains("\"还没有摘要\""))
+        #expect(!view.contains("\"选一个事件\""))
+        #expect(!view.contains("\"还没有摘要\""))
         for detailLabel in ["\"群编号\"", "\"来源对话编号\"", "\"处理代码\"", "\"再试一次时的错误\"",
                             "\"读原文时的错误\"", "\"读动作记录时的错误\"", "\"动作代码\"", "\"插件编号\"",
                             "\"动作状态\"", "\"读草稿时的错误\""] {
@@ -839,6 +841,41 @@ struct M3EventTests {
         #expect(!view.contains("field(\"bot\""))
         #expect(!view.contains("\"状态未知\""))
         #expect(!view.contains("\"状态不明\""))
+    }
+
+    @Test @MainActor func defaultSelectionOpensTheNewestAndKeepsAChosenEvent() async throws {
+        let fixtureToken = try token()
+        defer { try? FileManager.default.removeItem(at: fixtureToken) }
+        let transport = DetailTransport()
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!,
+                                   tokenFile: fixtureToken, transport: transport)
+        let model = EventModel(client: client)
+        var latest = event("newest")
+        latest["received_at"] = "2026-11-11T00:00:00Z"
+        let older = try decode(AnpaiAPI.Event.self, event("older"))
+        let newest = try decode(AnpaiAPI.Event.self, latest)
+        model.replace([older, newest])
+        model.selectNewestIfNeeded()
+        #expect(model.selectedID == newest.id)
+        model.select(older.id)
+        model.selectNewestIfNeeded()
+        #expect(model.selectedID == older.id)
+        model.replace([newest])
+        model.selectNewestIfNeeded()
+        #expect(model.selectedID == newest.id)
+        await model.waitForIdle()
+    }
+
+    @Test @MainActor func eventLabelsUseKnownSourcesAndTheRecoveredDestination() throws {
+        #expect(EventModel.sourceLabel("schedule") == "定时")
+        #expect(EventModel.sourceLabel("workspace") == "工作空间")
+        #expect(EventModel.sourceLabel("dingtalk") == "钉钉")
+        #expect(EventModel.sourceLabel("synthetic") == "synthetic")
+        var blank = event("e1", status: "recovered", route: "list")
+        blank["triage"] = ["category": "message", "urgency": "normal", "summary": " \n "]
+        let recovered = try decode(AnpaiAPI.Event.self, blank)
+        #expect(EventModel.summary(recovered) == nil)
+        #expect(EventModel.status(recovered).0 == "记下了")
     }
 
     @Test @MainActor func routeAndStatusLabelsFollowPolishTerminology() throws {
@@ -984,7 +1021,7 @@ struct M3EventTests {
         #expect(model.actions.map(\.id) == ["a1", "a2"])
         let refreshedA2 = try #require(model.actions.first(where: { $0.id == "a2" }))
         #expect(refreshedA2.status == "running" && refreshedA2.executed)
-        #expect(EventModel.actionStatus(refreshedA2) == ("在做", nil))
+        #expect(EventModel.actionStatus(refreshedA2) == ("进行中", nil))
         #expect(model.drafts["a1"] == "draft-v1")
 
         // Complete refresh succeeds without unreadable rows: authoritative list replaces cleanly.

@@ -110,6 +110,27 @@ final class EventModel {
     var ordered: [AnpaiAPI.Event] {
         items.sorted { $0.received_at == $1.received_at ? $0.id < $1.id : $0.received_at > $1.received_at }
     }
+    func selectNewestIfNeeded() {
+        guard selected == nil, let first = ordered.first else { return }
+        select(first.id)
+    }
+
+    static func sourceLabel(_ source: String) -> String {
+        let label = EventText.clean(source).trimmingCharacters(in: .whitespacesAndNewlines)
+        switch label.lowercased() {
+        case "schedule": return "定时"
+        case "workspace": return "工作空间"
+        case "dingtalk": return "钉钉"
+        default: return label
+        }
+    }
+
+    static func summary(_ event: AnpaiAPI.Event) -> String? {
+        guard let raw = event.triage?.summary else { return nil }
+        let label = EventText.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        return label.isEmpty ? nil : label
+    }
+
     func replace(_ events: [AnpaiAPI.Event]) {
         hasLoadedList = true
         // A snapshot is the complete authorized set at its high watermark.
@@ -493,7 +514,7 @@ final class EventModel {
                 return ("状态没认出来", raw)
             }
             switch action.status {
-            case "shadowed": return ("影子草稿", nil)
+            case "shadowed": return ("草稿（未发出）", nil)
             case "awaiting_decision": return ("等待决定", nil)
             case "denied": return ("已拒绝", nil)
             case "unknown": return ("结果不明", nil)
@@ -505,9 +526,9 @@ final class EventModel {
         }
         switch action.status {
         case "queued": return action.executed ? ("状态没认出来", raw) : ("还没开始", nil)
-        case "running": return action.executed ? ("在做", nil) : ("状态没认出来", raw)
-        case "succeeded": return action.executed ? ("做完了", nil) : ("状态没认出来", raw)
-        case "failed": return action.executed ? ("没做成", nil) : ("状态没认出来", raw)
+        case "running": return action.executed ? ("进行中", nil) : ("状态没认出来", raw)
+        case "succeeded": return action.executed ? ("已完成", nil) : ("状态没认出来", raw)
+        case "failed": return action.executed ? ("失败", nil) : ("状态没认出来", raw)
         case "awaiting_decision": return action.executed ? ("状态没认出来", raw) : ("等待决定", nil)
         case "denied": return action.executed ? ("状态没认出来", raw) : ("已拒绝", nil)
         case "unknown": return ("结果不明", nil)
@@ -529,7 +550,11 @@ final class EventModel {
         switch event.processing?.status {
         case "pending": return ("待处理", "clock")
         case "processing": return ("处理中", "arrow.triangle.2.circlepath")
-        case "recovered": return ("已恢复", "checkmark.circle")
+        case "recovered":
+            if let routeValue = event.route {
+                return (route(routeValue, bots: bots, links: event.links), "checkmark.circle")
+            }
+            return ("已处理", "checkmark.circle")
         default:
             if let routeValue = event.route {
                 return (route(routeValue, bots: bots, links: event.links), "arrow.branch")
