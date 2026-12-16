@@ -33,6 +33,7 @@ public struct ShellView: View {
     @State private var buttonsRight: CGFloat = 72
     @State private var decisionsShown = false
     @State private var eventsShown = false
+    @State private var workContextOverride: Bool?
     @State private var settingsPresentation = SettingsPresentation()
     @State private var manualSnapshotCount: Int?
 
@@ -45,10 +46,12 @@ public struct ShellView: View {
             let dark = preferences.appearance.isDark
             let colors = preferences.accent.colors(dark: dark)
             let brand = ChatLayout.brandFrame(rail: Metrics.rail, buttonsRight: buttonsRight)
-            let showsContext = ChatLayout.showsProject(width: geometry.size.width, preference: preferences.contextVisible,
-                                                      events: chat && eventsShown)
-            let layout = ColumnLayout.make(width: geometry.size.width,
-                                           showsContext: showsContext && !state.showsBoard,
+            let width = geometry.size.width
+            let showsContext = ChatLayout.showsProject(width: width, preference: preferences.contextVisible,
+                                                      events: chat && eventsShown, work: state.showsWork,
+                                                      workOverride: workContextOverride)
+            let drawer = showsContext && ColumnLayout.usesContextDrawer(windowWidth: width)
+            let layout = ColumnLayout.make(width: width, showsContext: showsContext && !drawer && !state.showsBoard,
                                            quotaNumbers: preferences.quotaNumbers)
             // The rail width springs with the numbers flag (C2), never with the window width: it
             // hangs on the flag, so dragging across the auto-open width lands at once.
@@ -86,17 +89,24 @@ public struct ShellView: View {
                                     }
                                 }
                                 .frame(width: layout.list)
-                                mainRegion(showsContext: showsContext, accent: colors.accent, ink: colors.ink)
+                                mainRegion(showsContext: showsContext, compactWindow: ColumnLayout.usesContextDrawer(windowWidth: width),
+                                           accent: colors.accent, ink: colors.ink)
                                     .frame(width: layout.main)
                                     .safeAreaInset(edge: .bottom, spacing: 0) { snapshotBar }
-                                if showsContext {
-                                    ContextColumn(store: store, state: state, actions: panels.actions, panels: panels,
-                                                  pluginSettings: pluginSettings,
-                                                  openSettings: { section in settingsPresentation.open(section, state: state) }) {
-                                        withAnimation(Motion.panelChange(opening: false)) { preferences.contextVisible = false }
+                                if showsContext && !drawer {
+                                    contextColumn(width: layout.context)
+                                }
+                            }
+                            .overlay(alignment: .trailing) {
+                                if drawer {
+                                    ZStack(alignment: .trailing) {
+                                        Color.black.opacity(0.08)
+                                            .onTapGesture { setContext(false) }
+                                            .accessibilityHidden(true)
+                                        contextColumn(width: ColumnLayout.contextWidth(windowWidth: width))
+                                            .shadow(color: .black.opacity(0.12), radius: Space.s, x: -Space.xs)
                                     }
-                                    .frame(width: layout.context)
-                                    .transition(Motion.panel(.trailing))
+                                    .transition(Motion.still)
                                 }
                             }
                             .transition(Motion.still)
@@ -209,6 +219,7 @@ public struct ShellView: View {
         .onChange(of: preferences.quotaNumbers) { _, numbers in
             if numbers != ringState.numbers { toggleNumbersAnimated() }
         }
+        .onChange(of: state.showsWork) { _, _ in workContextOverride = nil }
         .onChange(of: state.route.section) { _, _ in
             conversation.closeExpandedDecision()
             decisionsShown = false; eventsShown = false
@@ -250,7 +261,24 @@ public struct ShellView: View {
         }
     }
 
-    @ViewBuilder private func mainRegion(showsContext: Bool, accent: Color, ink: Color) -> some View {
+    private func contextColumn(width: CGFloat) -> some View {
+        ContextColumn(store: store, state: state, actions: panels.actions, panels: panels,
+                      pluginSettings: pluginSettings,
+                      openSettings: { section in settingsPresentation.open(section, state: state) }) {
+            setContext(false)
+        }
+        .frame(width: width)
+        .transition(Motion.panel(.trailing))
+    }
+
+    private func setContext(_ open: Bool) {
+        withAnimation(Motion.panelChange(opening: open)) {
+            if state.showsWork { workContextOverride = open }
+            else { preferences.contextVisible = open }
+        }
+    }
+
+    @ViewBuilder private func mainRegion(showsContext: Bool, compactWindow: Bool, accent: Color, ink: Color) -> some View {
         if state.showsWork {
             WorkView(model: conversation.work,
                      onOpenConversation: {
@@ -258,17 +286,19 @@ public struct ShellView: View {
                          eventsShown = false
                          decisionsShown = false
                          if state.route.section != .conversation { state.select(section: .conversation) }
-                     })
+                     },
+                     showsContext: showsContext,
+                     toggleContext: { setContext(!showsContext) })
         } else if eventsShown && state.route.section == .conversation {
             EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
-                            openSettings: { settingsPresentation.open($0, state: state) }) { id in
+                            compactWindow: compactWindow, openSettings: { settingsPresentation.open($0, state: state) }) { id in
                 conversation.focusDecisionFromEvent(id)
                 eventsShown = false; decisionsShown = true
             }
         } else {
             MainColumn(store: store, state: state, showsContext: showsContext,
                        accent: accent, ink: ink, conversation: conversation, decisionsShown: decisionsShown) {
-                preferences.contextVisible = !showsContext
+                setContext(!showsContext)
             }
         }
     }
@@ -385,8 +415,14 @@ private struct TestNumberButton: NSViewRepresentable {
 
 /// Coordinates are measured from the leading edge of the window's content, not the list.
 enum ChatLayout {
-    static func showsProject(width: CGFloat, preference: Bool?, events: Bool) -> Bool {
-        !events && (preference ?? ColumnLayout.defaultsContext(width: width))
+    static func showsProject(width: CGFloat, preference: Bool?, events: Bool,
+                             work: Bool = false, workOverride: Bool? = nil) -> Bool {
+        guard !events else { return false }
+        if work {
+            if let workOverride { return workOverride }
+            if width < 1440 { return false }
+        }
+        return preference ?? ColumnLayout.defaultsContext(width: width)
     }
 
     static func brandFrame(rail: CGFloat, buttonsRight: CGFloat) -> CGRect {

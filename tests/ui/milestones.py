@@ -7,7 +7,7 @@ from runtime import CheckFailed, require, wait_for
 
 BOT_FIELDS = {'bot-name': 'name', 'bot-studio': 'studio', 'bot-brief': 'brief'}
 EDITABLE_EXECUTOR_FIELDS = ('cli', 'model', 'effort')
-BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'waiting': '等待中', 'done': '已完成',
+BOARD_LABELS = {'new': '待开始', 'running': '进行中', 'pending': '待验收', 'waiting': '等待中', 'done': '已完成',
                 'unknown': '状态不明', 'dropped': '已取消'}
 EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高', 'xhigh': '更高', 'max': '最高'}
 # The old whole-sentence check is still recognised; hints under single boxes are the current form.

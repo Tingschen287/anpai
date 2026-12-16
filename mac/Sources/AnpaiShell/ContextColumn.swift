@@ -33,10 +33,6 @@ public struct ContextColumn: View {
         Task { await panels.refresh() }
     }
 
-    private func collapse() {
-        withAnimation(Motion.animation(.structure)) { close() }
-    }
-
     public var body: some View {
         let dark = scheme == .dark
         VStack(spacing: 0) {
@@ -45,7 +41,7 @@ public struct ContextColumn: View {
                     .accessibilityIdentifier("context-title")
                 Spacer(minLength: 0)
                 ChatIconButton("arrow.clockwise", help: "重新读取", action: reload)
-                ChatIconButton("xmark", help: "收起关联项目", action: collapse)
+                ChatIconButton("xmark", help: "收起关联项目", action: close)
             }
             .padding(.leading, Space.m).padding(.trailing, Space.xs)
             .chatTitleBar()

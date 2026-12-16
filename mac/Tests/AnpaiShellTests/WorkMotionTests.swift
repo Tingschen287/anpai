@@ -10,9 +10,9 @@ import Testing
     @Test func everyPressableInTheWorkViewsUsesASharedStyle() throws {
         let code = try workViews()
         #expect(!code.contains(".buttonStyle(.plain)"))
-        #expect(code.contains(".buttonStyle(RowButtonStyle(selected: task.id == model.selectedID))"), "活列表行")
-        #expect(code.contains(".buttonStyle(ChatButtonStyle(radius: 12))"), "看板卡")
-        #expect(code.contains("SmallIconButton("), "看板详情")
+        #expect(code.components(separatedBy: ".buttonStyle(RowButtonStyle(selected: task.id == model.selectedID))").count == 2, "活列表行")
+        #expect(code.components(separatedBy: ".buttonStyle(ChatButtonStyle(radius: 12))").count == 2, "看板卡")
+        #expect(code.components(separatedBy: #"SmallIconButton("list.bullet", help: "查看详情")"#).count == 2, "看板详情")
         #expect(code.components(separatedBy: ".buttonStyle(TextButtonStyle())").count == 7, "6 个使用统一样式的文字按钮")
     }
 
@@ -22,7 +22,9 @@ import Testing
         let code = try workViews()
         #expect(!code.contains("withAnimation"))
         #expect(code.contains(".motionMatched(id: task.id, in: cards)"), "B5")
-        #expect(code.contains("SmallIconButton(") && code.contains("Label("), "E1")
+        #expect(code.components(separatedBy: #"accessibilityIdentifier("work-view-toggle")"#).count == 3, "E1")
+        #expect(code.contains(#"Label("看板", systemImage: "chevron.left")"#), "E1 返回看板")
+        #expect(code.contains(#"SmallIconButton("list.bullet", help: "查看详情")"#), "E1 查看详情")
         #expect(code.contains(".transition(Motion.banner)"))
         #expect(code.contains(".contentTransition(Motion.content(.number(Double(model.unreadableTasks))))"), "F3")
     }

@@ -129,6 +129,8 @@ struct WorkView: View {
     /// Supplied by the shell so the empty board can send the person to the
     /// conversation page. Left nil here because the shell owns that navigation.
     var onOpenConversation: (() -> Void)? = nil
+    var showsContext = false
+    var toggleContext: (() -> Void)?
     @State private var board = true
     @State private var shownReference: WorkContentReference?
     /// Ties a card's old place to its new one when it changes column (B5).
@@ -199,6 +201,10 @@ struct WorkView: View {
                     }
                 }
                 .accessibilityIdentifier("work-view-toggle")
+            }
+            if let toggleContext {
+                ChatIconButton("sidebar.right", help: "关联项目", selected: showsContext, action: toggleContext)
+                    .accessibilityIdentifier("toggle-context")
             }
         }
         .padding(.horizontal, Space.m)

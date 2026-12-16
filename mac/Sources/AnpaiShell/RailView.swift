@@ -25,8 +25,6 @@ public struct RailView: View {
         self.pendingDecisions = pendingDecisions
     }
 
-    private var chat: Bool { !state.showsBoard && !state.showsWork && state.route.section == .conversation }
-
     public var body: some View {
         let dark = scheme == .dark
         let colors = preferences.accent.colors(dark: dark)
@@ -35,7 +33,7 @@ public struct RailView: View {
             VStack(spacing: Space.xxs) {
                 navigationButton("bubble.left.and.bubble.right", help: "对话", size: Metrics.railSymbol,
                                selected: state.route.section == .conversation && !state.showsBoard && !state.showsWork) {
-                    if chat { returnToChat() }
+                    returnToChat()
                     if state.route.section != .conversation { state.select(section: .conversation) }
                     state.showsBoard = false
                     state.showsWork = false
@@ -45,7 +43,7 @@ public struct RailView: View {
                         Circle().fill(colors.accent)
                             .frame(width: 7, height: 7)
                             .padding(2)
-                            .background(chat ? ChatPalette.sidebar(dark) : ShellPalette.sidebar(dark), in: Circle())
+                            .background(ChatPalette.sidebar(dark), in: Circle())
                             .offset(x: -1, y: 1)
                             .allowsHitTesting(false).accessibilityHidden(true)
                             .transition(Motion.popover)
@@ -85,10 +83,10 @@ public struct RailView: View {
                 .onTapGesture { if ringState.open != nil { ringActions.close() } }
         }
         .background {
-            if chat { ChatSidebarFill() } else { ShellPalette.sidebar(dark) }
+            ChatSidebarFill()
         }
         .overlay(alignment: .trailing) {
-            Hairline(vertical: true).padding(.top, chat ? Metrics.chatHeader : 0)
+            Hairline(vertical: true).padding(.top, Metrics.chatHeader)
         }
     }
 

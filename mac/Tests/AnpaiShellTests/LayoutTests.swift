@@ -3,6 +3,18 @@ import Testing
 @testable import AnpaiShell
 
 struct LayoutTests {
+    @Test func narrowProjectDrawerKeepsTheMainWidthAndWorkStartsWithItClosed() {
+        #expect(ColumnLayout.usesContextDrawer(windowWidth: 1279))
+        #expect(!ColumnLayout.usesContextDrawer(windowWidth: 1280))
+        #expect(ColumnLayout.contextWidth(windowWidth: 1100) == 300)
+        #expect(ColumnLayout.make(width: 1100, showsContext: false, quotaNumbers: true).main == 746)
+        #expect(!ChatLayout.showsProject(width: 1439, preference: true, events: false, work: true))
+        #expect(ChatLayout.showsProject(width: 1440, preference: true, events: false, work: true))
+        #expect(ChatLayout.showsProject(width: 1100, preference: false, events: false, work: true, workOverride: true))
+        #expect(!ChatLayout.showsProject(width: 2000, preference: true, events: true, work: true, workOverride: true))
+        #expect(EventCenterLayout.isCompact(width: 746, compactWindow: true))
+    }
+
     @Test func eventsSwitchAt640AndKeepTheReadingColumnInsideThePage() {
         #expect(EventCenterLayout.isCompact(width: 639))
         #expect(!EventCenterLayout.isCompact(width: 640))

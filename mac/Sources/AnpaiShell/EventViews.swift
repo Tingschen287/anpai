@@ -13,6 +13,7 @@ private struct EventLinkItem: Identifiable {
 
 struct EventCenterView: View {
     let model: EventModel
+    let compactWindow: Bool
     let decisions: [AnpaiAPI.Decision]
     let bots: [AnpaiAPI.Bot]
     let openSettings: ((SettingsSection) -> Void)?
@@ -25,9 +26,10 @@ struct EventCenterView: View {
     private var failureColor: Color { ShellPalette.blockedText(scheme == .dark) }
 
     init(model: EventModel, decisions: [AnpaiAPI.Decision], bots: [AnpaiAPI.Bot],
-         openSettings: ((SettingsSection) -> Void)? = nil,
+         compactWindow: Bool = false, openSettings: ((SettingsSection) -> Void)? = nil,
          openDecision: @escaping (String) -> Void) {
         self.model = model
+        self.compactWindow = compactWindow
         self.decisions = decisions
         self.bots = bots
         self.openSettings = openSettings
@@ -37,7 +39,7 @@ struct EventCenterView: View {
     var body: some View {
         let ordered = model.ordered
         GeometryReader { geometry in
-            let compact = EventCenterLayout.isCompact(width: geometry.size.width)
+            let compact = EventCenterLayout.isCompact(width: geometry.size.width, compactWindow: compactWindow)
             let event = model.selected
             let splitListWidth: CGFloat = 260
             VStack(spacing: 0) {

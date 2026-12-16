@@ -134,17 +134,24 @@ public struct MainColumn: View {
                 Image(systemName: "tray").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
                 Text("要你定").font(.system(size: Metrics.chatTitle, weight: .semibold))
                     .accessibilityIdentifier("main-title")
+            } else if let node = store.selectedNode {
+                Button {
+                    state.select(section: .conversation)
+                    store.selectedNode = nil
+                } label: {
+                    Label("返回对话", systemImage: "chevron.left")
+                }
+                .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                .accessibilityIdentifier("node-return-to-chat")
+                Text(node.displayName).font(.system(size: Metrics.chatNote))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                    .lineLimit(1).truncationMode(.middle)
             } else {
                 let bot = conversation.selectedBot
                 BotAvatar(style: BotAvatarStyle.resolve(id: bot?.id ?? "main", type: bot?.type ?? "supervisor",
                                                         avatar: bot?.avatar ?? "circle", dark: dark),
                           size: Metrics.rowIcon)
                 sessionTitle
-                if let node = store.selectedNode {
-                    Text(node.displayName).font(.system(size: Metrics.chatNote))
-                        .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
-                        .lineLimit(1).truncationMode(.middle)
-                }
             }
             Spacer(minLength: 0)
             if !decisionsShown, store.selectedNode == nil, conversation.selectedBot != nil {
@@ -169,7 +176,7 @@ public struct MainColumn: View {
                 Divider().frame(height: Space.m)
             }
             ChatIconButton("sidebar.right", help: "关联项目", selected: showsContext) {
-                withAnimation(Motion.panelChange(opening: !showsContext)) { toggleContext() }
+                toggleContext()
             }.accessibilityIdentifier("toggle-context")
         }
         .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
