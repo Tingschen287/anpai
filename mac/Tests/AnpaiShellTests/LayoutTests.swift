@@ -74,8 +74,8 @@ struct MetricsTests {
     }
 
     /// The chat page's sizes from unit 1: top bar 56, first row 56, person 60, avatar 36, controls 32,
-    /// all on the 4-point grid. The general row (40) and header (48) stay; the other lists are unchanged.
-    @Test func chatSizesAreTheirOwnAndLeaveTheGeneralOnes() {
+    /// all on the 4-point grid. The general row is still 40 and the header aligns across pages.
+    @Test func chatSizesShareTheGeneralHeader() {
         let chat: [(String, CGFloat, CGFloat)] = [
             ("chatHeader", Metrics.chatHeader, 56), ("chatEntry", Metrics.chatEntry, 56),
             ("chatPerson", Metrics.chatPerson, 60), ("chatAvatar", Metrics.chatAvatar, 36),
@@ -85,7 +85,7 @@ struct MetricsTests {
             #expect(value == expected, "\(name) = \(value)")
             #expect(value.truncatingRemainder(dividingBy: 4) == 0, "\(name) = \(value)")
         }
-        #expect(Metrics.header == 48)
+        #expect(Metrics.header == 56 && Metrics.header == Metrics.chatHeader)
         #expect(Metrics.row == 40)
         // The avatar fits the person row; the controls fit the first row, the person row and the top bar.
         #expect(Metrics.chatAvatar < Metrics.chatPerson)
@@ -99,6 +99,22 @@ struct MetricsTests {
                 && Metrics.chatCardRadius < Metrics.chatComposerRadius)
         #expect(Metrics.chatTitle == 16 && Metrics.chatBody == 15 && Metrics.chatList == 14 && Metrics.chatNote == 13
                 && Metrics.chatCaption == 12)
+    }
+}
+
+extension MetricsTests {
+    @Test func composerEdgesAndButtonFeedbackFollowTheSharedPalette() {
+        for dark in [false, true] {
+            #expect(ChatPalette.composerEdge(focused: false, dark: dark) == ChatPalette.edge(dark))
+            #expect(ChatPalette.composerEdge(focused: true, dark: dark) == ChatPalette.ink(.mute, dark: dark))
+        }
+        let idle = ButtonFill(selected: false, hovered: false, pressed: false)
+        let hovered = ButtonFill(selected: false, hovered: true, pressed: false)
+        let selected = ButtonFill(selected: true, hovered: true, pressed: false)
+        let pressed = ButtonFill(selected: true, hovered: true, pressed: true)
+        #expect(idle == .idle && hovered == .hovered && selected == .selected && pressed == .pressed)
+        #expect(idle.tier == .micro && hovered.tier == .micro && selected.tier == .micro && pressed.tier == .instant)
+        #expect(Metrics.chatTimelineBottom == 28)
     }
 }
 
@@ -194,6 +210,11 @@ extension LayoutTests {
         #expect(main.contains("Menu {") && main.contains(".menuIndicator(.hidden)") && main.contains("if choices.count > 1"))
         #expect(main.contains("员工设定") && main.contains("关联项目") && context.contains("关联项目"))
         #expect(list.contains(".chatTitleBar()") && main.contains(".chatTitleBar()") && context.contains("Metrics.chatHeader"))
+        #expect(main.contains("min(Metrics.chatSessionMenuMax,") &&
+                main.contains(".frame(width: menuWidth, height: Metrics.chatAction)") &&
+                main.contains(".frame(width: menuWidth)"))
+        #expect(shell.contains(".ignoresSafeArea(.container, edges: .top)"))
+        #expect(!shell.contains("Metrics.chatHeader - Metrics.header"))
         #expect(list.contains("frame(width: readingWidth, alignment: .leading)") &&
                 list.contains("frame(width: ChatLayout.readingWidth(width))"))
     }

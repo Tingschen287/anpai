@@ -251,31 +251,110 @@ final class PictureTextView: NSTextView {
     }
 }
 
+/// Use the same font, container padding and final empty line as the editor.
+@MainActor final class PictureEditorMeasure {
+    private let storage = NSTextStorage()
+    private let layout = NSLayoutManager()
+    private let container = NSTextContainer(size: .zero)
+    private var lastText: String?
+    private var lastWidth: CGFloat?
+    private var height = Metrics.chatEditorMin
+
+    init() {
+        storage.addLayoutManager(layout)
+        layout.addTextContainer(container)
+        container.lineFragmentPadding = Metrics.chatEditorInsetX
+    }
+
+    func height(for text: String, width: CGFloat) -> CGFloat {
+        guard text != lastText || width != lastWidth else { return height }
+        if text != lastText {
+            storage.setAttributedString(NSAttributedString(string: text, attributes: [
+                .font: NSFont.systemFont(ofSize: Metrics.chatBody)
+            ]))
+            lastText = text
+        }
+        if width != lastWidth {
+            container.containerSize = NSSize(width: max(1, width), height: .greatestFiniteMagnitude)
+            lastWidth = width
+        }
+        layout.ensureLayout(for: container)
+        let bottom = max(layout.usedRect(for: container).maxY, layout.extraLineFragmentRect.maxY)
+        height = min(Metrics.chatEditorMax, max(Metrics.chatEditorMin, ceil(bottom + 2 * Metrics.chatEditorInsetY)))
+        return height
+    }
+}
+
+final class PictureScrollView: NSScrollView {
+    private var updatingScroller = false
+
+    override func reflectScrolledClipView(_ clip: NSClipView) {
+        super.reflectScrolledClipView(clip)
+        updateScroller()
+    }
+
+    override func layout() {
+        super.layout()
+        updateScroller()
+    }
+
+    private func updateScroller() {
+        guard !updatingScroller else { return }
+        let viewport = contentSize.height
+        let overflows = viewport >= Metrics.chatEditorMax - 0.5
+            && (documentView?.frame.height ?? 0) > viewport + 0.5
+        guard hasVerticalScroller != overflows else { return }
+        updatingScroller = true
+        defer { updatingScroller = false }
+        hasVerticalScroller = overflows
+    }
+}
+
 struct PictureEditor: NSViewRepresentable {
     let model: ConversationModel
     @Binding var editing: Bool
+    @Binding var focusSession: String?
     let onReturn: () -> Void
+    @Environment(\.colorScheme) private var scheme
 
-    func makeNSView(context: Context) -> NSScrollView {
-        let scroll = NSTextView.scrollableTextView()
+    func makeCoordinator() -> PictureEditorMeasure { PictureEditorMeasure() }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PictureScrollView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        return CGSize(width: width, height: context.coordinator.height(for: model.draft, width: width))
+    }
+
+    func makeNSView(context: Context) -> PictureScrollView {
+        let scroll = PictureScrollView(frame: .zero)
         scroll.drawsBackground = false
+        scroll.contentView.drawsBackground = false
+        scroll.borderType = .noBorder
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        scroll.hasVerticalScroller = false
+        scroll.hasHorizontalScroller = false
         let view = PictureTextView(frame: scroll.contentView.bounds)
         view.isRichText = false
         view.drawsBackground = false
         view.allowsUndo = true
         view.font = .systemFont(ofSize: Metrics.chatBody)
-        view.minSize = NSSize(width: 0, height: 34)
-        view.textContainerInset = NSSize(width: 0, height: 4)
+        view.minSize = NSSize(width: 0, height: Metrics.chatEditorMin)
+        view.textContainerInset = NSSize(width: 0, height: Metrics.chatEditorInsetY)
         view.isVerticallyResizable = true
         view.isHorizontallyResizable = false
         view.autoresizingMask = [.width]
         view.textContainer?.containerSize = .init(width: view.bounds.width, height: CGFloat.greatestFiniteMagnitude)
         view.textContainer?.widthTracksTextView = true
+        view.textContainer?.lineFragmentPadding = Metrics.chatEditorInsetX
         view.setAccessibilityIdentifier("conversation-input")
+        view.setAccessibilityLabel("消息")
+        view.registerForDraggedTypes(Array(Set(view.registeredDraggedTypes + PictureTextView.imageTypes)))
         scroll.documentView = view
         return scroll
     }
-    func updateNSView(_ scroll: NSScrollView, context: Context) {
+
+    func updateNSView(_ scroll: PictureScrollView, context: Context) {
         guard let view = scroll.documentView as? PictureTextView else { return }
         view.conversation = model
         view.editor = model.editorID
@@ -283,9 +362,26 @@ struct PictureEditor: NSViewRepresentable {
         view.focus = { editing = $0 }
         view.isEditable = model.canType
         view.isSelectable = true
-        view.registerForDraggedTypes(Array(Set(view.registeredDraggedTypes + PictureTextView.imageTypes)))
+        let color = NSColor(hex: ChatPalette.hex(.primary, dark: scheme == .dark))
+        if view.textColor != color { view.textColor = color }
+        view.insertionPointColor = color
         Self.applyDraft(model.draft, to: view)
+
+        if let requested = focusSession, requested == model.selectedSessionID, view.isEditable {
+            // The representable is inserted before AppKit attaches it to the window.
+            Task { @MainActor [weak view] in
+                guard let view, view.editor == model.editorID, view.isEditable,
+                      focusSession == requested, model.selectedSessionID == requested,
+                      let window = view.window, window.isKeyWindow, window.attachedSheet == nil else { return }
+                if let field = window.firstResponder as? NSTextView, field.isFieldEditor {
+                    focusSession = nil
+                    return
+                }
+                if window.makeFirstResponder(view) { focusSession = nil }
+            }
+        }
     }
+
     /// Programmatic text changes clear this view's undo actions first so Cmd-Z never
     /// replays an action whose range the replacement invalidated.
     static func applyDraft(_ draft: String, to view: NSTextView) {

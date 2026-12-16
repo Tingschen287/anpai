@@ -33,6 +33,7 @@ public struct ShellView: View {
     @State private var decisionsShown = false
     @State private var eventsShown = false
     @State private var settingsPresentation = SettingsPresentation()
+    @State private var manualSnapshotCount: Int?
 
     private var chat: Bool {
         state.route.section == .conversation && !state.showsBoard && !state.showsWork
@@ -51,67 +52,55 @@ public struct ShellView: View {
             // hangs on the flag, so dragging across the auto-open width lands at once.
             ZStack(alignment: .bottomLeading) {
                 HStack(spacing: 0) {
+                    let pending = conversation.showsPendingDecisionDot
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
                              preferences: preferences, state: state,
-                             pendingDecisions: conversation.showsPendingDecisionDot,
+                             pendingDecisions: pending,
                              returnToChat: {
                                  conversation.closeExpandedDecision()
                                  eventsShown = false; decisionsShown = false
                              })
                         .frame(width: layout.rail)
-                    if state.showsBoard {
-                        // The board takes the columns' place; its own back button (and Esc)
-                        // brings them back. Its header shares the columns' 48-point row.
-                        FullDashboardView(model: quota, showsBrandMark: false, minimumSize: nil,
-                                          onClose: { state.showsBoard = false }, headerHeight: Metrics.header)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else {
-                        Group {
-                            if state.showsWork {
-                                WorkList(model: conversation.work)
-                            } else if state.route.section == .conversation {
-                                ConversationList(store: store, preferences: preferences, state: state,
-                                                 model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown,
-                                                 railWidth: layout.rail)
-                            } else {
-                                ListColumn(store: store, preferences: preferences, state: state)
-                            }
-                        }.frame(width: layout.list)
-                        if state.showsWork {
-                            WorkView(model: conversation.work,
-                                     onOpenConversation: {
-                                         state.showsWork = false
-                                         eventsShown = false
-                                         decisionsShown = false
-                                         if state.route.section != .conversation { state.select(section: .conversation) }
-                                     })
-                                .frame(width: layout.main)
-                        } else if eventsShown && state.route.section == .conversation {
-                            EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
-                                            openSettings: { settingsPresentation.open($0, state: state) }) { id in
-                                conversation.focusDecisionFromEvent(id)
-                                eventsShown = false; decisionsShown = true
-                            }
-                            // The event center keeps its shared header. Align its title with the chat list.
-                            .padding(.top, (Metrics.chatHeader - Metrics.header) / 2)
-                            .frame(width: layout.main)
+                        .motionPresence(pending, tier: Motion.reduced ? .fade : .quick)
+                    ZStack {
+                        if state.showsBoard {
+                            FullDashboardView(model: quota, showsBrandMark: false, minimumSize: nil,
+                                              onClose: { state.showsBoard = false }, headerHeight: Metrics.header)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .safeAreaInset(edge: .bottom, spacing: 0) { snapshotBar }
+                                .transition(Motion.fade)
+                                .zIndex(1)
                         } else {
-                            MainColumn(store: store, state: state, showsContext: showsContext,
-                                       accent: colors.accent, ink: colors.ink,
-                                       conversation: conversation, decisionsShown: decisionsShown) {
-                                preferences.contextVisible = !showsContext
+                            HStack(spacing: 0) {
+                                Group {
+                                    if state.showsWork {
+                                        WorkList(model: conversation.work)
+                                    } else if state.route.section == .conversation {
+                                        ConversationList(store: store, preferences: preferences, state: state,
+                                                         model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown,
+                                                         railWidth: layout.rail)
+                                    } else {
+                                        ListColumn(store: store, preferences: preferences, state: state)
+                                    }
+                                }
+                                .frame(width: layout.list)
+                                mainRegion(showsContext: showsContext, accent: colors.accent, ink: colors.ink)
+                                    .frame(width: layout.main)
+                                    .safeAreaInset(edge: .bottom, spacing: 0) { snapshotBar }
+                                if showsContext {
+                                    ContextColumn(store: store, state: state, actions: panels.actions, panels: panels,
+                                                  pluginSettings: pluginSettings,
+                                                  openSettings: { section in settingsPresentation.open(section, state: state) }) {
+                                        withAnimation(Motion.panelChange(opening: false)) { preferences.contextVisible = false }
+                                    }
+                                    .frame(width: layout.context)
+                                    .transition(Motion.panel(.trailing))
+                                }
                             }
-                            .frame(width: layout.main)
-                        }
-                        if showsContext {
-                            ContextColumn(store: store, state: state, actions: panels.actions, panels: panels,
-                                          pluginSettings: pluginSettings,
-                                          openSettings: { section in settingsPresentation.open(section, state: state) }) {
-                                preferences.contextVisible = false
-                            }
-                            .frame(width: layout.context)
+                            .transition(Motion.still)
                         }
                     }
+                    .motionPresence(state.showsBoard, tier: .fade)
                 }
                 // Liang draws this action inside a menu. That menu does not
                 // open for a sent click, so the same action is a plain
@@ -125,43 +114,31 @@ public struct ShellView: View {
                     .offset(x: layout.rail + 24, y: -80)
                 }
             }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                // 自动补读一次还补不上才写这一行；补读期间不闪。「要你定」页真画着、页里已说决定没读出来时只留页里那句。
-                let decisionsPageShown = !state.showsBoard && !state.showsWork && !eventsShown
-                    && state.route.section == .conversation && decisionsShown
-                if let count = conversation.snapshotFooterCount(decisionsPageShown: decisionsPageShown) {
-                    HStack(spacing: Space.xs) {
-                        Text("有 \(count) 项没读出来").font(.caption)
-                            .contentTransition(Motion.content(.number(Double(count))))
-                            .animation(Motion.animation(.micro), value: count)
-                        Button("重新读取") { Task { await conversation.rereadSnapshot() } }
-                            .accessibilityIdentifier("shell-snapshot-reread")
-                    }
-                    .foregroundStyle(ShellPalette.blockedText(dark)).padding(.vertical, Space.xs)
-                    .accessibilityIdentifier("shell-snapshot-failures")
-                    .transition(Motion.banner)
-                    .animation(Motion.animation(.standard), value: count)
-                }
-            }
             .background(ShellPalette.background(dark))
             .foregroundStyle(ShellPalette.text(dark))
             // Hovering a ring shows its system tooltip and nothing else; a press
             // opens the card beside that ring, like a popover from the rail.
             .overlayPreferenceValue(RingFramesKey.self) { frames in
                 GeometryReader { proxy in
-                    if !state.showsBoard, let id = ringState.open, let anchor = frames[id] {
-                        let rect = proxy[anchor]
-                        // A fresh card per ring: it measures itself, then fades in at that height (A1).
-                        MeasuredQuotaCard(midY: rect.midY, railWidth: layout.rail,
-                                          windowHeight: proxy.size.height) {
-                            QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
-                                AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                    let open = state.showsBoard ? nil : ringState.open
+                    ZStack(alignment: .topLeading) {
+                        if let id = open, let anchor = frames[id] {
+                            let rect = proxy[anchor]
+                            MeasuredQuotaCard(midY: rect.midY, railWidth: layout.rail,
+                                              windowHeight: proxy.size.height) {
+                                QuotaDetailView(model: quota, state: ringState, actions: ringActions) {
+                                    AnyView(Button(ringState.numbers ? "只显示圆环" : "显示数字") { toggleNumbersAnimated() })
+                                }
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("quota-card")
+                                .accessibilityHidden(ringState.open != id || state.showsBoard)
+                                .allowsHitTesting(ringState.open == id && !state.showsBoard)
                             }
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("quota-card")
+                            .id(id)
+                            .transition(Motion.fade)
                         }
-                        .id(id)
                     }
+                    .animation(Motion.quotaCardChange(open: open != nil), value: open)
                 }
             }
             .sheet(isPresented: Binding(get: { state.showsSettings }, set: { presented in
@@ -190,7 +167,7 @@ public struct ShellView: View {
                 WorkspaceWizardView(model: workspaceWizard)
             }
         }
-        .ignoresSafeArea(.container, edges: chat ? .top : [])
+        .ignoresSafeArea(.container, edges: .top)
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
         .onChange(of: state.route.section) { _, _ in
@@ -234,6 +211,67 @@ public struct ShellView: View {
         }
     }
 
+    @ViewBuilder private func mainRegion(showsContext: Bool, accent: Color, ink: Color) -> some View {
+        if state.showsWork {
+            WorkView(model: conversation.work,
+                     onOpenConversation: {
+                         state.showsWork = false
+                         eventsShown = false
+                         decisionsShown = false
+                         if state.route.section != .conversation { state.select(section: .conversation) }
+                     })
+        } else if eventsShown && state.route.section == .conversation {
+            EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
+                            openSettings: { settingsPresentation.open($0, state: state) }) { id in
+                conversation.focusDecisionFromEvent(id)
+                eventsShown = false; decisionsShown = true
+            }
+        } else {
+            MainColumn(store: store, state: state, showsContext: showsContext,
+                       accent: accent, ink: ink, conversation: conversation, decisionsShown: decisionsShown) {
+                preferences.contextVisible = !showsContext
+            }
+        }
+    }
+
+    private var snapshotBar: some View {
+        let decisionsPageShown = chat && !eventsShown && decisionsShown
+        let count = conversation.snapshotFooterCount(decisionsPageShown: decisionsPageShown) ?? manualSnapshotCount
+        let dark = preferences.appearance.isDark
+        return VStack(spacing: 0) {
+            if let count {
+                HStack(spacing: Space.xs) {
+                    Image(systemName: ChatTone.failure.symbol).accessibilityHidden(true)
+                    Text("有 \(count) 项没读出来").font(.system(size: Metrics.chatCaption))
+                        .contentTransition(Motion.content(.number(Double(count))))
+                        .animation(Motion.animation(.micro), value: count)
+                    Spacer(minLength: 0)
+                    Button(manualSnapshotCount == nil ? "重新读取" : "正在读取…") {
+                        guard manualSnapshotCount == nil else { return }
+                        manualSnapshotCount = count
+                        Task {
+                            await conversation.rereadSnapshot()
+                            await conversation.waitForSnapshotRereads()
+                            manualSnapshotCount = nil
+                        }
+                    }
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                    .disabled(manualSnapshotCount != nil)
+                    .accessibilityIdentifier("shell-snapshot-reread")
+                }
+                .foregroundStyle(ChatTone.failure.text(dark: dark))
+                .padding(.horizontal, Space.m).frame(minHeight: Metrics.control)
+                .background(ChatTone.failure.hint(dark: dark) ?? .clear)
+                .overlay(alignment: .top) { Hairline() }
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("shell-snapshot-failures")
+                .transition(Motion.banner(.bottom))
+            }
+        }
+        .clipped()
+        .motionPresence(count != nil)
+    }
+
     /// Number mode from a button in the shell (C2): widening springs the rail at once and the
     /// numbers follow; narrowing fades the numbers out first, then springs the rail.
     private func toggleNumbersAnimated() {
@@ -270,9 +308,9 @@ struct MeasuredQuotaCard<Content: View>: View {
                 height = newHeight
                 ready = true
             }
-            .opacity(ready ? 1 : 0)
+            .motionPopoverReady(ready)
             .accessibilityHidden(!ready)
-            .animation(Motion.animation(.fade), value: ready)
+            .allowsHitTesting(ready)
             .offset(x: railWidth + Space.xs,
                     y: PopoverPlacement.top(midY: midY, height: height, windowHeight: windowHeight))
     }

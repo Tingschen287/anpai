@@ -2025,13 +2025,17 @@ private enum BackoffIssueScope {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.selectedSessionID = nil
         await transport.loseStart()
-        await model.startSession()
+        var requestedFocus: String?
+        let focus = Binding(get: { requestedFocus }, set: { requestedFocus = $0 })
+        await model.startChat(focus: focus)
         #expect(model.retryStartAvailable && model.selectedSessionID == nil)
-        await model.startSession()
+        #expect(requestedFocus == nil)
+        await model.startChat(focus: focus)
         let writes = await transport.requests.filter { $0.url!.path == "/v1/sessions" && $0.httpMethod == "POST" }
         try #require(writes.count == 2)
         #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
         #expect(model.selectedSessionID == "s2")
+        #expect(requestedFocus == "s2")
     }
     @Test func returningToAWindowLeaseReusesItsFence() async throws {
         let (model, transport, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
@@ -3316,8 +3320,12 @@ extension ConversationTests {
         var localFrames: [String: CGRect] = [:]
         list.measureRow = { localFrames[$0] = $1 }
         #endif
-        let main = MainColumn(store: store, state: state, showsContext: true, accent: .clear, ink: .clear,
+        var main = MainColumn(store: store, state: state, showsContext: true, accent: .clear, ink: .clear,
                               conversation: model, decisionsShown: false, toggleContext: {})
+        #if DEBUG
+        var menuSize: CGSize?
+        main.measureSessionMenu = { menuSize = $0 }
+        #endif
         NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
         let host = NSHostingView(rootView: HStack(spacing: 0) { list.frame(width: 250); main.frame(width: 446) })
         host.frame = NSRect(x: 0, y: 0, width: 696, height: 700)
@@ -3354,10 +3362,17 @@ extension ConversationTests {
         #endif
         staff.id = "worker-6"
         model.bots.append(staff)
+        let leadIndex = try #require(model.bots.firstIndex { $0.id == lead.id })
+        model.bots[leadIndex].name = String(repeating: "会话", count: 40)
         model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
         let seven = frames()
         #expect(seven["bot-search-open"] != nil && seven["bot-add"] != nil)
         #expect(seven["conversation-history"] != nil && seven["conversation-start"] == nil)
+        #if DEBUG
+        // Detached native menus report a zero accessibility frame. Check SwiftUI's layout result.
+        let switcher = try #require(menuSize)
+        #expect(switcher.width > 0 && switcher.width < 260)
+        #endif
     }
 }
 
@@ -3547,6 +3562,123 @@ extension ConversationTests {
         }
     }
 
+    @Test func chatNoticesUseTheToneOfTheirState() {
+        #expect([ChatBanner.offline, .missing].map(\.tone) == [.failure, .failure])
+        #expect([ChatBanner.interrupted, .lease, .inbox].map(\.tone) == [.warning, .warning, .warning])
+    }
+
+    @Test func chatStateChoosesOneCurrentStatusAndKeepsTheDraft() throws {
+        let (model, _, _, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.turns = [.init(id: "t1", sessionID: "s1", state: "unknown")]
+        model.draft = "保留的草稿"
+        var face = ChatSessionPresentation(model)
+        #expect(face.banner == .interrupted && face.input == .editable)
+        #expect(face.phase(for: model.turns[0], elapsed: nil) == nil)
+        #expect(face.announcement == nil && face.sendReason == nil)
+        #expect(face.placeholder.hasPrefix("发消息给"))
+
+        model.connection = .unavailable
+        face = ChatSessionPresentation(model)
+        #expect(face.banner == .offline && face.sendReason == nil)
+        #expect(face.phase(for: model.turns[0], elapsed: nil) == nil)
+        #expect(model.draft == "保留的草稿")
+
+        model.connection = .connected
+        model.sessions[0].state = "busy"
+        model.turns[0].state = "running"
+        face = ChatSessionPresentation(model)
+        #expect(face.banner == nil && face.fallbackPhase == nil)
+        #expect(face.announcement == "正在回答" && face.sendReason == nil)
+        #expect(face.showsCursor(for: model.turns[0]))
+        model.turns[0].state = "cancel_pending"
+        face = ChatSessionPresentation(model)
+        #expect(face.announcement == "正在停止…" && !face.showsCursor(for: model.turns[0]))
+        model.turns[0].state = "interrupted"
+        model.sessions[0].state = "idle"
+        face = ChatSessionPresentation(model)
+        #expect(face.phase(for: model.turns[0], elapsed: "用时 2 秒")?.text == "已停止 · 用时 2 秒")
+
+        model.isReadOnly = true
+        model.leaseStatus = "这段对话只能查看"
+        face = ChatSessionPresentation(model)
+        #expect(face.banner == .lease && face.input == .readOnly)
+        model.sessions[0].state = "ended"
+        #expect(ChatSessionPresentation(model).input == .ended)
+        model.sessions = []
+        #expect(ChatSessionPresentation(model).input == .hidden)
+    }
+
+    @Test func composerMeasuresWrappedTextAndKeepsItsNormalHeight() throws {
+        let measure = PictureEditorMeasure()
+        let empty = measure.height(for: "", width: 700)
+        #expect(empty == Metrics.chatEditorMin)
+        #expect(measure.height(for: "一条消息", width: 700) == empty)
+        #expect((96...104).contains(Metrics.chatComposerTop + empty + Space.xs + Metrics.chatAction + Metrics.chatComposerBottom))
+        #expect(measure.height(for: "尾行\n", width: 700) > empty)
+        let text = String(repeating: "一条需要换行的消息", count: 12)
+        #expect(measure.height(for: text, width: 350) > measure.height(for: text, width: 700))
+        #expect(measure.height(for: String(repeating: "一行\n", count: 30), width: 350) == Metrics.chatEditorMax)
+        #expect(ConversationView.cursorText("第一行\n第二行\n  ") == "第一行\n第二行")
+        #expect(ConversationView.cursorText("\n ") == "")
+    }
+
+    @Test func editorScrollerOnlyAppearsAtTheHeightCapWithOverflow() {
+        let editor = PictureScrollView(frame: NSRect(x: 0, y: 0, width: 360, height: Metrics.chatEditorMin))
+        editor.borderType = .noBorder
+        editor.scrollerStyle = .overlay
+        editor.autohidesScrollers = true
+        let document = NSView(frame: NSRect(x: 0, y: 0, width: 360, height: Metrics.chatEditorMin))
+        editor.documentView = document
+        editor.reflectScrolledClipView(editor.contentView)
+        #expect(!editor.hasVerticalScroller && !editor.hasHorizontalScroller)
+
+        editor.setFrameSize(NSSize(width: 360, height: Metrics.chatEditorMax))
+        editor.tile()
+        document.setFrameSize(NSSize(width: 360, height: 200))
+        editor.reflectScrolledClipView(editor.contentView)
+        #expect(editor.hasVerticalScroller && editor.contentSize.width == 360)
+        document.setFrameSize(NSSize(width: 360, height: Metrics.chatEditorMin))
+        editor.reflectScrolledClipView(editor.contentView)
+        #expect(!editor.hasVerticalScroller && editor.window == nil)
+    }
+
+    @Test func emptyAndReadOnlyConversationsUseDifferentControls() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions = []
+        var view = ConversationView(model: model)
+        #if DEBUG
+        var composerSize: CGSize?
+        view.measureComposer = { composerSize = $0 }
+        #endif
+        let host = chatHost(view)
+        var elements = chatElements(host)
+        #expect(host.window == nil)
+        #expect(elements["conversation-start"] != nil && elements["conversation-input"] == nil)
+
+        model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: "ended"))]
+        elements = chatElements(host)
+        #expect(elements["conversation-ended"] != nil && elements["conversation-start"] != nil)
+        #expect(elements["conversation-input"] == nil)
+
+        model.sessions[0].state = "idle"
+        model.isReadOnly = true
+        model.leaseStatus = "这段对话只能查看"
+        elements = chatElements(host)
+        #expect(elements["conversation-start"] == nil && elements["conversation-input"] == nil)
+        model.isReadOnly = false
+        model.leaseStatus = nil
+        let editable = chatElements(host)
+        #expect(editable["conversation-input"] != nil)
+        #expect(editable["conversation-composer"] != nil)
+        #if DEBUG
+        let composer = try #require(composerSize)
+        #expect((96...104).contains(composer.height))
+        #expect(abs(composer.width - ChatLayout.readingWidth(1_100)) < 1)
+        #endif
+    }
+
     @Test func switchingSessionsClearsTheReaderAnchor() throws {
         let (model, _, _, token) = try setup()
         defer { try? FileManager.default.removeItem(at: token) }
@@ -3632,6 +3764,12 @@ extension ConversationTests {
             }
         }
         #expect(await transport.requests.filter { $0.url?.lastPathComponent == "interrupt" }.count == 1)
+
+        model.turns[0].state = "cancel_pending"
+        let stopping = try #require(chatElements(host)[id])
+        #expect(stopping.isAccessibilityEnabled?() == false)
+        #expect(ChatSessionPresentation(model).announcement == "正在停止…")
+        #expect(chatElements(host)["conversation-send"] != nil)
     }
 
     @Test func resumeBannerWaitsForConfirmationAndKeepsRetry() async throws {
