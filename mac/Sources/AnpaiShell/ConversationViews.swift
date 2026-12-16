@@ -271,7 +271,10 @@ enum DecisionRow {
     enum PendingRow: Identifiable, Equatable {
         case card(AnpaiAPI.Decision), departed(AnpaiAPI.Decision)
         var id: String {
-            switch self { case .card(let decision), .departed(let decision): decision.id }
+            switch self {
+            case .card(let decision): "open-" + decision.id
+            case .departed(let decision): "departed-" + decision.id
+            }
         }
     }
 

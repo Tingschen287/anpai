@@ -139,7 +139,11 @@ def chosen_effort(ui, index):
 
 def check_effort_steps(ui, executors):
     for index, executor in enumerate(executors):
-        require(chosen_effort(ui, index) == EFFORT_LABELS.get(executor['effort']), '重启后执行者思考程度档位一致')
+        expected = EFFORT_LABELS[executor['effort']]
+        actual = chosen_effort(ui, index)
+        require(actual == expected,
+                f'重启后执行者 {index + 1} 思考档位一致性检查失败，应为{expected}，'
+                f'实际为{actual or "AX 未读到唯一档位"}')
 
 
 def m2_staff(ui):

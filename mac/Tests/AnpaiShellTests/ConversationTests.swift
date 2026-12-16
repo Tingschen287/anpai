@@ -1927,6 +1927,25 @@ private enum BackoffIssueScope {
         }
     }
 
+    @Test func aSignedAnswerRemovesTheRowWithTheSubmitButton() async throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        let open = model.decisions[0]
+        let kept = [open.id]
+        let before = try #require(DecisionRow.pendingRows(model.decisions, kept: kept).first)
+        #expect(before == .card(open))
+        #expect(DecisionRow.showsOptions(open))
+
+        model.choose("是", for: open.id)
+        await model.answer(open, option: "是")
+
+        let answered = model.decisions[0]
+        #expect(answered.id == open.id && answered.state == "answered")
+        #expect(!DecisionRow.showsOptions(answered))
+        let rows = DecisionRow.pendingRows(model.decisions, kept: kept)
+        #expect(rows.first == .departed(answered))
+        #expect(!rows.contains { $0.id == before.id })
+    }
+
     @Test func aConfirmedAnswerLeavesItsLineInPlace() async throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.choose("是", for: "d1")

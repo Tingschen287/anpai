@@ -630,10 +630,11 @@ class RuntimeReadinessTests(unittest.TestCase):
 
     def test_ready_opens_session_before_input_probe_without_enabled(self):
         bot = {'id': 'bot'}
-        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2}
+        old = {'id': 'old', 'bot_id': bot['id'], 'started_at': 1, 'state': 'unknown'}
+        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2, 'state': 'idle'}
         ax, service = Mock(), Mock()
         service.process.poll.return_value = None
-        service.get.return_value = {'items': [{'id': 'old', 'bot_id': bot['id'], 'started_at': 1}]}
+        service.get.return_value = {'items': [old]}
 
         def call_ax(command, *, id, **args):
             if command == 'press':
@@ -641,7 +642,9 @@ class RuntimeReadinessTests(unittest.TestCase):
                     service.get.return_value['items'].append(new)
                 return {'ok': True}
             if command == 'wait':
-                if id == 'conversation-start':
+                if id in ('conversation-start', 'conversation-resume'):
+                    if new in service.get.return_value['items']:
+                        return {'ok': False, 'error': 'ELEMENT_UNAVAILABLE'}
                     return {'ok': True, 'node': {'id': id, 'enabled': True}}
                 if id == 'conversation-input':
                     return {'ok': True, 'node': {'id': id, 'role': 'AXTextArea'}}
@@ -655,12 +658,13 @@ class RuntimeReadinessTests(unittest.TestCase):
         self.assertEqual(ui.sessions, {new['id']})
         self.assertEqual([(item.args[0], item.kwargs['id']) for item in ax.call.call_args_list], [
             ('press', 'section-conversation'), ('press', 'lead-bot'),
-            ('wait', 'conversation-start'), ('press', 'conversation-start'), ('wait', 'conversation-input'),
+            ('wait', 'conversation-start'), ('press', 'conversation-start'),
+            ('wait', 'conversation-start'), ('wait', 'conversation-resume'), ('wait', 'conversation-input'),
         ])
 
     def test_ready_reuses_only_the_writable_session_owned_by_this_run(self):
         bot = {'id': 'bot'}
-        session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1}
+        session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1, 'state': 'idle'}
         for owned, writable in ((True, True), (False, True), (True, False)):
             with self.subTest(owned=owned, writable=writable):
                 service = Mock()
@@ -670,13 +674,18 @@ class RuntimeReadinessTests(unittest.TestCase):
                 if owned:
                     ui.sessions.add(session['id'])
 
+                def element(identifier, *, action=None):
+                    if identifier == 'conversation-input' and action == 'set' and writable:
+                        return {'id': identifier, 'role': 'AXTextArea'}
+                    return None
+
                 def probe(action, label, _timeout):
                     if result := action():
                         return result
                     raise runtime.CheckFailed(label)
 
                 with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), \
-                     patch.object(ui, 'element', side_effect=lambda _, *, action: action == 'set' and writable), \
+                     patch.object(ui, 'element', side_effect=element), \
                      patch.object(ui, 'open_session') as open_session:
                     if owned and writable:
                         ui.ready(bot)
