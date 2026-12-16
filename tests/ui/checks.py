@@ -695,6 +695,46 @@ class RuntimeReadinessTests(unittest.TestCase):
                 service.get.assert_any_call('/v1/sessions')
                 open_session.assert_not_called()
 
+    def test_ready_times_out_for_unknown_or_visible_resume(self):
+        bot = {'id': 'bot'}
+        for state, resume_visible in (('unknown', False), ('idle', True)):
+            with self.subTest(state=state, resume_visible=resume_visible):
+                session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1, 'state': state}
+                service = Mock()
+                service.process.poll.return_value = None
+                service.get.return_value = {'items': [session]}
+                ui = runtime.UI(None, service, bot)
+                ui.sessions.add(session['id'])
+                clock = [0.0]
+                sleeps = []
+
+                def element(identifier, *, action=None):
+                    if identifier == 'conversation-start':
+                        return None
+                    if identifier == 'conversation-resume':
+                        return {'id': identifier} if resume_visible else None
+                    if identifier == 'conversation-input' and action == 'set':
+                        return {'id': identifier, 'role': 'AXTextArea'}
+                    self.fail(f'Unexpected element probe: {identifier} {action}')
+
+                def advance(seconds):
+                    sleeps.append(seconds)
+                    clock[0] += seconds
+
+                with patch.object(ui, 'press') as press, patch.object(ui, 'lead'), \
+                     patch.object(ui, 'element', side_effect=element), \
+                     patch.object(ui, 'open_session') as open_session, patch.object(ui, 'send') as send, \
+                     patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]), \
+                     patch.object(runtime.time, 'sleep', side_effect=advance):
+                    with self.assertRaisesRegex(runtime.CheckFailed, '等待超时：会话可写或可新建'):
+                        ui.ready(bot)
+
+                self.assertGreaterEqual(clock[0], 18)
+                self.assertGreater(len(sleeps), 1)
+                press.assert_called_once_with('section-conversation')
+                open_session.assert_not_called()
+                send.assert_not_called()
+
 
 class BoxWriteTests(unittest.TestCase):
     """runtime.UI.set: the text only counts once the box still shows it after the edit ends."""
