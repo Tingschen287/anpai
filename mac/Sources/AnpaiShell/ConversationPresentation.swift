@@ -302,7 +302,7 @@ struct TurnSteps: Equatable {
             if failed > 0 { counts.append("\(failed) 个失败") }
             if unconfirmed > 0 { counts.append("\(unconfirmed) 个结果待确认") }
         }
-        if results > 0 { counts.append("\(results) 条未配对结果") }
+        if results > 0 { counts.append("\(results) 条补充结果") }
         status = counts.isEmpty ? nil : counts.joined(separator: " · ")
     }
 }

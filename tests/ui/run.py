@@ -222,7 +222,7 @@ def dismiss_workspace_wizard(ui, *, shell_timeout=30, settle=2.0, close_timeout=
 
     state = wait_for(shell_or_wizard, '主界面或首次向导就绪', timeout=shell_timeout)
     if state == 'shell' and settle > 0:
-        # ShellView calls presentIfNeeded() in .task right after mounting; wait briefly for the sheet.
+        # Allow a late sheet to settle when this driver is used with an older bundle.
         deadline = time.monotonic() + settle
         while True:
             remaining = deadline - time.monotonic()

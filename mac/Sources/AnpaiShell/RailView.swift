@@ -51,7 +51,7 @@ public struct RailView: View {
                 }
                 .motionPresence(pendingDecisions, tier: Motion.reduced ? .fade : .quick)
                 .accessibilityIdentifier("section-conversation")
-                navigationButton("checklist", help: "活与看板", size: Metrics.railSymbol + 2,
+                navigationButton("checklist", help: "活", size: Metrics.railSymbol + 2,
                                  selected: state.showsWork && !state.showsBoard) {
                     state.showsWork = true
                     state.showsBoard = false

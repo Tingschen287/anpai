@@ -29,7 +29,7 @@ public struct ShellView: View {
     /// keeps a submit in flight and what is open in the project panel (H2).
     @State private var panels = ShellView.sidePanels()
     @State private var pluginSettings = PluginSettingsModel.local()
-    @State private var workspaceWizard = WorkspaceWizardModel.local()
+    @Environment(\.colorScheme) private var scheme
     @State private var buttonsRight: CGFloat = 72
     @State private var decisionsShown = false
     @State private var eventsShown = false
@@ -43,7 +43,7 @@ public struct ShellView: View {
 
     public var body: some View {
         GeometryReader { geometry in
-            let dark = preferences.appearance.isDark
+            let dark = (preferences.appearance.colorScheme ?? scheme) == .dark
             let colors = preferences.accent.colors(dark: dark)
             let brand = ChatLayout.brandFrame(rail: Metrics.rail, buttonsRight: buttonsRight)
             let width = geometry.size.width
@@ -203,18 +203,14 @@ public struct ShellView: View {
                         Button("不保存，关掉", role: .destructive) {
                             settingsPresentation.discardAndClose(state: state, model: pluginSettings)
                         }
-                        Button("回到设置", role: .cancel) { settingsPresentation.cancelClose() }
+                        Button("留在这里", role: .cancel) { settingsPresentation.cancelClose() }
                             .keyboardShortcut(.defaultAction)
                     } message: {
                         Text("现在关掉，设置里没存上的都会丢掉。")
                     }
             }
-            .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {
-                WorkspaceWizardView(model: workspaceWizard)
-            }
         }
         .ignoresSafeArea(.container, edges: .top)
-        .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
         .onChange(of: preferences.quotaNumbers) { _, numbers in
             if numbers != ringState.numbers { toggleNumbersAnimated() }
@@ -233,7 +229,6 @@ public struct ShellView: View {
         .task {
             let env = ProcessInfo.processInfo.environment
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {
-                _ = await workspaceWizard.presentIfNeeded()
                 conversation.prepareForLaunch(leadID: state.route.leadID, defaults: sessionDefaults)
                 await conversation.run()
             }
@@ -297,7 +292,8 @@ public struct ShellView: View {
             }
         } else {
             MainColumn(store: store, state: state, showsContext: showsContext,
-                       accent: accent, ink: ink, conversation: conversation, decisionsShown: decisionsShown) {
+                       accent: accent, ink: ink, conversation: conversation, decisionsShown: decisionsShown,
+                       openWorkspace: { settingsPresentation.open(.workspace, state: state) }) {
                 setContext(!showsContext)
             }
         }
@@ -306,7 +302,7 @@ public struct ShellView: View {
     private var snapshotBar: some View {
         let decisionsPageShown = chat && !eventsShown && decisionsShown
         let count = conversation.snapshotFooterCount(decisionsPageShown: decisionsPageShown) ?? manualSnapshotCount
-        let dark = preferences.appearance.isDark
+        let dark = (preferences.appearance.colorScheme ?? scheme) == .dark
         return VStack(spacing: 0) {
             if let count {
                 HStack(spacing: Space.xs) {

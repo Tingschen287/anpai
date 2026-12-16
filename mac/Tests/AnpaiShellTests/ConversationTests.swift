@@ -991,7 +991,7 @@ private enum BackoffIssueScope {
         await transport.loseMessageResponse()
         model.draft = "不确定送到没有"
         await model.send()
-        #expect(model.currentEchoes.first?.line == "还没确认消息送到" && model.footerMessage == nil && model.retrySendAvailable)
+        #expect(model.currentEchoes.first?.line == "送达未确认" && model.footerMessage == nil && model.retrySendAvailable)
         await model.retrySend()
         #expect(model.currentEchoes.first?.phase == .sent && !model.retrySendAvailable)
     }
@@ -1000,7 +1000,7 @@ private enum BackoffIssueScope {
         await transport.answerWithAnotherMessage()
         model.draft = "回执对不上"
         await model.send()
-        #expect(model.currentEchoes.first?.line == "还没确认消息送到" && model.retrySendAvailable)
+        #expect(model.currentEchoes.first?.line == "送达未确认" && model.retrySendAvailable)
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "GET" }.count == 1)
         await model.retrySend()
         let writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
@@ -1102,7 +1102,7 @@ private enum BackoffIssueScope {
         model.draft = "不能重复发送"
         await transport.loseMessageResponse()
         await model.send()
-        #expect(model.message == "还没确认消息送到" && model.retrySendAvailable)
+        #expect(model.message == "送达未确认" && model.retrySendAvailable)
         var writes = await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "POST" }
         #expect(writes.count == 1)
         #expect(await transport.requests.contains { $0.url?.path == "/v1/sessions/s1/messages" && $0.httpMethod == "GET" })
@@ -1188,7 +1188,7 @@ private enum BackoffIssueScope {
         await transport.loseResume()
         await model.resume()
         #expect(model.selectedSessionID == "s1" && model.retryResumeAvailable)
-        #expect(model.conversationMessage == "没确认续接上")
+        #expect(model.conversationMessage == "还没确认接上")
         #expect(await transport.requests.filter { $0.url?.path == "/v1/sessions/s1/resume" }.count == 1)
     }
 
@@ -1693,7 +1693,7 @@ private enum BackoffIssueScope {
 
     @Test func optionsShowTheirDisplayNamesAndTheButtonNamesThePick() throws {
         let plain = try card("要不要继续")
-        #expect(DecisionRow.submitTitle(plain, choice: nil) == "按这个办")
+        #expect(DecisionRow.submitTitle(plain, choice: nil) == "先选一项")
         #expect(DecisionRow.submitTitle(plain, choice: "否") == "按「否」办")
         let twelve = String(repeating: "长", count: 12), thirteen = twelve + "长"
         let long = try card("选一个", options: [twelve, thirteen])
@@ -2072,7 +2072,7 @@ private enum BackoffIssueScope {
         try await BoundedWait.until("the first interrupt retry to finish") { await model.retryInterrupt() }
         #expect(model.currentTurns.first?.state == "cancel_pending")
         #expect(model.retryInterruptAvailable && !model.canSend)
-        #expect(model.message == "还没确认已打断")
+        #expect(model.message == "还没确认已停止")
         let before = await transport.turnQueryCount()
         try await transport.waitForTurnQuery(after: before)
         let after = await transport.turnQueryCount()
@@ -2095,7 +2095,7 @@ private enum BackoffIssueScope {
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(writes.count == 2)
         #expect(model.currentTurns.first?.state == "cancel_pending")
-        #expect(model.retryInterruptAvailable && model.message == "还没确认已打断")
+        #expect(model.retryInterruptAvailable && model.message == "还没确认已停止")
     }
     @Test func lateRefusalFromLostAttemptCannotClearAnAmbiguousRetry() async throws {
         let (model, transport, _, token) = try setup()
@@ -2115,7 +2115,7 @@ private enum BackoffIssueScope {
         await transport.releaseInterruptResponse(); await retry.value
         model.apply(try interruptRejectedEvent(2))
         #expect(model.currentTurns.first?.state == "cancel_pending")
-        #expect(model.retryInterruptAvailable && model.message == "还没确认已打断")
+        #expect(model.retryInterruptAvailable && model.message == "还没确认已停止")
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
     }
     @Test func silentBackgroundRunUsesSignedStopAndRetriesSameRequest() async throws {
@@ -2174,7 +2174,7 @@ private enum BackoffIssueScope {
         let writes = await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }
         #expect(writes.count == 1 && writes.first?.value(forHTTPHeaderField: "X-Anpai-Fence") == "1")
         #expect(model.currentTurns.first?.state == "running")
-        #expect(model.message == "打断没成功：另一个窗口在用这个会话，这里只读" && model.isReadOnly)
+        #expect(model.message == "停止没成功：另一个窗口在用这个会话，这里只读" && model.isReadOnly)
     }
     @Test func repeatedHTTPConflictStopsAutomaticRetryAndAllowsAnotherClick() async throws {
         let clock = LeaseClock()
@@ -2185,7 +2185,7 @@ private enum BackoffIssueScope {
         await transport.rejectInterrupts(2)
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
-        #expect(model.currentTurns.first?.state == "running" && model.message == "打断没成功：这一轮的状态变了")
+        #expect(model.currentTurns.first?.state == "running" && model.message == "停止没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
     }
@@ -2213,7 +2213,7 @@ private enum BackoffIssueScope {
         try await BoundedWait.until("interrupt retries to finish") { await model.waitForInterruptRetries() }
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 2)
         #expect(model.currentTurns.first?.state == "running")
-        #expect(model.message == "打断没成功：这一轮的状态变了")
+        #expect(model.message == "停止没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path.hasSuffix("/interrupt") }.count == 3)
     }
@@ -2328,7 +2328,7 @@ private enum BackoffIssueScope {
         #expect(model.turns.first { $0.sessionID == "s2" }?.state == "cancel_pending" && model.message == nil)
         model.selectSession("s1", load: false)
         #expect(model.turns.first { $0.sessionID == "s1" }?.state == "running")
-        #expect(model.message == "打断没成功：这一轮的状态变了")
+        #expect(model.message == "停止没成功：这一轮的状态变了")
         await model.interrupt()
         #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s1/interrupt" }.count == 3)
         #expect(await transport.requests.filter { $0.url!.path == "/v1/sessions/s2/interrupt" }.count == 1)
@@ -2434,7 +2434,7 @@ private enum BackoffIssueScope {
         #expect(model.leaseStatus == nil && !model.isReadOnly)
         model.turns = [.init(id: "t1", sessionID: "s1")]
         await model.interrupt()
-        #expect(model.message == "打断没成功：这个会话暂时发不了消息")
+        #expect(model.message == "停止没成功：这段对话暂时发不了消息")
         #expect(await transport.requests.allSatisfy { !$0.url!.path.hasSuffix("/interrupt") && !$0.url!.path.hasSuffix("/release") })
     }
     @Test func resumeTransfersFenceAndRenewsOnlyTheNewSession() async throws {
@@ -3136,10 +3136,10 @@ extension ConversationTests {
         #expect(await transport.requests.isEmpty)
         for state in ["unknown", "ended"] {
             model.sessions[0].state = state
-            #expect(model.startTitle == "新开会话")
+            #expect(model.startTitle == "新开对话")
         }
         model.selectSession(nil, load: false)
-        #expect(model.startTitle == "启动会话")
+        #expect(model.startTitle == "开始对话")
         await transport.loseStart()
         await model.startSession()
         #expect(model.retryStartAvailable && model.startTitle == nil)
@@ -3517,7 +3517,7 @@ extension ConversationTests {
         let (_, base, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         let reads = RecoveryReads(base)
         let model = try recoveryModel(reads, token: token)
-        #expect(model.chatPage == .unopened && !model.canType && model.startTitle == "启动会话")
+        #expect(model.chatPage == .unopened && !model.canType && model.startTitle == "开始对话")
         model.selectSession("s1", load: false)
         #expect(model.chatPage == .waiting)
         await model.loadHistory("s1")

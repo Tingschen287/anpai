@@ -62,10 +62,15 @@ public enum AccentTheme: String, CaseIterable, Codable, Sendable {
 }
 
 public enum AppearancePreference: String, CaseIterable, Codable, Sendable {
-    case light, dark
+    case light, dark, system
 
-    public var colorScheme: ColorScheme { self == .dark ? .dark : .light }
-    public var isDark: Bool { self == .dark }
+    public var colorScheme: ColorScheme? {
+        switch self {
+        case .light: .light
+        case .dark: .dark
+        case .system: nil
+        }
+    }
 }
 
 public enum LogoPreference: String, CaseIterable, Codable, Sendable {

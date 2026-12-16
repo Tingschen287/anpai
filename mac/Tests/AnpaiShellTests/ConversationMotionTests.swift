@@ -136,10 +136,10 @@ import Testing
         ])
         let summary = TurnSteps(tools)
         #expect(summary.title == "完成 1 个步骤")
-        #expect(summary.status == "1 个失败 · 1 个结果待确认 · 1 条未配对结果")
+        #expect(summary.status == "1 个失败 · 1 个结果待确认 · 1 条补充结果")
         #expect(tools.map(\.status) == ["完成", "失败", "结果待确认", "完成"])
         let resultOnly = TurnSteps(tools.filter { !$0.isCall })
-        #expect(resultOnly.title == "工具结果" && resultOnly.status == "1 条未配对结果")
+        #expect(resultOnly.title == "工具结果" && resultOnly.status == "1 条补充结果")
     }
 
     @Test func toolStepsPairInStreamOrderAndMatchIDLessResultsToTheLatestPendingCall() throws {

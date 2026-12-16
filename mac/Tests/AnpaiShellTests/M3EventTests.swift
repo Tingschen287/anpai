@@ -762,7 +762,7 @@ struct M3EventTests {
         let longCode = String(repeating: "X", count: 80)
         let unknown = try #require(EventModel.processingReason(longCode, status: "failed"))
         #expect(unknown.label == "原因")
-        #expect(unknown.text == "原因没认出来")
+        #expect(unknown.text == "出了点问题，暂时没法判断原因")
         #expect(unknown.rawCode.count == 64)
         #expect(unknown.rawCode.hasSuffix("…"))
 
@@ -791,12 +791,12 @@ struct M3EventTests {
         #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "denied", shadow: false, executed: false, outcome: "deny")) == ("已拒绝", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "unknown", shadow: false, executed: false)) == ("结果不明", nil))
         #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "unknown", shadow: false, executed: true)) == ("结果不明", nil))
-        // Contract-mismatched flags or unrecognized status fall back to「状态没认出来」with raw code for「详细」.
-        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "shadowed", shadow: true, executed: true)) == ("状态没认出来", "shadowed"))
-        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "running", shadow: false, executed: false)) == ("状态没认出来", "running"))
-        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "succeeded", shadow: false, executed: false)) == ("状态没认出来", "succeeded"))
-        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "failed", shadow: false, executed: false)) == ("状态没认出来", "failed"))
-        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "mystery", shadow: false, executed: false)) == ("状态没认出来", "mystery"))
+        // Contract-mismatched flags or unrecognized status fall back to「出了点问题，暂时没法判断原因」with raw code for「详细」.
+        #expect(EventModel.actionStatus(try makeAction(effect: "external", status: "shadowed", shadow: true, executed: true)) == ("出了点问题，暂时没法判断原因", "shadowed"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "running", shadow: false, executed: false)) == ("出了点问题，暂时没法判断原因", "running"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "succeeded", shadow: false, executed: false)) == ("出了点问题，暂时没法判断原因", "succeeded"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "failed", shadow: false, executed: false)) == ("出了点问题，暂时没法判断原因", "failed"))
+        #expect(EventModel.actionStatus(try makeAction(effect: "local", status: "mystery", shadow: false, executed: false)) == ("出了点问题，暂时没法判断原因", "mystery"))
 
         let errorCases: [(any Error, String, String?)] = [
             (APIClientError.remote(status: 400, code: "INVALID_REQUEST"), "提交的内容不对", "INVALID_REQUEST · 400"),
@@ -808,7 +808,7 @@ struct M3EventTests {
             (APIClientError.remote(status: 409, code: "CONFLICT"), "和现在的状态对不上", "CONFLICT · 409"),
             (APIClientError.remote(status: 429, code: "RATE_LIMITED"), "太频繁了，过一会儿再试", "RATE_LIMITED · 429"),
             (APIClientError.remote(status: 503, code: "DOWN"), "本机服务出错了", "DOWN · 503"),
-            (APIClientError.remote(status: 418, code: "TEAPOT"), "原因没认出来", "TEAPOT · 418"),
+            (APIClientError.remote(status: 418, code: "TEAPOT"), "出了点问题，暂时没法判断原因", "TEAPOT · 418"),
             (APIClientError.invalidEndpoint, "连不上本机服务", nil),
             (APIClientError.insecureToken, "连不上本机服务", nil),
             (URLError(.cannotConnectToHost), "连不上本机服务", nil),

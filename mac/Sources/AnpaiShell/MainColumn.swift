@@ -5,6 +5,7 @@ public struct MainColumn: View {
     let store: ProjectStore
     let state: ShellState
     let showsContext: Bool
+    private var openWorkspace: (() -> Void)?
     let accent: Color
     let ink: Color
     let toggleContext: () -> Void
@@ -53,10 +54,12 @@ public struct MainColumn: View {
     }
 
     init(store: ProjectStore, state: ShellState, showsContext: Bool, accent: Color, ink: Color,
-         conversation: ConversationModel, decisionsShown: Bool, toggleContext: @escaping () -> Void) {
+         conversation: ConversationModel, decisionsShown: Bool, openWorkspace: (() -> Void)? = nil,
+         toggleContext: @escaping () -> Void) {
         self.store = store; self.state = state; self.showsContext = showsContext
         self.accent = accent; self.ink = ink; self.conversation = conversation
         self.decisionsShown = decisionsShown; self.toggleContext = toggleContext
+        self.openWorkspace = openWorkspace
     }
 
     private var titleText: String {
@@ -109,7 +112,7 @@ public struct MainColumn: View {
             .frame(width: menuWidth)
             .clipped()
             .contentShape(Rectangle())
-            .help("切换会话").accessibilityLabel("切换会话")
+            .help("切换对话").accessibilityLabel("切换对话")
             .accessibilityIdentifier("conversation-history")
             #if DEBUG
             .onGeometryChange(for: CGSize.self) { $0.size } action: { measureSessionMenu?($0) }
@@ -214,7 +217,14 @@ public struct MainColumn: View {
             if state.route.section == .conversation && decisionsShown {
                 DecisionsView(model: conversation)
             } else if state.route.section == .conversation && node == nil {
-                ConversationView(model: conversation, focusSession: $focusSession)
+                if conversation.offersWorkspaceSetup, let openWorkspace {
+                    Button("设置工作空间", action: openWorkspace)
+                        .buttonStyle(ChatPrimaryButtonStyle())
+                        .accessibilityIdentifier("empty-workspace-settings")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ConversationView(model: conversation, focusSession: $focusSession)
+                }
             } else if let error = store.errorCode {
                 VStack(spacing: Space.s) {
                     Image(systemName: "exclamationmark.circle").font(.system(size: 24, weight: .light))

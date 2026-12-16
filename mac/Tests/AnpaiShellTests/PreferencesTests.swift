@@ -55,6 +55,17 @@ struct PreferencesTests {
         #expect(defaults.integer(forKey: "pendingDecisions") == 9)
     }
 
+    @Test func followSystemPersistsAndLeavesTheSystemSchemeInControl() {
+        let (defaults, suite) = defaults()
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = ShellPreferences(defaults: defaults)
+        preferences.appearance = .system
+        #expect(preferences.appearance.colorScheme == nil)
+        #expect(ShellPreferences(defaults: defaults).appearance == .system)
+        #expect(AppearancePreference.light.colorScheme == .light)
+        #expect(AppearancePreference.dark.colorScheme == .dark)
+    }
+
     @Test func themeChangeAppliesImmediately() {
         let (defaults, suite) = defaults()
         defer { defaults.removePersistentDomain(forName: suite) }

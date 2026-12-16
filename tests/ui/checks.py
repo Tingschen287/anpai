@@ -2039,7 +2039,7 @@ class ChatPageContractTests(unittest.TestCase):
     def test_driver_text_literals_are_whole_product_strings(self):
         """A label the driver waits for must be a whole string the product draws, or fixture text.
 
-        A bare substring is not enough: 「已打断」 survived inside 「还没确认已打断」 after the label itself
+        A bare substring is not enough: 「已打断」 survived inside 「还没确认已停止」 after the label itself
         became 「已停止」."""
         product = '\n'.join(path.read_text(encoding='utf-8') for path in self.SOURCES.rglob('*.swift'))
         sources = [harness.HERE / name for name in ('fixture.py', 'fake_work.py', 'fake_ask_wait.py')]

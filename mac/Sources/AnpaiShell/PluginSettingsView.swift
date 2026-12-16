@@ -209,7 +209,7 @@ struct PluginSettingsView: View {
             if let draft = model.planDraft {
                 planForm(draft, dark: dark)
                     .id(Self.planAnchor)
-                    .transition(Motion.insert(.standard))
+                    .transition(Motion.drawer)
                     .task(id: draft.id) {
                         await Task.yield()
                         guard !Task.isCancelled else { return }
@@ -287,7 +287,7 @@ struct PluginSettingsView: View {
                             .labelsHidden()
                             .accessibilityIdentifier("schedule-time")
                     }
-                    .animation(Motion.animation(.standard), value: draft.form.frequency == .weekly)
+                    .animation(Motion.animation(.quick), value: draft.form.frequency == .weekly)
                 } else {
                     Button("按天或按周设置") { model.useSimplePlanSchedule() }
                         .buttonStyle(ChatSecondaryButtonStyle(compact: true))

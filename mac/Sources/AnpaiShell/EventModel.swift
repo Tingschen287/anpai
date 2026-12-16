@@ -95,15 +95,15 @@ final class EventModel {
     }
 
     var rawErrorMessage: String {
-        "原文没读出来：\(rawErrorDetail?.reason ?? "原因没认出来")"
+        "原文没读出来：\(rawErrorDetail?.reason ?? "出了点问题，暂时没法判断原因")"
     }
 
     var actionsErrorMessage: String {
-        "动作记录没读出来：\(actionsErrorDetail?.reason ?? "原因没认出来")"
+        "动作记录没读出来：\(actionsErrorDetail?.reason ?? "出了点问题，暂时没法判断原因")"
     }
 
     func draftErrorMessage(for actionID: String) -> String {
-        "草稿没读出来：\(draftErrorDetails[actionID]?.reason ?? "原因没认出来")"
+        "草稿没读出来：\(draftErrorDetails[actionID]?.reason ?? "出了点问题，暂时没法判断原因")"
     }
 
     var selected: AnpaiAPI.Event? { items.first { $0.id == selectedID } }
@@ -457,7 +457,7 @@ final class EventModel {
                 case 409: return ErrorDetail(reason: "和现在的状态对不上", detail: detail)
                 case 429: return ErrorDetail(reason: "太频繁了，过一会儿再试", detail: detail)
                 case 500...: return ErrorDetail(reason: "本机服务出错了", detail: detail)
-                default: return ErrorDetail(reason: "原因没认出来", detail: detail)
+                default: return ErrorDetail(reason: "出了点问题，暂时没法判断原因", detail: detail)
                 }
             case .invalidEndpoint, .insecureToken:
                 return ErrorDetail(reason: "连不上本机服务", detail: nil)
@@ -466,7 +466,7 @@ final class EventModel {
             case .invalidRequest:
                 return ErrorDetail(reason: "这次请求没发出去", detail: nil)
             case .streamAlreadyRunning, .unverifiedStreamStart:
-                return ErrorDetail(reason: "原因没认出来", detail: nil)
+                return ErrorDetail(reason: "出了点问题，暂时没法判断原因", detail: nil)
             }
         }
         if error is URLError {
@@ -475,7 +475,7 @@ final class EventModel {
         if error is DecodingError {
             return ErrorDetail(reason: "本机服务回的内容看不懂", detail: nil)
         }
-        return ErrorDetail(reason: "原因没认出来", detail: nil)
+        return ErrorDetail(reason: "出了点问题，暂时没法判断原因", detail: nil)
     }
     static func processingReason(_ code: String?, status: String? = nil) -> (label: String, text: String, rawCode: String)? {
         guard let code else { return nil }
@@ -497,13 +497,13 @@ final class EventModel {
             switch status {
             case "processing": text = "正在送，还没确认送到"
             case "failed": text = "没确认送到"
-            default: text = "原因没认出来"
+            default: text = "出了点问题，暂时没法判断原因"
             }
         case "等待未结清用量入账": text = "前面有一笔用量还没记上，记上后再送"
         case "等待处理结果不明的上一轮": text = "上一轮的结果还不明，弄清后再送"
         case "等待额度熔断处理": text = "额度到上限了，先停着"
         case "等待全局运行名额结算": text = "在等前面的活结算完，再送"
-        default: text = "原因没认出来"
+        default: text = "出了点问题，暂时没法判断原因"
         }
         return (label, text, cleaned)
     }
@@ -511,28 +511,28 @@ final class EventModel {
         let raw = cleanCode(action.status)
         if action.effect == "external" {
             guard action.shadow && !action.executed else {
-                return ("状态没认出来", raw)
+                return ("出了点问题，暂时没法判断原因", raw)
             }
             switch action.status {
             case "shadowed": return ("草稿（未发出）", nil)
             case "awaiting_decision": return ("等待决定", nil)
             case "denied": return ("已拒绝", nil)
             case "unknown": return ("结果不明", nil)
-            default: return ("状态没认出来", raw)
+            default: return ("出了点问题，暂时没法判断原因", raw)
             }
         }
         guard action.effect == "local", !action.shadow else {
-            return ("状态没认出来", raw)
+            return ("出了点问题，暂时没法判断原因", raw)
         }
         switch action.status {
-        case "queued": return action.executed ? ("状态没认出来", raw) : ("还没开始", nil)
-        case "running": return action.executed ? ("进行中", nil) : ("状态没认出来", raw)
-        case "succeeded": return action.executed ? ("已完成", nil) : ("状态没认出来", raw)
-        case "failed": return action.executed ? ("失败", nil) : ("状态没认出来", raw)
-        case "awaiting_decision": return action.executed ? ("状态没认出来", raw) : ("等待决定", nil)
-        case "denied": return action.executed ? ("状态没认出来", raw) : ("已拒绝", nil)
+        case "queued": return action.executed ? ("出了点问题，暂时没法判断原因", raw) : ("还没开始", nil)
+        case "running": return action.executed ? ("进行中", nil) : ("出了点问题，暂时没法判断原因", raw)
+        case "succeeded": return action.executed ? ("已完成", nil) : ("出了点问题，暂时没法判断原因", raw)
+        case "failed": return action.executed ? ("失败", nil) : ("出了点问题，暂时没法判断原因", raw)
+        case "awaiting_decision": return action.executed ? ("出了点问题，暂时没法判断原因", raw) : ("等待决定", nil)
+        case "denied": return action.executed ? ("出了点问题，暂时没法判断原因", raw) : ("已拒绝", nil)
         case "unknown": return ("结果不明", nil)
-        default: return ("状态没认出来", raw)
+        default: return ("出了点问题，暂时没法判断原因", raw)
         }
     }
     static func botName(for id: String, bots: [AnpaiAPI.Bot]) -> String? {

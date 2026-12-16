@@ -87,7 +87,7 @@ import Testing
         #expect(model.blockSentence(block(reason: "QUOTA_UNAVAILABLE")) == "额度用完了，恢复后再派")
         #expect(model.blockSentence(block(reason: "GRAPH_START_UNCONFIRMED")) == "没确认项目里是不是已经开工")
         #expect(model.blockSentence(block(reason: "SESSION_UNAVAILABLE")) == "没能为这位员工开好对话")
-        #expect(model.blockSentence(block(reason: "SOMETHING_NEW")) == "原因没认出来")
+        #expect(model.blockSentence(block(reason: "SOMETHING_NEW")) == "出了点问题，暂时没法判断原因")
         // Old records have no code: only "派不出去", never the server's own sentence.
         #expect(model.blockSentence(block(reason: nil)) == nil)
         let work = try task()

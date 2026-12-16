@@ -134,7 +134,7 @@ final class ConversationModel {
             case .sending: "发送中"
             case .sent: nil
             case .failed: failure ?? "没送到"
-            case .sendUnconfirmed: "还没确认消息送到"
+            case .sendUnconfirmed: "送达未确认"
             }
         }
     }
@@ -310,6 +310,7 @@ final class ConversationModel {
     private var unreadableRereadUsed = false
     /// Only the first snapshot read of a launch re-reads itself; later ones leave the entry to the reader.
     private var sawFirstSnapshot = false
+    var offersWorkspaceSetup: Bool { sawFirstSnapshot && bots.isEmpty && sessions.isEmpty }
     /// 换对象后的读取槽：300ms 内不写字，超过才写「正在读取…」；读完就收起。
     enum TimelineReading: Equatable { case none, slot, reading }
     private(set) var timelineReading: TimelineReading = .none
@@ -354,7 +355,7 @@ final class ConversationModel {
     var draftPictures: [ChatPicture] { selectedDraftKey.flatMap { drafts[$0]?.pictures } ?? [] }
     var draftVersion: Int { selectedDraftKey.flatMap { drafts[$0]?.version } ?? 0 }
     var pictureAccessIssue: String? {
-        guard let session = selectedSession, session.bot_id == selectedBotID else { return "先启动会话" }
+        guard let session = selectedSession, session.bot_id == selectedBotID else { return "先开始对话" }
         return !canType || session.state == "ended" ? "这个会话只读" : nil
     }
     private var currentImports: Int { selectedDraftKey.flatMap { imports[$0] } ?? 0 }
@@ -525,7 +526,7 @@ final class ConversationModel {
                 originals.removeValue(forKey: row.id)
             }
         } catch {
-            if editorID == editor { pictureIssue = "图片读取失败，请重读后再试" }
+            if editorID == editor { pictureIssue = "图片读取失败，请重新读取" }
         }
     }
 
@@ -795,7 +796,7 @@ final class ConversationModel {
     var startTitle: String? {
         guard canStartNewSession, !retryStartAvailable, !retryResumeAvailable, !retrySendAvailable,
               !retryInterruptAvailable, !retryInboxResumeAvailable else { return nil }
-        return selectedSession == nil ? "启动会话" : "新开会话"
+        return selectedSession == nil ? "开始对话" : "新开对话"
     }
     var canStartNewSession: Bool {
         selectedBot != nil && (selectedSession == nil || ["unknown", "ended"].contains(selectedSession!.state))
@@ -1611,7 +1612,7 @@ final class ConversationModel {
             leaseReadFailures[id, default: 0] += 1
             if displaysLease(id) {
                 isReadOnly = false
-                leaseStatus = leaseReadFailures[id]! > 1 ? "这个会话暂时发不了消息" : nil
+                leaseStatus = leaseReadFailures[id]! > 1 ? "这段对话暂时发不了消息" : nil
             }
             if leaseReadFailures[id] == 1 { Task { await checkLease(id) } }
         }
@@ -1629,7 +1630,7 @@ final class ConversationModel {
         } catch {
             await checkLease(id)
             if displaysLease(id), !isReadOnly {
-                leaseStatus = "这个会话暂时发不了消息"
+                leaseStatus = "这段对话暂时发不了消息"
             }
             throw error
         }
@@ -1710,7 +1711,7 @@ final class ConversationModel {
             _ = try await acquire(sessionID)
         } catch {
             if originals[mid] != nil {
-                let reason = leaseStatus ?? (connection != .connected ? "连不上本机服务，请稍后再试" : "这个会话暂时发不了消息")
+                let reason = leaseStatus ?? (connection != .connected ? "连不上本机服务，请稍后再试" : "这段对话暂时发不了消息")
                 await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
             } else { failEcho(mid) }
             endBusy(conversationKey)
@@ -1920,7 +1921,7 @@ final class ConversationModel {
     }
     private func markSendUnconfirmed(_ pending: PendingSend) {
         setEchoPhase(pending.input.mid, .sendUnconfirmed)
-        setNotice("还没确认消息送到", category: .send, for: pending.draftKey)
+        setNotice("送达未确认", category: .send, for: pending.draftKey)
     }
     func interrupt() async {
         guard let id = selectedSessionID, let key = selectedDraftKey, let turn = activeTurn,
@@ -1946,7 +1947,7 @@ final class ConversationModel {
                run.id == turn.id, run.session_id == id, run.status == "running" {
                 await requestRunInterrupt(turn)
             } else {
-                setNotice("打断没成功：" + (leaseStatus ?? "连不上本机服务"), category: .interrupt, for: key)
+                setNotice("停止没成功：" + (leaseStatus ?? "连不上本机服务"), category: .interrupt, for: key)
             }
         }
     }
@@ -1992,12 +1993,12 @@ final class ConversationModel {
         } catch let error as APIClientError where rejected(error) {
             forgetInterrupt(pending)
             if case .remote(_, "TURN_STOP_UNCONFIRMED") = error {
-                setInterruptMessage(pending, "打断没成功：确认不了这一轮归谁管")
+                setInterruptMessage(pending, "停止没成功：确认不了这一轮归谁管")
             } else {
-                setInterruptMessage(pending, "打断没成功：服务拒绝了这次请求")
+                setInterruptMessage(pending, "停止没成功：服务拒绝了这次请求")
             }
         } catch {
-            setInterruptMessage(pending, "还没确认已打断")
+            setInterruptMessage(pending, "还没确认已停止")
         }
     }
     private func performInterrupt(_ requested: PendingInterrupt) async {
@@ -2010,11 +2011,11 @@ final class ConversationModel {
         do { handle = try await acquire(pending.sessionID) }
         catch {
             if pending.mayHaveBeenDispatched {
-                setInterruptMessage(pending, "还没确认已打断")
+                setInterruptMessage(pending, "还没确认已停止")
                 poll(pending.sessionID, pending.turnID)
             } else {
                 forgetInterrupt(pending); restoreRunning(pending)
-                setInterruptMessage(pending, "打断没成功：" + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "这个会话暂时发不了消息"))
+                setInterruptMessage(pending, "停止没成功：" + ((displaysLease(pending.sessionID) ? leaseStatus : nil) ?? "这段对话暂时发不了消息"))
             }
             return
         }
@@ -2032,11 +2033,11 @@ final class ConversationModel {
             } catch {
                 if pendingInterrupts[pending.turnKey]?.key == pending.key {
                     if pending.mayHaveBeenDispatched {
-                        setInterruptMessage(pending, "还没确认已打断")
+                        setInterruptMessage(pending, "还没确认已停止")
                         poll(pending.sessionID, pending.turnID)
                     } else {
                         forgetInterrupt(pending); restoreRunning(pending)
-                        setInterruptMessage(pending, "打断没成功：查不到这一轮的状态")
+                        setInterruptMessage(pending, "停止没成功：查不到这一轮的状态")
                     }
                 }
                 return
@@ -2073,17 +2074,17 @@ final class ConversationModel {
                 if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
             } else if previouslyUncertain && rejected(error) {
                 acceptedInterrupts[pending.turnKey] = pending
-                setInterruptMessage(pending, "还没确认已打断")
+                setInterruptMessage(pending, "还没确认已停止")
             } else if case .remote(status: 409, code: "CONFLICT") = error {
                 if let retry = interruptFailed(pending, reason: "CONFLICT") { await recheckAndRetryInterrupt(retry) }
             } else if rejected(error) { _ = interruptFailed(pending, reason: nil) }
-            else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已打断") }
+            else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已停止") }
             poll(pending.sessionID, pending.turnID)
         } catch {
             interruptInFlight.remove(pending.key)
             if let failure = takeDeferredFailure(pending) {
                 if let retry = interruptFailed(pending, reason: failure.reason) { await recheckAndRetryInterrupt(retry) }
-            } else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已打断") }
+            } else { acceptedInterrupts[pending.turnKey] = pending; setInterruptMessage(pending, "还没确认已停止") }
             poll(pending.sessionID, pending.turnID)
         }
     }
@@ -2112,7 +2113,7 @@ final class ConversationModel {
             return retry
         }
         let status = displaysLease(pending.sessionID) ? leaseStatus : nil
-        setInterruptMessage(pending, "打断没成功：" + (status ?? (reason == "CONFLICT" ? "这一轮的状态变了" : "CLI 没收到")))
+        setInterruptMessage(pending, "停止没成功：" + (status ?? (reason == "CONFLICT" ? "这一轮的状态变了" : "CLI 没收到")))
         return nil
     }
     private func interruptNotDispatched(_ event: AnpaiAPI.TurnEvent, epoch: String, seq: Int) {
@@ -2123,7 +2124,7 @@ final class ConversationModel {
         // A rejection from an earlier lost response may arrive after a retry was
         // dispatched. It is not evidence that the later attempt was undelivered.
         if pending.ambiguousRetry {
-            setInterruptMessage(pending, "还没确认已打断")
+            setInterruptMessage(pending, "还没确认已停止")
             poll(pending.sessionID, pending.turnID)
             return
         }
@@ -2174,7 +2175,7 @@ final class ConversationModel {
             await performInterrupt(pending)
         } catch {
             if pendingInterrupts[pending.turnKey]?.key == pending.key {
-                forgetInterrupt(pending); setInterruptMessage(pending, "打断没成功：查不到这一轮的状态")
+                forgetInterrupt(pending); setInterruptMessage(pending, "停止没成功：查不到这一轮的状态")
             }
         }
     }
@@ -2246,7 +2247,7 @@ final class ConversationModel {
         } catch let error as APIClientError {
             if rejected(error) {
                 pendingResumes.removeValue(forKey: pending.sessionID)
-                setNotice("续接没成功：服务拒绝了这次请求", category: .resume, for: pending.conversationKey)
+                setNotice("没能接着聊：服务拒绝了这次请求", category: .resume, for: pending.conversationKey)
             } else { await reconcileUnknownResume(pending) }
         } catch { await reconcileUnknownResume(pending) }
     }
@@ -2263,7 +2264,7 @@ final class ConversationModel {
     private func reconcileUnknownResume(_ pending: PendingResume) async {
         guard let original = sessions.first(where: { $0.id == pending.sessionID }),
               let nativeID = original.cli_session_id else {
-            setNotice("没确认续接上", category: .resume, for: pending.conversationKey); return
+            setNotice("还没确认接上", category: .resume, for: pending.conversationKey); return
         }
         let matches = (try? await readAllPages(["v1", "sessions"], as: AnpaiAPI.Session.self))?.filter {
             !pending.knownSessionIDs.contains($0.id) && $0.bot_id == original.bot_id
@@ -2276,7 +2277,7 @@ final class ConversationModel {
             if selectedSessionID == resumed.id { await loadHistory(resumed.id); await checkLease(resumed.id); await refreshInboxRecovery() }
             return
         }
-        setNotice("没确认续接上", category: .resume, for: pending.conversationKey)
+        setNotice("还没确认接上", category: .resume, for: pending.conversationKey)
     }
     func refreshInboxRecovery() async {
         guard let bot = selectedBotID, selectedSession?.bot_id == bot, !inboxInFlight.contains(bot) else { return }

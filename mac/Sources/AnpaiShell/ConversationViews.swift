@@ -111,7 +111,7 @@ enum DecisionRow {
     /// The independent page's placeholder and the chosen option's button title.
     static func submitTitle(_ decision: AnpaiAPI.Decision, choice: String?) -> String {
         if isNotice(decision) { return "知道了" }
-        guard let choice else { return "按这个办" }
+        guard let choice else { return "先选一项" }
         let name = displayName(choice, in: decision)
         return name.count > 12 || choice.contains(where: \.isNewline) || name.trimmingCharacters(in: .whitespaces).isEmpty
             ? "按这个办" : "按「\(name)」办"
@@ -1202,7 +1202,7 @@ struct ConversationView: View {
             case .echo:
                 EmptyView()
             case .gap(let gap):
-                Text("实时更新缺失").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
+                Text("有些新消息可能还没显示").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
                     .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
                     .transition(Motion.appear)
             case .turn(let turn):
@@ -1566,7 +1566,7 @@ struct ConversationView: View {
     }
 
     private var retryStop: some View {
-        Button("重试停止") { Task { await model.retryInterrupt() } }
+        Button("再试一次") { Task { await model.retryInterrupt() } }
             .disabled(model.busy || model.connection != .connected)
     }
 
@@ -1733,7 +1733,7 @@ struct ConversationView: View {
                 .accessibilityIdentifier("conversation-confirm-resume")
             Button("取消", role: .cancel) { }
         } message: {
-            Text("终端里也开着它的话，先关掉。")
+            Text("终端里也开着这段对话的话，先关掉。不想接着上次聊，可以直接新开对话。")
         }
     }
 }

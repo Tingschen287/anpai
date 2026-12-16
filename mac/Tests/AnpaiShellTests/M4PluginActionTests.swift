@@ -174,7 +174,7 @@ struct M4PluginActionTests {
             Issue.record("expected a decoded result"); return
         }
         #expect(!hasControls(result.message))
-        #expect(result.message.contains("草稿（未外发）"))
+        #expect(result.message.contains("草稿（未发出）"))
         #expect(!result.message.contains("已执行"))
         let snapshot = await transport.snapshot()
         #expect(snapshot.records.count == 1)
@@ -321,7 +321,7 @@ struct M4PluginActionTests {
             Issue.record("shadow response was not decoded"); return
         }
         #expect(draft.shadow && !draft.executed)
-        #expect(draft.message.contains("草稿（未外发）"))
+        #expect(draft.message.contains("草稿（未发出）"))
 
         // A service that claims an executed shadow is rejected as inconsistent.
         store.press(other)

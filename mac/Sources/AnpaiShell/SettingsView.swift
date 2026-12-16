@@ -121,7 +121,7 @@ public struct SettingsView: View {
                     Divider()
                     VStack(spacing: 0) {
                         settingsScroll(pluginSettings, workspace: workspaceSettings, wizard: workspaceWizard, dark: dark)
-                        if section == .plugins { PluginSettingsSaveBar(model: pluginSettings) }
+                        PluginSettingsSaveBar(model: pluginSettings)
                     }
                 }
                 .frame(height: 480)
@@ -164,6 +164,7 @@ public struct SettingsView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(Space.l)
+                .background { OverlayScrollers().accessibilityHidden(true) }
             }
             .scrollIndicators(.never, axes: .vertical)
             .onChange(of: section) { _, section in
@@ -214,6 +215,7 @@ public struct SettingsView: View {
         VStack(alignment: .leading, spacing: Space.s) {
             Text("外观").font(.system(size: 13, weight: .semibold))
             HStack(spacing: 0) {
+                appearanceOption(.system, title: "跟随系统", dark: dark)
                 appearanceOption(.light, title: "浅色", dark: dark)
                 appearanceOption(.dark, title: "深色", dark: dark)
             }
@@ -264,7 +266,7 @@ public struct SettingsView: View {
                     Spacer()
                     BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
                               accent: colors.accent, ink: colors.ink, size: 44)
-                        .animation(Motion.animation(.micro), value: preferences.accent)
+                        .animation(Motion.animation(.quick), value: preferences.accent)
                         .accessibilityLabel("标志预览")
                 }
             }
@@ -292,7 +294,7 @@ public struct SettingsView: View {
             .padding(Space.xs)
         }
         .buttonStyle(RowButtonStyle(selected: selected))
-        .animation(Motion.animation(.micro), value: selected)
+        .animation(Motion.animation(.quick), value: selected)
         .accessibilityLabel(accent.title)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }
@@ -320,7 +322,7 @@ public struct SettingsView: View {
                 .padding(Space.xs)
         }
         .buttonStyle(RowButtonStyle(selected: selected))
-        .animation(Motion.animation(.micro), value: selected)
+        .animation(Motion.animation(.quick), value: selected)
         .accessibilityLabel(title)
         .accessibilityAddTraits(selected ? [.isSelected] : [])
     }

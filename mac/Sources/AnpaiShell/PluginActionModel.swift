@@ -85,15 +85,15 @@ struct PanelActionResult: Equatable, Sendable {
         } else if status == "awaiting_decision" || outcome == "decision" {
             text = "等待决定"
         } else if status == "unknown" {
-            text = "待核对（结果未知）"
+            text = "结果不明"
         } else if status == "failed" {
-            text = "执行失败"
+            text = "失败"
         } else if status == "running" {
-            text = "执行中"
+            text = "进行中"
         } else if status == "succeeded" && executed {
             text = "已执行"
         } else if status == "shadowed" && shadow {
-            text = "草稿（未外发）"
+            text = "草稿（未发出）"
         } else {
             text = "未执行"
         }
@@ -119,7 +119,7 @@ struct PanelActionFailure: Equatable, Sendable {
         let text: String
         switch error {
         case APIClientError.remote(status: 409, code: "GRAPH_RERUN_UNCONFIRMED"):
-            text = "待核对（结果未知）"
+            text = "结果不明"
         case APIClientError.remote(status: 409, code: "GRAPH_RERUN_NOT_STARTED"):
             text = "未开工，可以重新运行"
         default:

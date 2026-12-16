@@ -415,7 +415,7 @@ struct HistoryPicture: View {
         Group {
             if let picture { PicturePreview(picture: picture, size: size) }
             else if failed {
-                Button { attempt += 1 } label: { Label("重读", systemImage: "arrow.clockwise") }
+                Button { attempt += 1 } label: { Label("重新读取", systemImage: "arrow.clockwise") }
                     .buttonStyle(.plain).font(.caption)
             } else { ProgressView().controlSize(.small) }
         }

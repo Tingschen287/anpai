@@ -175,7 +175,7 @@ final class WorkModel {
         case "WORKDIR_BUSY": return "工作目录正被别的活占着"
         case "GRAPH_START_UNCONFIRMED": return "没确认项目里是不是已经开工"
         case "SESSION_UNAVAILABLE": return "没能为这位员工开好对话"
-        default: return "原因没认出来"
+        default: return "出了点问题，暂时没法判断原因"
         }
     }
 
