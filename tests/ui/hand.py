@@ -11,6 +11,7 @@ terminal. Every fixture string here is synthetic; no real name, message or data 
 """
 import argparse
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -164,53 +165,84 @@ _libproc = None
 
 
 def process_executable(pid):
-    """Full executable path of a live PID, or None. Uses the kernel, not the process name."""
+    """Full executable path of a live PID, or None when that PID no longer exists.
+
+    Uses the kernel, not the process name. A query the kernel cannot answer raises: an unknown
+    state must never read as "gone", or a window could be left running after a cleanup.
+    """
     global _libproc
     if _libproc is None:
-        lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        try:
+            lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        except OSError as exc:
+            raise RuntimeError('无法读取进程状态：' + str(exc)) from exc
         lib.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
         lib.proc_pidpath.restype = ctypes.c_int
         _libproc = lib
     buffer = ctypes.create_string_buffer(4096)
     if _libproc.proc_pidpath(int(pid), buffer, ctypes.sizeof(buffer)) <= 0:
-        return None
+        if ctypes.get_errno() == errno.ESRCH:
+            return None
+        raise RuntimeError(f'无法确认进程状态（PID {pid}）')
     return buffer.value.decode('utf-8', 'replace')
 
 
 def anpai_processes():
-    """PID -> executable path for every running Anpai window, from LaunchServices and ps."""
+    """PID -> executable path for every running Anpai window, from LaunchServices and ps.
+
+    Both sources must answer. An unreadable or unparsable process table raises instead of
+    returning an empty set: "cannot tell" must never pass for "nothing is running".
+    """
     found = {}
     try:
         listed = subprocess.run(['/usr/bin/lsappinfo', 'list'], capture_output=True, text=True, timeout=10)
-        if listed.returncode == 0:
-            for block in listed.stdout.split('\n\n'):
-                if 'bundleID="app.anpai.mac"' not in block:
-                    continue
-                exe = re.search(r'executable path="([^"]+)"', block)
-                pid = re.search(r'(?m)^\s*pid = (\d+)', block)
-                if exe and pid:
-                    found[int(pid.group(1))] = exe.group(1)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('无法查询已运行的 App：' + str(exc)) from exc
+    if listed.returncode != 0:
+        raise RuntimeError('无法查询已运行的 App：lsappinfo 退出码 ' + str(listed.returncode))
+    for block in listed.stdout.split('\n\n'):
+        if 'bundleID="app.anpai.mac"' not in block:
+            continue
+        exe = re.search(r'executable path="([^"]+)"', block)
+        pid = re.search(r'(?m)^\s*pid = (\d+)', block)
+        if not (exe and pid):
+            raise RuntimeError('无法解析已运行的 Anpai App 条目')
+        found[int(pid.group(1))] = exe.group(1)
     try:
         table = subprocess.run(['/bin/ps', '-axo', 'pid=,comm='], capture_output=True, text=True, timeout=10)
-        for line in table.stdout.splitlines():
-            parts = line.split(None, 1)
-            if len(parts) == 2 and parts[1].strip().endswith(APP_SUFFIX):
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError('无法查询已运行的 App：' + str(exc)) from exc
+    if table.returncode != 0:
+        raise RuntimeError('无法查询已运行的 App：ps 退出码 ' + str(table.returncode))
+    for line in table.stdout.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[1].strip().endswith(APP_SUFFIX):
+            try:
                 found.setdefault(int(parts[0]), parts[1].strip())
-    except (OSError, subprocess.SubprocessError, ValueError):
-        pass
+            except ValueError as exc:
+                raise RuntimeError('无法解析进程列表') from exc
     return found
 
 
 def default_service_running():
-    """A service started by an ordinary App launch, i.e. on the real data directory."""
+    """True/False for a service on the real data directory; None when the table cannot answer."""
     try:
         table = subprocess.run(['/bin/ps', '-axo', 'command='], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
+    if table.returncode != 0:
+        return None
     return any('service-launch.py' in line and DEFAULT_SERVICE_MARKER in line
                for line in table.stdout.splitlines())
+
+
+def require_no_app():
+    """Refuse to start when an Anpai window or a real-data service may exist.
+
+    Every part must answer. An unknown state refuses, exactly like the milestone run does.
+    """
+    require(not anpai_processes(), '已有 Anpai App 运行，拒绝启动试用')
+    require(default_service_running() is False, '检测到正式数据目录的服务在运行或状态不明，拒绝启动试用')
 
 
 def call(service, method, path, body=None, *, key=None, lease=None, if_match=None, session=None):
@@ -541,6 +573,21 @@ def describe(seeded):
     ]
 
 
+def keep_service_log(root):
+    """Keep the tail of this round's service log in a private file of its own.
+
+    Never a fixed path: an earlier round's log must not be overwritten by a later failure.
+    """
+    log = Path(root) / 'service.log'
+    if not log.is_file():
+        return None
+    fd, name = tempfile.mkstemp(prefix='anpai-hand-service-', suffix='.log', dir='/private/tmp')
+    with os.fdopen(fd, 'wb') as out:
+        out.write(log.read_bytes()[-200000:])
+    print('服务日志已留在 ' + name, file=sys.stderr)
+    return Path(name)
+
+
 def dry_run():
     require_macos()
     require_liang()
@@ -560,11 +607,7 @@ def dry_run():
         print('无窗口自测完成：未启动 App，未写冷却记录。')
         return 0
     except BaseException:
-        log = root / 'service.log'
-        if log.exists():
-            kept = Path('/private/tmp/anpai-hand-service.log')
-            kept.write_bytes(log.read_bytes()[-200000:])
-            print('服务日志已留在 ' + str(kept), file=sys.stderr)
+        keep_service_log(root)
         raise
     finally:
         if service is not None:
@@ -607,14 +650,20 @@ def clear_state(fixture):
         (SHARED / STATE_NAME).unlink(missing_ok=True)
 
 
-def launch(app, service, log):
+def launch(app, service, log, frame_log):
     """open -g asks LaunchServices not to bring the window forward; -n starts a new instance.
 
     -W is omitted on purpose: it would block until the window quits, and this process still has
     to print the PID and wait for Ctrl-C itself. Logs go to the fixture so the window has no tty.
+
+    The frame log must live inside this round's fixture: the App clears it at startup, so the
+    milestone's tests/ui/results/LAST-FRAMES.jsonl must never be handed to this window.
     """
+    frame_log = Path(frame_log)
+    require(frame_log.is_absolute() and frame_log.is_relative_to(Path(app).parent),
+            '帧记录必须写在本轮夹具目录里')
     args = ['/usr/bin/open', '-g', '-n', '--stdout', str(log), '--stderr', str(log)]
-    environment = service.app_env()
+    environment = {**service.app_env(), 'ANPAI_FRAME_LOG': str(frame_log)}
     for key in ('ANPAI_TEST_MODE', 'ANPAI_PACKAGE_TEST_MODE', 'ANPAI_DATA_DIR', 'ANPAI_API_PORT',
                 'ANPAI_WORKSPACE', 'PYTHONDONTWRITEBYTECODE', 'ANPAI_FRAME_LOG'):
         args += ['--env', f'{key}={environment[key]}']
@@ -638,87 +687,171 @@ def wait_launched(app, timeout=45):
     raise RuntimeError(f'App 未在 {timeout} 秒内出现')
 
 
-def wait_for_exit(pid, executable):
-    """Block until the window quits; SIGINT/SIGTERM asks it to quit normally first."""
-    received = []
-    previous = {number: signal.signal(number, lambda signum, _frame: received.append(signum))
-                for number in (signal.SIGINT, signal.SIGTERM)}
-    asked, forced = False, False
+class Interrupted(RuntimeError):
+    """A stop signal arrived before the window was handed over."""
+
+
+class Signals:
+    """SIGINT and SIGTERM are recorded for the whole startup cycle, not only while waiting.
+
+    A signal received before the App PID is known must not skip the ending: the App may already
+    have started, so the recorded signals are read again when the round is settled.
+    """
+
+    def __init__(self):
+        self.received = []
+        self.previous = {}
+
+    def __enter__(self):
+        for number in (signal.SIGINT, signal.SIGTERM):
+            self.previous[number] = signal.signal(number, self._record)
+        return self
+
+    def _record(self, signum, _frame):
+        self.received.append(signum)
+
+    def __exit__(self, *_):
+        for number, handler in self.previous.items():
+            signal.signal(number, handler)
+        self.previous = {}
+
+    def check(self):
+        if self.received:
+            raise Interrupted('收到停止信号，本次启动中止')
+
+
+def signal_process(pid, signum):
+    """Signal exactly one PID this launcher has identified as its own App."""
     try:
-        while process_executable(pid) == executable:
-            if len(received) >= 2 and not forced:
-                forced = True
-                print('App 未响应退出请求，强制结束本轮 App 进程（PID ' + str(pid) + '）')
-                os.kill(pid, signal.SIGKILL)
-            elif received and not asked:
-                asked = True
-                print('已请求 App 正常退出（PID ' + str(pid) + '）；再按一次 Ctrl-C 强制结束')
-                os.kill(pid, signal.SIGTERM)
-            time.sleep(.5)
+        os.kill(pid, signum)
     except ProcessLookupError:
         pass
-    finally:
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+
+
+def settle_app(executable, pid, signals, *, ask, grace=20):
+    """Wait until this round's App is gone. True only when nothing of ours is left running.
+
+    The App is looked up by PID and by the process tables, so a window that started before the
+    PID was read is still found and asked to quit. An unreadable process state raises: unknown
+    is never treated as gone.
+    """
+    targets = []
+    if pid is not None and process_executable(pid) == executable:
+        targets.append(pid)
+    for other, path in anpai_processes().items():
+        if path == executable and other not in targets:
+            targets.append(other)
+    if not targets:
+        return True
+    asked_at = forced_at = None
+    while True:
+        alive = [item for item in targets if process_executable(item) == executable]
+        if not alive:
+            return not [item for item, path in anpai_processes().items() if path == executable]
+        names = ', '.join(str(item) for item in alive)
+        if forced_at is not None:
+            if time.monotonic() - forced_at > grace:
+                raise RuntimeError('App 未在强制结束后退出（PID ' + names + '）')
+        elif len(signals.received) >= 2:
+            forced_at = time.monotonic()
+            print('App 未响应退出请求，强制结束本轮 App 进程（PID ' + names + '）')
+            for item in alive:
+                signal_process(item, signal.SIGKILL)
+        elif (ask or signals.received) and asked_at is None:
+            asked_at = time.monotonic()
+            print('已请求 App 正常退出（PID ' + names + '）；再按一次 Ctrl-C 强制结束')
+            for item in alive:
+                signal_process(item, signal.SIGTERM)
+        time.sleep(.5)
+
+
+def wait_for_exit(pid, executable, signals):
+    """Block until the window quits. A recorded signal asks it to quit normally first."""
+    return settle_app(executable, pid, signals, ask=False)
+
+
+def quiesce(executable, pid, signals):
+    """Ask this round's App to quit and wait until it is gone, whatever signal was recorded."""
+    return settle_app(executable, pid, signals, ask=True)
+
+
+def settle_round(*, root, service, gate, started, executable, pid, signals):
+    """Stop the service, record the cooldown and remove the fixture — only after the App is gone.
+
+    Returns True when everything was cleaned up. When the App may still be running, or when that
+    cannot be established, the service and the fixture are kept and nothing is recorded.
+    """
+    try:
+        settled = quiesce(executable, pid, signals)
+    except (OSError, RuntimeError) as exc:
+        print('无法确认 App 是否已退出：' + str(exc), file=sys.stderr)
+        settled = False
+    if started and settled:
+        gate.record('complete')
+    elif started:
+        print('App 仍在运行或状态不明；保留夹具和未完成的冷却记录。', file=sys.stderr)
+    if not settled:
+        print('保留夹具与服务：' + str(root), file=sys.stderr)
+        return False
+    if service is not None:
+        service.close()
+    clear_state(root)
+    time.sleep(.3)
+    shutil.rmtree(root, ignore_errors=True)
+    return True
 
 
 def trial():
     require_macos()
-    require_unlocked(announce=True)
-    if os.environ.get('CI'):
-        raise RuntimeError('CI 中禁止启动界面')
-    require(not anpai_processes(), '已有 Anpai App 运行，拒绝启动试用')
-    require(not default_service_running(), '检测到正式数据目录的服务在运行，拒绝启动试用')
-    scripts, rounds = plan()
-    with Gate(HERE / '.state', SHARED) as gate:
-        gate.check()
-        require_liang()
-        root = Path(tempfile.mkdtemp(prefix='anpai-hand-', dir='/private/tmp'))
-        app = root / 'Anpai.app'
-        executable = str(app / 'Contents/MacOS/Anpai')
-        service, pid, started, finished = None, None, False, False
-        try:
-            subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
-            service = open_service(root, app, scripts)
-            start_isolated(service)
-            seeded = seed_all(service, rounds)
-            verify(seeded)
-            require(not anpai_processes(), '已有 Anpai App 运行，拒绝启动试用')
-            require_unlocked()
-            gate.record('active')
-            started = True
-            launch(app, service, root / 'app.log')
-            pid = wait_launched(app)
-            require(not default_service_running(), 'App 没有连上隔离服务，可能启动了正式服务')
-            write_state({'fixture': str(root), 'app_pid': pid, 'app_executable': executable,
-                         'control': str(service.data / 'run/test/control.sock'), 'port': service.port})
-            print('安排试用已就绪（全部为合成数据）')
-            for line in describe(seeded):
-                print(line)
-            print('App PID：' + str(pid))
-            print('服务控制口：' + str(service.data / 'run/test/control.sock'))
-            print('服务地址：127.0.0.1:' + str(service.port))
-            print('夹具目录：' + str(root))
-            print('结束：另开终端运行 python3 tests/ui/hand.py --stop，或在这里按 Ctrl-C')
-            print('焦点：用 open -g -n 启动，请求不置前。')
-            wait_for_exit(pid, executable)
-            finished = True
-        finally:
-            gone = pid is None or process_executable(pid) != executable
-            if started and gone and not anpai_processes():
-                gate.record('complete')
-            elif started:
-                print('App 仍在运行或状态不明；保留夹具和未完成的冷却记录。', file=sys.stderr)
-                print('夹具目录：' + str(root), file=sys.stderr)
-            if service is not None:
-                service.close()
-            if gone:
-                clear_state(root)
-                time.sleep(.3)
-                shutil.rmtree(root, ignore_errors=True)
-        if finished:
-            print('窗口已退出：服务已停止，冷却从此刻起算 10 分钟，夹具已清理。')
-        return 0 if finished else 1
+    with Signals() as signals:
+        require_unlocked(announce=True)
+        if os.environ.get('CI'):
+            raise RuntimeError('CI 中禁止启动界面')
+        require_no_app()
+        scripts, rounds = plan()
+        with Gate(HERE / '.state', SHARED) as gate:
+            gate.check()
+            require_liang()
+            root = Path(tempfile.mkdtemp(prefix='anpai-hand-', dir='/private/tmp'))
+            app = root / 'Anpai.app'
+            executable = str(app / 'Contents/MacOS/Anpai')
+            service, pid, started, finished = None, None, False, False
+            try:
+                subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
+                signals.check()
+                service = open_service(root, app, scripts)
+                start_isolated(service)
+                seeded = seed_all(service, rounds)
+                verify(seeded)
+                signals.check()
+                require_no_app()
+                require_unlocked()
+                signals.check()
+                gate.record('active')
+                started = True
+                launch(app, service, root / 'app.log', root / 'frames.jsonl')
+                pid = wait_launched(app)
+                require(default_service_running() is False, 'App 没有连上隔离服务，可能启动了正式服务')
+                write_state({'fixture': str(root), 'app_pid': pid, 'app_executable': executable,
+                             'control': str(service.data / 'run/test/control.sock'), 'port': service.port})
+                print('安排试用已就绪（全部为合成数据）')
+                for line in describe(seeded):
+                    print(line)
+                print('App PID：' + str(pid))
+                print('服务控制口：' + str(service.data / 'run/test/control.sock'))
+                print('服务地址：127.0.0.1:' + str(service.port))
+                print('夹具目录：' + str(root))
+                print('帧记录：' + str(root / 'frames.jsonl'))
+                print('结束：另开终端运行 python3 tests/ui/hand.py --stop，或在这里按 Ctrl-C')
+                print('焦点：用 open -g -n 启动，请求不置前。')
+                finished = wait_for_exit(pid, executable, signals)
+            finally:
+                settled = settle_round(root=root, service=service, gate=gate, started=started,
+                                       executable=executable, pid=pid, signals=signals)
+                finished = finished and settled
+            if finished:
+                print('窗口已退出：服务已停止，冷却从此刻起算 10 分钟，夹具已清理。')
+            return 0 if finished else 1
 
 
 def stop_running_trial():
@@ -730,10 +863,15 @@ def stop_running_trial():
     if type(pid) is not int or not isinstance(executable, str):
         print('试用还没启动到 App 阶段；请在前台终端按 Ctrl-C。')
         return 1
-    if process_executable(pid) != executable:
+    try:
+        alive = process_executable(pid) == executable
+    except (OSError, RuntimeError) as exc:
+        print('无法确认记录的 App 进程状态：' + str(exc) + '；未发任何信号。')
+        return 1
+    if not alive:
         print('记录的 App 进程已退出；夹具会由前台终端清理。')
         return 1
-    os.kill(pid, signal.SIGTERM)
+    signal_process(pid, signal.SIGTERM)
     print('已请求 App 正常退出（PID ' + str(pid) + '）；前台终端会接着停服务、记冷却、清夹具。')
     return 0
 
