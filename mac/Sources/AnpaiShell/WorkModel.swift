@@ -8,16 +8,21 @@ final class WorkModel {
     var bots: [AnpaiAPI.Bot] = []
     var tasks: [AnpaiAPI.Task] = []
     var selectedID: String?
+    private(set) var selectionRequest = 0
     var runs: [AnpaiAPI.Run] = []
     var reviews: [AnpaiAPI.Review] = []
     var reasons: [String: String] = [:]
     var handoffs: [String: [AnpaiAPI.Ref]] = [:]
     var handoffFailures: Set<String> = []
     var graphSubmissions: [String: String] = [:]
-    var error: String?
+    var error: String? { detailError ?? (listReadFailed ? "活读取失败" : nil) }
+    private(set) var listReadFailed = false
+    private(set) var detailError: String?
     var unreadableTasks = 0
     var content: AnpaiAPI.Content?
+    private(set) var contentReference: AnpaiAPI.Ref?
     var contentError: String?
+    private var contentGeneration = 0
     var projection: Projection?
     var projectionUnavailable = false
     var projections: [String: Projection] = [:]
@@ -40,6 +45,7 @@ final class WorkModel {
 
     private var generation = 0
     private var loading = false
+    var listIsRefreshing: Bool { loading }
     private var liveUpdatesDuringListRead: [String: AnpaiAPI.Task] = [:]
     private var listSlowTask: Task<Void, Never>?
     private var detailSlowTask: Task<Void, Never>?
@@ -91,6 +97,16 @@ final class WorkModel {
         case "superseded": return "dropped"
         default: return "unknown"
         }
+    }
+
+    /// The project's submitted state is explicit. Keep generic waiting tasks
+    /// in their ledger state until a review phase is available to the list.
+    func boardState(_ task: AnpaiAPI.Task) -> String {
+        if task.graph_ref != nil, let projection = projections[task.id],
+           projection.source_state == "submitted" || (!projection.applied && projection.blocked_reason == "REVIEW_REQUIRED") {
+            return "pending"
+        }
+        return state(task)
     }
 
     /// One state word for a card, plus the single sentence that explains it when
@@ -197,7 +213,9 @@ final class WorkModel {
     /// Switches to a task at once, before the read starts, so the header and the
     /// blank read slot appear in the same frame as the click.
     func beginSelecting(_ id: String) {
-        selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; error = nil
+        selectionRequest += 1
+        if selectedID == id, detailPhase == .loaded { return }
+        selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; detailError = nil
         dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]
         beginDetailLoad()
     }
@@ -242,6 +260,7 @@ final class WorkModel {
         guard !loading else { return }
         loading = true
         let tasksBeforeRead = tasks
+        let phaseBeforeRead = listPhase
         liveUpdatesDuringListRead.removeAll()
         defer { loading = false; liveUpdatesDuringListRead.removeAll() }
         if listPhase == .none || listPhase == .failed ||
@@ -279,13 +298,18 @@ final class WorkModel {
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
                 dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]; generation += 1
+                detailError = nil
                 detailPhase = .none; detailShowsProgress = false; detailSlowTask?.cancel(); detailSlowTask = nil
             }
-            error = nil
+            listReadFailed = false
             finishList(.loaded)
             if selectedID != nil { await refreshDetail() }
         } catch {
-            self.error = "活读取失败"
+            if Task.isCancelled {
+                finishList(phaseBeforeRead)
+                return
+            }
+            listReadFailed = true
             // A live update may have filled the list before this read failed; do not
             // leave the first read looking unfinished. Loaded content is kept as is.
             if listPhase != .loaded { finishList(.failed) }
@@ -387,12 +411,12 @@ final class WorkModel {
                 if projection == nil { projectionUnavailable = true }
                 if projections[id] == nil { projectionFailures.insert(id) }
             }
-            error = nil
+            detailError = nil
             finishDetail(.loaded)
             await loadReasons(for: loadedRuns, generation: current)
         } catch {
             if selectedID == id, generation == current {
-                self.error = "执行或验收读取失败"
+                detailError = "执行或验收读取失败"
                 // A live message may have filled a run before this first read failed.
                 if detailPhase != .loaded { finishDetail(.failed) }
             }
@@ -430,11 +454,17 @@ final class WorkModel {
         } catch { /* Expired history has no reliable reason; the view says it is unavailable. */ }
     }
     func open(_ ref: AnpaiAPI.Ref) async {
-        content = nil; contentError = nil
+        contentGeneration += 1
+        let current = contentGeneration
+        contentReference = ref
+        content = nil
+        contentError = nil
         do {
             let value = try await client.get(["v1", "content", ref.sha256], as: AnpaiAPI.Content.self)
             guard value.body_ref == ref else { throw APIClientError.invalidResponse }
-            content = value
-        } catch { contentError = "读不到这份内容" }
+            if current == contentGeneration { content = value }
+        } catch {
+            if current == contentGeneration { contentError = "读不到这份内容" }
+        }
     }
 }

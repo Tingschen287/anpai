@@ -354,7 +354,8 @@ def m2_work(ui, bot):
         expected = ui.content(ref)
         require(marker in expected, 'HTTP 内容缺少对应夹具标记')
         ui.wait_text(marker, label='弹层显示 HTTP 内容标记')
-        ui.wait_text(ref['sha256'][:12], label='弹层显示相同内容哈希')
+        ui.press('work-content-verification')
+        ui.wait_text(ref['sha256'][:12], label='弹层详细显示相同内容哈希')
         ui.press('work-content-close')
 
     try:

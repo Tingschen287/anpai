@@ -1721,9 +1721,13 @@ class M2WorkNavigationTests(unittest.TestCase):
                         self.selected = identifier.removeprefix('work-card-')
                         self.cards.append(self.selected)
                         self.board = False
+                    elif identifier == 'work-content-verification':
+                        self_outer.assertIsNotNone(self.modal)
+                        self.verification_open = True
                     elif identifier == 'work-content-close':
                         self_outer.assertIsNotNone(self.modal)
                         self.modal = None  # Closing content leaves the task detail visible.
+                        self.verification_open = False
                     elif identifier.startswith('work-review-'):
                         self_outer.assertFalse(self.board)
                         review = next(r for r in history[self.selected]
@@ -1742,10 +1746,14 @@ class M2WorkNavigationTests(unittest.TestCase):
                              'message': {'kind': 'handoff', 'body_ref': refs[change]}}]
 
                 def content(self, ref):
+                    self.expected_content_hash = ref['sha256'][:12]
                     return ref['text']
 
                 def wait_text(self, text, **kwargs):
                     self_outer.assertTrue(self.in_work and not self.board)
+                    if kwargs.get('label') == '弹层详细显示相同内容哈希':
+                        self_outer.assertTrue(self.verification_open)
+                        self_outer.assertEqual(text, self.expected_content_hash)
 
             self_outer = self
             ui = UI()
