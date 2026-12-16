@@ -54,8 +54,10 @@ private actor AccessCountingService: APITransport {
         let main = try source("MainColumn.swift")
         let context = try source("ContextColumn.swift")
         let shell = try source("ShellView.swift")
-        #expect(main.contains("withAnimation(Motion.animation(.structure)) { toggleContext() }"))
+        #expect(main.contains("withAnimation(Motion.panelChange(opening: !showsContext)) { toggleContext() }"))
         #expect(context.contains("withAnimation(Motion.animation(.structure)) { close() }"))
+        #expect(shell.contains(".transition(Motion.panel(.trailing))"))
+        #expect(shell.contains("withAnimation(Motion.panelChange(opening: false)) { preferences.contextVisible = false }"))
         #expect(!shell.contains("withAnimation(Motion.animation(.structure)) { preferences.contextVisible"))
         #expect(!shell.contains("value: showsContext"))
         #expect(!shell.contains("value: preferences.contextVisible"))
@@ -85,8 +87,10 @@ private actor AccessCountingService: APITransport {
         #expect(rail.contains(".animation(Motion.animation(.micro), value: dark)"))
         #expect(shell.contains(".contentTransition(Motion.content(.number(Double(count))))"))
         #expect(shell.contains(".animation(Motion.animation(.micro), value: count)"))
-        #expect(shell.contains(".transition(Motion.banner)"))
-        #expect(shell.contains(".animation(Motion.animation(.standard), value: count)"))
+        #expect(shell.contains(".transition(Motion.banner(.bottom))"))
+        #expect(shell.contains(".motionPresence(count != nil)"))
+        #expect(shell.contains(".motionPresence(state.showsBoard, tier: .fade)"))
+        #expect(shell.contains(".animation(Motion.quotaCardChange(open: open != nil), value: open)"))
     }
 
     /// H1 (right column) and A3 (launch): both wait 300ms themselves through the shared slot, and

@@ -287,6 +287,9 @@ public struct BotAvatar: View {
     private let size: CGFloat
     private let face: Face
     private var status: String?
+    private var ringColor: Color?
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.chatRowFill) private var rowFill
 
     /// The themed rounded square the other pages still show. The chat list moves to `init(style:)` in
     /// unit 2.
@@ -297,10 +300,11 @@ public struct BotAvatar: View {
     }
 
     /// The chat list's avatar: outline and tint fixed per bot, the supervisor neutral.
-    public init(style: AvatarStyle, size: CGFloat = Metrics.chatAvatar, status: String? = nil) {
+    public init(style: AvatarStyle, size: CGFloat = Metrics.chatAvatar, status: String? = nil, ringColor: Color? = nil) {
         self.size = size
         self.face = .styled(style)
         self.status = status
+        self.ringColor = ringColor
     }
 
     public var body: some View {
@@ -323,7 +327,7 @@ public struct BotAvatar: View {
                 Circle()
                     .fill(StatusColor.color(status))
                     .frame(width: 11, height: 11)
-                    .overlay(Circle().stroke(ShellPalette.sidebar(false), lineWidth: 2))
+                    .overlay(Circle().strokeBorder(rowFill ?? ringColor ?? ShellPalette.sidebar(scheme == .dark), lineWidth: 2))
             }
         }
     }

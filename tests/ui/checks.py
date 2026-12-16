@@ -2073,15 +2073,17 @@ class ChatPageContractTests(unittest.TestCase):
 
     def test_stop_and_send_are_separate_controls(self):
         views = self.swift('ConversationViews.swift')
-        actions = self.between(views, '@ViewBuilder private var actions: some View', 'private func inputAction')
+        actions = self.between(views, '@ViewBuilder private func actions(', 'private func inputAction')
         self.assertLess(actions.index('conversation-stop-'), actions.index('"conversation-send"'))
         self.assertNotRegex(actions, r'\}\s*else')
-        stop = re.search(r'^( *)if let turn = model\.activeTurn, turn\.state == "running" \{', actions, re.M)
+        stop = re.search(r'^( *)if let turn = model\.activeTurn, \["running", "cancel_pending"\]\.contains\(turn\.state\) \{',
+                         actions, re.M)
         send = re.search(r'^( *)let enabled = inputAction\(\) == \.send', actions, re.M)
         self.assertTrue(stop and send)
         self.assertEqual(stop.group(1), send.group(1), '发送键不能收进停止键的 if 里或它的 else 里')
         self.assertLess(stop.start(), send.start())
-        self.assertIn('Label("停止"', actions)
+        self.assertIn('Label(stopping ? ChatTurnPhase.stopping : "停止"', actions)
+        self.assertIn('.disabled(stopping ||', actions)
 
     def test_rich_code_blocks_scroll_sideways_and_html_is_never_parsed(self):
         views = self.swift('ConversationViews.swift')
