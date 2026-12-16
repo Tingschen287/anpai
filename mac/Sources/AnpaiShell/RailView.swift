@@ -1,9 +1,7 @@
 import LiangUI
 import SwiftUI
 
-/// The rail: the chat logo lives beside the list title. At the foot,
-/// the rings, the company ring, settings and appearance — every
-/// control a 32-point square 4 points from the next, groups split by one rule.
+/// Navigation above, sources and preferences at the foot of the rail.
 public struct RailView: View {
     let quota: any QuotaDataSource
     let ringState: ShellRingState
@@ -42,7 +40,7 @@ public struct RailView: View {
                     .frame(height: Metrics.header)
             }
             VStack(spacing: Space.xxs) {
-                RailIconButton("bubble.left.and.bubble.right", help: "对话",
+                navigationButton("bubble.left.and.bubble.right", help: "对话", size: Metrics.railSymbol,
                                selected: state.route.section == .conversation && !state.showsBoard && !state.showsWork) {
                     if chat { returnToChat() }
                     if state.route.section != .conversation { state.select(section: .conversation) }
@@ -51,12 +49,17 @@ public struct RailView: View {
                 }
                 .overlay(alignment: .topTrailing) {
                     if pendingDecisions {
-                        Circle().fill(colors.accent).frame(width: 7, height: 7).offset(x: -3, y: 3)
+                        Circle().fill(colors.accent)
+                            .frame(width: 7, height: 7)
+                            .padding(2)
+                            .background(chat ? ChatPalette.sidebar(dark) : ShellPalette.sidebar(dark), in: Circle())
+                            .offset(x: -1, y: 1)
                             .allowsHitTesting(false).accessibilityHidden(true)
                     }
                 }
                 .accessibilityIdentifier("section-conversation")
-                RailIconButton("checklist", help: "活与看板", selected: state.showsWork && !state.showsBoard) {
+                navigationButton("checklist", help: "活与看板", size: Metrics.railSymbol + 2,
+                                 selected: state.showsWork && !state.showsBoard) {
                     state.showsWork = true
                     state.showsBoard = false
                 }
@@ -64,8 +67,11 @@ public struct RailView: View {
             }
             Spacer(minLength: Space.xs)
             VStack(spacing: Space.xxs) {
-                RailRings(model: quota, state: ringState, actions: ringActions)
-                RailRule()
+                if !quota.shownPersonal.isEmpty || quota.showsCompany {
+                    RailRings(model: quota, state: ringState, actions: ringActions)
+                        .padding(.horizontal, -Space.xs)
+                    RailRule()
+                }
                 RailIconButton("gearshape", help: "设置") { state.showsSettings = true }
                     .accessibilityIdentifier("open-settings")
                 RailIconButton(dark ? "sun.max" : "moon", help: dark ? "浅色" : "深色") {
@@ -85,5 +91,17 @@ public struct RailView: View {
         .overlay(alignment: .trailing) {
             Hairline(vertical: true).padding(.top, chat ? Metrics.chatHeader : 0)
         }
+    }
+
+    private func navigationButton(_ symbol: String, help: String, size: CGFloat, selected: Bool,
+                                  action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: size, weight: .regular))
+                .frame(width: Metrics.control, height: Metrics.control)
+        }
+        .buttonStyle(RailButtonStyle(selected: selected))
+        .help(help)
+        .accessibilityLabel(help)
     }
 }
