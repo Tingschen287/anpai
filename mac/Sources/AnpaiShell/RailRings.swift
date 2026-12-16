@@ -34,9 +34,20 @@ struct RailQuota: Equatable {
         self.stale = stale
     }
 
+    var currentLeft: Double? { stale ? nil : left }
+    var progress: CGFloat { (currentLeft ?? 0) / 100 }
+
     var value: String {
         if stale { return "已过期" }
         return left.map { "\(Int($0.rounded()))%" } ?? "—"
+    }
+
+    var label: String { LiangUI.Theme.source(id).name }
+
+    var accessibilityLabel: String {
+        let status = value == "—" ? "暂无数据" : value
+        let source = id == "company" ? "公司额度" : label
+        return "\(number)，\(source)，\(status)"
     }
 
     @MainActor func open(_ actions: any QuotaRingActions) { actions.toggle(id) }
@@ -47,23 +58,60 @@ struct RailRings: View {
     let state: any QuotaRingState
     let actions: any QuotaRingActions
 
+    static let visibleLimit = 5
+    static let rowHeight = Metrics.ring + 20
+    static let spacing = Space.xs
+    static let compactWidth = Metrics.rail - Space.xs
+
+    static func height(rows: Int) -> CGFloat {
+        CGFloat(rows) * rowHeight + CGFloat(max(0, rows - 1)) * spacing
+    }
+
     var body: some View {
         let personal = model.shownPersonal
-        VStack(spacing: Space.xxs) {
+        let visiblePersonal = Self.visibleLimit - (model.showsCompany ? 1 : 0)
+        VStack(spacing: Self.spacing) {
+            if personal.count > visiblePersonal {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        rows(personal)
+                    }
+                    .scrollIndicators(.hidden)
+                    .frame(height: Self.height(rows: visiblePersonal))
+                    .onChange(of: state.open, initial: true) { _, id in
+                        guard let id, id != "company" else { return }
+                        proxy.scrollTo(id)
+                    }
+                    .onScrollPhaseChange { _, phase in
+                        if phase == .interacting, let open = state.open, open != "company" {
+                            actions.close()
+                        }
+                    }
+                }
+            } else {
+                rows(personal)
+            }
+
+            if model.showsCompany {
+                let quota = RailQuota(id: "company", number: personal.count + 1,
+                                      left: model.companyTightest?.percentRemaining, available: true,
+                                      stale: model.companyIsStale)
+                RailRingButton(quota: quota, tooltip: QuotaText.companyHoverText(model),
+                               state: state, actions: actions)
+            }
+        }
+    }
+
+    private func rows(_ personal: [QuotaRow]) -> some View {
+        VStack(spacing: Self.spacing) {
             ForEach(Array(personal.enumerated()), id: \.element.id) { index, row in
                 let plan = model.plan(for: row.id)
                 let left = plan != nil ? plan?.quota?.percentRemaining : row.tightest?.percentRemaining
                 let quota = RailQuota(id: row.id, number: index + 1, left: left, available: row.available,
                                       stale: plan?.isStale ?? row.isStale)
                 RailRingButton(quota: quota, tooltip: QuotaText.hoverText(row: row, plan: plan),
-                               label: LiangUI.Theme.source(row.id).name, state: state, actions: actions)
-            }
-            if model.showsCompany {
-                RailRule()
-                let quota = RailQuota(id: "company", number: personal.count + 1,
-                                      left: model.companyTightest?.percentRemaining, available: true, stale: model.companyIsStale)
-                RailRingButton(quota: quota, tooltip: QuotaText.companyHoverText(model),
-                               label: "公司额度", state: state, actions: actions)
+                               state: state, actions: actions)
+                    .id(row.id)
             }
         }
     }
@@ -72,13 +120,13 @@ struct RailRings: View {
 private struct RailRingButton: View {
     let quota: RailQuota
     let tooltip: String
-    let label: String
     let state: any QuotaRingState
     let actions: any QuotaRingActions
     @Environment(\.colorScheme) private var scheme
-    private var id: String { quota.id }
-    private var left: Double? { quota.stale ? nil : quota.left }
-    private var value: String { quota.value }
+
+    /// The rail lays out as soon as the mode changes. Only the number fades in later.
+    @State private var displayNumbers = false
+
     private var valueColor: Color {
         quota.stale ? ChatTone.warning.text(dark: scheme == .dark) : ChatPalette.ink(.secondary, dark: scheme == .dark)
     }
@@ -86,83 +134,83 @@ private struct RailRingButton: View {
     private var ring: some View {
         ZStack {
             Circle().strokeBorder(ChatPalette.edge(scheme == .dark), lineWidth: Metrics.ringStroke)
-            if let left, left > 0 {
-                Path { path in
-                    let center = Metrics.ring / 2
-                    path.addArc(center: CGPoint(x: center, y: center), radius: center - Metrics.ringStroke / 2,
-                                startAngle: .degrees(-90), endAngle: .degrees(left * 3.6 - 90), clockwise: false)
-                }
-                .stroke(LiangUI.Theme.tone(left: left), style: StrokeStyle(lineWidth: Metrics.ringStroke, lineCap: .round))
-            }
+                .opacity(quota.stale ? 0 : 1)
+            Circle().strokeBorder(valueColor, style: StrokeStyle(lineWidth: Metrics.ringStroke, dash: [2, 2]))
+                .opacity(quota.stale ? 1 : 0)
+            Circle().trim(from: 0, to: quota.progress).rotation(.degrees(-90))
+                .stroke(LiangUI.Theme.tone(left: quota.currentLeft ?? 0),
+                        style: StrokeStyle(lineWidth: Metrics.ringStroke, lineCap: .round))
+                .padding(Metrics.ringStroke / 2)
+                .animation(Motion.animation(.standard), value: quota.progress)
+                .opacity(quota.stale ? 0 : 1)
             Text(String(quota.number)).font(.system(size: 11, weight: .semibold)).monospacedDigit()
                 .foregroundStyle(valueColor)
         }
         .frame(width: Metrics.ring, height: Metrics.ring)
-        .overlay(alignment: .topTrailing) {
-            if quota.stale {
-                Image(systemName: "clock").font(.system(size: 9)).foregroundStyle(valueColor)
-                    .background(ChatPalette.sidebar(scheme == .dark), in: Circle())
-                    .offset(x: 3, y: -2)
-            }
+        .animation(Motion.animation(.micro), value: quota.stale)
+    }
+
+    @ViewBuilder private var number: some View {
+        if let left = quota.currentLeft {
+            Text(quota.value)
+                .contentTransition(Motion.content(.number(left)))
+                .animation(Motion.animation(.standard), value: left)
+        } else {
+            Text(quota.value)
+                .contentTransition(Motion.content(.text))
         }
     }
 
-    /// Whether the numbers are in the tree. Follows `state.numbers` through a change of its own, so
-    /// widening lets the rail spring first and the numbers fade in after it arrives, and narrowing
-    /// fades them out before the rail shrinks (C2). Each ring button keeps its own.
-    @State private var displayNumbers = false
-
     var body: some View {
-        // With reduced motion the layout follows the flag at once; the numbers only fade (C2).
         let layoutNumbers = Motion.reduced ? state.numbers : displayNumbers
         return Button {
             quota.open(actions)
         } label: {
-            HStack(spacing: Space.xxs) {
+            VStack(spacing: 2) {
                 ring
-                if displayNumbers {
-                    Spacer(minLength: 0)
-                    if let left {
-                        Text(value)
+                Text(quota.label)
+                    .font(.system(size: 10))
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                    .foregroundStyle(valueColor)
+                    .animation(Motion.animation(.micro), value: quota.stale)
+            }
+            .frame(width: RailRings.compactWidth - 4, height: RailRings.rowHeight)
+            .padding(.horizontal, 2)
+            .frame(maxWidth: .infinity, alignment: state.numbers ? .leading : .center)
+            .overlay(alignment: .trailing) {
+                Group {
+                    if layoutNumbers {
+                        number
                             .font(.system(size: 12, weight: .semibold)).monospacedDigit()
                             .foregroundStyle(valueColor)
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                            .contentTransition(Motion.content(.number(left)))
-                            .animation(Motion.animation(.standard), value: left)
-                            .transition(Motion.fade)
-                    } else {
-                        Text(value)
-                            .font(.system(size: 12, weight: .semibold)).monospacedDigit()
-                            .foregroundStyle(valueColor)
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                            .contentTransition(Motion.content(.text))
-                            .animation(Motion.animation(.standard), value: left)
+                            .lineLimit(1)
+                            .padding(.trailing, Space.xxs)
                             .transition(Motion.fade)
                     }
                 }
+                .animation(Motion.animation(.micro), value: Motion.reduced && state.numbers)
             }
-            .padding(.horizontal, layoutNumbers ? Space.xxs : 0)
-            .frame(width: layoutNumbers ? nil : Metrics.control, height: Metrics.control)
-            .frame(maxWidth: layoutNumbers ? .infinity : nil)
+            .clipped()
         }
-        .buttonStyle(RailButtonStyle(selected: state.open == id, hovered: state.hover == id))
-        .onAppear { if displayNumbers != state.numbers { displayNumbers = state.numbers } }
-        .onChange(of: state.numbers) { _, numbers in
-            if numbers {
+        .buttonStyle(RailButtonStyle(selected: state.open == quota.id, hovered: state.hover == quota.id))
+        .onChange(of: state.numbers, initial: true) { old, numbers in
+            if old == numbers {
+                displayNumbers = numbers
+            } else if numbers {
                 withAnimation(Motion.animation(.micro, after: .structure)) { displayNumbers = true }
             } else {
                 withAnimation(Motion.animation(.micro)) { displayNumbers = false }
             }
         }
-        .onHover { actions.hover(id, $0) }
-        .help(quota.stale ? "\(label) · 已过期" : tooltip)
-        .accessibilityLabel("\(quota.number)，\(label)，\(value == "—" ? "暂无数据" : value)")
-        .accessibilityIdentifier("ring-\(id)")
-        .anchorPreference(key: RingFramesKey.self, value: .bounds) { [id: $0] }
+        .onHover { actions.hover(quota.id, $0) }
+        .help(quota.stale ? "\(quota.label) · 数据已过期" : tooltip)
+        .accessibilityLabel(quota.accessibilityLabel)
+        .accessibilityIdentifier("ring-\(quota.id)")
+        .anchorPreference(key: RingFramesKey.self, value: .bounds) { [quota.id: $0] }
     }
 }
 
-/// The rule between the rail's groups: 8 points of air, a hairline, 8 more.
+/// The rule above settings: 8 points of air, a hairline, 8 more.
 struct RailRule: View {
     var body: some View {
         Hairline(length: Metrics.separator)
