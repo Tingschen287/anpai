@@ -401,6 +401,38 @@ private func settingsEventually(_ condition: @MainActor () async -> Bool) async 
 
 @Suite(.serialized)
 struct M4PluginSettingsTests {
+    @MainActor @Test func settingsSectionsUseOneWidePaneWithoutOpeningAWindow() throws {
+        let (client, directory) = try makeSettingsClient(SettingsTransport())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let preferences = ShellPreferences(defaults: nil)
+        let plugins = PluginSettingsModel(client: client)
+        for section in [SettingsSection.appearance, .plugins, .workspace] {
+            let host = NSHostingView(rootView: SettingsView(preferences: preferences, pluginSettings: plugins,
+                                                            initialSection: section,
+                                                            workspaceSettings: WorkspaceSettingsModel(client: client),
+                                                            workspaceWizard: WorkspaceWizardModel(client: client,
+                                                                                                  preferences: nil)))
+            #expect(host.fittingSize.width == 600)
+            #expect(host.window == nil)
+        }
+
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell")
+        let settings = try ViewSourceGuard.code(String(contentsOf: sources.appendingPathComponent("SettingsView.swift"),
+                                                       encoding: .utf8))
+        let pluginView = try ViewSourceGuard.code(String(contentsOf: sources.appendingPathComponent("PluginSettingsView.swift"),
+                                                         encoding: .utf8))
+        #expect(settings.components(separatedBy: "ScrollView {").count == 2)
+        #expect(!pluginView.contains("ScrollView {"))
+        let capabilities = try #require(pluginView.components(separatedBy: "private func capability(").last?
+            .components(separatedBy: "private func issueView(").first)
+        #expect(!capabilities.contains("Button"))
+        #expect(!capabilities.contains("Toggle"))
+        #expect(settings.contains(".scrollIndicators(.never, axes: .vertical)"))
+        #expect(settings.contains("withAnimation(Motion.scroll)"))
+        #expect(Motion.describe(.scroll, reduced: true) == .curve(nil))
+    }
+
     @MainActor @Test func reconnectReloadsTheOpenSettingsModel() async throws {
         let transport = SettingsTransport()
         let graph = try pluginJSON("graph", grants: ["events.emit"], permissions: ["events.emit"])
@@ -946,6 +978,83 @@ struct M4PluginSettingsTests {
         #expect(london.scheduleLabel(localTimezone: "Europe/London") == "每天 09:00")
         model.beginPlanReschedule("london")
         #expect(model.planDraft?.displayTimezone == "Europe/London")
+    }
+
+    @MainActor @Test func simpleSchedulingCanBeRestoredFromACustomExpression() async throws {
+        let (client, directory) = try makeSettingsClient(SettingsTransport())
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        model.startNewPlan()
+        model.updateCustomPlanSchedule("17 6 * * 3")
+        #expect(model.planDraft?.form.frequency == .custom)
+        model.useSimplePlanSchedule()
+        #expect(model.planDraft?.form.frequency == .weekly)
+        #expect(model.planDraft?.form.weekday == 3)
+        #expect(model.planDraft?.schedule == "17 6 * * 3")
+        #expect(!model.planMoreExpanded)
+
+        model.updateCustomPlanSchedule("20 7 * * 2,3")
+        model.useSimplePlanSchedule()
+        #expect(model.planDraft?.form.frequency == .daily)
+        #expect(model.planDraft?.schedule == "20 7 * * *")
+        #expect(!model.planMoreExpanded)
+    }
+
+    @MainActor @Test func savingPluginChangesKeepsUnconfirmedAndRejectedDrafts() async throws {
+        let transport = SettingsTransport()
+        let demo = try pluginJSON("demo", grants: ["events.emit"],
+                                  permissions: ["events.emit", "tasks.project"], runtime: "disconnected")
+        let graph = try pluginJSON("graph")
+        let workspace = try pluginJSON("workspace")
+        await transport.queue("GET", "/v1/plugins", [try reply(page([demo, graph, workspace]))])
+        await transport.queue("PATCH", "/v1/plugins/demo", [
+            try reply(try pluginJSON("demo", enabled: false, grants: ["events.emit"],
+                                     permissions: ["events.emit", "tasks.project"], revision: 2,
+                                     runtime: "disconnected")),
+        ])
+        await transport.queue("PATCH", "/v1/plugins/graph", [
+            try reply(try pluginJSON("graph", enabled: false, revision: 2)),
+        ])
+        await transport.loseNextResponse("PATCH", "/v1/plugins/graph")
+        await transport.queue("PATCH", "/v1/plugins/workspace", [
+            SettingsTransport.Reply(status: 409, body: errorData("CONFLICT")),
+        ])
+        let (client, directory) = try makeSettingsClient(transport)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let model = PluginSettingsModel(client: client)
+        await model.reload()
+
+        #expect(model.entry("demo")?.enabled == true)
+        #expect(model.entry("demo")?.runtimeLabel == "未连接")
+        #expect(model.grantIsEnabled("demo", "events.emit"))
+        #expect(!model.grantIsEnabled("demo", "tasks.project"))
+        for id in ["demo", "graph", "workspace"] { model.setEnabled(id, false) }
+        #expect(model.pluginSaveTitle == "保存改动")
+        await model.savePluginChanges()
+        #expect(model.entry("demo")?.enabled == false)
+        #expect(model.entry("demo")?.runtimeLabel == "未连接")
+        #expect(model.dirtyPluginIDs == ["graph", "workspace"])
+        #expect(model.conflicts["workspace"]?.detail == "HTTP 409 · CONFLICT")
+        #expect(model.pluginSaveTitle == "再试一次")
+
+        model.discard("workspace")
+        await model.savePluginChanges()
+        let writes = await transport.writes()
+        #expect(writes.map(\.path) == ["/v1/plugins/demo", "/v1/plugins/graph",
+                                      "/v1/plugins/workspace", "/v1/plugins/graph"])
+        if writes.count == 4 {
+            #expect(writes[1].key != nil)
+            #expect(writes[1].key == writes[3].key)
+            #expect(writes[1].body == writes[3].body)
+            #expect(writes[1].ifMatch == writes[3].ifMatch)
+        }
+        #expect(model.dirtyPluginIDs.isEmpty)
+
+        model.setEnabled("demo", true)
+        model.setEnabled("graph", true)
+        #expect(model.discardPluginChanges())
+        #expect(model.dirtyPluginIDs.isEmpty)
+        #expect(await transport.writes().count == 4)
     }
 
     @MainActor @Test func unconfirmedSavesOfferRetryOfOriginalBodies() async throws {
