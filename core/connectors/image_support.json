@@ -58,6 +58,25 @@
           "verified_at": "2026-12-16T04:05:12.800256+00:00"
         }
       ]
+    },
+    {
+      "cli": "claude-code",
+      "version": "2.1.348",
+      "model": "claude-sonnet-5-5",
+      "launch": "new",
+      "max_images": 1,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/claude-code-2.1.348-claude-sonnet-5-5-new.json",
+          "sha256": "715c239c59f67b8a92412d1866afbf9c9be801eaa9e7cb3f26f8998f0de344f3",
+          "verified_at": "2026-12-16T05:48:22.667188+00:00"
+        }
+      ]
     }
   ]
 }
