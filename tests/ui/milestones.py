@@ -1,4 +1,5 @@
 """M2 assertions through the single window and read-back through isolated HTTP."""
+from pathlib import Path
 import re
 
 from fake_work import ARTIFACT, HANDOFFS, NOTES, TITLES
@@ -233,7 +234,12 @@ def m2_staff(ui):
     for field, key in BOT_FIELDS.items():
         values = [edited[key]]
         if key == 'studio':
-            values.append(str(service.workspace / edited[key]))
+            directory = service.workspace / edited[key]
+            values.append(str(directory))
+            tmp = Path('/tmp')
+            tmp_real = tmp.resolve()
+            if directory.is_relative_to(tmp_real):
+                values.append(str(tmp / directory.relative_to(tmp_real)))
         require(ui.value_is(field, *values), '重启后字段读回一致：' + field)
     for index, executor in enumerate(edited['executors']):
         for field in EDITABLE_EXECUTOR_FIELDS:
