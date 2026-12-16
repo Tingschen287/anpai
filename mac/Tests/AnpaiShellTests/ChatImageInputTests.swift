@@ -158,6 +158,21 @@ private actor PictureWire: APITransport {
     }
 }
 
+private enum PictureFixtureError: Error { case serviceClosed }
+
+/// 假服务每条回复占一行，而 `print` 把内容和换行分成两次写。
+/// `availableData` 一次短读就返回，可能把换行留在管道里，下一条命令
+/// 就会读到孤立的换行并解码失败。这里按字节读到换行为止。
+private func pictureReply(_ handle: FileHandle) throws -> Data {
+    var line = Data()
+    while true {
+        let byte = handle.readData(ofLength: 1)
+        if byte.isEmpty { throw PictureFixtureError.serviceClosed }
+        if byte[0] == UInt8(ascii: "\n") { return line }
+        line.append(byte)
+    }
+}
+
 @MainActor
 private final class PictureFixture {
     struct Setup: Decodable {
@@ -179,7 +194,7 @@ private final class PictureFixture {
         process.standardInput = input
         process.standardOutput = output
         try process.run()
-        setup = try JSONDecoder().decode(Setup.self, from: output.fileHandleForReading.availableData)
+        setup = try JSONDecoder().decode(Setup.self, from: pictureReply(output.fileHandleForReading))
         client = try APIClient(baseURL: setup.base, tokenFile: URL(fileURLWithPath: setup.root).appendingPathComponent("run/token"), transport: wire)
     }
 
@@ -207,7 +222,7 @@ private final class PictureFixture {
     func sources() -> [PictureSource] { PictureSource.items(items()).pictures }
     func query<T: Decodable>(_ command: String, as type: T.Type) throws -> T {
         try input.fileHandleForWriting.write(contentsOf: Data((command + "\n").utf8))
-        return try JSONDecoder().decode(type, from: output.fileHandleForReading.availableData)
+        return try JSONDecoder().decode(type, from: pictureReply(output.fileHandleForReading))
     }
     func close() {
         input.fileHandleForWriting.closeFile()
