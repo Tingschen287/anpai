@@ -554,6 +554,7 @@ def _jpeg(data):
         if marker == 0xD9:
             if i != n:
                 raise ImageError('DAMAGED', 'JPEG 结尾之后还有数据')
+            out.append(b'\xff\xd9')
             break
         if marker in (0x00, 0x01, 0xD8) or 0xD0 <= marker <= 0xD7 or marker >= 0xF0:
             raise ImageError('DAMAGED', 'JPEG 标记不合法')

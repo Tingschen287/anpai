@@ -28,14 +28,34 @@
       "launch": "new",
       "max_images": 1,
       "formats": [
-        "image/png"
+        "image/png",
+        "image/jpeg"
       ],
       "evidence": [
         {
           "kind": "isolated_recognition",
           "ref": "image-evidence/grok-2.0.13-grok-4.7-new.json",
-          "sha256": "3cc45f88561ad86c1beb1df405a4435c8481f9e8cadc8fe69a193bd37965b6dc",
-          "verified_at": "2026-12-16T03:24:12.195456+00:00"
+          "sha256": "d7e5ba10e413cf72ac732fa6e21fc07232c1f38e32fd282dca6df41e9a9bc5e7",
+          "verified_at": "2026-12-16T04:04:20.581779+00:00"
+        }
+      ]
+    },
+    {
+      "cli": "acp",
+      "version": "2.6.3",
+      "model": "jwipc/k3.1-pro",
+      "launch": "new",
+      "max_images": 1,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/acp-2.6.3-jwipc-k3.1-pro-new.json",
+          "sha256": "f08869cfabd83cd6dedc8bd79578982ace5b36da6fe35c56cabec49f06a85ff8",
+          "verified_at": "2026-12-16T04:05:12.800256+00:00"
         }
       ]
     }

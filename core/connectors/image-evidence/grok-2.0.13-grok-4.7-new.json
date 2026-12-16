@@ -3,7 +3,7 @@
   "model": "grok-4.7",
   "version": "2.0.13",
   "launch": "new",
-  "method": "Anpai Backend and production connector, isolated HOME and empty workspace, one synthetic image per new session. sha256 covers normalized image bytes. Session IDs and local paths redacted.",
+  "method": "Anpai Backend and production connector, isolated ledger and empty workspace per synthetic image. PNG used temporary HOME, JPEG used real CLI HOME. sha256 covers normalized bytes. Recognition is scored on digits and shape independently of terminal status.",
   "cases": [
     {
       "cli": "grok",
@@ -41,6 +41,132 @@
         "三角形"
       ],
       "passed": true
+    },
+    {
+      "cli": "grok",
+      "model": "grok-4.7",
+      "launch": "new",
+      "format": "image/jpeg",
+      "original_sha256": "edd6b968a4c35baccc09d1dd60c28130525eabe6e46db19697a778c95af1185b",
+      "sha256": "55a885ef487a9615c9ae61411ed91f0cb2b47fd659f400b01226b66309904f7c",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "expected": [
+        "4688",
+        "圆形"
+      ],
+      "verified_at": "2026-12-16T04:04:20.581779+00:00",
+      "mode": "after",
+      "answer": "4688，圆形",
+      "argv": [
+        [
+          "<home>/.grok/bin/grok",
+          "--output-format",
+          "streaming-messages-json",
+          "--prompt-file",
+          "/dev/fd/6",
+          "--model",
+          "grok-4.7",
+          "--permission-mode",
+          "default",
+          "--image",
+          "<tmp>/data/images/turns/<id>/<id>.jpg",
+          "--reasoning-effort",
+          "low",
+          "--session-id",
+          "<id>"
+        ]
+      ],
+      "version": "2.0.13",
+      "cli_bytes": 27548,
+      "cli_sha256": "55a885ef487a9615c9ae61411ed91f0cb2b47fd659f400b01226b66309904f7c",
+      "eoi": true,
+      "state": "unknown",
+      "error": "[redacted]",
+      "passed": true,
+      "note": "Recognition passed on the exact digits and shape. The turn ended unknown. This is not proof of a successful terminal receipt. The diagnostic code was masked by the privacy filter."
     }
-  ]
+  ],
+  "jpeg_controls": [
+    {
+      "cli": "grok",
+      "model": "grok-4.7",
+      "launch": "new",
+      "format": "image/jpeg",
+      "original_sha256": "edd6b968a4c35baccc09d1dd60c28130525eabe6e46db19697a778c95af1185b",
+      "sha256": "5e020da5acbfe741d4517e1c5ba347069ee253fdf510033a6e1ac57057a82cf8",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "expected": [
+        "4688",
+        "圆形"
+      ],
+      "verified_at": "2026-12-16T04:02:52.955211+00:00",
+      "mode": "before",
+      "answer": "图传坏了，看不清。请再发一次。",
+      "argv": [
+        [
+          "<home>/.grok/bin/grok",
+          "--output-format",
+          "streaming-messages-json",
+          "--prompt-file",
+          "/dev/fd/6",
+          "--model",
+          "grok-4.7",
+          "--permission-mode",
+          "default",
+          "--image",
+          "<tmp>/data/images/turns/<id>/<id>.jpg",
+          "--reasoning-effort",
+          "low",
+          "--session-id",
+          "<id>"
+        ]
+      ],
+      "version": "2.0.13",
+      "cli_bytes": 27546,
+      "cli_sha256": "5e020da5acbfe741d4517e1c5ba347069ee253fdf510033a6e1ac57057a82cf8",
+      "eoi": false,
+      "state": "succeeded",
+      "passed": false
+    },
+    {
+      "cli": "grok",
+      "model": "grok-4.7",
+      "launch": "new",
+      "format": "image/jpeg",
+      "original_sha256": "edd6b968a4c35baccc09d1dd60c28130525eabe6e46db19697a778c95af1185b",
+      "sha256": "edd6b968a4c35baccc09d1dd60c28130525eabe6e46db19697a778c95af1185b",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "expected": [
+        "4688",
+        "圆形"
+      ],
+      "verified_at": "2026-12-16T04:03:53.127966+00:00",
+      "mode": "direct",
+      "answer": "4688，圆形",
+      "argv": [
+        [
+          "grok",
+          "--output-format",
+          "streaming-messages-json",
+          "-p",
+          "图里的数字和形状是什么？只回答数字和形状",
+          "--model",
+          "grok-4.7",
+          "--permission-mode",
+          "default",
+          "--image",
+          "<tmp>/workspace/blank/input.jpg",
+          "--reasoning-effort",
+          "low"
+        ]
+      ],
+      "version": "2.0.13",
+      "cli_bytes": 27566,
+      "cli_sha256": "edd6b968a4c35baccc09d1dd60c28130525eabe6e46db19697a778c95af1185b",
+      "eoi": true,
+      "state": "succeeded",
+      "passed": true
+    }
+  ],
+  "jpeg_comparison": "The original has an 18-byte JFIF APP0 segment. Before the fix, normalization removed that segment and the two-byte EOI. After the fix only APP0 is removed. Each CLI image was hashed at subprocess launch."
 }
