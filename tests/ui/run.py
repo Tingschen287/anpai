@@ -53,8 +53,10 @@ def scenarios(ui, bot):
         require(sum(d['context'] == context for d in service.get('/v1/decisions')['items']) == 1, '决定应只创建一次')
         # 主管问完就结束本轮：不阻塞等待，界面能看到本轮工具回执。
         wait_for(lambda: ui.turn_state(turn) == 'succeeded', '提问轮先结束')
-        ui.tool_receipt(turn, cursor, 'UI提问已发出，按新规则结束本轮')
+        ui.tool_receipt(turn, cursor, 'UI提问已发出，按新规则结束本轮',
+                        label='提问轮工具事件包含成功回执')
         require(ui.decision(context)['state'] == 'open', '提问后决定应仍为 open')
+        delivery_cursor = service.get('/v1/snapshot')
         ui.answer(decision, 1)
         answered = ui.decision(context)
         require(answered['answer'] == 'B' and answered.get('answered_via') == 'mac_signed' and answered.get('answered_by'), '保存 B 与签名来源')
@@ -72,9 +74,9 @@ def scenarios(ui, bot):
         ui.lead(bot)
         wait_for(lambda: ui.element('conversation-input') is not None, '回到原主管对话', 8)
         delivered = wait_for(delivery, '答复作为新消息送达原对话')
-        cursor = service.get('/v1/snapshot')
         wait_for(lambda: ui.turn_state(delivered) == 'succeeded', '回送轮结束')
-        ui.tool_receipt(delivered, cursor, 'UI主管收到：B')
+        ui.tool_receipt(delivered, delivery_cursor, 'UI主管收到：B',
+                        label='回送轮工具事件包含成功回执')
         ui.wait_text('待收答复', label='界面显示回送消息')
         return '主管发问后本轮即结束；B 经签名确认后作为新消息在下一轮送达。'
 
@@ -85,7 +87,7 @@ def scenarios(ui, bot):
         ui.stop_turn(turn)
         wait_for(lambda: ui.turn_state(turn) in ('interrupted', 'failed'),
                  '旧轮打断后以非成功结清')
-        wait_for(lambda: ui.contains('已打断') or ui.contains('出错了'), '界面显示已打断或失败')
+        wait_for(lambda: ui.contains('已停止') or ui.contains('出错了'), '界面显示已停止或失败')
         ui.send('UI下一轮')
         ui.wait_text('UI-OK')
         def history():

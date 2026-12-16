@@ -451,6 +451,12 @@ class Service:
             if status != 201:
                 raise RuntimeError('无法创建 fake 执行会话')
             crew[key + '_session'] = session
+        (self.workspace / 'owner-rules.json').write_text(json.dumps({
+            'version': 1, 'rules': [{
+                'id': 'ui-m2-replacement', 'op': 'prefer', 'target': crew['change']['id'],
+                'quote': 'E1 合成夹具指定改动活的备用执行者',
+            }],
+        }, ensure_ascii=False))
         payload = {'lead': crew['lead'], 'change': crew['quota_session'], 'read': crew['read_session']}
         payload['notes'] = {}
         for verdict, text in NOTES.items():

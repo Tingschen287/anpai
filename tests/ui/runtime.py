@@ -246,7 +246,7 @@ class UI:
             return expected in ''.join(following)
         wait_for(found, '保存本轮对应的回复')
 
-    def tool_receipt(self, turn, cursor, expected):
+    def tool_receipt(self, turn, cursor, expected, *, label='本轮工具事件包含成功回执'):
         epoch, after = cursor['epoch'], cursor['high_watermark']
 
         def found():
@@ -262,7 +262,7 @@ class UI:
                         return True
             return False
 
-        wait_for(found, '本轮工具事件包含成功回执', 50)
+        wait_for(found, label, 50)
 
     def confirm(self, flow, submit, receipt):
         require(self.ax.call('arm_confirmation', trigger=flow).get('ok') is True, '无法记录提交前弹层')
@@ -308,6 +308,9 @@ class UI:
         # submit button to leave the window, then read the answer back on the settled tab.
         wait_for(lambda: self.element(f"decision-{decision['id']}-submit") is None,
                  '签答后当前决定的提交键仍留在窗口', 15)
+        # 只剩一条待定时，「要你定」行开的是聊天里的抽屉，没有页签；答完待定数为 0，再按一次进整页。
+        if self.element('decisions-tab-settled') is None:
+            self.press('decisions')
         self.press('decisions-tab-settled')
         self.wait_text('你答：' + decision['options'][index], label='已定页显示本条签答')
         self.wait_text('在 Mac 上确认', label='界面显示在 Mac 上确认')
