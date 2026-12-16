@@ -1,0 +1,85 @@
+{
+  "cli": "claude-code",
+  "version": "2.1.348",
+  "model": "claude-sonnet-5-5",
+  "launch": "new",
+  "method": "Anpai Backend and production connector with isolated data and fresh workdirs, real CLI HOME. One synthetic image per new session. sha256 covers normalized bytes. First attempts completed but the recorder redacted both answers. One retry per format captured connector text. Local paths and session IDs redacted.",
+  "cases": [
+    {
+      "cli": "claude-code",
+      "version": "2.1.348",
+      "model": "claude-sonnet-5-5",
+      "launch": "new",
+      "format": "image/png",
+      "original_sha256": "92f5b5d0ba115c78d4687baa12709b0a0749edd356e4be05eceb5b5d6b7e3bc6",
+      "sha256": "92f5b5d0ba115c78d4687baa12709b0a0749edd356e4be05eceb5b5d6b7e3bc6",
+      "expected": [
+        "8794",
+        "三角形"
+      ],
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "argv": [
+        [
+          "<home>/.local/bin/claude",
+          "-p",
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
+          "--verbose",
+          "--include-partial-messages",
+          "--model",
+          "claude-sonnet-5-5",
+          "--effort",
+          "low",
+          "--allowedTools",
+          "Bash(anpai:*)",
+          "--session-id",
+          "<id>"
+        ]
+      ],
+      "answer": "数字：8794\n形状：红色三角形",
+      "state": "succeeded",
+      "passed": true,
+      "verified_at": "2026-12-16T05:48:16.525552+00:00"
+    },
+    {
+      "cli": "claude-code",
+      "version": "2.1.348",
+      "model": "claude-sonnet-5-5",
+      "launch": "new",
+      "format": "image/jpeg",
+      "original_sha256": "a8e05ce3f75fabe6ad5f1b310560bbd9ab9c2d0a3436189ac69d384aef13229b",
+      "sha256": "6682be20dbfdd39a3e87f03f434609dca1729797f4ca7821c4cf7c2971b2cc27",
+      "expected": [
+        "5546",
+        "三角形"
+      ],
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "argv": [
+        [
+          "<home>/.local/bin/claude",
+          "-p",
+          "--input-format",
+          "stream-json",
+          "--output-format",
+          "stream-json",
+          "--verbose",
+          "--include-partial-messages",
+          "--model",
+          "claude-sonnet-5-5",
+          "--effort",
+          "low",
+          "--allowedTools",
+          "Bash(anpai:*)",
+          "--session-id",
+          "<id>"
+        ]
+      ],
+      "answer": "5546，红色三角形",
+      "state": "succeeded",
+      "passed": true,
+      "verified_at": "2026-12-16T05:48:22.667188+00:00"
+    }
+  ]
+}

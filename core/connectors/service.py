@@ -143,7 +143,7 @@ class CLIProbe:
         banners = {
             'claude': rb'([0-9]+\.[0-9]+\.[0-9]+) \(Claude Code\)',
             'codex': rb'codex-cli ([0-9]+\.[0-9]+\.[0-9]+)',
-            'acp': rb'(?:kimi(?:, version)? |Kimi Code (?:CLI )?v?)([0-9]+\.[0-9]+\.[0-9]+)',
+            'acp': rb'(?:kimi(?:, version)? |Kimi Code (?:CLI )?v?)?([0-9]+\.[0-9]+\.[0-9]+)',
             'grok': rb'grok ([0-9]+\.[0-9]+\.[0-9]+)(?: \([a-f0-9]+, public [0-9.]+\) \[unified\])?',
         }
         match = re.fullmatch(banners[self.cli], result.stdout.strip()) if self.cli in banners else None

@@ -1,5 +1,82 @@
 {
   "version": 1,
-  "note": "Executors that have been proven, in an isolated environment with synthetic pictures, to pass two different pictures to the model in order. A row is used only when every evidence file under this directory exists with the recorded sha256 and at least one has kind isolated_recognition. Help text, argument parsing, exit codes or previews are not evidence. Unit 11 only tested synthetic CLI transport, which enables no combinations. Unit 12 must supply image-evidence/<cli>-<version>-<model>-<launch>.json with SHA-256 for each verified row. Codex empty stdin additionally requires evidence of kind isolated_image_only. No unverified image counts, launch modes or formats may be enabled.",
-  "combinations": []
+  "note": "Only single images with a text prompt were tested, one isolated new session per format. No resume, multi-image or Codex empty-stdin recognition evidence. Verify every evidence digest before use. Grok 2.0.13 / grok-4.7 JPEG recognition passed with an unknown turn state on the first corrected JPEG. A repeat with the same image returned end_turn, exit 0 and succeeded. The original diagnostic was redacted, so the cause remains undetermined.",
+  "combinations": [
+    {
+      "cli": "codex",
+      "model": "gpt-6.1-sol",
+      "version": "0.177.4",
+      "launch": "new",
+      "max_images": 1,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/codex-0.177.4-gpt-6.1-sol-new.json",
+          "sha256": "40ed03557080e0fb964f8c433889f10185713526398a084f71353c7bbe8213c3",
+          "verified_at": "2026-12-16T03:26:25.804701+00:00"
+        }
+      ]
+    },
+    {
+      "cli": "grok",
+      "model": "grok-4.7",
+      "version": "2.0.13",
+      "launch": "new",
+      "max_images": 1,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/grok-2.0.13-grok-4.7-new.json",
+          "sha256": "d7e5ba10e413cf72ac732fa6e21fc07232c1f38e32fd282dca6df41e9a9bc5e7",
+          "verified_at": "2026-12-16T04:04:20.581779+00:00"
+        }
+      ]
+    },
+    {
+      "cli": "acp",
+      "version": "2.6.3",
+      "model": "jwipc/k3.1-pro",
+      "launch": "new",
+      "max_images": 1,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/acp-2.6.3-jwipc-k3.1-pro-new.json",
+          "sha256": "f08869cfabd83cd6dedc8bd79578982ace5b36da6fe35c56cabec49f06a85ff8",
+          "verified_at": "2026-12-16T04:05:12.800256+00:00"
+        }
+      ]
+    },
+    {
+      "cli": "claude-code",
+      "version": "2.1.348",
+      "model": "claude-sonnet-5-5",
+      "launch": "new",
+      "max_images": 1,
+      "formats": [
+        "image/png",
+        "image/jpeg"
+      ],
+      "evidence": [
+        {
+          "kind": "isolated_recognition",
+          "ref": "image-evidence/claude-code-2.1.348-claude-sonnet-5-5-new.json",
+          "sha256": "715c239c59f67b8a92412d1866afbf9c9be801eaa9e7cb3f26f8998f0de344f3",
+          "verified_at": "2026-12-16T05:48:22.667188+00:00"
+        }
+      ]
+    }
+  ]
 }

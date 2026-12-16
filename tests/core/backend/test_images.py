@@ -493,7 +493,11 @@ class ImageTests(unittest.TestCase):
             entry['evidence'][0]['ref'] = '../../etc/hosts'
             table.write_text(json.dumps({'version': 1, 'combinations': [entry]}))
             self.assertEqual(service.support_table(), {})
-        self.assertEqual(json.loads((Path(service.__file__).parents[1] / 'connectors' / 'image_support.json').read_text())['combinations'], [])  # unit 10 ships no verified executor
+        shipped = Path(service.__file__).parents[1] / 'connectors' / 'image_support.json'
+        combinations = json.loads(shipped.read_text(encoding='utf-8'))['combinations']
+        with mock.patch.object(service, 'SUPPORT_TABLE', shipped):
+            # The loader drops rows with missing evidence, digest mismatches or duplicate bindings.
+            self.assertCountEqual(service.support_table().values(), combinations)
 
     # --- send, binding, delivery and history --------------------------------
 
