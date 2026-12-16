@@ -199,19 +199,26 @@ private struct ChatButtonBody: View {
     }
 }
 
-struct ChatPrimaryButtonStyle: ButtonStyle {
-    var icon = false
+public struct ChatPrimaryButtonStyle: ButtonStyle {
+    var icon: Bool
 
-    func makeBody(configuration: Configuration) -> some View {
+    public init(icon: Bool = false) { self.icon = icon }
+
+    public func makeBody(configuration: Configuration) -> some View {
         ChatControlButtonBody(configuration: configuration, primary: true, icon: icon)
     }
 }
 
-struct ChatSecondaryButtonStyle: ButtonStyle {
-    var compact = false
-    var capsule = false
+public struct ChatSecondaryButtonStyle: ButtonStyle {
+    var compact: Bool
+    var capsule: Bool
 
-    func makeBody(configuration: Configuration) -> some View {
+    public init(compact: Bool = false, capsule: Bool = false) {
+        self.compact = compact
+        self.capsule = capsule
+    }
+
+    public func makeBody(configuration: Configuration) -> some View {
         ChatControlButtonBody(configuration: configuration, compact: compact, capsule: capsule)
     }
 }

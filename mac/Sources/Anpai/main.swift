@@ -156,12 +156,12 @@ struct WindowRoot<Content: View, LaunchWords: View>: View {
             } else {
                 switch service.state {
                 case .starting: EmptyView()
-                case .failed: ServiceFailureView(service: service)
+                case .failed: ServiceFailureView(service: service).transition(Motion.fade)
                 case .ready: EmptyView()
                 }
             }
         }
-        .animation(Motion.animation(.fade), value: service.state == .ready)
+        .animation(Motion.animation(.fade), value: service.state)
         .overlay { launchWords() }
         .frame(minWidth: 1100, minHeight: 700)
         .background {
@@ -195,9 +195,9 @@ private struct ServiceFailureView: View {
 
             HStack(spacing: Space.m) {
                 Button("退出") { NSApplication.shared.terminate(nil) }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChatSecondaryButtonStyle())
                 Button("再试一次") { Task { await service.retry() } }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(ChatPrimaryButtonStyle())
                     .keyboardShortcut(.defaultAction)
             }
             if let detail = service.failure?.detail {

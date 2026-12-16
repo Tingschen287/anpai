@@ -566,6 +566,7 @@ struct ConversationList: View {
     @Binding var decisionsShown: Bool
     @Binding var eventsShown: Bool
     let railWidth: CGFloat
+    var shellBrand: CGRect?
     #if DEBUG
     // Windowless AX elements have no screen frame. Let a layout test read their local bounds.
     var measureRow: ((String, CGRect) -> Void)?
@@ -597,7 +598,8 @@ struct ConversationList: View {
 
     private var head: some View {
         let colors = preferences.accent.colors(dark: dark)
-        let brand = ChatLayout.brandFrame(rail: railWidth, buttonsRight: buttonsRight)
+        let brand = shellBrand ?? ChatLayout.brandFrame(rail: railWidth, buttonsRight: buttonsRight)
+        let reserved = max(0, brand.maxX - railWidth + Space.xxs)
         return HStack(spacing: Space.xxs) {
             if searchable && search.open {
                 RosterField(query: $search.query, move: { search.move($0, in: roster.ids) },
@@ -607,9 +609,11 @@ struct ConversationList: View {
                     .accessibilityIdentifier("bot-search")
                 ChatIconButton("xmark", help: "关闭搜索") { search.cancel() }
             } else {
-                BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
-                          accent: colors.accent, ink: colors.ink)
-                    .accessibilityIdentifier("rail-logo")
+                if shellBrand == nil {
+                    BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
+                              accent: colors.accent, ink: colors.ink)
+                        .accessibilityIdentifier("rail-logo")
+                }
                 Text("安排").font(.system(size: Metrics.chatTitle, weight: .semibold))
                     .padding(.leading, Space.xxs).lineLimit(1)
                 Spacer(minLength: 0)
@@ -621,7 +625,7 @@ struct ConversationList: View {
             ChatIconButton("person.badge.plus", help: "招人") { adding = true }
                 .accessibilityIdentifier("bot-add")
         }
-        .padding(.leading, max(0, brand.minX - railWidth - Space.xs))
+        .padding(.leading, shellBrand == nil ? max(0, brand.minX - railWidth - Space.xs) : reserved)
         .padding(.trailing, Space.xxs)
         .chatTitleBar()
         .background {

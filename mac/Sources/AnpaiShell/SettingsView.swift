@@ -67,6 +67,7 @@ public struct SettingsView: View {
     @Environment(\.colorScheme) private var scheme
     @Environment(\.dismiss) private var dismiss
     @State private var section = SettingsSection.appearance
+    @Namespace private var appearanceSelection
     @State private var imageFailed = false
     @State private var copiedPath: UUID?
     @State private var workspaceSettings: WorkspaceSettingsModel?
@@ -190,21 +191,38 @@ public struct SettingsView: View {
         .frame(width: 106)
     }
 
+    private func appearanceOption(_ option: AppearancePreference, title: String, dark: Bool) -> some View {
+        let selected = preferences.appearance == option
+        return Button { preferences.appearance = option } label: {
+            Text(title).font(.system(size: Metrics.chatNote))
+                .frame(maxWidth: .infinity, minHeight: Metrics.chatAction)
+                .background {
+                    if selected {
+                        RoundedRectangle(cornerRadius: Metrics.radius - Space.xxs)
+                            .fill(ChatPalette.surface(.paper, dark: dark))
+                            .motionMatched(id: "appearance", in: appearanceSelection)
+                    }
+                }
+        }
+        .buttonStyle(ChatButtonStyle())
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+
     @ViewBuilder
     private func appearanceSections(dark: Bool) -> some View {
         let colors = preferences.accent.colors(dark: dark)
         VStack(alignment: .leading, spacing: Space.s) {
             Text("外观").font(.system(size: 13, weight: .semibold))
-            Picker("外观", selection: Binding(
-                get: { preferences.appearance },
-                set: { preferences.appearance = $0 }
-            )) {
-                Text("浅色").tag(AppearancePreference.light)
-                Text("深色").tag(AppearancePreference.dark)
+            HStack(spacing: 0) {
+                appearanceOption(.light, title: "浅色", dark: dark)
+                appearanceOption(.dark, title: "深色", dark: dark)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
             .frame(width: 240)
+            .padding(Space.xxs)
+            .background(ChatPalette.surface(.selected, dark: dark), in: RoundedRectangle(cornerRadius: Metrics.radius))
+            .animation(Motion.animation(.quick), value: preferences.appearance)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("外观")
         }
 
         VStack(alignment: .leading, spacing: Space.s) {
@@ -217,7 +235,7 @@ public struct SettingsView: View {
                     logoOption(.custom, dark: dark)
                 }
                 Button("上传图片…") { chooseImage() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     .accessibilityIdentifier("upload-logo")
             }
             if imageFailed {
@@ -318,7 +336,7 @@ public struct SettingsView: View {
                         Text(copiedPath == nil ? "复制路径" : "已复制")
                             .contentTransition(Motion.content(.text))
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     .animation(Motion.animation(.micro), value: copiedPath != nil)
                     .task(id: copiedPath) {
                         guard copiedPath != nil else { return }
@@ -331,7 +349,7 @@ public struct SettingsView: View {
                     Text("还没设置工作空间").fontWeight(.semibold)
                     Spacer()
                     Button("设置工作空间") { Task { await wizard.presentIfNeeded(fromSettings: true) } }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(ChatPrimaryButtonStyle())
                         .accessibilityIdentifier("workspace-setup")
                 }
             }
@@ -347,7 +365,7 @@ public struct SettingsView: View {
                     .frame(width: 16, height: 16)
                 }
             }
-            .buttonStyle(.bordered)
+            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
             .disabled(model.loading)
             .accessibilityIdentifier("workspace-check")
 

@@ -30,7 +30,7 @@ struct PluginSettingsView: View {
                         .frame(width: 16, height: 16)
                     }
                 }
-                .buttonStyle(.bordered)
+                .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                 .disabled(model.loading)
             }
             if let issue = model.loadIssue {
@@ -179,7 +179,7 @@ struct PluginSettingsView: View {
                 Text("定时").font(.system(size: 13, weight: .semibold))
                 Spacer()
                 Button("新建计划") { model.startNewPlan() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     .disabled(model.scheduleSaving || model.planAwaitingConfirmation)
                     .accessibilityIdentifier("schedule-new")
             }
@@ -290,7 +290,7 @@ struct PluginSettingsView: View {
                     .animation(Motion.animation(.standard), value: draft.form.frequency == .weekly)
                 } else {
                     Button("按天或按周设置") { model.useSimplePlanSchedule() }
-                        .buttonStyle(.bordered)
+                        .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                         .accessibilityIdentifier("schedule-use-simple")
                 }
                 DisclosureGroup("自定义时间", isExpanded: Binding(
@@ -325,12 +325,12 @@ struct PluginSettingsView: View {
                         .frame(width: 16, height: 16)
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ChatPrimaryButtonStyle())
                 .controlSize(.small)
                 .disabled(draft.mode == .edit || model.scheduleSaving)
                 .accessibilityIdentifier("schedule-save")
                 Button("取消") { model.cancelPlanDraft() }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                     .controlSize(.small)
                     .accessibilityIdentifier("schedule-cancel")
             }
@@ -354,12 +354,12 @@ struct PluginSettingsSaveBar: View {
                             .font(.system(size: 12))
                         Spacer()
                         Button("还原") { model.discardPluginChanges() }
-                            .buttonStyle(.bordered)
+                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
                             .accessibilityIdentifier("plugin-restore")
                         Button(model.savingPluginChanges ? "正在保存…" : model.pluginSaveTitle) {
                             Task { await model.savePluginChanges() }
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(ChatPrimaryButtonStyle())
                         .accessibilityIdentifier("plugin-save")
                     }
                     .disabled(model.savingPluginChanges || !model.busy.isEmpty)

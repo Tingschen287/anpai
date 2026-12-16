@@ -78,13 +78,15 @@ private func taskStateColor(_ state: String, dark: Bool) -> Color {
 
 struct WorkList: View {
     let model: WorkModel
+    var titleInset: CGFloat = Space.m
     @Environment(\.colorScheme) private var scheme
     var body: some View {
         let dark = scheme == .dark
         VStack(alignment: .leading, spacing: 0) {
             Text("活").font(.system(size: Metrics.chatTitle, weight: .semibold))
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, Space.m)
+                .padding(.leading, titleInset)
+                .padding(.trailing, Space.m)
                 .chatTitleBar()
                 .overlay(alignment: .bottom) { Hairline() }
             if model.tasks.isEmpty, model.listPhase == .loaded, model.unreadableTasks == 0, !model.listReadFailed {

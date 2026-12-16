@@ -31,14 +31,7 @@ public struct RailView: View {
         let dark = scheme == .dark
         let colors = preferences.accent.colors(dark: dark)
         VStack(spacing: 0) {
-            if chat {
-                Color.clear.chatTitleBar()
-            } else {
-                BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
-                          accent: colors.accent, ink: colors.ink)
-                    .accessibilityIdentifier("rail-logo")
-                    .frame(height: Metrics.header)
-            }
+            Color.clear.chatTitleBar()
             VStack(spacing: Space.xxs) {
                 navigationButton("bubble.left.and.bubble.right", help: "对话", size: Metrics.railSymbol,
                                selected: state.route.section == .conversation && !state.showsBoard && !state.showsWork) {
@@ -55,8 +48,10 @@ public struct RailView: View {
                             .background(chat ? ChatPalette.sidebar(dark) : ShellPalette.sidebar(dark), in: Circle())
                             .offset(x: -1, y: 1)
                             .allowsHitTesting(false).accessibilityHidden(true)
+                            .transition(Motion.popover)
                     }
                 }
+                .motionPresence(pendingDecisions, tier: Motion.reduced ? .fade : .quick)
                 .accessibilityIdentifier("section-conversation")
                 navigationButton("checklist", help: "活与看板", size: Metrics.railSymbol + 2,
                                  selected: state.showsWork && !state.showsBoard) {

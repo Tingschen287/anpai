@@ -30,6 +30,7 @@ public struct ShellView: View {
     @State private var panels = ShellView.sidePanels()
     @State private var pluginSettings = PluginSettingsModel.local()
     @State private var workspaceWizard = WorkspaceWizardModel.local()
+    @State private var buttonsRight: CGFloat = 72
     @State private var decisionsShown = false
     @State private var eventsShown = false
     @State private var settingsPresentation = SettingsPresentation()
@@ -43,6 +44,7 @@ public struct ShellView: View {
         GeometryReader { geometry in
             let dark = preferences.appearance.isDark
             let colors = preferences.accent.colors(dark: dark)
+            let brand = ChatLayout.brandFrame(rail: Metrics.rail, buttonsRight: buttonsRight)
             let showsContext = ChatLayout.showsProject(width: geometry.size.width, preference: preferences.contextVisible,
                                                       events: chat && eventsShown)
             let layout = ColumnLayout.make(width: geometry.size.width,
@@ -61,11 +63,11 @@ public struct ShellView: View {
                                  eventsShown = false; decisionsShown = false
                              })
                         .frame(width: layout.rail)
-                        .motionPresence(pending, tier: Motion.reduced ? .fade : .quick)
                     ZStack {
                         if state.showsBoard {
                             FullDashboardView(model: quota, showsBrandMark: false, minimumSize: nil,
                                               onClose: { state.showsBoard = false }, headerHeight: Metrics.header)
+                                .padding(.leading, max(0, brand.maxX - layout.rail))
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .safeAreaInset(edge: .bottom, spacing: 0) { snapshotBar }
                                 .transition(Motion.fade)
@@ -74,11 +76,11 @@ public struct ShellView: View {
                             HStack(spacing: 0) {
                                 Group {
                                     if state.showsWork {
-                                        WorkList(model: conversation.work)
+                                        WorkList(model: conversation.work, titleInset: max(Space.m, brand.maxX - layout.rail + Space.s))
                                     } else if state.route.section == .conversation {
                                         ConversationList(store: store, preferences: preferences, state: state,
                                                          model: conversation, decisionsShown: $decisionsShown, eventsShown: $eventsShown,
-                                                         railWidth: layout.rail)
+                                                         railWidth: layout.rail, shellBrand: brand)
                                     } else {
                                         ListColumn(store: store, preferences: preferences, state: state)
                                     }
@@ -114,6 +116,15 @@ public struct ShellView: View {
                     .offset(x: layout.rail + 24, y: -80)
                 }
             }
+            .overlay(alignment: .topLeading) {
+                BrandLogo(preference: preferences.logo, customPath: preferences.customLogoPath,
+                          accent: colors.accent, ink: colors.ink)
+                    .frame(width: brand.width, height: brand.height)
+                    .accessibilityIdentifier("rail-logo")
+                    .allowsHitTesting(false)
+                    .offset(x: brand.minX, y: brand.minY)
+            }
+            .background(WindowButtonBounds(right: $buttonsRight, search: nil))
             .background(ShellPalette.background(dark))
             .foregroundStyle(ShellPalette.text(dark))
             // Hovering a ring shows its system tooltip and nothing else; a press

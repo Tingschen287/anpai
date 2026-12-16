@@ -72,7 +72,7 @@ struct WorkspaceWizardView: View {
                         await model.confirm()
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(ChatPrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(!model.canConfirm)
                 .accessibilityIdentifier("workspace-confirm")

@@ -99,7 +99,7 @@ struct PluginPanelView: View {
                                                             panelID: panel.id.panelID, button: button)
                     VStack(alignment: .leading, spacing: Space.xxs) {
                         Button { actions.press(request) } label: { Text(verbatim: button.title) }
-                            .buttonStyle(TextButtonStyle())
+                            .buttonStyle(ChatPrimaryButtonStyle())
                             .disabled(actions.isRunning(request.key))
                         actionStatus(actions.phase(for: request)) { actions.retry(request) }
                     }

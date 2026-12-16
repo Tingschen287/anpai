@@ -214,11 +214,13 @@ extension LayoutTests {
         let main = try read("AnpaiShell/MainColumn")
         let context = try read("AnpaiShell/ContextColumn")
         let rail = try read("AnpaiShell/RailView")
-        for id in ["rail-logo", "decisions", "event-section", "bot-search", "bot-add", "main-title", "bot-edit",
+        for id in ["decisions", "event-section", "bot-search", "bot-add", "main-title", "bot-edit",
                    "toggle-context", "context-title", "conversation-history", "conversation-start", "open-settings",
                    "section-conversation", "work-section"] {
             #expect((list + main + context + rail).contains("Identifier(\"\(id)\")"), "\(id)")
         }
+        #expect(shell.contains("Identifier(\"rail-logo\")"))
+        #expect(!rail.contains("BrandLogo("))
         let decisions = try #require(list.range(of: "Identifier(\"decisions\")"))
         let events = try #require(list.range(of: "Identifier(\"event-section\")"))
         #expect(decisions.lowerBound < events.lowerBound)
