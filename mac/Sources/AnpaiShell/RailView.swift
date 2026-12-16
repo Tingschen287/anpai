@@ -33,7 +33,9 @@ public struct RailView: View {
             VStack(spacing: Space.xxs) {
                 navigationButton("bubble.left.and.bubble.right", help: "对话", size: Metrics.railSymbol,
                                selected: state.route.section == .conversation && !state.showsBoard && !state.showsWork) {
-                    returnToChat()
+                    if !state.showsBoard && !state.showsWork && state.route.section == .conversation {
+                        returnToChat()
+                    }
                     if state.route.section != .conversation { state.select(section: .conversation) }
                     state.showsBoard = false
                     state.showsWork = false
