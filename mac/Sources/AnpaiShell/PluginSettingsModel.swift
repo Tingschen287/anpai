@@ -31,6 +31,8 @@ enum PluginServiceErrorText {
         return cleaned == "内容无效或超出本机上限" ? cleaned : String(cleaned.prefix(64))
     }
 
+    private static let unknownReason = "出了点问题，暂时没法判断原因"
+
     static func reason(status: Int, code: String) -> String {
         if status == 405 || code == "NOT_IMPLEMENTED" { return "这件事现在还做不了" }
         switch status {
@@ -40,7 +42,7 @@ enum PluginServiceErrorText {
         case 409: return "和现在的状态对不上"
         case 429: return "太频繁了，过一会儿再试"
         case 500...: return "本机服务出错了"
-        default: return "原因没认出来"
+        default: return unknownReason
         }
     }
 
@@ -51,7 +53,7 @@ enum PluginServiceErrorText {
         case APIClientError.invalidRequest: return "这次请求没发出去"
         case APIClientError.invalidEndpoint, APIClientError.insecureToken: return "连不上本机服务"
         case is URLError: return "连不上本机服务"
-        default: return "原因没认出来"
+        default: return unknownReason
         }
     }
 
@@ -61,8 +63,26 @@ enum PluginServiceErrorText {
         }
         return "没成功：\(reason(error))"
     }
+}
 
-    static func read(_ error: any Error) -> String { "没读出来：\(reason(error))" }
+struct PluginSettingsIssue: Equatable {
+    let message: String
+    let detail: String?
+
+    init(_ message: String) {
+        self.message = message
+        detail = nil
+    }
+
+    init(_ error: any Error, read: Bool = false, message: String? = nil) {
+        let reason = PluginServiceErrorText.reason(error)
+        self.message = message ?? (read ? "读取失败。\(reason)。" : "保存失败。\(reason)。")
+        if case APIClientError.remote(let status, let code) = error {
+            detail = "HTTP \(status) · \(PluginServiceErrorText.code(code))"
+        } else {
+            detail = nil
+        }
+    }
 }
 
 /// One installed plugin as the service reports it. Every service-supplied
@@ -109,18 +129,20 @@ struct PluginSettingsEntry: Identifiable, Equatable, Sendable {
     var displayGrants: [String] { grants.map(PluginPermissionDisplay.name) }
     var displayPermissions: [String] { permissions.map(PluginPermissionDisplay.name) }
 
-    var displayRuntime: String {
-        let label: String
+    var runtimeLabel: String {
         switch runtimeState {
-        case "running": label = "运行中"
-        case "disconnected": label = "未连接"
-        case "crashed": label = "已崩溃"
-        case "timed_out": label = "无响应"
-        case "quarantined": label = "已隔离"
-        default: label = "未就绪"
+        case "running": "运行中"
+        case "disconnected": "未连接"
+        case "crashed": "已崩溃"
+        case "timed_out": "无响应"
+        case "quarantined": "已隔离"
+        default: "未就绪"
         }
-        guard let reason = runtimeReason, !reason.isEmpty else { return label }
-        return label + " · " + PanelDisplayText.display(reason)
+    }
+
+    var displayRuntime: String {
+        guard let reason = runtimeReason, !reason.isEmpty else { return runtimeLabel }
+        return runtimeLabel + " · " + PanelDisplayText.display(reason)
     }
 }
 
@@ -216,13 +238,21 @@ struct SchedulePlanEntry: Codable, Equatable, Identifiable, Sendable {
     var displaySchedule: String { SchedulePlanPresentation.schedule(schedule) }
     var displayTimezone: String { PanelDisplayText.display(timezone) }
     var displayScheduleAndTimezone: String { displaySchedule + "（" + displayTimezone + "）" }
+
+    func scheduleLabel(localTimezone: String = TimeZone.current.identifier) -> String {
+        timezone == localTimezone ? displaySchedule : displayScheduleAndTimezone
+    }
+
     var displayConfirmedLabel: String {
-        guard let displayConfirmed else { return "还没确认跑过" }
-        return displayConfirmed + " 到点的那一次已经跑了"
+        guard let displayConfirmed else {
+            return last_confirmed_nominal_utc == nil ? "尚未运行" : "上次运行时间读不到"
+        }
+        // A catch-up run reports its scheduled slot, not the actual start time.
+        return "上次运行：\(displayConfirmed)（计划时间）"
     }
     var displayConfirmed: String? {
         guard let raw = last_confirmed_nominal_utc else { return nil }
-        guard let date = ISO8601DateFormatter().date(from: raw) else { return PanelDisplayText.display(raw) }
+        guard let date = ISO8601DateFormatter().date(from: raw) else { return nil }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         let planZone = TimeZone(identifier: timezone)
@@ -357,16 +387,19 @@ final class PluginSettingsModel {
     var diagnosticPlugins: [PluginSettingsEntry] { plugins.filter(\.isSyntheticSource) }
     private(set) var plans: [SchedulePlanEntry] = []
     private(set) var drafts: [String: PluginSettingsDraft] = [:]
-    private(set) var conflicts: [String: String] = [:]
+    private(set) var conflicts: [String: PluginSettingsIssue] = [:]
     private(set) var busy: Set<String> = []
     private(set) var loading = false
-    private(set) var loadFailure: String?
+    private(set) var loadIssue: PluginSettingsIssue?
+    var loadFailure: String? { loadIssue?.message }
     private(set) var planDraft: SchedulePlanDraft?
     private(set) var planMoreExpanded = false
-    private(set) var planMessage: String?
+    private(set) var planIssue: PluginSettingsIssue?
+    var planMessage: String? { planIssue?.message }
     private(set) var planValidationIssue: SchedulePlanValidationField?
     private(set) var planConflict = false
     private(set) var scheduleSaving = false
+    private(set) var savingPluginChanges = false
     var showsPlanSwitchAlert: Bool { pendingPlanSwitch != nil }
     var planAwaitingConfirmation: Bool { pendingPlan != nil }
 
@@ -427,11 +460,37 @@ final class PluginSettingsModel {
             || draft.enabled != entry.enabled || draft.grantsSorted != entry.grants.sorted()
     }
 
-    func conflict(_ id: String) -> String? { conflicts[id] }
+    func conflict(_ id: String) -> String? { conflicts[id]?.message }
     func saveTitle(for id: String) -> String { pendingPlugins[id] == nil ? "保存" : "再试一次" }
     var planSaveTitle: String { pendingPlan == nil ? "保存计划" : "再试一次" }
 
-    var dirtyPluginIDs: [String] { plugins.map(\.id).filter { isDirty($0) } }
+    var dirtyPluginIDs: [String] {
+        let installed = plugins.map(\.id)
+        let missing = Set(drafts.keys).subtracting(installed).sorted()
+        return (installed + missing).filter { isDirty($0) }
+    }
+
+    var pluginSaveTitle: String {
+        dirtyPluginIDs.contains(where: { pendingPlugins[$0] != nil }) ? "再试一次" : "保存改动"
+    }
+
+    func savePluginChanges() async {
+        guard !savingPluginChanges, busy.isEmpty else { return }
+        savingPluginChanges = true
+        defer { savingPluginChanges = false }
+        for id in dirtyPluginIDs {
+            if Task.isCancelled { break }
+            await save(id)
+        }
+    }
+
+    @discardableResult
+    func discardPluginChanges() -> Bool {
+        guard !savingPluginChanges, busy.isEmpty else { return false }
+        for id in dirtyPluginIDs { discard(id) }
+        return true
+    }
+
     var hasUnsavedPlanChanges: Bool {
         if pendingPlan != nil { return true }
         guard let draft = planDraft, draft.mode != .edit else { return false }
@@ -442,8 +501,7 @@ final class PluginSettingsModel {
     var hasUnsavedChanges: Bool { !dirtyPluginIDs.isEmpty || hasUnsavedPlanChanges }
 
     func discardUnsavedChanges() -> Bool {
-        guard busy.isEmpty, !scheduleSaving else { return false }
-        for id in dirtyPluginIDs { discard(id) }
+        guard !scheduleSaving, discardPluginChanges() else { return false }
         cancelPlanDraft()
         return !hasUnsavedChanges
     }
@@ -471,11 +529,11 @@ final class PluginSettingsModel {
                 guard generation == snapshotGeneration else { reloadAgain = true; continue }
                 plugins = all.map(PluginSettingsEntry.init)
                 plans = newPlans
-                loadFailure = nil
+                loadIssue = nil
             } catch is CancellationError {
                 return
             } catch {
-                loadFailure = PluginServiceErrorText.read(error)
+                loadIssue = PluginSettingsIssue(error, read: true)
             }
         } while reloadAgain && !Task.isCancelled
     }
@@ -531,7 +589,10 @@ final class PluginSettingsModel {
         if let existing = pendingPlugins[id] {
             pending = existing
         } else {
-            guard let entry = entry(id) else { return }
+            guard let entry = entry(id) else {
+                conflicts[id] = PluginSettingsIssue("这个插件找不到了，改动还留着。")
+                return
+            }
             let grants = draft.grants.filter(entry.permissions.contains).sorted()
             if draft.baseRevision == entry.revision && draft.enabled == entry.enabled && grants == entry.grants.sorted() {
                 discard(id)
@@ -566,13 +627,13 @@ final class PluginSettingsModel {
             // Keep the user's unsaved input and say what happened. The next
             // read is explicit; a conflict never silently overwrites either side.
             pendingPlugins[id] = nil
-            conflicts[id] = PanelDisplayText.display(
-                "设置在别处改过，你的改动还留着（HTTP 409 · \(PluginServiceErrorText.code(code))）")
+            conflicts[id] = PluginSettingsIssue(APIClientError.remote(status: status, code: code),
+                                               message: "设置在别处改过，你的改动还留着。")
         } catch APIClientError.remote(let status, let code) where (400..<500).contains(status) && status != 408 && status != 429 {
             pendingPlugins[id] = nil
-            conflicts[id] = Self.message(APIClientError.remote(status: status, code: code))
+            conflicts[id] = PluginSettingsIssue(APIClientError.remote(status: status, code: code))
         } catch {
-            conflicts[id] = "没确认保存"
+            conflicts[id] = PluginSettingsIssue(error, message: "没确认保存。可以再试一次。")
         }
     }
 
@@ -640,7 +701,7 @@ final class PluginSettingsModel {
                                           baseRevision: plan.revision)
         }
         planMoreExpanded = planDraft?.form.frequency == .custom
-        planMessage = nil
+        planIssue = nil
         planValidationIssue = nil
         planConflict = false
     }
@@ -652,7 +713,7 @@ final class PluginSettingsModel {
         planDraft = nil
         planMoreExpanded = false
         pendingPlan = nil
-        planMessage = nil
+        planIssue = nil
         planValidationIssue = nil
         planConflict = false
     }
@@ -669,7 +730,7 @@ final class PluginSettingsModel {
         if let timezone { draft.timezone = timezone }
         planDraft = draft
         if pendingPlan == nil {
-            planMessage = nil
+            planIssue = nil
             planValidationIssue = nil
         }
         planConflict = false
@@ -677,6 +738,16 @@ final class PluginSettingsModel {
 
     func setPlanMoreExpanded(_ expanded: Bool) {
         planMoreExpanded = expanded
+    }
+
+    func useSimplePlanSchedule() {
+        guard let draft = planDraft, draft.form.frequency == .custom else { return }
+        let parsed = SchedulePlanForm.parse(draft.schedule)
+        if parsed.frequency == .weekly {
+            updatePlanSchedule(frequency: .weekly, weekday: parsed.weekday)
+        } else {
+            updatePlanSchedule(frequency: .daily)
+        }
     }
 
     func updatePlanSchedule(frequency: SchedulePlanFrequency? = nil, weekday: Int? = nil, time: Date? = nil) {
@@ -694,7 +765,7 @@ final class PluginSettingsModel {
         if draft.form.frequency != .custom { draft.schedule = draft.form.generatedSchedule }
         planDraft = draft
         if pendingPlan == nil {
-            planMessage = nil
+            planIssue = nil
             planValidationIssue = nil
         }
         planConflict = false
@@ -710,7 +781,7 @@ final class PluginSettingsModel {
         planMoreExpanded = true
         planDraft = draft
         if pendingPlan == nil {
-            planMessage = nil
+            planIssue = nil
             planValidationIssue = nil
         }
         planConflict = false
@@ -725,7 +796,7 @@ final class PluginSettingsModel {
             pending = existing
         } else {
             if let invalid = draft.validationMessage {
-                planMessage = PanelDisplayText.display(invalid)
+                planIssue = PluginSettingsIssue(PanelDisplayText.display(invalid))
                 planValidationIssue = draft.validationIssue
                 planConflict = false
                 return
@@ -768,32 +839,28 @@ final class PluginSettingsModel {
             snapshotGeneration += 1
             pendingPlan = nil
             if planDraft == pending.draft { planDraft = nil }
-            planMessage = nil
+            planIssue = nil
             planValidationIssue = nil
             planConflict = false
         } catch APIClientError.remote(let status, let code) where status == 409 {
             pendingPlan = nil
             planConflict = true
             planValidationIssue = nil
-            planMessage = PanelDisplayText.display(
-                "计划在别处改过，你填的还留着（HTTP 409 · \(PluginServiceErrorText.code(code))）")
+            planIssue = PluginSettingsIssue(APIClientError.remote(status: status, code: code),
+                                            message: "计划在别处改过，你填的还留着。")
         } catch APIClientError.remote(let status, let code) where (400..<500).contains(status) && status != 408 && status != 429 {
             pendingPlan = nil
             planConflict = false
             planValidationIssue = nil
-            planMessage = Self.message(APIClientError.remote(status: status, code: code))
+            planIssue = PluginSettingsIssue(APIClientError.remote(status: status, code: code))
         } catch {
             planConflict = false
             planValidationIssue = nil
-            planMessage = "没确认保存"
+            planIssue = PluginSettingsIssue(error, message: "没确认保存。可以再试一次。")
         }
     }
 
     /// The M4 settings window has no action for these modules until they are
     /// ready. Refusing here keeps a disabled control from reaching the network.
     func run(_ module: UnavailableModule) -> Bool { false }
-
-    private static func message(_ error: any Error) -> String {
-        PanelDisplayText.display(PluginServiceErrorText.action(error))
-    }
 }

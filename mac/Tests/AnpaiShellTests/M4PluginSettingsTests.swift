@@ -447,7 +447,8 @@ struct M4PluginSettingsTests {
         #expect(model.entry("graph")?.revision == 2)
         #expect(model.draft(for: "graph")?.grants == [])
         #expect(model.draft(for: "graph")?.baseRevision == 1)
-        #expect(model.conflict("graph")?.contains("409") == true)
+        #expect(model.conflicts["graph"]?.detail == "HTTP 409 · CONFLICT")
+        #expect(model.conflicts["graph"]?.message.contains("HTTP") == false)
         #expect(model.isDirty("graph"))
         #expect(!model.grantIsEnabled("graph", "events.emit"))
         model.discard("graph")
@@ -621,7 +622,8 @@ struct M4PluginSettingsTests {
         #expect(writes[1].ifMatch == "\"3\"")
         #expect(model.draft(for: "graph")?.enabled == false)
         #expect(model.entry("graph")?.enabled == true)
-        #expect((model.conflict("graph") ?? "").contains("409"))
+        #expect(model.conflicts["graph"]?.detail == "HTTP 409 · CONFLICT")
+        #expect(model.conflicts["graph"]?.message.contains("HTTP") == false)
 
         // An undeclared grant never reaches the body.
         model.toggleGrant("graph", "not.declared")
@@ -636,7 +638,8 @@ struct M4PluginSettingsTests {
         await model.save("graph")
         #expect(model.draft(for: "graph")?.enabled == false)
         #expect(model.entry("graph")?.revision == 3)
-        #expect((model.conflict("graph") ?? "").contains("422"))
+        #expect(model.conflicts["graph"]?.detail == "HTTP 422 · INVALID_REQUEST")
+        #expect(model.conflicts["graph"]?.message.contains("HTTP") == false)
 
     }
 
@@ -687,7 +690,8 @@ struct M4PluginSettingsTests {
         await model.savePlan()
         #expect(model.planConflict)
         #expect(model.planDraft?.schedule == "30 0 * * *")
-        #expect((model.planMessage ?? "").contains("409"))
+        #expect(model.planIssue?.detail == "HTTP 409 · CONFLICT")
+        #expect(model.planIssue?.message.contains("HTTP") == false)
 
         // An invalid form never leaves the window.
         model.updatePlanDraft(id: "bad id")
@@ -775,7 +779,8 @@ struct M4PluginSettingsTests {
         await model.savePlan()
         #expect(model.planConflict)
         #expect(model.planDraft?.schedule == "25 0 * * *")
-        #expect((model.planMessage ?? "").contains("409"))
+        #expect(model.planIssue?.detail == "HTTP 409 · CONFLICT")
+        #expect(model.planIssue?.message.contains("HTTP") == false)
         #expect(model.plans.first?.schedule == "20 0 * * *")
         #expect(model.plans.first?.revision == 2)
         writes = await transport.writes()
@@ -933,9 +938,12 @@ struct M4PluginSettingsTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let model = PluginSettingsModel(client: client)
         await model.reload()
-        let displays = model.plans.map(\.displayScheduleAndTimezone)
-        #expect(displays.contains("每天 09:00（Asia/Taipei）"))
-        #expect(displays.contains("每天 09:00（Europe/London）"))
+        let taipei = try #require(model.plans.first { $0.id == "taipei" })
+        let london = try #require(model.plans.first { $0.id == "london" })
+        #expect(taipei.scheduleLabel(localTimezone: "Asia/Taipei") == "每天 09:00")
+        #expect(taipei.scheduleLabel(localTimezone: "Europe/London") == "每天 09:00（Asia/Taipei）")
+        #expect(london.scheduleLabel(localTimezone: "Asia/Taipei") == "每天 09:00（Europe/London）")
+        #expect(london.scheduleLabel(localTimezone: "Europe/London") == "每天 09:00")
         model.beginPlanReschedule("london")
         #expect(model.planDraft?.displayTimezone == "Europe/London")
     }
@@ -1000,10 +1008,10 @@ struct M4PluginSettingsTests {
         let model = PluginSettingsModel(client: client)
         await model.reload()
         #expect(model.plans.first { $0.id == "catch-up" }?.displayConfirmedLabel
-                == "12月9日 18:15 到点的那一次已经跑了")
+                == "上次运行：12月9日 18:15（计划时间）")
         #expect(model.plans.first { $0.id == "london" }?.displayConfirmedLabel
-                == "12月9日 10:15 到点的那一次已经跑了")
-        #expect(model.plans.first { $0.id == "unconfirmed" }?.displayConfirmedLabel == "还没确认跑过")
+                == "上次运行：12月9日 10:15（计划时间）")
+        #expect(model.plans.first { $0.id == "unconfirmed" }?.displayConfirmedLabel == "尚未运行")
     }
 
     @MainActor @Test func unsavedCloseCanCancelOrDiscardWithoutWrites() async throws {

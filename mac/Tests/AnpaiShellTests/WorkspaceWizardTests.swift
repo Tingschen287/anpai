@@ -90,7 +90,7 @@ struct WorkspaceWizardTests {
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkspaceWizardModel(client: client, preferences: nil)
         let sheet = WizardSheetFixture(model: model)
-        try #require(await model.presentIfNeeded())
+        try #require(await model.presentIfNeeded(fromSettings: true))
         model.select(.mount, path: "/fixture/unconfirmed", studio: "studio", brief: "studio/brief.md")
         #expect(!sheet.requestTermination())
 
@@ -107,7 +107,7 @@ struct WorkspaceWizardTests {
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkspaceWizardModel(client: client, preferences: nil)
         let sheet = WizardSheetFixture(model: model)
-        try #require(await model.presentIfNeeded())
+        try #require(await model.presentIfNeeded(fromSettings: true))
         WorkspaceWizardSheetTermination.allowTermination(in: sheet)
 
         let lifecycle = AppLifecycle()
@@ -133,7 +133,7 @@ struct WorkspaceWizardTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = WorkspaceWizardModel(client: client, preferences: defaults)
-        #expect(await model.presentIfNeeded())
+        #expect(await model.presentIfNeeded(fromSettings: true))
         model.select(mode, path: "/fixture/workspace", studio: "studio", brief: "studio/brief.md")
         await model.confirm()
         #expect(model.failure == nil)
@@ -143,6 +143,8 @@ struct WorkspaceWizardTests {
 
         let reloaded = WorkspaceWizardModel(client: client, preferences: defaults)
         #expect(await reloaded.presentIfNeeded() == false)
+        #expect(await reloaded.presentIfNeeded(fromSettings: true) == false)
+        #expect(!reloaded.presented)
         #expect(reloaded.selection == model.selection)
         await model.confirm()
         let records = await transport.records
@@ -169,9 +171,10 @@ struct WorkspaceWizardTests {
         model.select(.create, path: "/fixture/workspace", studio: "studio", brief: "studio/brief.md")
         await model.confirm()
         #expect(model.failure?.code == "permission_denied")
+        #expect(model.failure?.message == "没有权限使用这个目录，请另选位置。")
         #expect(model.selection == nil)
         let fresh = WorkspaceWizardModel(client: client, preferences: defaults)
-        #expect(await fresh.presentIfNeeded())
+        #expect(await fresh.presentIfNeeded(fromSettings: true))
         fresh.cancel()
         #expect(fresh.selection == nil)
         #expect(await transport.records.count == 1)
