@@ -82,6 +82,9 @@ struct LocalServiceTests {
         #expect(launcher.startAttempts == 1)
         let failure = launcher.failure
         #expect(failure?.reason == "本机服务没起来。")
+        #expect(failure?.portInUse == nil)
+        #expect(failure?.recovery.contains("「再试一次」") == true)
+        #expect(failure?.recovery.contains("展开「详细」") == true)
         #expect(failure?.detail.contains("Python 3.12") == true)
         #expect((failure?.detail ?? "").contains(config.python.path))
 
@@ -92,10 +95,11 @@ struct LocalServiceTests {
     }
 
     /// A busy loopback port is the one start failure with a known next step.
-    @Test func occupiedPortIsRecognized() {
+    @Test @MainActor func occupiedPortIsRecognized() async throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
-        #expect(fd >= 0)
-        defer { close(fd) }
+        try #require(fd >= 0)
+        var socketOpen = true
+        defer { if socketOpen { close(fd) } }
         var address = sockaddr_in()
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = 0
@@ -104,15 +108,29 @@ struct LocalServiceTests {
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(fd, $0, size) }
         }
-        #expect(bound == 0)
+        try #require(bound == 0)
         withUnsafeMutablePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &size) }
         }
         let port = Int(UInt16(bigEndian: address.sin_port))
-        #expect(port > 0)
+        try #require(port > 0)
         #expect(LocalServiceLauncher.portIsInUse(port))
+
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let config = LocalServiceConfiguration(environment: ["ANPAI_API_PORT": String(port)],
+                                               home: home, resources: home)
+        let launcher = LocalServiceLauncher(configuration: config)
+        await launcher.start()
+        let failure = try #require(launcher.failure)
+        #expect(failure.portInUse == port)
+        #expect(failure.reason == "端口 \(port) 被占用。")
+        #expect(failure.recovery == "关掉占用这个端口的程序，再点「再试一次」。")
+        #expect(failure.detail.contains("Python 3.12"))
+
         close(fd)
+        socketOpen = false
         #expect(!LocalServiceLauncher.portIsInUse(port))
+        launcher.stop()
     }
 
     /// A closed service leaves TIME_WAIT sockets on its port. The service rebinds

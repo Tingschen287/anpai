@@ -197,6 +197,6 @@ private actor PlanFormTransport: APITransport {
         #expect(PanelActionFailure(APIClientError.remote(status: 403, code: "FORBIDDEN")).message
                 == "没成功：没被允许（HTTP 403 · FORBIDDEN）")
         #expect(PluginServiceErrorText.reason(status: 409, code: "OTHER") == "和现在的状态对不上")
-        #expect(PluginServiceErrorText.reason(status: 499, code: "OTHER") == "原因没认出来")
+        #expect(PluginServiceErrorText.reason(status: 499, code: "OTHER") == "出了点问题，暂时没法判断原因")
     }
 }

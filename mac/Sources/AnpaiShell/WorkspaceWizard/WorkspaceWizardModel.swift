@@ -6,6 +6,40 @@ import Observation
 public final class WorkspaceWizardModel {
     public enum Mode: String, Codable, CaseIterable, Sendable {
         case create, mount, disabled
+
+        var title: String {
+            switch self {
+            case .create: "新建完整工作空间"
+            case .mount: "接入已有目录"
+            case .disabled: "只设工作目录"
+            }
+        }
+
+        var explanation: String {
+            switch self {
+            case .create: "自动建好项目、资料和日常文件夹。"
+            case .mount: "只读取检查，保留原文件。"
+            case .disabled: "建好工作目录和员工说明文件，就可以开始用。"
+            }
+        }
+
+        var confirmTitle: String {
+            switch self {
+            case .create: "新建工作空间"
+            case .mount: "接入这个目录"
+            case .disabled: "完成设置"
+            }
+        }
+
+        var selectionTitle: String {
+            switch self {
+            case .create: "完整工作空间"
+            case .mount: "已接入"
+            case .disabled: "仅工作目录"
+            }
+        }
+
+        var needsWorkFiles: Bool { self != .mount }
     }
 
     public struct Selection: Codable, Equatable, Sendable {
@@ -16,6 +50,17 @@ public final class WorkspaceWizardModel {
 
     public struct Failure: Error, Equatable, Sendable {
         public let code: String
+
+        var message: String {
+            switch code {
+            case "permission_denied": "没有权限使用这个目录，请另选位置。"
+            case "path_conflict": "同名文件已存在，或目录已有内容。请另选位置，或接入已有目录。"
+            case "path_not_found": "这个目录找不到了，请检查位置或另选目录。"
+            case "timeout": "还没确认设置完成，可以再试一次。"
+            case "service_unavailable": "连不上本机服务，请稍后再试。"
+            default: "出了点问题，暂时没法判断原因。"
+            }
+        }
     }
 
     private struct Pending {
@@ -67,11 +112,19 @@ public final class WorkspaceWizardModel {
     }
 
     @discardableResult
-    public func presentIfNeeded() async -> Bool {
+    public func presentIfNeeded(fromSettings: Bool = false) async -> Bool {
+        // The shell calls this before reading the conversation. Presentation belongs to Settings.
+        guard fromSettings else { return false }
         if selection == nil { restoreSelection() }
         presented = selection == nil
         if presented { cancelled = false }
         return presented
+    }
+
+    var canConfirm: Bool {
+        !confirming && !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (!mode.needsWorkFiles
+                || [studio, brief].allSatisfy { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     }
 
     public func select(_ mode: Mode, path: String, studio: String, brief: String) {
@@ -88,7 +141,7 @@ public final class WorkspaceWizardModel {
     }
 
     public func confirm() async {
-        guard selection == nil, !confirming, !cancelled else { return }
+        guard selection == nil, canConfirm, !cancelled else { return }
         let request = pending ?? Pending(mode: mode, path: path, studio: studio, brief: brief,
                                          key: UUID().uuidString)
         pending = request

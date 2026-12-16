@@ -1,4 +1,6 @@
+import AppKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import Anpai
 @testable import AnpaiShell
@@ -84,13 +86,109 @@ private final class WizardSheetFixture: WorkspaceWizardSheetWindow {
 
 @MainActor
 struct WorkspaceWizardTests {
+    @Test func startupDoesNotPresentOrWriteBeforeTheUserOpensSettings() async throws {
+        let transport = WizardTransport()
+        let (client, token) = try wizardFixture(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkspaceWizardModel(client: client, preferences: nil)
+
+        #expect(await model.presentIfNeeded() == false)
+        #expect(!model.presented)
+        #expect(model.selection == nil)
+        #expect(await transport.records.isEmpty)
+
+        try #require(await model.presentIfNeeded(fromSettings: true))
+        #expect(model.presented)
+        model.cancel()
+        #expect(!model.presented)
+        #expect(model.selection == nil)
+        #expect(await transport.records.isEmpty)
+    }
+
+    @Test(arguments: [
+        (WorkspaceWizardModel.Mode.create, "新建完整工作空间", "新建工作空间", "完整工作空间", true),
+        (.mount, "接入已有目录", "接入这个目录", "已接入", false),
+        (.disabled, "只设工作目录", "完成设置", "仅工作目录", true),
+    ])
+    func formFieldsAndLabelsMatchTheMode(mode: WorkspaceWizardModel.Mode, title: String, action: String,
+                                       selection: String, needsWorkFiles: Bool) async throws {
+        let transport = WizardTransport()
+        let (client, token) = try wizardFixture(transport)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkspaceWizardModel(client: client, preferences: nil)
+        try #require(await model.presentIfNeeded(fromSettings: true))
+
+        #expect(mode.title == title)
+        #expect(mode.confirmTitle == action)
+        #expect(mode.selectionTitle == selection)
+        #expect(mode.needsWorkFiles == needsWorkFiles)
+
+        model.select(mode, path: " ", studio: "studio", brief: "studio/brief.md")
+        #expect(!model.canConfirm)
+        await model.confirm()
+        #expect(await transport.records.isEmpty)
+
+        model.select(mode, path: "/fixture/workspace", studio: " ", brief: "")
+        #expect(model.canConfirm == !needsWorkFiles)
+        model.select(mode, path: "/fixture/workspace", studio: "studio", brief: "studio/brief.md")
+        #expect(model.canConfirm)
+    }
+
+    @Test func wizardKeepsItsWidthWhenMountHidesTheWorkFiles() throws {
+        let (client, token) = try wizardFixture(WizardTransport())
+        defer { try? FileManager.default.removeItem(at: token) }
+        let model = WorkspaceWizardModel(client: client, preferences: nil)
+        let create = NSHostingView(rootView: WorkspaceWizardView(model: model))
+        let createSize = create.fittingSize
+
+        model.select(.mount, path: "/fixture/workspace", studio: "", brief: "")
+        let mount = NSHostingView(rootView: WorkspaceWizardView(model: model))
+        let mountSize = mount.fittingSize
+
+        #expect(createSize.width == 520)
+        #expect(mountSize.width == createSize.width)
+        #expect(mountSize.height < createSize.height)
+        #expect(create.window == nil && mount.window == nil)
+    }
+
+    @Test func wizardUsesTheSharedLoadingAndReducedMotionRules() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/WorkspaceWizard")
+        let url = sources.appendingPathComponent("WorkspaceWizardView.swift")
+        let source = try ViewSourceGuard.code(String(contentsOf: url, encoding: .utf8))
+        #expect(source.contains(".contentTransition(Motion.content(.text))"))
+        #expect(source.contains(".transition(Motion.insert(.standard))"))
+        #expect(source.contains(".transition(Motion.insert(.micro))"))
+        #expect(source.contains("reading: model.confirming"))
+        #expect(Motion.describe(.animation(.standard), reduced: true) == .curve(nil))
+        #expect(Motion.describe(.insert(.standard), reduced: true)
+                != Motion.describe(.insert(.standard), reduced: false))
+    }
+
+    @Test func workspaceFindingsHaveReadableLabelsAndAnUnknownFallback() {
+        let explanations = [
+            "root_extra": "顶层有额外的文件或文件夹",
+            "frontmatter_invalid": "文件开头的说明格式有问题",
+            "number_conflict": "编号重复",
+            "chain_hash": "项目记录不完整或校验失败",
+            "symlink_escape": "链接指向工作空间之外",
+            "symlink_broken": "链接指向的位置无法读取",
+            "future_code": "这里出了点问题，暂时没法判断原因",
+        ]
+        for (code, message) in explanations {
+            #expect(WorkspaceSettingsModel.issueExplanation(code) == message)
+        }
+        let conflict = WorkspaceWizardModel.Failure(code: "path_conflict")
+        #expect(conflict.message.contains("接入已有目录"))
+    }
+
     @Test func normalQuitIsAllowedWhileWizardIsPresented() async throws {
         let transport = WizardTransport()
         let (client, token) = try wizardFixture(transport)
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkspaceWizardModel(client: client, preferences: nil)
         let sheet = WizardSheetFixture(model: model)
-        try #require(await model.presentIfNeeded())
+        try #require(await model.presentIfNeeded(fromSettings: true))
         model.select(.mount, path: "/fixture/unconfirmed", studio: "studio", brief: "studio/brief.md")
         #expect(!sheet.requestTermination())
 
@@ -107,7 +205,7 @@ struct WorkspaceWizardTests {
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkspaceWizardModel(client: client, preferences: nil)
         let sheet = WizardSheetFixture(model: model)
-        try #require(await model.presentIfNeeded())
+        try #require(await model.presentIfNeeded(fromSettings: true))
         WorkspaceWizardSheetTermination.allowTermination(in: sheet)
 
         let lifecycle = AppLifecycle()
@@ -133,7 +231,7 @@ struct WorkspaceWizardTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = WorkspaceWizardModel(client: client, preferences: defaults)
-        #expect(await model.presentIfNeeded())
+        #expect(await model.presentIfNeeded(fromSettings: true))
         model.select(mode, path: "/fixture/workspace", studio: "studio", brief: "studio/brief.md")
         await model.confirm()
         #expect(model.failure == nil)
@@ -143,6 +241,8 @@ struct WorkspaceWizardTests {
 
         let reloaded = WorkspaceWizardModel(client: client, preferences: defaults)
         #expect(await reloaded.presentIfNeeded() == false)
+        #expect(await reloaded.presentIfNeeded(fromSettings: true) == false)
+        #expect(!reloaded.presented)
         #expect(reloaded.selection == model.selection)
         await model.confirm()
         let records = await transport.records
@@ -169,9 +269,10 @@ struct WorkspaceWizardTests {
         model.select(.create, path: "/fixture/workspace", studio: "studio", brief: "studio/brief.md")
         await model.confirm()
         #expect(model.failure?.code == "permission_denied")
+        #expect(model.failure?.message == "没有权限使用这个目录，请另选位置。")
         #expect(model.selection == nil)
         let fresh = WorkspaceWizardModel(client: client, preferences: defaults)
-        #expect(await fresh.presentIfNeeded())
+        #expect(await fresh.presentIfNeeded(fromSettings: true))
         fresh.cancel()
         #expect(fresh.selection == nil)
         #expect(await transport.records.count == 1)
