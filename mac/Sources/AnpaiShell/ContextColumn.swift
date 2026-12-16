@@ -79,6 +79,7 @@ public struct ContextColumn: View {
                                                        openSettings: openSettings)
                                     } else {
                                         PluginPanelView(panel: panel, actions: actions)
+                                            .buttonStyle(ChatPrimaryButtonStyle())
                                     }
                                 case .failure(let failure):
                                     VStack(alignment: .leading, spacing: Space.xxs) {
@@ -161,5 +162,33 @@ struct CopyFeedbackButton: View {
             if receipt == current { receipt = nil }
         }
         .onChange(of: text) { _, _ in receipt = nil }
+    }
+}
+
+/// The shell owns the timing after an explicit action. Panel payloads can
+/// supply display text but cannot select or start an animation themselves.
+struct PluginActionStatusLine: View {
+    let phase: PanelActionPhase
+    let retry: () -> Void
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let dark = scheme == .dark
+        return VStack(alignment: .leading, spacing: 0) {
+            if let message = phase.statusMessage {
+                HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
+                    Text(verbatim: message)
+                        .foregroundStyle(phase.hasFailure ? ShellPalette.blockedText(dark) : ShellPalette.soft(dark))
+                        .contentTransition(Motion.content(.text))
+                        .animation(Motion.animation(.micro), value: message)
+                    if phase.hasFailure {
+                        Button("再试一次", action: retry).buttonStyle(TextButtonStyle()).fixedSize()
+                    }
+                }
+                .font(.system(size: 11))
+                .transition(Motion.insert(.micro))
+            }
+        }
+        .animation(Motion.animation(.micro), value: phase.statusMessage != nil)
     }
 }

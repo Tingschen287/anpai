@@ -99,34 +99,11 @@ struct PluginPanelView: View {
                                                             panelID: panel.id.panelID, button: button)
                     VStack(alignment: .leading, spacing: Space.xxs) {
                         Button { actions.press(request) } label: { Text(verbatim: button.title) }
-                            .buttonStyle(ChatPrimaryButtonStyle())
                             .disabled(actions.isRunning(request.key))
-                        actionStatus(actions.phase(for: request)) { actions.retry(request) }
+                        PluginActionStatusLine(phase: actions.phase(for: request)) { actions.retry(request) }
                     }
                 }
             }
         }
-    }
-
-    /// Result and refusal text is mapped display text, never a service-chosen
-    /// control sequence or credential shape.
-    private func actionStatus(_ phase: PanelActionPhase, retry: @escaping () -> Void) -> some View {
-        let dark = scheme == .dark
-        return VStack(alignment: .leading, spacing: 0) {
-            if let message = phase.statusMessage {
-                HStack(alignment: .firstTextBaseline, spacing: Space.xs) {
-                    Text(verbatim: message)
-                        .foregroundStyle(phase.hasFailure ? ShellPalette.blockedText(dark) : ShellPalette.soft(dark))
-                        .contentTransition(Motion.content(.text))
-                        .animation(Motion.animation(.micro), value: message)
-                    if phase.hasFailure {
-                        Button("再试一次", action: retry).buttonStyle(TextButtonStyle()).fixedSize()
-                    }
-                }
-                .font(.system(size: 11))
-                .transition(Motion.insert(.micro))
-            }
-        }
-        .animation(Motion.animation(.micro), value: phase.statusMessage != nil)
     }
 }
