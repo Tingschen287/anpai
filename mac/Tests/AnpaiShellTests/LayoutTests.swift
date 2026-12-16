@@ -3,6 +3,21 @@ import Testing
 @testable import AnpaiShell
 
 struct LayoutTests {
+    @Test func eventsSwitchAt640AndKeepTheReadingColumnInsideThePage() {
+        #expect(EventCenterLayout.isCompact(width: 639))
+        #expect(!EventCenterLayout.isCompact(width: 640))
+        #expect(EventCenterLayout.detailWidth(width: 446) == 406)
+        #expect(EventCenterLayout.detailWidth(width: 1200) == 720)
+    }
+
+    @Test func fourBoardColumnsFillWideWindowsAndKeepTheirMinimumInNarrowWindows() {
+        let gap = Space.s
+        let wide = WorkBoardLayout.columnWidth(available: 1236, count: 4, spacing: gap)
+        #expect(4 * wide + 3 * gap == 1236)
+        let narrow = WorkBoardLayout.columnWidth(available: 446 - 2 * Space.m, count: 4, spacing: gap)
+        #expect(narrow == 220)
+    }
+
     @Test func threeColumnsFill1440() {
         let layout = ColumnLayout.make(width: 1440, showsContext: false)
         #expect(layout.rail == 56)
@@ -209,7 +224,7 @@ extension LayoutTests {
         #expect(decisions.lowerBound < events.lowerBound)
         #expect(main.contains("Menu {") && main.contains(".menuIndicator(.hidden)") && main.contains("if choices.count > 1"))
         #expect(main.contains("员工设定") && main.contains("关联项目") && context.contains("关联项目"))
-        #expect(list.contains(".chatTitleBar()") && main.contains(".chatTitleBar()") && context.contains("Metrics.chatHeader"))
+        #expect(list.contains(".chatTitleBar()") && main.contains(".chatTitleBar()") && context.contains(".chatTitleBar()"))
         #expect(main.contains("min(Metrics.chatSessionMenuMax,") &&
                 main.contains(".frame(width: menuWidth, height: Metrics.chatAction)") &&
                 main.contains(".frame(width: menuWidth)"))

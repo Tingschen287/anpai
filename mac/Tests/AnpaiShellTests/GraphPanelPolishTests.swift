@@ -334,7 +334,7 @@ struct GraphPanelPolishTests {
                              rerun_recoverable: nil)
         let asked = GraphRerunQuestion(projectID: "alpha", node: node, attempt: 2)
         #expect(asked.title == "重新运行「Build」？")
-        #expect(asked.message == "会开第 3 轮。")
+        #expect(asked.message == "会开第 3 轮，之前的记录和证据都会保留。")
         #expect(asked.request == PanelActionRequest.rerun(projectID: "alpha", nodeID: "build", expectedAttempt: 2))
         #expect(asked.stillAsked(projectID: "alpha", nodes: [node]))
         let running = GraphNode(id: "build", short_name: "Build", status: "running", latest_attempt: 3,
@@ -345,6 +345,18 @@ struct GraphPanelPolishTests {
         #expect(!asked.stillAsked(projectID: "alpha", nodes: [later]))
         #expect(!asked.stillAsked(projectID: "beta", nodes: [node]))
         #expect(!asked.stillAsked(projectID: "alpha", nodes: []))
+    }
+
+    @Test func onlyMultipleRoundsGetRoundSelection() {
+        let base = GraphNode(id: "build", short_name: "构建", status: "planned",
+                             latest_attempt: nil, rerun_recoverable: nil)
+        #expect(!base.allowsRoundSelection)
+        let first = GraphNode(id: "build", short_name: "构建", status: "running",
+                              latest_attempt: 1, rerun_recoverable: nil)
+        #expect(!first.allowsRoundSelection)
+        let second = GraphNode(id: "build", short_name: "构建", status: "running",
+                               latest_attempt: 2, rerun_recoverable: nil)
+        #expect(second.allowsRoundSelection)
     }
 
     @Test func statusWordsEvidenceNamesAndShownErrors() throws {
@@ -363,6 +375,8 @@ struct GraphPanelPolishTests {
         #expect(item("2.code/token=synthetic-only.txt").displayName == "[REDACTED]")
         #expect(item("4.eval/loops", "directory").isDirectory && !item("2.code/build.txt").isDirectory)
 
+        #expect(GraphPanelError.sourceUnavailable.shownMessage == "项目暂不可用")
+        #expect(GraphPanelError.unavailable.shownMessage == "项目读取失败")
         #expect(GraphPanelError.snapshotChanged.shownMessage == "读不到最新数据")
         #expect(GraphPanelError.cursorExpired.shownMessage == "读不到最新数据")
         #expect(GraphPanelError.evidenceChanged.shownMessage == "这份证据与记录不一致")

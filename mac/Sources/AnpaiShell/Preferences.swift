@@ -15,6 +15,11 @@ public struct ShellRoute: Codable, Equatable, Sendable {
         self.workerID = workerID
         self.nodeID = nodeID
     }
+
+    fileprivate var restoredForConversation: ShellRoute {
+        guard section == .staff else { return self }
+        return ShellRoute(leadID: leadID)
+    }
 }
 
 @MainActor
@@ -40,9 +45,11 @@ public final class ShellPreferences {
         appearance = defaults.flatMap { Self.value(AppearancePreference.self, for: "appearance", in: $0) } ?? .light
         logo = defaults.flatMap { Self.value(LogoPreference.self, for: "logo", in: $0) } ?? .a4
         customLogoPath = defaults?.string(forKey: "customLogoPath")
-        route = defaults.flatMap { Self.codable(ShellRoute.self, for: "route", in: $0) } ?? ShellRoute()
+        let saved = defaults.flatMap { Self.codable(ShellRoute.self, for: "route", in: $0) } ?? ShellRoute()
+        route = saved.restoredForConversation
         contextVisible = defaults?.object(forKey: "contextVisible") as? Bool
         quotaNumbers = defaults?.bool(forKey: "quotaNumbers") ?? false
+        if route != saved { saveCodable(route, "route") }
     }
 
     public func remember(_ route: ShellRoute) { self.route = route }

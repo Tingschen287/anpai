@@ -271,7 +271,7 @@ struct LeftColumnTests {
         #expect(state.route.nodeID == nil)
         #expect(store.selectedNode == nil)
         let restarted = ShellPreferences(defaults: defaults)
-        #expect(restarted.route.section == .staff)
+        #expect(restarted.route.section == .conversation)
         #expect(restarted.route.nodeID == nil)
     }
 }

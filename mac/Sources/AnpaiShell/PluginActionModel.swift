@@ -134,6 +134,20 @@ enum PanelActionPhase: Equatable, Sendable {
     case running
     case succeeded(PanelActionResult)
     case failed(PanelActionFailure)
+
+    var statusMessage: String? {
+        switch self {
+        case .idle: nil
+        case .running: "提交中…"
+        case .succeeded(let result): result.message
+        case .failed(let failure): failure.message
+        }
+    }
+
+    var hasFailure: Bool {
+        if case .failed = self { return true }
+        return false
+    }
 }
 
 /// The only writer for panel buttons. A click keeps one idempotency key until
