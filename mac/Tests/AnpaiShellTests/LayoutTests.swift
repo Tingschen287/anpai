@@ -187,7 +187,7 @@ extension LayoutTests {
         }
     }
 
-    @Test func quotaRingLabelsProgressAndStackHeightFollowItsVisibleState() {
+    @MainActor @Test func quotaRingLabelsProgressAndStackHeightFollowItsVisibleState() {
         let current = RailQuota(id: "claude", number: 2, left: 39.5, available: true, stale: false)
         let stale = RailQuota(id: "claude", number: 2, left: 39.5, available: true, stale: true)
         let unavailable = RailQuota(id: "company", number: 5, left: 90, available: false, stale: false)

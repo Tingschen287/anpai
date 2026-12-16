@@ -34,13 +34,15 @@ import Testing
         #expect(PanelActionPhase.failed(failure).statusMessage == failure.message)
         #expect(PanelActionPhase.failed(failure).hasFailure)
         #expect(!PanelActionPhase.running.hasFailure)
-        for file in ["GraphPanelView.swift", "PluginPanelView.swift"] {
-            let code = try source(file)
+        let context = try source("ContextColumn.swift")
+        let declaration = try #require(context.range(of: "struct PluginActionStatusLine: View"))
+        let statusLine = String(context[declaration.lowerBound...])
+        for code in [try source("GraphPanelView.swift"), statusLine] {
             #expect(code.contains(".transition(Motion.insert(.micro))"))
             #expect(code.contains(".contentTransition(Motion.content(.text))"))
         }
-        let panel = try source("PluginPanelView.swift")
-        #expect(panel.contains("Button(\"再试一次\", action: retry).buttonStyle(TextButtonStyle())"))
+        #expect(try source("PluginPanelView.swift").contains("PluginActionStatusLine(phase: actions.phase(for: request)) { actions.retry(request) }"))
+        #expect(statusLine.contains("Button(\"再试一次\", action: retry).buttonStyle(TextButtonStyle())"))
         #expect(Motion.describe(.insert(.micro), reduced: true) == .passage(.fade))
         #expect(Motion.describe(.banner, reduced: true) != .passage(.drop))
     }

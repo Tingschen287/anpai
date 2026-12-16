@@ -3068,6 +3068,25 @@ extension ConversationTests {
         #expect(!body.contains(".keyboardShortcut") && !body.contains(".onExitCommand"))
     }
 
+    @Test func oldNodeDetailReturnsToTheRememberedConversation() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let preferences = ShellPreferences(defaults: nil)
+        let store = ProjectStore(snapshot: .fixture)
+        let node = try #require(store.snapshot?.nodes.first)
+        let state = ShellState(preferences: preferences) { store.selectedNode = nil }
+        state.select(leadID: "bot")
+        state.select(nodeID: node.id)
+        store.selectedNode = node
+        let host = chatHost(MainColumn(store: store, state: state, showsContext: false,
+                                       accent: .clear, ink: .clear, conversation: model, decisionsShown: false,
+                                       toggleContext: {}))
+        let back = try #require(chatElements(host)["node-return-to-chat"])
+        #expect(back.accessibilityPerformPress?() == true)
+        #expect(store.selectedNode == nil && state.route.nodeID == nil)
+        #expect(state.route.section == .conversation && preferences.route.leadID == "bot")
+    }
+
     @Test func eventWorkAndSettingsRoundTripKeepsTheChatRouteAndProject() throws {
         let (model, _, _, token) = try setup()
         defer { try? FileManager.default.removeItem(at: token) }
