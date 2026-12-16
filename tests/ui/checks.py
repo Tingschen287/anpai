@@ -1565,7 +1565,7 @@ class M2StaffTests(unittest.TestCase):
         ui.send.return_value.session_id = 'old'
         ui.bot_sessions.return_value = [{'id': 'old', 'bot_version': 1, 'cli': 'fake'}]
         ui.turn_state.return_value = 'succeeded'
-        ui.element.side_effect = [None] + [False, True] * 3 + [False, True, True]
+        ui.element.side_effect = [None] + [False, True] * 3 + [False, True, True, None]
         responses = {'/v1/bots': {'items': [supervisor, worker, reviewer, edited]},
                      '/v1/bots/supervisor': supervisor, '/v1/bots/worker': edited, '/v1/bots/reviewer': reviewer}
         ui.service.get.side_effect = responses.__getitem__
@@ -1578,6 +1578,7 @@ class M2StaffTests(unittest.TestCase):
 
         ui.service.start.assert_called_once_with()
         ui.service.get.assert_any_call('/v1/bots/supervisor')
+        self.assertEqual(ui.press.mock_calls[-2:], [call('bot-cancel'), call('bot-discard')])
 
 
 class M2WorkNavigationTests(unittest.TestCase):
