@@ -246,7 +246,7 @@ class UI:
             return expected in ''.join(following)
         wait_for(found, '保存本轮对应的回复')
 
-    def tool_receipt(self, turn, cursor, expected):
+    def tool_receipt(self, turn, cursor, expected, *, label='本轮工具事件包含成功回执'):
         epoch, after = cursor['epoch'], cursor['high_watermark']
 
         def found():
@@ -262,7 +262,7 @@ class UI:
                         return True
             return False
 
-        wait_for(found, '本轮工具事件包含成功回执', 50)
+        wait_for(found, label, 50)
 
     def confirm(self, flow, submit, receipt):
         require(self.ax.call('arm_confirmation', trigger=flow).get('ok') is True, '无法记录提交前弹层')
