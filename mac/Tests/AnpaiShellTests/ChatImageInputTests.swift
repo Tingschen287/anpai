@@ -609,6 +609,45 @@ extension ChatImageInputTests {
         #expect(await f.wire.writes.count == 1)
     }
 
+    @Test func matchingTextCannotConfirmDifferentImageDigest() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let seed = try f.model()
+        let reads = PictureDigestReads(f.wire)
+        let client = try APIClient(baseURL: f.setup.base,
+                                   tokenFile: URL(fileURLWithPath: f.setup.root).appendingPathComponent("run/token"),
+                                   transport: reads)
+        let model = ConversationModel(client: client, proof: HumanProofBridge(socketPath: "unused"))
+        model.bots = seed.bots
+        model.sessions = seed.sessions
+        model.selectedBotID = seed.selectedBotID
+        model.selectSession(f.setup.session.id, load: false)
+        model.connection = .connected
+        model.draft = "同一段正文"
+        await model.addPictures(f.sources())?.value
+        await f.wire.set(.lostAfterWrite)
+        await model.send()
+        let echo = try #require(model.currentEchoes.first)
+        let receipt = try #require(await f.wire.receipt)
+        let hashes = f.setup.samples.map(ChatPicture.digest)
+        #expect(echo.text == "同一段正文" && receipt.message.images?.map(\.sha256) == hashes)
+
+        await f.wire.set(.none)
+        await model.verifyDelivery(echo.id)
+        #expect(await reads.replacedDigests == 1)
+        #expect(model.currentEchoes.first?.phase == .sendUnconfirmed)
+        #expect(!model.history.contains { $0.id == echo.id })
+
+        await reads.preserveDigest()
+        await model.verifyDelivery(echo.id)
+        await model.waitForPolls()
+        #expect(model.currentEchoes.isEmpty)
+        let stored = try #require(model.history.first { $0.id == echo.id })
+        #expect(stored.text == echo.text && stored.source?.message.images?.map(\.sha256) == hashes)
+        #expect(await f.wire.writes.count == 1)
+        #expect(await f.wire.uploads == 2)
+    }
+
     @Test func unconfirmedDeliveryOnlyChecksTheTurn() async throws {
         let f = try PictureFixture()
         defer { f.close() }
@@ -662,5 +701,34 @@ extension ChatImageInputTests {
             #expect(m.draft == "原文" && m.draftPictures.isEmpty && m.pictureIssue != nil)
         }
         #expect(await f.wire.uploads == 0)
+    }
+}
+
+
+/// Keeps every field of the synthesized history receipt except the second image's digest.
+private actor PictureDigestReads: APITransport {
+    let base: PictureWire
+    private var replaceDigest = true
+    private(set) var replacedDigests = 0
+
+    init(_ base: PictureWire) { self.base = base }
+    func preserveDigest() { replaceDigest = false }
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { try await base.socket(for: request) }
+
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        let (data, response) = try await base.data(for: request)
+        guard replaceDigest, request.httpMethod == "GET", request.url?.lastPathComponent == "messages",
+              var page = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var rows = page["items"] as? [[String: Any]] else { return (data, response) }
+        for index in rows.indices {
+            guard var message = rows[index]["message"] as? [String: Any],
+                  var images = message["images"] as? [[String: Any]], images.count == 2 else { continue }
+            images[1]["sha256"] = String(repeating: "0", count: 64)
+            message["images"] = images
+            rows[index]["message"] = message
+            replacedDigests += 1
+        }
+        page["items"] = rows
+        return (try JSONSerialization.data(withJSONObject: page), response)
     }
 }

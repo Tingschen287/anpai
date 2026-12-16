@@ -1173,7 +1173,7 @@ struct ConversationView: View {
                             .accessibilityIdentifier("conversation-resume-inbox")
                     }
                 }
-                if let feedback = model.inboxFeedback {
+                if let feedback = model.inboxFeedback, model.inboxRecoveryConfirmation == nil {
                     HStack {
                         Text(feedback)
                         Spacer()
@@ -1422,6 +1422,12 @@ struct ConversationView: View {
                 notices.font(.system(size: Metrics.chatNote)).padding(10)
                     .frame(width: ChatLayout.readingWidth(width))
                     .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 12))
+            }
+            if let confirmation = model.inboxRecoveryConfirmation {
+                StatusLabel(ChatStatus(.success, confirmation))
+                    .font(.system(size: Metrics.chatNote))
+                    .padding(.vertical, Space.xs)
+                    .accessibilityIdentifier("conversation-inbox-recovered")
             }
             timeline
             footer

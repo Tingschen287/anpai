@@ -133,7 +133,7 @@ public enum ChatPalette {
 
     /// How much of the tint a translucent sidebar keeps: the mock-up's solid color at this opacity, so a
     /// hint of the window behind shows through.
-    public static let sidebarTintOpacity = 0.86
+    public static let sidebarTintOpacity = 0.97
 
     public static func surface(_ surface: Surface, dark: Bool) -> Color { Color(hex: hex(surface, dark: dark)) }
     public static func ink(_ ink: Ink, dark: Bool) -> Color { Color(hex: hex(ink, dark: dark)) }
