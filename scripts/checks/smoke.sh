@@ -158,7 +158,7 @@ echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
     -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
 
   # Explicit allowlist: never execute InteractionTests, even if window tests are enabled outside smoke.
-  suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
+  suites=(APIClientTests ChatImageInputTests ContrastTests ConversationTests LayoutTests LocalServiceTests
     M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
     QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests TestScratchTests
     WorkspaceWizardTests)

@@ -55,7 +55,11 @@ struct ChatPicture: Identifiable, Sendable, Equatable {
 
     static func decode(_ data: Data, bitmap: Bool = false) throws -> Self {
         let damaged = PictureError("图片损坏或不完整")
-        guard data.count <= limit else { throw PictureError("单张图片不能超过 4 MB") }
+        // A clipboard bitmap is converted to PNG before the 4 MB rule applies to it.
+        let tiffMagic = data.prefix(4) == Data([0x49, 0x49, 0x2A, 0x00]) || data.prefix(4) == Data([0x4D, 0x4D, 0x00, 0x2A])
+        if !(bitmap && tiffMagic) {
+            guard data.count <= limit else { throw PictureError("单张图片不能超过 4 MB") }
+        }
         guard let source = CGImageSourceCreateWithData(data as CFData, nil),
               let kind = CGImageSourceGetType(source) as String?,
               kind == UTType.png.identifier || kind == UTType.jpeg.identifier ||
@@ -133,11 +137,13 @@ struct PictureSource: Sendable {
                     continue
                 }
                 let data = item.data(forType: type) ?? Data()
-                guard data.count <= ChatPicture.limit else {
-                    pictures.append(Self { throw PictureError("单张图片不能超过 4 MB") })
-                    continue
-                }
                 let bitmap = type == .tiff
+                if !bitmap {
+                    guard data.count <= ChatPicture.limit else {
+                        pictures.append(Self { throw PictureError("单张图片不能超过 4 MB") })
+                        continue
+                    }
+                }
                 let expected = UTType(type.rawValue)?.preferredMIMEType
                 pictures.append(Self {
                     let picture = try ChatPicture.decode(data, bitmap: bitmap)
@@ -278,7 +284,14 @@ struct PictureEditor: NSViewRepresentable {
         view.isEditable = model.canType
         view.isSelectable = true
         view.registerForDraggedTypes(Array(Set(view.registeredDraggedTypes + PictureTextView.imageTypes)))
-        if !view.hasMarkedText(), view.string != model.draft { view.string = model.draft }
+        Self.applyDraft(model.draft, to: view)
+    }
+    /// Programmatic text changes clear this view's undo actions first so Cmd-Z never
+    /// replays an action whose range the replacement invalidated.
+    static func applyDraft(_ draft: String, to view: NSTextView) {
+        guard !view.hasMarkedText(), view.string != draft else { return }
+        view.undoManager?.removeAllActions()
+        view.string = draft
     }
 }
 

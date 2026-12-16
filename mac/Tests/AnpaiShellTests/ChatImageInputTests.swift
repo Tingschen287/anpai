@@ -44,7 +44,8 @@ finally:
 
 private actor PictureWire: APITransport {
     let transport = APILocalTransport()
-    enum Fault { case none, lostBeforeWrite, lostAfterWrite, history, badOriginal, delivered, textOnly, unknown, one, changed, rejectedUpload, unconfirmed, reversed }
+    enum Fault { case none, lostBeforeWrite, lostAfterWrite, history, badOriginal, delivered, textOnly, unknown, one, changed, rejectedUpload, unconfirmed, reversed,
+                 rejectedSecondUpload, rejectedMessage, leaseFailed, failedPending, interruptedUnconfirmed }
     private var fault = Fault.none
     private(set) var uploads = 0
     private(set) var chunks = [Int]()
@@ -53,20 +54,31 @@ private actor PictureWire: APITransport {
     private(set) var receipt: AnpaiAPI.SessionSendReceipt?
     private(set) var reads = [String]()
     private var paused = false
+    private var capabilityPaused = false
     let arrived = TestLatch()
     let release = TestLatch()
+    let capabilityArrived = TestLatch()
+    let capabilityRelease = TestLatch()
 
     func set(_ value: Fault) { fault = value }
     func hold() { paused = true }
+    func holdCapability() { capabilityPaused = true }
     func socket(for request: URLRequest) async throws -> any APIEventSocket { throw APIClientError.invalidRequest }
     func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
         guard let url = request.url else { throw APIClientError.invalidRequest }
         let post = request.httpMethod == "POST"
+        if post && url.path.hasSuffix("/lease/acquire"), fault == .leaseFailed {
+            throw URLError(.cannotConnectToHost)
+        }
         if request.httpMethod == "PUT" {
             let body = try JSONDecoder().decode([String: Data].self, from: request.httpBody ?? Data())
             chunks.append(body["data"]?.count ?? 0)
             if fault == .rejectedUpload {
                 return (Data(#"{"error":{"code":"IMAGE_REJECTED"}}"#.utf8),
+                        HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!)
+            }
+            if fault == .rejectedSecondUpload, uploads == 2 {
+                return (Data(#"{"error":{"code":"IMAGE_REJECTED","message":"图片长边超过 4096 像素，请缩小后再发","request_id":"fixture"}}"#.utf8),
                         HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!)
             }
         }
@@ -78,6 +90,10 @@ private actor PictureWire: APITransport {
             if paused {
                 arrived.open()
                 try await release.wait()
+            }
+            if fault == .rejectedMessage {
+                return (Data(#"{"error":{"code":"IMAGE_REJECTED","message":"这条消息的图片合计不能超过 8 MiB","request_id":"fixture"}}"#.utf8),
+                        HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!)
             }
             if fault == .changed {
                 fault = .textOnly
@@ -91,6 +107,10 @@ private actor PictureWire: APITransport {
             if fault == .history { throw URLError(.networkConnectionLost) }
         }
         if url.lastPathComponent == "capability" {
+            if capabilityPaused {
+                capabilityArrived.open()
+                try await capabilityRelease.wait()
+            }
             if fault == .unknown { throw URLError(.cannotConnectToHost) }
             if fault == .textOnly || fault == .one {
                 let value = fault == .one ?
@@ -119,9 +139,19 @@ private actor PictureWire: APITransport {
             page["items"] = rows
             data = try JSONSerialization.data(withJSONObject: page)
         }
-        if (fault == .delivered || fault == .unconfirmed) && url.path.contains("/turns/"),
+        if [.delivered, .unconfirmed, .failedPending, .interruptedUnconfirmed].contains(fault) && url.path.contains("/turns/"),
            var turn = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            turn["delivery"] = ["state": fault == .delivered ? "delivered" : "unconfirmed"]
+            switch fault {
+            case .delivered: turn["delivery"] = ["state": "delivered"]
+            case .unconfirmed: turn["delivery"] = ["state": "unconfirmed"]
+            case .failedPending:
+                turn["state"] = "failed"
+                turn["delivery"] = ["state": "pending"]
+            case .interruptedUnconfirmed:
+                turn["state"] = "interrupted"
+                turn["delivery"] = ["state": "unconfirmed"]
+            default: break
+            }
             data = try JSONSerialization.data(withJSONObject: turn)
         }
         return (data, response)
@@ -662,5 +692,276 @@ extension ChatImageInputTests {
             #expect(m.draft == "原文" && m.draftPictures.isEmpty && m.pictureIssue != nil)
         }
         #expect(await f.wire.uploads == 0)
+    }
+}
+
+private final class UndoTextView: NSTextView {
+    var manager: UndoManager!
+    override var undoManager: UndoManager! {
+        get { manager }
+        set { manager = newValue }
+    }
+}
+
+extension ChatImageInputTests {
+    @Test func programmaticDraftReplacementClearsUndoActions() throws {
+        let storage = NSTextStorage()
+        let layout = NSLayoutManager()
+        let container = NSTextContainer(size: NSSize(width: 300, height: 1000))
+        layout.addTextContainer(container)
+        storage.addLayoutManager(layout)
+        let view = UndoTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 100), textContainer: container)
+        view.isRichText = false
+        view.isEditable = true
+        view.allowsUndo = true
+        view.manager = UndoManager()
+        view.insertText("草稿", replacementRange: NSRange(location: 0, length: 0))
+        #expect(view.string == "草稿" && view.undoManager.canUndo)
+        PictureEditor.applyDraft("", to: view)
+        #expect(view.string.isEmpty)
+        #expect(!view.undoManager.canUndo)
+        view.undoManager.undo()
+        #expect(view.string.isEmpty)
+    }
+
+    @Test func clipboardTIFFConvertsToPNGBeforeSizeLimit() async throws {
+        func raster(_ type: UTType, width: Int, height: Int, noise: Bool) throws -> Data {
+            let context = try #require(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+            if noise {
+                let pixels = try #require(context.data).bindMemory(to: UInt8.self, capacity: width * height * 4)
+                var state: UInt32 = 2463534242
+                for i in stride(from: 0, to: width * height * 4, by: 4) {
+                    state = state &* 1664525 &+ 1013904223
+                    pixels[i] = UInt8(truncatingIfNeeded: state >> 24)
+                    pixels[i + 1] = UInt8(truncatingIfNeeded: state >> 16)
+                    pixels[i + 2] = UInt8(truncatingIfNeeded: state >> 8)
+                    pixels[i + 3] = 255
+                }
+            } else {
+                context.setFillColor(CGColor(red: 0.1, green: 0.5, blue: 1, alpha: 1))
+                context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            }
+            let output = NSMutableData()
+            let destination = try #require(CGImageDestinationCreateWithData(output, type.identifier as CFString, 1, nil))
+            CGImageDestinationAddImage(destination, try #require(context.makeImage()), nil)
+            try #require(CGImageDestinationFinalize(destination))
+            return output as Data
+        }
+
+        let largeTIFF = try raster(.tiff, width: 1600, height: 1000, noise: false)
+        #expect(largeTIFF.count > ChatPicture.limit)
+        let converted = try ChatPicture.decode(largeTIFF, bitmap: true)
+        #expect(converted.media == "image/png" && converted.bytes.count <= ChatPicture.limit)
+        let item = NSPasteboardItem()
+        item.setData(largeTIFF, forType: .tiff)
+        let batch = PictureSource.items([item])
+        #expect(batch.pictures.count == 1)
+        let picture = try await batch.pictures[0].load()
+        #expect(picture.media == "image/png" && picture.bytes.count <= ChatPicture.limit)
+
+        let noisyTIFF = try raster(.tiff, width: 1200, height: 1200, noise: true)
+        #expect(noisyTIFF.count > ChatPicture.limit)
+        let noisy = NSPasteboardItem()
+        noisy.setData(noisyTIFF, forType: .tiff)
+        let rejected = PictureSource.items([noisy])
+        do {
+            _ = try await rejected.pictures[0].load()
+            Issue.record("a TIFF that converts over 4 MB must be rejected")
+        } catch let error as PictureError {
+            #expect(error.reason == "单张图片不能超过 4 MB")
+        }
+    }
+
+    @Test func serviceImageRejectionNamesPictureAndReason() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let m = try f.model()
+        m.draft = "保留"
+        await m.addPictures(f.sources())?.value
+        await f.wire.set(.rejectedSecondUpload)
+        await m.send()
+        #expect(m.draftPictures.count == 2 && m.draft == "保留")
+        #expect(m.sendBlockedReason == "第 2 张图片未通过检查：图片长边超过 4096 像素，请缩小后再发")
+        #expect(m.currentEchoes.isEmpty)
+        #expect(await f.wire.writes.isEmpty)
+        await f.wire.set(.rejectedMessage)
+        await m.send()
+        #expect(m.draftPictures.count == 2 && m.draft == "保留")
+        #expect(m.sendBlockedReason == "图片未通过检查：这条消息的图片合计不能超过 8 MiB")
+        #expect(m.currentEchoes.isEmpty)
+        #expect(await f.wire.writes.count == 1)
+    }
+
+    @Test func retryPicturesSuccessReleasesOldOriginalsAndHidesButton() async throws {
+        let f = try PictureFixture("codex", mode: "reject")
+        defer { f.close() }
+        let m = try f.model()
+        m.draft = "说明"
+        await m.addPictures(f.sources())?.value
+        await m.send()
+        await m.waitForPolls()
+        let row = try #require(m.history.first(where: { $0.outgoing }))
+        #expect(m.originals[row.id]?.count == 2)
+        #expect(m.showsPictureRetry(row))
+        #expect(try f.query("accept", as: Bool.self))
+        await m.retryPictures(row)
+        await m.waitForPolls()
+        #expect(m.originals[row.id] == nil)
+        #expect(!m.showsPictureRetry(row))
+        let writes = await f.wire.writes
+        #expect(writes.count == 2)
+        await m.retryPictures(row)
+        #expect(await f.wire.writes.count == 2)
+    }
+
+    @Test func failedOrInterruptedPendingDeliveryReleasesOriginals() async throws {
+        for fault in [PictureWire.Fault.failedPending, .interruptedUnconfirmed] {
+            let f = try PictureFixture()
+            let m = try f.model()
+            await m.addPictures(f.sources())?.value
+            await f.wire.set(fault)
+            await m.send()
+            await m.waitForPolls()
+            let row = try #require(m.history.first(where: { $0.outgoing }))
+            #expect(m.originals[row.id] == nil)
+            f.close()
+        }
+    }
+
+    @Test func failedCapabilityReadOffersRetryWithReason() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let m = try f.model()
+        await m.addPictures(f.sources())?.value
+        await f.wire.set(.unknown)
+        await m.refreshPictures()
+        #expect(!m.canSend)
+        #expect(m.sendBlockedReason == "还不能确认能否看图")
+        #expect(m.canRetryPictureCapability)
+        #expect(m.pictureCapabilityFailure == "连不上本机服务")
+        await m.retryPictureCapability()
+        #expect(m.pictureCapabilityFailure == "连不上本机服务")
+        await f.wire.set(.none)
+        await m.retryPictureCapability()
+        #expect(m.canSend && m.sendBlockedReason == nil && !m.canRetryPictureCapability)
+        #expect(m.pictureCapabilityFailure == nil)
+    }
+
+    @Test func importsCannotGoNegativeAfterEditorReset() async throws {
+        let f = try PictureFixture()
+        defer {
+            f.wire.capabilityRelease.open()
+            f.close()
+        }
+        let m = try f.model()
+        await f.wire.holdCapability()
+        let first = m.addPictures(f.sources())
+        try await f.wire.capabilityArrived.wait()
+        m.connection = .unavailable
+        m.connection = .connected
+        f.wire.capabilityRelease.open()
+        await first?.value
+        let entered = TestLatch(), release = TestLatch()
+        let second = m.addPictures([PictureSource {
+            entered.open()
+            try await release.wait()
+            return try ChatPicture.decode(f.setup.samples[0])
+        }])
+        try await entered.wait()
+        #expect(m.sendBlockedReason == "正在检查图片")
+        release.open()
+        await second?.value
+        #expect(m.pictureIssue == nil)
+    }
+
+    @Test func decodedPictureDuringSwitchOrReconnectLandsInItsOriginalDraft() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let m = try f.model()
+        let session = f.setup.session.id
+        var other = f.setup.session
+        other.id = "other-session"
+        m.sessions.append(other)
+        for reconnect in [false, true] {
+            let entered = TestLatch(), release = TestLatch()
+            let pending = m.addPictures([PictureSource {
+                entered.open()
+                try await release.wait()
+                return try ChatPicture.decode(f.setup.samples[0])
+            }])
+            try await entered.wait()
+            if reconnect {
+                m.connection = .unavailable
+                m.connection = .connected
+            } else {
+                m.selectSession(other.id, load: false)
+            }
+            release.open()
+            await pending?.value
+            if !reconnect {
+                #expect(m.draftPictures.isEmpty)
+                m.selectSession(session, load: false)
+            }
+            #expect(m.draftPictures.map(\.bytes) == [f.setup.samples[0]])
+            for picture in m.draftPictures { m.removePicture(picture.id) }
+        }
+        #expect(await f.wire.uploads == 0)
+    }
+
+    @Test func acquireFailureKeepsPicturesAndReportsLeaseReason() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let m = try f.model()
+        m.draft = "保留"
+        await m.addPictures(f.sources())?.value
+        await f.wire.set(.leaseFailed)
+        await m.send()
+        #expect(m.draftPictures.count == 2 && m.draft == "保留")
+        #expect(m.currentEchoes.isEmpty)
+        #expect(m.sendBlockedReason == "这个会话暂时发不了消息")
+        #expect(await f.wire.uploads == 0)
+    }
+
+    @Test func restartWarningClearsAfterVerifiedAbsentHistory() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let m = try f.model(defaults: defaults)
+        await m.addPictures(f.sources())?.value
+        await f.wire.set(.lostBeforeWrite)
+        await m.send()
+        let first = try f.model(defaults: defaults)
+        #expect(await first.loadHistory(f.setup.session.id))
+        #expect(first.sendBlockedReason?.contains("重新添加图片") == true)
+        let second = try f.model(defaults: defaults)
+        #expect(await second.loadHistory(f.setup.session.id))
+        #expect(second.sendBlockedReason == nil && second.restartIssueNotice == nil)
+    }
+
+    @Test func unverifiableRestartWarningCanBeDismissed() async throws {
+        let f = try PictureFixture()
+        defer { f.close() }
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let m = try f.model(defaults: defaults)
+        await m.addPictures(f.sources())?.value
+        await f.wire.set(.lostBeforeWrite)
+        await m.send()
+        let offline = try f.model(defaults: defaults)
+        await f.wire.set(.history)
+        #expect(await offline.loadHistory(f.setup.session.id) == false)
+        #expect(offline.canDismissRestartIssue)
+        #expect(offline.sendBlockedReason?.contains("重新添加图片") == true)
+        offline.dismissRestartIssue()
+        #expect(offline.sendBlockedReason == nil && !offline.canDismissRestartIssue)
+        await f.wire.set(.none)
+        let fresh = try f.model(defaults: defaults)
+        #expect(await fresh.loadHistory(f.setup.session.id))
+        #expect(fresh.sendBlockedReason == nil)
     }
 }

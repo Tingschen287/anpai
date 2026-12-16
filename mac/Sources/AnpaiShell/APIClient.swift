@@ -12,6 +12,13 @@ public struct APIRefusal: Error, Equatable, Sendable {
     public let status: Int, code: String, message: String?
 }
 
+/// A rejected session image can show the service's displayable reason and, during upload,
+/// which picture in the ordered batch it belongs to.
+public struct APIImageRejection: Error, Equatable, Sendable {
+    public let index: Int?
+    public let reason: String?
+}
+
 public protocol APIEventSocket: Sendable {
     func receive() async throws -> Data
     func close()
@@ -107,10 +114,16 @@ public struct APIClient: Sendable {
         struct Detail: Decodable { let code: String; let message: String? }
         let error: Detail
     }
-    private func send<T: Decodable>(_ request: URLRequest, as: T.Type) async throws -> (T, HTTPURLResponse) {
+    private func send<T: Decodable>(_ request: URLRequest, as: T.Type,
+                                    reportImageRejection: Bool = false,
+                                    pictureIndex: Int? = nil) async throws -> (T, HTTPURLResponse) {
         let (data, response) = try await transport.data(for: request)
         guard (200..<300).contains(response.statusCode) else {
-            let code = (try? JSONDecoder().decode(Failure.self, from: data).error.code) ?? "INVALID_RESPONSE"
+            let detail = try? JSONDecoder().decode(Failure.self, from: data).error
+            let code = detail?.code ?? "INVALID_RESPONSE"
+            if reportImageRejection, code == "IMAGE_REJECTED" {
+                throw APIImageRejection(index: pictureIndex, reason: detail?.message)
+            }
             // Do not expose remote error.message, request body, proof, or credentials.
             throw APIClientError.remote(status: response.statusCode, code: code)
         }
@@ -130,9 +143,11 @@ public struct APIClient: Sendable {
     /// Caller retains the same key and body when retrying an unknown write result.
     public func write<B: Encodable & Sendable, T: Decodable & Sendable>(
         _ path: [String], method: Method = .post, body: B, key: String,
-        version: Int? = nil, lease: AnpaiAPI.LeaseHandle? = nil, as: T.Type
+        version: Int? = nil, lease: AnpaiAPI.LeaseHandle? = nil,
+        reportImageRejection: Bool = false, pictureIndex: Int? = nil, as: T.Type
     ) async throws -> T {
-        try await send(try writeRequest(path, method: method, body: body, key: key, version: version, lease: lease), as: T.self).0
+        try await send(try writeRequest(path, method: method, body: body, key: key, version: version, lease: lease),
+                       as: T.self, reportImageRejection: reportImageRejection, pictureIndex: pictureIndex).0
     }
     /// POST /v1/decisions/{id}/answer. The one write that reports the service's reason: the
     /// refusal is the service's own text, and a late answer is told so instead of a bare code.
@@ -204,9 +219,10 @@ extension APIClient {
     func upload(_ pictures: [ChatPicture], session: String) async throws -> [AnpaiAPI.ImageRef] {
         let path = ["v1", "sessions", session, "images"]
         var refs = [AnpaiAPI.ImageRef]()
-        for picture in pictures {
+        for (pictureIndex, picture) in pictures.enumerated() {
             let start = try await write(path, body: Start(media_type: picture.media, total_bytes: picture.bytes.count),
-                                        key: UUID().uuidString, as: Upload.self)
+                                        key: UUID().uuidString, reportImageRejection: true,
+                                        pictureIndex: pictureIndex, as: Upload.self)
             guard let size = start.chunk_max_bytes, size == 524288 else { throw APIClientError.invalidResponse }
             let base = path + [start.upload_id]
             for offset in stride(from: 0, to: picture.bytes.count, by: size) {
@@ -221,11 +237,12 @@ extension APIClient {
                 let encoder = JSONEncoder()
                 encoder.outputFormatting = .withoutEscapingSlashes
                 r.httpBody = try encoder.encode(["data": bytes])
-                let chunk = try await send(r, as: ChunkReceipt.self).0
+                let chunk = try await send(r, as: ChunkReceipt.self, reportImageRejection: true, pictureIndex: pictureIndex).0
                 guard chunk.index == index, chunk.upload_id == start.upload_id else { throw APIClientError.invalidResponse }
             }
             let done = try await write(base + ["complete"], body: ["sha256": ChatPicture.digest(picture.bytes)],
-                                       key: UUID().uuidString, as: Upload.self)
+                                       key: UUID().uuidString, reportImageRejection: true,
+                                       pictureIndex: pictureIndex, as: Upload.self)
             guard done.upload_id == start.upload_id, let image = done.image else { throw APIClientError.invalidResponse }
             refs.append(image)
         }
