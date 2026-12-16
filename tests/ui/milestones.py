@@ -150,7 +150,7 @@ def m2_staff(ui):
     service = ui.service
     require(ui.element('section-staff') is None, '员工入口未显示')
     created = {}
-    for role, label in (('supervisor', '主管'), ('worker', '执行'), ('reviewer', '验收')):
+    for role, label in (('supervisor', '主管'), ('worker', '执行员'), ('reviewer', '验收员')):
         ui.press('bot-add')
         # Form headings lack identifiers; field actions use their identifiers.
         ui.wait_text('招人', label='招人表单')

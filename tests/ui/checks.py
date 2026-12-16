@@ -1555,8 +1555,8 @@ class M2StaffTests(unittest.TestCase):
             {'id': role, 'type': role, 'name': 'UI新建' + label, 'version': 1,
              'studio': 'ui', 'brief': 'ui/brief.md', 'executors': executors}
             for role, label, executors in (('supervisor', '主管', [executor]),
-                                           ('worker', '执行', [executor, fallback]),
-                                           ('reviewer', '验收', [executor]))
+                                           ('worker', '执行员', [executor, fallback]),
+                                           ('reviewer', '验收员', [executor]))
         ]
         edited = {**worker, 'name': 'UI改名执行', 'version': 2,
                   'executors': [{**executor, 'effort': 'medium'}, fallback]}

@@ -435,7 +435,7 @@ struct BotEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(editor.original.map { "修改\(DisplayText.clean($0.name))" } ?? "招人")
+            Text(editor.original.map { "员工设定 · \(DisplayText.clean($0.name))" } ?? "招人")
                 .font(.system(size: 17, weight: .semibold))
                 .padding(.horizontal, Space.l).padding(.vertical, Space.m)
             ScrollViewReader { proxy in
@@ -495,8 +495,8 @@ struct BotEditor: View {
                     input {
                         Picker("类型", selection: $editor.role) {
                             Text("主管").tag("supervisor").accessibilityIdentifier("bot-role-lead")
-                            Text("执行").tag("worker").accessibilityIdentifier("bot-role-worker")
-                            Text("验收").tag("reviewer").accessibilityIdentifier("bot-role-reviewer")
+                            Text("执行员").tag("worker").accessibilityIdentifier("bot-role-worker")
+                            Text("验收员").tag("reviewer").accessibilityIdentifier("bot-role-reviewer")
                             if !["supervisor", "worker", "reviewer"].contains(editor.role) {
                                 Text(DisplayText.clean(editor.role)).tag(editor.role).accessibilityIdentifier("bot-role-\(editor.role)")
                             }
