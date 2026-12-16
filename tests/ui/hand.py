@@ -1,0 +1,759 @@
+#!/usr/bin/env python3
+"""Manual UX trial: seed a spoilable fixture, start one window, never drive it.
+
+`run.py --milestone` drives its own steps and quits, so it cannot be used to try the product by
+hand. This launcher reuses the milestone safety gates (no CI, one App at a time, unlocked screen,
+the same exclusive lock and the same 10-minute cooldown record), builds the same temporary signed
+bundle and isolated E1 service, and seeds synthetic data that exposes layout and motion defects.
+It starts the App once, blocks until the window quits, then stops the service, records the
+cooldown and removes the fixture. `--stop` asks a running trial to quit normally from another
+terminal. Every fixture string here is synthetic; no real name, message or data is written.
+"""
+import argparse
+import ctypes
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+from fixture import supervisor
+from harness import Gate, HERE, ROOT, Service, private_dir, screen_lock_status
+
+APP_SUFFIX = '/Anpai.app/Contents/MacOS/Anpai'
+DEFAULT_SERVICE_MARKER = '/Library/Application Support/Anpai'
+SHARED = Path('/private/tmp') / f'anpai-ui-automation-{os.getuid()}'
+STATE_NAME = 'hand.json'
+SUPERVISOR_CAPABILITIES = ['conversation', 'decision', 'task', 'dispatch', 'ledger_read_once']
+LONG_ROUNDS = 29
+INTERRUPTED_ROUND = 13
+TOOL_ROUNDS = frozenset({3, 7, 11, 17, 23, 27})
+STREAM_PROMPT = '实时流示例：把第二批要点逐行写出来'
+STREAM_LINES = 200
+STREAM_INTERVAL = .55
+
+REPLIES = [
+    '''## 第 {n} 轮：先把边界划清
+
+结论：这一轮不改协议，只改展示。
+
+- 列表项要能看出「谁在等谁」🙂
+- 长链接不要撑破气泡
+- 中英混排 mixed with English 也要对齐
+
+优先级：先修溢出，再谈排版。
+''',
+    '''分三步走：
+
+1. 先把输入收窄成白名单
+2. 再把结果落盘
+3. 最后补一条回归用例
+
+```python
+def normalize(text: str) -> str:
+    return " ".join(text.split())
+```
+
+参考链接：https://example.com/docs/anpai/ux/reference/a-very-long-path-that-should-wrap-instead-of-overflowing-the-bubble?with=query&and=more&more=still
+''',
+    '''| 场景 | 现状 | 期望 |
+|---|---|---|
+| 长链接 | 溢出气泡 | 自动换行 |
+| 表格 | 纯文本 | 对齐显示 |
+| 代码块 | 无等宽 | 等宽字体 |
+
+结论：表格现在只是纯文本，看起来像乱码。
+''',
+    '''先说现象。
+
+> 引用一段：输出很长时，窗口会自动滚到底部，往回翻一下就被拽回来。
+
+行内代码 `materialize()` 现在和普通文字一样，没有等宽。
+
+再补一段：emoji 🙂👍🚧、中文标点「」，English mixed with 中文，还有数字 1,234.56。
+''',
+    '''## 观察
+
+- 打字时输入框高度会跳
+- 发送后气泡先空白一小会儿
+- 工具步骤默认展开，占满屏幕
+  1. 子项一
+  2. 子项二
+
+（这条是合成夹具，不是真实结论。）
+''',
+    '''Here is a short English block to check mixed-language line height.
+
+The bubble should keep a readable line height across 中文 and English, and this link should not
+force a horizontal scrollbar: https://example.com/very/long/path/that/keeps/going/and/going/until/it/wraps
+
+Done.
+''',
+    '''这一轮写长一点，看看自动滚动和长段落：''' + '重复的合成文字，' * 60 + '''
+
+（上面这段是重复的合成文字，用来把气泡拉长。）
+''',
+    '''### 第三级标题
+
+- [ ] 未完成项
+- [x] 已完成项
+- 普通项
+
+正文和列表之间应该有间距。现在看起来挤在一起。
+''',
+]
+
+DECISIONS = [
+    ('长链接换行和表格对齐，先做哪个？', ['长链接换行', '表格对齐'], 0),
+    ('周末的构建窗口要不要延到 20:00？', ['延到 20:00', '保持原样'], 1),
+    ('示例会话在本地保留多久？', ['保留 7 天', '只保留 1 天'], 1),
+]
+
+EVENTS = [
+    ('示例来源', '合成发送者甲', '合成事件一：周报模板第三版已上传，请看是否需要合并。',
+     {'category': 'notice', 'urgency': 'normal', 'summary': '合成事件：周报模板第三版'}),
+    ('示例来源', '合成发送者乙', '合成事件二：明天 10:00 的评审改到 14:00。',
+     {'category': 'schedule', 'urgency': 'high', 'summary': '合成事件：评审改到下午'}),
+    ('示例群', '合成发送者丙', '合成事件三：这条没有处理，看看界面会怎么显示。', None),
+]
+
+TASKS = [
+    ('整理长会话里的展示问题', True, 'running'),
+    ('复核事件页的空状态', False, 'waiting'),
+]
+
+LOCKED_MESSAGE = '屏幕已锁定，界面验收不开跑；解锁后重试'
+UNKNOWN_LOCK_MESSAGE = '无法判断屏幕锁定状态，界面验收不开跑；请检查 ioreg 后重试'
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def unique():
+    return uuid.uuid4().hex
+
+
+def require_macos():
+    require(sys.platform == 'darwin', '只在 macOS 上运行')
+
+
+def require_unlocked(announce=False):
+    status = screen_lock_status()
+    if announce:
+        print('屏幕未锁定' if status is False else LOCKED_MESSAGE if status is True else UNKNOWN_LOCK_MESSAGE)
+    if status is True:
+        raise RuntimeError(LOCKED_MESSAGE)
+    if status is not False:
+        raise RuntimeError(UNKNOWN_LOCK_MESSAGE)
+
+
+def require_liang():
+    if not os.environ.get('ANPAI_LIANG_PATH'):
+        raise RuntimeError('请设置固定提交量仓的 ANPAI_LIANG_PATH')
+
+
+_libproc = None
+
+
+def process_executable(pid):
+    """Full executable path of a live PID, or None. Uses the kernel, not the process name."""
+    global _libproc
+    if _libproc is None:
+        lib = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+        lib.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
+        lib.proc_pidpath.restype = ctypes.c_int
+        _libproc = lib
+    buffer = ctypes.create_string_buffer(4096)
+    if _libproc.proc_pidpath(int(pid), buffer, ctypes.sizeof(buffer)) <= 0:
+        return None
+    return buffer.value.decode('utf-8', 'replace')
+
+
+def anpai_processes():
+    """PID -> executable path for every running Anpai window, from LaunchServices and ps."""
+    found = {}
+    try:
+        listed = subprocess.run(['/usr/bin/lsappinfo', 'list'], capture_output=True, text=True, timeout=10)
+        if listed.returncode == 0:
+            for block in listed.stdout.split('\n\n'):
+                if 'bundleID="app.anpai.mac"' not in block:
+                    continue
+                exe = re.search(r'executable path="([^"]+)"', block)
+                pid = re.search(r'(?m)^\s*pid = (\d+)', block)
+                if exe and pid:
+                    found[int(pid.group(1))] = exe.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        table = subprocess.run(['/bin/ps', '-axo', 'pid=,comm='], capture_output=True, text=True, timeout=10)
+        for line in table.stdout.splitlines():
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[1].strip().endswith(APP_SUFFIX):
+                found.setdefault(int(parts[0]), parts[1].strip())
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+    return found
+
+
+def default_service_running():
+    """A service started by an ordinary App launch, i.e. on the real data directory."""
+    try:
+        table = subprocess.run(['/bin/ps', '-axo', 'command='], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any('service-launch.py' in line and DEFAULT_SERVICE_MARKER in line
+               for line in table.stdout.splitlines())
+
+
+def call(service, method, path, body=None, *, key=None, lease=None, if_match=None, session=None):
+    headers = {}
+    if key is not None:
+        headers['Idempotency-Key'] = key
+    if lease is not None:
+        headers['X-Anpai-Lease'] = lease['lease_id']
+        headers['X-Anpai-Fence'] = str(lease['generation'])
+    if if_match is not None:
+        headers['If-Match'] = f'"{if_match}"'
+    if session is not None:
+        headers['X-Anpai-Session'] = session
+    return service.request(method, path, body, headers)
+
+
+def expect(status, value, wanted, action):
+    if status in wanted:
+        return value
+    error = value.get('error') if isinstance(value, dict) else None
+    error = error if isinstance(error, dict) else {}
+    detail = ' '.join(part for part in (error.get('code'), error.get('message')) if isinstance(part, str))
+    raise RuntimeError(f'{action}失败：HTTP {status}' + (f' {detail}' if detail else ''))
+
+
+def plan():
+    """The fake scripts and the messages that select them, built once and shared by both modes."""
+    scripts, rounds = [], []
+    for n in range(1, LONG_ROUNDS + 1):
+        prompt = f'示例第 {n:02d} 轮：第 {(n - 1) % len(REPLIES) + 1} 种排版'
+        if n == INTERRUPTED_ROUND:
+            steps = [{'stream': '正在整理第 {n} 条要点，稍等……\n', 'interval': .3, 'count': 400}]
+        else:
+            steps = []
+            if n in TOOL_ROUNDS:
+                steps.append({'run': ['/bin/echo', f'合成工具回执：第 {n:02d} 轮']})
+            steps.append({'text': REPLIES[(n - 1) % len(REPLIES)].replace('{n}', f'{n:02d}'), 'split': 160})
+            steps.append({'result': 'success'})
+        scripts.append({'match': f'示例第 {n:02d} 轮', 'steps': steps})
+        rounds.append({'n': n, 'prompt': prompt, 'interrupted': n == INTERRUPTED_ROUND})
+    scripts.append({'match': STREAM_PROMPT, 'steps': [
+        {'stream': '第 {n} 行：正在整理第二批要点，先别打断……\n', 'interval': STREAM_INTERVAL,
+         'count': STREAM_LINES}]})
+    return scripts, rounds
+
+
+def test_config(scripts):
+    return {
+        'fake': {'supervisor_capabilities': SUPERVISOR_CAPABILITIES, 'scripts': scripts,
+                 'default': {'steps': [{'text': '（合成夹具）收到，稍后整理。\n'}, {'result': 'success'}]}},
+        'recovery_interval': .2,
+    }
+
+
+def open_service(root, app, scripts):
+    service = Service(root, app)
+    service.config.write_text(json.dumps(test_config(scripts), ensure_ascii=False))
+    service.config.chmod(0o600)
+    return service
+
+
+def start_isolated(service):
+    """The fake connector will not spawn a child while CI is set.
+
+    The window gate still refuses CI before any App launch. This only keeps that variable out of
+    the isolated service, whose real CLI path is already replaced with a path that does not exist.
+    """
+    saved = os.environ.pop('CI', None)
+    try:
+        service.start()
+    finally:
+        if saved is not None:
+            os.environ['CI'] = saved
+
+
+def worker(name, studio):
+    return {**supervisor(), 'name': name, 'avatar': name[-1], 'type': 'worker',
+            'mode': 'oneshot', 'studio': studio}
+
+
+def create_bot(service, definition):
+    status, bot = call(service, 'POST', '/v1/bots', definition, key=unique())
+    expect(status, bot, (201,), '创建成员')
+    return bot
+
+
+def create_session(service, bot, workdir):
+    status, session = call(service, 'POST', '/v1/sessions', {'bot_id': bot['id'], 'workdir': workdir}, key=unique())
+    expect(status, session, (201,), '创建会话')
+    return session
+
+
+def acquire(service, session_id):
+    status, lease = call(service, 'POST', f'/v1/sessions/{session_id}/lease/acquire',
+                         {'holder': 'window'}, key=unique())
+    expect(status, lease, (201,), '取得输入权')
+    require(lease.get('can_write') is True and lease.get('lease_id') and lease.get('generation'),
+            '输入权不可写')
+    return lease
+
+
+def release(service, session_id, lease):
+    status, value = call(service, 'POST', f'/v1/sessions/{session_id}/lease/release',
+                         {'lease_id': lease['lease_id'], 'generation': lease['generation']}, key=unique())
+    if status != 201:
+        print('提示：释放输入权失败 HTTP ' + str(status) + '，30 秒后自然过期', file=sys.stderr)
+
+
+def save_text(service, text):
+    status, ref = call(service, 'POST', '/v1/content', {'text': text, 'media_type': 'text/plain'}, key=unique())
+    expect(status, ref, (201,), '保存夹具正文')
+    return ref
+
+
+def send(service, session, bot, text, lease):
+    ref = save_text(service, text)
+    body = {'mid': unique(), 'thread': session['id'], 'to': bot['id'], 'kind': 'question', 'body_ref': ref}
+    status, receipt = call(service, 'POST', f"/v1/sessions/{session['id']}/messages", body,
+                           key=unique(), lease=lease)
+    expect(status, receipt, (201,), '发送夹具消息')
+    return receipt['turn']['id']
+
+
+def interrupt(service, session_id, lease):
+    status, value = call(service, 'POST', f'/v1/sessions/{session_id}/interrupt', None,
+                         key=unique(), lease=lease)
+    expect(status, value, (201,), '打断这一轮')
+
+
+def wait_turn(service, session_id, turn_id, states, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        status, view = call(service, 'GET', f'/v1/sessions/{session_id}/turns/{turn_id}')
+        if status == 200 and view.get('state') in states:
+            return view
+        if status != 200:
+            raise RuntimeError(f'读取回合状态失败：HTTP {status}')
+        time.sleep(.1)
+    last = view.get('state') if isinstance(view, dict) else status
+    reason = turn_error(service, turn_id)
+    raise RuntimeError('等待回合状态超时：' + '/'.join(states) + '，最后是 ' + str(last)
+                       + ('，原因 ' + reason if reason else ''))
+
+
+def turn_error(service, turn_id):
+    """The stored failure payload, so a seed timeout says why instead of only the state."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        from core.backend import ledger
+        store = ledger(service.data)
+        try:
+            rows = store._conn.execute(
+                "SELECT kind, payload FROM turn_events WHERE turn_id=? ORDER BY seq", (turn_id,)).fetchall()
+        finally:
+            store.close()
+    except (OSError, RuntimeError):
+        return ''
+    interesting = [row[0] + ':' + row[1] for row in rows if row[0] in ('error', 'done')]
+    return ' | '.join(interesting or [row[0] for row in rows])[:500]
+
+
+def seed_long(service, bot, session, rounds):
+    interrupted = None
+    for item in rounds:
+        print(f"灌长会话：第 {item['n']:02d}/{LONG_ROUNDS} 轮", flush=True)
+        lease = acquire(service, session['id'])
+        turn = send(service, session, bot, item['prompt'], lease)
+        if item['interrupted']:
+            time.sleep(2.4)
+            interrupt(service, session['id'], lease)
+            wait_turn(service, session['id'], turn, ('interrupted',), 45)
+            interrupted = turn
+        else:
+            wait_turn(service, session['id'], turn, ('succeeded',), 180)
+        release(service, session['id'], lease)
+    require(interrupted is not None, '长会话没有已停止的一轮')
+    return interrupted
+
+
+def seed_stream(service, bot, session):
+    lease = acquire(service, session['id'])
+    turn = send(service, session, bot, STREAM_PROMPT, lease)
+    time.sleep(1.5)
+    view = service.get(f"/v1/sessions/{session['id']}/turns/{turn}")
+    require(view['state'] == 'running', '流式回合没有持续运行')
+    release(service, session['id'], lease)
+    return turn
+
+
+def seed_events(data_dir, events):
+    """HTTP intake needs a running plugin host this fixture does not have.
+
+    The records are still real ledger events: the service is stopped first, each row is written
+    through the same store methods intake uses, and the service is started again afterwards.
+    """
+    sys.path.insert(0, str(ROOT))
+    from core.backend import ledger
+    from core.backend.events import atomic
+    from core.backend.registry import LOCAL
+    from core.intake.content import ContentFiles
+    store = ledger(data_dir)
+    files = ContentFiles(Path(data_dir))
+    saved = []
+    try:
+        for source, sender, text, triage in events:
+            with atomic(store):
+                ref = files.save(text)
+                store.put_content(ref['sha256'], ref['path'], LOCAL)
+                event = store.record_event('e-' + unique(), source, sender, ref,
+                                           'ux-hand-' + unique(), 'external')
+                if triage is not None:
+                    event = store.set_event_processing(
+                        event['id'], {'stage': 'triaged', 'status': 'pending'}, triage=triage)
+                saved.append(event)
+    finally:
+        store.close()
+    return saved
+
+
+def mark_answered(data_dir, decision_id, answer):
+    """One already answered decision: the signed bridge cannot be driven headlessly.
+
+    The ledger trigger accepts only a registered human principal with via='mac_signed'; 'local' is
+    the window bearer this service already registered, so the record looks like a real answer.
+    """
+    sys.path.insert(0, str(ROOT))
+    from core.backend import ledger
+    from core.backend.events import atomic
+    from core.backend.registry import LOCAL
+    store = ledger(data_dir)
+    try:
+        with atomic(store):
+            store.answer_decision(decision_id, answer, LOCAL, 'mac_signed')
+            store.append_stream_event('decision.answered', store.get_decision(decision_id))
+    finally:
+        store.close()
+
+
+def seed_all(service, rounds):
+    lead = create_bot(service, supervisor())
+    executors = [create_bot(service, worker(name, studio))
+                 for name, studio in (('执行者甲', 'work-a'), ('执行者乙', 'work-b'))]
+    for studio in ('work-a', 'work-b'):
+        (service.workspace / studio).mkdir(exist_ok=True)
+    decisions = []
+    for context, options, recommend in DECISIONS:
+        status, decision = call(service, 'POST', '/v1/decisions',
+                                {'context': context, 'options': options, 'recommend': options[recommend]},
+                                key=unique())
+        expect(status, decision, (201,), '创建决定')
+        decisions.append(decision)
+    tasks = []
+    for title, change, state in TASKS:
+        status, task = call(service, 'POST', '/v1/tasks',
+                            {'title': title, 'owner_bot': lead['id'], 'change': change}, key=unique())
+        expect(status, task, (201,), '创建活')
+        # waiting is not reachable from new; the ledger only allows new -> running -> waiting.
+        if state != 'new':
+            status, task = call(service, 'PATCH', '/v1/tasks/' + task['id'], {'state': 'running'},
+                                key=unique(), if_match=task['revision'])
+            expect(status, task, (200,), '推进活到进行中')
+        if state == 'waiting':
+            status, task = call(service, 'PATCH', '/v1/tasks/' + task['id'], {'state': 'waiting'},
+                                key=unique(), if_match=task['revision'])
+            expect(status, task, (200,), '推进活到待验收')
+        tasks.append(task)
+    # The signed answer and the event rows are ledger facts: stop, write, start again. Every session
+    # is created after that restart, so none of them is left in a recovered state.
+    service.stop()
+    mark_answered(service.data, decisions[2]['id'], decisions[2]['options'][1])
+    events = seed_events(service.data, EVENTS)
+    start_isolated(service)
+    long = create_session(service, lead, 'ui')
+    empty = create_session(service, lead, 'ui')
+    interrupted = seed_long(service, lead, long, rounds)
+    stream = create_session(service, lead, 'ui')
+    return {'service': service, 'lead': lead, 'executors': executors, 'long': long, 'empty': empty,
+            'stream': stream, 'interrupted_turn': interrupted,
+            'stream_turn': seed_stream(service, lead, stream), 'decisions': decisions, 'tasks': tasks,
+            'rounds': rounds, 'events': events}
+
+
+def verify(seeded):
+    service = seeded['service']
+    bots = service.get('/v1/bots')['items']
+    require(len(bots) == 3, '成员数不是 3')
+    require([bot['type'] for bot in bots].count('supervisor') == 1, '主管不是 1 位')
+    require([bot['type'] for bot in bots].count('worker') == 2, '执行者不是 2 位')
+    sessions = service.get('/v1/sessions')['items']
+    require(len(sessions) == 3, '会话数不是 3')
+    require(all(item['state'] not in ('unknown', 'ended') for item in sessions),
+            '有会话停在不可用的恢复状态')
+    messages = service.get(f"/v1/sessions/{seeded['long']['id']}/messages?after=0&limit=100")['items']
+    require(len(messages) >= 2 * (LONG_ROUNDS - 1), '长会话的轮次不足')
+    require(not service.get(f"/v1/sessions/{seeded['empty']['id']}/messages?after=0&limit=100")['items'],
+            '空会话不为空')
+    turn = service.get(f"/v1/sessions/{seeded['long']['id']}/turns/{seeded['interrupted_turn']}")
+    require(turn['state'] == 'interrupted', '已停止的一轮不是 interrupted')
+    require(isinstance(turn.get('duration_ms'), int) and turn['duration_ms'] >= 0, '已停止的一轮没有用时')
+    stream_turn = service.get(f"/v1/sessions/{seeded['stream']['id']}/turns/{seeded['stream_turn']}")
+    require(stream_turn['state'] == 'running', '流式回合没有在运行')
+    decisions = service.get('/v1/decisions')['items']
+    require(len(decisions) == 3 and [item['state'] for item in decisions].count('open') == 2,
+            '要你定不是 2 条待定')
+    answered = [item for item in decisions if item['state'] == 'answered']
+    require(len(answered) == 1 and answered[0]['answer'], '已定的那条没有答复')
+    events = service.get('/v1/events')['items']
+    require(len(events) >= 3, '事件不足 3 条')
+    require(any(item.get('triage') for item in events) and any(not item.get('triage') for item in events),
+            '事件没有同时覆盖已分诊和未分诊')
+    tasks = service.get('/v1/tasks')['items']
+    states = sorted(item['state'] for item in tasks)
+    require(states == ['running', 'waiting'], '活不是进行中 + 待验收各 1')
+    waiting = next(item for item in tasks if item['state'] == 'waiting')
+    require(not service.get(f"/v1/tasks/{waiting['id']}/reviews")['items'],
+            '待验收的活已有验收记录')
+
+
+def describe(seeded):
+    return [
+        '灌入的合成数据：',
+        '- 成员 3 位：主管 1、执行 2（fake/fixture，真实 CLI 路径替换成不存在的路径）',
+        f'- 会话 3 个：长会话 {LONG_ROUNDS} 轮（其中 1 轮已停止，账本记了用时）、流式会话（约 '
+        f'{round(STREAM_LINES * STREAM_INTERVAL)} 秒）、空会话',
+        '- 要你定 3 条：待定 2、已定 1',
+        f"- 事件 {len(seeded['events'])} 条（合成来源与发送者；2 条已分诊、1 条未分诊）",
+        '- 活 2 件：进行中 1、待验收 1（等待中，尚无验收记录）',
+    ]
+
+
+def dry_run():
+    require_macos()
+    require_liang()
+    scripts, rounds = plan()
+    root = Path(tempfile.mkdtemp(prefix='anpai-hand-', dir='/private/tmp'))
+    app, service = root / 'Anpai.app', None
+    try:
+        subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
+        service = open_service(root, app, scripts)
+        start_isolated(service)
+        seeded = seed_all(service, rounds)
+        verify(seeded)
+        for line in describe(seeded):
+            print(line)
+        print('服务控制口：' + str(seeded['service'].data / 'run/test/control.sock'))
+        print('夹具目录：' + str(root))
+        print('无窗口自测完成：未启动 App，未写冷却记录。')
+        return 0
+    except BaseException:
+        log = root / 'service.log'
+        if log.exists():
+            kept = Path('/private/tmp/anpai-hand-service.log')
+            kept.write_bytes(log.read_bytes()[-200000:])
+            print('服务日志已留在 ' + str(kept), file=sys.stderr)
+        raise
+    finally:
+        if service is not None:
+            service.close()
+        time.sleep(.3)
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def write_state(payload):
+    private_dir(SHARED)
+    path = SHARED / STATE_NAME
+    temporary = path.with_name(f'.{STATE_NAME}.{os.getpid()}.tmp')
+    payload = {**payload, 'written_at': time.time()}
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, 'w') as out:
+            json.dump(payload, out, ensure_ascii=False)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary.exists():
+            temporary.unlink(missing_ok=True)
+
+
+def read_state():
+    path = SHARED / STATE_NAME
+    try:
+        if path.is_symlink():
+            return None
+        value = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def clear_state(fixture):
+    state = read_state()
+    if state is not None and state.get('fixture') == str(fixture):
+        (SHARED / STATE_NAME).unlink(missing_ok=True)
+
+
+def launch(app, service, log):
+    """open -g asks LaunchServices not to bring the window forward; -n starts a new instance.
+
+    -W is omitted on purpose: it would block until the window quits, and this process still has
+    to print the PID and wait for Ctrl-C itself. Logs go to the fixture so the window has no tty.
+    """
+    args = ['/usr/bin/open', '-g', '-n', '--stdout', str(log), '--stderr', str(log)]
+    environment = service.app_env()
+    for key in ('ANPAI_TEST_MODE', 'ANPAI_PACKAGE_TEST_MODE', 'ANPAI_DATA_DIR', 'ANPAI_API_PORT',
+                'ANPAI_WORKSPACE', 'PYTHONDONTWRITEBYTECODE', 'ANPAI_FRAME_LOG'):
+        args += ['--env', f'{key}={environment[key]}']
+    args.append(str(app))
+    result = subprocess.run(args, capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip() or f'open 退出码 {result.returncode}'
+        raise RuntimeError('无法启动 App：' + detail)
+
+
+def wait_launched(app, timeout=45):
+    target = str(app / 'Contents/MacOS/Anpai')
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        running = anpai_processes()
+        ours = [pid for pid, exe in running.items() if exe == target]
+        if ours:
+            require(len(running) == 1, '启动后出现多个 Anpai 进程，拒绝继续')
+            return ours[0]
+        time.sleep(.25)
+    raise RuntimeError(f'App 未在 {timeout} 秒内出现')
+
+
+def wait_for_exit(pid, executable):
+    """Block until the window quits; SIGINT/SIGTERM asks it to quit normally first."""
+    received = []
+    previous = {number: signal.signal(number, lambda signum, _frame: received.append(signum))
+                for number in (signal.SIGINT, signal.SIGTERM)}
+    asked, forced = False, False
+    try:
+        while process_executable(pid) == executable:
+            if len(received) >= 2 and not forced:
+                forced = True
+                print('App 未响应退出请求，强制结束本轮 App 进程（PID ' + str(pid) + '）')
+                os.kill(pid, signal.SIGKILL)
+            elif received and not asked:
+                asked = True
+                print('已请求 App 正常退出（PID ' + str(pid) + '）；再按一次 Ctrl-C 强制结束')
+                os.kill(pid, signal.SIGTERM)
+            time.sleep(.5)
+    except ProcessLookupError:
+        pass
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+def trial():
+    require_macos()
+    require_unlocked(announce=True)
+    if os.environ.get('CI'):
+        raise RuntimeError('CI 中禁止启动界面')
+    require(not anpai_processes(), '已有 Anpai App 运行，拒绝启动试用')
+    require(not default_service_running(), '检测到正式数据目录的服务在运行，拒绝启动试用')
+    scripts, rounds = plan()
+    with Gate(HERE / '.state', SHARED) as gate:
+        gate.check()
+        require_liang()
+        root = Path(tempfile.mkdtemp(prefix='anpai-hand-', dir='/private/tmp'))
+        app = root / 'Anpai.app'
+        executable = str(app / 'Contents/MacOS/Anpai')
+        service, pid, started, finished = None, None, False, False
+        try:
+            subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
+            service = open_service(root, app, scripts)
+            start_isolated(service)
+            seeded = seed_all(service, rounds)
+            verify(seeded)
+            require(not anpai_processes(), '已有 Anpai App 运行，拒绝启动试用')
+            require_unlocked()
+            gate.record('active')
+            started = True
+            launch(app, service, root / 'app.log')
+            pid = wait_launched(app)
+            require(not default_service_running(), 'App 没有连上隔离服务，可能启动了正式服务')
+            write_state({'fixture': str(root), 'app_pid': pid, 'app_executable': executable,
+                         'control': str(service.data / 'run/test/control.sock'), 'port': service.port})
+            print('安排试用已就绪（全部为合成数据）')
+            for line in describe(seeded):
+                print(line)
+            print('App PID：' + str(pid))
+            print('服务控制口：' + str(service.data / 'run/test/control.sock'))
+            print('服务地址：127.0.0.1:' + str(service.port))
+            print('夹具目录：' + str(root))
+            print('结束：另开终端运行 python3 tests/ui/hand.py --stop，或在这里按 Ctrl-C')
+            print('焦点：用 open -g -n 启动，请求不置前。')
+            wait_for_exit(pid, executable)
+            finished = True
+        finally:
+            gone = pid is None or process_executable(pid) != executable
+            if started and gone and not anpai_processes():
+                gate.record('complete')
+            elif started:
+                print('App 仍在运行或状态不明；保留夹具和未完成的冷却记录。', file=sys.stderr)
+                print('夹具目录：' + str(root), file=sys.stderr)
+            if service is not None:
+                service.close()
+            if gone:
+                clear_state(root)
+                time.sleep(.3)
+                shutil.rmtree(root, ignore_errors=True)
+        if finished:
+            print('窗口已退出：服务已停止，冷却从此刻起算 10 分钟，夹具已清理。')
+        return 0 if finished else 1
+
+
+def stop_running_trial():
+    state = read_state()
+    if state is None:
+        print('没有正在运行的安排试用窗口（找不到 ' + str(SHARED / STATE_NAME) + '）')
+        return 1
+    pid, executable = state.get('app_pid'), state.get('app_executable')
+    if type(pid) is not int or not isinstance(executable, str):
+        print('试用还没启动到 App 阶段；请在前台终端按 Ctrl-C。')
+        return 1
+    if process_executable(pid) != executable:
+        print('记录的 App 进程已退出；夹具会由前台终端清理。')
+        return 1
+    os.kill(pid, signal.SIGTERM)
+    print('已请求 App 正常退出（PID ' + str(pid) + '）；前台终端会接着停服务、记冷却、清夹具。')
+    return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--stop', action='store_true', help='让正在运行的试用窗口正常退出')
+    parser.add_argument('--seed-only', action='store_true', help='只建夹具和服务，不打开窗口')
+    parser.add_argument('--dry-run', action='store_true', help='与 --seed-only 同义：无窗口自测')
+    args = parser.parse_args()
+    try:
+        if args.stop:
+            return stop_running_trial()
+        if args.seed_only or args.dry_run:
+            return dry_run()
+        return trial()
+    except (OSError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
+        print('安排试用未完成：' + (str(exc) or type(exc).__name__), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

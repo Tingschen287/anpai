@@ -128,3 +128,27 @@ PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/checks.py
 
 - 不校验启动端和包的代码签名身份，因为同用户伪造的仿包超出本测试的威胁模型。
 - 不消除重查启动时间与 AX 调用之间进程换代的极短窗口。
+
+## 亲手试用（不驱动窗口）
+
+里程碑脚本自己走完步骤就退出，不能用来手点。要亲手试体验和动效时用这个启动器：它持同一把锁、守同一个 10 分钟冷却，建同样的临时签名包和隔离 E1 服务，只启动一次 App，然后阻塞到窗口退出。
+
+```sh
+ANPAI_LIANG_PATH=/path/to/liang-pin ~/.local/bin/python3.12 tests/ui/hand.py
+```
+
+灌入的合成数据（全部是假数据）：主管 1 位 + 执行 2 位；3 个会话（29 轮长会话，含标题、列表、代码块、表格、长链接、中英混排、emoji、工具步骤折叠行，其中 1 轮已停止，账本记了用时；一个约 110 秒的流式会话；一个空会话）；要你定 3 条（待定 2、已定 1）；事件 3 条（2 条已分诊、1 条未分诊）；活 2 件（进行中 1、待验收 1，后者在等待中且尚无验收记录）。App 用 `open -g -n` 启动，请求不置前。对话气泡目前不显示用时。
+
+窗口退出后自动停服务、从退出时刻起记 10 分钟冷却、清理 `/private/tmp` 夹具。也可以在另一个终端执行：
+
+```sh
+~/.local/bin/python3.12 tests/ui/hand.py --stop
+```
+
+无窗口自测：只建夹具和服务、打印灌了什么，不启动 App，不写冷却记录。
+
+```sh
+ANPAI_LIANG_PATH=/path/to/liang-pin PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/hand.py --seed-only --dry-run
+```
+
+它和 `run.py` 共用工作区 `.state` 与本机共享冷却记录，两者不能同时跑。进程被强杀但窗口确认已关掉时，用 `run.py --recover-after-crash` 从当前时刻重新计时。
