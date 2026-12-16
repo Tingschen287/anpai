@@ -173,28 +173,49 @@ struct WindowRoot<Content: View, LaunchWords: View>: View {
     }
 }
 
-/// W4: a failed start is not a dead end. The person retries or quits, and the
-/// raw error stays behind「详细」.
 private struct ServiceFailureView: View {
     let service: LocalServiceLauncher
 
     var body: some View {
-        VStack(alignment: .leading, spacing: Space.xs) {
-            Text(service.failure?.reason ?? "本机服务没起来。")
-                .font(.headline)
+        VStack(spacing: Space.m) {
+            Image(systemName: "exclamationmark.triangle")
+                .font(.system(size: 28, weight: .medium))
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text("本机服务没起来")
+                .font(.system(size: 20, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            if let failure = service.failure, failure.portInUse != nil {
+                Text(failure.reason)
+            }
+            Text(service.failure?.recovery ?? LocalServiceFailure.retryInstructions)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: Space.m) {
+                Button("退出") { NSApplication.shared.terminate(nil) }
+                    .buttonStyle(.bordered)
+                Button("再试一次") { Task { await service.retry() } }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.defaultAction)
+            }
             if let detail = service.failure?.detail {
                 DisclosureGroup("详细") {
-                    Text(detail).font(.caption).textSelection(.enabled)
+                    ScrollView {
+                        Text(detail)
+                            .font(.caption)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(maxHeight: 120)
                 }
+                .font(.callout)
             }
-            HStack(spacing: Space.xs) {
-                Button("再试一次") { Task { await service.retry() } }
-                Button("退出") { NSApplication.shared.terminate(nil) }
-            }
-            .padding(.top, Space.xs)
         }
-        .padding()
-        .frame(maxWidth: 560, alignment: .leading)
+        .padding(Space.l)
+        .frame(maxWidth: 460)
+        .background(.background.secondary, in: RoundedRectangle(cornerRadius: 16))
     }
 }
 
