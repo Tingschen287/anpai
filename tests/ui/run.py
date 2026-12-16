@@ -85,7 +85,7 @@ def scenarios(ui, bot):
         ui.stop_turn(turn)
         wait_for(lambda: ui.turn_state(turn) in ('interrupted', 'failed'),
                  '旧轮打断后以非成功结清')
-        wait_for(lambda: ui.contains('已打断') or ui.contains('出错了'), '界面显示已打断或失败')
+        wait_for(lambda: ui.contains('已停止') or ui.contains('出错了'), '界面显示已停止或失败')
         ui.send('UI下一轮')
         ui.wait_text('UI-OK')
         def history():
