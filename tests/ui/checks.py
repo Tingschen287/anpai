@@ -630,10 +630,11 @@ class RuntimeReadinessTests(unittest.TestCase):
 
     def test_ready_opens_session_before_input_probe_without_enabled(self):
         bot = {'id': 'bot'}
-        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2}
+        old = {'id': 'old', 'bot_id': bot['id'], 'started_at': 1, 'state': 'unknown'}
+        new = {'id': 'new', 'bot_id': bot['id'], 'started_at': 2, 'state': 'idle'}
         ax, service = Mock(), Mock()
         service.process.poll.return_value = None
-        service.get.return_value = {'items': [{'id': 'old', 'bot_id': bot['id'], 'started_at': 1}]}
+        service.get.return_value = {'items': [old]}
 
         def call_ax(command, *, id, **args):
             if command == 'press':
@@ -641,7 +642,9 @@ class RuntimeReadinessTests(unittest.TestCase):
                     service.get.return_value['items'].append(new)
                 return {'ok': True}
             if command == 'wait':
-                if id == 'conversation-start':
+                if id in ('conversation-start', 'conversation-resume'):
+                    if new in service.get.return_value['items']:
+                        return {'ok': False, 'error': 'ELEMENT_UNAVAILABLE'}
                     return {'ok': True, 'node': {'id': id, 'enabled': True}}
                 if id == 'conversation-input':
                     return {'ok': True, 'node': {'id': id, 'role': 'AXTextArea'}}
@@ -655,12 +658,13 @@ class RuntimeReadinessTests(unittest.TestCase):
         self.assertEqual(ui.sessions, {new['id']})
         self.assertEqual([(item.args[0], item.kwargs['id']) for item in ax.call.call_args_list], [
             ('press', 'section-conversation'), ('press', 'lead-bot'),
-            ('wait', 'conversation-start'), ('press', 'conversation-start'), ('wait', 'conversation-input'),
+            ('wait', 'conversation-start'), ('press', 'conversation-start'),
+            ('wait', 'conversation-start'), ('wait', 'conversation-resume'), ('wait', 'conversation-input'),
         ])
 
     def test_ready_reuses_only_the_writable_session_owned_by_this_run(self):
         bot = {'id': 'bot'}
-        session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1}
+        session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1, 'state': 'idle'}
         for owned, writable in ((True, True), (False, True), (True, False)):
             with self.subTest(owned=owned, writable=writable):
                 service = Mock()
@@ -670,13 +674,18 @@ class RuntimeReadinessTests(unittest.TestCase):
                 if owned:
                     ui.sessions.add(session['id'])
 
+                def element(identifier, *, action=None):
+                    if identifier == 'conversation-input' and action == 'set' and writable:
+                        return {'id': identifier, 'role': 'AXTextArea'}
+                    return None
+
                 def probe(action, label, _timeout):
                     if result := action():
                         return result
                     raise runtime.CheckFailed(label)
 
                 with patch.object(runtime, 'wait_for', probe), patch.object(ui, 'press'), \
-                     patch.object(ui, 'element', side_effect=lambda _, *, action: action == 'set' and writable), \
+                     patch.object(ui, 'element', side_effect=element), \
                      patch.object(ui, 'open_session') as open_session:
                     if owned and writable:
                         ui.ready(bot)
@@ -685,6 +694,46 @@ class RuntimeReadinessTests(unittest.TestCase):
                             ui.ready(bot)
                 service.get.assert_any_call('/v1/sessions')
                 open_session.assert_not_called()
+
+    def test_ready_times_out_for_unknown_or_visible_resume(self):
+        bot = {'id': 'bot'}
+        for state, resume_visible in (('unknown', False), ('idle', True)):
+            with self.subTest(state=state, resume_visible=resume_visible):
+                session = {'id': 'existing', 'bot_id': bot['id'], 'started_at': 1, 'state': state}
+                service = Mock()
+                service.process.poll.return_value = None
+                service.get.return_value = {'items': [session]}
+                ui = runtime.UI(None, service, bot)
+                ui.sessions.add(session['id'])
+                clock = [0.0]
+                sleeps = []
+
+                def element(identifier, *, action=None):
+                    if identifier == 'conversation-start':
+                        return None
+                    if identifier == 'conversation-resume':
+                        return {'id': identifier} if resume_visible else None
+                    if identifier == 'conversation-input' and action == 'set':
+                        return {'id': identifier, 'role': 'AXTextArea'}
+                    self.fail(f'Unexpected element probe: {identifier} {action}')
+
+                def advance(seconds):
+                    sleeps.append(seconds)
+                    clock[0] += seconds
+
+                with patch.object(ui, 'press') as press, patch.object(ui, 'lead'), \
+                     patch.object(ui, 'element', side_effect=element), \
+                     patch.object(ui, 'open_session') as open_session, patch.object(ui, 'send') as send, \
+                     patch.object(runtime.time, 'monotonic', side_effect=lambda: clock[0]), \
+                     patch.object(runtime.time, 'sleep', side_effect=advance):
+                    with self.assertRaisesRegex(runtime.CheckFailed, '等待超时：会话可写或可新建'):
+                        ui.ready(bot)
+
+                self.assertGreaterEqual(clock[0], 18)
+                self.assertGreater(len(sleeps), 1)
+                press.assert_called_once_with('section-conversation')
+                open_session.assert_not_called()
+                send.assert_not_called()
 
 
 class BoxWriteTests(unittest.TestCase):
@@ -1957,6 +2006,117 @@ class E1Tests(unittest.TestCase):
                                      ['done', 'done'], tool_log.read_text() if tool_log.exists() else '')
                 finally:
                     service.close()
+
+
+class ChatPageContractTests(unittest.TestCase):
+    """Source-reading checks for the redone chat page. They start nothing and need no window.
+
+    Each pins one contract the window run leans on, so a later edit that breaks it fails here first."""
+    SOURCES = harness.ROOT / 'mac/Sources/AnpaiShell'
+    # Whole strings the driver waits for that the product no longer draws. Fixed by the owner-approved
+    # proposal in the night review; the set may only shrink.
+    KNOWN_STALE = set()
+
+    def swift(self, name):
+        return (self.SOURCES / name).read_text(encoding='utf-8')
+
+    @staticmethod
+    def between(text, start, end):
+        begin = text.index(start)
+        return text[begin:text.index(end, begin)]
+
+    def test_driver_text_literals_are_whole_product_strings(self):
+        """A label the driver waits for must be a whole string the product draws, or fixture text.
+
+        A bare substring is not enough: 「已打断」 survived inside 「还没确认已打断」 after the label itself
+        became 「已停止」."""
+        product = '\n'.join(path.read_text(encoding='utf-8') for path in self.SOURCES.rglob('*.swift'))
+        sources = [harness.HERE / name for name in ('fixture.py', 'fake_work.py', 'fake_ask_wait.py')]
+        sources += list((harness.ROOT / 'core').rglob('*.py'))
+        fixtures = '\n'.join(path.read_text(encoding='utf-8') for path in sources)
+        asked = {}
+        for filename in ('run.py', 'runtime.py', 'milestones.py'):
+            tree = ast.parse((harness.HERE / filename).read_text(encoding='utf-8'))
+            for node in ast.walk(tree):
+                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                        and node.func.attr in ('wait_text', 'contains', 'matches', 'value_is')):
+                    continue
+                for arg in node.args:
+                    if (isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                            and re.search('[\u4e00-\u9fff<]', arg.value)):
+                        asked.setdefault(arg.value, []).append(f'{filename}:{node.lineno}')
+        self.assertGreaterEqual(len(asked), 12, '没读到驱动等待的文字，检查本身失效')
+        missing = {text for text in asked if f'"{text}"' not in product and text not in fixtures}
+        self.assertLessEqual(missing, self.KNOWN_STALE,
+                             {text: asked[text] for text in missing - self.KNOWN_STALE})
+
+    def test_decision_card_has_no_preselection(self):
+        model = self.swift('ConversationModel.swift')
+        self.assertIn('private var decisionChoices: [String: String] = [:]', model)
+        # Only an explicit pick (choose) or a submitted answer writes a choice; the prune only filters.
+        self.assertEqual(len(re.findall(r'decisionChoices\[[^\]]+\]\s*=[^=]', model)), 2)
+        pick = self.between(model, 'func choice(for decisionID', '\n    }\n')
+        self.assertIn('decisionChoices[decisionID]', pick)
+        self.assertNotIn('recommend', pick)
+        views = self.swift('ConversationViews.swift')
+        card = self.between(views, 'private struct DecisionCard', 'private var heading')
+        self.assertNotIn('recommend', card.replace('outlinesRecommend', ''))
+        controls = self.between(views, 'private var controls: some View', 'private func submitButton')
+        self.assertIn('let choice = model.choice(for: decision.id)', controls)
+        self.assertIn('chosen: option == choice', controls)
+        rule = self.between(views, 'static func submission(', 'static func nextOption')
+        self.assertIn('inChat && option == nil ? "先选一项"', rule)
+        self.assertIn('action: option.map(Submission.Action.confirm)', rule)
+        button = self.between(views, 'private func submitButton', 'private func optionRow')
+        self.assertIn('let enabled = submission.action != nil', button)
+        self.assertIn('.disabled(!enabled)', button)
+
+    def test_stop_and_send_are_separate_controls(self):
+        views = self.swift('ConversationViews.swift')
+        actions = self.between(views, '@ViewBuilder private var actions: some View', 'private func inputAction')
+        self.assertLess(actions.index('conversation-stop-'), actions.index('"conversation-send"'))
+        self.assertNotRegex(actions, r'\}\s*else')
+        stop = re.search(r'^( *)if let turn = model\.activeTurn, turn\.state == "running" \{', actions, re.M)
+        send = re.search(r'^( *)let enabled = inputAction\(\) == \.send', actions, re.M)
+        self.assertTrue(stop and send)
+        self.assertEqual(stop.group(1), send.group(1), '发送键不能收进停止键的 if 里或它的 else 里')
+        self.assertLess(stop.start(), send.start())
+        self.assertIn('Label("停止"', actions)
+
+    def test_rich_code_blocks_scroll_sideways_and_html_is_never_parsed(self):
+        views = self.swift('ConversationViews.swift')
+        code = self.between(views, 'case .code(let value):', 'case .table')
+        self.assertIn('ScrollView(.horizontal)', code)
+        self.assertIn('.fixedSize()', code)
+        self.assertIn('复制代码', code)
+        table = views[views.index('case .table(let rows):'):]
+        self.assertIn('ScrollView(.horizontal)', table[:table.index('private struct') if 'private struct' in table else 900])
+        rich = self.swift('ChatRichText.swift')
+        self.assertRegex(rich, r'first == "<"[^\n]*\n\s*throw Failure\.unsupported')
+        self.assertIn('There are no HTML, attachment, command or remote resource nodes', rich)
+
+    def test_unwired_window_steps_use_product_identifiers(self):
+        """chat_window.py is written but not wired in. Its selectors still have to exist."""
+        views = '\n'.join(path.read_text(encoding='utf-8') for path in self.SOURCES.rglob('*.swift'))
+        product = set(re.findall(r'\.accessibilityIdentifier\("([^"]+)"\)', views))
+        product |= set(re.findall(r'id: "([^"]+)"', views))
+        product = {re.sub(r'\\\([^)]*\)', '*', selector) for selector in product}
+        tree = ast.parse((harness.HERE / 'chat_window.py').read_text(encoding='utf-8'))
+        selectors = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.JoinedStr):
+                selector = ''.join(piece.value if isinstance(piece, ast.Constant) else '*' for piece in node.values)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                selector = node.value
+            else:
+                continue
+            if re.fullmatch(r'(?:decision|decisions|conversation)(?:-[a-z*]+)+|decisions', selector):
+                selectors.add(selector)
+        self.assertTrue({'conversation-send', 'decisions', 'decisions-tab-settled'} <= selectors)
+        for selector in sorted(selectors):
+            self.assertIn(re.sub(r'(?<=-)\d+(?=-|$)', '*', selector), product, selector)
+        steps = (harness.HERE / 'run.py').read_text(encoding='utf-8') + (harness.HERE / 'runtime.py').read_text(encoding='utf-8')
+        self.assertNotIn('chat_window', steps, '窗口步骤接入前须先由主会话过目')
 
 
 if __name__ == '__main__':

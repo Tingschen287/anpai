@@ -158,10 +158,15 @@ echo "swift build ANPAI_LIANG_PATH=${ANPAI_LIANG_PATH:-<Package.swift 默认>}"
     -Xlinker -F -Xlinker "$frameworks" -Xlinker -rpath -Xlinker "$frameworks"
 
   # Explicit allowlist: never execute InteractionTests, even if window tests are enabled outside smoke.
-  suites=(APIClientTests ContrastTests ConversationTests LayoutTests LocalServiceTests
+  suites=(APIClientTests ChatImageInputTests ContrastTests ConversationTests LayoutTests LocalServiceTests
     M2InterfaceTests M3EventTests MetricsTests PreferencesTests ProjectStoreTests
     QuotaSnapshotTests QuotaStateTests ReadServiceClientTests SourceBoundaryTests TestScratchTests
     WorkspaceWizardTests)
+  # M4 无窗口套件（m4_accept 评审补入）。含两个 Live 套件：它们用 ANPAI_CONTRACT_PYTHON
+  # 起本机假服务，不开窗口，不碰真实 CLI（PATH 上的守卫兜底）。
+  suites+=(M4GraphEvidenceTests M4PanelLimitIsolationTests M4PanelLimitIsolationLiveTests
+    M4PanelTitleValidationTests M4PlanDraftSwitchTests M4PluginActionTests M4PluginActionLiveTests
+    M4PluginSettingsTests M4SidebarPanelTests)
   suite_pattern="$(IFS='|'; echo "${suites[*]}")"
   swift_log="$(mktemp)"
   trap 'rm -f "$swift_log"' EXIT

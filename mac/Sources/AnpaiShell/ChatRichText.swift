@@ -20,7 +20,10 @@ struct ChatRichText: Equatable {
 
     static func parse(_ source: String) -> Self? {
         guard !source.isEmpty, source.utf8.count <= maxBytes,
-              !source.contains("\r"), !source.unicodeScalars.contains(where: unsafeScalar) else { return nil }
+              !source.contains("\r"),
+              !source.contains(where: { character in
+                  character.unicodeScalars.contains(where: unsafeScalar) && !joinedEmoji(character)
+              }) else { return nil }
         var parser = Parser()
         return try? Self(blocks: parser.blocks(source))
     }
@@ -30,6 +33,17 @@ struct ChatRichText: Equatable {
         case .control: return scalar != "\n" && scalar != "\t" && scalar != "\r"
         case .format, .lineSeparator, .paragraphSeparator: return true
         default: return false
+        }
+    }
+
+    /// Joiners and emoji tags are inert only within an emoji grapheme. They are
+    /// still forbidden by destination(_:), as are all other Unicode format characters.
+    private static func joinedEmoji(_ character: Character) -> Bool {
+        let scalars = character.unicodeScalars
+        guard scalars.first?.properties.isEmoji == true else { return false }
+        let formats = scalars.filter(unsafeScalar)
+        return !formats.isEmpty && formats.allSatisfy {
+            $0.value == 0x200D || (0xE0020...0xE007F).contains($0.value)
         }
     }
 
@@ -170,6 +184,23 @@ struct ChatRichText: Equatable {
             throw Failure.unsupported
         }
 
+        private mutating func appendStyled(_ value: String, style: (String) -> Span, to spans: inout [Span]) throws {
+            var start = value.startIndex
+            for index in value.indices where joinedEmoji(value[index]) {
+                if start < index {
+                    try countNode()
+                    spans.append(style(String(value[start..<index])))
+                }
+                try countNode()
+                spans.append(.text(String(value[index])))
+                start = value.index(after: index)
+            }
+            if start < value.endIndex {
+                try countNode()
+                spans.append(style(String(value[start...])))
+            }
+        }
+
         mutating func inline(_ line: Substring) throws -> [Span] {
             var spans: [Span] = []
             var rest = line
@@ -200,16 +231,26 @@ struct ChatRichText: Equatable {
                     guard !label.isEmpty, label.utf8.count <= 512 else { throw Failure.unsupported }
                     let close = try linkEnd(suffix)
                     let raw = suffix[suffix.index(after: suffix.startIndex)..<close]
-                    guard let url = destination(String(raw)), let host = url.host else { throw Failure.unsupported }
-                    span = .link(label: String(label), url: url, host: host.lowercased())
                     next = suffix[suffix.index(after: close)...]
+                    if raw.contains(where: joinedEmoji) {
+                        span = .text(String(rest[..<next.startIndex]))
+                    } else {
+                        guard let url = destination(String(raw)), let host = url.host else { throw Failure.unsupported }
+                        span = label.contains(where: joinedEmoji)
+                            ? .text(String(rest[..<next.startIndex]))
+                            : .link(label: String(label), url: url, host: host.lowercased())
+                    }
                 } else if (first == "h" || first == "H"), rest.prefix(8).lowercased() == "https" + "://",
                           rest.startIndex == line.startIndex || line[line.index(before: rest.startIndex)].isWhitespace {
                     var raw = rest.prefix { !$0.isWhitespace && !"，。！？、；）】<>".contains($0) }
                     while let last = raw.last, ".,;!?".contains(last) { raw = raw.dropLast() }
-                    guard let url = destination(String(raw)), let host = url.host else { throw Failure.unsupported }
-                    span = .link(label: String(raw), url: url, host: host.lowercased())
                     next = rest[raw.endIndex...]
+                    if raw.contains(where: joinedEmoji) {
+                        span = .text(String(raw))
+                    } else {
+                        guard let url = destination(String(raw)), let host = url.host else { throw Failure.unsupported }
+                        span = .link(label: String(raw), url: url, host: host.lowercased())
+                    }
                 } else {
                     rest = rest.dropFirst()
                     continue
@@ -218,8 +259,15 @@ struct ChatRichText: Equatable {
                     try countNode()
                     spans.append(.text(String(line[start..<rest.startIndex])))
                 }
-                try countNode()
-                spans.append(span)
+                switch span {
+                case .bold(let value):
+                    try appendStyled(value, style: Span.bold, to: &spans)
+                case .code(let value):
+                    try appendStyled(value, style: Span.code, to: &spans)
+                default:
+                    try countNode()
+                    spans.append(span)
+                }
                 rest = next
                 start = next.startIndex
             }

@@ -336,16 +336,19 @@ final class ConversationModel {
     private var notices: [DraftKey: Notice] = [:]
     private var streamNotice: Notice?
     private var drafts: [DraftKey: DraftState] = [:]
-    // Only the text and completed batches belong to a draft. Outstanding imports belong to one editor lifetime.
+    // Only the text and completed batches belong to a draft. Outstanding imports belong to
+    // their original draft key so a switch or reconnect cannot silently lose a decoded picture.
     private(set) var editorID = UUID()
     private(set) var pictureIssue: String?
-    private var imports = 0
-    private var importTail: Task<Void, Never>?
+    private var imports: [DraftKey: Int] = [:]
+    private var importTails: [DraftKey: Task<Void, Never>] = [:]
     private var capability: AnpaiAPI.ImageCapability?
     private var capabilityID = UUID()
+    private(set) var pictureCapabilityFailure: String?
     private(set) var originals: [String: [ChatPicture]] = [:]
     private var deliveryByTurn: [TurnKey: AnpaiAPI.ImageDelivery] = [:]
     private var sentTurns: [TurnKey: String] = [:]
+    private var retriedPictureRows: Set<String> = []
     private var restartIssue: [String: String] = [:]
 
     var draftPictures: [ChatPicture] { selectedDraftKey.flatMap { drafts[$0]?.pictures } ?? [] }
@@ -354,20 +357,24 @@ final class ConversationModel {
         guard let session = selectedSession, session.bot_id == selectedBotID else { return "先启动会话" }
         return !canType || session.state == "ended" ? "这个会话只读" : nil
     }
+    private var currentImports: Int { selectedDraftKey.flatMap { imports[$0] } ?? 0 }
     var pictureBlock: String? {
-        if imports > 0 { return "正在检查图片" }
+        if currentImports > 0 { return "正在检查图片" }
         guard !draftPictures.isEmpty else { return nil }
         if let issue = pictureAccessIssue { return issue }
         guard let capability else { return "还不能确认能否看图" }
         return capability.block(draftPictures)
     }
+    var canRetryPictureCapability: Bool {
+        !draftPictures.isEmpty && capability == nil && pictureCapabilityFailure != nil &&
+            pictureAccessIssue == nil && currentImports == 0
+    }
     private func resetEditor() {
         editorID = UUID()
-        imports = 0
-        importTail = nil
         pictureIssue = nil
         capability = nil
         capabilityID = UUID()
+        pictureCapabilityFailure = nil
     }
 
     @discardableResult
@@ -375,17 +382,23 @@ final class ConversationModel {
         guard !sources.isEmpty else { return nil }
         if let reason = pictureAccessIssue { pictureIssue = reason; return nil }
         guard let key = selectedDraftKey else { return nil }
-        let editor = editorID, previous = importTail
-        imports += 1
+        let editor = editorID
+        let previous = importTails[key]
+        imports[key, default: 0] += 1
         let task = Task { [weak self] in
             await previous?.value
-            guard self?.editorID == editor else { return }
             let result: Result<[ChatPicture], Error>
             do { result = .success(try await PictureSource.batch(sources)) }
             catch { result = .failure(error) }
-            guard let self, self.editorID == editor, self.selectedDraftKey == key else { return }
-            defer { self.imports -= 1 }
-            if let reason = self.pictureAccessIssue { self.pictureIssue = reason; return }
+            guard let self else { return }
+            defer {
+                if let count = self.imports[key], count > 1 { self.imports[key] = count - 1 }
+                else { self.imports[key] = nil; self.importTails[key] = nil }
+            }
+            if self.selectedDraftKey == key, self.editorID == editor, let reason = self.pictureAccessIssue {
+                self.pictureIssue = reason
+                return
+            }
             do {
                 var state = self.drafts[key] ?? DraftState()
                 let all = state.pictures + (try result.get())
@@ -396,17 +409,26 @@ final class ConversationModel {
                 state.pictures = all
                 state.version += 1
                 self.drafts[key] = state
-                self.pictureIssue = nil
-                await self.refreshPictures()
+                if self.selectedDraftKey == key {
+                    self.pictureIssue = nil
+                    await self.refreshPictures()
+                }
             } catch {
-                self.pictureIssue = (error as? PictureError)?.reason ?? "图片读取失败，请重新选择"
+                // A result for an editor the person already left is not shown on the new draft.
+                // A valid picture still landed in its original draft above.
+                if self.editorID == editor, self.selectedDraftKey == key {
+                    self.pictureIssue = (error as? PictureError)?.reason ?? "图片读取失败，请重新选择"
+                }
             }
         }
-        importTail = task
+        importTails[key] = task
         return task
     }
 
-    func waitForPictures() async { await importTail?.value }
+    func waitForPictures() async {
+        guard let key = selectedDraftKey else { return }
+        await importTails[key]?.value
+    }
 
     func removePicture(_ id: UUID) {
         guard let key = selectedDraftKey, var state = drafts[key], pictureAccessIssue == nil,
@@ -435,9 +457,19 @@ final class ConversationModel {
         let request = UUID()
         capabilityID = request
         capability = nil
-        let value = try? await client.get(["v1", "sessions", session, "images", "capability"], as: AnpaiAPI.ImageCapability.self)
-        guard capabilityID == request, selectedSessionID == session else { return }
-        capability = value
+        do {
+            let value = try await client.get(["v1", "sessions", session, "images", "capability"], as: AnpaiAPI.ImageCapability.self)
+            guard capabilityID == request, selectedSessionID == session else { return }
+            capability = value
+            pictureCapabilityFailure = nil
+        } catch {
+            guard capabilityID == request, selectedSessionID == session else { return }
+            capability = nil
+            pictureCapabilityFailure = error is URLError ? "连不上本机服务" : "看图能力读取失败"
+        }
+    }
+    func retryPictureCapability() async {
+        await refreshPictures()
     }
 
     private func recordDelivery(_ turn: AnpaiAPI.SessionTurn) {
@@ -449,9 +481,14 @@ final class ConversationModel {
             }
         }
         let state = deliveryByTurn[key]?.state
-        if let mid = sentTurns[key], state == .delivered || (turn.state == "succeeded" && state != .rejected) {
-            originals.removeValue(forKey: mid)
-            sentTurns.removeValue(forKey: key)
+        if let mid = sentTurns[key] {
+            let settled = state == .delivered
+                || (turn.state == "succeeded" && state != .rejected)
+                || (["failed", "interrupted"].contains(turn.state) && (state == .pending || state == .unconfirmed))
+            if settled {
+                originals.removeValue(forKey: mid)
+                sentTurns.removeValue(forKey: key)
+            }
         }
     }
 
@@ -466,9 +503,13 @@ final class ConversationModel {
         await loadHistory(session)
     }
 
+    func showsPictureRetry(_ row: History) -> Bool {
+        row.source?.session_id == selectedSessionID && pictureDelivery(row)?.state == .rejected
+            && !retriedPictureRows.contains(row.id)
+    }
     func retryPictures(_ row: History) async {
-        guard let session = selectedSession, row.source?.session_id == session.id,
-              pictureDelivery(row)?.state == .rejected, row.failedBody == nil, canSend,
+        guard let session = selectedSession, showsPictureRetry(row),
+              row.failedBody == nil, canSend,
               let refs = row.source?.message.images, !refs.isEmpty else { return }
         let editor = editorID
         do {
@@ -477,8 +518,12 @@ final class ConversationModel {
                 for ref in refs { pictures.append(try await client.original(ref, session: session.id)) }
             }
             guard editorID == editor, canSend, await canRetryPictures(pictures, session: session.id),
-                  canSend, pictureDelivery(row)?.state == .rejected else { return }
-            await submitNew(row.text, to: session, pictures: pictures)
+                  canSend, showsPictureRetry(row) else { return }
+            let sent = await submitNew(row.text, to: session, pictures: pictures)
+            if sent {
+                retriedPictureRows.insert(row.id)
+                originals.removeValue(forKey: row.id)
+            }
         } catch {
             if editorID == editor { pictureIssue = "图片读取失败，请重读后再试" }
         }
@@ -489,6 +534,7 @@ final class ConversationModel {
     private var journal: [String: [String]] = [:] {
         didSet { sessionDefaults?.set(journal, forKey: Self.journalKey) }
     }
+    private static let restartIssueText = "上次图片消息未确认，请核对历史，未送达需重新添加图片"
     private func checkJournal(_ session: String, records: [AnpaiAPI.SessionMessage]) {
         guard let entry = journal[session], let mid = entry.first, pendingSends[session] == nil else { return }
         if records.contains(where: { $0.session_id == session && $0.message.mid == mid &&
@@ -498,8 +544,23 @@ final class ConversationModel {
             journal[session] = nil
             restartIssue[session] = nil
         } else {
-            restartIssue[session] = "上次图片消息未确认，请核对历史，未送达需重新添加图片"
+            restartIssue[session] = Self.restartIssueText
+            // A complete history without this mid proves the service never received it.
+            // Keep the warning for this visit, but do not ask again on every restart.
+            if !records.contains(where: { $0.session_id == session && $0.message.mid == mid }) {
+                journal[session] = nil
+            }
         }
+    }
+    var restartIssueNotice: String? {
+        guard let session = selectedSessionID, draftPictures.isEmpty else { return nil }
+        return restartIssue[session]
+    }
+    var canDismissRestartIssue: Bool { restartIssueNotice != nil }
+    func dismissRestartIssue() {
+        guard let session = selectedSessionID else { return }
+        restartIssue[session] = nil
+        if journal[session] != nil { journal[session] = nil }
     }
 
     private var selectedDraftKey: DraftKey? {
@@ -552,6 +613,9 @@ final class ConversationModel {
     private enum InboxFeedbackCategory { case checking, recovered, readFailed, resumeRejected, resumeUnknown }
     private var inboxFeedbackCategory: InboxFeedbackCategory?
     var inboxFeedback: String?
+    var inboxRecoveryConfirmation: String? {
+        inboxFeedbackCategory == .recovered ? inboxFeedback : nil
+    }
     var inboxReadFailed = false
     var inboxChecking = false
     private var busyConversations: Set<DraftKey> = []
@@ -770,7 +834,7 @@ final class ConversationModel {
     /// or an ended one, there is nothing to send to and the start button in the top bar is the way on.
     var sendBlockedReason: String? {
         if let issue = pictureIssue ?? pictureBlock { return issue }
-        if let session = selectedSessionID, draftPictures.isEmpty, let issue = restartIssue[session] { return issue }
+        if let issue = restartIssueNotice { return issue }
         guard canType, !canSend, !draftPictures.isEmpty || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let state = selectedSession?.state, state != "ended" else { return nil }
         if connection != .connected { return "连上本机服务后再发" }
@@ -1376,6 +1440,7 @@ final class ConversationModel {
             }
             if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
                 if failures == 0 { checkJournal(id, records: records) }
+                else if journal[id] != nil, pendingSends[id] == nil { restartIssue[id] = Self.restartIssueText }
                 for (turn, kind) in restored {
                     recordDelivery(turn)
                     applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state)
@@ -1419,6 +1484,7 @@ final class ConversationModel {
             if !Task.isCancelled && selectedSessionID == id && generation == historyGeneration {
                 historyRead = .failed
                 setNotice("对话历史读取失败", category: .history, for: draftKey(for: id))
+                if journal[id] != nil, pendingSends[id] == nil { restartIssue[id] = Self.restartIssueText }
             }
         }
         if !Task.isCancelled, selectedSessionID == id, generation == historyGeneration {
@@ -1620,21 +1686,39 @@ final class ConversationModel {
         echoes.removeAll { $0.id == mid }
         originals[mid] = nil
         setNotice(nil, category: .send, for: DraftKey(botID: echo.botID, sessionID: echo.sessionID))
-        await submitNew(echo.text, to: session, pictures: pictures)
+        _ = await submitNew(echo.text, to: session, pictures: pictures)
     }
-    private func submitNew(_ text: String, to session: AnpaiAPI.Session, pictures: [ChatPicture], clearedVersion: Int? = nil) async {
+    @discardableResult
+    private func submitNew(_ text: String, to session: AnpaiAPI.Session, pictures: [ChatPicture], clearedVersion: Int? = nil) async -> Bool {
         let mid = UUID().uuidString
         if !pictures.isEmpty { originals[mid] = pictures }
         echoes.append(Echo(id: mid, botID: session.bot_id, sessionID: session.id, text: text, phase: .sending))
-        await submit(text, mid: mid, sessionID: session.id, botID: session.bot_id, clearedVersion: clearedVersion)
+        return await submit(text, mid: mid, sessionID: session.id, botID: session.bot_id, clearedVersion: clearedVersion)
+    }
+    private static func pictureRejectionReason(_ rejection: APIImageRejection) -> String {
+        let base = rejection.index.map { "第 \($0 + 1) 张图片未通过检查" } ?? "图片未通过检查"
+        if let raw = rejection.reason?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            return base + "：" + String(DisplayText.clean(raw).prefix(160))
+        }
+        return base + "，请重新添加"
     }
     /// Busy ends with the receipt; the history read that follows runs without it.
-    private func submit(_ text: String, mid: String, sessionID: String, botID: String, clearedVersion: Int?) async {
+    private func submit(_ text: String, mid: String, sessionID: String, botID: String, clearedVersion: Int?) async -> Bool {
         let conversationKey = DraftKey(botID: botID, sessionID: sessionID)
-        guard beginBusy(conversationKey) else { failEcho(mid); return }
-        var delivered: String?
+        guard beginBusy(conversationKey) else { failEcho(mid); return false }
         do {
             _ = try await acquire(sessionID)
+        } catch {
+            if originals[mid] != nil {
+                let reason = leaseStatus ?? (connection != .connected ? "连不上本机服务，请稍后再试" : "这个会话暂时发不了消息")
+                await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
+            } else { failEcho(mid) }
+            endBusy(conversationKey)
+            return false
+        }
+        var delivered: String?
+        var sent = false
+        do {
             let pictures = originals[mid] ?? []
             let images = try await client.upload(pictures, session: sessionID)
             var ref: AnpaiAPI.Ref?
@@ -1650,12 +1734,18 @@ final class ConversationModel {
             }
             pendingSends[sessionID] = pending
             delivered = await performSend(pending)
+            sent = delivered != nil || pendingSends[sessionID]?.input.mid == mid
+        } catch let rejection as APIImageRejection {
+            if originals[mid] != nil {
+                let reason = Self.pictureRejectionReason(rejection)
+                await restoreRefusedPictures(mid, key: conversationKey, clearedVersion: clearedVersion, reason: reason)
+            } else { failEcho(mid) }
         } catch {
             // No message request exists yet, so even a lost chunk response is safe to start over.
             if originals[mid] != nil {
                 let reason: String
                 switch error {
-                case APIClientError.remote(_, "IMAGE_REJECTED"): reason = "图片未通过检查，请重新添加"
+                case APIClientError.remote(_, "IMAGE_REJECTED"): reason = "第 1 张图片未通过检查，请重新添加"
                 case APIClientError.remote(429, _): reason = "待发图片太多，稍后再试"
                 default: reason = "图片没传完，请重新发送"
                 }
@@ -1664,6 +1754,7 @@ final class ConversationModel {
         }
         endBusy(conversationKey)
         if let turn = delivered { await loadHistory(sessionID); poll(sessionID, turn) }
+        return sent
     }
     func copyUnconfirmed(_ mid: String, write: (String) -> Void) {
         guard let echo = currentEchoes.first(where: { $0.id == mid && $0.phase == .sendUnconfirmed }) else { return }
@@ -1714,10 +1805,26 @@ final class ConversationModel {
                 }
                 input.images = fresh
             }
-            let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: input, key: pending.key, lease: handle, as: AnpaiAPI.SessionSendReceipt.self)
+            let receipt = try await client.write(["v1", "sessions", pending.sessionID, "messages"], body: input, key: pending.key, lease: handle,
+                                                 reportImageRejection: pending.input.images != nil, as: AnpaiAPI.SessionSendReceipt.self)
             if completeSend(pending, message: receipt.message, turn: receipt.turn) { return receipt.turn.id }
             // A receipt for another message confirms nothing: check once, the same request stays.
             return pendingSends[pending.sessionID]?.key == pending.key ? await reconcileUnknownSend(pending) : nil
+        } catch let rejection as APIImageRejection {
+            if retry {
+                // Refusal of a replay cannot disprove an earlier successful write.
+                return await reconcileUnknownSend(pending)
+            }
+            if pending.input.images != nil {
+                let reason = Self.pictureRejectionReason(rejection)
+                await restoreRefusedPictures(pending.input.mid, key: pending.draftKey,
+                                             clearedVersion: pending.clearedVersion, reason: reason)
+                return nil
+            }
+            pendingSends.removeValue(forKey: pending.sessionID)
+            await checkLease(pending.sessionID)
+            failEcho(pending.input.mid)
+            return nil
         } catch let error as APIClientError {
             if rejected(error) {
                 if pending.input.images != nil, case .remote(_, let code) = error {
@@ -1726,7 +1833,7 @@ final class ConversationModel {
                         return await reconcileUnknownSend(pending)
                     }
                     if code == "IMAGE_CAPABILITY_CHANGED" || code == "IMAGE_REJECTED" {
-                        let reason = code == "IMAGE_CAPABILITY_CHANGED" ? "这个会话的看图能力变了，请重新确认" : "图片未通过检查，请重新添加"
+                        let reason = code == "IMAGE_CAPABILITY_CHANGED" ? "这个会话的看图能力变了，请重新确认" : "第 1 张图片未通过检查，请重新添加"
                         await restoreRefusedPictures(pending.input.mid, key: pending.draftKey,
                                                      clearedVersion: pending.clearedVersion, reason: reason)
                         return nil
@@ -1746,7 +1853,7 @@ final class ConversationModel {
         if pendingSends[session]?.input.mid == mid { pendingSends[session] = nil }
         if journal[session]?.first == mid { journal[session] = nil }
         guard let version = clearedVersion, drafts[key]?.version == version,
-              selectedDraftKey != key || imports == 0, let pictures = originals.removeValue(forKey: mid) else {
+              selectedDraftKey != key || (imports[key] ?? 0) == 0, let pictures = originals.removeValue(forKey: mid) else {
             echoes[index].failure = reason
             failEcho(mid)
             return

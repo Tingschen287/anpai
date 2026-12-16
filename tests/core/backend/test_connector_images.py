@@ -191,6 +191,25 @@ class ImageWiringTests(unittest.TestCase):
                 self.assertEqual(self.store.get_turn(followup)['state'], 'succeeded')
                 self.assertEqual(self.received()['launch'], 'resume')
 
+    def test_kimi_bare_version_is_scoped_to_acp(self):
+        for cli, name, banner, expected in [
+                ('acp', 'kimi', '2.6.3', '2.6.3'),
+                ('acp', 'kimi', '2.6.3-beta', None),
+                ('acp', 'kimi', 'other 2.6.3', None),
+                ('codex', 'codex', '2.6.3', None)]:
+            with self.subTest(cli=cli, banner=banner):
+                path = self.bin / name
+                path.write_text(f'#!{sys.executable}\nprint({banner!r})\n')
+                self.assertEqual(self.registry()[cli].version, expected)
+
+    def test_jpeg_sent_to_cli_is_complete_and_can_be_decoded_again(self):
+        self.session('grok')
+        self.submit(text='图文')
+        normalized = NORMAL[1]['data']
+        self.assertEqual(self.received()['pictures'][1], ['image/jpeg', hashlib.sha256(normalized).hexdigest()])
+        self.assertEqual(normalized, test_images.jpeg(13, 7))
+        self.assertEqual(process_image(normalized)['data'], normalized)
+
     def test_version_downgrade_and_unknown_banner_invalidate_binding(self):
         self.session('codex')
         path = self.bin / 'codex'

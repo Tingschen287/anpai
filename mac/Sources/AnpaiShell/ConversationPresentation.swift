@@ -501,7 +501,7 @@ extension ConversationModel {
         if connection == .unavailable { return .offline }
         if selectedSession?.state == "unknown" { return .interrupted }
         if leaseStatus != nil { return .lease }
-        if canResumeInbox || inboxFeedback != nil || inboxChecking { return .inbox }
+        if canResumeInbox || inboxChecking || (inboxFeedback != nil && inboxRecoveryConfirmation == nil) { return .inbox }
         if unreadableMessages > 0 && !unreadableMessagesRereading { return .missing }
         return nil
     }

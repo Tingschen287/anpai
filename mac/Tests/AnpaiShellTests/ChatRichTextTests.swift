@@ -171,6 +171,24 @@ import Testing
         }
     }
 
+    @Test func joinedEmojiKeepsTheSurroundingReplyRich() throws {
+        let emoji = "👩‍💻"
+        let target = try #require(URL(string: "https://example.org/docs"))
+        let source = "**开头\(emoji)结尾** [文档](\(target.absoluteString))\n- 下一项 \(emoji)"
+        let document = try #require(Rich.parse(source))
+        #expect(document.blocks == [
+            .paragraph([.bold("开头"), .text(emoji), .bold("结尾"), .text(" "),
+                        .link(label: "文档", url: target, host: "example.org")]),
+            .item("•", [.text("下一项 \(emoji)")]),
+        ])
+        let flag = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}"
+        #expect(Rich.parse("**旗\(flag)帜**")?.blocks == [.paragraph([.bold("旗"), .text(flag), .bold("帜")])])
+        let label = "[\(emoji)](\(target.absoluteString))"
+        #expect(Rich.parse("**说明** \(label)")?.blocks == [.paragraph([.bold("说明"), .text(" "), .text(label)])])
+        #expect(Rich.parse(source + "\u{202e}") == nil)
+        #expect(Rich.destination("https://example.org/%E2%80%8D") == nil)
+    }
+
     @Test func hostileOrIncompleteContentCannotCreateControls() {
         let link = "[链接](https://example.org)"
         for value in ["!" + link, "<script>" + link + "</script>", "<img src='https://example.org/a'>",

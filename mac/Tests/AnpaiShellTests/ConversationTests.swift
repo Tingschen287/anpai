@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import Darwin
 import SwiftUI
+import LiangUI
 import Testing
 @testable import AnpaiShell
 
@@ -1926,6 +1927,25 @@ private enum BackoffIssueScope {
         }
     }
 
+    @Test func aSignedAnswerRemovesTheRowWithTheSubmitButton() async throws {
+        let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
+        let open = model.decisions[0]
+        let kept = [open.id]
+        let before = try #require(DecisionRow.pendingRows(model.decisions, kept: kept).first)
+        #expect(before == .card(open))
+        #expect(DecisionRow.showsOptions(open))
+
+        model.choose("是", for: open.id)
+        await model.answer(open, option: "是")
+
+        let answered = model.decisions[0]
+        #expect(answered.id == open.id && answered.state == "answered")
+        #expect(!DecisionRow.showsOptions(answered))
+        let rows = DecisionRow.pendingRows(model.decisions, kept: kept)
+        #expect(rows.first == .departed(answered))
+        #expect(!rows.contains { $0.id == before.id })
+    }
+
     @Test func aConfirmedAnswerLeavesItsLineInPlace() async throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         model.choose("是", for: "d1")
@@ -2961,9 +2981,136 @@ extension ConversationTests {
                                   "trust": "external", "route": "escalate", "triage": NSNull()]
         let missing = try decoded(AnpaiAPI.Event.self, row)
         #expect(ChatRoster.eventSummary(missing) == nil)
+        row["triage"] = ["summary": " \n\t ", "category": "test", "urgency": "normal"]
+        let blankSummary = try decoded(AnpaiAPI.Event.self, row)
+        #expect(ChatRoster.eventSummary(blankSummary) == nil)
         row["triage"] = ["summary": "收到试用需求", "category": "test", "urgency": "normal"]
         let received = try decoded(AnpaiAPI.Event.self, row)
         #expect(ChatRoster.eventSummary(received) == "收到试用需求")
+    }
+
+    @Test func rosterSearchDispatchesReturnAndEscapeThroughItsFieldEditor() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let lead = try #require(model.selectedBot)
+        model.bots += (1...6).map { index in
+            var bot = lead
+            bot.id = "worker-\(index)"
+            bot.name = index < 3 ? "开发\(index)" : "同事\(index)"
+            bot.type = "worker"
+            return bot
+        }
+        let preferences = ShellPreferences(defaults: nil)
+        let state = ShellState(preferences: preferences)
+        let host = chatHost(ConversationList(store: ProjectStore(snapshot: .fixture), preferences: preferences,
+                                             state: state, model: model, decisionsShown: .constant(false),
+                                             eventsShown: .constant(false), railWidth: 56))
+        let editor = NSTextView()
+        func field() -> NSTextField? {
+            func search(_ view: NSView) -> NSTextField? {
+                if let field = view as? NSTextField, field.accessibilityIdentifier() == "bot-search" { return field }
+                return view.subviews.lazy.compactMap(search).first
+            }
+            return search(host)
+        }
+        func openSearch(_ query: String) throws -> NSTextField {
+            let open = try #require(chatElements(host)["bot-search-open"])
+            try #require(open.accessibilityPerformPress?() == true)
+            _ = chatElements(host)
+            let control = try #require(field())
+            control.stringValue = query
+            control.delegate?.controlTextDidChange?(Notification(name: NSControl.textDidChangeNotification, object: control))
+            _ = chatElements(host)
+            return control
+        }
+        func command(_ action: Selector, on field: NSTextField) -> Bool {
+            field.delegate?.control?(field, textView: editor, doCommandBy: action) == true
+        }
+
+        var control = try openSearch("开发")
+        #expect(command(#selector(NSResponder.moveDown(_:)), on: control))
+        #expect(command(#selector(NSResponder.insertNewline(_:)), on: control))
+        #expect(model.selectedBotID == "worker-2" && state.route.leadID == "worker-2")
+
+        control = try openSearch("开发")
+        #expect(chatElements(host)["lead-worker-3"] == nil)
+        #expect(command(#selector(NSResponder.cancelOperation(_:)), on: control))
+        #expect(chatElements(host)["lead-worker-3"] != nil && field() == nil)
+        #expect(model.selectedBotID == "worker-2" && state.route.leadID == "worker-2")
+
+        control = try openSearch("没有这个名字")
+        #expect(command(#selector(NSResponder.insertNewline(_:)), on: control))
+        #expect(model.selectedBotID == "worker-2")
+    }
+
+    @Test func historySelectorLeavesEscapeToTheNativeMenu() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s0")))
+        let state = ShellState(preferences: ShellPreferences(defaults: nil))
+        let host = chatHost(MainColumn(store: ProjectStore(snapshot: .fixture), state: state, showsContext: true,
+                                       accent: .clear, ink: .clear, conversation: model, decisionsShown: false,
+                                       toggleContext: {}))
+        #expect(chatElements(host)["conversation-history"] != nil)
+        #expect(host.window == nil && model.selectedSessionID == "s1")
+
+        // A windowless host cannot track a popup. Guard the native Menu that owns Escape.
+        let source = try chatSource("MainColumn")
+        let menu = try #require(source.range(of: "Menu {"))
+        let label = try #require(source.range(of: ".accessibilityIdentifier(\"conversation-history\")",
+                                             range: menu.lowerBound..<source.endIndex))
+        let body = source[menu.lowerBound..<label.lowerBound]
+        #expect(body.contains("ForEach(choices, id: \\.id)") && body.contains("conversation.selectSession(session.id)"))
+        #expect(!body.contains(".keyboardShortcut") && !body.contains(".onExitCommand"))
+    }
+
+    @Test func eventWorkAndSettingsRoundTripKeepsTheChatRouteAndProject() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let name = "ChatRoute.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let preferences = ShellPreferences(defaults: defaults)
+        preferences.contextVisible = true
+        let state = ShellState(preferences: preferences)
+        state.select(leadID: "bot")
+        state.select(nodeID: "chat-node")
+        let route = state.route
+        let project = GraphProjectMemory.defaults(defaults)
+        project.save("example-project")
+
+        let store = ProjectStore(snapshot: .fixture)
+        var events = false
+        let list = chatHost(ConversationList(store: store, preferences: preferences, state: state, model: model,
+                                             decisionsShown: .constant(false),
+                                             eventsShown: Binding(get: { events }, set: { events = $0 }), railWidth: 56))
+        let rings = ShellRingState()
+        let rail = chatHost(RailView(quota: SyntheticQuotaModel(), ringState: rings,
+                                     ringActions: ShellRingActions(state: rings, preferences: preferences) {},
+                                     preferences: preferences, state: state, returnToChat: { events = false }))
+        func press(_ id: String, in host: NSView) throws {
+            let button = try #require(chatElements(host)[id])
+            try #require(button.accessibilityPerformPress?() == true)
+        }
+        func projectVisible() -> Bool {
+            ChatLayout.showsProject(width: 1440, preference: preferences.contextVisible,
+                                    events: !state.showsWork && events)
+        }
+
+        try press("event-section", in: list)
+        #expect(events && !projectVisible())
+        try press("work-section", in: rail)
+        #expect(state.showsWork && projectVisible())
+        try press("open-settings", in: rail)
+        #expect(state.showsSettings && state.showsWork)
+        SettingsPresentation().requestClose(state: state, model: PluginSettingsModel(client: model.client))
+        #expect(!state.showsSettings && state.showsWork)
+        try press("section-conversation", in: rail)
+        #expect(!state.showsWork && events)
+        try press("section-conversation", in: rail)
+        #expect(!events && projectVisible())
+        #expect(state.route == route && ShellPreferences(defaults: defaults).route == route)
+        #expect(project.load() == "example-project")
     }
 
     @Test func chatHistoryMenuAndStartBelongToThisPerson() async throws {
@@ -3228,6 +3375,39 @@ extension ConversationTests {
     }
 }
 
+private func chatSource(_ name: String) throws -> String {
+    let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell")
+    return try String(contentsOf: sources.appendingPathComponent(name + ".swift"), encoding: .utf8)
+}
+
+@MainActor private func chatHost<Content: View>(_ content: Content) -> NSHostingView<Content> {
+    NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+    let host = NSHostingView(rootView: content)
+    host.frame = NSRect(x: 0, y: 0, width: 1100, height: 700)
+    return host
+}
+
+@MainActor private func chatElements(_ host: NSView) -> [String: AnyObject] {
+    host.layoutSubtreeIfNeeded()
+    RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+    host.layoutSubtreeIfNeeded()
+    var elements: [String: AnyObject] = [:]
+    func visit(_ node: AnyObject, depth: Int) {
+        guard depth < 50 else { return }
+        if let id = node.accessibilityIdentifier?(), !id.isEmpty { elements[id] = node }
+        if node.accessibilityRole?() == .button {
+            if let label = node.accessibilityLabel?(), !label.isEmpty { elements[label] = node }
+            if let title = node.accessibilityTitle?(), !title.isEmpty { elements[title] = node }
+        }
+        for child in (node.accessibilityChildren?() ?? nil) ?? [] {
+            visit(child as AnyObject, depth: depth + 1)
+        }
+    }
+    visit(host, depth: 0)
+    return elements
+}
+
 /// Only alters synthetic GET responses, including the response to a lost POST.
 private actor RecoveryReads: APITransport {
     enum Fault { case unavailable, session, mid, thread, body, turn, none }
@@ -3364,6 +3544,154 @@ extension ConversationTests {
         for state in ["cancel_pending", "unknown", "interrupted", "succeeded"] {
             #expect(!ChatInput.canStop(state: state, elapsed: .seconds(1)))
             #expect((ChatMessage.phase(state) == "已停止") == (state == "interrupted"))
+        }
+    }
+
+    @Test func switchingSessionsClearsTheReaderAnchor() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.sessions.append(try decoded(AnpaiAPI.Session.self, session("s2")))
+        let (host, previous) = try chatHostWithReaderAwayFromBottom(model)
+        model.selectSession("s2", load: false)
+        _ = chatElements(host)
+        let current = try #require(chatScrollView(in: host))
+        #expect(current !== previous)
+        #expect(current.contentView.bounds.origin.y == 0)
+        #expect(chatElements(host)["conversation-new-messages"] == nil)
+    }
+
+    @Test func reconnectKeepsTheSameReadingPosition() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let (host, scroll) = try chatHostWithReaderAwayFromBottom(model)
+        let offset = scroll.contentView.bounds.origin.y
+        model.connection = .unavailable
+        _ = chatElements(host)
+        #expect(chatScrollView(in: host) === scroll)
+        #expect(abs(scroll.contentView.bounds.origin.y - offset) < 1)
+        await model.checkConnection()
+        await model.waitForCalibrations()
+        #expect(model.connection == .connected)
+        _ = chatElements(host)
+        #expect(chatScrollView(in: host) === scroll)
+        #expect(abs(scroll.contentView.bounds.origin.y - offset) < 1)
+        #expect(await transport.requests.allSatisfy { $0.httpMethod == "GET" })
+    }
+
+    private func chatHostWithReaderAwayFromBottom(_ model: ConversationModel) throws -> (NSHostingView<ConversationView>, NSScrollView) {
+        model.history = (1...35).map { .init(id: "m\($0)", text: "消息 \($0)", outgoing: true) }
+        let host = chatHost(ConversationView(model: model))
+        _ = chatElements(host)
+        let scroll = try #require(chatScrollView(in: host))
+        let document = try #require(scroll.documentView)
+        // SwiftUI does not size the native document in a detached host. Give that same document
+        // an extent so the clip view can hold a nonzero reading position without a window.
+        if document.frame.height == 0 {
+            document.setFrameSize(CGSize(width: scroll.contentSize.width, height: 2_000))
+        }
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 150))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try #require(abs(scroll.contentView.bounds.origin.y - 150) < 1)
+        return (host, scroll)
+    }
+
+    private func chatScrollView(in view: NSView) -> NSScrollView? {
+        if let scroll = view as? NSScrollView { return scroll }
+        return view.subviews.lazy.compactMap { chatScrollView(in: $0) }.first
+    }
+
+    @Test func stopButtonAndCommandPeriodShareOneGuardedAction() async throws {
+        let (model, transport, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        model.turns = [.init(id: "t1", sessionID: "s1")]
+        let host = chatHost(ConversationView(model: model))
+        let id = "conversation-stop-s1-t1"
+        let early = try #require(chatElements(host)[id])
+        #expect(early.isAccessibilityEnabled?() == false)
+        #expect(await transport.requests.allSatisfy { $0.url?.lastPathComponent != "interrupt" })
+
+        // The shortcut belongs to the very Button whose press goes through the running-turn guard.
+        let source = try chatSource("ConversationViews")
+        let guardStart = try #require(source.range(of: "guard armedStop == key"))
+        let action = try #require(source.range(of: ".keyboardShortcut(\".\", modifiers: .command)",
+                                              range: guardStart.lowerBound..<source.endIndex))
+        let control = source[guardStart.lowerBound..<action.upperBound]
+        #expect(control.contains("await model.interrupt()") && control.contains("} label: {"))
+        #expect(!control.contains("Button {"))
+
+        try await BoundedWait.until("stop button armed", limit: .seconds(3)) { @MainActor in
+            while chatElements(host)[id]?.isAccessibilityEnabled?() != true {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let armed = try #require(chatElements(host)[id])
+        try #require(armed.accessibilityPerformPress?() == true)
+        try await BoundedWait.until("stop request") {
+            while await !transport.requests.contains(where: { $0.url?.lastPathComponent == "interrupt" }) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        #expect(await transport.requests.filter { $0.url?.lastPathComponent == "interrupt" }.count == 1)
+    }
+
+    @Test func resumeBannerWaitsForConfirmationAndKeepsRetry() async throws {
+        let (model, transport, proof, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        let host = chatHost(ConversationView(model: model))
+        let resume = try #require(chatElements(host)["conversation-resume"])
+        try #require(resume.accessibilityPerformPress?() == true)
+        _ = chatElements(host)
+        #expect(host.window == nil)
+        #expect(await transport.requests.allSatisfy { $0.httpMethod == "GET" })
+        #expect(await proof.calls.isEmpty)
+
+        // SwiftUI presents the native dialog only in a window.
+        let source = try chatSource("ConversationViews")
+        #expect(source.contains("Button(\"接着聊\") { confirmResume = true }"))
+        let dialog = try #require(source.range(of: "isPresented: $confirmResume) {"))
+        let confirm = try #require(source.range(of: ".accessibilityIdentifier(\"conversation-confirm-resume\")",
+                                               range: dialog.lowerBound..<source.endIndex))
+        #expect(source[dialog.lowerBound..<confirm.lowerBound].contains("await model.resume()"))
+        await transport.loseResume()
+        await model.resume()
+        #expect(model.retryResumeAvailable)
+        let retryHost = chatHost(ConversationView(model: model))
+        let retry = try #require(chatElements(retryHost)["再试一次"])
+        try #require(retry.accessibilityPerformPress?() == true)
+        try await BoundedWait.until("resume retry") {
+            while await transport.requests.filter({ $0.url?.lastPathComponent == "resume" }).count < 2 {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        let writes = await transport.requests.filter { $0.url?.lastPathComponent == "resume" }
+        #expect(writes[0].value(forHTTPHeaderField: "Idempotency-Key") == writes[1].value(forHTTPHeaderField: "Idempotency-Key"))
+    }
+
+    @Test func continuedInboxAndMissingHistoryAreBothVisible() async throws {
+        let (model, transport, _, token) = try setup("unknown")
+        defer { try? FileManager.default.removeItem(at: token) }
+        await transport.prepareInboxRecovery()
+        await model.resume()
+        model.sessions[model.sessions.count - 1].state = "idle"
+        model.unreadableMessages = 1
+        #expect(model.chatBanner == .inbox)
+
+        await model.resumeInbox()
+
+        #expect(await transport.inboxDeliveries == 1)
+        #expect(model.inboxFeedback?.hasPrefix("已接着送") == true)
+        #expect(model.chatBanner == .missing)
+        let host = chatHost(ConversationView(model: model))
+        let elements = chatElements(host)
+        #expect(elements["conversation-inbox-recovered"] != nil)
+        let reread = try #require(elements["conversation-history-reread"] ?? elements["重新读取"],
+                                  "visible controls: \(elements.keys.sorted())")
+        let previous = await transport.requests.filter { $0.url?.lastPathComponent == "messages" }.count
+        try #require(reread.accessibilityPerformPress?() == true)
+        try await BoundedWait.until("history reread from the missing-history notice") {
+            while await transport.requests.filter({ $0.url?.lastPathComponent == "messages" }).count == previous {
+                try await Task.sleep(for: .milliseconds(10))
+            }
         }
     }
 

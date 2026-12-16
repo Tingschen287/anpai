@@ -222,6 +222,30 @@ struct ContrastTests {
         }
     }
 
+    @Test func chatInkMeetsAAOnCompositedSidebar() throws {
+        let linearRGB = try #require(CGColorSpace(name: CGColorSpace.extendedLinearSRGB))
+        let linearSpace = try #require(NSColorSpace(cgColorSpace: linearRGB))
+        for dark in [false, true] {
+            let sidebar = NSColor(ChatPalette.sidebar(dark, fill: .translucent))
+            // Bound the native material with black and white, and include the shell's own backdrop.
+            for space in [NSColorSpace.sRGB, linearSpace] {
+                let tint = try #require(sidebar.usingColorSpace(space))
+                for backdrop in [Color.black, ShellPalette.background(dark), Color.white] {
+                    let base = try #require(NSColor(backdrop).usingColorSpace(space))
+                    let a = tint.alphaComponent
+                    let components = [a * tint.redComponent + (1 - a) * base.redComponent,
+                                      a * tint.greenComponent + (1 - a) * base.greenComponent,
+                                      a * tint.blueComponent + (1 - a) * base.blueComponent, 1]
+                    let blend = Color(nsColor: NSColor(colorSpace: space, components: components, count: components.count))
+                    for ink in ChatPalette.Ink.allCases {
+                        let ratio = try contrast(ChatPalette.ink(ink, dark: dark), blend)
+                        #expect(ratio >= 4.5, "\(ink) on \(backdrop), \(space), dark=\(dark): \(ratio)")
+                    }
+                }
+            }
+        }
+    }
+
     /// Status text reaches 4.5 on its own hint fill and on every regular surface (the disabled fill only
     /// ever carries the disabled ink). Every status object carries both words and a mark, and the four
     /// marks differ.

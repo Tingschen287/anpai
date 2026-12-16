@@ -1,0 +1,71 @@
+{
+  "cli": "acp",
+  "version": "2.6.3",
+  "model": "jwipc/k3.1-pro",
+  "launch": "new",
+  "method": "Anpai Backend, production ACP connector and real CLI HOME. Isolated ledger and empty workspace per synthetic image. ACP confirmed the requested model and image capability before prompt dispatch. sha256 covers normalized bytes.",
+  "cases": [
+    {
+      "cli": "acp",
+      "model": "jwipc/k3.1-pro",
+      "launch": "new",
+      "format": "image/png",
+      "original_sha256": "9929a749f3dde68b62cd8f00d24b77d1ca95235d12727dd1fee1a612a9c92da8",
+      "sha256": "9929a749f3dde68b62cd8f00d24b77d1ca95235d12727dd1fee1a612a9c92da8",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "expected": [
+        "9868",
+        "三角形"
+      ],
+      "verified_at": "2026-12-16T04:05:12.800256+00:00",
+      "mode": "bound",
+      "answer": "9868，三角形",
+      "argv": [
+        [
+          "<home>/.kimi-code/bin/kimi",
+          "--model",
+          "jwipc/k3.1-pro",
+          "acp"
+        ]
+      ],
+      "version": "2.6.3",
+      "state": "succeeded",
+      "image_capability": true,
+      "model_binding": [
+        "jwipc/k3.1-pro"
+      ],
+      "passed": true
+    },
+    {
+      "cli": "acp",
+      "model": "jwipc/k3.1-pro",
+      "launch": "new",
+      "format": "image/jpeg",
+      "original_sha256": "edd6b968a4c35baccc09d1dd60c28130525eabe6e46db19697a778c95af1185b",
+      "sha256": "55a885ef487a9615c9ae61411ed91f0cb2b47fd659f400b01226b66309904f7c",
+      "prompt": "图里的数字和形状是什么？只回答数字和形状",
+      "expected": [
+        "4688",
+        "圆形"
+      ],
+      "verified_at": "2026-12-16T04:05:02.071533+00:00",
+      "mode": "bound",
+      "answer": "4688，圆形",
+      "argv": [
+        [
+          "<home>/.kimi-code/bin/kimi",
+          "--model",
+          "jwipc/k3.1-pro",
+          "acp"
+        ]
+      ],
+      "version": "2.6.3",
+      "state": "succeeded",
+      "image_capability": true,
+      "model_binding": [
+        "jwipc/k3.1-pro"
+      ],
+      "passed": true
+    }
+  ]
+}

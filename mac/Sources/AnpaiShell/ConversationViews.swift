@@ -271,7 +271,10 @@ enum DecisionRow {
     enum PendingRow: Identifiable, Equatable {
         case card(AnpaiAPI.Decision), departed(AnpaiAPI.Decision)
         var id: String {
-            switch self { case .card(let decision), .departed(let decision): decision.id }
+            switch self {
+            case .card(let decision): "open-" + decision.id
+            case .departed(let decision): "departed-" + decision.id
+            }
         }
     }
 
@@ -953,7 +956,7 @@ struct ConversationView: View {
             if let status = model.pictureDelivery(row.body), let line = ChatInput.deliveryLine(status) {
                 HStack {
                     Text(verbatim: line).fixedSize(horizontal: false, vertical: true)
-                    if status.state == .rejected, row.body.source?.session_id == model.selectedSessionID {
+                    if model.showsPictureRetry(row.body) {
                         Button("再试一次") { Task { await model.retryPictures(row.body) } }
                             .disabled(!model.canSend || row.body.failedBody != nil)
                     } else if status.state == .unconfirmed {
@@ -1173,7 +1176,7 @@ struct ConversationView: View {
                             .accessibilityIdentifier("conversation-resume-inbox")
                     }
                 }
-                if let feedback = model.inboxFeedback {
+                if let feedback = model.inboxFeedback, model.inboxRecoveryConfirmation == nil {
                     HStack {
                         Text(feedback)
                         Spacer()
@@ -1390,6 +1393,20 @@ struct ConversationView: View {
                             try? await Task.sleep(for: .seconds(1))
                             if !Task.isCancelled { emphasis = 0 }
                         }
+                    if model.canRetryPictureCapability {
+                        if let failure = model.pictureCapabilityFailure {
+                            Text("看图能力没读到：\(failure)").font(.system(size: Metrics.chatNote))
+                                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                        }
+                        Button("重新确认看图") { Task { await model.retryPictureCapability() } }
+                            .buttonStyle(.plain).font(.system(size: Metrics.chatNote))
+                            .accessibilityIdentifier("conversation-picture-capability-retry")
+                    }
+                    if model.restartIssueNotice != nil {
+                        Button("不再提示") { model.dismissRestartIssue() }
+                            .buttonStyle(.plain).font(.system(size: Metrics.chatNote))
+                            .accessibilityIdentifier("conversation-restart-dismiss")
+                    }
                 }
                 Spacer(minLength: 0)
                 actions
@@ -1422,6 +1439,12 @@ struct ConversationView: View {
                 notices.font(.system(size: Metrics.chatNote)).padding(10)
                     .frame(width: ChatLayout.readingWidth(width))
                     .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 12))
+            }
+            if let confirmation = model.inboxRecoveryConfirmation {
+                StatusLabel(ChatStatus(.success, confirmation))
+                    .font(.system(size: Metrics.chatNote))
+                    .padding(.vertical, Space.xs)
+                    .accessibilityIdentifier("conversation-inbox-recovered")
             }
             timeline
             footer

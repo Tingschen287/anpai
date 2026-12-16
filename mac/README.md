@@ -15,10 +15,13 @@ macOS 15 原生 SwiftUI 外壳。项目与节点只经 n075 的 Unix socket 读�
 
 ```bash
 export ANPAI_LIANG_PATH=/path/to/liang
+export ANPAI_SWIFT_SCRATCH=/path/to/prefetched-swift-cache
 scripts/package/build-app.sh
 # 无界面检查：包结构、签名、Info.plist、服务状态和数据重启
 tests/package/check-app.sh
 ```
+
+打包前将 `ANPAI_SWIFT_SCRATCH` 指向预取的离线 Swift 缓存，脚本设了 `GIT_ALLOW_PROTOCOL=file`，缺少缓存时会因无法从 GitHub 拉依赖而失败。
 
 脚本先构建 Swift release，打包窗口、`core/`、运行所需契约、账本 schema 和
 `bin/anpai`，默认用 `codesign -s -` 做 ad-hoc 签名。也可向构建脚本传入以
