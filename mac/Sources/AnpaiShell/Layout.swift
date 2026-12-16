@@ -18,3 +18,20 @@ public struct ColumnLayout: Equatable, Sendable {
 
     public static func defaultsContext(width: CGFloat) -> Bool { width >= 1600 }
 }
+
+enum EventCenterLayout {
+    static func isCompact(width: CGFloat) -> Bool { width < 640 }
+
+    static func detailWidth(width: CGFloat) -> CGFloat {
+        min(720, ChatLayout.readingWidth(width))
+    }
+}
+
+enum WorkBoardLayout {
+    static let maxCardWidth: CGFloat = 280
+
+    static func columnWidth(available: CGFloat, count: Int, spacing: CGFloat) -> CGFloat {
+        precondition(count > 0)
+        return max(220, (available - spacing * CGFloat(count - 1)) / CGFloat(count))
+    }
+}

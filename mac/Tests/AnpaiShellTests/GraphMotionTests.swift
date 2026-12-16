@@ -25,6 +25,26 @@ import Testing
         #expect(size(GraphActionStatus(phase: .idle) {}).height == 0)
     }
 
+    @Test func panelActionsMapStatusAndRetryAndUseMotionWithoutAWindow() throws {
+        let failure = PanelActionFailure(APIClientError.remote(status: 409, code: "CONFLICT"))
+        let success = try result(status: "succeeded", executed: true)
+        #expect(PanelActionPhase.idle.statusMessage == nil)
+        #expect(PanelActionPhase.running.statusMessage == "提交中…")
+        #expect(PanelActionPhase.succeeded(success).statusMessage == success.message)
+        #expect(PanelActionPhase.failed(failure).statusMessage == failure.message)
+        #expect(PanelActionPhase.failed(failure).hasFailure)
+        #expect(!PanelActionPhase.running.hasFailure)
+        for file in ["GraphPanelView.swift", "PluginPanelView.swift"] {
+            let code = try source(file)
+            #expect(code.contains(".transition(Motion.insert(.micro))"))
+            #expect(code.contains(".contentTransition(Motion.content(.text))"))
+        }
+        let panel = try source("PluginPanelView.swift")
+        #expect(panel.contains("Button(\"再试一次\", action: retry).buttonStyle(TextButtonStyle())"))
+        #expect(Motion.describe(.insert(.micro), reduced: true) == .passage(.fade))
+        #expect(Motion.describe(.banner, reduced: true) != .passage(.drop))
+    }
+
     // MARK: H4 — 保存 while it saves
 
     /// The timing is `LoadingSlotRule`'s, tested in `MotionTests`; this is what the button shows either way.

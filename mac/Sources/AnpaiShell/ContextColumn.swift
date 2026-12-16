@@ -1,8 +1,7 @@
+import AppKit
 import SwiftUI
 
 public struct ContextColumn: View {
-    let store: ProjectStore
-    let state: ShellState
     /// Owned by the shell so an in-flight submit keeps its key while the right
     /// column is collapsed and rebuilt.
     let actions: PanelActionStore
@@ -16,13 +15,11 @@ public struct ContextColumn: View {
     private let ownsPanels: Bool
     @Environment(\.colorScheme) private var scheme
 
-    init(store: ProjectStore, state: ShellState, actions: PanelActionStore,
+    init(store _: ProjectStore, state _: ShellState, actions: PanelActionStore,
          panels: SidebarPanelStore? = nil,
          pluginSettings: PluginSettingsModel? = nil,
          openSettings: ((SettingsSection) -> Void)? = nil,
          close: @escaping () -> Void) {
-        self.store = store
-        self.state = state
         self.actions = actions
         self.pluginSettings = pluginSettings
         self.openSettings = openSettings
@@ -42,23 +39,16 @@ public struct ContextColumn: View {
 
     public var body: some View {
         let dark = scheme == .dark
-        let chat = state.route.section == .conversation && !state.showsWork
         VStack(spacing: 0) {
             HStack(spacing: Space.xxs) {
-                Text(chat ? "关联项目" : "项目").font(.system(size: chat ? Metrics.chatTitle : 15, weight: .semibold))
+                Text("关联项目").font(.system(size: Metrics.chatTitle, weight: .semibold))
                     .accessibilityIdentifier("context-title")
-                Spacer()
-                if chat {
-                    ChatIconButton("arrow.clockwise", help: "重新读取", action: reload)
-                    ChatIconButton("xmark", help: "收起关联项目", action: collapse)
-                } else {
-                    SmallIconButton("arrow.clockwise", help: "重新读取", action: reload)
-                    SmallIconButton("xmark", help: "收起", action: collapse)
-                }
+                Spacer(minLength: 0)
+                ChatIconButton("arrow.clockwise", help: "重新读取", action: reload)
+                ChatIconButton("xmark", help: "收起关联项目", action: collapse)
             }
             .padding(.leading, Space.m).padding(.trailing, Space.xs)
-            .frame(height: chat ? Metrics.chatHeader : Metrics.header)
-            .background { if chat { Color.clear.contentShape(Rectangle()).gesture(WindowDragGesture()) } }
+            .chatTitleBar()
             .overlay(alignment: .bottom) { Hairline() }
 
             let graphClosed = Self.showsGraphAccess(panels)
@@ -66,47 +56,48 @@ public struct ContextColumn: View {
             // check) starts then, once. The loading slot lies over it and only covers it while its
             // words keep their minimum stay.
             Group {
-            if panels.loading && panels.entries.isEmpty && !graphClosed {
-                Color.clear
-            } else if panels.entries.isEmpty && !graphClosed {
-                Text(panels.hasError ? "面板读取失败" : "暂无面板")
-                    .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: Space.m) {
-                        if panels.hasError {
-                            Text("面板读取失败").font(.caption).foregroundStyle(ShellPalette.soft(dark))
+                if panels.entries.isEmpty && !graphClosed {
+                    if panels.hasError {
+                        VStack(alignment: .leading, spacing: Space.xs) {
+                            readFailure("面板读取失败")
                         }
-                        if graphClosed {
-                            GraphAccessLine(graph: panels.graph, openSettings: openSettings)
-                                .font(.system(size: 12))
-                                .task { await panels.graph.run() }
-                        }
-                        ForEach(panels.entries) { entry in
-                            switch entry {
-                            case .panel(let panel):
-                                if panel.id == GraphPanelStore.panelKey {
-                                    GraphPanelView(panel: panel, graph: panels.graph, actions: actions,
-                                                   openSettings: openSettings)
-                                } else {
-                                    PluginPanelView(panel: panel, actions: actions)
+                        .padding(Space.m)
+                    } else if panels.loading {
+                        Color.clear
+                    } else {
+                        Text("暂无面板").foregroundStyle(ShellPalette.soft(dark))
+                    }
+                } else {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: Space.m) {
+                            if panels.hasError { readFailure("面板读取失败") }
+                            if graphClosed {
+                                GraphAccessLine(graph: panels.graph, openSettings: openSettings)
+                                    .task { await panels.graph.run() }
+                            }
+                            ForEach(panels.entries) { entry in
+                                switch entry {
+                                case .panel(let panel):
+                                    if panel.id == GraphPanelStore.panelKey {
+                                        GraphPanelView(panel: panel, graph: panels.graph, actions: actions,
+                                                       openSettings: openSettings)
+                                    } else {
+                                        PluginPanelView(panel: panel, actions: actions)
+                                    }
+                                case .failure(let failure):
+                                    VStack(alignment: .leading, spacing: Space.xxs) {
+                                        Text(verbatim: failure.title).fontWeight(.semibold)
+                                        readFailure(failure.message)
+                                    }
                                 }
-                            case .failure(let failure):
-                                VStack(alignment: .leading, spacing: Space.xxs) {
-                                    Text(verbatim: failure.title).font(.system(size: 13, weight: .semibold))
-                                    Text(verbatim: failure.message).font(.system(size: 12))
-                                        .foregroundStyle(ShellPalette.soft(dark))
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
                             }
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(Space.m)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(Space.m)
                 }
             }
-            }
+            .font(.system(size: 12))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 LoadingSlot(owner: ObjectIdentifier(panels), reading: panels.loading && panels.entries.isEmpty && !graphClosed) {
@@ -116,9 +107,7 @@ public struct ContextColumn: View {
             }
         }
         .frame(maxHeight: .infinity)
-        .background {
-            if chat { ChatSidebarFill() } else { ShellPalette.background(dark) }
-        }
+        .background { ChatSidebarFill() }
         .overlay(alignment: .leading) { Hairline(vertical: true) }
         .task {
             let env = ProcessInfo.processInfo.environment
@@ -134,9 +123,47 @@ public struct ContextColumn: View {
         }
     }
 
+    private func readFailure(_ message: String) -> some View {
+        VStack(alignment: .leading, spacing: Space.xs) {
+            Text(verbatim: message).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+            Button("重新读取", action: reload).buttonStyle(TextButtonStyle())
+        }
+    }
+
     /// When settings closed project access the service hides the project panel
     /// itself; the column still says so and offers the way back.
     static func showsGraphAccess(_ panels: SidebarPanelStore) -> Bool {
         panels.graph.closedForSettings && !panels.entries.contains { $0.id == GraphPanelStore.panelKey }
+    }
+}
+
+/// A successful copy keeps its button and location, even when clicked again
+/// before the receipt has gone away.
+struct CopyFeedbackButton: View {
+    let title: String
+    let text: String
+    @State private var receipt: UUID?
+
+    var body: some View {
+        Button {
+            NSPasteboard.general.clearContents()
+            if NSPasteboard.general.setString(text, forType: .string) { receipt = UUID() }
+        } label: {
+            ZStack {
+                Text(title).hidden().accessibilityHidden(true)
+                Text("已复制").hidden().accessibilityHidden(true)
+                Text(receipt == nil ? title : "已复制")
+                    .contentTransition(Motion.content(.text))
+                    .animation(Motion.animation(.micro), value: receipt != nil)
+            }
+        }
+        .buttonStyle(TextButtonStyle())
+        .fixedSize()
+        .task(id: receipt) {
+            guard let current = receipt else { return }
+            do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+            if receipt == current { receipt = nil }
+        }
+        .onChange(of: text) { _, _ in receipt = nil }
     }
 }
