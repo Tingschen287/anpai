@@ -54,7 +54,10 @@ public struct ShellView: View {
                     RailView(quota: quota, ringState: ringState, ringActions: ringActions,
                              preferences: preferences, state: state,
                              pendingDecisions: conversation.showsPendingDecisionDot,
-                             returnToChat: { eventsShown = false; decisionsShown = false })
+                             returnToChat: {
+                                 conversation.closeExpandedDecision()
+                                 eventsShown = false; decisionsShown = false
+                             })
                         .frame(width: layout.rail)
                     if state.showsBoard {
                         // The board takes the columns' place; its own back button (and Esc)
@@ -86,7 +89,7 @@ public struct ShellView: View {
                         } else if eventsShown && state.route.section == .conversation {
                             EventCenterView(model: conversation.events, decisions: conversation.decisions, bots: conversation.bots,
                                             openSettings: { settingsPresentation.open($0, state: state) }) { id in
-                                conversation.focusedDecisionID = id
+                                conversation.focusDecisionFromEvent(id)
                                 eventsShown = false; decisionsShown = true
                             }
                             // The event center keeps its shared header. Align its title with the chat list.
@@ -190,8 +193,16 @@ public struct ShellView: View {
         .ignoresSafeArea(.container, edges: chat ? .top : [])
         .environment(\.colorScheme, preferences.appearance.colorScheme)
         .preferredColorScheme(preferences.appearance.colorScheme)
-        .onChange(of: state.route.section) { _, _ in decisionsShown = false; eventsShown = false }
-        .onChange(of: state.route.nodeID) { _, id in if id != nil { decisionsShown = false; eventsShown = false } }
+        .onChange(of: state.route.section) { _, _ in
+            conversation.closeExpandedDecision()
+            decisionsShown = false; eventsShown = false
+        }
+        .onChange(of: state.route.nodeID) { _, id in
+            if id != nil {
+                conversation.closeExpandedDecision()
+                decisionsShown = false; eventsShown = false
+            }
+        }
         .task {
             let env = ProcessInfo.processInfo.environment
             if env["ANPAI_RENDER"] == nil && env["ANPAI_RENDER_QUOTA"] == nil && env["ANPAI_RENDER_LIVE"] == nil {

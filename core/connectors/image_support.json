@@ -1,0 +1,5 @@
+{
+  "version": 1,
+  "note": "Executors that have been proven, in an isolated environment with synthetic pictures, to pass two different pictures to the model in order. A row is used only when every evidence file under this directory exists with the recorded sha256 and at least one has kind isolated_recognition. Help text, argument parsing, exit codes or previews are not evidence. Unit 11 only tested synthetic CLI transport, which enables no combinations. Unit 12 must supply image-evidence/<cli>-<version>-<model>-<launch>.json with SHA-256 for each verified row. Codex empty stdin additionally requires evidence of kind isolated_image_only. No unverified image counts, launch modes or formats may be enabled.",
+  "combinations": []
+}

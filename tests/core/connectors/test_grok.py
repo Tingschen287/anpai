@@ -308,6 +308,68 @@ class GrokTests(InterruptChecks, unittest.TestCase):
     def payloads(events, kind):
         return [e["data"]["payload"] for e in events if e["data"].get("kind") == kind]
 
+    def test_image_preflight_failure_closes_pipe_before_spawn(self):
+        images = mock.Mock()
+        images.paths.return_value = ["/one.png"]
+        self.session._rerun_input_guard = guard = mock.Mock()
+        prompt = self.cli._write_prompt("图")
+        self.addCleanup(self.cli._discard, prompt)
+        with (mock.patch.object(self.cli, "_write_prompt", return_value=prompt),
+              mock.patch("core.connectors.grok.subprocess.Popen") as launch):
+            self.session.external = True
+            with self.assertRaisesRegex(ConnectorError, "EXTERNAL_ISOLATION_UNAVAILABLE"):
+                self.cli.send(self.session, "external", "图", images=images, **self.lease())
+            self.session.external = False
+            self.authority.valid = False
+            with self.assertRaises(ConnectorError):
+                self.cli.send(self.session, "stale", "图", images=images, **self.lease())
+            images.paths.assert_not_called()
+            self.authority.valid = True
+            images.check.side_effect = ConnectorError("IMAGES_NOT_DELIVERED")
+            with self.assertRaisesRegex(ConnectorError, "IMAGES_NOT_DELIVERED"):
+                self.cli.send(self.session, "changed", "图", images=images, **self.lease())
+            launch.assert_not_called()
+        guard.expect.assert_called_once_with(len("图".encode()))
+        self.assertEqual(images.method_calls, [mock.call.paths(), mock.call.check_size("图".encode()),
+                                              mock.call.check()])
+        self.assertEqual((prompt.read_fd, prompt.fd), (None, None))
+        self.assertEqual(self.session.state, "idle")
+        self.assertIsNone(self.session.turn)
+
+    def test_image_only_prompt_passes_write_gate_before_pipe_eof(self):
+        fake = """
+import json, sys
+from pathlib import Path
+args = sys.argv
+assert Path(args[args.index("--prompt-file") + 1]).read_bytes() == b""
+print(json.dumps(dict(type="end", sessionId=args[args.index("--session-id")+1], stopReason="end_turn")))
+"""
+        self.cli.command = (sys.executable, "-c", fake)
+        images = mock.Mock()
+        images.paths.return_value = ["/one.png"]
+        with mock.patch.object(self.gate, "write", wraps=self.gate.write) as write:
+            turn = self.cli.send(self.session, "only", "", images=images, **self.lease())
+            self.turns.append(turn)
+            self.assertEqual(turn.wait(5), "succeeded")
+            write.assert_called_once_with(turn, mock.ANY, b"", check_running=True)
+        images.check_size.assert_called_once_with(b"")
+        self.assertEqual(images.check.call_count, 2)  # Pre-spawn and first write.
+
+    def test_image_rejection_requires_explicit_error_in_either_protocol(self):
+        from core.connectors.grok import _GrokTurn
+        self.session.native_id = "synthetic-native"
+        for code in ("unsupported_image", "other"):
+            for output, record in (
+                ("streaming-json", dict(type="error", code=code, message="unsupported_image")),
+                ("streaming-messages-json", dict(type="result", session_id=self.session.native_id,
+                     is_error=True, subtype="error_during_execution", error=dict(code=code))),
+            ):
+                with self.subTest(code=code, output=output):
+                    turn = _GrokTurn("images", self.session, output_format=output)
+                    turn.images = mock.Mock()
+                    self.cli._map(turn, record)
+                    self.assertEqual(turn.images.reject.called, code == "unsupported_image")
+
     def test_messages_version_selection_refreshes_after_binary_replacement(self):
         for version, exit_code, expected in (
             ("grok 2.0.13 (c886b8920efa, public 1.0.104) [unified]", 0, "streaming-messages-json"),

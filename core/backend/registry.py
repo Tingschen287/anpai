@@ -385,7 +385,7 @@ def _valid(schema, value):
     if isinstance(value, (int, float)) and not isinstance(value, bool) and not (
             schema.get('minimum', value) <= value <= schema.get('maximum', value)):
         return False
-    if isinstance(value, list) and (len(value) < schema.get('minItems', 0)
+    if isinstance(value, list) and (len(value) < schema.get('minItems', 0) or len(value) > schema.get('maxItems', len(value))
                                     or not all(_valid(schema.get('items', {}), v) for v in value)):
         return False
     if isinstance(value, dict):

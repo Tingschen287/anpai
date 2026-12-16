@@ -166,6 +166,7 @@ if __name__ == "__main__" and sys.argv[1:2] == ["exec"]:
 from concurrent.futures import ThreadPoolExecutor
 import tempfile
 import unittest
+from unittest import mock
 
 from core.connectors import ConnectorError, LeaseGate, Session
 from core.connectors.codex import BYPASS, CodexConnector
@@ -225,6 +226,72 @@ class CodexTests(InterruptChecks, unittest.TestCase):
         if not path.exists():
             return []
         return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_image_flags_cannot_absorb_resume_id_or_stdin(self):
+        images = mock.Mock()
+        images.paths.return_value = ["/one image.png", "/two.jpg"]
+        for native in (None, "synthetic-native"):
+            with self.subTest(native=native):
+                self.session.native_id = native
+                argv = self.cli._argv(self.session, images)
+                start = argv.index("--image")
+                self.assertEqual(argv[start:start + 5],
+                                 ["--image", "/one image.png", "--image", "/two.jpg", "--json"])
+                self.assertEqual("resume" in argv, bool(native))
+                self.assertEqual(argv[-2:] if native else argv[-1:], [native, "-"] if native else ["-"])
+
+    def test_image_paths_fenced_and_checked_before_spawn(self):
+        images = mock.Mock()
+        images.paths.return_value = ["/one.png"]
+        self.session._rerun_input_guard = guard = mock.Mock()
+        with mock.patch("core.connectors.codex.subprocess.Popen") as launch:
+            self.session.external = True
+            with self.assertRaisesRegex(ConnectorError, "EXTERNAL_ISOLATION_UNAVAILABLE"):
+                self.cli.send(self.session, "external", "图", images=images, **self.lease())
+            self.session.external = False
+            self.authority.valid = False
+            with self.assertRaises(ConnectorError):
+                self.cli.send(self.session, "stale", "图", images=images, **self.lease())
+            images.paths.assert_not_called()
+            self.authority.valid = True
+            images.check.side_effect = ConnectorError("IMAGES_NOT_DELIVERED")
+            with self.assertRaisesRegex(ConnectorError, "IMAGES_NOT_DELIVERED"):
+                self.cli.send(self.session, "changed", "图", images=images, **self.lease())
+            launch.assert_not_called()
+        guard.expect.assert_called_once_with(len("图\n".encode()))
+        self.assertEqual(images.method_calls, [mock.call.paths(), mock.call.check_size("图\n".encode()),
+                                              mock.call.check()])
+        self.assertEqual(self.session.state, "idle")
+        self.assertIsNone(self.session.turn)
+
+    def test_image_only_stdin_write_is_fenced_and_empty(self):
+        fake = """
+import json, sys
+assert sys.argv[-1] == "-"
+assert sys.stdin.buffer.read() == b""
+print(json.dumps(dict(type="thread.started", thread_id="synthetic-native")))
+print(json.dumps(dict(type="turn.completed")))
+"""
+        self.cli.command = (sys.executable, "-c", fake)
+        images = mock.Mock()
+        images.paths.return_value = ["/one.png"]
+        with mock.patch.object(self.gate, "write", wraps=self.gate.write) as write:
+            turn = self.cli.send(self.session, "only", "", images=images, **self.lease())
+            self.turns.append(turn)
+            self.assertEqual(turn.wait(5), "succeeded")
+            write.assert_called_once_with(turn, mock.ANY, b"", check_running=True)
+        images.check_size.assert_called_once_with(b"")
+        self.assertEqual(images.check.call_count, 2)  # Pre-spawn and first write.
+
+    def test_image_rejection_requires_explicit_terminal_code(self):
+        from core.connectors import Turn
+        self.session.native_id = "synthetic-native"
+        for code in ("unsupported_image", "other"):
+            turn = Turn("images", self.session)
+            turn.images = mock.Mock()
+            error = dict(code=code, message="unsupported_image")
+            self.cli._map(turn, dict(type="turn.failed", error=error), {"denials": []})
+            self.assertEqual(turn.images.reject.called, code == "unsupported_image")
 
     def test_usage_only_has_no_native_clock_on_start_or_resume(self):
         from unittest.mock import patch

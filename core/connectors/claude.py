@@ -80,7 +80,12 @@ class LeaseGate:
                 with self.hold(turn.session.id, lease_id, generation, principal, turn.session.resource_id):
                     if check_running and turn.state != "running":
                         raise ConnectorError("INPUT_CANCELLED")
+                    images = getattr(turn, 'images', None) if check_running else None
+                    if images is not None and not turn.image_write_started:
+                        images.check()
                     sent = os.write(fd, data)
+                    if images is not None:
+                        turn.image_write_started = True
                     if guard is not None:
                         guard.wrote(sent)
                     if on_write is not None:
@@ -245,6 +250,8 @@ class Turn:
     events: queue.Queue = field(default_factory=queue.Queue)
     native_timing: "NativeTurnTiming | None" = None
     result_key: tuple | None = None
+    images: object | None = field(default=None, repr=False)
+    image_write_started: bool = False
     codex_timing: CodexTiming | None = field(default=None, repr=False)
 
     def read(self, timeout=None):
@@ -263,13 +270,14 @@ class Turn:
 
 class Connector(Protocol):
     def start(self, session_id, workdir, *, lease_id, generation, principal) -> Session: ...
-    def send(self, session, turn_id, text, *, lease_id, generation, principal) -> Turn: ...
+    def send(self, session, turn_id, text, *, lease_id, generation, principal, images=None) -> Turn: ...
     def interrupt(self, session, *, lease_id, generation, principal) -> Turn: ...
     def resume(self, previous, session_id, *, lease_id, generation, principal,
                confirmed=False, stop_verified=False) -> Session: ...
 
 
 class ClaudeConnector:
+    image_input = True
     external_isolation = "none"  # The service adapter enforces the event workdir and origin.
     external_tools = EXTERNAL_TOOLS
     external_system_prompt = EXTERNAL_SYSTEM_PROMPT
@@ -302,14 +310,11 @@ class ClaudeConnector:
         return claude_executable()
 
     def send(self, session, turn_id, text, *, lease_id, generation, principal, refresh_input_lease=None,
-             restricted_command=None):
-        if not turn_id or not isinstance(text, str) or not text:
+             restricted_command=None, images=None):
+        if images is not None and session.external:
+            raise ConnectorError('EXTERNAL_ISOLATION_UNAVAILABLE')
+        if not turn_id or not isinstance(text, str) or (not text and images is None):
             raise ValueError("turn id and nonempty text required")
-        # One stream-json user message: as plain stdin, Claude Code 2.1.322 frames the text as
-        # piped context, not as the user's own words.
-        prompt = (json.dumps(dict(type="user", message=dict(role="user", content=text),
-                                  parent_tool_use_id=None, session_id=session.native_id or "default"),
-                             ensure_ascii=False) + "\n").encode("utf-8")
         model = session.model or self.model
         if session.external and model and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]*", model):
             raise ValueError("invalid external model")
@@ -323,7 +328,16 @@ class ClaudeConnector:
                 raise ConnectorError("TURN_STOP_UNCONFIRMED")
             if old and old.id == turn_id:
                 raise ConnectorError("CONFLICT")
-            turn = Turn(turn_id, session, lease_id=lease_id, generation=generation, principal=principal)
+            # One stream-json user message: as plain stdin, Claude Code 2.1.322 frames the text as
+            # piped context, not as the user's own words.
+            content = text if images is None else images.blocks('claude-code', text)
+            prompt = (json.dumps(dict(type="user", message=dict(role="user", content=content),
+                                      parent_tool_use_id=None, session_id=session.native_id or "default"),
+                                 ensure_ascii=False) + "\n").encode("utf-8")
+            if images is not None:
+                images.check_size(prompt)
+            turn = Turn(turn_id, session, lease_id=lease_id, generation=generation,
+                        principal=principal, images=images)
             turn._rerun_input_guard = getattr(session, '_rerun_input_guard', None)
             if turn._rerun_input_guard is not None:
                 turn._rerun_input_guard.expect(len(prompt))
@@ -373,6 +387,8 @@ class ClaudeConnector:
                 except (OSError, ValueError):
                     raise ConnectorError('EXTERNAL_WORKDIR_CHANGED',
                                          '隔离目录已改变或不为空，外部会话不启动') from None
+            if images is not None:
+                images.check()
             self.gate.turns[resource] = session.turn = turn
             session.state = "busy"
             # Prompts use stdin, never shell interpolation or process arguments.
@@ -517,6 +533,9 @@ class ClaudeConnector:
             error = raw.get("is_error")
             if type(error) is not bool:
                 raise ValueError("result missing is_error")
+            if error and turn.images is not None and isinstance(raw.get("error"), dict):
+                if raw["error"].get("code") == "unsupported_image":
+                    turn.images.reject()
             claude_result(turn, raw)
             state = ("interrupted" if error else "unknown") if turn.cancel_at is not None else (
                 "failed" if error else "succeeded")
@@ -1051,6 +1070,10 @@ class ClaudeConnector:
                             and not failure and turn.stopped):
                         turn.stop_kind = "cancel_receipt" if turn.state == "interrupted" else "execution_stopped"
                         turn.state, turn.session.state = "interrupted", "idle"
+                    elif (failure == "IMAGES_NOT_DELIVERED" and turn.stopped and turn.images is not None
+                          and not turn.image_write_started and turn.cancel_at is None):
+                        turn.state, turn.session.state = "failed", "idle"
+                        self._emit(turn, "error", dict(state="failed", code=failure))
                     elif failure or abnormal_exit or not turn.result_seen or not turn.stopped:
                         reason = (turn.cleanup_error or
                                   ("background_cleanup_unconfirmed" if turn.cancel_at is not None and not turn.stopped
