@@ -7,7 +7,8 @@ the same exclusive lock and the same 10-minute cooldown record), builds the same
 bundle and isolated E1 service, and seeds synthetic data that exposes layout and motion defects.
 It starts the App once, blocks until the window quits, then stops the service, records the
 cooldown and removes the fixture. `--stop` asks a running trial to quit normally from another
-terminal. Every fixture string here is synthetic; no real name, message or data is written.
+terminal and only reports "已退出" once this round's App is confirmed gone; `--stop --force`
+signals only the PID this launcher recorded, SIGTERM first and SIGKILL five seconds later. Every fixture string here is synthetic; no real name, message or data is written.
 """
 import argparse
 import ctypes
@@ -16,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import signal
 import subprocess
@@ -132,6 +134,46 @@ TASKS = [
 LOCKED_MESSAGE = '屏幕已锁定，界面验收不开跑；解锁后重试'
 UNKNOWN_LOCK_MESSAGE = '无法判断屏幕锁定状态，界面验收不开跑；请检查 ioreg 后重试'
 
+# `--stop` only reports "已退出" once this round's App is confirmed gone; a blocked window must
+# never leave the launcher holding the exclusive queue without saying so.
+STOP_WAIT = 30
+FORCE_GRACE = 5
+POLL_INTERVAL = .5
+BLOCKED_MESSAGE = ('App 没有退出：可能有弹窗或未保存提示挡着。请关掉弹窗后重试，'
+                   '或确认后运行 `hand.py --stop --force`')
+# A PID is only ever signalled after the kernel still shows the very process this round started.
+IDENTITY_MESSAGE = '身份变了，未发信号'
+PROC_PIDTBSDINFO = 3
+MAXCOMLEN = 16  # sys/param.h
+
+
+class ProcBSDInfo(ctypes.Structure):
+    # struct proc_bsdinfo from the macOS SDK's sys/proc_info.h.
+    _fields_ = [
+        ('pbi_flags', ctypes.c_uint32),
+        ('pbi_status', ctypes.c_uint32),
+        ('pbi_xstatus', ctypes.c_uint32),
+        ('pbi_pid', ctypes.c_uint32),
+        ('pbi_ppid', ctypes.c_uint32),
+        ('pbi_uid', ctypes.c_uint32),
+        ('pbi_gid', ctypes.c_uint32),
+        ('pbi_ruid', ctypes.c_uint32),
+        ('pbi_rgid', ctypes.c_uint32),
+        ('pbi_svuid', ctypes.c_uint32),
+        ('pbi_svgid', ctypes.c_uint32),
+        ('rfu_1', ctypes.c_uint32),
+        ('pbi_comm', ctypes.c_char * MAXCOMLEN),
+        ('pbi_name', ctypes.c_char * (2 * MAXCOMLEN)),
+        ('pbi_nfiles', ctypes.c_uint32),
+        ('pbi_pgid', ctypes.c_uint32),
+        ('pbi_pjobc', ctypes.c_uint32),
+        ('e_tdev', ctypes.c_uint32),
+        ('e_tpgid', ctypes.c_uint32),
+        ('pbi_nice', ctypes.c_int32),
+        ('pbi_start_tvsec', ctypes.c_uint64),
+        ('pbi_start_tvusec', ctypes.c_uint64),
+    ]
+
 
 def require(condition, message):
     if not condition:
@@ -178,6 +220,9 @@ def process_executable(pid):
             raise RuntimeError('无法读取进程状态：' + str(exc)) from exc
         lib.proc_pidpath.argtypes = (ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32)
         lib.proc_pidpath.restype = ctypes.c_int
+        lib.proc_pidinfo.argtypes = (ctypes.c_int, ctypes.c_int, ctypes.c_uint64, ctypes.c_void_p,
+                                    ctypes.c_int)
+        lib.proc_pidinfo.restype = ctypes.c_int
         _libproc = lib
     buffer = ctypes.create_string_buffer(4096)
     if _libproc.proc_pidpath(int(pid), buffer, ctypes.sizeof(buffer)) <= 0:
@@ -187,15 +232,154 @@ def process_executable(pid):
     return buffer.value.decode('utf-8', 'replace')
 
 
-def anpai_processes():
+def process_start_time(pid):
+    """(seconds, microseconds) the kernel recorded as this PID's start, or None when it is gone.
+
+    Read the SDK structure only when the kernel returns its exact size. A different size or a
+    value that cannot be a start time raises instead of making an unknown layout look valid.
+    """
+    global _libproc
+    if _libproc is None:
+        process_executable(pid)
+    buffer = ctypes.create_string_buffer(256)
+    written = _libproc.proc_pidinfo(int(pid), PROC_PIDTBSDINFO, 0, buffer, ctypes.sizeof(buffer))
+    if written <= 0:
+        if ctypes.get_errno() == errno.ESRCH:
+            return None
+        raise RuntimeError(f'无法确认进程启动时间（PID {pid}）')
+    expected = ctypes.sizeof(ProcBSDInfo)
+    if written != expected:
+        raise RuntimeError(f'无法确认进程启动时间（PID {pid}）：结构大小不符（{written} / {expected} 字节）')
+    info = ProcBSDInfo.from_buffer_copy(buffer)
+    seconds = info.pbi_start_tvsec
+    microseconds = info.pbi_start_tvusec
+    if not (0 < microseconds < 1_000_000 and 0 < seconds <= time.time() + 60):
+        raise RuntimeError(f'无法确认进程启动时间（PID {pid}）：读到的值不像启动时间')
+    return seconds, microseconds
+
+
+def same_process(pid, executable, start):
+    """True only when this PID still names the very process this round recorded.
+
+    All three must agree: the PID, the kernel's executable path and the kernel's start time. A
+    reused PID keeps the number but never the start time, so it can never read as the original.
+    """
+    current = process_executable(pid)
+    if current is None:
+        return False
+    current_start = process_start_time(pid)
+    if current_start is None:
+        return False
+    return current == executable and current_start == tuple(start)
+
+
+def open_watch_queue():
+    """A kqueue for watching one process, or None when this platform cannot give one."""
+    try:
+        return select.kqueue()
+    except (AttributeError, OSError):
+        return None
+
+
+class ProcessWatch:
+    """One process this round started, watched so that a reused PID is never signalled.
+
+    A kqueue NOTE_EXIT knote is bound to the process object rather than to the number: once the
+    original exits, the knote fires even if the PID has already been handed to another process.
+    Every signal is preceded by a fresh identity check (knote, executable path, start time); when
+    that check cannot be answered the caller gets an error and nothing is sent.
+    """
+
+    def __init__(self, pid, executable, start):
+        self.pid, self.executable, self.start = pid, executable, tuple(start)
+        self.gone = False
+        self.confirmed = False
+        self.unavailable = None
+        self.queue = open_watch_queue()
+        if self.queue is None:
+            self.unavailable = 'kqueue 不可用'
+            return
+        try:
+            self.queue.control([select.kevent(pid, select.KQ_FILTER_PROC,
+                                              select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                              select.KQ_NOTE_EXIT)], 0)
+        except (OSError, AttributeError, ValueError) as exc:
+            self.close()
+            if isinstance(exc, OSError) and exc.errno == errno.ESRCH:
+                self.gone = True
+            else:
+                self.unavailable = str(exc)
+
+    def close(self):
+        if self.queue is not None:
+            try:
+                self.queue.close()
+            except OSError:
+                pass
+            self.queue = None
+
+    def exited(self):
+        """True once the kernel reports that the watched process itself is gone."""
+        if self.gone:
+            return True
+        if self.queue is None:
+            return False
+        try:
+            events = self.queue.control(None, 8, 0)
+        except OSError as exc:
+            raise RuntimeError('无法确认进程是否已退出：' + str(exc)) from exc
+        if any(event.ident == self.pid and event.filter == select.KQ_FILTER_PROC for event in events):
+            self.gone = True
+        return self.gone
+
+    def is_original(self):
+        """True only when this PID still names the recorded process right now; raises when unknown."""
+        if self.exited():
+            return False
+        if self.queue is None:
+            raise RuntimeError('无法监听进程退出：' + (self.unavailable or 'kqueue 不可用'))
+        if not same_process(self.pid, self.executable, self.start):
+            return False
+        self.confirmed = True
+        return True
+
+    def gone_now(self):
+        """True when the recorded process is confirmed gone, False while it still runs.
+
+        Once the watch has been confirmed on the original, the knote alone decides; until then the
+        full identity check runs, so a watch bound to a reused PID can never read as "still ours".
+        """
+        if self.exited():
+            return True
+        if self.confirmed and self.queue is not None:
+            return False
+        return not same_process(self.pid, self.executable, self.start)
+
+    def signal(self, signum):
+        """Signal only the process this round started. False when that is no longer certain."""
+        if not self.is_original() or self.exited():
+            return False
+        signal_process(self.pid, signum)
+        return True
+
+
+def anpai_processes(timeout=10):
     """PID -> executable path for every running Anpai window, from LaunchServices and ps.
 
     Both sources must answer. An unreadable or unparsable process table raises instead of
     returning an empty set: "cannot tell" must never pass for "nothing is running".
     """
     found = {}
+    # A caller that is waiting on a deadline passes its remaining time, so one slow query can
+    # never push a 30 second wait past 30 seconds.
+    deadline = time.monotonic() + timeout
+
+    def budget():
+        return max(.1, deadline - time.monotonic())
+
     try:
-        listed = subprocess.run(['/usr/bin/lsappinfo', 'list'], capture_output=True, text=True, timeout=10)
+        listed = subprocess.run(['/usr/bin/lsappinfo', 'list'], capture_output=True, text=True,
+                                timeout=budget())
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError('无法查询已运行的 App：' + str(exc)) from exc
     if listed.returncode != 0:
@@ -209,7 +393,8 @@ def anpai_processes():
             raise RuntimeError('无法解析已运行的 Anpai App 条目')
         found[int(pid.group(1))] = exe.group(1)
     try:
-        table = subprocess.run(['/bin/ps', '-axo', 'pid=,comm='], capture_output=True, text=True, timeout=10)
+        table = subprocess.run(['/bin/ps', '-axo', 'pid=,comm='], capture_output=True, text=True,
+                               timeout=budget())
     except (OSError, subprocess.SubprocessError) as exc:
         raise RuntimeError('无法查询已运行的 App：' + str(exc)) from exc
     if table.returncode != 0:
@@ -728,61 +913,75 @@ def signal_process(pid, signum):
         pass
 
 
-def settle_app(executable, pid, signals, *, ask, grace=20):
+def settle_app(executable, pid, signals, *, ask, grace=20, start=None):
     """Wait until this round's App is gone. True only when nothing of ours is left running.
 
     The App is looked up by PID and by the process tables, so a window that started before the
-    PID was read is still found and asked to quit. An unreadable process state raises: unknown
-    is never treated as gone.
+    PID was read is still found and asked to quit. Each process is watched through the kernel and
+    every signal is preceded by a fresh identity check, so a PID that has been handed to another
+    process is never signalled. An unreadable process state raises: unknown is never treated as
+    gone.
     """
-    targets = []
-    if pid is not None and process_executable(pid) == executable:
-        targets.append(pid)
+    identities = {}
+    if pid is not None:
+        if start is not None:
+            identities[pid] = tuple(start)
+        elif process_executable(pid) == executable:
+            found = process_start_time(pid)
+            if found is not None:
+                identities[pid] = found
     for other, path in anpai_processes().items():
-        if path == executable and other not in targets:
-            targets.append(other)
-    if not targets:
+        if path == executable and other not in identities:
+            found = process_start_time(other)
+            if found is not None:
+                identities[other] = found
+    if not identities:
         return True
-    asked_at = forced_at = None
-    while True:
-        alive = [item for item in targets if process_executable(item) == executable]
-        if not alive:
-            return not [item for item, path in anpai_processes().items() if path == executable]
-        names = ', '.join(str(item) for item in alive)
-        if forced_at is not None:
-            if time.monotonic() - forced_at > grace:
-                raise RuntimeError('App 未在强制结束后退出（PID ' + names + '）')
-        elif len(signals.received) >= 2:
-            forced_at = time.monotonic()
-            print('App 未响应退出请求，强制结束本轮 App 进程（PID ' + names + '）')
-            for item in alive:
-                signal_process(item, signal.SIGKILL)
-        elif (ask or signals.received) and asked_at is None:
-            asked_at = time.monotonic()
-            print('已请求 App 正常退出（PID ' + names + '）；再按一次 Ctrl-C 强制结束')
-            for item in alive:
-                signal_process(item, signal.SIGTERM)
-        time.sleep(.5)
+    watches = {item: ProcessWatch(item, executable, value) for item, value in identities.items()}
+    try:
+        asked_at = forced_at = None
+        while True:
+            alive = [watch for watch in watches.values() if not watch.gone_now()]
+            if not alive:
+                return not [item for item, path in anpai_processes().items() if path == executable]
+            names = ', '.join(str(watch.pid) for watch in alive)
+            if forced_at is not None:
+                if time.monotonic() - forced_at > grace:
+                    raise RuntimeError('App 未在强制结束后退出（PID ' + names + '）')
+            elif len(signals.received) >= 2:
+                forced_at = time.monotonic()
+                print('App 未响应退出请求，强制结束本轮 App 进程（PID ' + names + '）')
+                for watch in alive:
+                    watch.signal(signal.SIGKILL)
+            elif (ask or signals.received) and asked_at is None:
+                asked_at = time.monotonic()
+                print('已请求 App 正常退出（PID ' + names + '）；再按一次 Ctrl-C 强制结束')
+                for watch in alive:
+                    watch.signal(signal.SIGTERM)
+            time.sleep(.5)
+    finally:
+        for watch in watches.values():
+            watch.close()
 
 
-def wait_for_exit(pid, executable, signals):
+def wait_for_exit(pid, executable, signals, *, start=None):
     """Block until the window quits. A recorded signal asks it to quit normally first."""
-    return settle_app(executable, pid, signals, ask=False)
+    return settle_app(executable, pid, signals, ask=False, start=start)
 
 
-def quiesce(executable, pid, signals):
+def quiesce(executable, pid, signals, *, start=None):
     """Ask this round's App to quit and wait until it is gone, whatever signal was recorded."""
-    return settle_app(executable, pid, signals, ask=True)
+    return settle_app(executable, pid, signals, ask=True, start=start)
 
 
-def settle_round(*, root, service, gate, started, executable, pid, signals):
+def settle_round(*, root, service, gate, started, executable, pid, signals, start=None):
     """Stop the service, record the cooldown and remove the fixture — only after the App is gone.
 
     Returns True when everything was cleaned up. When the App may still be running, or when that
     cannot be established, the service and the fixture are kept and nothing is recorded.
     """
     try:
-        settled = quiesce(executable, pid, signals)
+        settled = quiesce(executable, pid, signals, start=start)
     except (OSError, RuntimeError) as exc:
         print('无法确认 App 是否已退出：' + str(exc), file=sys.stderr)
         settled = False
@@ -815,7 +1014,7 @@ def trial():
             root = Path(tempfile.mkdtemp(prefix='anpai-hand-', dir='/private/tmp'))
             app = root / 'Anpai.app'
             executable = str(app / 'Contents/MacOS/Anpai')
-            service, pid, started, finished = None, None, False, False
+            service, pid, start, started, finished = None, None, None, False, False
             try:
                 subprocess.run([str(ROOT / 'scripts/package/build-app.sh'), str(app)], cwd=ROOT, check=True)
                 signals.check()
@@ -831,8 +1030,12 @@ def trial():
                 started = True
                 launch(app, service, root / 'app.log', root / 'frames.jsonl')
                 pid = wait_launched(app)
+                start = process_start_time(pid)
+                if start is None:
+                    raise RuntimeError('App 启动后立刻消失，无法记录它的进程身份')
                 require(default_service_running() is False, 'App 没有连上隔离服务，可能启动了正式服务')
                 write_state({'fixture': str(root), 'app_pid': pid, 'app_executable': executable,
+                             'app_start': list(start),
                              'control': str(service.data / 'run/test/control.sock'), 'port': service.port})
                 print('安排试用已就绪（全部为合成数据）')
                 for line in describe(seeded):
@@ -844,47 +1047,202 @@ def trial():
                 print('帧记录：' + str(root / 'frames.jsonl'))
                 print('结束：另开终端运行 python3 tests/ui/hand.py --stop，或在这里按 Ctrl-C')
                 print('焦点：用 open -g -n 启动，请求不置前。')
-                finished = wait_for_exit(pid, executable, signals)
+                finished = wait_for_exit(pid, executable, signals, start=start)
             finally:
                 settled = settle_round(root=root, service=service, gate=gate, started=started,
-                                       executable=executable, pid=pid, signals=signals)
+                                       executable=executable, pid=pid, signals=signals, start=start)
                 finished = finished and settled
             if finished:
                 print('窗口已退出：服务已停止，冷却从此刻起算 10 分钟，夹具已清理。')
             return 0 if finished else 1
 
 
-def stop_running_trial():
+def round_app_executable(state):
+    """The App path this launcher recorded, only when it is inside this round's own temp bundle.
+
+    `--stop --force` must never signal a process it did not start, so a state file that names
+    anything other than this round's `/private/tmp/anpai-hand-*/Anpai.app` executable is refused
+    instead of guessed.
+    """
+    executable, fixture = state.get('app_executable'), state.get('fixture')
+    if not isinstance(executable, str) or not isinstance(fixture, str):
+        return None
+    root = Path(fixture)
+    if not (root.parent == Path('/private/tmp') and root.name.startswith('anpai-hand-')):
+        return None
+    return executable if executable == str(root / 'Anpai.app' / 'Contents' / 'MacOS' / 'Anpai') else None
+
+
+def round_app_pids(pid, executable, timeout=10):
+    """Every PID of this round's App that is still alive, from the kernel and the process tables.
+
+    An unreadable process state raises: "cannot tell" is never reported as "gone", so a blocked
+    window can never be mistaken for a finished one.
+    """
+    alive = []
+    if process_executable(pid) == executable:
+        alive.append(pid)
+    for other, path in anpai_processes(timeout=timeout).items():
+        if path == executable and other not in alive:
+            alive.append(other)
+    return alive
+
+
+def wait_round_app_gone(pid, executable, timeout):
+    """Poll until nothing of this round's App is left, inside the timeout. True only when confirmed.
+
+    Each query gets the time that is left, so a slow process table can never stretch a 30 second
+    wait past 30 seconds. When the time is up the answer is "not confirmed", never "gone".
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return False
+        if not round_app_pids(pid, executable, timeout=left):
+            return True
+        time.sleep(min(POLL_INTERVAL, max(0.0, deadline - time.monotonic())))
+
+
+def wait_watch_gone(watch, timeout):
+    """Poll one watched process until the kernel says that very process is gone."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if watch.gone_now():
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL)
+
+
+def recorded_app():
+    """(pid, executable, start) of this round's App from the state file, or None after printing why.
+
+    The recorded start time is what makes the PID safe to signal later: without it the number
+    alone cannot tell this round's App from a process that inherited the PID.
+    """
     state = read_state()
     if state is None:
         print('没有正在运行的安排试用窗口（找不到 ' + str(SHARED / STATE_NAME) + '）')
-        return 1
-    pid, executable = state.get('app_pid'), state.get('app_executable')
-    if type(pid) is not int or not isinstance(executable, str):
+        return None
+    pid = state.get('app_pid')
+    if type(pid) is not int or not isinstance(state.get('app_executable'), str):
         print('试用还没启动到 App 阶段；请在前台终端按 Ctrl-C。')
-        return 1
+        return None
+    executable = round_app_executable(state)
+    if executable is None:
+        print('状态记录里的 App 路径不在本轮启动器的临时包里；未发任何信号。')
+        return None
+    start = state.get('app_start')
+    if not (isinstance(start, list) and len(start) == 2 and all(type(item) is int for item in start)):
+        print('状态记录里没有本轮 App 的启动时间，无法确认进程身份；未发任何信号。')
+        return None
+    return pid, executable, tuple(start)
+
+
+def report_not_original(pid, executable):
+    """The recorded PID no longer names this round's App. Say "gone" only after checking the bundle."""
     try:
-        alive = process_executable(pid) == executable
+        others = sorted(item for item, path in anpai_processes().items() if path == executable)
     except (OSError, RuntimeError) as exc:
-        print('无法确认记录的 App 进程状态：' + str(exc) + '；未发任何信号。')
+        print('无法确认本轮 App 是否已退出：' + str(exc) + '；未发任何信号。')
         return 1
-    if not alive:
-        print('记录的 App 进程已退出；夹具会由前台终端清理。')
+    if others:
+        print('记录的 App 进程已不在，但本轮临时包里还有进程在跑（PID '
+              + ', '.join(str(item) for item in others) + '）；' + IDENTITY_MESSAGE + '。')
         return 1
-    signal_process(pid, signal.SIGTERM)
-    print('已请求 App 正常退出（PID ' + str(pid) + '）；前台终端会接着停服务、记冷却、清夹具。')
+    print('已退出：记录的 App 进程已不在运行；前台终端会接着停服务、记冷却、清夹具。')
     return 0
+
+
+def stop_running_trial():
+    """Ask this round's App to quit and wait until it is really gone before saying so."""
+    recorded = recorded_app()
+    if recorded is None:
+        return 1
+    pid, executable, start = recorded
+    watch = ProcessWatch(pid, executable, start)
+    try:
+        try:
+            original = watch.is_original()
+        except (OSError, RuntimeError) as exc:
+            print('无法确认记录的 App 进程身份：' + str(exc) + '；未发任何信号。')
+            return 1
+        if not original:
+            return report_not_original(pid, executable)
+        if not watch.signal(signal.SIGTERM):
+            print(IDENTITY_MESSAGE + '（PID ' + str(pid) + ' 已不是本轮记录的 App 进程）。')
+            return 1
+        print('已请求 App 正常退出（PID ' + str(pid) + '）；最多等 ' + str(STOP_WAIT) + ' 秒确认它真的退出。')
+        try:
+            gone = wait_round_app_gone(pid, executable, STOP_WAIT)
+        except (OSError, RuntimeError) as exc:
+            print('无法确认本轮 App 是否已退出：' + str(exc) + '；不当作已退出。')
+            return 1
+        if not gone:
+            print(BLOCKED_MESSAGE)
+            return 1
+        print('已退出：本轮 App 进程已确认消失；前台终端会接着停服务、记冷却、清夹具。')
+        return 0
+    finally:
+        watch.close()
+
+
+def force_stop_running_trial():
+    """SIGTERM then SIGKILL, and only ever to the process this launcher recorded for this round.
+
+    Each signal is preceded by its own identity check, so a PID that was handed to another
+    process after the previous check is never signalled.
+    """
+    recorded = recorded_app()
+    if recorded is None:
+        return 1
+    pid, executable, start = recorded
+    watch = ProcessWatch(pid, executable, start)
+    try:
+        try:
+            original = watch.is_original()
+        except (OSError, RuntimeError) as exc:
+            print('无法确认记录的 App 进程身份：' + str(exc) + '；未发任何信号。')
+            return 1
+        if not original:
+            return report_not_original(pid, executable)
+        if not watch.signal(signal.SIGTERM):
+            print(IDENTITY_MESSAGE + '（PID ' + str(pid) + ' 已不是本轮记录的 App 进程）。')
+            return 1
+        print('已向本轮 App 进程（PID ' + str(pid) + '）发 SIGTERM；' + str(FORCE_GRACE)
+              + ' 秒后仍不退出就 SIGKILL。')
+        gone = wait_watch_gone(watch, FORCE_GRACE)
+        if not gone:
+            if not watch.signal(signal.SIGKILL):
+                print(IDENTITY_MESSAGE + '（PID ' + str(pid) + ' 已不是本轮记录的 App 进程；未发 SIGKILL）。')
+                return 1
+            gone = wait_watch_gone(watch, FORCE_GRACE)
+        if not gone:
+            print('强制结束后本轮 App 进程仍在（PID ' + str(pid) + '）；请手动确认。')
+            return 1
+        print('已强制结束本轮 App 进程（PID ' + str(pid) + '）；前台终端会接着停服务、记冷却、清夹具。')
+        return 0
+    except (OSError, RuntimeError) as exc:
+        print('无法确认本轮 App 进程状态：' + str(exc) + '；不再发信号。')
+        return 1
+    finally:
+        watch.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stop', action='store_true', help='让正在运行的试用窗口正常退出')
+    parser.add_argument('--stop', action='store_true', help='让正在运行的试用窗口正常退出，并确认它真的退出')
+    parser.add_argument('--force', action='store_true',
+                        help='与 --stop 一起用：只对本轮记录的 App PID 先 SIGTERM、5 秒后 SIGKILL')
     parser.add_argument('--seed-only', action='store_true', help='只建夹具和服务，不打开窗口')
     parser.add_argument('--dry-run', action='store_true', help='与 --seed-only 同义：无窗口自测')
     args = parser.parse_args()
+    if args.force and not args.stop:
+        parser.error('--force 只能和 --stop 一起用')
     try:
         if args.stop:
-            return stop_running_trial()
+            return force_stop_running_trial() if args.force else stop_running_trial()
         if args.seed_only or args.dry_run:
             return dry_run()
         return trial()
