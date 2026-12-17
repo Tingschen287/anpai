@@ -133,7 +133,8 @@ enum DecisionRow {
         case .unconfirmed: return Submission(title: "再试一次", action: .retry)
         case .ready, .needsConfirmation:
             let option = isNotice(decision) ? decision.options.first : choice
-            return Submission(title: submitTitle(decision, choice: option), action: option.map(Submission.Action.confirm))
+            let title = option == nil ? "先选一项" : submitTitle(decision, choice: choice)
+            return Submission(title: title, action: option.map(Submission.Action.confirm))
         }
     }
 
@@ -154,17 +155,9 @@ enum DecisionRow {
     }
 
     /// A card without an action outlines its recommended option. A card with an action
-    /// does not: its recommendation is a safe default, not advice.
+    /// does not: its recommendation is a safe default, not advice. Outlining never selects.
     static func outlinesRecommend(_ option: String, in decision: AnpaiAPI.Decision) -> Bool {
         decision.action == nil && !isNotice(decision) && option == decision.recommend
-    }
-
-    /// Standard advice decisions default-select their recommended option so the user can
-    /// confirm immediately or switch (R2-03). Action-gated decisions never pre-select.
-    static func defaultChoice(for decision: AnpaiAPI.Decision) -> String? {
-        guard decision.state == "open", outlinesRecommend(decision.recommend, in: decision),
-              decision.options.contains(decision.recommend) else { return nil }
-        return decision.recommend
     }
 
     /// Context metadata shown in a decision card's eyebrow (R2-03): who asked, which project,
@@ -2409,7 +2402,11 @@ private struct DecisionCard: View {
             .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
             .frame(minHeight: 46)
             .overlay {
-                shape.strokeBorder(chosen ? ChatPalette.control(dark) : ChatPalette.edge(dark))
+                let recommended = DecisionRow.outlinesRecommend(option, in: decision)
+                shape.strokeBorder(
+                    chosen || recommended ? ChatPalette.control(dark) : ChatPalette.edge(dark),
+                    lineWidth: recommended && !chosen ? 1.5 : 1
+                )
                     .animation(Motion.animation(.micro), value: chosen)
                     .allowsHitTesting(false)
             }

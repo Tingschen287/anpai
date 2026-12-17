@@ -331,8 +331,8 @@ extension LayoutTests {
         let ids = Self.axIdentifiers(in: host)
         #expect(ids.contains("decisions-tab-open") && ids.contains("decisions-tab-settled"))
         #expect(ids.contains("decision-d1-submit") && ids.contains("decision-d1-meta"))
-        // R2-03: Recommended option is default-selected and confirm button is directly pressable.
-        #expect(model.choice(for: "d1") == "长链接换行")
+        // 设计门定稿：无预选。推荐项只描边，确认钮未选时禁用。
+        #expect(model.choice(for: "d1") == nil)
         // R2-03 & U-19: Card and tab bar respect readingWidth (never stretch to full 1100pt) and enlarged tab height.
         let card = try #require(cardSize, "width=\(width) 未测到要你定卡片")
         let tabs = try #require(tabsSize, "width=\(width) 未测到待定/已定切换栏")

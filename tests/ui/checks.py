@@ -2112,22 +2112,22 @@ class ChatPageContractTests(unittest.TestCase):
         self.assertLessEqual(missing, self.KNOWN_STALE,
                              {text: asked[text] for text in missing - self.KNOWN_STALE})
 
-    def test_decision_card_preselection_and_submission_contract(self):
+    def test_decision_card_has_no_preselection(self):
         model = self.swift('ConversationModel.swift')
         self.assertIn('private var decisionChoices: [String: String] = [:]', model)
         # Only an explicit pick (choose) or a submitted answer writes a choice; the prune only filters.
         self.assertEqual(len(re.findall(r'decisionChoices\[[^\]]+\]\s*=[^=]', model)), 2)
         pick = self.between(model, 'func choice(for decisionID', '\n    }\n')
         self.assertIn('decisionChoices[decisionID]', pick)
-        self.assertIn('DecisionRow.defaultChoice(for: decision)', pick)
+        self.assertNotIn('recommend', pick)
         views = self.swift('ConversationViews.swift')
-        default_rule = self.between(views, 'static func defaultChoice(', '\n    }\n')
-        self.assertIn('outlinesRecommend(decision.recommend, in: decision)', default_rule)
+        card = self.between(views, 'private struct DecisionCard', 'private var eyebrow')
+        self.assertNotIn('recommend', card.replace('outlinesRecommend', ''))
         controls = self.between(views, 'private var controls: some View', 'private func submitButton')
         self.assertIn('let choice = model.choice(for: decision.id)', controls)
         self.assertIn('chosen: option == choice', controls)
         rule = self.between(views, 'static func submission(', 'static func nextOption')
-        self.assertIn('submitTitle(decision, choice: option)', rule)
+        self.assertIn('option == nil ? "先选一项"', rule)
         self.assertIn('action: option.map(Submission.Action.confirm)', rule)
         button = self.between(views, 'private func submitButton', 'private func optionRow')
         self.assertIn('let enabled = submission.action != nil', button)

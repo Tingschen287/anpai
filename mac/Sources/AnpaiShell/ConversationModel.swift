@@ -799,7 +799,7 @@ final class ConversationModel {
         if let option = decisionChoices[decisionID], decision.options.contains(option) {
             return option
         }
-        return DecisionRow.defaultChoice(for: decision)
+        return nil
     }
     /// Picking sends nothing. While an answer is being signed or its result is unconfirmed the pick stays.
     /// Picking another option drops a lapsed confirmation of the old one.
