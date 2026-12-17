@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import Testing
 @testable import AnpaiShell
 
@@ -276,6 +278,12 @@ import Testing
             .deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/AnpaiShell/ConversationViews.swift"), encoding: .utf8)
         #expect(views.contains("ForEach(model.timeline, id: \\.viewID)"))
+        #expect(views.contains("LazyVStack(alignment: .leading, spacing: Space.l)"))
+        #expect(views.contains("StreamingTurnView("))
+        #expect(views.contains("StreamFollowObserver("))
+        #expect(views.contains(".onScrollGeometryChange(for: Bool.self)"))
+        #expect(views.contains(".measuresScroll()"))
+        #expect(!views.contains("TimelineBottomKey"))
         #expect(views.contains("LoadingSlot(owner: model.selectedSessionID, waited: model.timelineReading == .reading)"))
         #expect(views.contains(".transition(Motion.still)"))
         #expect(views.contains("withAnimation(Motion.scroll)"))
@@ -363,5 +371,109 @@ import Testing
         // The echo's opacity keeps its own micro curve; the row's layout is not in that modifier.
         #expect(source.contains(".opacity(row.isFaint ? 0.55 : 1)") && source.contains(".animation(Motion.animation(.micro), value: row.isFaint)"))
         #expect(!source.contains("}.frame(maxWidth: .infinity, alignment: .trailing)\n            .animation("))
+    }
+
+    // MARK: R1..R5 streaming performance & isolation
+
+    @Test func turnStreamStateAppendsInOrderAndRebuildsOutOfOrderWithMonotonicVersion() {
+        var turn = ConversationModel.Turn(id: "t1", sessionID: "s1")
+        #expect(turn.text == "" && turn.textVersion == 0)
+        for i in 0..<200 {
+            turn.stream.append("第 \(i + 1) 行：测试\n", offset: i)
+        }
+        #expect(turn.textVersion == 200)
+        #expect(turn.text.hasPrefix("第 1 行：测试\n"))
+        #expect(turn.text.hasSuffix("第 200 行：测试\n"))
+
+        // Duplicate offset with same content is a no-op.
+        let vBefore = turn.textVersion
+        turn.stream.append("第 1 行：测试\n", offset: 0)
+        #expect(turn.textVersion == vBefore)
+
+        // Out-of-order insert rebuilds accurately.
+        var ooo = ConversationModel.Turn(id: "t2", sessionID: "s1")
+        ooo.stream.append("第二", offset: 20)
+        ooo.stream.append("第一", offset: 10)
+        #expect(ooo.text == "第一第二" && ooo.textVersion == 2)
+
+        // Copy-on-write via `chunks` preserves Turn value semantics.
+        let snapshot = ooo
+        ooo.chunks[30] = "第三"
+        #expect(snapshot.text == "第一第二" && ooo.text == "第一第二第三")
+    }
+
+    @Test func streamingChunksIsolateObservationFromModelTurnsAndTimeline() throws {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("token\n".utf8).write(to: token)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token)
+        let model = ConversationModel(client: client, proof: HumanProofBridge(socketPath: "unused"))
+        model.selectedSessionID = "s1"
+        model.history = (0..<58).map { i in
+            ConversationModel.History(id: "m\(i)", text: "第 \(i) 条历史消息", outgoing: i % 2 == 0)
+        }
+        // Seed initial running turn.
+        let firstStream = try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONSerialization.data(withJSONObject: [
+            "version": 1, "epoch": "e1", "seq": 1, "type": "session.output",
+            "data": ["session_id": "s1", "turn_id": "t-live", "offset": 0, "chunk": "第 1 行\n", "late": false]
+        ]))
+        model.apply(.event(firstStream))
+        let liveTurn = try #require(model.turns.first(where: { $0.id == "t-live" }))
+
+        let turnsInvalidated = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = model.turns.count
+            _ = model.timeline.count
+        } onChange: {
+            turnsInvalidated.withLock { $0 += 1 }
+        }
+        let streamInvalidated = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = liveTurn.stream.textVersion
+        } onChange: {
+            streamInvalidated.withLock { $0 += 1 }
+        }
+
+        // Feed 200 streaming chunks (matching hand.py's 200-line stream).
+        let refresh = 1.0 / 120.0
+        var recorded: [[String: Any]] = []
+        let meter = FrameMeter(origin: 0) { data in
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { recorded.append(obj) }
+        }
+        var clock = 1.0
+        meter.stream(true, at: clock)
+        for i in 1...200 {
+            let start = ContinuousClock.now
+            liveTurn.stream.append("第 \(i + 1) 行：正在整理第二批要点，先别打断……\n", offset: i)
+            let elapsed = start.duration(to: .now)
+            let dt = max(refresh, Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18)
+            clock += dt
+            meter.frame(at: clock, refresh: refresh)
+        }
+        meter.stream(false, at: clock)
+        meter.frame(at: clock + refresh, refresh: refresh)
+
+        #expect(turnsInvalidated.withLock { $0 } == 0, "流式 chunk 不应触发整表 model.turns / timeline 重建")
+        #expect(streamInvalidated.withLock { $0 } == 1)
+        #expect(liveTurn.textVersion == 201)
+        let segment = try #require(recorded.first)
+        #expect(segment["kind"] as? String == "stream")
+        #expect(segment["ok"] as? Bool == true)
+        #expect(segment["over_2x"] as? Int == 0)
+        #expect((segment["hitch_ms_per_s"] as? Double ?? 99) < FrameMeter.maxHitchMsPerSecond)
+    }
+
+    @Test func streamScrollThrottleCoalescesBurstChunksAt30Hz() {
+        var throttle = ConversationMotion.StreamScrollThrottle(interval: .milliseconds(33))
+        let t0 = ContinuousClock.now
+        let r0 = throttle.shouldScroll(at: t0)
+        let r1 = throttle.shouldScroll(at: t0 + .milliseconds(8))
+        let r2 = throttle.shouldScroll(at: t0 + .milliseconds(16))
+        let r3 = throttle.shouldScroll(at: t0 + .milliseconds(32))
+        let r4 = throttle.shouldScroll(at: t0 + .milliseconds(33))
+        #expect(r0 && !r1 && !r2 && !r3 && r4)
+        throttle.reset()
+        let r5 = throttle.shouldScroll(at: t0 + .milliseconds(34))
+        #expect(r5)
     }
 }

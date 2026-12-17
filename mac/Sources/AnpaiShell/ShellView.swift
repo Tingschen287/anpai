@@ -150,6 +150,7 @@ public struct ShellView: View {
                     .offset(x: brand.minX, y: brand.minY)
             }
             .background(WindowButtonBounds(right: $buttonsRight, search: nil))
+            .motionObserveWindowSheets()
             .background(ShellPalette.background(dark))
             .foregroundStyle(ShellPalette.text(dark))
             // Hovering a ring shows its system tooltip and nothing else; a press
@@ -197,6 +198,7 @@ public struct ShellView: View {
                 SettingsView(preferences: preferences, pluginSettings: pluginSettings,
                              initialSection: settingsPresentation.section,
                              onRequestClose: { settingsPresentation.requestClose(state: state, model: pluginSettings) })
+                    .motionSheetLanding()
                     .alert(settingsPresentation.unsavedCloseTitle(pluginSettings),
                            isPresented: Binding(get: { settingsPresentation.showsUnsavedCloseAlert },
                                                 set: { if !$0 { settingsPresentation.cancelClose() } })) {

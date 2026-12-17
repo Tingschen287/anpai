@@ -71,7 +71,7 @@ final class ConversationModel {
     private func recordPreview(_ stamp: ReplyStamp, text: String?) {
         let key = DraftKey(botID: stamp.botID, sessionID: stamp.sessionID)
         if let old = previews[key], old.stamp.seq > stamp.seq { return }
-        let line = text.flatMap { DecisionRow.firstLine($0)?.text }
+        let line = text.flatMap { DecisionRow.lastLine($0)?.text }
         let sentence = line.map { line in
             let first = line.range(of: #"[。！？!?]|\.(?=\s|$)"#, options: .regularExpression)
             return String(line[..<(first?.upperBound ?? line.endIndex)].prefix(120))
@@ -106,19 +106,100 @@ final class ConversationModel {
         let sessionID: String, turnID: String?, anchor: String?
         var id: String { cursor.epoch + ":" + String(cursor.seq) }
     }
+    /// Isolated observable buffer for a single turn's streamed output (R1/R2).
+    /// Appending in-order chunks is O(1) amortized and updates only this object's `cachedText`
+    /// and `textVersion`, avoiding invalidation of `ConversationModel.turns` and historical rows.
+    @Observable final class TurnStreamState {
+        private(set) var chunks: [Int: String] = [:]
+        private(set) var cachedText = ""
+        private(set) var textVersion = 0
+        @ObservationIgnored private var maxOffset = Int.min
+
+        init(chunks: [Int: String] = [:]) {
+            if !chunks.isEmpty { replaceChunks(chunks) }
+        }
+
+        func append(_ chunk: String, offset: Int) {
+            if chunks[offset] == chunk { return }
+            let inOrder = offset > maxOffset && chunks[offset] == nil
+            chunks[offset] = chunk
+            if inOrder {
+                cachedText.append(chunk)
+                maxOffset = offset
+            } else {
+                rebuildCachedText()
+            }
+            textVersion &+= 1
+        }
+
+        func replaceChunks(_ newChunks: [Int: String]) {
+            chunks = newChunks
+            rebuildCachedText()
+            textVersion &+= 1
+        }
+
+        func copy() -> TurnStreamState {
+            let clone = TurnStreamState()
+            clone.chunks = chunks
+            clone.cachedText = cachedText
+            clone.textVersion = textVersion
+            clone.maxOffset = maxOffset
+            return clone
+        }
+
+        private func rebuildCachedText() {
+            let ordered = chunks.keys.sorted()
+            cachedText = ordered.compactMap { chunks[$0] }.joined()
+            maxOffset = ordered.last ?? Int.min
+        }
+    }
+
     struct Turn: Identifiable, Equatable {
         enum Kind { case unknown, conversation, background }
 
         let id: String, sessionID: String
-        var chunks: [Int: String] = [:]
+        var stream = TurnStreamState()
+        var chunks: [Int: String] {
+            get { stream.chunks }
+            set {
+                if !isKnownUniquelyReferenced(&stream) { stream = stream.copy() }
+                stream.replaceChunks(newValue)
+            }
+        }
         var tools: [ToolActivity] = []
         var toolEvents: [Int: AnpaiAPI.TurnEvent] = [:]
         var state = "running"
         var failureReason: String?
         var inputMID: String?
         var kind: Kind = .unknown
+        var durationMS: Int? = nil
         var key: TurnKey { TurnKey(sessionID: sessionID, turnID: id) }
-        var text: String { chunks.keys.sorted().compactMap { chunks[$0] }.joined() }
+        var text: String { stream.cachedText }
+        var textVersion: Int { stream.textVersion }
+
+        init(id: String, sessionID: String, chunks: [Int: String] = [:], tools: [ToolActivity] = [],
+             toolEvents: [Int: AnpaiAPI.TurnEvent] = [:], state: String = "running",
+             failureReason: String? = nil, inputMID: String? = nil, kind: Kind = .unknown,
+             durationMS: Int? = nil) {
+            self.id = id
+            self.sessionID = sessionID
+            self.stream = TurnStreamState(chunks: chunks)
+            self.tools = tools
+            self.toolEvents = toolEvents
+            self.state = state
+            self.failureReason = failureReason
+            self.inputMID = inputMID
+            self.kind = kind
+            self.durationMS = durationMS
+        }
+
+        static func == (lhs: Turn, rhs: Turn) -> Bool {
+            lhs.id == rhs.id && lhs.sessionID == rhs.sessionID && lhs.state == rhs.state
+                && lhs.failureReason == rhs.failureReason && lhs.inputMID == rhs.inputMID
+                && lhs.kind == rhs.kind && lhs.durationMS == rhs.durationMS
+                && lhs.tools == rhs.tools && lhs.toolEvents == rhs.toolEvents
+                && (lhs.stream === rhs.stream || lhs.stream.chunks == rhs.stream.chunks)
+        }
     }
     /// One message from the moment Send is pressed: its mid is its identity until the history
     /// read carries the same mid. The phase is the single record of where that message is.
@@ -310,7 +391,11 @@ final class ConversationModel {
     private var unreadableRereadUsed = false
     /// Only the first snapshot read of a launch re-reads itself; later ones leave the entry to the reader.
     private var sawFirstSnapshot = false
+    var hasLoadedSnapshot: Bool { sawFirstSnapshot }
     var offersWorkspaceSetup: Bool { sawFirstSnapshot && bots.isEmpty && sessions.isEmpty }
+    /// Client-side arrival timestamps for decisions created live on the stream (the frozen A2
+    /// contract carries no `created_at` column on `decisions`).
+    private(set) var decisionCreatedAt: [String: String] = [:]
     /// 换对象后的读取槽：300ms 内不写字，超过才写「正在读取…」；读完就收起。
     enum TimelineReading: Equatable { case none, slot, reading }
     private(set) var timelineReading: TimelineReading = .none
@@ -675,8 +760,13 @@ final class ConversationModel {
     var settledDecisions: [AnpaiAPI.Decision] { decisions.filter { $0.state != "open" } }
     var expandedDecision: AnpaiAPI.Decision? { decisions.first { $0.id == expandedDecisionID } }
 
-    /// Called by the pinned row. Stream updates and snapshots never open a card.
+    /// Toggles the in-chat decision drawer when there is a single pending decision.
+    /// Stream updates and snapshots never open a card.
     func openDecisionFromChat() -> Bool {
+        if expandedDecisionID != nil {
+            closeExpandedDecision()
+            return false
+        }
         guard pendingDecisionCount == 1, let only = openDecisions.first else {
             closeExpandedDecision()
             return false
@@ -703,10 +793,13 @@ final class ConversationModel {
         return unreadableSnapshotRows
     }
     func choice(for decisionID: String) -> String? {
-        guard let option = decisionChoices[decisionID],
-              decisions.contains(where: { $0.id == decisionID && $0.state == "open" && $0.options.contains(option) })
-        else { return nil }
-        return option
+        guard let decision = decisions.first(where: { $0.id == decisionID && $0.state == "open" }) else {
+            return nil
+        }
+        if let option = decisionChoices[decisionID], decision.options.contains(option) {
+            return option
+        }
+        return DecisionRow.defaultChoice(for: decision)
     }
     /// Picking sends nothing. While an answer is being signed or its result is unconfirmed the pick stays.
     /// Picking another option drops a lapsed confirmation of the old one.
@@ -1030,6 +1123,7 @@ final class ConversationModel {
                 poll(output.session_id, output.turn_id)
             case .turn(let event):
                 let i = turnIndex(event.turn_id, sessionID: event.session_id)
+                if let duration = event.duration_ms { turns[i].durationMS = duration }
                 if event.kind == "tool_call" || event.kind == "tool_result" {
                     recordTool(event, seq: stream.seq, index: i)
                 } else if event.kind == "error" {
@@ -1048,7 +1142,16 @@ final class ConversationModel {
                 }
             case .run(let run): work.update(run)
             case .event(let event): events.update(event)
-            case .decisionCreated(let decision), .decisionAnswered(let decision), .decisionExpired(let decision):
+            case .decisionCreated(let decision):
+                if decisionCreatedAt[decision.id] == nil {
+                    decisionCreatedAt[decision.id] = ISO8601DateFormatter().string(from: Date())
+                }
+                let cursor = AnpaiAPI.Cursor(epoch: stream.epoch, seq: stream.seq)
+                if !Self.covers(decisionSnapshotCursor, cursor), !Self.covers(streamDecisionCursors[decision.id], cursor) {
+                    streamDecisionCursors[decision.id] = cursor
+                    upsert(decision); events.decisionChanged(decision)
+                }
+            case .decisionAnswered(let decision), .decisionExpired(let decision):
                 let cursor = AnpaiAPI.Cursor(epoch: stream.epoch, seq: stream.seq)
                 if !Self.covers(decisionSnapshotCursor, cursor), !Self.covers(streamDecisionCursors[decision.id], cursor) {
                     streamDecisionCursors[decision.id] = cursor
@@ -1108,7 +1211,7 @@ final class ConversationModel {
                             throw APIClientError.invalidResponse
                         }
                         if turns.first(where: { $0.id == turn.id && $0.sessionID == turn.sessionID })?.state == "running" {
-                            applyTurnState(session: turn.sessionID, turn: turn.id, state: status.state)
+                            applyTurnState(session: turn.sessionID, turn: turn.id, state: status.state, durationMS: status.duration_ms)
                         }
                     }
                     if let selected = selectedSessionID,
@@ -1168,11 +1271,14 @@ final class ConversationModel {
         turns.append(Turn(id: id, sessionID: sessionID)); return turns.count - 1
     }
     private func recordOutput(_ output: AnpaiAPI.Output, index: Int) {
-        if let existing = turns[index].chunks[output.offset] {
+        let state = turns[index].stream
+        if let existing = state.chunks[output.offset] {
             if existing != output.chunk {
                 setNotice("输出片段冲突", category: .outputConflict, for: draftKey(for: output.session_id))
             }
-        } else { turns[index].chunks[output.offset] = output.chunk }
+        } else {
+            state.append(output.chunk, offset: output.offset)
+        }
     }
     private func recordFailureReason(_ event: AnpaiAPI.TurnEvent, index: Int? = nil) {
         guard !event.late, event.payload["code"] != .string("INTERRUPT_NOT_DISPATCHED"),
@@ -1214,9 +1320,17 @@ final class ConversationModel {
                     case .turn(let event) where sessionIDs.contains(event.session_id)
                         && ["tool_call", "tool_result"].contains(event.kind):
                         let index = historyTurnIndex(event.turn_id, sessionID: event.session_id)
+                        if let duration = event.duration_ms { turns[index].durationMS = duration }
                         recordTool(event, seq: seq, index: index)
                     case .turn(let event) where event.kind == "error" && sessionIDs.contains(event.session_id):
+                        if let duration = event.duration_ms {
+                            turns[historyTurnIndex(event.turn_id, sessionID: event.session_id)].durationMS = duration
+                        }
                         recordFailureReason(event)
+                    case .turn(let event) where sessionIDs.contains(event.session_id) && event.duration_ms != nil:
+                        if let duration = event.duration_ms {
+                            turns[historyTurnIndex(event.turn_id, sessionID: event.session_id)].durationMS = duration
+                        }
                     default: break
                     }
                 }
@@ -1237,6 +1351,10 @@ final class ConversationModel {
     }
     private func upsert(_ session: AnpaiAPI.Session) {
         if let i = sessions.firstIndex(where: { $0.id == session.id }) { sessions[i] = session } else { sessions.append(session) }
+        if let interrupted = session.interrupted_turn, let duration = interrupted.duration_ms,
+           let i = turns.firstIndex(where: { $0.id == interrupted.id && $0.sessionID == interrupted.session_id }) {
+            turns[i].durationMS = duration
+        }
     }
     private func upsert(_ decision: AnpaiAPI.Decision) {
         if let i = decisions.firstIndex(where: { $0.id == decision.id }) { decisions[i] = decision } else { decisions.append(decision) }
@@ -1444,7 +1562,7 @@ final class ConversationModel {
                 else if journal[id] != nil, pendingSends[id] == nil { restartIssue[id] = Self.restartIssueText }
                 for (turn, kind) in restored {
                     recordDelivery(turn)
-                    applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state)
+                    applyTurnState(session: turn.session_id, turn: turn.id, state: turn.state, durationMS: turn.duration_ms)
                     let index = turnIndex(turn.id, sessionID: turn.session_id)
                     if kind == .background || turns[index].kind == .unknown {
                         turns[index].kind = kind
@@ -2165,7 +2283,7 @@ final class ConversationModel {
         do {
             let turn = try await client.get(["v1", "sessions", pending.sessionID, "turns", pending.turnID], as: AnpaiAPI.SessionTurn.self)
             guard pendingInterrupts[pending.turnKey]?.key == pending.key else { return }
-            applyTurnState(session: pending.sessionID, turn: pending.turnID, state: turn.state)
+            applyTurnState(session: pending.sessionID, turn: pending.turnID, state: turn.state, durationMS: turn.duration_ms)
             guard turn.state == "running" else {
                 forgetInterrupt(pending); setInterruptMessage(pending, nil); return
             }
@@ -2180,8 +2298,9 @@ final class ConversationModel {
         }
     }
     private struct EmptyBody: Encodable, Sendable {}
-    func applyTurnState(session: String, turn: String, state: String) {
+    func applyTurnState(session: String, turn: String, state: String, durationMS: Int? = nil) {
         let i = turnIndex(turn, sessionID: session)
+        if let durationMS { turns[i].durationMS = durationMS }
         let previous = turns[i].state
         if ["succeeded", "interrupted", "failed", "unknown"].contains(previous) { return }
         if previous == "cancel_pending" && state == "running" { return }
@@ -2199,7 +2318,7 @@ final class ConversationModel {
                     let value = try await client.get(["v1", "sessions", session, "turns", turn], as: AnpaiAPI.SessionTurn.self)
                     guard value.id == turn, value.session_id == session else { throw APIClientError.invalidResponse }
                     recordDelivery(value)
-                    applyTurnState(session: session, turn: turn, state: value.state)
+                    applyTurnState(session: session, turn: turn, state: value.state, durationMS: value.duration_ms)
                     let turnKey = TurnKey(sessionID: session, turnID: turn)
                     if value.state == "running", let pending = acceptedInterrupts[turnKey] {
                         await recoverInterruptFailure(pending)

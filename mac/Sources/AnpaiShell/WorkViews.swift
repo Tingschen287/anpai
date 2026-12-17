@@ -432,35 +432,51 @@ struct WorkView: View {
         }
     }
 
+    private func boardColumn(_ state: String, tasks: [AnpaiAPI.Task], width: CGFloat?) -> some View {
+        VStack(alignment: .leading, spacing: Space.s) {
+            HStack(spacing: Space.xs) {
+                Text(taskStatus(state)).font(.system(size: 14, weight: .semibold))
+                Text(tasks.count.formatted()).monospacedDigit()
+                    .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                    .accessibilityLabel("\(tasks.count) 件")
+                    .accessibilityIdentifier("work-column-count-\(state)")
+            }
+            ForEach(tasks, id: \.id) { task in card(task) }
+        }
+        .frame(maxWidth: width == nil ? .infinity : WorkBoardLayout.maxCardWidth, alignment: .topLeading)
+        .frame(width: width, alignment: .topLeading)
+        .transition(Motion.appear)
+    }
+
     private var boardColumns: some View {
         GeometryReader { geometry in
             let groups = groupedCards
             let visible = columns.filter { !["pending", "unknown", "dropped"].contains($0) || groups[$0] != nil }
-            let width = WorkBoardLayout.columnWidth(available: geometry.size.width - 2 * Space.m,
+            let available = max(0, geometry.size.width - 2 * Space.m)
+            let width = WorkBoardLayout.columnWidth(available: available,
                                                     count: visible.count, spacing: Space.s)
-            let fits = width * CGFloat(visible.count) + Space.s * CGFloat(visible.count - 1)
-                <= geometry.size.width - 2 * Space.m + 0.5
-            ScrollView(fits ? .vertical : [.horizontal, .vertical]) {
-                HStack(alignment: .top, spacing: Space.s) {
-                    ForEach(visible, id: \.self) { state in
-                        let tasks = groups[state] ?? []
-                        VStack(alignment: .leading, spacing: Space.s) {
-                            HStack(spacing: Space.xs) {
-                                Text(taskStatus(state)).font(.system(size: 14, weight: .semibold))
-                                Text(tasks.count.formatted()).monospacedDigit()
-                                    .font(.system(size: 12)).foregroundStyle(ShellPalette.soft(scheme == .dark))
-                                    .accessibilityLabel("\(tasks.count) 件")
-                                    .accessibilityIdentifier("work-column-count-\(state)")
+            let fits = width * CGFloat(visible.count) + Space.s * CGFloat(visible.count - 1) <= available + 0.5
+            ScrollView(.vertical) {
+                Group {
+                    if fits {
+                        HStack(alignment: .top, spacing: Space.s) {
+                            ForEach(visible, id: \.self) { state in
+                                boardColumn(state, tasks: groups[state] ?? [], width: width)
                             }
-                            ForEach(tasks, id: \.id) { task in card(task) }
                         }
-                        .frame(maxWidth: WorkBoardLayout.maxCardWidth, alignment: .topLeading)
-                        .frame(width: width, alignment: .topLeading)
-                        .transition(Motion.appear)
+                    } else {
+                        let gridCount = available >= 460 ? 2 : 1
+                        let gridColumns = Array(repeating: GridItem(.flexible(), spacing: Space.s, alignment: .top), count: gridCount)
+                        LazyVGrid(columns: gridColumns, alignment: .leading, spacing: Space.m) {
+                            ForEach(visible, id: \.self) { state in
+                                boardColumn(state, tasks: groups[state] ?? [], width: nil)
+                            }
+                        }
                     }
                 }
                 .padding(Space.m)
                 .animation(Motion.animation(.structure), value: placement)
+                .background { OverlayScrollers(hideHorizontal: true).accessibilityHidden(true) }
             }
         }
     }

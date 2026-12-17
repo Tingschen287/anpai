@@ -461,6 +461,7 @@ struct BotEditor: View {
         }
         .frame(width: 580)
         .frame(idealHeight: 590, maxHeight: 680)
+        .motionSheetLanding()
         .task { await editor.load() }
         .onChange(of: focus) { old, _ in
             if case .cli(let id)? = old { editor.leftExecutorBoxes.insert(id) }

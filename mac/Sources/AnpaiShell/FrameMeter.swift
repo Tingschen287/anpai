@@ -18,7 +18,10 @@ import SwiftUI
 /// The pass lines are audit-2 §1.7's: no frame longer than two refresh intervals in an animation,
 /// a 95th percentile within 1.25 intervals in a stream.
 @MainActor public final class FrameMeter {
-    public enum Kind: String, CaseIterable, Sendable { case animation, stream }
+    public enum Kind: String, CaseIterable, Sendable { case animation, stream, scroll }
+
+    /// Maximum allowed hitch time ratio (WWDC20 Eliminate Animation Hitches: < 5.0 ms/s).
+    public static let maxHitchMsPerSecond = 5.0
 
     /// The log to write, or nil to stay off. Pure, so a test can feed it a dictionary.
     public nonisolated static func logURL(in environment: [String: String]) -> URL? {
@@ -59,6 +62,11 @@ import SwiftUI
         shared?.stream(active, at: CACurrentMediaTime())
     }
 
+    /// A scroll view entered or left an active scroll phase (interacting, decelerating, animating).
+    public static func scroll(_ active: Bool) {
+        shared?.scroll(active, at: CACurrentMediaTime())
+    }
+
     /// How long an animation segment waits after its last animated frame before it is written.
     static let quiet = 0.05
     /// How many plain frames an animation segment waits for before it is written.
@@ -73,6 +81,7 @@ import SwiftUI
         var refresh = 0.0
         var intervals: [Double] = []
         var duringStream = false
+        var reducedMotion = false
         /// Animation only: plain frames since the last animated one, counted if another animated frame comes.
         var pending: [Double] = []
         var pendingDuringStream = false
@@ -91,17 +100,31 @@ import SwiftUI
     }
 
     func stream(_ active: Bool, at time: Double) {
+        setActivity(.stream, active: active, at: time)
+    }
+
+    func scroll(_ active: Bool, at time: Double) {
+        setActivity(.scroll, active: active, at: time)
+    }
+
+    private func setActivity(_ kind: Kind, active: Bool, at time: Double) {
         if active {
-            if open[.stream] == nil { open[.stream] = Segment(start: time) } else { open[.stream]?.end = nil }
-        } else if open[.stream] != nil {
-            open[.stream]?.end = time
+            if open[kind] == nil {
+                open[kind] = Segment(start: time, reducedMotion: Motion.reduced)
+            } else {
+                open[kind]?.end = nil
+            }
+        } else if open[kind] != nil {
+            open[kind]?.end = time
         }
     }
 
     /// A frame was shown at `time`, on a display that refreshes every `refresh` seconds.
     func frame(at time: Double, refresh: Double) {
         let animated = pulse.take()
-        if let animated, open[.animation] == nil { open[.animation] = Segment(start: animated.first) }
+        if let animated, open[.animation] == nil {
+            open[.animation] = Segment(start: animated.first, reducedMotion: Motion.reduced)
+        }
         defer { last = time }
         let streaming = open[.stream] != nil
         for kind in Kind.allCases {
@@ -148,7 +171,15 @@ import SwiftUI
         let p95 = sorted[max(0, Int((Double(sorted.count) * 0.95).rounded(.up)) - 1)]
         let longest = sorted[sorted.count - 1]
         let over = sorted.filter { $0 > 2 * segment.refresh }.count
-        let ok = kind == .animation ? over == 0 : p95 <= 1.25 * segment.refresh
+        let hitchSeconds = sorted.reduce(0.0) { $0 + max(0.0, $1 - segment.refresh) }
+        let duration = max(segment.refresh, time - segment.start)
+        let hitchMsPerS = ((hitchSeconds * 1000 / duration) * 10).rounded() / 10
+        let ok: Bool = switch kind {
+        case .animation:
+            over == 0 && hitchMsPerS < Self.maxHitchMsPerSecond
+        case .stream, .scroll:
+            p95 <= 1.25 * segment.refresh && over == 0 && hitchMsPerS < Self.maxHitchMsPerSecond
+        }
         func ms(_ seconds: Double) -> Double { (seconds * 10_000).rounded() / 10 }
         var line: [String: Any] = [
             "kind": kind.rawValue,
@@ -159,6 +190,8 @@ import SwiftUI
             "max_ms": ms(longest),
             "p95_ms": ms(p95),
             "over_2x": over,
+            "hitch_ms_per_s": hitchMsPerS,
+            "reduced_motion": segment.reducedMotion,
             "ok": ok,
         ]
         if kind == .animation { line["during_stream"] = segment.duringStream }
@@ -224,6 +257,14 @@ extension View {
         onAppear { FrameMeter.stream(streaming) }
             .onChange(of: streaming) { _, now in FrameMeter.stream(now) }
             .onDisappear { FrameMeter.stream(false) }
+    }
+
+    /// Tells the frame meter while a scroll view is scrolling. Nothing happens when the meter is off.
+    public func measuresScroll() -> some View {
+        onScrollPhaseChange { _, phase in
+            FrameMeter.scroll(phase == .interacting || phase == .decelerating || phase == .animating)
+        }
+        .onDisappear { FrameMeter.scroll(false) }
     }
 }
 

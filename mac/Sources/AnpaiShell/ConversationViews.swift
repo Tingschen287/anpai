@@ -125,6 +125,7 @@ enum DecisionRow {
 
     static func submission(_ decision: AnpaiAPI.Decision, choice: String?,
                            phase: ConversationModel.AnswerPhase, inChat: Bool) -> Submission {
+        _ = inChat
         switch phase {
         case .confirming: return Submission(title: "等待在 Mac 上确认…", action: nil)
         case .submitting: return Submission(title: "正在提交答复…", action: nil)
@@ -132,8 +133,7 @@ enum DecisionRow {
         case .unconfirmed: return Submission(title: "再试一次", action: .retry)
         case .ready, .needsConfirmation:
             let option = isNotice(decision) ? decision.options.first : choice
-            let title = inChat && option == nil ? "先选一项" : submitTitle(decision, choice: choice)
-            return Submission(title: title, action: option.map(Submission.Action.confirm))
+            return Submission(title: submitTitle(decision, choice: option), action: option.map(Submission.Action.confirm))
         }
     }
 
@@ -159,6 +159,67 @@ enum DecisionRow {
         decision.action == nil && !isNotice(decision) && option == decision.recommend
     }
 
+    /// Standard advice decisions default-select their recommended option so the user can
+    /// confirm immediately or switch (R2-03). Action-gated decisions never pre-select.
+    static func defaultChoice(for decision: AnpaiAPI.Decision) -> String? {
+        guard decision.state == "open", outlinesRecommend(decision.recommend, in: decision),
+              decision.options.contains(decision.recommend) else { return nil }
+        return decision.recommend
+    }
+
+    /// Context metadata shown in a decision card's eyebrow (R2-03): who asked, which project,
+    /// and when it was raised (sourced truthfully from linked events, live stream arrival, or
+    /// workspace context without fabricating timestamps absent from the frozen A2 schema).
+    struct Meta: Equatable {
+        let asker: String
+        let project: String
+        let time: String
+    }
+
+    @MainActor static func meta(for decision: AnpaiAPI.Decision, bots: [AnpaiAPI.Bot],
+                                events: [AnpaiAPI.Event], createdAt: [String: String],
+                                projectName: String?) -> Meta {
+        let linkedEvent = events.first { event in
+            if let eventID = decision.event_id, event.id == eventID { return true }
+            return (event.links ?? []).contains { $0.decision_id == decision.id }
+        }
+        let asker: String = {
+            if let event = linkedEvent {
+                if let botID = (event.links ?? []).compactMap(\.bot_id).first,
+                   let bot = bots.first(where: { $0.id == botID }) {
+                    return DisplayText.clean(bot.name)
+                }
+                let sender = EventModel.botName(for: event.sender_id, bots: bots)
+                return sender ?? EventModel.sourceLabel(event.source)
+            }
+            if let candidate = candidate(decision) {
+                return candidate.source
+            }
+            let leads = bots.filter { BotAvatarStyle.supervisorTypes.contains($0.type) }
+            if leads.count == 1 { return DisplayText.clean(leads[0].name) }
+            return "主管"
+        }()
+        let project: String = {
+            for key in ["project", "project_id"] {
+                if case .string(let raw) = decision.action?.arguments[key] {
+                    let clean = DisplayText.clean(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty { return clean }
+                }
+            }
+            if let name = projectName {
+                let clean = DisplayText.clean(name).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !clean.isEmpty { return clean }
+            }
+            return "全部对话"
+        }()
+        let time: String = {
+            if let received = linkedEvent?.received_at { return SessionDate.label(received) }
+            if let recorded = createdAt[decision.id] { return SessionDate.label(recorded) }
+            return "此前提出"
+        }()
+        return Meta(asker: asker, project: project, time: time)
+    }
+
     /// The answer record: what was answered, and where it was confirmed.
     static func answerLine(_ decision: AnpaiAPI.Decision) -> String? {
         guard let answer = decision.answer else { return nil }
@@ -181,19 +242,34 @@ enum DecisionRow {
         return status(decision) ?? "已答"
     }
 
+    private static func cleanedLine(_ raw: Substring) -> String? {
+        var line = DisplayText.clean(String(raw))
+            .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespaces)
+        line = line.replacingOccurrences(of: "^(?:(?:#{1,6}(?=\\s|$)|>|[-*+](?=\\s|$)|[0-9]{1,9}[.)](?=\\s|$))\\s*)+",
+                                         with: "", options: .regularExpression)
+        guard line.unicodeScalars.contains(where: { $0.properties.isAlphabetic || $0.properties.numericType != nil }) else {
+            return nil
+        }
+        return line
+    }
+
     /// The first line that says something, as a title: cleaned, leading heading, quote, list and
     /// numbering marks dropped, white space folded. A line with no letter, digit or Han
     /// character counts as empty. Returns the line and its index among the context's lines.
     static func firstLine(_ text: String) -> (text: String, index: Int)? {
         for (index, raw) in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).enumerated() {
-            var line = DisplayText.clean(String(raw))
-                .replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
-                .trimmingCharacters(in: .whitespaces)
-            line = line.replacingOccurrences(of: "^(?:(?:#{1,6}(?=\\s|$)|>|[-*+](?=\\s|$)|[0-9]{1,9}[.)](?=\\s|$))\\s*)+",
-                                             with: "", options: .regularExpression)
-            if line.unicodeScalars.contains(where: { $0.properties.isAlphabetic || $0.properties.numericType != nil }) {
-                return (line, index)
-            }
+            if let line = cleanedLine(raw) { return (line, index) }
+        }
+        return nil
+    }
+
+    /// The last line that says something, for conversation sidebar previews (R2-01) so multi-line
+    /// progress replies show the latest line rather than line 1.
+    static func lastLine(_ text: String) -> (text: String, index: Int)? {
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        for index in lines.indices.reversed() {
+            if let line = cleanedLine(lines[index]) { return (line, index) }
         }
         return nil
     }
@@ -484,20 +560,7 @@ private struct RichReply: View {
                 }
                 .padding(.leading, CGFloat(depth - 1) * 12)
         case .code(let value):
-            VStack(alignment: .trailing, spacing: 4) {
-                Button { copy(value) } label: {
-                    Image(systemName: "doc.on.doc").frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain).help("复制代码").accessibilityLabel("复制代码")
-                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-                ScrollView(.horizontal) {
-                    Text(verbatim: DisplayText.literal(value)).font(.system(size: 13, design: .monospaced))
-                        .fixedSize().padding(.bottom, 6)
-                }
-                .frame(width: max(0, width - 32), alignment: .leading)
-            }
-            .padding(.horizontal, 16).padding(.vertical, 8)
-            .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 14))
+            RichCodeBlock(value: value, width: width, dark: dark, copy: copy)
         case .table(let rows):
             ScrollView(.horizontal) {
                 Grid(alignment: .leading, horizontalSpacing: 18, verticalSpacing: 0) {
@@ -518,6 +581,50 @@ private struct RichReply: View {
             }
             .frame(width: width, alignment: .leading)
         }
+    }
+}
+
+private struct RichCodeBlock: View {
+    let value: String
+    let width: CGFloat
+    let dark: Bool
+    let copy: (String) -> Void
+    @State private var copied: UUID?
+
+    var body: some View {
+        let isCopied = copied != nil
+        VStack(alignment: .trailing, spacing: 4) {
+            Button {
+                copy(value)
+                copied = UUID()
+            } label: {
+                HStack(spacing: Space.xxs) {
+                    Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                        .contentTransition(Motion.content(.symbol))
+                    if isCopied {
+                        Text("已复制")
+                            .contentTransition(Motion.content(.text))
+                    }
+                }
+                .foregroundStyle(isCopied ? ChatTone.success.text(dark: dark) : ChatPalette.ink(.secondary, dark: dark))
+                .animation(Motion.animation(.micro), value: isCopied)
+            }
+            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+            .help(isCopied ? "已复制" : "复制代码")
+            .accessibilityLabel(isCopied ? "已复制" : "复制代码")
+            .task(id: copied) {
+                guard copied != nil else { return }
+                do { try await Task.sleep(for: .milliseconds(1500)) } catch { return }
+                copied = nil
+            }
+            ScrollView(.horizontal) {
+                Text(verbatim: DisplayText.literal(value)).font(.system(size: 13, design: .monospaced))
+                    .fixedSize().padding(.bottom, 6)
+            }
+            .frame(width: max(0, width - 32), alignment: .leading)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 8)
+        .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
@@ -641,14 +748,18 @@ struct ConversationList: View {
     private var entries: some View {
         VStack(spacing: 0) {
             Button {
+                model.closeExpandedDecision()
                 eventsShown = false
                 model.focusedDecisionID = nil
-                decisionsShown = !model.openDecisionFromChat()
-                if !decisionsShown, state.route.nodeID != nil { state.select(section: .conversation) }
+                decisionsShown = true
+                if state.route.nodeID != nil { state.select(section: .conversation) }
             } label: {
-                DecisionRow.Pinned(title: "要你定", model: model) { icon("tray") }
+                let lit = decisionsShown || model.showsPendingDecisionDot
+                DecisionRow.Pinned(title: "要你定", model: model) {
+                    icon("tray").foregroundStyle(ChatPalette.ink(lit ? .primary : .secondary, dark: dark))
+                }
             }
-            .buttonStyle(ChatRowButtonStyle(selected: decisionsShown || model.expandedDecision != nil))
+            .buttonStyle(ChatRowButtonStyle(selected: decisionsShown))
             .accessibilityIdentifier("decisions")
             #if DEBUG
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureRow?("decisions", $0) }
@@ -658,7 +769,7 @@ struct ConversationList: View {
                 decisionsShown = false
                 eventsShown = true
             } label: {
-                eventRow(title: "事件", summary: ChatRoster.eventSummary(model.events.ordered.first))
+                eventRow(title: "事件", summary: ChatRoster.eventSummary(model.events.ordered.first), lit: eventsShown)
             }.buttonStyle(ChatRowButtonStyle(selected: eventsShown)).accessibilityIdentifier("event-section")
             #if DEBUG
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureRow?("event-section", $0) }
@@ -666,9 +777,9 @@ struct ConversationList: View {
         }
     }
 
-    private func eventRow(title: String, summary: String?) -> some View {
+    private func eventRow(title: String, summary: String?, lit: Bool) -> some View {
         HStack(spacing: Space.s) {
-            icon("bell").foregroundStyle(ShellPalette.muted(dark))
+            icon("bell").foregroundStyle(ChatPalette.ink(lit ? .primary : .secondary, dark: dark))
             VStack(alignment: .leading, spacing: Space.xxs) {
                 Text(title).font(.system(size: Metrics.chatList, weight: .semibold))
                 if let summary {
@@ -688,7 +799,7 @@ struct ConversationList: View {
                     .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
             }
             ForEach(bots, id: \.id) { bot in
-                let selected = !decisionsShown && !eventsShown && model.selectedBotID == bot.id
+                let selected = !decisionsShown && !eventsShown && model.expandedDecision == nil && model.selectedBotID == bot.id
                 let detail = model.detail(for: bot)
                 Button { choose(bot.id) } label: {
                     HStack(spacing: Space.s) {
@@ -738,15 +849,22 @@ struct ConversationList: View {
                             Text(verbatim: noMatch).padding(Space.s)
                         } else if model.bots.isEmpty && model.connection == .unavailable {
                             Text("连不上本机服务").padding(Space.s)
+                        } else if model.bots.isEmpty && !model.hasLoadedSnapshot {
+                            LoadingSlot(owner: "roster-bots", reading: true) {
+                                Text("正在读取员工…")
+                                    .font(.system(size: Metrics.chatCaption))
+                                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                                    .padding(Space.s)
+                            }
                         } else if model.bots.isEmpty {
-                            Button { choose("main") } label: {
-                                HStack(spacing: Space.s) {
-                                    BotAvatar(style: .lead(dark: dark))
-                                    Text(store.snapshot?.project.displayName ?? "安排").lineLimit(1)
-                                    Spacer()
-                                }.padding(.horizontal, Space.s).frame(height: Metrics.chatPerson)
-                            }.buttonStyle(ChatRowButtonStyle(selected: !eventsShown && !decisionsShown))
-                                .accessibilityIdentifier("lead-main")
+                            VStack(alignment: .leading, spacing: Space.xs) {
+                                Text("还没有员工")
+                                    .font(.system(size: Metrics.chatNote))
+                                    .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                                Button("招人") { adding = true }
+                                    .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                            }
+                            .padding(Space.s)
                         } else {
                             people(list.leads, heading: list.leads.count > 1 ? "主管" : nil, highlighted: highlighted)
                             people(list.staff, heading: "员工", highlighted: highlighted)
@@ -839,12 +957,6 @@ enum ComposerKeys {
     @MainActor static func composing() -> Bool {
         (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
     }
-}
-
-/// How far the last row of the timeline sits below the visible bottom edge, in points.
-private struct TimelineBottomKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value = nextValue() }
 }
 
 private struct OutgoingLayout: Layout {
@@ -976,18 +1088,22 @@ struct ConversationView: View {
     let model: ConversationModel
     @State private var confirmResume = false
     @State private var decisionCardHeight: CGFloat?
-    var elapsed: (ConversationModel.Turn) -> String? = { _ in nil }
+    var elapsed: (ConversationModel.Turn) -> String? = { formatTurnDuration($0.durationMS) }
     var focusSession: Binding<String?> = .constant(nil)
+    var onOpenAllDecisions: (() -> Void)? = nil
+    var projectName: String? = nil
     #if DEBUG
     var measureComposer: ((CGSize) -> Void)?
+    var measureBanner: ((CGRect) -> Void)?
+    var measureTimeline: ((CGRect) -> Void)?
     #endif
     @State private var armedStop: String?
     @State private var emphasis = 0
     @State private var editing = false
     private var dark: Bool { scheme == .dark }
     @State private var follow = TimelineFollow()
+    @State private var streamScrollThrottle = ConversationMotion.StreamScrollThrottle()
     @Environment(\.colorScheme) private var scheme
-    private static let scrollSpace = "conversation-timeline"
     /// New content is in the timeline: follow it only when the reader was at the bottom or has just
     /// sent a message themselves; otherwise 「↓ 新消息」 takes over.
     private func arrived(_ proxy: ScrollViewProxy, ownMessage: Bool) {
@@ -999,6 +1115,17 @@ struct ConversationView: View {
         }
         if next != follow { follow = next }
         proxy.scrollTo("conversation-bottom", anchor: .bottom)
+    }
+    private func streamedChunkArrived(_ proxy: ScrollViewProxy) {
+        var next = follow
+        guard next.contentArrived(ownMessage: false) else {
+            if next != follow { follow = next }
+            return
+        }
+        if next != follow { follow = next }
+        if streamScrollThrottle.shouldScroll(at: .now) {
+            proxy.scrollTo("conversation-bottom", anchor: .bottom)
+        }
     }
     private static let caretImage = NSImage(size: NSSize(width: 2, height: 15), flipped: false) { rect in
         NSColor.black.setFill()
@@ -1023,6 +1150,7 @@ struct ConversationView: View {
             (Text(verbatim: Self.cursorText(DisplayText.literal(row.text))) +
                 Text(Image(nsImage: Self.caretImage).renderingMode(.template))
                     .foregroundColor(ChatPalette.ink(.mute, dark: dark)))
+                .frame(width: width, alignment: .leading)
                 .textSelection(.enabled)
         } else if let document = row.richText {
             RichReply(document: document, source: row.text, width: width, dark: dark)
@@ -1063,6 +1191,7 @@ struct ConversationView: View {
                     VStack(alignment: .trailing, spacing: 9) {
                         outgoingPictures(row, echo: delivery?.echo, width: width)
                             .opacity(delivery?.isFaint == true ? 0.55 : 1)
+                            .animation(Motion.animation(.micro), value: delivery?.isFaint)
                         if !row.text.isEmpty || row.failedBody != nil {
                             OutgoingLayout(column: width) { messageBody(row, width: width, streaming: false) }
                                 .background {
@@ -1110,6 +1239,9 @@ struct ConversationView: View {
                         Button("再试一次") { Task { await model.retryEcho(echo.id) } }.disabled(!model.canSend)
                     case .sendUnconfirmed:
                         StatusLabel(ChatStatus(.warning, "送达未确认"))
+                        Button("核对送达") { Task { await model.verifyDelivery(echo.id) } }
+                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                            .disabled(model.busy || model.connection != .connected)
                         if !echo.text.isEmpty {
                             Button("复制原文") {
                                 model.copyUnconfirmed(echo.id) { text in
@@ -1117,10 +1249,12 @@ struct ConversationView: View {
                                     NSPasteboard.general.setString(text, forType: .string)
                                 }
                             }
+                            .buttonStyle(TextButtonStyle())
                         }
-                        Button("核对送达") { Task { await model.verifyDelivery(echo.id) } }
-                            .disabled(model.busy || model.connection != .connected)
                         Button("再试一次") { Task { await model.retrySend(echo.id) } }
+                            .buttonStyle(TextButtonStyle())
+                            .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                            .help("核对未送到再重发，避免重复")
                             .disabled(model.busy || model.connection != .connected || model.isReadOnly)
                     default: Text(line)
                     }
@@ -1131,53 +1265,12 @@ struct ConversationView: View {
         }.frame(maxWidth: .infinity, alignment: .trailing)
             .accessibilityIdentifier(row.echo == nil ? "" : "conversation-echo-\(row.id)")
     }
-    private func toolRow(_ tool: ToolActivity) -> some View {
-        VStack(alignment: .leading, spacing: Space.xxs) {
-            HStack(spacing: Space.xs) {
-                Text(verbatim: tool.title).lineLimit(1)
-                Spacer(minLength: Space.xs)
-                switch tool.outcomeKind {
-                case .completed: StatusLabel(ChatStatus(.success, tool.status)).transition(Motion.fade)
-                case .failed: StatusLabel(ChatStatus(.failure, tool.status)).transition(Motion.fade)
-                case nil: Text(tool.status)
-                }
-            }.animation(Motion.animation(.standard), value: tool.outcomeKind)
-            if !tool.result.isEmpty {
-                Text(verbatim: tool.result)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .transition(Motion.fade)
-    }
-
     @ViewBuilder private func toolSteps(_ turn: ConversationModel.Turn, formattedDuration: String? = nil) -> some View {
         let steps = TurnSteps(turn.tools, formattedDuration: formattedDuration)
         Group {
             if let title = steps.title {
-                DisclosureGroup {
-                    VStack(alignment: .leading, spacing: Space.xs) {
-                        ForEach(turn.tools, id: \.eventID) { tool in
-                            toolRow(tool)
-                        }
-                    }
-                    .padding(.leading, Space.s)
-                    .padding(.vertical, Space.xs)
-                    .overlay(alignment: .leading) {
-                        Rectangle().fill(ChatPalette.line(dark)).frame(width: 1)
-                            .accessibilityHidden(true)
-                    }
-                    .animation(Motion.animation(.standard), value: turn.tools.map(\.eventID))
-                } label: {
-                    HStack(spacing: Space.xs) {
-                        Image(systemName: "list.bullet").accessibilityHidden(true)
-                        Text(verbatim: title)
-                        if let status = steps.status { Text(verbatim: "· " + status) }
-                        if let duration = steps.duration { Text(verbatim: "· " + duration).monospacedDigit() }
-                    }
-                    .lineLimit(1)
-                }
-                .id(turn.key)
+                ToolStepsDisclosure(turn: turn, title: title, status: steps.status, duration: steps.duration, dark: dark)
+                    .id(turn.key)
             } else if let duration = steps.duration {
                 Text(verbatim: duration).monospacedDigit()
             }
@@ -1202,19 +1295,31 @@ struct ConversationView: View {
             case .echo:
                 EmptyView()
             case .gap(let gap):
-                Text("有些新消息可能还没显示").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
-                    .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
-                    .transition(Motion.appear)
+                HStack(spacing: Space.s) {
+                    Hairline().frame(maxWidth: .infinity)
+                    Text("有些新消息可能还没显示").font(.system(size: 11)).foregroundStyle(ShellPalette.soft(scheme == .dark)).lineLimit(1)
+                    Hairline().frame(maxWidth: .infinity)
+                }
+                .frame(maxWidth: .infinity)
+                .accessibilityIdentifier("conversation-stream-gap-\(gap.cursor.seq)")
+                .transition(Motion.appear)
             case .turn(let turn):
+                let turnElapsed = elapsed(turn)
                 VStack(alignment: .leading, spacing: Space.xs) {
-                    toolSteps(turn)
-                    if let phase = presentation.phase(for: turn, elapsed: elapsed(turn)) {
+                    toolSteps(turn, formattedDuration: turn.tools.isEmpty ? nil : turnElapsed)
+                    if let phase = presentation.phase(for: turn, elapsed: turn.tools.isEmpty ? turnElapsed : nil) {
                         phaseLine(phase, reason: turn.displayedFailureReason)
                     }
                     // The turn owns this reply from the first chunk through history handoff.
-                    ForEach(drawnByTurns[turn.id].map { ConversationMotion.storedReplies($0, of: turn) }
-                            ?? ConversationMotion.streamedReply(of: turn, inHistory: model.outputIsInHistory(turn))) { reply in
-                        bubble(reply.message, width: width, streaming: presentation.showsCursor(for: turn))
+                    // Streamed text lives inside StreamingTurnView so chunk arrivals only redraw
+                    // this active turn rather than re-diffing the entire timeline (R2).
+                    StreamingTurnView(turn: turn, stream: turn.stream,
+                                      stored: drawnByTurns[turn.id],
+                                      inHistory: model.outputIsInHistory(turn),
+                                      width: width,
+                                      showsCursor: presentation.showsCursor(for: turn),
+                                      dark: dark) { reply, streaming in
+                        bubble(reply.message, width: width, streaming: streaming)
                             .transition(Motion.still)
                     }
                 }
@@ -1371,10 +1476,18 @@ struct ConversationView: View {
                     .frame(width: ChatLayout.readingWidth(width))
                     .frame(maxWidth: .infinity)
                     .background(banner.tone.hint(dark: dark) ?? .clear)
+                    .background(ChatPalette.surface(.paper, dark: dark))
+                    .overlay(alignment: .bottom) { Hairline() }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("conversation-banner")
+                    #if DEBUG
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureBanner?($0) }
+                    #endif
                     .transition(Motion.banner(.top))
             }
         }
         .clipped()
+        .zIndex(1)
         .motionPresence(presentation.banner != nil)
     }
 
@@ -1401,7 +1514,12 @@ struct ConversationView: View {
                         BotAvatar(style: BotAvatarStyle.resolve(id: bot.id, type: bot.type, avatar: bot.avatar, dark: dark), size: 52)
                         Text(DisplayText.clean(bot.name)).font(.title3.bold())
                         let brief = DisplayText.clean(bot.brief)
-                        if !brief.isEmpty { Text(brief).multilineTextAlignment(.center) }
+                        if !brief.isEmpty {
+                            Text(brief)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(3)
+                                .frame(maxWidth: 420)
+                        }
                         if page == .empty {
                             Text("发条消息开始聊")
                         } else if model.startTitle != nil || (model.busy && model.retryStartAvailable) {
@@ -1427,7 +1545,7 @@ struct ConversationView: View {
                 let drawn = Set(drawnByTurns.values.joined().map(\.id))
                 // 整块换身份：换对话、或它的读取刚落定，整批历史一次出现，不逐行入场；旧对话的内容即时消失。
                 // 行动画留在块身份内，只作用于同一块里的增减，不给换块那一次更新注入动画。
-                ConversationMotion.testProbe(VStack(alignment: .leading, spacing: Space.l) {
+                ConversationMotion.testProbe(LazyVStack(alignment: .leading, spacing: Space.l) {
                     ForEach(model.timeline, id: \.viewID) { item in
                         timelineRow(item, drawnByTurns: drawnByTurns, drawn: drawn, width: readingWidth, presentation: presentation)
                     }
@@ -1441,9 +1559,6 @@ struct ConversationView: View {
             .padding(.top, Space.l)
             .padding(.bottom, Metrics.chatTimelineBottom)
             Color.clear.frame(height: 1).id("conversation-bottom")
-                .background(GeometryReader { marker in
-                    Color.clear.preference(key: TimelineBottomKey.self, value: marker.frame(in: .named(Self.scrollSpace)).maxY - height)
-                })
         }
         .background { OverlayScrollers().accessibilityHidden(true) }
     }
@@ -1480,10 +1595,14 @@ struct ConversationView: View {
         // 回到对话时（视图是新建的）一开始就在最新处，不从上往下滚。
         .defaultScrollAnchor(.bottom, for: .initialOffset)
         .measuresStream(ConversationMotion.isStreaming(model.currentTurns))
-        .coordinateSpace(name: Self.scrollSpace)
-        .onPreferenceChange(TimelineBottomKey.self) { distance in
+        .measuresScroll()
+        // macOS 15 native scroll geometry: fires only when crossing the bottom-slack threshold (R3).
+        .onScrollGeometryChange(for: Bool.self) { geo in
+            let distance = geo.contentSize.height - geo.visibleRect.maxY
+            return !distance.isFinite || distance <= TimelineFollow.slack
+        } action: { _, atBottom in
             var next = follow
-            next.moved(distance: distance)
+            next.moved(distance: atBottom ? 0 : TimelineFollow.slack + 1)
             if next != follow { follow = next }
         }
         // 只在本来就在底部、或自己刚发了消息时跟到底；不在底部只出「↓ 新消息」。
@@ -1492,8 +1611,12 @@ struct ConversationView: View {
             guard !added.isEmpty else { return }
             arrived(proxy, ownMessage: model.currentEchoes.contains { added.contains("msg-" + $0.id) })
         }
-        .onChange(of: model.currentTurns.map(\.text)) { old, new in
-            if old.count == new.count, new != old { arrived(proxy, ownMessage: false) }
+        .background {
+            if let active = model.currentTurns.last(where: { $0.state == "running" }) {
+                StreamFollowObserver(stream: active.stream) {
+                    streamedChunkArrived(proxy)
+                }
+            }
         }
         // 换一个对话：读完直接落在底部，不从顶部滚下来。
         .onChange(of: model.timelineReading) { _, reading in
@@ -1501,6 +1624,7 @@ struct ConversationView: View {
             var next = follow
             next.landed()
             if next != follow { follow = next }
+            streamScrollThrottle.reset()
             proxy.scrollTo("conversation-bottom", anchor: .bottom)
         }
         .overlay(alignment: .bottom) {
@@ -1689,7 +1813,8 @@ struct ConversationView: View {
     private func decisionDrawer(_ decision: AnpaiAPI.Decision, size: CGSize) -> some View {
         let height = min(size.height * 0.5, decisionCardHeight ?? size.height * 0.5)
         return ScrollView {
-            DecisionCard(model: model, decision: decision, inChat: true)
+            DecisionCard(model: model, decision: decision, inChat: true, projectName: projectName,
+                         onOpenAll: onOpenAllDecisions)
                 .id(decision.id)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { decisionCardHeight = $0 }
         }
@@ -1710,6 +1835,11 @@ struct ConversationView: View {
                     .accessibilityIdentifier("conversation-inbox-recovered")
             }
             timeline(presentation)
+                .padding(.top, presentation.banner != nil ? Space.s : 0)
+                .clipped()
+                #if DEBUG
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { measureTimeline?($0) }
+                #endif
             footer(width: width, presentation: presentation)
             if let decision = model.expandedDecision { decisionDrawer(decision, size: size) }
             if presentation.input == .editable {
@@ -1738,66 +1868,238 @@ struct ConversationView: View {
     }
 }
 
+/// Isolated observer for one active turn's streamed output (R2). Reading `stream.cachedText` here
+/// keeps `ConversationView.body` and historical rows untouched while chunks arrive.
+private struct StreamingTurnView<Content: View>: View {
+    let turn: ConversationModel.Turn
+    let stream: ConversationModel.TurnStreamState
+    let stored: [ConversationModel.History]?
+    let inHistory: Bool
+    let width: CGFloat
+    let showsCursor: Bool
+    let dark: Bool
+    @ViewBuilder let render: (ConversationMotion.Reply, Bool) -> Content
+
+    var body: some View {
+        let replies: [ConversationMotion.Reply] = if let stored {
+            ConversationMotion.storedReplies(stored, of: turn)
+        } else {
+            // Read `stream.cachedText` directly inside this isolated view.
+            streamedReplies(text: stream.cachedText)
+        }
+        ForEach(replies) { reply in
+            render(reply, showsCursor && stored == nil)
+        }
+    }
+
+    private func streamedReplies(text: String) -> [ConversationMotion.Reply] {
+        guard !inHistory, !text.isEmpty else { return [] }
+        let id = ConversationMotion.replyID(turn.id)
+        return [ConversationMotion.Reply(id: id, message: .init(id: id, text: text, outgoing: false, turnID: turn.id))]
+    }
+}
+
+/// Observes only the active turn's monotonic `textVersion` counter (R1/R4) so scroll-follow
+/// never allocates or diffs full reply strings on chunk arrival.
+private struct StreamFollowObserver: View {
+    let stream: ConversationModel.TurnStreamState
+    let onChunk: () -> Void
+
+    var body: some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .onChange(of: stream.textVersion) { _, _ in onChunk() }
+    }
+}
+
+/// Left-aligned custom disclosure row for tool steps (U-16): icon + summary + duration + trailing chevron.
+private struct ToolStepsDisclosure: View {
+    let turn: ConversationModel.Turn
+    let title: String
+    let status: String?
+    let duration: String?
+    let dark: Bool
+    @State private var expanded = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            Button {
+                withAnimation(Motion.animation(.standard)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: Space.xs) {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 13))
+                        .frame(width: 15, height: 15)
+                        .accessibilityHidden(true)
+                    Text(verbatim: title)
+                    if let status { Text(verbatim: "· " + status) }
+                    if let duration { Text(verbatim: "· " + duration).monospacedDigit() }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .medium))
+                        .motionDisclosureRotation(expanded)
+                        .accessibilityHidden(true)
+                }
+                .lineLimit(1)
+                .padding(.vertical, 2)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TextButtonStyle())
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            if expanded {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    ForEach(turn.tools, id: \.eventID) { tool in
+                        ToolResultRow(tool: tool, dark: dark)
+                    }
+                }
+                .padding(.leading, Space.s)
+                .padding(.vertical, Space.xs)
+                .overlay(alignment: .leading) {
+                    Rectangle().fill(ChatPalette.line(dark)).frame(width: 1)
+                        .accessibilityHidden(true)
+                }
+                .animation(Motion.animation(.standard), value: turn.tools.map(\.eventID))
+                .transition(Motion.fade)
+            }
+        }
+    }
+}
+
+private struct ToolResultRow: View {
+    let tool: ToolActivity
+    let dark: Bool
+    @State private var expandedResult = false
+
+    private var exceedsSixLines: Bool {
+        tool.result.split(separator: "\n", omittingEmptySubsequences: false).count > 6 || tool.result.count > 360
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.xxs) {
+            HStack(spacing: Space.xs) {
+                Text(verbatim: tool.title).lineLimit(1)
+                Spacer(minLength: Space.xs)
+                switch tool.outcomeKind {
+                case .completed: StatusLabel(ChatStatus(.success, tool.status)).transition(Motion.fade)
+                case .failed: StatusLabel(ChatStatus(.failure, tool.status)).transition(Motion.fade)
+                case nil: Text(tool.status)
+                }
+            }.animation(Motion.animation(.standard), value: tool.outcomeKind)
+            if !tool.result.isEmpty {
+                Text(verbatim: tool.result)
+                    .lineLimit(expandedResult ? nil : 6)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if exceedsSixLines {
+                    Button(expandedResult ? "收起" : "展开全部") {
+                        withAnimation(Motion.animation(.standard)) { expandedResult.toggle() }
+                    }
+                    .buttonStyle(TextButtonStyle())
+                    .font(.system(size: Metrics.chatCaption))
+                    .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                }
+            }
+        }
+        .transition(Motion.fade)
+    }
+}
+
 struct DecisionsView: View {
     let model: ConversationModel
+    var projectName: String? = nil
+    #if DEBUG
+    var measureCard: ((CGSize) -> Void)?
+    var measureTabs: ((CGSize) -> Void)?
+    #endif
     @State private var tab = DecisionRow.Tab.open
     /// The pending cards this visit opened with, in order; see `DecisionRow.pendingRows`.
     @State private var kept: [String] = []
     @State private var waited = false
+    @Namespace private var tabIndicator
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let dark = scheme == .dark
-        VStack(spacing: 0) {
-            HStack(spacing: Space.m) {
-                tabButton("待定", .open, id: "decisions-tab-open")
-                tabButton("已定", .settled, id: "decisions-tab-settled")
-                Spacer()
-            }
-            .padding(.horizontal, Space.m).padding(.top, Space.s)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: Space.m) {
-                        if let connection = model.connection.displayText {
-                            Text(connection).foregroundStyle(ShellPalette.blockedText(dark))
-                        }
-                        if let line = DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) {
-                            switch line {
-                            case .rereading:
-                                Text("有决定没读出来，正在重新读取").foregroundStyle(ShellPalette.soft(dark))
-                            case .unreadable(let count):
-                                HStack(spacing: Space.xs) {
-                                    Text("有 \(count) 个决定没读出来")
-                                    Button("重新读取") { Task { await model.rereadSnapshot() } }
-                                        .accessibilityIdentifier("decisions-snapshot-reread")
-                                }
-                                .foregroundStyle(ShellPalette.blockedText(dark))
-                                .accessibilityIdentifier("decisions-snapshot-failures")
-                            }
-                        }
-                        if tab == .open {
-                            ForEach(DecisionRow.pendingRows(model.decisions, kept: kept)) { row in
-                                switch row {
-                                case .card(let decision): card(decision)
-                                case .departed(let decision): departed(decision)
-                                }
-                            }
-                            if model.openDecisions.isEmpty, let line = emptyLine(.open) {
-                                Text(line).foregroundStyle(ShellPalette.soft(dark))
-                            }
-                        } else {
-                            ForEach(model.settledDecisions, id: \.id) { decision in card(decision) }
-                            if model.settledDecisions.isEmpty, let line = emptyLine(.settled) {
-                                Text(line).foregroundStyle(ShellPalette.soft(dark))
-                            }
-                        }
-                    }.padding(Space.m)
+        GeometryReader { geometry in
+            let readingWidth = ChatLayout.readingWidth(geometry.size.width)
+            VStack(spacing: 0) {
+                if let connection = model.connection.displayText {
+                    HStack(spacing: Space.s) {
+                        StatusLabel(ChatStatus(.failure, connection))
+                        Spacer(minLength: 0)
+                        Button("检查连接") { Task { await model.checkConnection() } }
+                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                            .disabled(model.probing)
+                    }
+                    .font(.system(size: Metrics.chatNote))
+                    .padding(.vertical, 10)
+                    .frame(width: readingWidth)
+                    .frame(maxWidth: .infinity)
+                    .background(ChatTone.failure.hint(dark: dark) ?? .clear)
+                    .overlay(alignment: .bottom) { Hairline() }
                 }
-                .onAppear { kept = model.openDecisions.map(\.id); focus(proxy) }
-                .onChange(of: model.focusedDecisionID) { _, _ in focus(proxy) }
-                .onChange(of: model.decisions) { _, decisions in
-                    kept += decisions.filter { $0.state == "open" && !kept.contains($0.id) }.map(\.id)
-                    focus(proxy)
+                HStack(spacing: Space.m) {
+                    tabButton("待定", count: model.pendingDecisionCount, .open, id: "decisions-tab-open")
+                    tabButton("已定", count: model.settledDecisions.isEmpty ? nil : model.settledDecisions.count, .settled, id: "decisions-tab-settled")
+                    Spacer(minLength: 0)
+                }
+                .animation(Motion.animation(.quick), value: tab)
+                .frame(width: readingWidth, alignment: .leading)
+                .padding(.top, 20)
+                #if DEBUG
+                .onGeometryChange(for: CGSize.self) { $0.size } action: { measureTabs?($0) }
+                #endif
+                .frame(maxWidth: .infinity)
+                .overlay(alignment: .bottom) { Hairline() }
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: Space.m) {
+                            if let line = DecisionRow.readLine(model.decisionsReadState, reread: model.snapshotReread) {
+                                switch line {
+                                case .rereading:
+                                    Text("有决定没读出来，正在重新读取").foregroundStyle(ShellPalette.soft(dark))
+                                case .unreadable(let count):
+                                    HStack(spacing: Space.xs) {
+                                        Text("有 \(count) 个决定没读出来")
+                                        Button("重新读取") { Task { await model.rereadSnapshot() } }
+                                            .buttonStyle(ChatSecondaryButtonStyle(compact: true))
+                                            .accessibilityIdentifier("decisions-snapshot-reread")
+                                    }
+                                    .foregroundStyle(ShellPalette.blockedText(dark))
+                                    .accessibilityIdentifier("decisions-snapshot-failures")
+                                }
+                            }
+                            if tab == .open {
+                                let rows = DecisionRow.pendingRows(model.decisions, kept: kept)
+                                ForEach(rows) { row in
+                                    switch row {
+                                    case .card(let decision): card(decision)
+                                    case .departed(let decision): departed(decision)
+                                    }
+                                }
+                                if rows.isEmpty, let line = emptyLine(.open) {
+                                    Text(line).foregroundStyle(ShellPalette.soft(dark))
+                                        .padding(.top, Space.s)
+                                }
+                            } else {
+                                ForEach(model.settledDecisions, id: \.id) { decision in card(decision) }
+                                if model.settledDecisions.isEmpty, let line = emptyLine(.settled) {
+                                    Text(line).foregroundStyle(ShellPalette.soft(dark))
+                                        .padding(.top, Space.s)
+                                }
+                            }
+                        }
+                        .frame(width: readingWidth, alignment: .leading)
+                        .padding(.vertical, Space.m)
+                        .frame(maxWidth: .infinity)
+                        .background { OverlayScrollers().accessibilityHidden(true) }
+                    }
+                    .onAppear { kept = model.openDecisions.map(\.id); focus(proxy) }
+                    .onChange(of: model.focusedDecisionID) { _, _ in focus(proxy) }
+                    .onChange(of: model.decisions) { _, decisions in
+                        kept += decisions.filter { $0.state == "open" && !kept.contains($0.id) }.map(\.id)
+                        focus(proxy)
+                    }
                 }
             }
         }
@@ -1808,18 +2110,38 @@ struct DecisionsView: View {
         DecisionRow.emptyLine(tab, state: model.decisionsReadState, reachable: model.connection != .unavailable, waited: waited)
     }
 
-    private func tabButton(_ title: String, _ value: DecisionRow.Tab, id: String) -> some View {
+    private func tabButton(_ title: String, count: Int?, _ value: DecisionRow.Tab, id: String) -> some View {
         let dark = scheme == .dark
+        let selected = tab == value
         return Button { select(value) } label: {
-            Text(title)
-                .font(.system(size: 13, weight: tab == value ? .semibold : .regular))
-                .foregroundStyle(tab == value ? ShellPalette.text(dark) : ShellPalette.muted(dark))
-                .padding(.vertical, Space.xxs)
-                .contentShape(Rectangle())
+            VStack(spacing: Space.xs) {
+                HStack(spacing: Space.xxs) {
+                    Text(title)
+                        .font(.system(size: Metrics.chatBody, weight: selected ? .semibold : .medium))
+                    if let count {
+                        Text(String(count)).monospacedDigit()
+                            .font(.system(size: Metrics.chatCaption, weight: .semibold))
+                            .foregroundStyle(selected ? ChatPalette.ink(.primary, dark: dark) : ChatPalette.ink(.mute, dark: dark))
+                            .padding(.horizontal, 6).padding(.vertical, 1)
+                            .background(ChatPalette.surface(.hover, dark: dark), in: Capsule())
+                    }
+                }
+                .foregroundStyle(selected ? ChatPalette.ink(.primary, dark: dark) : ChatPalette.ink(.secondary, dark: dark))
+                .padding(.horizontal, Space.xs)
+                .frame(minHeight: 32)
+                ZStack {
+                    Color.clear.frame(height: 2)
+                    if selected {
+                        Capsule().fill(ChatPalette.control(dark)).frame(height: 2)
+                            .motionMatched(id: "decisions-tab", in: tabIndicator)
+                    }
+                }
+            }
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ChatButtonStyle(radius: Metrics.radius))
         .accessibilityIdentifier(id)
-        .accessibilityAddTraits(tab == value ? .isSelected : [])
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     /// Opening a tab starts it afresh: the pending tab drops the lines answered cards left.
@@ -1834,11 +2156,17 @@ struct DecisionsView: View {
         model.focusedDecisionID = nil
         let target: DecisionRow.Tab = decision.state == "open" ? .open : .settled
         if tab != target { select(target) }
-        DispatchQueue.main.async { proxy.scrollTo(id, anchor: .top) }
+        Task { @MainActor in
+            withAnimation(Motion.scroll) { proxy.scrollTo(id, anchor: .top) }
+        }
     }
 
     private func card(_ decision: AnpaiAPI.Decision) -> some View {
-        DecisionCard(model: model, decision: decision, inChat: false).id(decision.id)
+        DecisionCard(model: model, decision: decision, inChat: false, projectName: projectName)
+            #if DEBUG
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { measureCard?($0) }
+            #endif
+            .id(decision.id)
     }
 
     private func departed(_ decision: AnpaiAPI.Decision) -> some View {
@@ -1853,12 +2181,20 @@ private struct DecisionCard: View {
     let model: ConversationModel
     let decision: AnpaiAPI.Decision
     let inChat: Bool
+    var projectName: String? = nil
+    var onOpenAll: (() -> Void)? = nil
     @Environment(\.colorScheme) private var scheme
     @FocusState private var optionFocus: Int?
     @State private var evidenceShown = false
+    @State private var settledExpanded = false
     private var dark: Bool { scheme == .dark }
     private var externalLinks: OpenURLAction {
         OpenURLAction { DisplayText.safeLink($0) ? .systemAction : .discarded }
+    }
+
+    private var meta: DecisionRow.Meta {
+        DecisionRow.meta(for: decision, bots: model.bots, events: model.events.ordered,
+                         createdAt: model.decisionCreatedAt, projectName: projectName)
     }
 
     private var answerFeedback: String? {
@@ -1867,55 +2203,78 @@ private struct DecisionCard: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 12)
+        let shape = RoundedRectangle(cornerRadius: Metrics.chatCardRadius, style: .continuous)
         VStack(alignment: .leading, spacing: Space.s) {
             if DecisionRow.showsOptions(decision) {
-                if inChat { heading }
+                eyebrow
                 content()
                 controls
             } else {
-                HStack(alignment: .top, spacing: Space.s) {
-                    DisclosureGroup {
+                VStack(alignment: .leading, spacing: Space.xs) {
+                    HStack(alignment: .top, spacing: Space.s) {
+                        Button {
+                            withAnimation(Motion.animation(.standard)) { settledExpanded.toggle() }
+                        } label: {
+                            settledHeader
+                        }
+                        .buttonStyle(TextButtonStyle())
+                        .accessibilityHint("展开原问题、选项和依据")
+                        .accessibilityValue(settledExpanded ? "已展开" : "已收起")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if inChat { closeButton }
+                    }
+                    if settledExpanded {
                         VStack(alignment: .leading, spacing: Space.xs) {
                             content(insideDetails: true)
                             ForEach(Array(decision.options.enumerated()), id: \.offset) { _, option in
-                                Text(DisplayText.clean(option)).font(.system(size: 13))
+                                Text(DisplayText.clean(option)).font(.system(size: Metrics.chatNote))
                                     .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
                             }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.top, Space.xs)
-                    } label: {
-                        record
+                        .transition(Motion.fade)
                     }
-                    .accessibilityHint("展开原问题、选项和依据")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    if inChat { closeButton }
                 }
                 if let answerFeedback { feedback(answerFeedback) }
             }
         }
-        .padding(Space.m)
+        .padding(.horizontal, 20).padding(.vertical, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(ChatPalette.surface(.card, dark: dark), in: shape)
         .overlay { shape.strokeBorder(ChatPalette.edge(dark)).allowsHitTesting(false) }
     }
 
-    private var heading: some View {
-        HStack(spacing: Space.xs) {
-            Label("要你定", systemImage: "tray").foregroundStyle(ShellPalette.warningText(dark))
-            Text("· 全部对话").foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-            Spacer()
-            closeButton
+    private var eyebrow: some View {
+        let info = meta
+        return HStack(spacing: Space.xs) {
+            Label("要你定", systemImage: "tray")
+                .font(.system(size: Metrics.chatNote, weight: .semibold))
+                .foregroundStyle(ChatTone.warning.text(dark: dark))
+            Text(verbatim: "· \(info.asker) · \(info.project) · \(info.time)")
+                .font(.system(size: Metrics.chatCaption))
+                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .accessibilityIdentifier("decision-\(decision.id)-meta")
+            Spacer(minLength: Space.xs)
+            if inChat {
+                if let onOpenAll {
+                    Button("查看全部") { onOpenAll() }
+                        .buttonStyle(TextButtonStyle())
+                        .font(.system(size: Metrics.chatCaption))
+                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                }
+                closeButton
+            }
         }
-        .font(.system(size: 12, weight: .medium))
     }
 
     private var closeButton: some View {
         Button { model.closeExpandedDecision() } label: {
             Image(systemName: "xmark").frame(width: 24, height: 24).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ChatButtonStyle())
         .accessibilityLabel("收起决定")
     }
 
@@ -1927,17 +2286,23 @@ private struct DecisionCard: View {
     @ViewBuilder private func content(insideDetails: Bool = false) -> some View {
         let links = externalLinks
         if let candidate = DecisionRow.candidate(decision) {
-            Text(candidate.title).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
+            Text(candidate.title).font(.system(size: 16, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
                 .textSelection(.enabled)
             Text(candidate.source).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
-            Text(DecisionRow.diffText(candidate.diff)).font(.system(size: 12, design: .monospaced))
-                .textSelection(.enabled).environment(\.openURL, links)
+            ScrollView([.vertical, .horizontal]) {
+                Text(DecisionRow.diffText(candidate.diff)).font(.system(size: 12, design: .monospaced))
+                    .textSelection(.enabled).environment(\.openURL, links)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(maxHeight: 260)
+            .padding(Space.s)
+            .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: Metrics.chatOptionRadius, style: .continuous))
             DisclosureGroup("详细") {
                 Text(candidate.header).font(.system(size: 11)).foregroundStyle(ShellPalette.soft(dark))
                     .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             }.font(.system(size: 12))
         } else if let title = DecisionRow.cardTitle(decision) {
-            Text(title).font(.system(size: 15, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
+            Text(title).font(.system(size: 16, weight: .semibold)).foregroundStyle(ShellPalette.text(dark))
                 .textSelection(.enabled)
             if (insideDetails || !inChat || decision.action != nil),
                let evidence = DecisionRow.evidence(decision) {
@@ -1963,7 +2328,7 @@ private struct DecisionCard: View {
         let evidence = inChat && decision.action == nil ? DecisionRow.evidence(decision) : nil
         return VStack(alignment: .leading, spacing: Space.s) {
             if !DecisionRow.isNotice(decision) {
-                VStack(alignment: .leading, spacing: Space.xxs) {
+                VStack(alignment: .leading, spacing: Space.xs) {
                     ForEach(Array(decision.options.enumerated()), id: \.offset) { index, option in
                         optionRow(option, index: index, chosen: option == choice)
                     }
@@ -1972,13 +2337,15 @@ private struct DecisionCard: View {
             }
             HStack(spacing: Space.s) {
                 if evidence != nil {
-                    Button { evidenceShown.toggle() } label: {
+                    Button {
+                        withAnimation(Motion.animation(.standard)) { evidenceShown.toggle() }
+                    } label: {
                         Label(evidenceShown ? "收起依据" : "查看依据", systemImage: "doc.text")
                             .font(.system(size: 12))
                             .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
                             .padding(.vertical, Space.xs).contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(TextButtonStyle())
                     .fixedSize()
                     .accessibilityValue(evidenceShown ? "已展开" : "已收起")
                 }
@@ -1986,7 +2353,7 @@ private struct DecisionCard: View {
                 if let answerFeedback { feedback(answerFeedback) }
                 submitButton(submission)
             }
-            if evidenceShown, let evidence { evidenceText(evidence, links: externalLinks) }
+            if evidenceShown, let evidence { evidenceText(evidence, links: externalLinks).transition(Motion.fade) }
         }
         .onChange(of: phase) { _, new in
             switch new {
@@ -2008,50 +2375,47 @@ private struct DecisionCard: View {
             case nil: break
             }
         } label: {
-            Text(submission.title).font(.system(size: 13, weight: .medium))
-                .foregroundStyle(enabled ? ChatPalette.inverse(dark) : ChatPalette.ink(.disabled, dark: dark))
-                .padding(.horizontal, Space.s)
-                .frame(minWidth: 104, minHeight: 32)
-                .background(enabled ? ChatPalette.control(dark) : ChatPalette.surface(.disabled, dark: dark),
-                            in: RoundedRectangle(cornerRadius: 8))
-                .contentShape(Rectangle())
+            Text(submission.title)
+                .contentTransition(Motion.content(.text))
+                .frame(minWidth: 104)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ChatPrimaryButtonStyle())
         .disabled(!enabled)
         .accessibilityIdentifier("decision-\(decision.id)-submit")
     }
 
     private func optionRow(_ option: String, index: Int, chosen: Bool) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 6)
+        let shape = RoundedRectangle(cornerRadius: Metrics.chatOptionRadius, style: .continuous)
         return Button {
             model.choose(option, for: decision.id)
             optionFocus = index
         } label: {
             HStack(spacing: Space.xs) {
                 Image(systemName: chosen ? "largecircle.fill.circle" : "circle")
+                    .contentTransition(Motion.content(.symbol))
                     .foregroundStyle(chosen ? ChatPalette.control(dark) : ChatPalette.ink(.secondary, dark: dark))
+                    .animation(Motion.animation(.micro), value: chosen)
                     .accessibilityHidden(true)
-                Text(DecisionRow.displayName(option, in: decision)).fontWeight(chosen ? .semibold : .regular)
+                Text(DecisionRow.displayName(option, in: decision))
+                    .font(.system(size: Metrics.chatList, weight: chosen ? .semibold : .regular))
                 if DecisionRow.outlinesRecommend(option, in: decision) {
-                    Text("推荐").font(.system(size: 11))
-                        .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
-                        .padding(.horizontal, Space.xxs).padding(.vertical, 2)
-                        .background(ChatPalette.surface(.hover, dark: dark), in: Capsule())
+                    Text("推荐").font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(ChatTone.success.text(dark: dark))
+                        .padding(.horizontal, Space.xs).padding(.vertical, 2)
+                        .background(ChatTone.success.hint(dark: dark) ?? ChatPalette.surface(.hover, dark: dark), in: Capsule())
                 }
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
-            .frame(minHeight: 36)
-            .background {
-                if chosen { shape.fill(ChatPalette.surface(.selected, dark: dark)) }
-            }
+            .frame(minHeight: 46)
             .overlay {
-                shape.strokeBorder(chosen ? ChatPalette.control(dark) : ChatPalette.line(dark))
+                shape.strokeBorder(chosen ? ChatPalette.control(dark) : ChatPalette.edge(dark))
+                    .animation(Motion.animation(.micro), value: chosen)
                     .allowsHitTesting(false)
             }
-            .contentShape(Rectangle())
+            .contentShape(shape)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(ChatRowButtonStyle(selected: chosen))
         .focusable(interactions: .activate)
         .focused($optionFocus, equals: index)
         .onKeyPress(keys: [.upArrow, .downArrow], phases: [.down, .repeat]) { press in
@@ -2066,19 +2430,57 @@ private struct DecisionCard: View {
         .accessibilityIdentifier("decision-\(decision.id)-option-\(index)")
     }
 
-    @ViewBuilder private var record: some View {
-        if let line = DecisionRow.answerLine(decision) {
-            HStack(spacing: Space.xs) {
-                if inChat { Image(systemName: "tray").accessibilityHidden(true) }
-                Text(line)
-                if DecisionRow.answerSource(decision) != nil {
-                    Image(systemName: "checkmark.shield").accessibilityHidden(true)
-                }
+    private var settledHeader: some View {
+        let info = meta
+        let title = DecisionRow.title(decision) ?? "决定"
+        let source = DecisionRow.answerSource(decision)
+        let answerSummary: String = {
+            var parts: [String] = []
+            if let answer = decision.answer {
+                parts.append("你答：\(DecisionRow.displayName(answer, in: decision))")
             }
-            .font(.system(size: 13)).foregroundStyle(ShellPalette.text(dark))
+            if let status = DecisionRow.status(decision) {
+                parts.append(status)
+            }
+            return parts.joined(separator: " · ")
+        }()
+        return HStack(alignment: .center, spacing: Space.s) {
+            VStack(alignment: .leading, spacing: Space.xxs) {
+                HStack(spacing: Space.xs) {
+                    if inChat { Image(systemName: "tray").accessibilityHidden(true) }
+                    Text(verbatim: title)
+                        .font(.system(size: Metrics.chatList, weight: .semibold))
+                        .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: Space.xs)
+                    if let source {
+                        HStack(spacing: Space.xxs) {
+                            Image(systemName: "checkmark.shield").accessibilityHidden(true)
+                            Text(source)
+                        }
+                        .font(.system(size: Metrics.chatCaption, weight: .medium))
+                        .foregroundStyle(ChatTone.success.text(dark: dark))
+                        .fixedSize()
+                    }
+                }
+                HStack(spacing: Space.xs) {
+                    if !answerSummary.isEmpty {
+                        Text(verbatim: answerSummary)
+                    }
+                    Text(verbatim: "· \(info.asker) · \(info.project) · \(info.time)")
+                }
+                .font(.system(size: Metrics.chatNote))
+                .foregroundStyle(ChatPalette.ink(.secondary, dark: dark))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(ChatPalette.ink(.mute, dark: dark))
+                .motionDisclosureRotation(settledExpanded)
+                .accessibilityHidden(true)
         }
-        if let status = DecisionRow.status(decision) {
-            Text(status).font(.system(size: 12)).foregroundStyle(ShellPalette.soft(dark))
-        }
+        .contentShape(Rectangle())
     }
 }

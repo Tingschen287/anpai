@@ -75,8 +75,9 @@ struct RailRings: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         rows(personal)
+                            .background { OverlayScrollers(hideVertical: true, hideHorizontal: true).accessibilityHidden(true) }
                     }
-                    .scrollIndicators(.hidden)
+                    .scrollIndicators(.never)
                     .frame(height: Self.height(rows: visiblePersonal))
                     .onChange(of: state.open, initial: true) { _, id in
                         guard let id, id != "company" else { return }

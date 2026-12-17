@@ -134,7 +134,10 @@ public struct MainColumn: View {
     private func chatHeader(dark: Bool) -> some View {
         HStack(spacing: Space.xs) {
             if decisionsShown {
-                Image(systemName: "tray").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                Image(systemName: "tray")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
                 Text("要你定").font(.system(size: Metrics.chatTitle, weight: .semibold))
                     .accessibilityIdentifier("main-title")
             } else if let node = store.selectedNode {
@@ -215,7 +218,7 @@ public struct MainColumn: View {
             // page never shows a node even if one is still selected (R4).
             let node = state.route.section == .staff ? nil : store.selectedNode
             if state.route.section == .conversation && decisionsShown {
-                DecisionsView(model: conversation)
+                DecisionsView(model: conversation, projectName: store.snapshot?.project.displayName)
             } else if state.route.section == .conversation && node == nil {
                 if conversation.offersWorkspaceSetup, let openWorkspace {
                     Button("设置工作空间", action: openWorkspace)
@@ -223,7 +226,8 @@ public struct MainColumn: View {
                         .accessibilityIdentifier("empty-workspace-settings")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ConversationView(model: conversation, focusSession: $focusSession)
+                    ConversationView(model: conversation, focusSession: $focusSession,
+                                     projectName: store.snapshot?.project.displayName)
                 }
             } else if let error = store.errorCode {
                 VStack(spacing: Space.s) {
