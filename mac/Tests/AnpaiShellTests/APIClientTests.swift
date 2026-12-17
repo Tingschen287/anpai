@@ -17,6 +17,18 @@ private func tokenFile() throws -> URL {
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     return url
 }
+private enum APIClientFixtureError: Error { case serviceClosed }
+
+// The mock service prints its port and newline separately; wait for the complete line.
+private func mockServiceReply(_ handle: FileHandle) throws -> Data {
+    var line = Data()
+    while true {
+        let byte = handle.readData(ofLength: 1)
+        if byte.isEmpty { throw APIClientFixtureError.serviceClosed }
+        if byte[0] == UInt8(ascii: "\n") { return line }
+        line.append(byte)
+    }
+}
 private struct Stop: Error {}
 private final class Applied: @unchecked Sendable {
     private let lock = NSLock()
@@ -404,7 +416,7 @@ struct APIClientTests {
             "from contracts.mock_service import Handler, ThreadingHTTPServer; s=ThreadingHTTPServer(('127.0.0.1',0),Handler); print(s.server_port,flush=True); s.serve_forever()"]
         process.currentDirectoryURL = contractRoot; process.standardOutput = output
         try process.run(); defer { process.terminate(); process.waitUntilExit() }
-        let portText = String(decoding: output.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let portText = String(decoding: try mockServiceReply(output.fileHandleForReading), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         let port = try #require(Int(portText))
         let token = try tokenFile(); defer { try? FileManager.default.removeItem(at: token) }
         let recorder = CookieRecorder()
