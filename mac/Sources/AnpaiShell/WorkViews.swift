@@ -22,7 +22,7 @@ private func taskStatus(_ value: String) -> String {
 private func verdictText(_ value: String) -> String {
     switch value {
     case "pending": "待验收"
-    case "pass": "通过"
+    case "pass", "accept": "通过"
     case "rework": "要返工"
     case "fail": "不通过"
     default: DisplayText.clean(value)
@@ -133,6 +133,8 @@ struct WorkView: View {
     var toggleContext: (() -> Void)?
     @State private var board = true
     @State private var shownReference: WorkContentReference?
+    /// A verdict the person picked but has not confirmed yet.
+    @State private var pendingVerdict: PendingOwnerVerdict?
     /// Ties a card's old place to its new one when it changes column (B5).
     @Namespace private var cards
     @Environment(\.colorScheme) private var scheme
@@ -174,6 +176,9 @@ struct WorkView: View {
         .sheet(item: $shownReference) { reference in
             WorkContentSheet(model: model, reference: reference.value)
                 .task(id: reference.id) { await model.open(reference.value) }
+        }
+        .sheet(item: $pendingVerdict) { pending in
+            OwnerReviewSheet(model: model, pending: pending)
         }
     }
 
@@ -297,6 +302,7 @@ struct WorkView: View {
                     } content: {
                         records
                     }
+                    ownerReviewControls(task)
                     if !task.evidence.isEmpty {
                         Text("证据").font(.headline)
                         ForEach(task.evidence, id: \.sha256) { ref in
@@ -310,6 +316,33 @@ struct WorkView: View {
                 .frame(maxWidth: .infinity)
             }
             .id(task.id)
+        }
+    }
+
+    /// 「通过」「要求返工」: only while the service still waits for this person's verdict, and only
+    /// after a confirmation, because a verdict cannot be taken back.
+    @ViewBuilder private func ownerReviewControls(_ task: AnpaiAPI.Task) -> some View {
+        if model.awaitsOwnerReview(task) {
+            VStack(alignment: .leading, spacing: Space.xs) {
+                Text("你来验收").font(.headline)
+                Text("通过或要求返工，记成你本人验收。").foregroundStyle(ShellPalette.soft(scheme == .dark))
+                HStack(spacing: Space.s) {
+                    Button("通过") { pendingVerdict = PendingOwnerVerdict(task: task, verdict: "accept") }
+                        .buttonStyle(ChatButtonStyle(radius: 8))
+                        .accessibilityIdentifier("work-accept-\(task.id)")
+                    Button("要求返工") { pendingVerdict = PendingOwnerVerdict(task: task, verdict: "rework") }
+                        .buttonStyle(ChatButtonStyle(radius: 8))
+                        .accessibilityIdentifier("work-rework-\(task.id)")
+                }
+            }
+            .padding(Space.s)
+            .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            .transition(Motion.fade)
+            .animation(Motion.animation(.standard), value: model.awaitsOwnerReview(task))
+        }
+        if let error = model.ownerReviewError {
+            Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
+                .accessibilityIdentifier("work-owner-review-error")
         }
     }
 
@@ -351,6 +384,20 @@ struct WorkView: View {
                     Spacer(); reference("查看", review.notes_ref)
                         .accessibilityIdentifier("work-review-\(review.id)-notes")
                 }.padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+            }
+            ForEach(model.ownerReviews, id: \.id) { record in
+                VStack(alignment: .leading, spacing: Space.xxs) {
+                    HStack {
+                        Text("你本人")
+                        Text(verdictText(record.verdict))
+                        Spacer()
+                    }
+                    if !record.reason.isEmpty {
+                        Text(DisplayText.clean(record.reason)).foregroundStyle(ShellPalette.soft(scheme == .dark))
+                    }
+                }
+                .padding(Space.s).background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityIdentifier("work-owner-review-\(record.id)")
             }
         }
     }
@@ -481,6 +528,50 @@ struct WorkView: View {
         Button { shownReference = WorkContentReference(value: ref) } label: {
             Label(DisplayText.clean(label), systemImage: "doc.text")
         }.buttonStyle(TextButtonStyle())
+    }
+}
+
+private struct PendingOwnerVerdict: Identifiable {
+    let task: AnpaiAPI.Task
+    let verdict: String
+    var id: String { "\(task.id)|\(verdict)" }
+}
+
+/// The confirmation before a verdict is recorded. A rework verdict needs a reason; nothing is sent
+/// until the person confirms, and 「取消」 leaves the task as it was.
+private struct OwnerReviewSheet: View {
+    let model: WorkModel
+    let pending: PendingOwnerVerdict
+    @State private var reason = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private var trimmed: String { reason.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Space.m) {
+            Text(pending.verdict == "accept" ? "通过这件活？" : "要求返工").font(.headline)
+            if pending.verdict == "accept" {
+                Text("通过后记成你本人验收，这件活不再等你验收。")
+            } else {
+                Text("写一句返工理由。")
+                TextField("返工理由", text: $reason)
+                    .accessibilityIdentifier("work-rework-reason")
+            }
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                    .accessibilityIdentifier("work-owner-review-cancel")
+                Button(pending.verdict == "accept" ? "确认通过" : "确认返工") {
+                    let text = pending.verdict == "accept" ? "" : trimmed
+                    dismiss()
+                    Task { await model.submitOwnerReview(pending.task, verdict: pending.verdict, reason: text) }
+                }
+                .disabled(pending.verdict == "rework" && trimmed.isEmpty)
+                .accessibilityIdentifier("work-owner-review-confirm")
+            }
+        }
+        .padding(Space.l)
+        .frame(minWidth: 380)
     }
 }
 

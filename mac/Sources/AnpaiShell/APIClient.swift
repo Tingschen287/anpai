@@ -177,6 +177,15 @@ public struct APIClient: Sendable {
         }
         return r
     }
+    /// POST /v1/tasks/{id}/owner-review. The proof comes from the signed bridge, bound to this exact
+    /// task, revision, verdict and reason.
+    public func ownerReview(taskID: String, body: AnpaiAPI.OwnerReviewInput, key: String) async throws -> AnpaiAPI.OwnerReview {
+        try await write(["v1", "tasks", taskID, "owner-review"], body: body, key: key, as: AnpaiAPI.OwnerReview.self)
+    }
+    public func ownerReviews(taskID: String) async throws -> AnpaiAPI.OwnerReviewPage {
+        try await get(["v1", "tasks", taskID, "owner-reviews"], query: ["after": "0", "limit": "100"],
+                      as: AnpaiAPI.OwnerReviewPage.self)
+    }
     public func status() async throws -> AnpaiAPI.Status { try await get(["v1", "status"], as: AnpaiAPI.Status.self) }
     public func snapshot() async throws -> AnpaiAPI.Snapshot { try await get(["v1", "snapshot"], as: AnpaiAPI.Snapshot.self) }
     public func actionInvocations(eventID: String, after: Int = 0, limit: Int = 100) async throws -> AnpaiAPI.Page<AnpaiAPI.Action> {

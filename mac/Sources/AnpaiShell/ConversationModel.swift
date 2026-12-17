@@ -851,7 +851,7 @@ final class ConversationModel {
          pause: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
          slotDelay: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) {
         self.client = client; self.proof = proof; self.now = now; self.pause = pause; self.slotDelay = slotDelay
-        self.work = WorkModel(client: client)
+        self.work = WorkModel(client: client, proof: proof)
         self.events = EventModel(client: client)
     }
     private func rejected(_ status: Int) -> Bool { (400..<500).contains(status) || status == 501 }

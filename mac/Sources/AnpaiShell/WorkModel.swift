@@ -4,6 +4,8 @@ import Observation
 @MainActor @Observable
 final class WorkModel {
     let client: APIClient
+    /// The signed bridge; without it the window can read verdicts but never record one.
+    private let proof: (any HumanProofProviding)?
     private let listSleep: @Sendable (Duration) async throws -> Void
     var bots: [AnpaiAPI.Bot] = []
     var tasks: [AnpaiAPI.Task] = []
@@ -11,6 +13,11 @@ final class WorkModel {
     private(set) var selectionRequest = 0
     var runs: [AnpaiAPI.Run] = []
     var reviews: [AnpaiAPI.Review] = []
+    /// The person's own verdicts on this task, and whether the service still waits for one.
+    var ownerReviews: [AnpaiAPI.OwnerReview] = []
+    private(set) var ownerReviewAwaiting = false
+    private(set) var ownerReviewError: String?
+    private(set) var ownerReviewSubmitting = false
     var reasons: [String: String] = [:]
     var handoffs: [String: [AnpaiAPI.Ref]] = [:]
     var handoffFailures: Set<String> = []
@@ -69,10 +76,12 @@ final class WorkModel {
         let created_at: String
     }
 
-    init(client: APIClient, listSleep: @escaping @Sendable (Duration) async throws -> Void = {
+    init(client: APIClient, proof: (any HumanProofProviding)? = nil,
+         listSleep: @escaping @Sendable (Duration) async throws -> Void = {
         try await Task.sleep(for: $0)
     }) {
         self.client = client
+        self.proof = proof
         self.listSleep = listSleep
     }
     var selected: AnpaiAPI.Task? { tasks.first { $0.id == selectedID } }
@@ -216,6 +225,7 @@ final class WorkModel {
         selectionRequest += 1
         if selectedID == id, detailPhase == .loaded { return }
         selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; detailError = nil
+        ownerReviews = []; ownerReviewAwaiting = false; ownerReviewError = nil
         dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]
         beginDetailLoad()
     }
@@ -297,6 +307,7 @@ final class WorkModel {
             await loadBoardBlocks()
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
+                ownerReviews = []; ownerReviewAwaiting = false; ownerReviewError = nil
                 dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]; generation += 1
                 detailError = nil
                 detailPhase = .none; detailShowsProgress = false; detailSlowTask?.cancel(); detailSlowTask = nil
@@ -366,8 +377,15 @@ final class WorkModel {
         async let newRuns = pages(["v1", "tasks", id, "runs"], as: AnpaiAPI.Run.self)
         async let newReviews = pages(["v1", "tasks", id, "reviews"], as: AnpaiAPI.Review.self)
         async let newBlocks = readDispatchBlocks(taskID: id)
+        async let newOwner = readOwnerReviews(taskID: id)
         let loadedBlocks = await newBlocks
+        let loadedOwner = await newOwner
         guard selectedID == id, generation == current else { return }
+        // A failed read keeps the last known state instead of inventing one.
+        if let loadedOwner {
+            ownerReviews = loadedOwner.items
+            ownerReviewAwaiting = loadedOwner.awaiting
+        }
         // A failed re-read keeps the last record; only a successful read replaces it.
         if let loadedBlocks {
             dispatchBlocks = loadedBlocks
@@ -429,6 +447,44 @@ final class WorkModel {
             return value.text
         } catch { return "读不到提交到项目的情况" }
     }
+    private func readOwnerReviews(taskID: String) async -> AnpaiAPI.OwnerReviewPage? {
+        do {
+            let page = try await client.ownerReviews(taskID: taskID)
+            guard page.items.allSatisfy({ $0.task_id == taskID }) else { return nil }
+            return page
+        } catch { return nil }
+    }
+
+    /// The two buttons belong to a task whose hand-back still waits for the owner's verdict.
+    func awaitsOwnerReview(_ task: AnpaiAPI.Task) -> Bool {
+        task.id == selectedID && detailPhase == .loaded && ownerReviewAwaiting && !ownerReviewSubmitting
+    }
+
+    /// Records the person's own verdict. The proof is signed for this exact task, revision, verdict and
+    /// reason; a refusal leaves the buttons in place and says so.
+    func submitOwnerReview(_ task: AnpaiAPI.Task, verdict: String, reason: String) async {
+        guard !ownerReviewSubmitting else { return }
+        guard let proof else { ownerReviewError = "这台窗口没有签名身份"; return }
+        ownerReviewSubmitting = true
+        ownerReviewError = nil
+        defer { ownerReviewSubmitting = false }
+        do {
+            let signed = try await proof.ownerReview(taskID: task.id, revision: task.revision,
+                                                     verdict: verdict, reason: reason)
+            let record = try await client.ownerReview(
+                taskID: task.id,
+                body: .init(revision: task.revision, verdict: verdict, reason: reason, proof: signed),
+                key: UUID().uuidString)
+            guard record.task_id == task.id, record.reviewer == "owner", record.verdict == verdict else {
+                throw APIClientError.invalidResponse
+            }
+            ownerReviews.append(record)
+            ownerReviewAwaiting = false
+        } catch {
+            ownerReviewError = "验收没有提交成功，可以再试一次"
+        }
+    }
+
     private func readDispatchBlocks(taskID: String) async -> [DispatchBlock]? {
         do {
             let items = try await pages(["v1", "tasks", taskID, "dispatch-blocks"], as: DispatchBlock.self)

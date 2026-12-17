@@ -405,6 +405,34 @@ public enum AnpaiAPI {
         public var reviewer_bot: String
         public var run_watermark: Int
     }
+    /// The person's own verdict in the signed window. `reviewer` is always "owner", so it never
+    /// reads as a reviewer bot's record.
+    public struct OwnerReview: Codable, Sendable, Equatable {
+        public var id: String
+        public var task_id: String
+        public var revision: Int
+        public var verdict: String
+        public var reason: String
+        public var reviewer: String
+        public var decided_by: String
+        public var decided_at: String
+        public var run_watermark: Int
+    }
+    public struct OwnerReviewInput: Codable, Sendable {
+        public var revision: Int
+        public var verdict: String
+        public var reason: String
+        public var proof: String
+        public init(revision: Int, verdict: String, reason: String, proof: String) {
+            self.revision = revision; self.verdict = verdict; self.reason = reason; self.proof = proof
+        }
+    }
+    public struct OwnerReviewPage: Codable, Sendable, Equatable {
+        public var items: [OwnerReview]
+        @Null public var next_after: Int?
+        /// The service still waits for the owner's verdict on this exact hand-back.
+        public var awaiting: Bool
+    }
     public struct Event: Codable, Sendable, Equatable {
         public var source: String
         public var sender_id: String

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 
 from core.store import StoreError
 from core.store.inbox import owner_recovery
+from core.store.owner_reviews import valid_input as valid_owner_review
 from core.store.run_resolution import is_signed_owner, valid_input
 
 
@@ -136,6 +137,33 @@ class ProofAuthority:
 
         return self._issue(peer, request_id, ['run-resolution', run_id, view_id, choice, binding['note_hash']],
                            binding, check)
+
+    def issue_owner_review(self, peer, request_id, task_id, revision, verdict, reason):
+        """Owner acceptance proof: bound to the task, its revision, the verdict and the exact reason."""
+        if not valid_owner_review(task_id, revision, verdict, reason):
+            raise ProofError('INVALID_REQUEST')
+        binding = self._owner_review_binding(task_id, revision, verdict, reason)
+
+        def check():
+            if not is_signed_owner(self.store, self.principal):
+                raise ProofError('FORBIDDEN')
+            try:
+                task = self.store.get_task(task_id)
+            except StoreError:
+                raise ProofError('FORBIDDEN') from None
+            if task['state'] in ('done', 'dropped') or task['revision'] != revision:
+                raise ProofError('CONFLICT')
+
+        return self._issue(peer, request_id, ['owner-review', task_id, revision, verdict, binding['reason_hash']],
+                           binding, check)
+
+    def _owner_review_binding(self, task_id, revision, verdict, reason):
+        return {'principal': self.principal, 'review_task_id': task_id, 'review_revision': revision,
+                'verdict': verdict, 'reason_hash': _digest(reason)}
+
+    def consume_owner_review(self, proof, task_id, revision, verdict, reason, operation):
+        binding = self._owner_review_binding(task_id, revision, verdict, reason)
+        return self._consume(proof, self.principal, binding, operation)
 
     def _resolution_binding(self, run_id, view_id, choice, note):
         return {'principal': self.principal, 'resolution_run_id': run_id, 'view_id': view_id,

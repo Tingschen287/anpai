@@ -1622,6 +1622,11 @@ class M2WorkNavigationTests(unittest.TestCase):
                              'effort': 'low', 'bot_version': 2 if change else 1}
                     for change, task in tasks.items()}
             history = {task['id']: [] for task in tasks.values()}
+            by_id = {task['id']: task for task in tasks.values()}
+            owner = {task['id']: [] for task in tasks.values()}
+
+            def awaiting(task_id):
+                return by_id[task_id]['state'] not in ('done', 'dropped') and not owner[task_id]
 
             class Service:
                 def __init__(self):
@@ -1651,6 +1656,8 @@ class M2WorkNavigationTests(unittest.TestCase):
                             return {'items': previous + [active]}
                         if path == f"/v1/tasks/{task['id']}/reviews":
                             return {'items': history[task['id']]}
+                        if path == f"/v1/tasks/{task['id']}/owner-reviews":
+                            return {'items': owner[task['id']], 'awaiting': awaiting(task['id'])}
                     raise AssertionError(path)
 
             class UI:
@@ -1658,6 +1665,7 @@ class M2WorkNavigationTests(unittest.TestCase):
                     self.service = Service()
                     self.in_work = self.board = False
                     self.selected = self.modal = None
+                    self.sheet = self.reason = None
                     self.cards = []
                     self.notes = []
 
@@ -1700,7 +1708,17 @@ class M2WorkNavigationTests(unittest.TestCase):
                         return self.in_work
                     if identifier.startswith('work-card-'):
                         return self.in_work and self.board
+                    if identifier.startswith(('work-accept-', 'work-rework-')):
+                        task_id = identifier.split('-', 2)[2]
+                        visible = (self.in_work and not self.board and self.selected == task_id
+                                   and awaiting(task_id))
+                        return {'id': identifier} if visible else None  # the real driver answers None
                     raise AssertionError(identifier)
+
+                def set(self, identifier, text):
+                    self_outer.assertEqual(identifier, 'work-rework-reason')
+                    self_outer.assertEqual(self.sheet, 'rework')
+                    self.reason = text
 
                 def nodes(self, labels):
                     if not (self.in_work and self.board):
@@ -1741,6 +1759,25 @@ class M2WorkNavigationTests(unittest.TestCase):
                     elif identifier.startswith(('work-handoff-', 'work-evidence-')):
                         self_outer.assertFalse(self.board)
                         self.modal = identifier
+                    elif identifier.startswith(('work-accept-', 'work-rework-')):
+                        task_id = identifier.split('-', 2)[2]
+                        self_outer.assertFalse(self.board)
+                        self_outer.assertEqual(self.selected, task_id)
+                        self_outer.assertTrue(awaiting(task_id), '已结案的活不该再有验收入口')
+                        self.sheet = 'rework' if identifier.startswith('work-rework-') else 'accept'
+                        self.reason = ''
+                    elif identifier == 'work-owner-review-cancel':
+                        self_outer.assertIsNotNone(self.sheet)
+                        self.sheet = None  # 取消不留痕迹
+                    elif identifier == 'work-owner-review-confirm':
+                        self_outer.assertIsNotNone(self.sheet)
+                        if self.sheet == 'rework':
+                            self_outer.assertTrue(self.reason and self.reason.strip(), '返工必须带理由')
+                        owner[self.selected].append({
+                            'id': f"owner-{len(owner[self.selected])}", 'task_id': self.selected,
+                            'revision': by_id[self.selected]['revision'], 'verdict': self.sheet,
+                            'reason': self.reason if self.sheet == 'rework' else '', 'reviewer': 'owner'})
+                        self.sheet = None
                     else:
                         raise AssertionError(identifier)
 
@@ -1758,12 +1795,24 @@ class M2WorkNavigationTests(unittest.TestCase):
                     if kwargs.get('label') == '弹层详细显示相同内容哈希':
                         self_outer.assertTrue(self.verification_open)
                         self_outer.assertEqual(text, self.expected_content_hash)
+                    elif kwargs.get('label') in ('详情显示本人验收记录', '详情显示本人验收结论'):
+                        records = owner[self.selected]
+                        self_outer.assertTrue(records and records[-1]['reviewer'] == 'owner')
+                        if text == '要返工':
+                            self_outer.assertEqual(records[-1]['verdict'], 'rework')
+                        elif text == '通过':
+                            self_outer.assertEqual(records[-1]['verdict'], 'accept')
 
             self_outer = self
             ui = UI()
             milestones.m2_work(ui, lead)
-            self.assertEqual(ui.cards, ['change', 'read', 'change', 'change', 'read'])
+            self.assertEqual(ui.cards, ['change', 'read', 'change', 'change', 'read',
+                                        'change', 'change', 'read'])
             self.assertEqual(ui.notes, [('change', 'rework'), ('change', 'pass'), ('read', 'pass')])
+            self.assertEqual([(r['task_id'], r['verdict'], r['reason'], r['reviewer'])
+                              for task_id in ('change', 'read') for r in owner[task_id]],
+                             [('change', 'rework', '交回缺一份核对记录', 'owner'),
+                              ('read', 'accept', '', 'owner')])
             with self.assertRaises(AssertionError):
                 ui.contains('未预期的查询')
 

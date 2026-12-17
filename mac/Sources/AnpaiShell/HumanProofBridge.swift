@@ -7,6 +7,7 @@ protocol HumanProofProviding: Sendable {
     func resume(sessionID: String, lease: AnpaiAPI.LeaseHandle) async throws -> String
     func resumeInbox(botID: String, recoveryID: String, serviceGeneration: String) async throws -> String
     func interrupt(runID: String, turnID: String) async throws -> String
+    func ownerReview(taskID: String, revision: Int, verdict: String, reason: String) async throws -> String
 }
 
 extension HumanProofProviding {
@@ -14,6 +15,9 @@ extension HumanProofProviding {
         throw HumanProofError.unavailable
     }
     func interrupt(runID: String, turnID: String) async throws -> String {
+        throw HumanProofError.unavailable
+    }
+    func ownerReview(taskID: String, revision: Int, verdict: String, reason: String) async throws -> String {
         throw HumanProofError.unavailable
     }
 }
@@ -35,6 +39,10 @@ struct HumanProofBridge: HumanProofProviding {
         var service_generation: String? = nil
         var run_id: String? = nil
         var turn_id: String? = nil
+        var task_id: String? = nil
+        var revision: Int? = nil
+        var verdict: String? = nil
+        var reason: String? = nil
     }
     private struct Response: Decodable {
         let type: String
@@ -57,6 +65,10 @@ struct HumanProofBridge: HumanProofProviding {
     func interrupt(runID: String, turnID: String) async throws -> String {
         try await issue(Request(type: "issue_run_interrupt", request_id: Self.requestID(),
                                 run_id: runID, turn_id: turnID))
+    }
+    func ownerReview(taskID: String, revision: Int, verdict: String, reason: String) async throws -> String {
+        try await issue(Request(type: "issue_owner_review", request_id: Self.requestID(), task_id: taskID,
+                                revision: revision, verdict: verdict, reason: reason))
     }
     private static func requestID() -> String { UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased() }
     private static func expiration(_ value: String) -> Date? {

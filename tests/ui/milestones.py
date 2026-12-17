@@ -20,7 +20,7 @@ BOT_FORM_LABELS = (BOT_FORM_VALIDATION, *FIELD_HINTS, *ROW_HINTS)
 STAFF_FORM_FIELDS = {'bot-name': '名称', 'bot-studio': '工作目录', 'bot-brief': '说明'}
 # The type popup carries the current pick's own identifier once a pick is set.
 ROLE_POPUP_IDS = ('bot-role', 'bot-role-lead', 'bot-role-worker', 'bot-role-reviewer')
-MISSING_WORK = '界面没有这个入口：活详情提交验收、要求返工及收尾'
+MISSING_WORK = '界面没有这个入口：活详情收尾（结案仍由主管会话办理）'
 
 
 def staff_field_name(identifier):
@@ -418,6 +418,41 @@ def m2_work(ui, bot):
             require(task['evidence'] == [ref], 'HTTP 证据指向该交回')
             open_content(f"work-evidence-{ref['sha256']}", ref, marker)
 
+    # The person concludes the hand-backs in the window. 「要求返工」 needs a reason, 「通过」 does
+    # not; both are confirmed before they are sent, and both are recorded as the owner's own verdict.
+    def owner_reviews(task):
+        return service.get(f"/v1/tasks/{task['id']}/owner-reviews")
+
+    def owner_verdict(task, verdict, reason):
+        open_card(task)
+        wait_for(lambda: ui.element(f"work-accept-{task['id']}"), '待验收的活详情有「通过」入口', 18)
+        wait_for(lambda: ui.element(f"work-rework-{task['id']}"), '待验收的活详情有「要求返工」入口', 18)
+        ui.press(f"work-rework-{task['id']}" if verdict == 'rework' else f"work-accept-{task['id']}")
+        if verdict == 'rework':
+            ui.set('work-rework-reason', reason)
+        ui.press('work-owner-review-confirm')
+        record = wait_for(lambda: next((r for r in owner_reviews(task)['items'] if r['verdict'] == verdict), None),
+                          'HTTP 记下本人的验收结论')
+        require(record['reviewer'] == 'owner' and record['reason'] == reason
+                and record['revision'] == task['revision'], '本人验收记录的内容与界面输入一致')
+        wait_for(lambda: ui.element(f"work-accept-{task['id']}") is None
+                 and ui.element(f"work-rework-{task['id']}") is None, '结论提交后两个按钮都消失', 15)
+        ui.wait_text('你本人', label='详情显示本人验收记录')
+        ui.wait_text('要返工' if verdict == 'rework' else '通过', label='详情显示本人验收结论')
+        return record
+
+    # 取消不留痕迹：开「要求返工」、写理由、再取消，服务端仍在等本人验收。
+    open_card(changed)
+    ui.press(f"work-rework-{changed['id']}")
+    ui.set('work-rework-reason', '先不提交')
+    ui.press('work-owner-review-cancel')
+    require(owner_reviews(changed)['items'] == [] and owner_reviews(changed)['awaiting'],
+            '取消后没有本人验收记录，服务端仍在等本人验收')
+
+    owner_verdict(changed, 'rework', '交回缺一份核对记录')
+    owner_verdict(checked, 'accept', '')
+    require(all(not owner_reviews(task)['awaiting'] for task in (changed, checked)), '两件活都不再等本人验收')
+
     # The board has a read-only review history. Use the fake independent reviewer
     # from its conversation to exercise that history, without claiming board writes.
     reviewer = crew['reviewer']
@@ -448,5 +483,5 @@ def m2_work(ui, bot):
     finished = wait_for(lambda: (current if (current := tasks()) and all(t['state'] == 'done' for t in current) else None),
                         '独立验收通过后主管收尾')
     show_board(finished, '两张完成卡片与 HTTP 一致')
-    return ('部分：已从窗口派两类活，核对看板、额度换人、交回、证据、返工与两件活的通过记录。'
-            '返工为验收记录，同一交回未重做。unknown、App 重开及真模型未覆盖。')
+    return ('部分：已从窗口派两类活，核对看板、额度换人、交回、证据、本人要求返工与本人通过、'
+            '独立验收的返工与两件活的通过记录。返工为验收记录，同一交回未重做。unknown、App 重开及真模型未覆盖。')

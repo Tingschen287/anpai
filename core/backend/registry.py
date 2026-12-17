@@ -14,6 +14,7 @@ from core.identity import ProofError, SessionIdentities
 from core.gate.supervisor import SupervisorGate, SupervisorRoleChanged
 from core.store import StoreError
 from core.store.dispatch import DispatchLedger
+from core.store.owner_reviews import OwnerReviewLedger
 from core.store.run_resolution import RunResolutionLedger
 from core.store.run_stop import RunStopLedger
 
@@ -30,7 +31,7 @@ STATUS = {'INVALID_REQUEST': 400, 'UNSUPPORTED_VERSION': 400, 'FORBIDDEN': 403,
           'IDEMPOTENCY_CONFLICT': 409, 'GRAPH_OWNED': 409, 'TURN_STOP_UNCONFIRMED': 409,
           'CURSOR_EXPIRED': 410, 'REVIEW_REQUIRED': 422, 'RATE_LIMITED': 429}
 HUMAN_ONLY = ('post_decisions_id_answer', 'post_session_resume', 'post_inbox_resume', 'post_run_interrupt',
-              'get_run_resolution', 'post_run_resolution')
+              'get_run_resolution', 'post_run_resolution', 'post_task_owner_review')
 # The loopback bearer holder (window). The bearer alone never proves a human: answers and
 # resumes also need a signed proof bound to this principal, the registered owner.
 LOCAL = 'local'
@@ -99,6 +100,7 @@ class Backend:
         self.dispatch_ledger = DispatchLedger(store)
         self.run_stops = RunStopLedger(store)
         self.run_resolution = RunResolutionLedger(store)
+        self.owner_reviews = OwnerReviewLedger(store)
         self.m3 = M3Runtime(self, m3_config or {})
         self.intake, self.quota, self.action_gate = self.m3.intake, self.m3.quota, self.m3.action_gate
         self.operations, self._startup = {}, []
