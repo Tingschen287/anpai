@@ -4081,18 +4081,11 @@ private actor DecisionCardService: APITransport {
         let (model, proof, fixture) = try makeDecisionModel(service)
         defer { try? FileManager.default.removeItem(at: fixture) }
         let open = try #require(model.decisions.first)
-        // R2-03: Standard advice decisions default-select their recommended option so the user can
-        // confirm directly or switch; action-gated decisions still require an explicit pick.
-        #expect(model.choice(for: open.id) == open.recommend && DecisionRow.outlinesRecommend(open.recommend, in: open))
-        #expect(DecisionRow.submission(open, choice: model.choice(for: open.id), phase: .ready, inChat: false) ==
-                .init(title: "按「是」办", action: .confirm("是")))
+        #expect(model.choice(for: open.id) == nil && DecisionRow.outlinesRecommend(open.recommend, in: open))
         #expect(DecisionRow.submission(open, choice: nil, phase: .ready, inChat: true) ==
                 .init(title: "先选一项", action: nil))
         #expect(DecisionRow.submission(open, choice: nil, phase: .ready, inChat: false) ==
                 .init(title: "先选一项", action: nil))
-        let gated = try card("动作审批", options: ["批准", "拒绝"], recommend: "拒绝",
-                             action: ["target": ["kind": "core"], "action": "fixture", "arguments": [:]])
-        #expect(DecisionRow.defaultChoice(for: gated) == nil)
         let down = try #require(DecisionRow.nextOption(for: .downArrow, from: 0, count: open.options.count))
         model.choose(open.options[down], for: open.id)
         #expect(model.choice(for: open.id) == "否")
