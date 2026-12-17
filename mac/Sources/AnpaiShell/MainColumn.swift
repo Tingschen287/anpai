@@ -99,6 +99,8 @@ public struct MainColumn: View {
                     if let date {
                         ViewThatFits(in: .horizontal) {
                             Text(date).font(.system(size: Metrics.chatCaption)).fixedSize()
+                                .contentTransition(Motion.content(.text))
+                                .animation(Motion.animation(.micro), value: date)
                             EmptyView()
                         }
                     }
@@ -132,7 +134,9 @@ public struct MainColumn: View {
     }
 
     private func chatHeader(dark: Bool) -> some View {
-        HStack(spacing: Space.xs) {
+        let showsStart = !decisionsShown && store.selectedNode == nil && conversation.selectedBot != nil
+            && conversation.selectedSession?.state == "unknown" && conversation.startTitle != nil
+        return HStack(spacing: Space.xs) {
             if decisionsShown {
                 Image(systemName: "tray")
                     .font(.system(size: 16, weight: .medium))
@@ -161,12 +165,13 @@ public struct MainColumn: View {
             }
             Spacer(minLength: 0)
             if !decisionsShown, store.selectedNode == nil, conversation.selectedBot != nil {
-                if conversation.selectedSession?.state == "unknown", conversation.startTitle != nil {
+                if showsStart {
                     ChatIconButton("square.and.pencil", help: "新开对话") {
                         Task { await conversation.startChat(focus: $focusSession) }
                     }
                     .disabled(conversation.busy || conversation.connection != .connected)
                     .accessibilityIdentifier("conversation-start")
+                    .transition(Motion.appear)
                 }
                 Button { editing = true } label: {
                     ZStack {
@@ -185,6 +190,7 @@ public struct MainColumn: View {
                 toggleContext()
             }.accessibilityIdentifier("toggle-context")
         }
+        .motionPresence(showsStart, tier: .quick)
         .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
         .padding(.leading, Space.l).padding(.trailing, Space.m)
         .chatTitleBar()

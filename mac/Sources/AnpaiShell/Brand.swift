@@ -323,12 +323,19 @@ public struct BotAvatar: View {
         }
         .frame(width: size, height: size)
         .overlay(alignment: .bottomTrailing) {
-            if let status {
-                Circle()
-                    .fill(StatusColor.color(status))
-                    .frame(width: 11, height: 11)
-                    .overlay(Circle().strokeBorder(rowFill ?? ringColor ?? ShellPalette.sidebar(scheme == .dark), lineWidth: 2))
+            let stroke = rowFill ?? ringColor ?? ShellPalette.sidebar(scheme == .dark)
+            ZStack {
+                if let status {
+                    Circle()
+                        .fill(StatusColor.color(status))
+                        .frame(width: 11, height: 11)
+                        .overlay(Circle().strokeBorder(stroke, lineWidth: 2))
+                        .animation(Motion.animation(.micro), value: status)
+                        .transition(Motion.popover)
+                }
             }
+            .animation(Motion.animation(.micro), value: stroke)
+            .motionPresence(status != nil, tier: .quick)
         }
     }
 }

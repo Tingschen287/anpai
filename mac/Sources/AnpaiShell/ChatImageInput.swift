@@ -471,16 +471,31 @@ struct HistoryPicture: View {
     @State private var picture: ChatPicture?
     @State private var failed = false
     @State private var attempt = 0
+    @State private var previewVisible = false
 
     var body: some View {
-        Group {
-            if let picture { PicturePreview(picture: picture, size: size) }
-            else if failed {
-                Button { attempt += 1 } label: { Label("重新读取", systemImage: "arrow.clockwise") }
-                    .buttonStyle(TextButtonStyle()).font(.caption)
-            } else { ProgressView().controlSize(.small) }
+        LoadingSlot(owner: "\(session)-\(ref.id)-\(attempt)", reading: picture == nil && !failed) {
+            if Motion.reduced {
+                Image(systemName: "clock").accessibilityLabel("正在读取图片")
+            } else {
+                ProgressView().controlSize(.small).accessibilityLabel("正在读取图片")
+            }
+        } content: {
+            ZStack {
+                if let picture {
+                    PicturePreview(picture: picture, size: size)
+                        .opacity(previewVisible ? 1 : 0)
+                        .animation(Motion.animation(.fade), value: previewVisible)
+                        .onAppear { previewVisible = true }
+                } else if failed {
+                    Button { attempt += 1 } label: { Label("重新读取", systemImage: "arrow.clockwise") }
+                        .buttonStyle(TextButtonStyle()).font(.caption)
+                        .transition(Motion.fade)
+                }
+            }
         }
         .frame(width: size, height: size / 1.55)
+        .animation(Motion.animation(.micro), value: failed)
         .task(id: attempt) {
             failed = false
             let result = try? await client.original(ref, session: session)

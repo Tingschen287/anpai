@@ -1,6 +1,8 @@
+import AppKit
 import Foundation
 import Observation
 import os
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -476,4 +478,234 @@ import Testing
         let r5 = throttle.shouldScroll(at: t0 + .milliseconds(34))
         #expect(r5)
     }
+
+    // MARK: X3 — Chat motion refinements (M11..M34) & Reduce Motion
+
+    private func shellSource(_ name: String) throws -> String {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/AnpaiShell/\(name)")
+        return try String(contentsOf: file, encoding: .utf8)
+    }
+
+    @Test func chatMotionFilesKeepSourceGuardZeroPlainButtonsAndUseLoadingSlot() throws {
+        for name in ["ConversationViews.swift", "ChatImageInput.swift", "MainColumn.swift", "Brand.swift", "WorkViews.swift"] {
+            let source = try shellSource(name)
+            let violations = try MotionSourceGuard.violations(in: source)
+            #expect(violations.isEmpty, "\(name): \(violations.joined(separator: "\n"))")
+        }
+        for name in ["ConversationViews.swift", "ChatImageInput.swift", "MainColumn.swift", "Brand.swift"] {
+            let code = ViewSourceGuard.code(try shellSource(name))
+            #expect(!code.contains(".buttonStyle(.plain)"), "\(name) 不应残留裸 .buttonStyle(.plain)")
+        }
+        let views = ViewSourceGuard.code(try shellSource("ConversationViews.swift"))
+        #expect(!views.contains("Task.sleep(for: .milliseconds(300))"), "首读等待统一走 LoadingSlot（M14/M33）")
+        #expect(!views.contains("DisclosureGroup("), "聊天与要你定折叠行统一走自定义箭头旋转（M20/M31/M34）")
+    }
+
+    @Test func chatMotionM11ThroughM34UseUnifiedMotionDefinitions() throws {
+        let views = try shellSource("ConversationViews.swift")
+        let images = try shellSource("ChatImageInput.swift")
+        let main = try shellSource("MainColumn.swift")
+        let brand = try shellSource("Brand.swift")
+        let components = try shellSource("Components.swift")
+
+        // M11, M12: sidebar search toggle & keyboard highlight scroll
+        #expect(views.contains(".motionPresence(searchOpen, tier: .quick)"))
+        #expect(views.contains("withAnimation(Motion.animation(.quick)) { proxy.scrollTo(id) }"))
+        #expect(components.contains(".opacity(focused ? 1 : 0)"))
+        // M13: the sidebar and decision options share the existing row button states.
+        #expect(ButtonFill(selected: true, hovered: true, pressed: true).tier == .instant)
+        #expect(ButtonFill(selected: false, hovered: true, pressed: false) == .hovered)
+        #expect(ButtonFill(selected: true, hovered: false, pressed: false) == .selected)
+        // M14, M15: pinned decisions LoadingSlot + badge popover/number + avatar status dot
+        #expect(views.contains(#"LoadingSlot(owner: "decisions-pinned""#))
+        #expect(views.contains("Motion.content(.number(Double(count)))"))
+        #expect(views.contains(".transition(Motion.popover)"))
+        #expect(brand.contains(".transition(Motion.popover)") && brand.contains(".motionPresence(status != nil, tier: .quick)"))
+        #expect(brand.contains(".animation(Motion.animation(.micro), value: stroke)"))
+        // M16, M17, M25: directional top/bottom banners & header start button presence
+        #expect(views.contains(".transition(Motion.banner(.top))"))
+        #expect(views.contains(".transition(Motion.banner(.bottom))"))
+        #expect(views.contains(".motionPresence(hasFooter, tier: .standard)"))
+        #expect(views.contains(".motionPresence(hasRecovered, tier: .standard)"))
+        #expect(main.contains(".motionPresence(showsStart, tier: .quick)") && main.contains(".transition(Motion.appear)"))
+        // M18: unconfirmed dashed border opacity & echo/picture status rows
+        #expect(views.contains(".opacity(unconfirmed ? 1 : 0)") && views.contains(".animation(Motion.animation(.micro), value: unconfirmed)"))
+        #expect(views.contains(".animation(Motion.animation(.standard), value: row.echo?.phase)"))
+        #expect(views.contains(".animation(Motion.animation(.standard), value: pictureStatus)"))
+        // M20, M31, M34: 0.7x exit curve on disclosure collapse + controlled chevron rotation
+        #expect(views.components(separatedBy: "withAnimation(Motion.exit(.standard))").count >= 6)
+        #expect(views.contains(".motionDisclosureRotation(expanded)"))
+        #expect(views.contains(".motionDisclosureRotation(settledExpanded)"))
+        #expect(views.contains(".motionDisclosureRotation(candidateDetailShown)"))
+        // M21, M22: just the caret fades, and the copy button swaps its confirmation symbol.
+        #expect(views.contains(".textRenderer(ReplyCaretOnly())"))
+        #expect(views.contains("withAnimation(Motion.exit(.fade))"))
+        #expect(views.contains(".animation(Motion.animation(.micro), value: isCopied)"))
+        // M23: history picture LoadingSlot + fade inside fixed frame
+        #expect(images.contains(#"LoadingSlot(owner: "\(session)-\(ref.id)-\(attempt)""#))
+        #expect(images.contains(".animation(Motion.animation(.fade), value: previewVisible)"))
+        // M24: new messages capsule rise (disabled under Reduce Motion) + instant-remove appear
+        #expect(views.contains(".offset(y: (showsLatest || Motion.reduced) ? 0 : Motion.rise)"))
+        #expect(views.contains(".motionPresence(showsLatest, tier: .quick)"))
+        #expect(views.contains("guard phase == .interacting, latestScroll != nil"))
+        // M26, M27, M28: emphasis micro, draft pictures insert(.quick) + remove button style, stop guard
+        #expect(views.contains(".animation(Motion.animation(.micro), value: emphasized)"))
+        #expect(views.contains("DraftPictureRemoveButtonStyle()"))
+        #expect(views.contains(".transition(Motion.insert(.quick))"))
+        #expect(views.contains(".opacity(armed || stopping ? 1 : 0.55)"))
+        // M29: in-chat decision drawer + animated height
+        #expect(views.contains(".transition(Motion.drawer)") && views.contains(".motionPresence(hasDrawer, tier: .standard)"))
+        #expect(views.contains("previous.width == measured.width"))
+        #expect(views.contains("withAnimation(Motion.animation(.standard)) { decisionCardSize = measured }"))
+        // M30, M32, M33, M34: decisions tab fade, LoadingSlot, in-place departed crossfade, submit spinner, jump highlight
+        #expect(views.contains(#"LoadingSlot(owner: "decisions-page""#))
+        #expect(views.contains("ForEach(rows, id: \\.decision.id)") && views.contains(".animation(Motion.animation(.standard), value: row.isDeparted)"))
+        #expect(views.contains(#"LoadingSlot(owner: decision.id + "-submit""#))
+        #expect(views.contains(".animation(Motion.animation(.micro), value: submission.title)"))
+        #expect(views.contains(".transition(Motion.insert(.micro))"))
+        #expect(views.contains("highlighted: jump?.decisionID == decision.id"))
+    }
+
+    @Test func pendingRowKeepsDecisionIdentityWhenCardBecomesDeparted() throws {
+        func decision(id: String, state: String, answer: String? = nil) throws -> AnpaiAPI.Decision {
+            let payload: [String: Any] = [
+                "id": id, "context": "标题\n正文", "options": ["A", "B"], "recommend": "A", "state": state,
+                "action": NSNull(), "action_approve_option": NSNull(),
+                "answer": answer ?? NSNull(), "answered_by": answer != nil ? "local" : NSNull(),
+                "answered_via": answer != nil ? "mac_signed" : NSNull(),
+            ]
+            return try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: payload))
+        }
+        let open = try decision(id: "d1", state: "open")
+        let answered = try decision(id: "d1", state: "answered", answer: "A")
+        let expired = try decision(id: "d1", state: "expired")
+
+        let before = DecisionRow.pendingRows([open], kept: ["d1"])
+        let afterAnswer = DecisionRow.pendingRows([answered], kept: ["d1"])
+        let afterExpire = DecisionRow.pendingRows([expired], kept: ["d1"])
+
+        #expect(before.count == 1 && !before[0].isDeparted && before[0].decision.id == "d1")
+        #expect(afterAnswer.count == 1 && afterAnswer[0].isDeparted && afterAnswer[0].decision.id == "d1")
+        #expect(afterExpire.count == 1 && afterExpire[0].isDeparted && afterExpire[0].decision.id == "d1")
+        #expect(before[0].id != afterAnswer[0].id)
+    }
+
+    @Test func reduceMotionDegradesEveryChatMotionUseWithoutDisplacement() {
+        let shared = MotionSwitch.shared
+        let before = shared.override
+        defer { shared.override = before }
+
+        shared.override = false
+        #expect(Motion.animation(.instant) != nil)
+        #expect(Motion.animation(.quick) != nil)
+        #expect(Motion.exit(.quick) != nil)
+        #expect(Motion.animation(.standard) != nil)
+        #expect(Motion.exit(.standard) != nil)
+        #expect(Motion.scroll != nil)
+        #expect(Motion.travels)
+
+        shared.override = true
+        #expect(Motion.animation(.instant) == nil)
+        #expect(Motion.animation(.quick) == nil)
+        #expect(Motion.exit(.quick) == nil)
+        #expect(Motion.animation(.standard) == nil)
+        #expect(Motion.exit(.standard) == nil)
+        #expect(Motion.scroll == nil)
+        #expect(!Motion.travels)
+        // Pure color/opacity fades stay active under Reduce Motion.
+        #expect(Motion.animation(.micro) != nil)
+        #expect(Motion.animation(.fade) != nil)
+        let micro = Motion.Curve(shape: .easeOut, duration: 0.12)
+        #expect(Motion.describe(.directionalBanner(.top), reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.directionalBanner(.bottom), reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.drawer, reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.popover, reduced: true) == .passage(.fade))
+        #expect(Motion.describe(.insert(.quick), reduced: true) == .passage(.fadeIn(micro)))
+        #expect(Motion.describe(.content(.number(3)), reduced: true) == .swap(.identity))
+        #expect(Motion.describe(.content(.symbol), reduced: true) == .swap(.identity))
+        #expect(Motion.describe(.content(.text), reduced: true) == .swap(.opacity))
+    }
+
+    @Test func chatAndDecisionsViewsRenderCleanlyInNormalAndReducedMotion() throws {
+        let shared = MotionSwitch.shared
+        let before = shared.override
+        defer { shared.override = before }
+
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("fixture-only\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:9")!, tokenFile: token,
+                                   transport: OfflineChatMotionTransport())
+        let model = ConversationModel(client: client, proof: HumanProofBridge(socketPath: "unused"))
+        let bot = try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "b1", "name": "主管", "avatar": "circle", "type": "supervisor", "mode": "resident", "version": 1,
+            "executors": [], "studio": "ai", "brief": "测试简介",
+            "listen": ["version": 1, "rules": []], "trust": "owner",
+        ]))
+        let session = try JSONDecoder().decode(AnpaiAPI.Session.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "s1", "bot_id": "b1", "bot_version": 1, "cli": "fake", "cli_session_id": "c1",
+            "state": "idle", "origin": "human", "workdir": "ui", "started_at": "2026-12-17T09:00:00Z",
+        ]))
+        let openDecision = try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "d1", "context": "发布前要不要先备份？\n这是依据说明。", "options": ["先备份", "直接发"],
+            "recommend": "先备份", "state": "open",
+            "action": NSNull(), "action_approve_option": NSNull(),
+            "answer": NSNull(), "answered_by": NSNull(), "answered_via": NSNull(),
+        ]))
+        let settledDecision = try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "d2", "context": "旧决定标题\n说明", "options": ["A", "B"],
+            "recommend": "A", "state": "answered", "action": NSNull(), "action_approve_option": NSNull(),
+            "answer": "A", "answered_by": "local", "answered_via": "mac_signed",
+        ]))
+        model.bots = [bot]
+        model.sessions = [session]
+        model.selectedBotID = "b1"
+        model.selectedSessionID = "s1"
+        model.connection = .connected
+        model.unreadableMessages = 1
+        model.decisions = [openDecision, settledDecision]
+        model.history = [.init(id: "m1", text: "你好", outgoing: true)]
+
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        func axIDs(in root: Any) -> Set<String> {
+            var found = Set<String>()
+            func walk(_ element: Any, _ depth: Int) {
+                guard depth < 60 else { return }
+                let node = element as AnyObject
+                if let id = node.accessibilityIdentifier?(), !id.isEmpty { found.insert(id) }
+                for child in (node.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+            }
+            walk(root, 0)
+            return found
+        }
+
+        for reduced in [false, true] {
+            shared.override = reduced
+            let chatHost = NSHostingView(rootView: ConversationView(model: model, projectName: "安排"))
+            chatHost.frame = NSRect(x: 0, y: 0, width: 900, height: 700)
+            chatHost.layoutSubtreeIfNeeded()
+            let chatIDs = axIDs(in: chatHost)
+            #expect(chatIDs.contains("conversation-banner"), "reduced=\(reduced)")
+            #expect(chatIDs.contains("conversation-composer"), "reduced=\(reduced)")
+            #expect(chatIDs.contains("conversation-send"), "reduced=\(reduced)")
+
+            model.focusedDecisionID = "d2"
+            let decisionsHost = NSHostingView(rootView: DecisionsView(model: model, projectName: "安排"))
+            decisionsHost.frame = NSRect(x: 0, y: 0, width: 900, height: 700)
+            decisionsHost.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.04))
+            decisionsHost.layoutSubtreeIfNeeded()
+            let decisionIDs = axIDs(in: decisionsHost)
+            #expect(decisionIDs.contains("decisions-tab-open"), "reduced=\(reduced)")
+            #expect(decisionIDs.contains("decisions-tab-settled"), "reduced=\(reduced)")
+            #expect(model.focusedDecisionID == nil, "事件跳转应消费 focusedDecisionID (reduced=\(reduced))")
+        }
+    }
+}
+
+private struct OfflineChatMotionTransport: APITransport {
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) { throw URLError(.notConnectedToInternet) }
 }

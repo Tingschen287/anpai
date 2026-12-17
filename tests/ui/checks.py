@@ -2135,11 +2135,15 @@ class ChatPageContractTests(unittest.TestCase):
 
     def test_stop_and_send_are_separate_controls(self):
         views = self.swift('ConversationViews.swift')
+        composer = self.between(views, 'private func composer(', 'private func decisionDrawer(')
+        self.assertRegex(composer, r'let stopTurn = model\.activeTurn\.flatMap \{ '
+                         r'\["running", "cancel_pending"\]\.contains\(\$0\.state\) \? \$0 : nil \}')
+        self.assertIn('actions(presentation, stopTurn: stopTurn)', composer)
+        self.assertIn('.task(id: stopTurn?.key)', composer)
         actions = self.between(views, '@ViewBuilder private func actions(', 'private func inputAction')
         self.assertLess(actions.index('conversation-stop-'), actions.index('"conversation-send"'))
         self.assertNotRegex(actions, r'\}\s*else')
-        stop = re.search(r'^( *)if let turn = model\.activeTurn, \["running", "cancel_pending"\]\.contains\(turn\.state\) \{',
-                         actions, re.M)
+        stop = re.search(r'^( *)if let turn = stopTurn \{', actions, re.M)
         send = re.search(r'^( *)let enabled = inputAction\(\) == \.send', actions, re.M)
         self.assertTrue(stop and send)
         self.assertEqual(stop.group(1), send.group(1), '发送键不能收进停止键的 if 里或它的 else 里')

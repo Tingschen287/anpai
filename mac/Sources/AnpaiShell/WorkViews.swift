@@ -347,8 +347,6 @@ struct WorkView: View {
             }
             .padding(Space.s)
             .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
-            .transition(Motion.fade)
-            .animation(Motion.animation(.standard), value: model.awaitsOwnerReview(task))
         }
         if let error = model.ownerReviewError {
             Text(error).foregroundStyle(ShellPalette.blockedText(scheme == .dark))
