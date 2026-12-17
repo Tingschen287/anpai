@@ -86,17 +86,23 @@ private final class WizardSheetFixture: WorkspaceWizardSheetWindow {
 
 @MainActor
 struct WorkspaceWizardTests {
-    @Test func startupDoesNotPresentOrWriteBeforeTheUserOpensSettings() async throws {
+    @Test func firstOpenAndExplicitDeferralNeverWriteToService() async throws {
         let transport = WizardTransport()
         let (client, token) = try wizardFixture(transport)
         defer { try? FileManager.default.removeItem(at: token) }
-        let model = WorkspaceWizardModel(client: client, preferences: nil)
-
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = WorkspaceWizardModel(client: client, preferences: defaults)
+        try #require(await first.presentIfNeeded())
+        first.cancel()
+        let retry = WorkspaceWizardModel(client: client, preferences: defaults)
+        try #require(await retry.presentIfNeeded())
+        retry.deferSetup()
+        #expect(!retry.presented)
+        let model = WorkspaceWizardModel(client: client, preferences: defaults)
         #expect(await model.presentIfNeeded() == false)
         #expect(!model.presented)
-        #expect(model.selection == nil)
-        #expect(await transport.records.isEmpty)
-
         try #require(await model.presentIfNeeded(fromSettings: true))
         #expect(model.presented)
         model.cancel()
@@ -188,7 +194,7 @@ struct WorkspaceWizardTests {
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkspaceWizardModel(client: client, preferences: nil)
         let sheet = WizardSheetFixture(model: model)
-        try #require(await model.presentIfNeeded(fromSettings: true))
+        try #require(await model.presentIfNeeded())
         model.select(.mount, path: "/fixture/unconfirmed", studio: "studio", brief: "studio/brief.md")
         #expect(!sheet.requestTermination())
 
@@ -205,7 +211,7 @@ struct WorkspaceWizardTests {
         defer { try? FileManager.default.removeItem(at: token) }
         let model = WorkspaceWizardModel(client: client, preferences: nil)
         let sheet = WizardSheetFixture(model: model)
-        try #require(await model.presentIfNeeded(fromSettings: true))
+        try #require(await model.presentIfNeeded())
         WorkspaceWizardSheetTermination.allowTermination(in: sheet)
 
         let lifecycle = AppLifecycle()
@@ -231,7 +237,7 @@ struct WorkspaceWizardTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         let model = WorkspaceWizardModel(client: client, preferences: defaults)
-        #expect(await model.presentIfNeeded(fromSettings: true))
+        #expect(await model.presentIfNeeded())
         model.select(mode, path: "/fixture/workspace", studio: "studio", brief: "studio/brief.md")
         await model.confirm()
         #expect(model.failure == nil)
@@ -272,7 +278,7 @@ struct WorkspaceWizardTests {
         #expect(model.failure?.message == "没有权限使用这个目录，请另选位置。")
         #expect(model.selection == nil)
         let fresh = WorkspaceWizardModel(client: client, preferences: defaults)
-        #expect(await fresh.presentIfNeeded(fromSettings: true))
+        #expect(await fresh.presentIfNeeded())
         fresh.cancel()
         #expect(fresh.selection == nil)
         #expect(await transport.records.count == 1)

@@ -28,6 +28,7 @@ public struct ShellView: View {
     /// Closing the column, or the events page or the board taking its place,
     /// keeps a submit in flight and what is open in the project panel (H2).
     @State private var panels = ShellView.sidePanels()
+    @State private var workspaceWizard = WorkspaceWizardModel.local()
     @State private var pluginSettings = PluginSettingsModel.local()
     @Environment(\.colorScheme) private var scheme
     @State private var buttonsRight: CGFloat = 72
@@ -210,6 +211,19 @@ public struct ShellView: View {
                     } message: {
                         Text("现在关掉，设置里没存上的都会丢掉。")
                     }
+            }
+        }
+        .sheet(isPresented: Binding(get: { workspaceWizard.presented }, set: { if !$0 { workspaceWizard.cancel() } })) {
+            WorkspaceWizardView(model: workspaceWizard)
+                .motionSheetLanding()
+        }
+        // Check once when the first snapshot arrives. Returning to an empty chat must never trigger setup.
+        .onChange(of: conversation.hasLoadedSnapshot) { _, loaded in
+            guard loaded else { return }
+            Task { @MainActor in
+                guard chat, !state.showsSettings, state.route.nodeID == nil, !eventsShown, !decisionsShown,
+                      conversation.canPresentStartupWizard else { return }
+                await workspaceWizard.presentIfNeeded()
             }
         }
         .ignoresSafeArea(.container, edges: .top)

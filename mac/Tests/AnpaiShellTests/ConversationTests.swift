@@ -1047,6 +1047,26 @@ private enum BackoffIssueScope {
         #expect(model.timeline.map(\.id) == ["message-m1", "turn-t1", "message-r1"])
         #expect(model.repliesDrawnByTurns["t1"]?.map(\.id) == ["r1"])
     }
+    @Test func startupWizardNeedsACompleteIdleSnapshot() throws {
+        let (model, _, _, token) = try setup()
+        defer { try? FileManager.default.removeItem(at: token) }
+        #expect(!model.canPresentStartupWizard)
+        model.apply(.snapshot(try decoded(AnpaiAPI.Snapshot.self, ["epoch": "e", "high_watermark": 1,
+            "objects": ["bots": [bot()], "sessions": [], "tasks": [], "decisions": []]])))
+        #expect(model.canPresentStartupWizard)
+        model.unreadableSnapshotRows = 1
+        #expect(!model.canPresentStartupWizard)
+        model.unreadableSnapshotRows = 0
+        model.draft = "草稿"
+        #expect(!model.canPresentStartupWizard)
+        model.draft = ""
+        #expect(model.canPresentStartupWizard)
+        for state in ["idle", "busy"] {
+            model.sessions = [try decoded(AnpaiAPI.Session.self, session(state: state))]
+            #expect(!model.canPresentStartupWizard)
+        }
+    }
+
     @Test func draftsBelongToTheirBotAndSession() async throws {
         let (model, _, _, token) = try setup(); defer { try? FileManager.default.removeItem(at: token) }
         var second = session("s2"); second["started_at"] = "2026-11-10T00:00:00Z"

@@ -392,6 +392,13 @@ final class ConversationModel {
     /// Only the first snapshot read of a launch re-reads itself; later ones leave the entry to the reader.
     private var sawFirstSnapshot = false
     var hasLoadedSnapshot: Bool { sawFirstSnapshot }
+    var canPresentStartupWizard: Bool {
+        hasLoadedSnapshot && unreadableSnapshotRows == 0 && sessions.isEmpty && selectedSessionID == nil
+            && history.isEmpty && turns.isEmpty && work.tasks.isEmpty && openDecisions.isEmpty
+            && busyConversations.isEmpty && pendingStarts.isEmpty && imports.isEmpty
+            && drafts.values.allSatisfy { $0.text.isEmpty && $0.pictures.isEmpty }
+    }
+
     var offersWorkspaceSetup: Bool { sawFirstSnapshot && bots.isEmpty && sessions.isEmpty }
     /// Client-side arrival timestamps for decisions created live on the stream (the frozen A2
     /// contract carries no `created_at` column on `decisions`).

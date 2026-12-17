@@ -60,7 +60,7 @@ struct WorkspaceWizardView: View {
             .animation(Motion.animation(.micro), value: model.failure)
 
             HStack {
-                Button("暂不设置") { model.cancel() }
+                Button("暂不设置") { model.deferSetup() }
                     .buttonStyle(ChatSecondaryButtonStyle())
                     .keyboardShortcut(.cancelAction)
                     .accessibilityIdentifier("workspace-cancel")

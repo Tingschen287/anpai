@@ -72,6 +72,7 @@ public final class WorkspaceWizardModel {
     }
 
     private static let selectionKey = "workspaceWizard.selection.v1"
+    private static let deferredKey = "workspaceWizard.deferred.v1"
     private let client: APIClient
     private let preferences: UserDefaults?
     private var pending: Pending?
@@ -113,8 +114,7 @@ public final class WorkspaceWizardModel {
 
     @discardableResult
     public func presentIfNeeded(fromSettings: Bool = false) async -> Bool {
-        // The shell calls this before reading the conversation. Presentation belongs to Settings.
-        guard fromSettings else { return false }
+        guard fromSettings || (!cancelled && preferences?.bool(forKey: Self.deferredKey) != true) else { return false }
         if selection == nil { restoreSelection() }
         presented = selection == nil
         if presented { cancelled = false }
@@ -177,6 +177,13 @@ public final class WorkspaceWizardModel {
                 pending = nil
             }
         }
+    }
+
+    // Only the explicit “暂不设置” action survives a restart. Ordinary cancellation is retryable.
+    func deferSetup() {
+        guard !confirming, selection == nil else { return }
+        preferences?.set(true, forKey: Self.deferredKey)
+        cancel()
     }
 
     public func cancel() {
