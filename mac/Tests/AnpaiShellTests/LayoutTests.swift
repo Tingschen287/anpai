@@ -1,4 +1,7 @@
+import AppKit
 import Foundation
+import LiangUI
+import SwiftUI
 import Testing
 @testable import AnpaiShell
 
@@ -262,5 +265,252 @@ extension LayoutTests {
         #expect(!shell.contains("Metrics.chatHeader - Metrics.header"))
         #expect(list.contains("frame(width: readingWidth, alignment: .leading)") &&
                 list.contains("frame(width: ChatLayout.readingWidth(width))"))
+    }
+
+    // MARK: R2-02 RailRings never shows a scrollbar or AXScrollBar
+
+    @MainActor @Test func railRingsHideVerticalScrollbarInLightAndDarkModes() {
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let quota = SyntheticQuotaModel()
+        let ringState = ShellRingState(numbers: false)
+        let prefs = ShellPreferences(defaults: nil)
+        let ringActions = ShellRingActions(state: ringState, preferences: prefs) {}
+        for scheme in [ColorScheme.light, .dark] {
+            let view = RailRings(model: quota, state: ringState, actions: ringActions)
+                .frame(width: Metrics.rail, height: 420)
+                .environment(\.colorScheme, scheme)
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: Metrics.rail, height: 420)
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.03))
+            host.layoutSubtreeIfNeeded()
+
+            for scroll in Self.scrollViews(in: host) {
+                #expect(!scroll.hasVerticalScroller, "RailRings 不应显示竖滚动条 (\(scheme))")
+                #expect(!scroll.hasHorizontalScroller, "RailRings 不应显示横滚动条 (\(scheme))")
+            }
+            let roles = Self.axRoles(in: host)
+            #expect(!roles.contains("AXScrollBar"), "RailRings AX 树不应含 AXScrollBar (\(scheme))")
+        }
+    }
+
+    // MARK: Narrow-window windowless layout tests (720 & 1100 across 5 screens)
+
+    @MainActor @Test(arguments: [CGFloat(720), CGFloat(1100)])
+    func conversationScreenFitsWithoutOverflowClippingOrHorizontalScroll(_ width: CGFloat) throws {
+        let (model, token) = try Self.makeConversationModel()
+        defer { try? FileManager.default.removeItem(at: token) }
+        var bannerFrame: CGRect?
+        var timelineFrame: CGRect?
+        let view = ConversationView(model: model, projectName: "安排",
+                                    measureBanner: { bannerFrame = $0 },
+                                    measureTimeline: { timelineFrame = $0 })
+        let host = Self.host(view, width: width, height: 760)
+        Self.assertNoHorizontalOverflowOrScroll(in: host, width: width, screen: "对话")
+        // R2-05: Interrupted banner is rendered cleanly and sits strictly above the timeline viewport.
+        let ids = Self.axIdentifiers(in: host)
+        #expect(ids.contains("conversation-banner"), "width=\(width) 应渲染中断横条")
+        #expect(ids.contains("conversation-composer") || ids.contains("conversation-resume"), "width=\(width) 应保留操作区")
+        let banner = try #require(bannerFrame, "width=\(width) 未测到中断横条")
+        let timeline = try #require(timelineFrame, "width=\(width) 未测到时间线区域")
+        #expect(banner.width > 0 && banner.height > 0 && banner.width <= width + 1)
+        #expect(timeline.minY >= banner.maxY - 0.5, "横条底 \(banner.maxY) 盖住了时间线顶 \(timeline.minY)")
+    }
+
+    @MainActor @Test(arguments: [CGFloat(720), CGFloat(1100)])
+    func decisionsScreenFitsReadingWidthWithoutOverflowOrHorizontalScroll(_ width: CGFloat) throws {
+        let (model, token) = try Self.makeConversationModel()
+        defer { try? FileManager.default.removeItem(at: token) }
+        var cardSize: CGSize?
+        var tabsSize: CGSize?
+        let view = DecisionsView(model: model, projectName: "安排",
+                                 measureCard: { cardSize = $0 },
+                                 measureTabs: { tabsSize = $0 })
+        let host = Self.host(view, width: width, height: 760)
+        Self.assertNoHorizontalOverflowOrScroll(in: host, width: width, screen: "要你定")
+        let ids = Self.axIdentifiers(in: host)
+        #expect(ids.contains("decisions-tab-open") && ids.contains("decisions-tab-settled"))
+        #expect(ids.contains("decision-d1-submit") && ids.contains("decision-d1-meta"))
+        // 设计门定稿：无预选。推荐项只描边，确认钮未选时禁用。
+        #expect(model.choice(for: "d1") == nil)
+        // R2-03 & U-19: Card and tab bar respect readingWidth (never stretch to full 1100pt) and enlarged tab height.
+        let card = try #require(cardSize, "width=\(width) 未测到要你定卡片")
+        let tabs = try #require(tabsSize, "width=\(width) 未测到待定/已定切换栏")
+        let expectedReading = ChatLayout.readingWidth(width)
+        #expect(card.width > 0 && card.width <= expectedReading + 1 && card.width <= width)
+        #expect(tabs.width > 0 && tabs.width <= expectedReading + 1 && tabs.height >= 34)
+    }
+
+    @MainActor @Test(arguments: [CGFloat(720), CGFloat(1100)])
+    func eventsScreenFitsWithoutOverflowClippingOrHorizontalScroll(_ width: CGFloat) throws {
+        let (model, token) = try Self.makeConversationModel()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let view = EventCenterView(model: model.events, decisions: model.decisions, bots: model.bots,
+                                   compactWindow: width < 1000) { _ in }
+        let host = Self.host(view, width: width, height: 760)
+        Self.assertNoHorizontalOverflowOrScroll(in: host, width: width, screen: "事件")
+        let ids = Self.axIdentifiers(in: host)
+        #expect(ids.contains("event-title") || ids.contains("event-back-to-list"))
+    }
+
+    @MainActor @Test(arguments: [CGFloat(720), CGFloat(1100)])
+    func workScreenFitsWithoutOverflowClippingOrHorizontalScroll(_ width: CGFloat) throws {
+        let (model, token) = try Self.makeConversationModel()
+        defer { try? FileManager.default.removeItem(at: token) }
+        let host = Self.host(WorkView(model: model.work), width: width, height: 760)
+        Self.assertNoHorizontalOverflowOrScroll(in: host, width: width, screen: "活")
+        let ids = Self.axIdentifiers(in: host)
+        #expect(ids.contains("work-card-t1") && ids.contains("work-card-t2"))
+    }
+
+    @MainActor @Test(arguments: [CGFloat(720), CGFloat(1100)])
+    func settingsScreenFitsWithoutOverflowClippingOrHorizontalScroll(_ width: CGFloat) throws {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("token\n".utf8).write(to: token)
+        defer { try? FileManager.default.removeItem(at: token) }
+        let prefs = ShellPreferences(defaults: nil)
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token,
+                                   transport: NarrowSilentTransport())
+        let plugins = PluginSettingsModel(client: client)
+        let workspace = WorkspaceSettingsModel(client: client)
+        let wizard = WorkspaceWizardModel(client: client, preferences: nil)
+        let view = SettingsView(preferences: prefs, pluginSettings: plugins,
+                                workspaceSettings: workspace, workspaceWizard: wizard)
+        let host = Self.host(view, width: width, height: 700)
+        Self.assertNoHorizontalOverflowOrScroll(in: host, width: width, screen: "设置")
+        let ids = Self.axIdentifiers(in: host)
+        #expect(ids.contains("settings-nav-appearance") && ids.contains("settings-nav-plugins")
+                && ids.contains("settings-nav-workspace"))
+    }
+
+    // MARK: Windowless layout test helpers
+
+    @MainActor private static func host<V: View>(_ view: V, width: CGFloat, height: CGFloat) -> NSHostingView<V> {
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: width, height: height)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.03))
+        host.layoutSubtreeIfNeeded()
+        return host
+    }
+
+    @MainActor private static func scrollViews(in root: NSView) -> [NSScrollView] {
+        var found: [NSScrollView] = []
+        func walk(_ view: NSView) {
+            if let scroll = view as? NSScrollView { found.append(scroll) }
+            for sub in view.subviews { walk(sub) }
+        }
+        walk(root)
+        return found
+    }
+
+    @MainActor private static func assertNoHorizontalOverflowOrScroll(in host: NSView, width: CGFloat, screen: String) {
+        #expect(host.frame.width <= width + 1, "\(screen) @ \(width): 根视图溢出 \(host.frame.width)")
+        for scroll in scrollViews(in: host) {
+            if scroll is PictureScrollView { continue }
+            let docWidth = scroll.documentView?.frame.width ?? 0
+            let clipWidth = scroll.contentView.bounds.width
+            // Ignore empty/unlaid-out inner scroll views; assert no outer horizontal overflow.
+            if clipWidth > 0 {
+                #expect(!scroll.hasHorizontalScroller, "\(screen) @ \(width): 出现横向滚动条")
+                #expect(docWidth <= clipWidth + 1.5, "\(screen) @ \(width): 文档宽 \(docWidth) 超出可视宽 \(clipWidth)")
+            }
+        }
+        // Every visible text element with an AX frame must remain within [0, width].
+        for node in axNodes(in: host) {
+            guard let frame = node.accessibilityFrame?(), frame.width > 0, frame.height > 0,
+                  frame.minX.isFinite, frame.maxX.isFinite else { continue }
+            #expect(frame.width <= width + 2, "\(screen) @ \(width): 子元素宽 \(frame.width) 溢出")
+        }
+    }
+
+    @MainActor private static func axNodes(in root: Any) -> [AnyObject] {
+        var result: [AnyObject] = []
+        func walk(_ element: Any, _ depth: Int) {
+            guard depth < 60 else { return }
+            let obj = element as AnyObject
+            result.append(obj)
+            for child in (obj.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+        }
+        walk(root, 0)
+        return result
+    }
+
+    @MainActor private static func axIdentifiers(in root: Any) -> Set<String> {
+        Set(axNodes(in: root).compactMap { $0.accessibilityIdentifier?() }.filter { !$0.isEmpty })
+    }
+
+    @MainActor private static func axRoles(in root: Any) -> [String] {
+        axNodes(in: root).compactMap { ($0.accessibilityRole?())?.rawValue }
+    }
+
+    @MainActor private static func axFrame(in root: Any, identifier: String) -> NSRect? {
+        axNodes(in: root).first { $0.accessibilityIdentifier?() == identifier }?.accessibilityFrame?()
+    }
+
+    @MainActor private static func makeConversationModel() throws -> (ConversationModel, URL) {
+        let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try Data("token\n".utf8).write(to: token)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: token.path)
+        let client = try APIClient(baseURL: URL(string: "http://127.0.0.1:18761")!, tokenFile: token,
+                                   transport: NarrowSilentTransport())
+        let model = ConversationModel(client: client, proof: HumanProofBridge(socketPath: "unused"))
+        let bot = try JSONDecoder().decode(AnpaiAPI.Bot.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "main", "name": "主管", "avatar": "circle", "type": "supervisor", "mode": "resident", "version": 1,
+            "executors": [], "studio": "ai", "brief": "负责整理进展与协调执行者",
+            "listen": ["version": 1, "rules": []], "trust": "owner"
+        ]))
+        let session = try JSONDecoder().decode(AnpaiAPI.Session.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "s1", "bot_id": "main", "bot_version": 1, "cli": "fake", "cli_session_id": "c1",
+            "state": "unknown", "origin": "human", "workdir": "ui", "started_at": "2026-12-17T06:00:00Z"
+        ]))
+        let d1 = try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "d1", "state": "open", "context": "长链接换行和表格对齐，先做哪个？\n附：窄窗口优先保障阅读宽度。",
+            "options": ["长链接换行", "表格对齐"], "recommend": "长链接换行",
+            "action": NSNull(), "action_approve_option": NSNull(),
+            "answer": NSNull(), "answered_by": NSNull(), "answered_via": NSNull()
+        ]))
+        let d2 = try JSONDecoder().decode(AnpaiAPI.Decision.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "d2", "state": "answered", "context": "示例会话在本地保留多久？",
+            "options": ["保留 7 天", "只保留 1 天"], "recommend": "只保留 1 天",
+            "action": NSNull(), "action_approve_option": NSNull(),
+            "answer": "只保留 1 天", "answered_by": "local", "answered_via": "mac_signed"
+        ]))
+        let event = try JSONDecoder().decode(AnpaiAPI.Event.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "e1", "source": "dingtalk", "sender_id": "main",
+            "raw_ref": ["path": "events/e1.txt", "sha256": String(repeating: "a", count: 64)],
+            "dedupe_key": "k1", "trust": "external",
+            "triage": ["category": "notice", "urgency": "normal", "summary": "合成事件：窄窗口布局检查"],
+            "route": NSNull(), "received_at": "2026-12-17T06:30:00Z"
+        ]))
+        let t1 = try JSONDecoder().decode(AnpaiAPI.Task.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "t1", "title": "整理长会话里的展示问题", "owner_bot": "main", "change": true,
+            "line_id": NSNull(), "graph_ref": NSNull(), "state": "running", "evidence": [],
+            "external_ref": NSNull(), "created_by": "owner", "revision": 1
+        ]))
+        let t2 = try JSONDecoder().decode(AnpaiAPI.Task.self, from: JSONSerialization.data(withJSONObject: [
+            "id": "t2", "title": "核对交回产物与回归清单", "owner_bot": "main", "change": false,
+            "line_id": NSNull(), "graph_ref": NSNull(), "state": "waiting", "evidence": [],
+            "external_ref": NSNull(), "created_by": "owner", "revision": 2
+        ]))
+        model.apply(.snapshot(AnpaiAPI.Snapshot(epoch: "e1", high_watermark: 1,
+            objects: .init(bots: [bot], sessions: [session], tasks: [t1, t2], decisions: [d1, d2], events: [event]))))
+        model.selectedBotID = "main"
+        model.selectedSessionID = "s1"
+        model.history = [
+            .init(id: "m1", text: "请确认窄窗口下对话、横条与输入框是否都不溢出", outgoing: true),
+            .init(id: "m2", text: "第 173 行：横条不覆盖正文首行，且在 720 和 1100 两档宽度下均无横向滚动。", outgoing: false),
+        ]
+        model.work.listPhase = .loaded
+        return (model, token)
+    }
+}
+
+private actor NarrowSilentTransport: APITransport {
+    func socket(for request: URLRequest) async throws -> any APIEventSocket { throw URLError(.notConnectedToInternet) }
+    func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+        try await Task.sleep(for: .seconds(3_600))
+        throw URLError(.timedOut)
     }
 }

@@ -394,11 +394,72 @@ struct PictureEditor: NSViewRepresentable {
 struct PicturePreview: View {
     let picture: ChatPicture
     let size: CGFloat
+    var interactive = true
+    @State private var showingFull = false
+    @Environment(\.colorScheme) private var scheme
+
+    private var thumbnail: some View {
+        let dark = scheme == .dark
+        return Image(decorative: picture.thumbnail, scale: 1)
+            .resizable().scaledToFit().frame(width: size, height: size / 1.55)
+            .background(ChatPalette.surface(.hover, dark: dark))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(ChatPalette.edge(dark)))
+    }
+
     var body: some View {
-        Image(decorative: picture.thumbnail, scale: 1)
-            .resizable().scaledToFit().frame(width: size, height: size / 1.55).background(.white)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(.secondary.opacity(0.2)))
+        if interactive {
+            Button { showingFull = true } label: { thumbnail }
+                .buttonStyle(ChatButtonStyle(radius: 10))
+                .accessibilityLabel("查看大图")
+                .help("查看大图")
+                .sheet(isPresented: $showingFull) {
+                    PictureLightbox(picture: picture)
+                        .motionSheetLanding()
+                }
+        } else {
+            thumbnail
+        }
+    }
+}
+
+private struct PictureLightbox: View {
+    let picture: ChatPicture
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var scheme
+
+    private var fullImage: Image {
+        if let nsImage = NSImage(data: picture.bytes) {
+            return Image(nsImage: nsImage)
+        }
+        return Image(decorative: picture.thumbnail, scale: 1)
+    }
+
+    var body: some View {
+        let dark = scheme == .dark
+        VStack(spacing: 0) {
+            HStack {
+                Text("图片预览").font(.system(size: Metrics.chatList, weight: .semibold))
+                Spacer()
+                SmallIconButton("xmark", help: "关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .accessibilityIdentifier("picture-lightbox-close")
+            }
+            .padding(.horizontal, Space.m).padding(.vertical, Space.s)
+            Hairline()
+            fullImage
+                .resizable()
+                .scaledToFit()
+                .frame(maxWidth: 760, maxHeight: 560)
+                .padding(Space.m)
+                .background(ChatPalette.surface(.hover, dark: dark))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(minWidth: 420, minHeight: 320)
+        .background(ChatPalette.surface(.paper, dark: dark))
+        .onExitCommand { dismiss() }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("picture-lightbox")
     }
 }
 
@@ -410,16 +471,31 @@ struct HistoryPicture: View {
     @State private var picture: ChatPicture?
     @State private var failed = false
     @State private var attempt = 0
+    @State private var previewVisible = false
 
     var body: some View {
-        Group {
-            if let picture { PicturePreview(picture: picture, size: size) }
-            else if failed {
-                Button { attempt += 1 } label: { Label("重新读取", systemImage: "arrow.clockwise") }
-                    .buttonStyle(.plain).font(.caption)
-            } else { ProgressView().controlSize(.small) }
+        LoadingSlot(owner: "\(session)-\(ref.id)-\(attempt)", reading: picture == nil && !failed) {
+            if Motion.reduced {
+                Image(systemName: "clock").accessibilityLabel("正在读取图片")
+            } else {
+                ProgressView().controlSize(.small).accessibilityLabel("正在读取图片")
+            }
+        } content: {
+            ZStack {
+                if let picture {
+                    PicturePreview(picture: picture, size: size)
+                        .opacity(previewVisible ? 1 : 0)
+                        .animation(Motion.animation(.fade), value: previewVisible)
+                        .onAppear { previewVisible = true }
+                } else if failed {
+                    Button { attempt += 1 } label: { Label("重新读取", systemImage: "arrow.clockwise") }
+                        .buttonStyle(TextButtonStyle()).font(.caption)
+                        .transition(Motion.fade)
+                }
+            }
         }
         .frame(width: size, height: size / 1.55)
+        .animation(Motion.animation(.micro), value: failed)
         .task(id: attempt) {
             failed = false
             let result = try? await client.original(ref, session: session)

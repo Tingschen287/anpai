@@ -99,6 +99,8 @@ public struct MainColumn: View {
                     if let date {
                         ViewThatFits(in: .horizontal) {
                             Text(date).font(.system(size: Metrics.chatCaption)).fixedSize()
+                                .contentTransition(Motion.content(.text))
+                                .animation(Motion.animation(.micro), value: date)
                             EmptyView()
                         }
                     }
@@ -132,9 +134,14 @@ public struct MainColumn: View {
     }
 
     private func chatHeader(dark: Bool) -> some View {
-        HStack(spacing: Space.xs) {
+        let showsStart = !decisionsShown && store.selectedNode == nil && conversation.selectedBot != nil
+            && conversation.selectedSession?.state == "unknown" && conversation.startTitle != nil
+        return HStack(spacing: Space.xs) {
             if decisionsShown {
-                Image(systemName: "tray").frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                Image(systemName: "tray")
+                    .font(.system(size: 16, weight: .medium))
+                    .frame(width: Metrics.rowIcon, height: Metrics.rowIcon)
+                    .background(ChatPalette.surface(.hover, dark: dark), in: RoundedRectangle(cornerRadius: Metrics.radius, style: .continuous))
                 Text("要你定").font(.system(size: Metrics.chatTitle, weight: .semibold))
                     .accessibilityIdentifier("main-title")
             } else if let node = store.selectedNode {
@@ -158,12 +165,13 @@ public struct MainColumn: View {
             }
             Spacer(minLength: 0)
             if !decisionsShown, store.selectedNode == nil, conversation.selectedBot != nil {
-                if conversation.selectedSession?.state == "unknown", conversation.startTitle != nil {
+                if showsStart {
                     ChatIconButton("square.and.pencil", help: "新开对话") {
                         Task { await conversation.startChat(focus: $focusSession) }
                     }
                     .disabled(conversation.busy || conversation.connection != .connected)
                     .accessibilityIdentifier("conversation-start")
+                    .transition(Motion.appear)
                 }
                 Button { editing = true } label: {
                     ZStack {
@@ -182,6 +190,7 @@ public struct MainColumn: View {
                 toggleContext()
             }.accessibilityIdentifier("toggle-context")
         }
+        .motionPresence(showsStart, tier: .quick)
         .foregroundStyle(ChatPalette.ink(.primary, dark: dark))
         .padding(.leading, Space.l).padding(.trailing, Space.m)
         .chatTitleBar()
@@ -215,7 +224,7 @@ public struct MainColumn: View {
             // page never shows a node even if one is still selected (R4).
             let node = state.route.section == .staff ? nil : store.selectedNode
             if state.route.section == .conversation && decisionsShown {
-                DecisionsView(model: conversation)
+                DecisionsView(model: conversation, projectName: store.snapshot?.project.displayName)
             } else if state.route.section == .conversation && node == nil {
                 if conversation.offersWorkspaceSetup, let openWorkspace {
                     Button("设置工作空间", action: openWorkspace)
@@ -223,7 +232,8 @@ public struct MainColumn: View {
                         .accessibilityIdentifier("empty-workspace-settings")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    ConversationView(model: conversation, focusSession: $focusSession)
+                    ConversationView(model: conversation, focusSession: $focusSession,
+                                     projectName: store.snapshot?.project.displayName)
                 }
             } else if let error = store.errorCode {
                 VStack(spacing: Space.s) {

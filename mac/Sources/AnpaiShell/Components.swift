@@ -261,11 +261,31 @@ private struct ChatControlButtonBody: View {
 }
 
 /// Add inside the scrolled content to keep scrollers out of the layout on macOS.
+/// When `hideVertical` is true, the vertical scroller view is removed completely so no track
+/// or `AXScrollBar` (`IncrementPage`) appears while wheel/trackpad scrolling keeps working.
 struct OverlayScrollers: NSViewRepresentable {
-    func makeNSView(context: Context) -> Probe { Probe() }
-    func updateNSView(_ view: Probe, context: Context) {}
+    var hideVertical = false
+    var hideHorizontal = false
+
+    func makeNSView(context: Context) -> Probe { Probe(hideVertical: hideVertical, hideHorizontal: hideHorizontal) }
+    func updateNSView(_ view: Probe, context: Context) {
+        view.hideVertical = hideVertical
+        view.hideHorizontal = hideHorizontal
+        view.configure()
+    }
 
     final class Probe: NSView {
+        var hideVertical: Bool
+        var hideHorizontal: Bool
+
+        init(hideVertical: Bool, hideHorizontal: Bool) {
+            self.hideVertical = hideVertical
+            self.hideHorizontal = hideHorizontal
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { return nil }
+
         override func layout() {
             super.layout()
             configure()
@@ -276,10 +296,21 @@ struct OverlayScrollers: NSViewRepresentable {
             configure()
         }
 
-        private func configure() {
+        func configure() {
             guard let scroll = enclosingScrollView else { return }
             if scroll.scrollerStyle != .overlay { scroll.scrollerStyle = .overlay }
             if !scroll.autohidesScrollers { scroll.autohidesScrollers = true }
+            if scroll.automaticallyAdjustsContentInsets { scroll.automaticallyAdjustsContentInsets = false }
+            if !scroll.clipsToBounds { scroll.clipsToBounds = true }
+            if !scroll.contentView.clipsToBounds { scroll.contentView.clipsToBounds = true }
+            if hideVertical {
+                if scroll.hasVerticalScroller { scroll.hasVerticalScroller = false }
+                if let scroller = scroll.verticalScroller, !scroller.isHidden { scroller.isHidden = true }
+            }
+            if hideHorizontal {
+                if scroll.hasHorizontalScroller { scroll.hasHorizontalScroller = false }
+                if let scroller = scroll.horizontalScroller, !scroller.isHidden { scroller.isHidden = true }
+            }
         }
 
         override func hitTest(_ point: NSPoint) -> NSView? { nil }

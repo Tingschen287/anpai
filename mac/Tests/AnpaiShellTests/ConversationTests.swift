@@ -4061,6 +4061,9 @@ private actor DecisionCardService: APITransport {
         try model.apply(streamEvent(2, "decision.created", decision()))
         #expect(model.timeline.isEmpty && model.expandedDecision == nil)
         #expect(model.openDecisionFromChat() && model.expandedDecision?.id == "d1")
+        // Pressing again closes the drawer (U-13).
+        #expect(!model.openDecisionFromChat() && model.expandedDecision == nil)
+        #expect(model.openDecisionFromChat() && model.expandedDecision?.id == "d1")
         model.choose("否", for: "d1")
         model.closeExpandedDecision()
         #expect(model.expandedDecision == nil && model.choice(for: "d1") == "否")
@@ -4080,6 +4083,8 @@ private actor DecisionCardService: APITransport {
         let open = try #require(model.decisions.first)
         #expect(model.choice(for: open.id) == nil && DecisionRow.outlinesRecommend(open.recommend, in: open))
         #expect(DecisionRow.submission(open, choice: nil, phase: .ready, inChat: true) ==
+                .init(title: "先选一项", action: nil))
+        #expect(DecisionRow.submission(open, choice: nil, phase: .ready, inChat: false) ==
                 .init(title: "先选一项", action: nil))
         let down = try #require(DecisionRow.nextOption(for: .downArrow, from: 0, count: open.options.count))
         model.choose(open.options[down], for: open.id)
@@ -4244,6 +4249,88 @@ private actor DecisionCardService: APITransport {
         #expect(DecisionRow.answerSource(try card(context, state: "answered", answer: "是", via: "new_source")) == nil)
         #expect(DecisionRow.answerSource(try card(context, state: "answered", answer: "是")) == nil)
         #expect(DecisionRow.status(try card(context, state: "executed", answer: "是", via: "mac_signed")) == "已执行")
+    }
+
+    @Test func sidebarPreviewShowsLatestLineForMultilineReplies() throws {
+        // R2-01: Multi-line progress replies show the latest meaningful line, not line 1.
+        #expect(DecisionRow.lastLine("第 1 行：开始\n第 2 行：继续\n第 200 行：最新进展\n\n---\n```")?.text == "第 200 行：最新进展")
+        #expect(DecisionRow.lastLine("### 宽表需横排。第二句。")?.text == "宽表需横排。第二句。")
+    }
+
+    @Test func decisionMetadataReportsAskerProjectAndTime() throws {
+        let (model, _, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        let lead = try #require(model.selectedBot)
+        let plain = try card("先做哪一个？", options: ["A", "B"], recommend: "A")
+        let fallbackMeta = DecisionRow.meta(for: plain, bots: [lead], events: [], createdAt: [:], projectName: "安排")
+        #expect(fallbackMeta.asker == DisplayText.clean(lead.name))
+        #expect(fallbackMeta.project == "安排")
+        #expect(fallbackMeta.time == "此前提出")
+
+        let liveMeta = DecisionRow.meta(for: plain, bots: [lead], events: [],
+                                        createdAt: [plain.id: "2026-12-17T07:30:00Z"], projectName: nil)
+        #expect(liveMeta.project == "全部对话")
+        #expect(liveMeta.time != "此前提出")
+
+        let eventJSON = try JSONSerialization.data(withJSONObject: [
+            "id": "e1", "source": "dingtalk", "sender_id": "u1",
+            "raw_ref": ["path": "a", "sha256": String(repeating: "a", count: 64)],
+            "dedupe_key": "k1", "trust": "external", "triage": NSNull(), "route": NSNull(),
+            "received_at": "2026-12-17T06:00:00Z",
+            "links": [["bot_id": lead.id, "decision_id": plain.id]]
+        ])
+        let event = try JSONDecoder().decode(AnpaiAPI.Event.self, from: eventJSON)
+        let linkedMeta = DecisionRow.meta(for: plain, bots: [lead], events: [event], createdAt: [:], projectName: "周报")
+        #expect(linkedMeta.asker == DisplayText.clean(lead.name))
+        #expect(linkedMeta.project == "周报")
+        #expect(linkedMeta.time != "此前提出")
+    }
+
+    @Test func turnDurationIsRecordedFromTurnStatusAndEvents() throws {
+        // U-16: duration_ms flows from SessionTurn and TurnEvent into Turn.durationMS.
+        let (model, _, _, file) = try setup()
+        defer { try? FileManager.default.removeItem(at: file) }
+        model.applyTurnState(session: "s1", turn: "t1", state: "succeeded", durationMS: 72_400)
+        #expect(model.turns.first(where: { $0.id == "t1" })?.durationMS == 72_400)
+        #expect(formatTurnDuration(model.turns.first(where: { $0.id == "t1" })?.durationMS) == "1 分 12 秒")
+
+        let doneEvent = try JSONDecoder().decode(AnpaiAPI.StreamEvent.self, from: JSONSerialization.data(withJSONObject: [
+            "version": 1, "epoch": "e1", "seq": 10, "type": "session.turn_event",
+            "data": ["session_id": "s1", "turn_id": "t2", "kind": "done", "late": false, "payload": [:],
+                     "duration_ms": 4_250, "duration_source": "service"]
+        ]))
+        model.apply(.event(doneEvent))
+        #expect(model.turns.first(where: { $0.id == "t2" })?.durationMS == 4_250)
+    }
+
+    @Test func coldStartEmptyBotsDoesNotFabricateFakeLeadRow() throws {
+        // U-15: Before first snapshot arrives, roster does not show a fake lead-main button.
+        let service = DecisionCardService(reply: Data(), readback: Data())
+        let (model, _, fixture) = try makeDecisionModel(service)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        model.bots = []
+        let preferences = ShellPreferences(defaults: nil)
+        let state = ShellState(preferences: preferences)
+        let store = ProjectStore(snapshot: .fixture)
+        let list = ConversationList(store: store, preferences: preferences, state: state, model: model,
+                                    decisionsShown: .constant(false), eventsShown: .constant(false),
+                                    railWidth: Metrics.rail)
+        NSApplication.shared.setValue(true, forKey: "accessibilityEnhancedUserInterface")
+        let host = NSHostingView(rootView: list)
+        host.frame = NSRect(x: 0, y: 0, width: 260, height: 600)
+        host.layoutSubtreeIfNeeded()
+        func ids(_ root: Any) -> [String] {
+            var found: [String] = []
+            func walk(_ el: Any, _ depth: Int) {
+                guard depth < 60 else { return }
+                let obj = el as AnyObject
+                if let id = obj.accessibilityIdentifier?(), !id.isEmpty { found.append(id) }
+                for child in (obj.accessibilityChildren?() ?? nil) ?? [] { walk(child, depth + 1) }
+            }
+            walk(root, 0)
+            return found
+        }
+        #expect(!ids(host).contains("lead-main"))
     }
 
     private func page(_ items: [[String: Any]]) throws -> Data {

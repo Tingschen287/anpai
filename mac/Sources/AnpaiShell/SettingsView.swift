@@ -134,6 +134,7 @@ public struct SettingsView: View {
         .frame(width: pluginSettings == nil ? 520 : 600)
         .background(ShellPalette.background(dark))
         .foregroundStyle(ShellPalette.text(dark))
+        .motionSheetLanding()
         .onChange(of: initialSection) { _, target in
             if let target { section = target }
         }
@@ -422,6 +423,7 @@ public struct SettingsView: View {
         .task(id: wizard.selection) { try? await model.reload() }
         .sheet(isPresented: Binding(get: { wizard.presented }, set: { if !$0 { wizard.cancel() } })) {
             WorkspaceWizardView(model: wizard)
+                .motionSheetLanding()
         }
     }
 

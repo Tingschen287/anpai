@@ -1286,7 +1286,7 @@ class ResultTests(unittest.TestCase):
         self.assertNotIn('添加 bot', listing)
         event = listing[listing.index('title: "事件"'):]
         self.assertNotIn('colors.accent', event)
-        self.assertIn('ShellPalette.muted', event)
+        self.assertIn('ChatPalette.ink(lit ? .primary : .secondary, dark: dark)', event)
         main = (root / 'mac/Sources/AnpaiShell/MainColumn.swift').read_text()
         self.assertIn('help: "关联项目"', main)
         self.assertNotIn('项目与节点', main)
@@ -2121,13 +2121,13 @@ class ChatPageContractTests(unittest.TestCase):
         self.assertIn('decisionChoices[decisionID]', pick)
         self.assertNotIn('recommend', pick)
         views = self.swift('ConversationViews.swift')
-        card = self.between(views, 'private struct DecisionCard', 'private var heading')
+        card = self.between(views, 'private struct DecisionCard', 'private var eyebrow')
         self.assertNotIn('recommend', card.replace('outlinesRecommend', ''))
         controls = self.between(views, 'private var controls: some View', 'private func submitButton')
         self.assertIn('let choice = model.choice(for: decision.id)', controls)
         self.assertIn('chosen: option == choice', controls)
         rule = self.between(views, 'static func submission(', 'static func nextOption')
-        self.assertIn('inChat && option == nil ? "先选一项"', rule)
+        self.assertIn('option == nil ? "先选一项"', rule)
         self.assertIn('action: option.map(Submission.Action.confirm)', rule)
         button = self.between(views, 'private func submitButton', 'private func optionRow')
         self.assertIn('let enabled = submission.action != nil', button)
@@ -2135,11 +2135,15 @@ class ChatPageContractTests(unittest.TestCase):
 
     def test_stop_and_send_are_separate_controls(self):
         views = self.swift('ConversationViews.swift')
+        composer = self.between(views, 'private func composer(', 'private func decisionDrawer(')
+        self.assertRegex(composer, r'let stopTurn = model\.activeTurn\.flatMap \{ '
+                         r'\["running", "cancel_pending"\]\.contains\(\$0\.state\) \? \$0 : nil \}')
+        self.assertIn('actions(presentation, stopTurn: stopTurn)', composer)
+        self.assertIn('.task(id: stopTurn?.key)', composer)
         actions = self.between(views, '@ViewBuilder private func actions(', 'private func inputAction')
         self.assertLess(actions.index('conversation-stop-'), actions.index('"conversation-send"'))
         self.assertNotRegex(actions, r'\}\s*else')
-        stop = re.search(r'^( *)if let turn = model\.activeTurn, \["running", "cancel_pending"\]\.contains\(turn\.state\) \{',
-                         actions, re.M)
+        stop = re.search(r'^( *)if let turn = stopTurn \{', actions, re.M)
         send = re.search(r'^( *)let enabled = inputAction\(\) == \.send', actions, re.M)
         self.assertTrue(stop and send)
         self.assertEqual(stop.group(1), send.group(1), '发送键不能收进停止键的 if 里或它的 else 里')
@@ -2149,7 +2153,9 @@ class ChatPageContractTests(unittest.TestCase):
 
     def test_rich_code_blocks_scroll_sideways_and_html_is_never_parsed(self):
         views = self.swift('ConversationViews.swift')
-        code = self.between(views, 'case .code(let value):', 'case .table')
+        code_case = self.between(views, 'case .code(let value):', 'case .table')
+        self.assertIn('RichCodeBlock(', code_case)
+        code = self.between(views, 'private struct RichCodeBlock', 'struct ChatRoster')
         self.assertIn('ScrollView(.horizontal)', code)
         self.assertIn('.fixedSize()', code)
         self.assertIn('复制代码', code)

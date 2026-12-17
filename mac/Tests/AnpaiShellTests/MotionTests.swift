@@ -174,10 +174,82 @@ import Testing
         #expect((lines[3]["frames"] as? Int ?? 0) >= 59)
         #expect(lines[0]["start_s"] as? Double == 0.5)
         for line in lines {
-            #expect(Set(line.keys).isSuperset(of: ["kind", "start_s", "end_s", "frames", "refresh_ms", "max_ms",
-                                                   "p95_ms", "over_2x", "ok"]))
+            #expect(Set(line.keys).isSuperset(of: ["kind", "start_s", "end_s", "frames", "refresh_ms",
+                                                   "max_ms", "p95_ms", "over_2x", "hitch_ms_per_s",
+                                                   "reduced_motion", "ok"]))
             #expect(line["refresh_ms"] as? Double == 16.7)
+            #expect(line["reduced_motion"] as? Bool == false)
         }
+        #expect(lines[0]["hitch_ms_per_s"] as? Double == 0)
+        #expect((lines[1]["hitch_ms_per_s"] as? Double ?? 0) >= FrameMeter.maxHitchMsPerSecond)
+    }
+
+    @Test func theFrameMeterTracksScrollHitchRatioAndReducedMotion() {
+        let shared = MotionSwitch.shared
+        let before = shared.override
+        defer { shared.override = before }
+        shared.override = false
+
+        var lines: [[String: Any]] = []
+        let meter = FrameMeter(origin: 10) { data in
+            if let line = try? JSONSerialization.jsonObject(with: data) as? [String: Any] { lines.append(line) }
+        }
+        let refresh = 1.0 / 120.0
+        meter.scroll(true, at: 10.0)
+        for step in 0...60 {
+            meter.frame(at: 10.0 + Double(step) * refresh, refresh: refresh)
+        }
+        meter.scroll(false, at: 10.5)
+        meter.frame(at: 10.5 + refresh, refresh: refresh)
+
+        // Second scroll segment with a 3x hitch and reduced motion enabled.
+        shared.override = true
+        meter.frame(at: 11.0, refresh: refresh)
+        meter.scroll(true, at: 11.0)
+        var t = 11.0
+        for step in 0..<40 {
+            t += step == 20 ? 3 * refresh : refresh
+            meter.frame(at: t, refresh: refresh)
+        }
+        meter.scroll(false, at: t)
+        meter.frame(at: t + refresh, refresh: refresh)
+
+        #expect(lines.count == 2)
+        #expect(lines[0]["kind"] as? String == "scroll")
+        #expect(lines[0]["ok"] as? Bool == true)
+        #expect(lines[0]["over_2x"] as? Int == 0)
+        #expect(lines[0]["hitch_ms_per_s"] as? Double == 0)
+        #expect(lines[0]["reduced_motion"] as? Bool == false)
+        #expect(lines[0]["refresh_ms"] as? Double == 8.3)
+
+        #expect(lines[1]["kind"] as? String == "scroll")
+        #expect(lines[1]["ok"] as? Bool == false)
+        #expect(lines[1]["over_2x"] as? Int == 1)
+        #expect((lines[1]["hitch_ms_per_s"] as? Double ?? 0) >= FrameMeter.maxHitchMsPerSecond)
+        #expect(lines[1]["reduced_motion"] as? Bool == true)
+    }
+
+    /// R2-04: Sheets always suppress AppKit's display-link zoom/blur reveal and land directly at
+    /// their final state, regardless of foreground/background or Reduce Motion.
+    @Test func sheetLandingPolicyAndWindowConfigurationLandImmediately() {
+        for active in [false, true] {
+            for visible in [false, true] {
+                for reduced in [false, true] {
+                    let policy = Motion.SheetLanding.resolve(appActive: active, windowVisible: visible, reduced: reduced)
+                    #expect(policy.disablesSystemAnimation)
+                    #expect(policy.landsImmediately)
+                }
+            }
+        }
+        // Offscreen NSWindow (never ordered front or shown on screen).
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 480),
+                              styleMask: [.titled], backing: .buffered, defer: true)
+        window.animationBehavior = .alertPanel
+        window.alphaValue = 0.25
+        Motion.landSheet(window)
+        #expect(window.animationBehavior == .none)
+        #expect(window.animations.isEmpty)
+        #expect(window.alphaValue == 1)
     }
 
     @Test func aStoppedMeterWritesNothingAndAnUnwritableLogLeavesItOff() {

@@ -343,6 +343,124 @@ extension View {
             .opacity(ready ? 1 : 0)
             .animation(Motion.animation(Motion.reduced ? .fade : .quick), value: ready)
     }
+
+    /// Ensures a macOS sheet lands directly at its final frame/opacity in both foreground and
+    /// background windows (and under Reduce Motion) without stalling on display-link reveal frames.
+    public func motionSheetLanding() -> some View {
+        background(SheetLandingView().allowsHitTesting(false).accessibilityHidden(true))
+    }
+
+    /// Observes sheets presented on this window so their system reveal animation is disabled
+    /// before AppKit begins animating the sheet window.
+    public func motionObserveWindowSheets() -> some View {
+        background(WindowSheetObserver().allowsHitTesting(false).accessibilityHidden(true))
+    }
+}
+
+extension Motion {
+    /// Policy for macOS sheet presentation: whether AppKit's display-link-driven zoom/blur reveal
+    /// must be suppressed so the sheet lands immediately at its final state (R2-04).
+    public struct SheetLanding: Equatable, Sendable {
+        public let disablesSystemAnimation: Bool
+        public let landsImmediately: Bool
+
+        public static func resolve(appActive: Bool, windowVisible: Bool, reduced: Bool) -> Self {
+            // AppKit's zoom/blur sheet transition depends on WindowServer display-link frames and
+            // can stall in a blurred, scaled starting frame when backgrounded or occluded. Always
+            // suppress the system reveal so sheets land cleanly in both foreground and background,
+            // and honor Reduce Motion identically.
+            _ = (appActive, windowVisible, reduced)
+            return Self(disablesSystemAnimation: true, landsImmediately: true)
+        }
+    }
+
+    @MainActor static func landSheet(_ window: NSWindow) {
+        let policy = SheetLanding.resolve(
+            appActive: NSApp.isActive,
+            windowVisible: window.occlusionState.contains(.visible),
+            reduced: reduced
+        )
+        guard policy.disablesSystemAnimation else { return }
+        if window.animationBehavior != .none { window.animationBehavior = .none }
+        if !window.animations.isEmpty { window.animations = [:] }
+        if policy.landsImmediately {
+            NSAnimationContext.beginGrouping()
+            NSAnimationContext.current.duration = 0
+            NSAnimationContext.current.allowsImplicitAnimation = false
+            window.alphaValue = 1
+            window.contentView?.layer?.removeAllAnimations()
+            window.contentView?.superview?.layer?.removeAllAnimations()
+            NSAnimationContext.endGrouping()
+            window.displayIfNeeded()
+        }
+    }
+}
+
+private struct SheetLandingView: NSViewRepresentable {
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) { view.apply() }
+
+    final class Probe: NSView {
+        nonisolated(unsafe) private var observer: (any NSObjectProtocol)?
+
+        deinit {
+            if let observer { NotificationCenter.default.removeObserver(observer) }
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if let newWindow { Motion.landSheet(newWindow) }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
+            apply()
+            guard let window else { return }
+            observer = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated { self?.apply() }
+            }
+        }
+
+        @MainActor func apply() {
+            guard let window else { return }
+            Motion.landSheet(window)
+        }
+    }
+}
+
+private struct WindowSheetObserver: NSViewRepresentable {
+    func makeNSView(context: Context) -> Probe { Probe() }
+    func updateNSView(_ view: Probe, context: Context) {}
+
+    final class Probe: NSView {
+        nonisolated(unsafe) private var observers: [any NSObjectProtocol] = []
+
+        deinit {
+            observers.forEach(NotificationCenter.default.removeObserver)
+        }
+
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            observers.forEach(NotificationCenter.default.removeObserver)
+            observers.removeAll()
+            guard let window else { return }
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(forName: NSWindow.willBeginSheetNotification, object: window, queue: .main) { [weak window] _ in
+                MainActor.assumeIsolated {
+                    guard let window else { return }
+                    for sheet in window.sheets { Motion.landSheet(sheet) }
+                    if let attached = window.attachedSheet { Motion.landSheet(attached) }
+                }
+            })
+        }
+    }
 }
 
 private struct MotionMatched<ID: Hashable>: ViewModifier {

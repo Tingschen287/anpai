@@ -126,9 +126,11 @@ EVENTS = [
     ('示例群', '合成发送者丙', '合成事件三：这条没有处理，看看界面会怎么显示。', None),
 ]
 
+HANDED_BACK_TITLE = '核对交回产物与回归清单'
 TASKS = [
     ('整理长会话里的展示问题', True, 'running'),
     ('复核事件页的空状态', False, 'waiting'),
+    (HANDED_BACK_TITLE, False, 'handed_back'),
 ]
 
 LOCKED_MESSAGE = '屏幕已锁定，界面验收不开跑；解锁后重试'
@@ -471,6 +473,9 @@ def plan():
     scripts.append({'match': STREAM_PROMPT, 'steps': [
         {'stream': '第 {n} 行：正在整理第二批要点，先别打断……\n', 'interval': STREAM_INTERVAL,
          'count': STREAM_LINES}]})
+    scripts.append({'match': HANDED_BACK_TITLE, 'steps': [
+        {'text': '（合成交回）已完成核对：窄窗口布局、要你定默认推荐项与流式帧率回归清单均已整理，等待本人验收。\n'},
+        {'result': 'success'}]})
     return scripts, rounds
 
 
@@ -666,6 +671,41 @@ def mark_answered(data_dir, decision_id, answer):
         store.close()
 
 
+def wait_run(service, run_id, states, timeout=30):
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        status, view = call(service, 'GET', f'/v1/runs/{run_id}')
+        if status == 200 and view.get('status') in states:
+            return view
+        if status != 200:
+            raise RuntimeError(f'读取执行状态失败：HTTP {status}')
+        last = view.get('status')
+        time.sleep(.1)
+    raise RuntimeError('等待执行状态超时：' + '/'.join(states) + '，最后是 ' + str(last))
+
+
+def seed_handed_back(service, task, executor):
+    """Run a real fake execution and hand-back on `task`, then move it to waiting for owner review."""
+    worker_session = create_session(service, executor, executor['studio'])
+    spec = executor['executors'][0]
+    status, run = call(service, 'POST', '/v1/runs', {
+        'task_id': task['id'],
+        'executor': executor['id'],
+        'session_id': worker_session['id'],
+        'bot_version': executor['version'],
+        'model': spec['model'],
+        'effort': spec['effort'],
+        'task_revision': task['revision'],
+    }, key=unique())
+    expect(status, run, (201,), '派发待验收夹具活')
+    run = wait_run(service, run['id'], ('done',), timeout=30)
+    status, task = call(service, 'PATCH', '/v1/tasks/' + task['id'], {'state': 'waiting'},
+                        key=unique(), if_match=task['revision'])
+    expect(status, task, (200,), '推进已交回活到待验收')
+    return task, run, worker_session
+
+
 def seed_all(service, rounds):
     lead = create_bot(service, supervisor())
     executors = [create_bot(service, worker(name, studio))
@@ -680,7 +720,8 @@ def seed_all(service, rounds):
         expect(status, decision, (201,), '创建决定')
         decisions.append(decision)
     tasks = []
-    for title, change, state in TASKS:
+    handed_back_index = None
+    for index, (title, change, state) in enumerate(TASKS):
         status, task = call(service, 'POST', '/v1/tasks',
                             {'title': title, 'owner_bot': lead['id'], 'change': change}, key=unique())
         expect(status, task, (201,), '创建活')
@@ -692,7 +733,9 @@ def seed_all(service, rounds):
         if state == 'waiting':
             status, task = call(service, 'PATCH', '/v1/tasks/' + task['id'], {'state': 'waiting'},
                                 key=unique(), if_match=task['revision'])
-            expect(status, task, (200,), '推进活到待验收')
+            expect(status, task, (200,), '推进活到等待中')
+        if state == 'handed_back':
+            handed_back_index = index
         tasks.append(task)
     # The signed answer and the event rows are ledger facts: stop, write, start again. Every session
     # is created after that restart, so none of them is left in a recovered state.
@@ -700,13 +743,17 @@ def seed_all(service, rounds):
     mark_answered(service.data, decisions[2]['id'], decisions[2]['options'][1])
     events = seed_events(service.data, EVENTS)
     start_isolated(service)
+    handed_back_task, handed_back_run, worker_session = seed_handed_back(
+        service, tasks[handed_back_index], executors[0])
+    tasks[handed_back_index] = handed_back_task
     long = create_session(service, lead, 'ui')
     empty = create_session(service, lead, 'ui')
     interrupted = seed_long(service, lead, long, rounds)
     stream = create_session(service, lead, 'ui')
     return {'service': service, 'lead': lead, 'executors': executors, 'long': long, 'empty': empty,
-            'stream': stream, 'interrupted_turn': interrupted,
+            'stream': stream, 'worker_session': worker_session, 'interrupted_turn': interrupted,
             'stream_turn': seed_stream(service, lead, stream), 'decisions': decisions, 'tasks': tasks,
+            'handed_back_task': handed_back_task, 'handed_back_run': handed_back_run,
             'rounds': rounds, 'events': events}
 
 
@@ -717,7 +764,7 @@ def verify(seeded):
     require([bot['type'] for bot in bots].count('supervisor') == 1, '主管不是 1 位')
     require([bot['type'] for bot in bots].count('worker') == 2, '执行者不是 2 位')
     sessions = service.get('/v1/sessions')['items']
-    require(len(sessions) == 3, '会话数不是 3')
+    require(len(sessions) == 4, '会话数不是 4')
     require(all(item['state'] not in ('unknown', 'ended') for item in sessions),
             '有会话停在不可用的恢复状态')
     messages = service.get(f"/v1/sessions/{seeded['long']['id']}/messages?after=0&limit=100")['items']
@@ -740,21 +787,29 @@ def verify(seeded):
             '事件没有同时覆盖已分诊和未分诊')
     tasks = service.get('/v1/tasks')['items']
     states = sorted(item['state'] for item in tasks)
-    require(states == ['running', 'waiting'], '活不是进行中 + 待验收各 1')
-    waiting = next(item for item in tasks if item['state'] == 'waiting')
-    require(not service.get(f"/v1/tasks/{waiting['id']}/reviews")['items'],
-            '待验收的活已有验收记录')
+    require(states == ['running', 'waiting', 'waiting'], '活不是进行中 1 + 等待/待验收 2')
+    handed = seeded['handed_back_task']
+    handed_runs = service.get(f"/v1/tasks/{handed['id']}/runs")['items']
+    require(len(handed_runs) == 1 and handed_runs[0]['status'] == 'done', '待验收的活没有已结束的真实执行')
+    handoffs = [row for row in service.get(f"/v1/sessions/{handed_runs[0]['session_id']}/messages?after=0&limit=50")['items']
+                if row.get('turn_id') == handed_runs[0]['id'] and row['message']['kind'] == 'handoff']
+    require(len(handoffs) == 1, '待验收的活没有真实交回落账')
+    owner_reviews = service.get(f"/v1/tasks/{handed['id']}/owner-reviews")
+    require(owner_reviews['awaiting'] is True and owner_reviews['run_watermark'] > 0
+            and not owner_reviews['items'], '待验收的活未处于等待本人验收态')
+    require(not service.get(f"/v1/tasks/{handed['id']}/reviews")['items'],
+            '待验收的活已有独立验收记录')
 
 
 def describe(seeded):
     return [
         '灌入的合成数据：',
         '- 成员 3 位：主管 1、执行 2（fake/fixture，真实 CLI 路径替换成不存在的路径）',
-        f'- 会话 3 个：长会话 {LONG_ROUNDS} 轮（其中 1 轮已停止，账本记了用时）、流式会话（约 '
-        f'{round(STREAM_LINES * STREAM_INTERVAL)} 秒）、空会话',
+        f'- 会话 4 个：主管长会话 {LONG_ROUNDS} 轮（其中 1 轮已停止，账本记了用时）、流式会话（约 '
+        f'{round(STREAM_LINES * STREAM_INTERVAL)} 秒）、空会话、执行者交回会话',
         '- 要你定 3 条：待定 2、已定 1',
         f"- 事件 {len(seeded['events'])} 条（合成来源与发送者；2 条已分诊、1 条未分诊）",
-        '- 活 2 件：进行中 1、待验收 1（等待中，尚无验收记录）',
+        '- 活 3 件：进行中 1、等待中 1（尚无交回）、待验收 1（已真实交回落账，可点「通过 / 要求返工」）',
     ]
 
 

@@ -93,4 +93,32 @@ enum ConversationMotion {
     static func isStreaming(_ turns: [ConversationModel.Turn]) -> Bool {
         turns.contains { $0.state == "running" }
     }
+
+    /// Coalesces rapid streaming scroll-to-bottom requests to display cadence (~30Hz, R4),
+    /// eliminating redundant layout passes when bursts of chunks arrive inside one frame.
+    struct StreamScrollThrottle: Equatable, Sendable {
+        static let defaultInterval: Duration = .milliseconds(33)
+        let interval: Duration
+        private(set) var lastScroll: ContinuousClock.Instant?
+
+        init(interval: Duration = defaultInterval) {
+            self.interval = interval
+        }
+
+        mutating func shouldScroll(at now: ContinuousClock.Instant) -> Bool {
+            if let lastScroll, lastScroll.duration(to: now) < interval {
+                return false
+            }
+            lastScroll = now
+            return true
+        }
+
+        func remaining(at now: ContinuousClock.Instant) -> Duration? {
+            guard let lastScroll else { return nil }
+            let elapsed = lastScroll.duration(to: now)
+            return elapsed < interval ? interval - elapsed : nil
+        }
+
+        mutating func reset() { lastScroll = nil }
+    }
 }
