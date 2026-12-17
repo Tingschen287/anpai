@@ -327,10 +327,20 @@ struct WorkView: View {
                 Text("你来验收").font(.headline)
                 Text("通过或要求返工，记成你本人验收。").foregroundStyle(ShellPalette.soft(scheme == .dark))
                 HStack(spacing: Space.s) {
-                    Button("通过") { pendingVerdict = PendingOwnerVerdict(task: task, verdict: "accept") }
+                    Button("通过") {
+                        if let confirmation = model.confirmOwnerReview(task) {
+                            pendingVerdict = PendingOwnerVerdict(task: task, verdict: "accept",
+                                                                 confirmation: confirmation)
+                        }
+                    }
                         .buttonStyle(ChatButtonStyle(radius: 8))
                         .accessibilityIdentifier("work-accept-\(task.id)")
-                    Button("要求返工") { pendingVerdict = PendingOwnerVerdict(task: task, verdict: "rework") }
+                    Button("要求返工") {
+                        if let confirmation = model.confirmOwnerReview(task) {
+                            pendingVerdict = PendingOwnerVerdict(task: task, verdict: "rework",
+                                                                 confirmation: confirmation)
+                        }
+                    }
                         .buttonStyle(ChatButtonStyle(radius: 8))
                         .accessibilityIdentifier("work-rework-\(task.id)")
                 }
@@ -534,7 +544,8 @@ struct WorkView: View {
 private struct PendingOwnerVerdict: Identifiable {
     let task: AnpaiAPI.Task
     let verdict: String
-    var id: String { "\(task.id)|\(verdict)" }
+    let confirmation: WorkModel.OwnerReviewConfirmation
+    var id: String { "\(task.id)|\(verdict)|\(confirmation.runWatermark)" }
 }
 
 /// The confirmation before a verdict is recorded. A rework verdict needs a reason; nothing is sent
@@ -564,7 +575,10 @@ private struct OwnerReviewSheet: View {
                 Button(pending.verdict == "accept" ? "确认通过" : "确认返工") {
                     let text = pending.verdict == "accept" ? "" : trimmed
                     dismiss()
-                    Task { await model.submitOwnerReview(pending.task, verdict: pending.verdict, reason: text) }
+                    Task {
+                        await model.submitOwnerReview(pending.task, verdict: pending.verdict, reason: text,
+                                                      confirmation: pending.confirmation)
+                    }
                 }
                 .disabled(pending.verdict == "rework" && trimmed.isEmpty)
                 .accessibilityIdentifier("work-owner-review-confirm")

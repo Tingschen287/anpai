@@ -464,24 +464,48 @@ final class WorkModel {
         task.id == selectedID && detailPhase == .loaded && ownerReviewAwaiting && !ownerReviewSubmitting
     }
 
-    /// Records the person's own verdict. The proof is signed for this exact task, revision, verdict and
-    /// reason; a refusal leaves the buttons in place and says so.
-    func submitOwnerReview(_ task: AnpaiAPI.Task, verdict: String, reason: String) async {
+    /// The hand-back a confirmation was opened for. The confirmation, its proof and its write all
+    /// stay bound to this fixed watermark even if a refresh reads a newer hand-back meanwhile.
+    struct OwnerReviewConfirmation: Equatable, Sendable {
+        let taskID: String
+        let revision: Int
+        let runWatermark: Int
+    }
+
+    /// Fixes the task, revision and run watermark when the confirmation opens.
+    func confirmOwnerReview(_ task: AnpaiAPI.Task) -> OwnerReviewConfirmation? {
+        guard task.id == selectedID, let watermark = ownerReviewWatermark else {
+            ownerReviewError = "读不到这次交回，请重新读取后再验收"
+            return nil
+        }
+        return OwnerReviewConfirmation(taskID: task.id, revision: task.revision, runWatermark: watermark)
+    }
+
+    /// Records the person's own verdict. The proof is signed for this exact task, revision, verdict,
+    /// reason and the hand-back fixed when the confirmation opened; a refusal leaves the buttons in
+    /// place and says so.
+    func submitOwnerReview(_ task: AnpaiAPI.Task, verdict: String, reason: String,
+                           confirmation: OwnerReviewConfirmation) async {
         guard !ownerReviewSubmitting else { return }
         guard let proof else { ownerReviewError = "这台窗口没有签名身份"; return }
-        guard task.id == selectedID, let watermark = ownerReviewWatermark else {
-            ownerReviewError = "读不到这次交回，请重新读取后再验收"; return
+        guard task.id == selectedID, confirmation.taskID == task.id,
+              confirmation.revision == task.revision,
+              ownerReviewWatermark == confirmation.runWatermark else {
+            ownerReviewError = "有新的交回，请重新查看后再确认"
+            return
         }
+        let watermark = confirmation.runWatermark
         let current = generation
         ownerReviewSubmitting = true
         ownerReviewError = nil
         defer { ownerReviewSubmitting = false }
         do {
-            let signed = try await proof.ownerReview(taskID: task.id, revision: task.revision, verdict: verdict,
+            let signed = try await proof.ownerReview(taskID: confirmation.taskID,
+                                                     revision: confirmation.revision, verdict: verdict,
                                                      reason: reason, runWatermark: watermark)
             let record = try await client.ownerReview(
-                taskID: task.id,
-                body: .init(revision: task.revision, verdict: verdict, reason: reason, proof: signed,
+                taskID: confirmation.taskID,
+                body: .init(revision: confirmation.revision, verdict: verdict, reason: reason, proof: signed,
                             run_watermark: watermark),
                 key: UUID().uuidString)
             guard record.task_id == task.id, record.reviewer == "owner", record.verdict == verdict,

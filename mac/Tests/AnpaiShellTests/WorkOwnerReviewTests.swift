@@ -33,6 +33,7 @@ private actor OwnerReviewTransport: APITransport {
         var existing = 0
         var postStatus = 201
         var postCode = "CONFLICT"
+        var runWatermark = 1
         /// Keeps the write's answer back until the test lets it go.
         var holdPost = false
     }
@@ -41,6 +42,7 @@ private actor OwnerReviewTransport: APITransport {
         let verdict: String, reason: String, proof: String, revision: Int, runWatermark: Int
     }
     let options: Options
+    private(set) var watermark: Int
     private(set) var paths: [String] = []
     private(set) var methods: [String] = []
     private(set) var keys: [String] = []
@@ -49,7 +51,11 @@ private actor OwnerReviewTransport: APITransport {
     private var postWaiters: [CheckedContinuation<Void, Never>] = []
     private var held: CheckedContinuation<Void, Never>?
 
-    init(options: Options = .init()) { self.options = options }
+    init(options: Options = .init()) {
+        self.options = options
+        self.watermark = options.runWatermark
+    }
+    func setWatermark(_ value: Int) { watermark = value }
 
     static func task(_ id: String) -> [String: Any] {
         ["id": id, "title": "合成活", "owner_bot": "bot-1", "change": true, "line_id": NSNull(),
@@ -61,9 +67,11 @@ private actor OwnerReviewTransport: APITransport {
          "status": "done", "tokens_in": NSNull(), "tokens_out": NSNull(), "out_dir": "out",
          "verdict": "pending", "session_id": "session-" + id, "bot_version": 1, "task_revision": 1]
     }
-    static func record(_ taskID: String, _ verdict: String, _ reason: String) -> [String: Any] {
-        ["id": "owner-" + taskID, "task_id": taskID, "revision": 1, "verdict": verdict, "reason": reason,
-         "reviewer": "owner", "decided_by": "local", "decided_at": "2026-12-17T00:00:00Z", "run_watermark": 1]
+    static func record(_ id: String, taskID: String, _ verdict: String, _ reason: String,
+                       runWatermark: Int = 1) -> [String: Any] {
+        ["id": id, "task_id": taskID, "revision": 1, "verdict": verdict, "reason": reason,
+         "reviewer": "owner", "decided_by": "local", "decided_at": "2026-12-17T00:00:00Z",
+         "run_watermark": runWatermark]
     }
 
     func socket(for request: URLRequest) async throws -> any APIEventSocket {
@@ -101,8 +109,11 @@ private actor OwnerReviewTransport: APITransport {
              "/v1/sessions/session-task-1/messages", "/v1/sessions/session-task-2/messages":
             value = ["items": [], "next_after": NSNull()]
         case "/v1/tasks/task-1/owner-reviews", "/v1/tasks/task-2/owner-reviews":
-            let items = (0..<options.existing).map { _ in Self.record(id, "accept", "") }
-            value = ["items": items, "next_after": NSNull(), "awaiting": options.awaiting, "run_watermark": 1]
+            let items = (0..<options.existing).map {
+                Self.record("owner-\($0)", taskID: id, "accept", "", runWatermark: watermark)
+            }
+            value = ["items": items, "next_after": NSNull(), "awaiting": options.awaiting,
+                     "run_watermark": watermark]
         case "/v1/tasks/task-1/owner-review", "/v1/tasks/task-2/owner-review":
             let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as? [String: Any] ?? [:]
             let sent = Posted(verdict: body["verdict"] as? String ?? "", reason: body["reason"] as? String ?? "",
@@ -118,7 +129,8 @@ private actor OwnerReviewTransport: APITransport {
                 status = options.postStatus
                 value = ["error": ["code": options.postCode, "message": options.postCode, "request_id": "req"]]
             } else {
-                value = Self.record(id, sent.verdict, sent.reason)
+                value = Self.record("owner-new", taskID: id, sent.verdict, sent.reason,
+                                    runWatermark: watermark)
             }
         default:
             throw URLError(.badServerResponse)
@@ -160,7 +172,7 @@ private actor OwnerReviewTransport: APITransport {
             OwnerReviewTransport(options: .init(awaiting: false, existing: 1)))
         defer { try? FileManager.default.removeItem(at: otherToken) }
         #expect(!concluded.awaitsOwnerReview(settled))
-        #expect(concluded.ownerReviews.map(\.id) == ["owner-task-1"])
+        #expect(concluded.ownerReviews.map(\.id) == ["owner-0"])
     }
 
     @Test func acceptIsSignedForThisExactHandBackAndTheButtonsGoAway() async throws {
@@ -169,7 +181,8 @@ private actor OwnerReviewTransport: APITransport {
         let (model, task, token) = try await opened(
             transport, proof: StubProof(proof: Self.signed, recorder: recorder))
         defer { try? FileManager.default.removeItem(at: token) }
-        await model.submitOwnerReview(task, verdict: "accept", reason: "")
+        let confirmation = try #require(model.confirmOwnerReview(task))
+        await model.submitOwnerReview(task, verdict: "accept", reason: "", confirmation: confirmation)
         #expect(model.ownerReviews.map(\.verdict) == ["accept"])
         #expect(model.ownerReviews.first?.reviewer == "owner")
         #expect(model.ownerReviewError == nil)
@@ -194,7 +207,9 @@ private actor OwnerReviewTransport: APITransport {
         let (model, task, token) = try await opened(
             transport, proof: StubProof(proof: Self.signed, recorder: recorder))
         defer { try? FileManager.default.removeItem(at: token) }
-        await model.submitOwnerReview(task, verdict: "rework", reason: "缺一份核对记录")
+        let confirmation = try #require(model.confirmOwnerReview(task))
+        await model.submitOwnerReview(task, verdict: "rework", reason: "缺一份核对记录",
+                                      confirmation: confirmation)
         #expect(model.ownerReviewError != nil)
         #expect(model.ownerReviews.isEmpty)
         #expect(model.awaitsOwnerReview(task))
@@ -209,10 +224,34 @@ private actor OwnerReviewTransport: APITransport {
         let transport = OwnerReviewTransport()
         let (model, task, token) = try await opened(transport)
         defer { try? FileManager.default.removeItem(at: token) }
-        await model.submitOwnerReview(task, verdict: "accept", reason: "")
+        let confirmation = try #require(model.confirmOwnerReview(task))
+        await model.submitOwnerReview(task, verdict: "accept", reason: "", confirmation: confirmation)
         #expect(model.ownerReviewError != nil)
         #expect(await transport.posted.isEmpty)
         #expect(model.awaitsOwnerReview(task))
+    }
+
+    /// The confirmation fixes the hand-back it opened for: if a refresh reads a second hand-back
+    /// for the same task and revision while the sheet is open, confirming it is refused without
+    /// signing or writing anything, and the person is asked to look again.
+    @Test func aConfirmationIsRefusedWhenANewHandBackArrivesBeforeItIsSubmitted() async throws {
+        let recorder = ProofRecorder()
+        let transport = OwnerReviewTransport(options: .init(runWatermark: 1))
+        let (model, task, token) = try await opened(
+            transport, proof: StubProof(proof: Self.signed, recorder: recorder))
+        defer { try? FileManager.default.removeItem(at: token) }
+        let confirmation = try #require(model.confirmOwnerReview(task))
+        #expect(confirmation.runWatermark == 1)
+        await transport.setWatermark(2)
+        await model.refreshDetail()
+        #expect(model.ownerReviewWatermark == 2)
+        await model.submitOwnerReview(task, verdict: "accept", reason: "", confirmation: confirmation)
+        #expect(model.ownerReviewError == "有新的交回，请重新查看后再确认")
+        #expect(model.ownerReviews.isEmpty)
+        #expect(model.awaitsOwnerReview(task))
+        #expect(model.ownerReviewWatermark == 2)
+        #expect(await recorder.calls.isEmpty)
+        #expect(await transport.posted.isEmpty)
     }
 
     /// The answer for one task comes back after the person has moved on to another: it must not land
@@ -223,7 +262,10 @@ private actor OwnerReviewTransport: APITransport {
         let (model, task, token) = try await opened(
             transport, proof: StubProof(proof: Self.signed, recorder: recorder))
         defer { try? FileManager.default.removeItem(at: token) }
-        let submission = Task { await model.submitOwnerReview(task, verdict: "accept", reason: "") }
+        let confirmation = try #require(model.confirmOwnerReview(task))
+        let submission = Task {
+            await model.submitOwnerReview(task, verdict: "accept", reason: "", confirmation: confirmation)
+        }
         try await transport.waitForPost()
         await model.select("task-2")
         await transport.releasePost()
