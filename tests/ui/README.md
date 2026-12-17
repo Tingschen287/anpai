@@ -145,13 +145,23 @@ ANPAI_LIANG_PATH=/path/to/liang-pin ~/.local/bin/python3.12 tests/ui/hand.py
 ~/.local/bin/python3.12 tests/ui/hand.py --stop
 ```
 
+`--stop` 发出退出请求后最多等 30 秒，轮询确认本轮 App 进程真的没了才报「已退出」（退出码 0）。窗口被弹层或未保存提示挡住、30 秒后仍在跑时，它不会谎报成功，而是打印「App 没有退出：可能有弹窗或未保存提示挡着。请关掉弹窗后重试，或确认后运行 `hand.py --stop --force`」并以非零退出码结束，方便脚本和排队的测试立刻看出这一轮没结束。
+
+确认这一轮可以放弃时，用强制结束：
+
+```sh
+~/.local/bin/python3.12 tests/ui/hand.py --stop --force
+```
+
+它只对本轮启动器自己记录的那个 App PID 发信号（先核对内核读到的可执行路径正是本轮 `/private/tmp/anpai-hand-*/Anpai.app` 里的那一个），先 SIGTERM，5 秒后还不退出再 SIGKILL；绝不按进程名清理，也不碰进程表里任何别的进程。信号发完之后仍由前台启动器照常停服务、记冷却、清夹具。状态查不清（读不到进程路径、状态文件里的路径不在本轮临时包里）时一律不发任何信号，退出码非零。`--force` 只能和 `--stop` 一起用。
+
 无窗口自测：只建夹具和服务、打印灌了什么，不启动 App，不写冷却记录。
 
 ```sh
 ANPAI_LIANG_PATH=/path/to/liang-pin PYTHONDONTWRITEBYTECODE=1 ~/.local/bin/python3.12 tests/ui/hand.py --seed-only --dry-run
 ```
 
-手点窗口的帧记录写在本轮夹具的 `frames.jsonl`，不会碰里程碑的 `tests/ui/results/LAST-FRAMES.jsonl`（App 启动时会清空帧记录）。查不到进程状态（`lsappinfo`、`ps` 或内核读进程路径失败）时一律拒绝启动，`--stop` 在状态不明时也不发任何信号。无窗口自测失败时，服务日志留在本轮自己的私有临时文件里，不覆盖固定路径。
+手点窗口的帧记录写在本轮夹具的 `frames.jsonl`，不会碰里程碑的 `tests/ui/results/LAST-FRAMES.jsonl`（App 启动时会清空帧记录）。查不到进程状态（`lsappinfo`、`ps` 或内核读进程路径失败）时一律拒绝启动，`--stop` 和 `--stop --force` 在状态不明时都不发任何信号。无窗口自测失败时，服务日志留在本轮自己的私有临时文件里，不覆盖固定路径。
 
 启动器的无窗口自检（不建包、不起服务、不开窗）：
 

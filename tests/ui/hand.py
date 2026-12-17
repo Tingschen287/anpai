@@ -7,7 +7,8 @@ the same exclusive lock and the same 10-minute cooldown record), builds the same
 bundle and isolated E1 service, and seeds synthetic data that exposes layout and motion defects.
 It starts the App once, blocks until the window quits, then stops the service, records the
 cooldown and removes the fixture. `--stop` asks a running trial to quit normally from another
-terminal. Every fixture string here is synthetic; no real name, message or data is written.
+terminal and only reports "已退出" once this round's App is confirmed gone; `--stop --force`
+signals only the PID this launcher recorded, SIGTERM first and SIGKILL five seconds later. Every fixture string here is synthetic; no real name, message or data is written.
 """
 import argparse
 import ctypes
@@ -131,6 +132,14 @@ TASKS = [
 
 LOCKED_MESSAGE = '屏幕已锁定，界面验收不开跑；解锁后重试'
 UNKNOWN_LOCK_MESSAGE = '无法判断屏幕锁定状态，界面验收不开跑；请检查 ioreg 后重试'
+
+# `--stop` only reports "已退出" once this round's App is confirmed gone; a blocked window must
+# never leave the launcher holding the exclusive queue without saying so.
+STOP_WAIT = 30
+FORCE_GRACE = 5
+POLL_INTERVAL = .5
+BLOCKED_MESSAGE = ('App 没有退出：可能有弹窗或未保存提示挡着。请关掉弹窗后重试，'
+                   '或确认后运行 `hand.py --stop --force`')
 
 
 def require(condition, message):
@@ -854,37 +863,144 @@ def trial():
             return 0 if finished else 1
 
 
-def stop_running_trial():
+def round_app_executable(state):
+    """The App path this launcher recorded, only when it is inside this round's own temp bundle.
+
+    `--stop --force` must never signal a process it did not start, so a state file that names
+    anything other than this round's `/private/tmp/anpai-hand-*/Anpai.app` executable is refused
+    instead of guessed.
+    """
+    executable, fixture = state.get('app_executable'), state.get('fixture')
+    if not isinstance(executable, str) or not isinstance(fixture, str):
+        return None
+    root = Path(fixture)
+    if not (root.parent == Path('/private/tmp') and root.name.startswith('anpai-hand-')):
+        return None
+    return executable if executable == str(root / 'Anpai.app' / 'Contents' / 'MacOS' / 'Anpai') else None
+
+
+def round_app_pids(pid, executable):
+    """Every PID of this round's App that is still alive, from the kernel and the process tables.
+
+    An unreadable process state raises: "cannot tell" is never reported as "gone", so a blocked
+    window can never be mistaken for a finished one.
+    """
+    alive = []
+    if process_executable(pid) == executable:
+        alive.append(pid)
+    for other, path in anpai_processes().items():
+        if path == executable and other not in alive:
+            alive.append(other)
+    return alive
+
+
+def wait_round_app_gone(pid, executable, timeout):
+    """Poll until nothing of this round's App is left. True only when that is confirmed."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if not round_app_pids(pid, executable):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL)
+
+
+def wait_recorded_pid_gone(pid, executable, timeout):
+    """Poll the recorded PID alone, for `--force`, which never looks at any other process."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if process_executable(pid) != executable:
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(POLL_INTERVAL)
+
+
+def recorded_app():
+    """(pid, executable) of this round's App from the state file, or None after printing why."""
     state = read_state()
     if state is None:
         print('没有正在运行的安排试用窗口（找不到 ' + str(SHARED / STATE_NAME) + '）')
-        return 1
-    pid, executable = state.get('app_pid'), state.get('app_executable')
-    if type(pid) is not int or not isinstance(executable, str):
+        return None
+    pid = state.get('app_pid')
+    if type(pid) is not int or not isinstance(state.get('app_executable'), str):
         print('试用还没启动到 App 阶段；请在前台终端按 Ctrl-C。')
-        return 1
+        return None
+    executable = round_app_executable(state)
+    if executable is None:
+        print('状态记录里的 App 路径不在本轮启动器的临时包里；未发任何信号。')
+        return None
     try:
         alive = process_executable(pid) == executable
     except (OSError, RuntimeError) as exc:
         print('无法确认记录的 App 进程状态：' + str(exc) + '；未发任何信号。')
+        return None
+    return (pid, executable, alive)
+
+
+def stop_running_trial():
+    """Ask this round's App to quit and wait until it is really gone before saying so."""
+    recorded = recorded_app()
+    if recorded is None:
         return 1
+    pid, executable, alive = recorded
     if not alive:
-        print('记录的 App 进程已退出；夹具会由前台终端清理。')
-        return 1
+        print('已退出：记录的 App 进程已不在运行；前台终端会接着停服务、记冷却、清夹具。')
+        return 0
     signal_process(pid, signal.SIGTERM)
-    print('已请求 App 正常退出（PID ' + str(pid) + '）；前台终端会接着停服务、记冷却、清夹具。')
+    print('已请求 App 正常退出（PID ' + str(pid) + '）；最多等 ' + str(STOP_WAIT) + ' 秒确认它真的退出。')
+    try:
+        gone = wait_round_app_gone(pid, executable, STOP_WAIT)
+    except (OSError, RuntimeError) as exc:
+        print('无法确认本轮 App 是否已退出：' + str(exc) + '；不当作已退出。')
+        return 1
+    if not gone:
+        print(BLOCKED_MESSAGE)
+        return 1
+    print('已退出：本轮 App 进程已确认消失；前台终端会接着停服务、记冷却、清夹具。')
+    return 0
+
+
+def force_stop_running_trial():
+    """SIGTERM then SIGKILL, and only ever to the PID this launcher recorded for this round."""
+    recorded = recorded_app()
+    if recorded is None:
+        return 1
+    pid, executable, alive = recorded
+    if not alive:
+        print('已退出：记录的 App 进程已不在运行；未发任何信号。')
+        return 0
+    signal_process(pid, signal.SIGTERM)
+    print('已向本轮 App 进程（PID ' + str(pid) + '）发 SIGTERM；' + str(FORCE_GRACE)
+          + ' 秒后仍不退出就 SIGKILL。')
+    try:
+        gone = wait_recorded_pid_gone(pid, executable, FORCE_GRACE)
+        if not gone:
+            signal_process(pid, signal.SIGKILL)
+            gone = wait_recorded_pid_gone(pid, executable, FORCE_GRACE)
+    except (OSError, RuntimeError) as exc:
+        print('无法确认本轮 App 进程状态：' + str(exc) + '；不再发信号。')
+        return 1
+    if not gone:
+        print('强制结束后本轮 App 进程仍在（PID ' + str(pid) + '）；请手动确认。')
+        return 1
+    print('已强制结束本轮 App 进程（PID ' + str(pid) + '）；前台终端会接着停服务、记冷却、清夹具。')
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--stop', action='store_true', help='让正在运行的试用窗口正常退出')
+    parser.add_argument('--stop', action='store_true', help='让正在运行的试用窗口正常退出，并确认它真的退出')
+    parser.add_argument('--force', action='store_true',
+                        help='与 --stop 一起用：只对本轮记录的 App PID 先 SIGTERM、5 秒后 SIGKILL')
     parser.add_argument('--seed-only', action='store_true', help='只建夹具和服务，不打开窗口')
     parser.add_argument('--dry-run', action='store_true', help='与 --seed-only 同义：无窗口自测')
     args = parser.parse_args()
+    if args.force and not args.stop:
+        parser.error('--force 只能和 --stop 一起用')
     try:
         if args.stop:
-            return stop_running_trial()
+            return force_stop_running_trial() if args.force else stop_running_trial()
         if args.seed_only or args.dry_run:
             return dry_run()
         return trial()
