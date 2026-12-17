@@ -19,7 +19,6 @@ from pathlib import Path
 import re
 import select
 import shutil
-import struct
 import signal
 import subprocess
 import sys
@@ -145,9 +144,35 @@ BLOCKED_MESSAGE = ('App 没有退出：可能有弹窗或未保存提示挡着�
 # A PID is only ever signalled after the kernel still shows the very process this round started.
 IDENTITY_MESSAGE = '身份变了，未发信号'
 PROC_PIDTBSDINFO = 3
-BSDINFO_SIZE = 136
-START_TVSEC_OFFSET = 120
-START_TVUSEC_OFFSET = 128
+MAXCOMLEN = 16  # sys/param.h
+
+
+class ProcBSDInfo(ctypes.Structure):
+    # struct proc_bsdinfo from the macOS SDK's sys/proc_info.h.
+    _fields_ = [
+        ('pbi_flags', ctypes.c_uint32),
+        ('pbi_status', ctypes.c_uint32),
+        ('pbi_xstatus', ctypes.c_uint32),
+        ('pbi_pid', ctypes.c_uint32),
+        ('pbi_ppid', ctypes.c_uint32),
+        ('pbi_uid', ctypes.c_uint32),
+        ('pbi_gid', ctypes.c_uint32),
+        ('pbi_ruid', ctypes.c_uint32),
+        ('pbi_rgid', ctypes.c_uint32),
+        ('pbi_svuid', ctypes.c_uint32),
+        ('pbi_svgid', ctypes.c_uint32),
+        ('rfu_1', ctypes.c_uint32),
+        ('pbi_comm', ctypes.c_char * MAXCOMLEN),
+        ('pbi_name', ctypes.c_char * (2 * MAXCOMLEN)),
+        ('pbi_nfiles', ctypes.c_uint32),
+        ('pbi_pgid', ctypes.c_uint32),
+        ('pbi_pjobc', ctypes.c_uint32),
+        ('e_tdev', ctypes.c_uint32),
+        ('e_tpgid', ctypes.c_uint32),
+        ('pbi_nice', ctypes.c_int32),
+        ('pbi_start_tvsec', ctypes.c_uint64),
+        ('pbi_start_tvusec', ctypes.c_uint64),
+    ]
 
 
 def require(condition, message):
@@ -210,9 +235,8 @@ def process_executable(pid):
 def process_start_time(pid):
     """(seconds, microseconds) the kernel recorded as this PID's start, or None when it is gone.
 
-    The offsets are this platform's struct proc_bsdinfo, and every read is checked: a value that
-    cannot be a start time raises instead of being compared, so an unknown layout can never make
-    a reused PID look like the original process.
+    Read the SDK structure only when the kernel returns its exact size. A different size or a
+    value that cannot be a start time raises instead of making an unknown layout look valid.
     """
     global _libproc
     if _libproc is None:
@@ -223,10 +247,12 @@ def process_start_time(pid):
         if ctypes.get_errno() == errno.ESRCH:
             return None
         raise RuntimeError(f'无法确认进程启动时间（PID {pid}）')
-    if written < START_TVUSEC_OFFSET + 4:
-        raise RuntimeError(f'无法确认进程启动时间（PID {pid}）：内核只返回 {written} 字节')
-    seconds = struct.unpack_from('<i', buffer.raw, START_TVSEC_OFFSET)[0]
-    microseconds = struct.unpack_from('<i', buffer.raw, START_TVUSEC_OFFSET)[0]
+    expected = ctypes.sizeof(ProcBSDInfo)
+    if written != expected:
+        raise RuntimeError(f'无法确认进程启动时间（PID {pid}）：结构大小不符（{written} / {expected} 字节）')
+    info = ProcBSDInfo.from_buffer_copy(buffer)
+    seconds = info.pbi_start_tvsec
+    microseconds = info.pbi_start_tvusec
     if not (0 < microseconds < 1_000_000 and 0 < seconds <= time.time() + 60):
         raise RuntimeError(f'无法确认进程启动时间（PID {pid}）：读到的值不像启动时间')
     return seconds, microseconds
@@ -310,6 +336,8 @@ class ProcessWatch:
         """True only when this PID still names the recorded process right now; raises when unknown."""
         if self.exited():
             return False
+        if self.queue is None:
+            raise RuntimeError('无法监听进程退出：' + (self.unavailable or 'kqueue 不可用'))
         if not same_process(self.pid, self.executable, self.start):
             return False
         self.confirmed = True
@@ -329,7 +357,7 @@ class ProcessWatch:
 
     def signal(self, signum):
         """Signal only the process this round started. False when that is no longer certain."""
-        if not self.is_original():
+        if not self.is_original() or self.exited():
             return False
         signal_process(self.pid, signum)
         return True

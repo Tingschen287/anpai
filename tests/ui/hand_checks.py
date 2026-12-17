@@ -436,7 +436,7 @@ class StopTests(unittest.TestCase):
         self.assertIn(CONFIRMED_EXIT, output)
         self.assertEqual([(pid, signum) for pid, signum, _ in self.kills], [(4242, signal.SIGTERM)])
 
-    def test_unknown_state_during_the_wait_is_not_an_exit(self):
+    def test_unknown_process_table_during_the_wait_is_not_an_exit(self):
         def processes():
             raise RuntimeError('无法查询已运行的 App')
 
@@ -519,7 +519,7 @@ class StopTests(unittest.TestCase):
         self.assertEqual(self.kills, [])
         self.assertIn('未发任何信号', output)
 
-    def test_force_does_not_escalate_when_the_state_turns_unknown(self):
+    def test_force_does_not_escalate_when_the_start_time_turns_unknown(self):
         reads = []
 
         def start_of(pid):
@@ -573,6 +573,150 @@ class StopTests(unittest.TestCase):
                                     force=True, state=state)
             self.assertEqual(code, 1)
         self.assertEqual(self.kills, [])
+
+
+    def test_unknown_state_during_the_wait_is_not_an_exit(self):
+        seen = []
+
+        def executable_of(pid):
+            seen.append(pid)
+            # The identity is checked twice before SIGTERM, then the wait reads the path again.
+            if len(seen) <= 2:
+                return EXECUTABLE
+            raise RuntimeError('无法确认进程状态')
+
+        code, output = self.run_stop(executable_of=executable_of, processes=lambda: {4242: EXECUTABLE})
+        self.assertEqual(code, 1)
+        self.assertIn('不当作已退出', output)
+        self.assertNotIn(CONFIRMED_EXIT, output)
+        self.assertEqual([(pid, signum) for pid, signum, _ in self.kills], [(4242, signal.SIGTERM)])
+
+    def test_force_sends_nothing_when_the_state_is_unknown(self):
+        unknown = mock.Mock(side_effect=RuntimeError('无法确认进程状态'))
+        code, _ = self.run_stop(executable_of=unknown, processes=lambda: {4242: EXECUTABLE}, force=True)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.kills, [])
+        self.assertEqual(unknown.call_count, 1)
+
+    def test_force_does_not_escalate_when_the_state_turns_unknown(self):
+        seen = []
+
+        def executable_of(pid):
+            seen.append(pid)
+            # Initial and pre-SIGTERM checks pass; the pre-SIGKILL path read fails.
+            if len(seen) <= 2:
+                return EXECUTABLE
+            raise RuntimeError('无法确认进程状态')
+
+        code, _ = self.run_stop(executable_of=executable_of, processes=lambda: {4242: EXECUTABLE},
+                                force=True)
+        self.assertEqual(code, 1)
+        self.assertEqual([(pid, signum) for pid, signum, _ in self.kills], [(4242, signal.SIGTERM)])
+
+    def test_wrong_kernel_structure_size_refuses_to_signal(self):
+        info = hand.ProcBSDInfo()
+        info.pbi_start_tvsec, info.pbi_start_tvusec = START
+        self.assertEqual(ctypes.sizeof(info), 136)
+
+        for written in (ctypes.sizeof(info) - 1, 152):
+            class Stub:
+                def proc_pidinfo(self, pid, flavor, argument, buffer, size):
+                    if size < 152:
+                        raise AssertionError('buffer cannot detect the larger layout')
+                    ctypes.memmove(buffer, ctypes.byref(info), ctypes.sizeof(info))
+                    return written
+
+            output = io.StringIO()
+            with self.subTest(written=written), \
+                    mock.patch.object(hand, '_libproc', Stub()), \
+                    mock.patch.object(hand, 'read_state', return_value=self.state), \
+                    mock.patch.object(hand, 'process_executable', return_value=EXECUTABLE), \
+                    mock.patch.object(hand, 'open_watch_queue', return_value=FakeQueue()), \
+                    mock.patch.object(hand, 'signal_process') as send, \
+                    contextlib.redirect_stdout(output):
+                self.assertEqual(hand.force_stop_running_trial(), 1)
+                send.assert_not_called()
+                self.assertIn('结构大小不符', output.getvalue())
+
+    def test_start_time_uses_both_full_64_bit_fields(self):
+        info = hand.ProcBSDInfo()
+        expected = (2**32 + 123, 123456)
+        info.pbi_start_tvsec, info.pbi_start_tvusec = expected
+
+        class Stub:
+            def proc_pidinfo(self, pid, flavor, argument, buffer, size):
+                ctypes.memmove(buffer, ctypes.byref(info), ctypes.sizeof(info))
+                return ctypes.sizeof(info)
+
+        with mock.patch.object(hand, '_libproc', Stub()), \
+                mock.patch.object(hand.time, 'time', return_value=expected[0]):
+            self.assertEqual(hand.process_start_time(4242), expected)
+            info.pbi_start_tvusec = 2**32 + expected[1]
+            with self.assertRaises(RuntimeError):
+                hand.process_start_time(4242)
+
+    def test_unavailable_or_unregistered_kqueue_refuses_to_signal(self):
+        class BrokenQueue(FakeQueue):
+            def control(self, changes, maxevents, timeout=0):
+                if changes is not None:
+                    raise OSError(errno.EPERM, 'registration failed')
+                return super().control(changes, maxevents, timeout)
+
+        for force in (False, True):
+            for failure in ('create', 'register'):
+                queue = BrokenQueue()
+                factory = (mock.Mock(side_effect=OSError(errno.EMFILE, 'kqueue unavailable'))
+                           if failure == 'create' else mock.Mock(return_value=queue))
+                output = io.StringIO()
+                with self.subTest(force=force, failure=failure), \
+                        mock.patch.object(hand.select, 'kqueue', factory), \
+                        mock.patch.object(hand, 'read_state', return_value=self.state), \
+                        mock.patch.object(hand, 'process_executable', return_value=EXECUTABLE) as path, \
+                        mock.patch.object(hand, 'process_start_time', return_value=START), \
+                        mock.patch.object(hand, 'signal_process') as send, \
+                        contextlib.redirect_stdout(output):
+                    code = hand.force_stop_running_trial() if force else hand.stop_running_trial()
+                    self.assertEqual(code, 1)
+                    self.assertIn('无法监听进程退出', output.getvalue())
+                    self.assertIn('未发任何信号', output.getvalue())
+                    path.assert_not_called()
+                    send.assert_not_called()
+                if failure == 'register':
+                    self.assertTrue(queue.closed)
+
+    def test_exit_during_identity_check_blocks_sigterm(self):
+        for force in (False, True):
+            queue, reads = FakeQueue(), []
+
+            def start_of(pid):
+                reads.append(pid)
+                if len(reads) == 2:
+                    queue.fired = True
+                return START
+
+            with self.subTest(force=force):
+                code, output = self.run_stop(executable_of=lambda pid: EXECUTABLE, processes=lambda: {},
+                                             force=force, start_of=start_of, queue=queue)
+                self.assertEqual(code, 1)
+                self.assertEqual(len(reads), 2)
+                self.assertEqual(self.kills, [])
+                self.assertIn(hand.IDENTITY_MESSAGE, output)
+
+    def test_exit_during_identity_check_blocks_sigkill(self):
+        queue, reads = FakeQueue(), []
+
+        def start_of(pid):
+            reads.append(pid)
+            if len(reads) == 3:
+                queue.fired = True
+            return START
+
+        code, output = self.run_stop(executable_of=lambda pid: EXECUTABLE, processes=lambda: {},
+                                     force=True, start_of=start_of, queue=queue)
+        self.assertEqual(code, 1)
+        self.assertEqual(len(reads), 3)
+        self.assertEqual([(pid, signum) for pid, signum, _ in self.kills], [(4242, signal.SIGTERM)])
+        self.assertIn('未发 SIGKILL', output)
 
 
 if __name__ == '__main__':
