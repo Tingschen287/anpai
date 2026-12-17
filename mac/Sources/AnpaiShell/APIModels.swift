@@ -423,8 +423,11 @@ public enum AnpaiAPI {
         public var verdict: String
         public var reason: String
         public var proof: String
-        public init(revision: Int, verdict: String, reason: String, proof: String) {
+        /// The hand-back the window confirmed; the service refuses a verdict for any other one.
+        public var run_watermark: Int
+        public init(revision: Int, verdict: String, reason: String, proof: String, run_watermark: Int) {
             self.revision = revision; self.verdict = verdict; self.reason = reason; self.proof = proof
+            self.run_watermark = run_watermark
         }
     }
     public struct OwnerReviewPage: Codable, Sendable, Equatable {
@@ -432,6 +435,8 @@ public enum AnpaiAPI {
         @Null public var next_after: Int?
         /// The service still waits for the owner's verdict on this exact hand-back.
         public var awaiting: Bool
+        /// The current hand-back, which the window binds its confirmation and proof to.
+        public var run_watermark: Int
     }
     public struct Event: Codable, Sendable, Equatable {
         public var source: String

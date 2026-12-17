@@ -17,7 +17,7 @@ from core.api.service import (
 )
 from core.backend.registry import Backend
 from core.backend.sessions import save_text
-from core.identity.proofs import ProofAuthority
+from core.identity.proofs import ProofAuthority, ProofError
 from core.store import Store
 from core.store.binding import BindingLedger
 from core.store.dispatch import DispatchLedger
@@ -129,22 +129,26 @@ class MSContractTests(unittest.TestCase):
     def test_owner_review_purpose_input_and_record_shapes(self):
         common = {"request_id": "2" * 32}
         request = common | {"type": "issue_owner_review", "task_id": "task", "revision": 1,
-                            "verdict": "rework", "reason": "缺一份核对记录"}
+                            "verdict": "rework", "reason": "缺一份核对记录", "run_watermark": 3}
         PROOF_VALIDATOR.validate(request)
         for bad in (request | {"verdict": "pass"}, request | {"reviewer": "owner"},
-                    request | {"task_id": "task/../other"}, {k: v for k, v in request.items() if k != "reason"}):
+                    request | {"task_id": "task/../other"}, request | {"run_watermark": -1},
+                    {k: v for k, v in request.items() if k != "reason"},
+                    {k: v for k, v in request.items() if k != "run_watermark"}):
             with self.subTest(bad=bad):
                 self.assertFalse(PROOF_VALIDATOR.is_valid(bad))
 
-        body = {"revision": 1, "verdict": "accept", "proof": "0" * 64}
+        body = {"revision": 1, "verdict": "accept", "proof": "0" * 64, "run_watermark": 3}
         schema = validator("OwnerReviewInput")
         schema.validate(body)
         schema.validate(body | {"reason": "可以"})
         schema.validate(body | {"verdict": "rework", "reason": "重做"})
-        for bad in ({"revision": 1, "verdict": "rework", "proof": "0" * 64},
+        for bad in ({"revision": 1, "verdict": "rework", "proof": "0" * 64, "run_watermark": 3},
                     body | {"verdict": "rework", "reason": "   "},
                     body | {"verdict": "fail"}, body | {"reviewer": "owner"}, body | {"proof": "0" * 63},
-                    body | {"revision": 0}, {"verdict": "accept", "proof": "0" * 64}):
+                    body | {"revision": 0}, body | {"run_watermark": -1},
+                    {k: v for k, v in body.items() if k != "run_watermark"},
+                    {"verdict": "accept", "proof": "0" * 64, "run_watermark": 3}):
             with self.subTest(bad=bad):
                 self.assertFalse(schema.is_valid(bad))
 
@@ -157,10 +161,13 @@ class MSContractTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertFalse(owner.is_valid(bad))
         page = validator("OwnerReviewPage")
-        page.validate({"items": [record], "next_after": None, "awaiting": True})
-        for bad in ({"items": [record | {"reviewer": "bot"}], "next_after": None, "awaiting": True},
-                    {"items": [record], "next_after": None},
-                    {"items": [record], "next_after": None, "awaiting": "yes"}):
+        page.validate({"items": [record], "next_after": None, "awaiting": True, "run_watermark": 3})
+        for bad in ({"items": [record | {"reviewer": "bot"}], "next_after": None, "awaiting": True,
+                     "run_watermark": 3},
+                    {"items": [record], "next_after": None, "awaiting": True},
+                    {"items": [record], "next_after": None, "run_watermark": 3},
+                    {"items": [record], "next_after": None, "awaiting": "yes", "run_watermark": 3},
+                    {"items": [record], "next_after": None, "awaiting": True, "run_watermark": -1}):
             with self.subTest(bad=bad):
                 self.assertFalse(page.is_valid(bad))
 
@@ -373,14 +380,43 @@ class MSRuntimeProjectionTests(unittest.TestCase):
         self.assertEqual(current["resolution"]["id"], receipt["resolution_id"])
         self.assertNotEqual(current["view_id"], view["view_id"])
 
+    def hand_back(self, run_id="run", mid="handoff-1"):
+        """Persist the executor's real hand-back for a run's turn, the way the product links it."""
+        ref = save_text(self.backend, "Synthetic handoff", "connector")
+        self.store.append_message("session", {"mid": mid, "thread": "task", "from": "worker", "to": "worker",
+                                              "kind": "handoff", "trust": "owner", "hop": 0, "body_ref": ref},
+                                  turn_id=run_id)
+
     def test_owner_review_needs_the_signed_window_and_records_the_person(self):
         self.run_fixture()
         self.store.transition_run("run", "done")
-        body = {"revision": 1, "verdict": "accept", "reason": "", "proof": "0" * 64}
+        # A stopped run is not a hand-back: nothing is awaiting a verdict, and nothing can be concluded.
+        page = self.call("get_task_owner_reviews", id="task")[1]
+        self.assertFalse(page["awaiting"])
+        with self.assertRaises(APIError) as no_handoff:
+            self.call("post_task_owner_review", id="task",
+                      body={"revision": 1, "verdict": "accept", "reason": "", "proof": "0" * 64,
+                            "run_watermark": page["run_watermark"]}, key="no-handoff")
+        self.assertEqual((no_handoff.exception.status, no_handoff.exception.code), (409, "CONFLICT"))
+        self.hand_back()
+        page = self.call("get_task_owner_reviews", id="task")[1]
+        validator("OwnerReviewPage").validate(page)
+        self.assertTrue(page["awaiting"])
+        watermark = page["run_watermark"]
+        body = {"revision": 1, "verdict": "accept", "reason": "", "proof": "0" * 64, "run_watermark": watermark}
         with self.assertRaises(APIError) as missing:
             self.call("post_task_owner_review", id="task", body=body, key="owner-review")
         self.assertEqual((missing.exception.status, missing.exception.code), (403, "HUMAN_PROOF_REQUIRED"))
-        issued = self.proofs.issue_owner_review(b"fixture", "4" * 32, "task", 1, "accept", "")
+        # Reading the records and their reasons is the signed window's alone.
+        for headers in ({"Origin": "http://127.0.0.1:18761"}, {"X-Anpai-Session": "session-token"}):
+            with self.assertRaises(APIError) as refused:
+                self.backend.handle("get_task_owner_reviews", {"id": "task"}, {}, None, headers)
+            self.assertEqual((refused.exception.status, refused.exception.code), (403, "HUMAN_PROOF_REQUIRED"))
+        # A proof for another hand-back is never signed.
+        with self.assertRaises(ProofError) as stale:
+            self.proofs.issue_owner_review(b"fixture", "6" * 32, "task", 1, "accept", "", watermark + 1)
+        self.assertEqual(stale.exception.code, "CONFLICT")
+        issued = self.proofs.issue_owner_review(b"fixture", "4" * 32, "task", 1, "accept", "", watermark)
         PROOF_VALIDATOR.validate(issued)
         status, receipt = self.call("post_task_owner_review", id="task",
                                     body=body | {"proof": issued["proof"]}, key="owner-review")
@@ -392,10 +428,11 @@ class MSRuntimeProjectionTests(unittest.TestCase):
         self.assertEqual(page["items"], [receipt])
         self.assertFalse(page["awaiting"])  # concluded: the window's buttons are gone
         # One verdict per hand-back: a second key for the same hand-back is a conflict.
-        again = self.proofs.issue_owner_review(b"fixture", "5" * 32, "task", 1, "rework", "重做")
+        again = self.proofs.issue_owner_review(b"fixture", "5" * 32, "task", 1, "rework", "重做", watermark)
         with self.assertRaises(APIError) as duplicate:
             self.call("post_task_owner_review", id="task",
-                      body={"revision": 1, "verdict": "rework", "reason": "重做", "proof": again["proof"]},
+                      body={"revision": 1, "verdict": "rework", "reason": "重做", "proof": again["proof"],
+                            "run_watermark": watermark},
                       key="owner-review-again")
         self.assertEqual((duplicate.exception.status, duplicate.exception.code), (409, "CONFLICT"))
 

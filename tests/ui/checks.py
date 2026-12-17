@@ -1657,7 +1657,8 @@ class M2WorkNavigationTests(unittest.TestCase):
                         if path == f"/v1/tasks/{task['id']}/reviews":
                             return {'items': history[task['id']]}
                         if path == f"/v1/tasks/{task['id']}/owner-reviews":
-                            return {'items': owner[task['id']], 'awaiting': awaiting(task['id'])}
+                            return {'items': owner[task['id']], 'awaiting': awaiting(task['id']),
+                                    'run_watermark': 1}
                     raise AssertionError(path)
 
             class UI:

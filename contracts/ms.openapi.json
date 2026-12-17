@@ -513,9 +513,10 @@
         "revision": {"type": "integer", "minimum": 1},
         "verdict": {"type": "string", "enum": ["accept", "rework"]},
         "reason": {"type": "string", "maxLength": 4096, "pattern": "\\S", "description": "Required and non-blank for rework; the service also enforces a 4096-byte UTF-8 limit."},
-        "proof": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "One-time issue_owner_review proof for this exact task, revision, verdict and reason."}
+        "proof": {"type": "string", "pattern": "^[a-f0-9]{64}$", "description": "One-time issue_owner_review proof for this exact task, revision, hand-back, verdict and reason."},
+        "run_watermark": {"type": "integer", "minimum": 0, "description": "The hand-back the window confirmed, as read from the page. The service refuses a verdict for any other hand-back."}
       },
-      "required": ["revision", "verdict", "proof"],
+      "required": ["revision", "verdict", "proof", "run_watermark"],
       "additionalProperties": false,
       "allOf": [
         {"if": {"properties": {"verdict": {"const": "rework"}}, "required": ["verdict"]}, "then": {"required": ["reason"]}}
@@ -542,9 +543,10 @@
       "properties": {
         "items": {"type": "array", "items": {"$ref": "#/components/schemas/OwnerReview"}},
         "next_after": {"type": ["integer", "null"]},
-        "awaiting": {"type": "boolean", "description": "True while this exact hand-back still waits for the owner's verdict: the task is not concluded, its executor has handed back, nothing is still running and no owner verdict covers it."}
+        "awaiting": {"type": "boolean", "description": "True while this exact hand-back still waits for the owner's verdict: the task is not concluded, its newest run has really handed back, nothing is still running and no owner verdict covers it."},
+        "run_watermark": {"type": "integer", "minimum": 0, "description": "The current hand-back the window must bind its confirmation and proof to."}
       },
-      "required": ["items", "next_after", "awaiting"],
+      "required": ["items", "next_after", "awaiting", "run_watermark"],
       "additionalProperties": false
     },
       "MSHttpError": {

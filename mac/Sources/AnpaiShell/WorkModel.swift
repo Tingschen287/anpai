@@ -16,6 +16,8 @@ final class WorkModel {
     /// The person's own verdicts on this task, and whether the service still waits for one.
     var ownerReviews: [AnpaiAPI.OwnerReview] = []
     private(set) var ownerReviewAwaiting = false
+    /// The hand-back the service named; the confirmation and the proof are bound to it.
+    private(set) var ownerReviewWatermark: Int?
     private(set) var ownerReviewError: String?
     private(set) var ownerReviewSubmitting = false
     var reasons: [String: String] = [:]
@@ -225,7 +227,7 @@ final class WorkModel {
         selectionRequest += 1
         if selectedID == id, detailPhase == .loaded { return }
         selectedID = id; generation += 1; runs = []; reviews = []; handoffs = [:]; handoffFailures = []; projection = nil; projectionUnavailable = false; detailError = nil
-        ownerReviews = []; ownerReviewAwaiting = false; ownerReviewError = nil
+        ownerReviews = []; ownerReviewAwaiting = false; ownerReviewError = nil; ownerReviewWatermark = nil
         dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]
         beginDetailLoad()
     }
@@ -308,6 +310,7 @@ final class WorkModel {
             if let selectedID, !tasks.contains(where: { $0.id == selectedID }) {
                 self.selectedID = nil; runs = []; reviews = []; handoffs = [:]
                 ownerReviews = []; ownerReviewAwaiting = false; ownerReviewError = nil
+                ownerReviewWatermark = nil
                 dispatchBlocks = []; dispatchBlocksUnavailable = false; graphSubmissions = [:]; generation += 1
                 detailError = nil
                 detailPhase = .none; detailShowsProgress = false; detailSlowTask?.cancel(); detailSlowTask = nil
@@ -385,6 +388,7 @@ final class WorkModel {
         if let loadedOwner {
             ownerReviews = loadedOwner.items
             ownerReviewAwaiting = loadedOwner.awaiting
+            ownerReviewWatermark = loadedOwner.run_watermark
         }
         // A failed re-read keeps the last record; only a successful read replaces it.
         if let loadedBlocks {
@@ -465,22 +469,33 @@ final class WorkModel {
     func submitOwnerReview(_ task: AnpaiAPI.Task, verdict: String, reason: String) async {
         guard !ownerReviewSubmitting else { return }
         guard let proof else { ownerReviewError = "这台窗口没有签名身份"; return }
+        guard task.id == selectedID, let watermark = ownerReviewWatermark else {
+            ownerReviewError = "读不到这次交回，请重新读取后再验收"; return
+        }
+        let current = generation
         ownerReviewSubmitting = true
         ownerReviewError = nil
         defer { ownerReviewSubmitting = false }
         do {
-            let signed = try await proof.ownerReview(taskID: task.id, revision: task.revision,
-                                                     verdict: verdict, reason: reason)
+            let signed = try await proof.ownerReview(taskID: task.id, revision: task.revision, verdict: verdict,
+                                                     reason: reason, runWatermark: watermark)
             let record = try await client.ownerReview(
                 taskID: task.id,
-                body: .init(revision: task.revision, verdict: verdict, reason: reason, proof: signed),
+                body: .init(revision: task.revision, verdict: verdict, reason: reason, proof: signed,
+                            run_watermark: watermark),
                 key: UUID().uuidString)
-            guard record.task_id == task.id, record.reviewer == "owner", record.verdict == verdict else {
+            guard record.task_id == task.id, record.reviewer == "owner", record.verdict == verdict,
+                  record.run_watermark == watermark else {
                 throw APIClientError.invalidResponse
             }
+            // The person may have moved on while this was in flight: a late answer belongs neither to
+            // the task now shown nor to the read that replaced it.
+            guard selectedID == task.id, generation == current else { return }
             ownerReviews.append(record)
             ownerReviewAwaiting = false
+            ownerReviewWatermark = nil
         } catch {
+            guard selectedID == task.id, generation == current else { return }
             ownerReviewError = "验收没有提交成功，可以再试一次"
         }
     }

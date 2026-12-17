@@ -2,7 +2,7 @@
 
 A reviewer bot's verdict lives in `reviews`; the person in the signed window records here, so the two
 kinds of record never mix. One row per (task, revision, run watermark): the same hand-back cannot be
-concluded twice.
+concluded twice, and a verdict names the hand-back it was made for.
 """
 import re
 
@@ -11,18 +11,56 @@ VERDICTS = ('accept', 'rework')
 TASK_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 MAX_REASON_BYTES = 4096
 COLUMNS = ('id', 'task_id', 'revision', 'verdict', 'reason', 'decided_by', 'decided_at', 'run_watermark')
+SETTLED = ('done', 'dropped')
+UNSETTLED = ('queued', 'running', 'unknown')
+# The hand-back actually persisted for a run's turn, as the product links it: a message of kind
+# handoff in the run's session, tied to that turn in the idempotency ledger.
+_HANDOFF = """SELECT 1 FROM messages m JOIN session_messages sm ON sm.mid=m.mid
+    JOIN idempotency i ON i.key=m.mid JOIN runs r ON r.session_id=sm.session_id AND r.id=?
+    WHERE m.kind='handoff' AND i.principal='@anpai-turns' AND i.method='INTERNAL'
+      AND i.path='/messages/turn' AND json_extract(i.response,'$.turn_id')=r.id LIMIT 1"""
 
 
-def valid_input(task_id, revision, verdict, reason):
+def valid_input(task_id, revision, verdict, reason, run_watermark):
     """A rework verdict must carry a non-blank reason; accept may carry none."""
     try:
         return (isinstance(task_id, str) and TASK_ID.fullmatch(task_id) is not None
                 and type(revision) is int and revision >= 1
+                and type(run_watermark) is int and run_watermark >= 0
                 and verdict in VERDICTS and isinstance(reason, str)
                 and (verdict != 'rework' or bool(reason.strip()))
                 and len(reason.encode('utf-8')) <= MAX_REASON_BYTES)
     except UnicodeError:
         return False
+
+
+def runs_of(store, task_id):
+    """Every run of the task in insertion order; the last one carries the current watermark."""
+    with store._lock:
+        return [dict(row) for row in store._conn.execute(
+            'SELECT rowid AS n,id,status FROM runs WHERE task_id=? ORDER BY rowid', (task_id,))]
+
+
+def has_handoff(store, run_id):
+    with store._lock:
+        return store._conn.execute(_HANDOFF, (run_id,)).fetchone() is not None
+
+
+def hand_back(store, task_id):
+    """(revision, run watermark) of the hand-back the owner may rule on, or None.
+
+    The newest run must have handed back for real and nothing may still be running: a run that merely
+    stopped, or one that failed to start, is not a hand-back.
+    """
+    task = store.get_task(task_id)
+    if task['state'] in SETTLED:
+        return None
+    found = runs_of(store, task_id)
+    if not found or any(run['status'] in UNSETTLED for run in found):
+        return None
+    if not has_handoff(store, found[-1]['id']):
+        return None
+    return task['revision'], found[-1]['n']
 
 
 class OwnerReviewLedger:
