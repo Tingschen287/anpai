@@ -333,7 +333,7 @@ struct WorkView: View {
                                                                  confirmation: confirmation)
                         }
                     }
-                        .buttonStyle(ChatButtonStyle(radius: 8))
+                        .buttonStyle(ChatPrimaryButtonStyle())
                         .accessibilityIdentifier("work-accept-\(task.id)")
                     Button("要求返工") {
                         if let confirmation = model.confirmOwnerReview(task) {
@@ -341,10 +341,11 @@ struct WorkView: View {
                                                                  confirmation: confirmation)
                         }
                     }
-                        .buttonStyle(ChatButtonStyle(radius: 8))
+                        .buttonStyle(ChatSecondaryButtonStyle())
                         .accessibilityIdentifier("work-rework-\(task.id)")
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(Space.s)
             .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         }
@@ -575,6 +576,8 @@ private struct OwnerReviewSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Space.m) {
             Text(pending.verdict == "accept" ? "通过这件活？" : "要求返工").font(.headline)
+            Text(verbatim: DisplayText.clean(pending.task.title))
+                .font(.subheadline.weight(.medium))
             if pending.verdict == "accept" {
                 Text("通过后记成你本人验收，这件活不再等你验收。")
             } else {
@@ -585,6 +588,7 @@ private struct OwnerReviewSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
+                    .buttonStyle(ChatSecondaryButtonStyle())
                     .accessibilityIdentifier("work-owner-review-cancel")
                 Button(pending.verdict == "accept" ? "确认通过" : "确认返工") {
                     let text = pending.verdict == "accept" ? "" : trimmed
@@ -594,6 +598,7 @@ private struct OwnerReviewSheet: View {
                                                       confirmation: pending.confirmation)
                     }
                 }
+                .buttonStyle(ChatPrimaryButtonStyle())
                 .disabled(pending.verdict == "rework" && trimmed.isEmpty)
                 .accessibilityIdentifier("work-owner-review-confirm")
             }

@@ -485,6 +485,12 @@ final class EventModel {
         let text: String
         switch code {
         case "TRIAGE_NOT_CONFIGURED": text = "还没设置怎么处理这类消息"
+        case "NO_LISTENER": text = "没有监听这类消息的员工，已记在列表里"
+        case "MULTIPLE_BOTS_OWNER_CONFIRMATION": text = "有多位员工可能负责，已放入列表等你分派"
+        case "未配置分诊，已放入列表": text = "还没设置怎么分诊这类消息，已放入列表"
+        case "ADMISSION_NOT_CONFIGURED": text = "还没设置准入规则，暂不自动派发"
+        case "DELIVERY_NOT_STARTED": text = "还没能开始投递"
+        case "REVIEW_REQUIRED": text = "需要你确认后再继续"
         case "PROCESSING_FAILED": text = "处理出错了"
         case "PROCESSING_INTERRUPTED": text = "处理到一半被打断了"
         case "RECOVERY_REQUIRED": text = "服务重启后没处理完"

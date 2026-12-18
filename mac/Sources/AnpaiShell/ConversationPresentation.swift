@@ -150,11 +150,21 @@ enum ToolTitle {
 /// Whether the timeline follows new content to the bottom (C5、动效 B3). Only the rule and its
 /// state live here; the curve and the duration belong to the second part.
 struct TimelineFollow: Equatable {
+    enum LatestAction: Equatable {
+        case newMessages
+        case scrollToBottom
+    }
+
     /// How far the last row may sit below the visible bottom edge and still count as being at the bottom.
     static let slack: CGFloat = 24
     private(set) var isAtBottom = true
     /// Content arrived while the reader is further up: 「↓ 新消息」 is showing.
     private(set) var hasNewBelow = false
+
+    var latestAction: LatestAction? {
+        if hasNewBelow { return .newMessages }
+        return isAtBottom ? nil : .scrollToBottom
+    }
 
     /// The reader moved. Within `slack` of the bottom counts as being there.
     mutating func moved(distance: CGFloat) {
@@ -173,7 +183,7 @@ struct TimelineFollow: Equatable {
         return false
     }
 
-    /// 「↓ 新消息」 was pressed, or another conversation was opened: start again at the bottom.
+    /// Following new content or opening another conversation starts at the bottom.
     mutating func landed() { isAtBottom = true; hasNewBelow = false }
 }
 

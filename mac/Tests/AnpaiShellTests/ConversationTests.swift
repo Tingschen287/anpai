@@ -2792,6 +2792,26 @@ finally:
         #expect(follow.isAtBottom && !follow.hasNewBelow)
     }
 
+    @Test func timelineOffersTheRightLatestActionWhileReadingEarlierMessages() {
+        var follow = TimelineFollow()
+        #expect(follow.latestAction == nil)
+
+        follow.moved(distance: 400)
+        #expect(!follow.hasNewBelow && follow.latestAction == .scrollToBottom)
+
+        follow.contentArrived(ownMessage: false)
+        #expect(follow.latestAction == .newMessages)
+
+        follow.moved(distance: TimelineFollow.slack)
+        #expect(follow.latestAction == nil)
+
+        follow.moved(distance: TimelineFollow.slack + 1)
+        #expect(follow.latestAction == .scrollToBottom)
+
+        follow.moved(distance: 0)
+        #expect(follow.isAtBottom && follow.latestAction == nil)
+    }
+
     // C6、动效 D2：换对象先留空槽，300ms 内不写字，超过才写「正在读取…」；读完就收起。
     @Test func aNewConversationKeepsAnEmptySlotUntilItSaysItIsReading() async throws {
         let token = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

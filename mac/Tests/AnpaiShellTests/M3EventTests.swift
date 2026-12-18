@@ -738,6 +738,12 @@ struct M3EventTests {
     @Test @MainActor func processingReasonsAndErrorFallbackUseHumanCopyAndTruncateRawCodes() throws {
         let expectedReasons: [(String, String, String, String)] = [
             ("TRIAGE_NOT_CONFIGURED", "failed", "原因", "还没设置怎么处理这类消息"),
+            ("NO_LISTENER", "recovered", "进展", "没有监听这类消息的员工，已记在列表里"),
+            ("MULTIPLE_BOTS_OWNER_CONFIRMATION", "recovered", "进展", "有多位员工可能负责，已放入列表等你分派"),
+            ("未配置分诊，已放入列表", "limited", "原因", "还没设置怎么分诊这类消息，已放入列表"),
+            ("ADMISSION_NOT_CONFIGURED", "limited", "原因", "还没设置准入规则，暂不自动派发"),
+            ("DELIVERY_NOT_STARTED", "failed", "原因", "还没能开始投递"),
+            ("REVIEW_REQUIRED", "pending", "进展", "需要你确认后再继续"),
             ("PROCESSING_FAILED", "failed", "原因", "处理出错了"),
             ("PROCESSING_INTERRUPTED", "failed", "原因", "处理到一半被打断了"),
             ("RECOVERY_REQUIRED", "failed", "原因", "服务重启后没处理完"),

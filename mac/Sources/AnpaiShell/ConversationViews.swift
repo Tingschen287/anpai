@@ -1732,9 +1732,10 @@ struct ConversationView: View {
             proxy.scrollTo("conversation-bottom", anchor: .bottom)
         }
         .overlay(alignment: .bottom) {
-            let showsLatest = follow.hasNewBelow && latestScroll == nil
+            let latestAction = latestScroll == nil ? follow.latestAction : nil
+            let showsLatest = latestAction != nil
             VStack {
-                if showsLatest {
+                if let latestAction {
                     Button {
                         let request = UUID()
                         latestScroll = request
@@ -1744,10 +1745,10 @@ struct ConversationView: View {
                             if latestScroll == request { latestScroll = nil }
                         }
                     } label: {
-                        Label("有新消息", systemImage: "arrow.down")
+                        Label(latestAction == .newMessages ? "有新消息" : "回到最新", systemImage: "arrow.down")
                     }
                     .buttonStyle(ChatSecondaryButtonStyle(capsule: true))
-                    .accessibilityIdentifier("conversation-new-messages")
+                    .accessibilityIdentifier(latestAction == .newMessages ? "conversation-new-messages" : "conversation-scroll-bottom")
                     .padding(.bottom, Space.xxs)
                     .transition(Motion.appear)
                 }
@@ -2794,6 +2795,14 @@ private struct DecisionCard: View {
 
     private func optionRow(_ option: String, index: Int, chosen: Bool) -> some View {
         let shape = RoundedRectangle(cornerRadius: Metrics.chatOptionRadius, style: .continuous)
+        let recommended = DecisionRow.outlinesRecommend(option, in: decision)
+        let outline = if chosen {
+            ChatPalette.control(dark)
+        } else if recommended {
+            ChatTone.success.text(dark: dark).opacity(dark ? 0.45 : 0.35)
+        } else {
+            ChatPalette.edge(dark)
+        }
         return Button {
             model.choose(option, for: decision.id)
             optionFocus = index
@@ -2806,7 +2815,7 @@ private struct DecisionCard: View {
                     .accessibilityHidden(true)
                 Text(DecisionRow.displayName(option, in: decision))
                     .font(.system(size: Metrics.chatList, weight: chosen ? .semibold : .regular))
-                if DecisionRow.outlinesRecommend(option, in: decision) {
+                if recommended {
                     Text("推荐").font(.system(size: 11, weight: .medium))
                         .foregroundStyle(ChatTone.success.text(dark: dark))
                         .padding(.horizontal, Space.xs).padding(.vertical, 2)
@@ -2817,11 +2826,7 @@ private struct DecisionCard: View {
             .padding(.horizontal, Space.s).padding(.vertical, Space.xs)
             .frame(minHeight: 46)
             .overlay {
-                let recommended = DecisionRow.outlinesRecommend(option, in: decision)
-                shape.strokeBorder(
-                    chosen || recommended ? ChatPalette.control(dark) : ChatPalette.edge(dark),
-                    lineWidth: recommended && !chosen ? 1.5 : 1
-                )
+                shape.strokeBorder(outline, lineWidth: chosen ? 1.5 : 1)
                     .animation(Motion.animation(.micro), value: chosen)
                     .allowsHitTesting(false)
             }
